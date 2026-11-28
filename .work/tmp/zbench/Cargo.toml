@@ -1,0 +1,9 @@
+[package]
+name="zbench"
+version="0.0.0"
+edition="2024"
+[dependencies]
+ruzstd="0.9"
+[profile.dev]
+opt-level=0
+[workspace]
