@@ -1833,14 +1833,13 @@ fn hide_system_paths(paths: &super::hostopts::SystemPaths) -> io::Result<()> {
         }
         // The flags the mount already has must stay: the kernel refuses a
         // remount that would drop a locked one.
-        // SAFETY: statvfs fills the zeroed struct for a valid path.
-        let kept = unsafe {
-            let mut st: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(c.as_ptr(), &mut st) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC)
-        };
+        // SAFETY: statvfs is plain numbers; all zero is a valid value.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: statvfs fills the struct for a valid NUL-terminated path.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let kept = st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC);
         sys::mount(&c, &c, c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | kept as libc::c_ulong, None).map_err(|e| io::Error::new(e.kind(), format!("{p}: {e}")))?;
     }
     for p in &paths.masked {

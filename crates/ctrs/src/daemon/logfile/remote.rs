@@ -458,8 +458,9 @@ struct Local {
 impl Local {
     fn at(ns: u64) -> Local {
         let secs = (ns / 1_000_000_000) as libc::time_t;
-        // SAFETY: localtime_r fills the zeroed tm from a valid time_t.
+        // SAFETY: tm is plain numbers and a pointer the kernel leaves null; all zero is valid.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: localtime_r fills the tm it is given from a valid time_t.
         unsafe { libc::localtime_r(&secs, &mut tm) };
         Local { tm, nanos: (ns % 1_000_000_000) as u32 }
     }

@@ -285,8 +285,9 @@ pub fn resize_pty(fd: RawFd, rows: u16, cols: u16) {
 
 /// The kernel's release, as `uname -r` prints it.
 pub fn kernel_release() -> String {
-    // SAFETY: uname fills the zeroed struct it is given.
+    // SAFETY: utsname is plain bytes; all zero is a valid value.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: uname fills the struct it is given.
     if unsafe { libc::uname(&mut u) } != 0 {
         return String::new();
     }

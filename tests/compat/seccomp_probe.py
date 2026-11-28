@@ -2,16 +2,17 @@
 
 import ctypes
 import socket
+from collections.abc import Callable
 
 libc = ctypes.CDLL(None, use_errno=True)
 
 
-def call(fn, *args):
+def call(fn: Callable[..., int], *args: int) -> str:
     r = fn(*args)
     return "%d/%d" % (r, ctypes.get_errno() if r == -1 else 0)
 
 
-def open_socket(kind):
+def open_socket(kind: socket.SocketKind) -> str:
     try:
         socket.socket(socket.AF_INET, kind).close()
         return "ok"
