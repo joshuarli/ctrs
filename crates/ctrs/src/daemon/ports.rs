@@ -1800,12 +1800,16 @@ mod tests {
         std::net::TcpListener::from(sock)
     }
 
+    /// The refusal's words, without the holder: lsof names any other
+    /// program with the port in either family, which on a shared host may
+    /// be an unrelated IPv6 listener.
     fn refusal(bindings: &[super::Binding]) -> String {
         match super::bind_all(bindings) {
             Ok(_) => panic!("{bindings:?} bound beside another listener of the port"),
             Err(e) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
-                e.to_string()
+                let words = e.to_string();
+                words.split(" (in use by ").next().unwrap_or_default().to_owned()
             }
         }
     }
