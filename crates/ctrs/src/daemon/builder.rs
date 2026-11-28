@@ -142,6 +142,10 @@ pub struct BuilderSnapshot {
     /// buildkitd was started with the TCP listener the h2c endpoints
     /// need (containers predating it only serve buildctl over exec).
     pub tcp: bool,
+    /// `localhost` in buildkitd also reaches the host's loopback, where
+    /// published ports are, as it does for dockerd building with the
+    /// docker driver: `FROM` and `--push` to `localhost:PORT` work.
+    pub host_localhost: bool,
     pub created: SystemTime,
 }
 
@@ -160,6 +164,7 @@ fn snapshot(c: &super::engine::Container) -> BuilderSnapshot {
             .iter()
             .any(|a| a.contains("0.0.0.0:1234"))
             && c.spec.cmd.iter().any(|a| a.contains("buildkitd.sock")),
+        host_localhost: c.spec.extra_hosts.iter().any(|h| *h == format!("{}\tlocalhost", super::ports::HOST_ADDR)),
         created: c.created,
     }
 }
@@ -241,7 +246,7 @@ fn classify(snap: Option<&BuilderSnapshot>) -> Assessment {
     if !s.owned {
         return Assessment::Foreign;
     }
-    if s.image_id == managed().config && s.tcp {
+    if s.image_id == managed().config && s.tcp && s.host_localhost {
         return Assessment::Matching;
     }
     // A paused container is never in the replaceable set, whatever its
@@ -266,6 +271,12 @@ fn stale_upgrade_error(s: &BuilderSnapshot, note: &str) -> Error {
         _ => "stopped",
     };
     let image = &s.image_id[..19.min(s.image_id.len())];
+    if s.image_id == m.config {
+        return Error::Conflict(format!(
+            "ctrs's builder is {running} the pinned BuildKit {PINNED_VERSION} with an older container configuration; {note}: stop it (docker stop {name}) and the next build recreates it. Existing work is unaffected",
+            name = s.name,
+        ));
+    }
     Error::Conflict(format!(
         "ctrs's builder is {running} BuildKit {run} (image {image}), not the pinned {version} ({manifest}); {note}: stop it (docker stop {name}) and the next build replaces it with the pin. Existing work is unaffected",
         image = image,
@@ -608,6 +619,9 @@ fn create_body() -> Value {
         "Labels": {LABEL: "1"},
         "HostConfig": {
             "Privileged": true,
+            // Go's dialer tries each address of a name in /etc/hosts order:
+            // buildkitd's own loopback first, then the host's.
+            "ExtraHosts": ["localhost:host-gateway"],
             "Mounts": [{"Type": "volume", "Source": volume_name(), "Target": "/var/lib/buildkit"}],
             "RestartPolicy": {"Name": "no"},
         },
@@ -1548,17 +1562,23 @@ fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_ima
 
 /// `retag_pushed` with the tag list spelled out: the h2c path learns
 /// the tags from the SolveRequest's exporter attrs, not build Options.
+/// Each image keeps the manifest and root digests BuildKit pushed it as,
+/// which is how buildx names a docker-driver build's image.
 pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -> Result<Vec<ctrs_image::Image>, String> {
-    let (keep, drop) = super::mirror::take_pushed(repo);
-    for name in &drop {
+    let pushed = super::mirror::take_pushed(repo);
+    for name in &pushed.drop {
         let _ = engine.store.remove_image(name);
     }
     let mut out = Vec::new();
-    for name in keep {
+    for (name, manifest) in pushed.keep {
         let Some(image) = engine.store.find(&name).map_err(|e| e.to_string())? else { continue };
         let tags: Vec<String> = if tags.is_empty() { vec![image.config_digest.clone()] } else { tags.to_vec() };
         for tag in tags {
-            let tagged = image.tagged(tag);
+            let mut tagged = image.tagged(tag);
+            if !manifest.is_empty() {
+                tagged.digest = manifest.clone();
+                tagged.index_digest = pushed.root.clone().filter(|r| *r != manifest);
+            }
             engine.store.put_image(tagged.clone()).map_err(|e| e.to_string())?;
             out.push(tagged);
         }
@@ -1575,8 +1595,8 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -
 /// drop the mirror's records and any partial images so the repo can
 /// be reused cleanly.
 pub(crate) fn discard_pushed(engine: &Engine, repo: &str) {
-    let (keep, drop) = super::mirror::take_pushed(repo);
-    for name in keep.into_iter().chain(drop) {
+    let pushed = super::mirror::take_pushed(repo);
+    for name in pushed.keep.into_iter().map(|(n, _)| n).chain(pushed.drop) {
         let _ = engine.store.remove_image(&name);
     }
 }
@@ -1709,6 +1729,7 @@ mod tests {
             image_id: image_id.into(),
             owned,
             tcp: true,
+            host_localhost: true,
             created: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         }
     }
@@ -1749,6 +1770,11 @@ mod tests {
 
         assert_eq!(classify(Some(&snap(false, Status::Running, false, m.config))), Assessment::Foreign);
         assert_eq!(classify(Some(&snap(false, Status::Exited, false, &stale))), Assessment::Foreign);
+        // A pinned builder made before localhost reached the host is
+        // replaced like a stale image, so localhost registries work.
+        let without_alias = |status| BuilderSnapshot { host_localhost: false, ..snap(true, status, false, m.config) };
+        assert_eq!(classify(Some(&without_alias(Status::Exited))), Assessment::StaleStopped);
+        assert_eq!(classify(Some(&without_alias(Status::Running))), Assessment::StaleRunning);
     }
 
     #[test]

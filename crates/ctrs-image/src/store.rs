@@ -84,12 +84,13 @@ impl Image {
     }
 
     /// `repo@digest` as Docker shows it, by the index's digest if there was one.
-    /// None for an image no registry has yet (built, loaded, committed, tagged
+    /// None for an image with no manifest of its own (loaded, committed, tagged
     /// for another repository): its digest is its config's, which a manifest's
-    /// can never be, as the manifest holds it.
+    /// can never be, as the manifest holds it. None for an untagged image,
+    /// which has no repository.
     pub fn repo_digest(&self) -> Option<String> {
         let d = self.index_digest.as_deref().unwrap_or(&self.digest);
-        (d != self.config_digest).then(|| format!("{}@{d}", self.repo()))
+        (d != self.config_digest && !self.name.starts_with("sha256:")).then(|| format!("{}@{d}", self.repo()))
     }
 
     /// This image under another name (`docker tag`). Its registry digests
@@ -453,7 +454,7 @@ mod tests {
             pulled_at: 0,
             config: RunConfig::default(),
         };
-        // Built here: no registry has it yet, so no RepoDigest, as with Docker.
+        // Loaded here: no manifest, so no RepoDigest, as with Docker.
         store.put_image(image("localhost:5000/built:1", "1", None)).unwrap();
         // The same image's other tags: one in its repository, one in another registry.
         store.put_image(image("localhost:5000/built:latest", "1", None)).unwrap();
@@ -481,6 +482,25 @@ mod tests {
         // And a pull by the pushed digest finds the image here.
         assert!(store.find(&format!("localhost:5000/built@{}", d("a"))).unwrap().is_some());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_untagged_build_has_no_repo_digest() {
+        let d = |c: &str| format!("sha256:{}", c.repeat(64));
+        let built = |name: String| Image {
+            name,
+            digest: d("a"),
+            index_digest: Some(d("b")),
+            config_digest: d("c"),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+        };
+        assert_eq!(built(d("c")).repo_digest(), None);
+        assert_eq!(built("app:latest".into()).repo_digest(), Some(format!("app@{}", d("b"))));
     }
 
     #[test]

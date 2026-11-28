@@ -9,12 +9,13 @@
 //! managed builder's buildkitd (`--addr tcp://0.0.0.0:1234`) on the
 //! other. HPACK header blocks are relayed verbatim — each connection's
 //! dynamic table sees the same block sequence, so indexed references
-//! stay valid. The one mutation is the default `--load` export: a
-//! `SolveRequest` whose only exporter is `type=docker`/`type=image`
-//! without `push` is rewritten to push the image to the local mirror,
-//! which ingests it straight into ctrs's store; retagging happens when
-//! the solve's trailers arrive. Every other exporter form (push, tar,
-//! local, multi-entry, attestations) passes through untouched.
+//! stay valid. The one mutation is the `moby` exporter, which buildx's
+//! docker driver uses for every image export and standalone BuildKit
+//! does not have: each one becomes an `image` export that pushes to the
+//! local mirror, which ingests it straight into ctrs's store, and to the
+//! named registries for `push=true`; retagging happens when the solve's
+//! trailers arrive. A `moby` request the store cannot honor is refused
+//! with a gRPC error. Every other exporter passes through untouched.
 //!
 //! `/session` is a byte-level proxy: buildkitd's session manager is an
 //! HTTP hijack endpoint keyed on the `X-Docker-Expose-Session-*`
@@ -64,6 +65,7 @@ const FL_PADDED: u8 = 0x8;
 const FL_PRIORITY: u8 = 0x20;
 
 const S_INITIAL_WINDOW_SIZE: u16 = 4;
+const RST_CANCEL: u32 = 0x8;
 
 fn io_err(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -499,23 +501,298 @@ impl Sids {
 
 // --- SolveRequest rewrite -----------------------------------------------------
 
-/// Exporter attr keys a default `--load` may carry that survive the
-/// rewrite to a mirror push. Anything else fails closed to the plain
-/// proxy path.
-const CARRY_ATTRS: &[&str] = &["oci-mediatypes", "compression", "compression-level", "force-compression", "rewrite-timestamp"];
-/// Exporter attributes that only shape what buildx reports back and are
-/// meaningless for the mirror push: accepted, not carried. buildx 0.37
-/// sends `prefer-image-digest` with every docker-driver `--load`.
-const DROP_ATTRS: &[&str] = &["prefer-image-digest"];
+/// What one `Solve` asks of the docker driver's `moby` exporter, which
+/// standalone BuildKit does not have. ctrs answers it as an image push to
+/// its mirror, which is the local image store, plus the push to the named
+/// registries when `push=true`.
+#[derive(Debug, PartialEq)]
+enum SolvePlan {
+    /// No `moby` exporter: the request goes to BuildKit byte for byte.
+    Forward,
+    /// The request to send instead, and the mirror pushes whose images get
+    /// the user's tags when the solve ends.
+    Rewrite { msg: Vec<u8>, loads: Vec<Load> },
+    /// A request the local image store cannot honor: the client gets this
+    /// error and BuildKit never runs the solve.
+    Refuse(String),
+}
 
-/// The first exporter attribute the rewrite cannot honor, if any: it
-/// fails closed on attestations, platform pins, store selection and
-/// unknown knobs.
-fn unsupported_attr(attrs: &[(String, String)]) -> Option<&str> {
-    attrs
+/// One `moby` export into the local store: the mirror repo BuildKit
+/// pushes to, the tags the image gets (none: untagged, known by its
+/// config digest) and the names the export was asked for, as moby
+/// reports them back.
+#[derive(Debug, PartialEq)]
+struct Load {
+    repo: String,
+    tags: Vec<String>,
+    names: Vec<String>,
+}
+
+/// Exporter attributes carried unchanged to BuildKit's image exporter:
+/// they shape the layers, config and manifest format it pushes.
+const CARRY_ATTRS: &[&str] = &[
+    "compression",
+    "compression-level",
+    "force-compression",
+    "oci-mediatypes",
+    "oci-artifact",
+    "rewrite-timestamp",
+    "source-date-epoch",
+    "buildinfo",
+    "buildinfo-attrs",
+    "attestation-inline",
+    "prefer-nondist-layers",
+    "registry.insecure",
+];
+/// Attributes that only steer how moby reports or unpacks its result:
+/// buildx sends `prefer-image-digest` with every docker-driver export and
+/// `unpack=false` with `type=registry`.
+const DROP_ATTRS: &[&str] = &["prefer-image-digest", "unpack"];
+/// The provenance buildx requests for every build on a driver that can
+/// attest (build/opt.go), unless the user set `--provenance`.
+const DEFAULT_PROVENANCE: &str = "mode=min,inline-only=true";
+const PUSH_WITHOUT_STORE: &str = "push without a local copy (--output type=registry,name=NAME,store=false) or export to a file (--output type=oci,dest=FILE)";
+
+/// Go's `strconv.ParseBool`, with BuildKit's empty value meaning true.
+fn export_bool(key: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "" | "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err(format!("non-bool value {value:?} specified for {key}")),
+    }
+}
+
+/// A `moby` exporter's request, read the way moby reads it.
+#[derive(Debug, Default)]
+struct MobyExport {
+    names: Vec<String>,
+    push: bool,
+    store: bool,
+    annotations: Vec<String>,
+    carried: Vec<(String, String)>,
+}
+
+fn read_moby(attrs: &[(String, String)]) -> Result<MobyExport, String> {
+    let mut m = MobyExport { store: true, ..MobyExport::default() };
+    for (k, v) in attrs {
+        match k.as_str() {
+            "name" => m.names = v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect(),
+            "push" => m.push = export_bool(k, v)?,
+            "store" => m.store = export_bool(k, v)?,
+            "push-by-digest" => {
+                if export_bool(k, v)? {
+                    return Err("push-by-digest is not implemented for the docker driver: use a docker-container builder".into());
+                }
+            }
+            key if DROP_ATTRS.contains(&key) => {}
+            key if key.starts_with("annotation") => {
+                m.annotations.push(key.to_owned());
+                m.carried.push((k.clone(), v.clone()));
+            }
+            key if CARRY_ATTRS.contains(&key) => m.carried.push((k.clone(), v.clone())),
+            key => return Err(format!("ctrs does not implement the image export option {key} for the docker driver: use a docker-container builder")),
+        }
+    }
+    Ok(m)
+}
+
+/// The tag the store records for an exported name, as moby normalizes
+/// it: `app` is `app:latest`.
+fn local_tag(name: &str) -> Result<String, String> {
+    let r = ctrs_image::Reference::parse(name).map_err(|_| format!("invalid reference format: {name}"))?;
+    if r.is_digest() {
+        return Err(format!("invalid reference format: {name}: a tag, not a digest"));
+    }
+    Ok(r.short())
+}
+
+/// What the local store cannot keep from this solve's frontend request:
+/// it holds one platform per image and no attestations.
+fn unstorable(frontend: &[(String, String)]) -> Option<String> {
+    let get = |k: &str| frontend.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+    if let Some(p) = get("platform").filter(|p| p.split(',').filter(|s| !s.trim().is_empty()).count() > 1) {
+        return Some(format!("ctrs keeps one platform per image, so a --platform {p} build cannot load into its image store without losing platforms: {PUSH_WITHOUT_STORE}, or build one platform"));
+    }
+    let attests: Vec<&str> = frontend
         .iter()
-        .map(|(k, _)| k.as_str())
-        .find(|k| k.starts_with("annotation") || !(*k == "name" || *k == "push" || CARRY_ATTRS.contains(k) || DROP_ATTRS.contains(k)))
+        .filter(|(k, v)| k.starts_with("attest:") && !(k == "attest:provenance" && v == DEFAULT_PROVENANCE))
+        .map(|(k, _)| k.trim_start_matches("attest:"))
+        .collect();
+    if !attests.is_empty() {
+        return Some(format!(
+            "ctrs's image store keeps no attestations, so the {} attestation cannot load into it: {PUSH_WITHOUT_STORE}, or drop it (--provenance=false --sbom=false)",
+            attests.join(" and ")
+        ));
+    }
+    None
+}
+
+fn exporter_message(attrs: &[(String, String)]) -> Vec<u8> {
+    let mut em = Vec::new();
+    put_bytes(&mut em, 1, b"image");
+    for (k, v) in attrs {
+        put_bytes(&mut em, 2, &entry_bytes(k, v));
+    }
+    em
+}
+
+/// The standalone-BuildKit `image` exporter for one `moby` export:
+/// pushes to the mirror (`store`) and to the user's names (`push`) in one
+/// exporter, so the store and the registry get the same manifest.
+fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<(String, String)>) -> Result<(Vec<u8>, Option<Load>), String> {
+    let mut targets = Vec::new();
+    let mut load = None;
+    if m.store {
+        if !m.annotations.is_empty() {
+            return Err(format!("ctrs's image store keeps no manifest annotations, so {} cannot load into it: {PUSH_WITHOUT_STORE}", m.annotations.join(", ")));
+        }
+        let tags = m.names.iter().map(|n| local_tag(n)).collect::<Result<Vec<_>, _>>()?;
+        let (repo, push_ref) = mirror().ok_or("ctrs's image mirror is not listening, so the build cannot load into its image store; the daemon log says why")?;
+        targets.push(push_ref);
+        load = Some(Load { repo, tags, names: m.names.clone() });
+    }
+    if m.push {
+        if m.names.is_empty() {
+            return Err("tag is needed when pushing to registry".into());
+        }
+        targets.extend(m.names.iter().cloned());
+    }
+    let mut attrs = Vec::new();
+    if !targets.is_empty() {
+        attrs.push(("name".to_owned(), targets.join(",")));
+        attrs.push(("push".to_owned(), "true".to_owned()));
+    }
+    attrs.extend(m.carried.iter().cloned());
+    Ok((exporter_message(&attrs), load))
+}
+
+/// Plans a SolveRequest: every `moby` exporter becomes an `image` export
+/// in the same position (BuildKit names an exporter's session targets by
+/// its index), and the deprecated single-exporter fields go, as BuildKit
+/// ignores them once `Exporters` is set. `mirror` hands out one mirror
+/// repo and its push reference per stored export.
+fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<(String, String)>) -> SolvePlan {
+    let Some(fields) = parse_fields(msg) else { return SolvePlan::Forward };
+    let mut exporters = Vec::new();
+    for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.field == 13 && f.wire == 2) {
+        let Some((kind, attrs)) = parse_exporter(&msg[f.content.0..f.content.1]) else { return SolvePlan::Forward };
+        exporters.push((Some(i), kind, attrs));
+    }
+    let deprecated = fields.iter().find(|f| f.field == 3 && f.wire == 2).map(|f| &msg[f.content.0..f.content.1]);
+    if exporters.is_empty() && deprecated == Some(b"moby".as_slice()) {
+        let attrs: Option<Vec<_>> = fields.iter().filter(|f| f.field == 4 && f.wire == 2).map(|f| parse_map_entry(&msg[f.content.0..f.content.1])).collect();
+        let Some(attrs) = attrs else { return SolvePlan::Forward };
+        exporters.push((None, "moby".to_owned(), attrs));
+    }
+    if !exporters.iter().any(|(_, kind, _)| kind == "moby") {
+        return SolvePlan::Forward;
+    }
+    let frontend: Option<Vec<_>> = fields.iter().filter(|f| f.field == 7 && f.wire == 2).map(|f| parse_map_entry(&msg[f.content.0..f.content.1])).collect();
+    let Some(frontend) = frontend else { return SolvePlan::Forward };
+    let mut replaced = HashMap::new();
+    let mut appended = Vec::new();
+    let mut loads = Vec::new();
+    for (at, kind, attrs) in &exporters {
+        if kind != "moby" {
+            continue;
+        }
+        let m = match read_moby(attrs) {
+            Ok(m) => m,
+            Err(e) => return SolvePlan::Refuse(e),
+        };
+        if m.store
+            && let Some(why) = unstorable(&frontend)
+        {
+            return SolvePlan::Refuse(why);
+        }
+        let (em, load) = match translate_moby(&m, mirror) {
+            Ok(t) => t,
+            Err(e) => return SolvePlan::Refuse(e),
+        };
+        loads.extend(load);
+        match at {
+            Some(i) => {
+                replaced.insert(*i, em);
+            }
+            None => appended.push(em),
+        }
+    }
+    let mut out = Vec::with_capacity(msg.len() + 256);
+    for (i, f) in fields.iter().enumerate() {
+        if f.field == 3 || f.field == 4 {
+            continue;
+        }
+        match replaced.get(&i) {
+            Some(em) => put_bytes(&mut out, 13, em),
+            None => out.extend_from_slice(&msg[f.start..f.end]),
+        }
+    }
+    for em in &appended {
+        put_bytes(&mut out, 13, em);
+    }
+    SolvePlan::Rewrite { msg: out, loads }
+}
+
+/// gRPC's percent-encoding for `grpc-message`.
+fn grpc_message(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if (0x20..0x7f).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A trailers-only gRPC response with FAILED_PRECONDITION. Its fields are
+/// HPACK literals without indexing, so the client's dynamic table stays
+/// in step with BuildKit's encoder, whose blocks are relayed verbatim.
+fn grpc_error_block(message: &str) -> Vec<u8> {
+    let mut h = vec![0x88]; // :status 200 (static index 8)
+    hpack_lit(&mut h, "content-type", "application/grpc");
+    hpack_lit(&mut h, "grpc-status", "9");
+    hpack_lit(&mut h, "grpc-message", &grpc_message(message));
+    h
+}
+
+/// The SolveResponse (`ExporterResponse` = 1, a string map) as moby's
+/// exporter would answer: `image.name` lists the names asked for, not
+/// the mirror's, and `containerimage.config.digest` names the stored
+/// image, which buildx's `--iidfile` and `-q` prefer over the root
+/// manifest digest (ctrs's image ids are config digests).
+fn rewrite_response(msg: &[u8], loads: &[Load], config_digest: Option<&str>) -> Option<Vec<u8>> {
+    let fields = parse_fields(msg)?;
+    let names: Vec<&str> = loads.iter().flat_map(|l| l.names.iter().map(String::as_str)).collect();
+    let mut out = Vec::with_capacity(msg.len());
+    let mut has_config = false;
+    for f in &fields {
+        if f.field != 1 || f.wire != 2 {
+            out.extend_from_slice(&msg[f.start..f.end]);
+            continue;
+        }
+        let (k, _) = parse_map_entry(&msg[f.content.0..f.content.1])?;
+        if k == "image.name" {
+            if !names.is_empty() {
+                put_bytes(&mut out, 1, &entry_bytes(&k, &names.join(",")));
+            }
+            continue;
+        }
+        has_config |= k == "containerimage.config.digest";
+        out.extend_from_slice(&msg[f.start..f.end]);
+    }
+    if let (false, Some(d)) = (has_config, config_digest) {
+        put_bytes(&mut out, 1, &entry_bytes("containerimage.config.digest", d));
+    }
+    Some(out)
+}
+
+fn entry_bytes(k: &str, v: &str) -> Vec<u8> {
+    let mut e = Vec::new();
+    put_bytes(&mut e, 1, k.as_bytes());
+    put_bytes(&mut e, 2, v.as_bytes());
+    e
 }
 
 fn varint(msg: &[u8], i: &mut usize) -> Option<u64> {
@@ -642,107 +919,11 @@ fn parse_exporter(msg: &[u8]) -> Option<(String, Vec<(String, String)>)> {
     Some((ty?, attrs))
 }
 
-/// Rewrites a SolveRequest's default docker/image export into a push
-/// to the image mirror. Returns the new message plus the mirror repo
-/// and the tags to restore; `None` passes the request through.
-fn rewrite_solve(msg: &[u8], engine: &Arc<Engine>) -> Option<(Vec<u8>, String, Vec<String>)> {
-    let fields = parse_fields(msg)?;
-    crate::diag::debug!(
-        "solve request fields",
-        fields = format!("{:?}", fields.iter().map(|f| (f.field, f.wire)).collect::<Vec<_>>())
-    );
-    // Deprecated exporter fields (3, 4) are ignored by buildkitd when
-    // `Exporters` (13) is set — which buildx always does — so they are
-    // not a reason to skip the rewrite.
-    let exporters: Vec<&Field> = fields.iter().filter(|f| f.field == 13 && f.wire == 2).collect();
-    if exporters.len() != 1 {
-        crate::diag::debug!("solve rewrite skipped", reason = format!("exporters={}", exporters.len()));
-        return None;
-    }
-    let e = exporters[0];
-    let Some((etype, attrs)) = parse_exporter(&msg[e.content.0..e.content.1]) else {
-        crate::diag::debug!("solve rewrite skipped", reason = "exporter parse failed");
-        return None;
-    };
-    crate::diag::debug!("solve exporter", etype = etype.clone(), attrs = format!("{attrs:?}"));
-    // The docker driver rewrites `image` exports to `moby` (buildx
-    // build/opt.go); dockerd's builtin exporter name means the same
-    // "load into the image store" intent our mirror+retag provides.
-    if etype != "docker" && etype != "image" && etype != "moby" {
-        return None;
-    }
-    if etype == "moby" {
-        crate::diag::debug!("moby exporter attrs", attrs = format!("{attrs:?}"));
-    }
-    let get = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
-    if get("push") == Some("true") {
-        crate::diag::debug!("solve rewrite skipped", reason = "push=true");
-        return None;
-    }
-    let Some(name) = get("name").filter(|n| !n.is_empty()) else {
-        crate::diag::debug!("solve rewrite skipped", reason = "no name attr");
-        return None;
-    };
-    if let Some(k) = unsupported_attr(&attrs) {
-        crate::diag::debug!("solve rewrite skipped", reason = format!("attr {k}"));
-        return None;
-    }
-    let tags: Vec<String> = name.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
-    if tags.is_empty() {
-        return None;
-    }
-    let repo = super::mirror::push_repo()?;
-    let push_ref = super::mirror::push_ref(engine, &repo)?;
-
-    let em = mirror_exporter(&push_ref, &attrs);
-
-    let ei = fields.iter().position(|f| std::ptr::eq(f, e))?;
-    Some((rebuild_solve(msg, &fields, ei, &em)?, repo, tags))
-}
-
-fn mirror_exporter(push_ref: &str, attrs: &[(String, String)]) -> Vec<u8> {
-    let get = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-    let mut em = Vec::new();
-    put_bytes(&mut em, 1, b"image");
-    let mut am = Vec::new();
-    let put_attr = |k: &str, v: &str, am: &mut Vec<u8>| {
-        let mut e = Vec::new();
-        put_bytes(&mut e, 1, k.as_bytes());
-        put_bytes(&mut e, 2, v.as_bytes());
-        put_bytes(am, 2, &e);
-    };
-    put_attr("name", push_ref, &mut am);
-    put_attr("push", "true", &mut am);
-    for k in CARRY_ATTRS {
-        if let Some(v) = get(k) {
-            put_attr(k, v, &mut am);
-        }
-    }
-    em.extend_from_slice(&am);
-    em
-}
-
-/// Rebuilds the message replacing field `ei`'s content with `em`,
-/// preserving every other byte.
-fn rebuild_solve(msg: &[u8], fields: &[Field], ei: usize, em: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(msg.len() + em.len() + 8);
-    for (i, f) in fields.iter().enumerate() {
-        if i == ei {
-            put_key(&mut out, 13, 2);
-            put_varint(&mut out, em.len() as u64);
-            out.extend_from_slice(em);
-        } else {
-            out.extend_from_slice(&msg[f.start..f.end]);
-        }
-    }
-    Some(out)
-}
-
 // --- /grpc -------------------------------------------------------------------
 
-/// A rewritten solve waiting for its trailers: builder stream id →
-/// (mirror repo, tags, engine).
-type Pending = Arc<Mutex<HashMap<u32, (String, Vec<String>, Arc<Engine>)>>>;
+/// Rewritten solves waiting for their trailers: builder stream id → the
+/// mirror pushes to retag.
+type Pending = Arc<Mutex<HashMap<u32, Vec<Load>>>>;
 
 fn grpc(engine: &Arc<Engine>, early: Vec<u8>, sock: UnixStream, backend: UnixStream) -> io::Result<()> {
     let cli_rd_sock = sock.try_clone()?;
@@ -786,8 +967,8 @@ fn grpc(engine: &Arc<Engine>, early: Vec<u8>, sock: UnixStream, backend: UnixStr
     // Anything still pending never saw trailers: drop its mirror
     // records so a retry starts clean.
     let leftovers: Vec<_> = pending.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
-    for (_, (repo, _, e)) in leftovers {
-        super::builder::discard_pushed(&e, &repo);
+    for load in leftovers.into_iter().flat_map(|(_, loads)| loads) {
+        super::builder::discard_pushed(engine, &load.repo);
     }
     r
 }
@@ -830,6 +1011,8 @@ fn relay_c2b_run<R: Read>(
     // Client stream ids whose first gRPC message was already relayed;
     // only that message is eligible for the Solve rewrite.
     let mut seen_first: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Client streams ctrs answered itself → the builder stream it reset.
+    let mut refused: HashMap<u32, u32> = HashMap::new();
     loop {
         if dead.load(Ordering::Relaxed) {
             return Ok(());
@@ -871,12 +1054,15 @@ fn relay_c2b_run<R: Read>(
                 let (block, _) = strip_flags(&f.payload, f.flags);
                 let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
                 let end_headers = f.flags & FL_END_HEADERS != 0;
-                let b = {
-                    let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
-                    s.open_b(f.sid)
+                // A refused stream's header blocks still reach BuildKit:
+                // its HPACK decoder must see every block the client encoded.
+                let b = match refused.get(&f.sid) {
+                    Some(&b) => b,
+                    None => sids.lock().unwrap_or_else(|e| e.into_inner()).open_b(f.sid),
                 };
                 send_head(&be_ep, &be_send, b, f.ftype, &block, end_stream, end_headers)?;
             }
+            F_DATA | F_RST if refused.contains_key(&f.sid) => {}
             F_DATA if f.sid != 0 => {
                 let (data, _) = strip_flags(&f.payload, f.flags);
                 let end = f.flags & FL_END_STREAM != 0;
@@ -900,23 +1086,34 @@ fn relay_c2b_run<R: Read>(
                         let take = (5 + mlen).min(buf.len());
                         let msg = &buf[..take];
                         let rest = &buf[take..];
+                        let plan = if msg.len() >= 5 && msg[0] == 0 {
+                            let mut mirror = || super::mirror::push_repo().and_then(|repo| super::mirror::push_ref(&engine, &repo).map(|r| (repo, r)));
+                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut mirror)
+                        } else {
+                            SolvePlan::Forward
+                        };
+                        seen_first.insert(f.sid);
                         let mut emit: Vec<u8> = Vec::new();
-                        let mut rewrote = None;
-                        if msg.len() >= 5 && msg[0] == 0
-                            && let Some((new_msg, repo, tags)) = rewrite_solve(&msg[5..msg.len().min(5 + mlen)], &engine) {
+                        match plan {
+                            SolvePlan::Forward => emit.extend_from_slice(msg),
+                            SolvePlan::Rewrite { msg: new_msg, loads } => {
                                 emit.push(0);
                                 emit.extend_from_slice(&(new_msg.len() as u32).to_be_bytes());
                                 emit.extend_from_slice(&new_msg);
-                                rewrote = Some((repo, tags));
+                                pending.lock().unwrap_or_else(|e| e.into_inner()).insert(b, loads);
                             }
-                        if rewrote.is_none() {
-                            emit.extend_from_slice(msg);
+                            SolvePlan::Refuse(why) => {
+                                crate::diag::warn!("build refused", error = why.clone());
+                                cli_ep.frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, f.sid, &grpc_error_block(&why))?;
+                                be_ep.frame(F_RST, 0, b, &RST_CANCEL.to_be_bytes())?;
+                                sids.lock().unwrap_or_else(|e| e.into_inner()).close(f.sid, b);
+                                be_send.close(b);
+                                cli_send.close(f.sid);
+                                refused.insert(f.sid, b);
+                                continue;
+                            }
                         }
                         emit.extend_from_slice(rest);
-                        if let Some((repo, tags)) = rewrote {
-                            pending.lock().unwrap_or_else(|e| e.into_inner()).insert(b, (repo, tags, engine.clone()));
-                        }
-                        seen_first.insert(f.sid);
                         send_data(&be_ep, &be_send, b, &emit, ended)?;
                         continue;
                     }
@@ -930,8 +1127,8 @@ fn relay_c2b_run<R: Read>(
                     (b, f.sid)
                 };
                 cbuf.remove(&c);
-                if let Some((repo, _, e)) = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&b) {
-                    super::builder::discard_pushed(&e, &repo);
+                for load in pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&b).into_iter().flatten() {
+                    super::builder::discard_pushed(&engine, &load.repo);
                 }
                 {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
@@ -952,6 +1149,32 @@ fn relay_c2b_run<R: Read>(
     r
 }
 
+/// Tags what a successful rewritten solve pushed to the mirror and
+/// returns its response, with the stored image named in it, as the
+/// gRPC-framed bytes to relay.
+fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
+    let mut config = None;
+    for load in loads {
+        match super::builder::retag_pushed_names(engine, &load.tags, &load.repo) {
+            Ok(images) => config = config.or_else(|| images.first().map(|i| i.config_digest.clone())),
+            Err(err) => crate::diag::warn!("builder retag failed", error = err),
+        }
+    }
+    if buf.len() < 5 || buf[0] != 0 {
+        crate::diag::warn!("solve response not rewritten", len = buf.len(), flag = buf.first().copied().unwrap_or(0));
+        return buf;
+    }
+    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    let Some(msg) = buf.get(5..5 + len) else { return buf };
+    let Some(new) = rewrite_response(msg, loads, config.as_deref()) else {
+        crate::diag::warn!("solve response not rewritten", len = len, config = format!("{config:?}"));
+        return buf;
+    };
+    let mut out = grpc_frame(&new);
+    out.extend_from_slice(&buf[5 + len..]);
+    out
+}
+
 /// Reads builder-conn frames, forwards stream data to the client.
 #[allow(clippy::too_many_arguments)]
 fn relay_b2c<R: Read>(
@@ -962,10 +1185,10 @@ fn relay_b2c<R: Read>(
     be_send: Arc<Win>,
     sids: Arc<Mutex<Sids>>,
     pending: Pending,
-    _engine: Arc<Engine>,
+    engine: Arc<Engine>,
     _dead: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    relay_b2c_run(rd, cli_ep.clone(), be_ep, cli_send, be_send, sids, pending, _engine, _dead)
+    relay_b2c_run(rd, cli_ep.clone(), be_ep, cli_send, be_send, sids, pending, engine, _dead)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -977,9 +1200,11 @@ fn relay_b2c_run<R: Read>(
     be_send: Arc<Win>,
     sids: Arc<Mutex<Sids>>,
     pending: Pending,
-    _engine: Arc<Engine>,
+    engine: Arc<Engine>,
     _dead: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    // Response bytes of rewritten solves, until their message is whole.
+    let mut responses: HashMap<u32, Vec<u8>> = HashMap::new();
     let r = (|| -> io::Result<()> {
     loop {
         let Some(f) = rd.frame()? else { break Ok(()) };
@@ -1017,12 +1242,14 @@ fn relay_b2c_run<R: Read>(
             }
             F_HEADERS | F_CONTINUATION if f.sid != 0 => {
                 let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
-                // Trailers for a rewritten solve: retag now.
-                if f.ftype == F_HEADERS && end_stream
-                    && let Some((repo, tags, e)) = pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid)
-                    && let Err(err) = super::builder::retag_pushed_names(&e, &tags, &repo) {
-                        crate::diag::warn!("builder retag failed", error = err);
+                // A rewritten solve still pending at its trailers sent no
+                // response message: it failed, so nothing it pushed is kept.
+                if f.ftype == F_HEADERS && end_stream {
+                    responses.remove(&f.sid);
+                    for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).into_iter().flatten() {
+                        super::builder::discard_pushed(&engine, &load.repo);
                     }
+                }
                 let c = {
                     let s = sids.lock().unwrap_or_else(|e| e.into_inner());
                     match s.c_of(f.sid) {
@@ -1049,6 +1276,22 @@ fn relay_b2c_run<R: Read>(
                 };
                 let (data, _) = strip_flags(&f.payload, f.flags);
                 let end = f.flags & FL_END_STREAM != 0;
+                let data = if pending.lock().unwrap_or_else(|x| x.into_inner()).contains_key(&f.sid) {
+                    // The success response of a rewritten solve: the
+                    // mirror holds what it pushed, so tag it before buildx
+                    // hears the build is done.
+                    let buf = responses.entry(f.sid).or_default();
+                    buf.extend_from_slice(&data);
+                    let whole = buf.len() >= 5 && buf.len() >= 5 + u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                    if !whole && !end {
+                        continue;
+                    }
+                    let buf = responses.remove(&f.sid).unwrap_or_default();
+                    let loads = pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).unwrap_or_default();
+                    finish_loads(&engine, buf, &loads)
+                } else {
+                    data
+                };
                 send_data(&cli_ep, &cli_send, c, &data, end)?;
                 if end {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
@@ -1067,8 +1310,8 @@ fn relay_b2c_run<R: Read>(
                     s.c_of(b)
                 };
                 if let Some(c) = c {
-                    if let Some((repo, _, e)) = pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&b) {
-                        super::builder::discard_pushed(&e, &repo);
+                    for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&b).into_iter().flatten() {
+                        super::builder::discard_pushed(&engine, &load.repo);
                     }
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
                     s.close(c, b);
@@ -1094,21 +1337,22 @@ fn hpack_lit(out: &mut Vec<u8>, name: &str, value: &str) {
     hpack_str(out, value);
 }
 
+/// A raw (not Huffman-coded) HPACK string: its length as a 7-bit-prefix
+/// integer (RFC 7541 §5.1), then the bytes.
 fn hpack_str(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     if b.len() < 127 {
         out.push(b.len() as u8);
-        out.extend_from_slice(b);
     } else {
         out.push(127);
-        let mut n = b.len();
+        let mut n = b.len() - 127;
         while n >= 128 {
             out.push((n & 0x7f) as u8 | 0x80);
             n >>= 7;
         }
         out.push(n as u8);
-        out.extend_from_slice(b);
     }
+    out.extend_from_slice(b);
 }
 
 /// The `Control.Session` request headers, HPACK-encoded. The session
@@ -1388,54 +1632,209 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
 mod tests {
     use super::*;
 
-    fn attrs(keys: &[&str]) -> Vec<(String, String)> {
-        keys.iter().map(|k| (k.to_string(), "v".to_string())).collect()
+    const MIRROR: &str = "198.19.248.254:47391/token/push/b0";
+
+    fn entry(k: &str, v: &str) -> Vec<u8> {
+        let mut e = Vec::new();
+        put_bytes(&mut e, 1, k.as_bytes());
+        put_bytes(&mut e, 2, v.as_bytes());
+        e
     }
 
-    #[test]
-    fn a_buildx_load_with_prefer_image_digest_is_rewritten() {
-        assert_eq!(unsupported_attr(&attrs(&["name", "prefer-image-digest"])), None);
-        assert_eq!(unsupported_attr(&attrs(&["name", "push", "oci-mediatypes", "compression"])), None);
+    fn exporter(kind: &str, attrs: &[(&str, &str)]) -> Vec<u8> {
+        let mut em = Vec::new();
+        put_bytes(&mut em, 1, kind.as_bytes());
+        for (k, v) in attrs {
+            put_bytes(&mut em, 2, &entry(k, v));
+        }
+        em
     }
 
-    #[test]
-    fn unknown_or_annotation_attrs_still_fail_closed() {
-        assert_eq!(unsupported_attr(&attrs(&["name", "store"])), Some("store"));
-        assert_eq!(unsupported_attr(&attrs(&["name", "annotation.org.x"])), Some("annotation.org.x"));
-    }
-
-    fn exporter(attrs: &[(&str, &str)]) -> (String, Vec<(String, String)>) {
-        let attrs = attrs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect::<Vec<_>>();
-        parse_exporter(&mirror_exporter("mirror.local/push/build:latest", &attrs)).unwrap()
-    }
-
-    #[test]
-    fn default_load_keeps_buildkit_layer_compression() {
-        let (kind, attrs) = exporter(&[("name", "app:latest"), ("rewrite-timestamp", "true"), ("prefer-image-digest", "true")]);
-        assert_eq!(kind, "image");
-        assert_eq!(attrs, vec![
-            ("name".into(), "mirror.local/push/build:latest".into()),
-            ("push".into(), "true".into()),
-            ("rewrite-timestamp".into(), "true".into()),
-        ]);
-    }
-
-    #[test]
-    fn explicit_export_controls_preserve_buildkit_compression_policy() {
-        for controls in [
-            vec![("compression", "gzip"), ("compression-level", "4")],
-            vec![("compression", "uncompressed")],
-            vec![("compression-level", "9")],
-            vec![("force-compression", "false")],
-            vec![("force-compression", "true")],
-            vec![("oci-mediatypes", "false")],
-            vec![("oci-mediatypes", "true")],
-        ] {
-            let (_, attrs) = exporter(&controls);
-            assert_eq!(attrs.len(), controls.len() + 2);
-            for (key, value) in controls {
-                assert_eq!(attrs.iter().filter(|(k, _)| k == key).collect::<Vec<_>>(), vec![&(key.into(), value.into())]);
+    /// A SolveRequest as buildkit's client encodes it: Ref, the first
+    /// exporter again in the deprecated fields, FrontendAttrs, Exporters.
+    fn solve(exporters: &[(&str, &[(&str, &str)])], frontend: &[(&str, &str)]) -> Vec<u8> {
+        let mut m = Vec::new();
+        put_bytes(&mut m, 1, b"ref1");
+        if let Some((kind, attrs)) = exporters.first() {
+            put_bytes(&mut m, 3, kind.as_bytes());
+            for (k, v) in attrs.iter() {
+                put_bytes(&mut m, 4, &entry(k, v));
             }
         }
+        put_bytes(&mut m, 5, b"session1");
+        for (k, v) in frontend {
+            put_bytes(&mut m, 7, &entry(k, v));
+        }
+        for (kind, attrs) in exporters {
+            put_bytes(&mut m, 13, &exporter(kind, attrs));
+        }
+        m
+    }
+
+    fn plan(msg: &[u8]) -> SolvePlan {
+        let mut n = 0;
+        plan_solve(msg, &mut || {
+            n += 1;
+            Some((format!("b{n}"), format!("{MIRROR}{n}")))
+        })
+    }
+
+    type Exporters = Vec<(String, Vec<(String, String)>)>;
+
+    /// The rewritten request's exporters and the fields it kept.
+    fn rewritten(p: SolvePlan) -> (Exporters, Vec<u32>, Vec<Load>) {
+        let SolvePlan::Rewrite { msg, loads } = p else { panic!("not rewritten: {p:?}") };
+        let fields = parse_fields(&msg).unwrap();
+        let exporters = fields.iter().filter(|f| f.field == 13).map(|f| parse_exporter(&msg[f.content.0..f.content.1]).unwrap()).collect();
+        (exporters, fields.iter().map(|f| f.field).collect(), loads)
+    }
+
+    fn attrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn refusal(p: SolvePlan) -> String {
+        match p {
+            SolvePlan::Refuse(why) => why,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tagged_load_goes_to_the_mirror_and_keeps_the_latest_tag() {
+        let (exporters, fields, loads) = rewritten(plan(&solve(&[("moby", &[("name", "docker.io/library/app"), ("prefer-image-digest", "true")])], &[])));
+        assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]))]);
+        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec!["app:latest".into()], names: vec!["docker.io/library/app".into()] }]);
+        assert_eq!(fields, vec![1, 5, 13], "the deprecated exporter fields go; the rest stay");
+    }
+
+    #[test]
+    fn an_untagged_build_loads_without_tags() {
+        let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[])], &[])));
+        assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]))]);
+        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec![], names: vec![] }]);
+    }
+
+    #[test]
+    fn a_push_also_stores_unless_store_is_false() {
+        let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[("name", "localhost:5000/app:v1,ghcr.io/o/app"), ("push", "true")])], &[])));
+        assert_eq!(exporters[0].1, attrs(&[("name", &format!("{MIRROR}1,localhost:5000/app:v1,ghcr.io/o/app")), ("push", "true")]));
+        assert_eq!(loads[0].tags, vec!["localhost:5000/app:v1".to_owned(), "ghcr.io/o/app:latest".to_owned()]);
+
+        let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[("name", "localhost:5000/app:v1"), ("push", "true"), ("store", "false"), ("unpack", "false")])], &[])));
+        assert_eq!(exporters[0].1, attrs(&[("name", "localhost:5000/app:v1"), ("push", "true")]));
+        assert!(loads.is_empty());
+        assert!(refusal(plan(&solve(&[("moby", &[("push", "true")])], &[]))).contains("tag is needed"));
+    }
+
+    #[test]
+    fn other_exporters_keep_their_index_and_bytes() {
+        let local: &[(&str, &str)] = &[];
+        let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[("name", "app")]), ("local", local), ("moby", &[("name", "app2")])], &[])));
+        assert_eq!(exporters.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec!["image", "local", "image"]);
+        assert_eq!(exporters[2].1[0], ("name".into(), format!("{MIRROR}2")));
+        assert_eq!(loads.iter().map(|l| l.tags.clone()).collect::<Vec<_>>(), vec![vec!["app:latest".to_owned()], vec!["app2:latest".to_owned()]]);
+        for forwarded in [
+            solve(&[("docker", &[("name", "app")])], &[]),
+            solve(&[("oci", &[]), ("local", local)], &[("platform", "linux/amd64,linux/arm64")]),
+            solve(&[("image", &[("name", "app"), ("push", "true")])], &[]),
+        ] {
+            assert_eq!(plan(&forwarded), SolvePlan::Forward);
+        }
+    }
+
+    #[test]
+    fn a_deprecated_only_moby_exporter_is_translated() {
+        let mut m = Vec::new();
+        put_bytes(&mut m, 3, b"moby");
+        put_bytes(&mut m, 4, &entry("name", "app"));
+        let (exporters, fields, loads) = rewritten(plan(&m));
+        assert_eq!(fields, vec![13]);
+        assert_eq!(exporters[0].0, "image");
+        assert_eq!(loads[0].tags, vec!["app:latest".to_owned()]);
+    }
+
+    #[test]
+    fn what_the_store_cannot_keep_is_refused_not_flattened() {
+        let tagged: &[(&str, &str)] = &[("name", "app")];
+        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("platform", "linux/amd64,linux/arm64")]))).contains("one platform per image"));
+        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("attest:sbom", ""), ("attest:provenance", "mode=max")]))).contains("sbom and provenance attestation"));
+        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("attest:provenance", "mode=min")]))).contains("attestation"));
+        assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("annotation.org.opencontainers.image.title", "t")])], &[]))).contains("annotation.org.opencontainers.image.title"));
+        assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("name-canonical", "true")])], &[]))).contains("name-canonical"));
+        assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("store", "maybe")])], &[]))).contains("non-bool"));
+        // buildx's own default provenance and a single platform load.
+        rewritten(plan(&solve(&[("moby", tagged)], &[("attest:provenance", DEFAULT_PROVENANCE), ("platform", "linux/arm64")])));
+    }
+
+    #[test]
+    fn a_push_without_a_local_copy_keeps_every_platform_and_annotation() {
+        let (exporters, _, loads) = rewritten(plan(&solve(
+            &[("moby", &[("name", "localhost:5000/app:v1"), ("push", "true"), ("store", "false"), ("annotation.k", "v")])],
+            &[("platform", "linux/amd64,linux/arm64"), ("attest:sbom", "")],
+        )));
+        assert_eq!(exporters[0].1, attrs(&[("name", "localhost:5000/app:v1"), ("push", "true"), ("annotation.k", "v")]));
+        assert!(loads.is_empty());
+    }
+
+    #[test]
+    fn explicit_export_controls_reach_buildkit() {
+        for controls in [
+            vec![("compression", "gzip"), ("compression-level", "4")],
+            vec![("compression", "zstd"), ("force-compression", "true")],
+            vec![("oci-mediatypes", "false")],
+            vec![("rewrite-timestamp", "true")],
+            vec![("registry.insecure", "true")],
+        ] {
+            let mut given = vec![("name", "app")];
+            given.extend(controls.iter().copied());
+            let (exporters, _, _) = rewritten(plan(&solve(&[("moby", &given)], &[])));
+            let mut want = attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]);
+            want.extend(attrs(&controls));
+            assert_eq!(exporters[0].1, want);
+        }
+    }
+
+    fn response(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut m = Vec::new();
+        for (k, v) in entries {
+            put_bytes(&mut m, 1, &entry(k, v));
+        }
+        m
+    }
+
+    fn response_map(msg: &[u8]) -> Vec<(String, String)> {
+        let mut out: Vec<_> = parse_fields(msg).unwrap().iter().map(|f| parse_map_entry(&msg[f.content.0..f.content.1]).unwrap()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_response_names_the_stored_image_not_the_mirror() {
+        let index = format!("sha256:{}", "1".repeat(64));
+        let config = format!("sha256:{}", "2".repeat(64));
+        let given = response(&[("containerimage.digest", &index), ("image.name", &format!("{MIRROR}1,localhost:5000/app:v1"))]);
+        let load = |names: &[&str]| Load { repo: "b1".into(), tags: Vec::new(), names: names.iter().map(|n| n.to_string()).collect() };
+        let got = rewrite_response(&given, &[load(&["localhost:5000/app:v1"])], Some(&config)).unwrap();
+        assert_eq!(response_map(&got), attrs(&[("containerimage.config.digest", &config), ("containerimage.digest", &index), ("image.name", "localhost:5000/app:v1")]));
+        // Untagged: moby reports no name; a config digest BuildKit gave stays.
+        let given = response(&[("containerimage.config.digest", &config), ("image.name", &format!("{MIRROR}1"))]);
+        let got = rewrite_response(&given, &[load(&[])], Some(&index)).unwrap();
+        assert_eq!(response_map(&got), attrs(&[("containerimage.config.digest", &config)]));
+    }
+
+    #[test]
+    fn a_refusal_is_a_grpc_status_buildx_can_read() {
+        let why = "100% \"no\"\n".repeat(20);
+        let block = grpc_error_block(&why);
+        assert_eq!(block[0], 0x88);
+        let encoded = grpc_message(&why);
+        assert!(encoded.starts_with("100%25 \"no\"%0A100%25"));
+        let mut want = vec![0x00, 12];
+        want.extend_from_slice(b"grpc-message");
+        want.push(127);
+        want.extend_from_slice(&[((encoded.len() - 127) & 0x7f) as u8 | 0x80, ((encoded.len() - 127) >> 7) as u8]);
+        want.extend_from_slice(encoded.as_bytes());
+        assert!(block.ends_with(&want), "RFC 7541 §5.1 length prefix for a {}-byte value", encoded.len());
     }
 }

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Artifact readers for tests/compat-buildx.sh.
+
+Subcommands print one value and exit 0 when they could read it:
+
+  free-port                      a free 127.0.0.1 TCP port
+  wait-registry HOST:PORT        until /v2/ answers (30 s)
+  registry HOST:PORT REPO REF FIELD
+                                 the pushed manifest, read as a client would;
+                                 FIELD is label, platforms, attestations or
+                                 annotation:KEY; prints "missing (...)" when
+                                 the registry has no such manifest
+  oci-label FILE                 the compat.case label of an OCI layout tar
+  archive-tags FILE              RepoTags of a docker archive's manifest.json
+
+Invoked as docker-credential-* it is a file-backed credential helper that
+keeps credentials in $DOCKER_CONFIG/creds.json.
+"""
+
+import json
+import os
+import socket
+import sys
+import tarfile
+import time
+import urllib.request
+
+LABEL = "compat.case"
+ATTESTATION = "attestation-manifest"
+ACCEPT = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+
+
+def is_attestation(descriptor: dict) -> bool:
+    return descriptor.get("annotations", {}).get("vnd.docker.reference.type") == ATTESTATION
+
+
+def credential(command: str) -> int:
+    path = os.path.join(os.environ["DOCKER_CONFIG"], "creds.json")
+    body = sys.stdin.read().strip()
+    try:
+        with open(path, encoding="utf-8") as f:
+            store = json.load(f)
+    except (OSError, ValueError):
+        store = {}
+    if command == "get":
+        if body not in store:
+            print("credentials not found in native keychain")
+            return 1
+        print(json.dumps({"ServerURL": body, **store[body]}))
+        return 0
+    if command == "list":
+        print(json.dumps({k: v["Username"] for k, v in store.items()}))
+        return 0
+    if command == "store":
+        p = json.loads(body)
+        store[p["ServerURL"]] = {"Username": p["Username"], "Secret": p["Secret"]}
+    elif command == "erase":
+        store.pop(body, None)
+    else:
+        print(f"unknown credential command {command}", file=sys.stderr)
+        return 2
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(store, f)
+    return 0
+
+
+def free_port() -> None:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        print(s.getsockname()[1])
+
+
+def wait_registry(reg: str) -> int:
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with urllib.request.urlopen(f"http://{reg}/v2/", timeout=5):
+                return 0
+        except OSError:
+            if time.monotonic() > deadline:
+                print(f"registry {reg} did not answer", file=sys.stderr)
+                return 1
+            time.sleep(0.5)
+
+
+def registry(reg: str, repo: str, ref: str, field: str) -> None:
+    def get(path: str) -> dict:
+        req = urllib.request.Request(f"http://{reg}/v2/{repo}/{path}", headers={"Accept": ACCEPT})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+
+    try:
+        root = get(f"manifests/{ref}")
+    except OSError as e:
+        print(f"missing ({e})")
+        return
+    entries = root.get("manifests")
+    images = [m for m in entries or [] if not is_attestation(m)]
+    if field == "platforms":
+        if entries is None:
+            print("single")
+        else:
+            print(",".join(sorted(f'{m["platform"]["os"]}/{m["platform"]["architecture"]}' for m in images)))
+    elif field == "attestations":
+        print(len(entries or []) - len(images))
+    elif field.startswith("annotation:"):
+        key = field.split(":", 1)[1]
+        found = root.get("annotations", {}).get(key)
+        for m in images:
+            found = found or get(f"manifests/{m['digest']}").get("annotations", {}).get(key)
+        print(found or "none")
+    elif field == "label":
+        manifest = get(f"manifests/{images[0]['digest']}") if entries is not None else root
+        config = get(f"blobs/{manifest['config']['digest']}")
+        print(config.get("config", {}).get("Labels", {}).get(LABEL, "none"))
+    else:
+        raise SystemExit(f"unknown registry field {field}")
+
+
+def oci_label(path: str) -> None:
+    with tarfile.open(path) as t:
+        def blob(digest: str) -> dict:
+            return json.load(t.extractfile("blobs/sha256/" + digest.split(":", 1)[1]))
+
+        index = json.load(t.extractfile("index.json"))
+        m = blob(index["manifests"][0]["digest"])
+        while "manifests" in m:
+            m = blob([x for x in m["manifests"] if not is_attestation(x)][0]["digest"])
+        print(blob(m["config"]["digest"]).get("config", {}).get("Labels", {}).get(LABEL, "none"))
+
+
+def archive_tags(path: str) -> None:
+    with tarfile.open(path) as t:
+        manifest = json.load(t.extractfile("manifest.json"))
+    print(",".join(tag for m in manifest for tag in m.get("RepoTags") or []))
+
+
+def main(argv: list[str]) -> int:
+    if os.path.basename(argv[0]).startswith("docker-credential-"):
+        return credential(argv[1])
+    command, args = argv[1], argv[2:]
+    if command == "free-port":
+        free_port()
+    elif command == "wait-registry":
+        return wait_registry(*args)
+    elif command == "registry":
+        registry(*args)
+    elif command == "oci-label":
+        oci_label(*args)
+    elif command == "archive-tags":
+        archive_tags(*args)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

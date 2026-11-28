@@ -223,19 +223,35 @@ pub fn push_ref(engine: &Engine, repo: &str) -> Option<String> {
     Some(format!("{}:{}/{}/push/{}", host_addr(engine), port()?, token(), repo))
 }
 
-/// Forgets everything pushes to `repo` recorded; returns the image
-/// names that were selected (to tag) and the ones that were not (to
-/// remove).
-pub fn take_pushed(repo: &str) -> (Vec<String>, Vec<String>) {
+/// What a build's pushes to one mirror repo left: the image records to
+/// keep, each with the manifest it was pushed as, the digest of the root
+/// the tag named (an index, or that manifest), and the records of
+/// platforms or attestations not selected, to remove.
+pub struct Pushed {
+    pub keep: Vec<(String, String)>,
+    pub root: Option<String>,
+    pub drop: Vec<String>,
+}
+
+/// Forgets everything pushes to `repo` recorded.
+pub fn take_pushed(repo: &str) -> Pushed {
     let names = push_images().lock().unwrap_or_else(|e| e.into_inner()).remove(repo).unwrap_or_default();
-    let pick = index_picks().lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("{repo}:latest"));
-    crate::diag::debug!("take_pushed", repo = repo, names = format!("{names:?}"), pick = format!("{pick:?}"));
+    let tag = format!("{repo}:latest");
+    let pick = index_picks().lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
+    let root = refs().lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
+    repo_manifests().lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
+    crate::diag::debug!("take_pushed", repo = repo, names = format!("{names:?}"), pick = format!("{pick:?}"), root = format!("{root:?}"));
     let mut manifests = image_manifests().lock().unwrap_or_else(|e| e.into_inner());
-    let (keep, drop): (Vec<String>, Vec<String>) = names.into_iter().partition(|n| pick.is_none() || manifests.get(n) == pick.as_ref());
-    for n in &drop {
-        manifests.remove(n);
+    let mut pushed = Pushed { keep: Vec::new(), root, drop: Vec::new() };
+    for n in names {
+        let manifest = manifests.remove(&n).unwrap_or_default();
+        if pick.is_none() || pick.as_ref() == Some(&manifest) {
+            pushed.keep.push((n, manifest));
+        } else {
+            pushed.drop.push(n);
+        }
     }
-    (keep, drop)
+    pushed
 }
 
 /// Where a build reaches this computer: the address `--add-host
