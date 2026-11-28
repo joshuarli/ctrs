@@ -89,6 +89,8 @@ When the engine runs as root its data root resolves against root's home
 (`/root/.local/share/ctrs`); set `CTRS_DATA_DIR`/`CTRS_SOCKET` explicitly
 to keep the state where you want it.
 
+To run it as an OpenRC service instead, see [openrc.md](openrc.md).
+
 The native Linux path is not yet runtime-qualified (N-1); treat it as a
 compile-tested preview. macOS is the qualified platform.
 

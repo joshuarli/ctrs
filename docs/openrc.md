@@ -1,0 +1,33 @@
+# Optional OpenRC service on a Linux host
+
+On Linux the agent runs as root on the host kernel, so the engine runs as
+root and hands the socket to a group. `examples/openrc/ctrs` is an OpenRC
+service for Alpine and other OpenRC hosts. It runs `ctrs daemon` with:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `CTRS_BIN` | `/usr/local/libexec/ctrs/ctrs` | the daemon binary; `ctrs-init` must sit beside it |
+| `CTRS_DATA_DIR` | `/var/lib/ctrs/engine` | the daemon's image store and records |
+| `CTRS_SOCKET` | `/run/ctrs/docker.sock` | the API socket |
+| `CTRS_SOCKET_GROUP` | `ctrs` | group given read and write access to the socket |
+
+Override any of them in `/etc/conf.d/ctrs`. The agent keeps layers,
+containers and volumes under `/var/lib/ctrs` whatever `CTRS_DATA_DIR` is,
+and sets that directory's mode itself; the default keeps the daemon's tree
+in its own subdirectory so the two do not share one.
+
+```sh
+cargo build --release -p ctrs -p ctrs-init       # on a musl host; elsewhere cargo xtask linux
+doas install -d -m 755 /usr/local/libexec/ctrs
+doas install -m 755 target/release/ctrs target/release/ctrs-init /usr/local/libexec/ctrs/
+doas addgroup -S ctrs && doas addgroup "$USER" ctrs   # log in again for the group
+doas install -m 755 examples/openrc/ctrs /etc/init.d/ctrs
+doas rc-update add ctrs default
+doas rc-service ctrs start
+export DOCKER_HOST=unix:///run/ctrs/docker.sock
+docker run --rm alpine echo hello
+```
+
+Stopping the service sends SIGTERM, the same clean shutdown as for a
+foreground daemon, and escalates to SIGKILL after 30 seconds. The daemon
+log goes to `/var/log/ctrs.log`.

@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+
+description="ctrs container engine (Docker Engine API on a local Unix socket)"
+
+: "${CTRS_BIN:=/usr/local/libexec/ctrs/ctrs}"
+: "${CTRS_DATA_DIR:=/var/lib/ctrs/engine}"
+: "${CTRS_SOCKET:=/run/ctrs/docker.sock}"
+: "${CTRS_SOCKET_GROUP:=ctrs}"
+
+command="$CTRS_BIN"
+command_args="daemon"
+command_background=yes
+pidfile="/run/ctrs/openrc.pid"
+output_log="/var/log/ctrs.log"
+error_log="/var/log/ctrs.log"
+retry="TERM/30/KILL/5"
+
+depend() {
+	need cgroups localmount net
+	after firewall
+}
+
+start_pre() {
+	export CTRS_DATA_DIR CTRS_SOCKET CTRS_SOCKET_GROUP
+	checkpath --directory --mode 0755 /run/ctrs
+}
+
+# The agent moves the daemon into a ctrs-host leaf of the service cgroup and
+# puts containers under ctrs beside it; OpenRC removes only the service
+# cgroup itself, which fails while those empty children remain.
+stop_post() {
+	local cg="/sys/fs/cgroup/openrc.${RC_SVCNAME}"
+	rmdir "$cg/ctrs-host" "$cg/ctrs" 2>/dev/null || true
+}

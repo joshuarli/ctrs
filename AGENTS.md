@@ -76,6 +76,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 | Guest firewall (nftables) semantics and fixtures | `docs/firewall.md` |
 | Threat model, seccomp differential, failure harness | `docs/security.md` |
 | Optional launchd user service | `docs/launchd.md` |
+| Optional OpenRC service (Linux host) | `docs/openrc.md` |
 | Install, uninstall | `docs/install.md` |
 | Third-party SBOM (default build + feature-gated) | `docs/third-party.md` |
 | Dated slice decisions (append-only) | `docs/decisions.md` |
