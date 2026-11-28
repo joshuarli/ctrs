@@ -1570,7 +1570,7 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -
         let _ = engine.store.remove_image(name);
     }
     let mut out = Vec::new();
-    for (name, manifest) in pushed.keep {
+    for super::mirror::PushedImage { name, manifest } in pushed.keep {
         let Some(image) = engine.store.find(&name).map_err(|e| e.to_string())? else { continue };
         let tags: Vec<String> = if tags.is_empty() { vec![image.config_digest.clone()] } else { tags.to_vec() };
         for tag in tags {
@@ -1596,7 +1596,7 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -
 /// be reused cleanly.
 pub(crate) fn discard_pushed(engine: &Engine, repo: &str) {
     let pushed = super::mirror::take_pushed(repo);
-    for name in pushed.keep.into_iter().map(|(n, _)| n).chain(pushed.drop) {
+    for name in pushed.keep.into_iter().map(|k| k.name).chain(pushed.drop) {
         let _ = engine.store.remove_image(&name);
     }
 }

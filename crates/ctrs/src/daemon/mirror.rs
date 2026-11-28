@@ -224,13 +224,37 @@ pub fn push_ref(engine: &Engine, repo: &str) -> Option<String> {
 }
 
 /// What a build's pushes to one mirror repo left: the image records to
-/// keep, each with the manifest it was pushed as, the digest of the root
-/// the tag named (an index, or that manifest), and the records of
-/// platforms or attestations not selected, to remove.
+/// keep, the digest of the root the tag named (an index, or the kept
+/// image's manifest), and the records of platforms or attestations not
+/// selected, to remove.
+#[derive(Debug)]
 pub struct Pushed {
-    pub keep: Vec<(String, String)>,
+    pub keep: Vec<PushedImage>,
     pub root: Option<String>,
     pub drop: Vec<String>,
+}
+
+/// An image record a push made, and the manifest it was pushed as.
+#[derive(Debug)]
+pub struct PushedImage {
+    pub name: String,
+    pub manifest: String,
+}
+
+/// Where one build's image push goes: the mirror repo and the full
+/// reference BuildKit pushes to.
+#[derive(Debug)]
+pub struct PushTarget {
+    pub repo: String,
+    pub push_ref: String,
+}
+
+/// A fresh push target for one stored export; `None` when the mirror
+/// isn't listening.
+pub fn push_target(engine: &Engine) -> Option<PushTarget> {
+    let repo = push_repo()?;
+    let push_ref = push_ref(engine, &repo)?;
+    Some(PushTarget { repo, push_ref })
 }
 
 /// Forgets everything pushes to `repo` recorded.
@@ -246,7 +270,7 @@ pub fn take_pushed(repo: &str) -> Pushed {
     for n in names {
         let manifest = manifests.remove(&n).unwrap_or_default();
         if pick.is_none() || pick.as_ref() == Some(&manifest) {
-            pushed.keep.push((n, manifest));
+            pushed.keep.push(PushedImage { name: n, manifest });
         } else {
             pushed.drop.push(n);
         }

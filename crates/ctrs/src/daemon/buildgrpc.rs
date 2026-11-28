@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::engine::Engine;
 use super::http::{self, DynBufRead};
+use super::mirror::PushTarget;
 
 /// buildkitd's TCP listener inside the managed builder container.
 pub const BUILDKIT_TCP_PORT: u16 = 1234;
@@ -639,7 +640,7 @@ fn exporter_message(attrs: &[(String, String)]) -> Vec<u8> {
 /// The standalone-BuildKit `image` exporter for one `moby` export:
 /// pushes to the mirror (`store`) and to the user's names (`push`) in one
 /// exporter, so the store and the registry get the same manifest.
-fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<(String, String)>) -> Result<(Vec<u8>, Option<Load>), String> {
+fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Result<(Vec<u8>, Option<Load>), String> {
     let mut targets = Vec::new();
     let mut load = None;
     if m.store {
@@ -647,9 +648,9 @@ fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<(String, St
             return Err(format!("ctrs's image store keeps no manifest annotations, so {} cannot load into it: {PUSH_WITHOUT_STORE}", m.annotations.join(", ")));
         }
         let tags = m.names.iter().map(|n| local_tag(n)).collect::<Result<Vec<_>, _>>()?;
-        let (repo, push_ref) = mirror().ok_or("ctrs's image mirror is not listening, so the build cannot load into its image store; the daemon log says why")?;
-        targets.push(push_ref);
-        load = Some(Load { repo, tags, names: m.names.clone() });
+        let target = mirror().ok_or("ctrs's image mirror is not listening, so the build cannot load into its image store; the daemon log says why")?;
+        targets.push(target.push_ref);
+        load = Some(Load { repo: target.repo, tags, names: m.names.clone() });
     }
     if m.push {
         if m.names.is_empty() {
@@ -669,9 +670,9 @@ fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<(String, St
 /// Plans a SolveRequest: every `moby` exporter becomes an `image` export
 /// in the same position (BuildKit names an exporter's session targets by
 /// its index), and the deprecated single-exporter fields go, as BuildKit
-/// ignores them once `Exporters` is set. `mirror` hands out one mirror
-/// repo and its push reference per stored export.
-fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<(String, String)>) -> SolvePlan {
+/// ignores them once `Exporters` is set. `mirror` hands out one push
+/// target per stored export.
+fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> SolvePlan {
     let Some(fields) = parse_fields(msg) else { return SolvePlan::Forward };
     let mut exporters = Vec::new();
     for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.field == 13 && f.wire == 2) {
@@ -1087,8 +1088,7 @@ fn relay_c2b_run<R: Read>(
                         let msg = &buf[..take];
                         let rest = &buf[take..];
                         let plan = if msg.len() >= 5 && msg[0] == 0 {
-                            let mut mirror = || super::mirror::push_repo().and_then(|repo| super::mirror::push_ref(&engine, &repo).map(|r| (repo, r)));
-                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut mirror)
+                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut || super::mirror::push_target(&engine))
                         } else {
                             SolvePlan::Forward
                         };
@@ -1675,7 +1675,7 @@ mod tests {
         let mut n = 0;
         plan_solve(msg, &mut || {
             n += 1;
-            Some((format!("b{n}"), format!("{MIRROR}{n}")))
+            Some(PushTarget { repo: format!("b{n}"), push_ref: format!("{MIRROR}{n}") })
         })
     }
 
