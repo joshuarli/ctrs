@@ -183,9 +183,36 @@ pub struct Spec {
     /// `--privileged`.
     #[serde(default)]
     pub privileged: bool,
-    /// `--memory`, `--cpus`, `--cpu-shares`, `--pids-limit`; `docker update` changes them.
+    /// cgroup limits; `docker update` changes them.
     #[serde(default)]
     pub limits: Limits,
+    /// `--oom-score-adj`.
+    #[serde(default)]
+    pub oom_score_adj: i32,
+    /// `--blkio-weight-device`, `--device-read-bps` and the other
+    /// per-device limits, as `HostConfig` gives them.
+    #[serde(default)]
+    pub device_io: Vec<DeviceIo>,
+    /// `--cgroup-parent`: the container's cgroup is `<parent>/<id>` from the
+    /// root of the engine host's cgroup tree; empty for ctrs's own.
+    #[serde(default)]
+    pub cgroup_parent: String,
+    /// `--pid`: empty (its own), `host`, or `container:<full id>`.
+    #[serde(default)]
+    pub pid_mode: String,
+    /// `--ipc`: `private`, `shareable`, `none`, `host` or `container:<full id>`;
+    /// empty (records from before it) is `private`.
+    #[serde(default)]
+    pub ipc_mode: String,
+    /// `--uts`: empty or `host`.
+    #[serde(default)]
+    pub uts_mode: String,
+    /// `--cgroupns`: `private` or `host`; empty (records from before it) is `private`.
+    #[serde(default)]
+    pub cgroupns_mode: String,
+    /// `--userns`, as given; ctrs has no user namespace to remap into.
+    #[serde(default)]
+    pub userns_mode: String,
     /// `--cap-add` / `--cap-drop` applied to Docker's default set, one bit
     /// per capability; 0 means the default set.
     #[serde(default)]
@@ -265,26 +292,94 @@ pub struct Link {
 }
 
 /// cgroup limits as saved with a container; see [`ctrs_proto::Limits`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Fields that came after the first ones keep Docker's own form, so
+/// inspect shows them as given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub memory_max: u64,
+    /// `--cpu-quota` and `--cpu-period` (0: 100 ms), or what `--cpus` made
+    /// them in records from before `nano_cpus`.
     pub cpu_quota: u64,
     pub cpu_period: u32,
     pub cpu_weight: u32,
     pub pids_max: u32,
     #[serde(default)]
     pub shm_size: u64,
+    /// `--cpus`, in billionths of a CPU: so much time of every 100 ms.
+    #[serde(default)]
+    pub nano_cpus: u64,
+    /// `--cpu-shares`, which `cpu_weight` was converted from.
+    #[serde(default)]
+    pub cpu_shares: u64,
+    #[serde(default)]
+    pub cpuset_cpus: String,
+    #[serde(default)]
+    pub cpuset_mems: String,
+    #[serde(default)]
+    pub memory_reservation: u64,
+    /// Docker's `MemorySwap`: memory plus swap, -1 for no swap limit, 0
+    /// for twice the memory limit.
+    #[serde(default)]
+    pub memory_swap: i64,
+    #[serde(default)]
+    pub blkio_weight: u16,
 }
 
 impl Limits {
     pub fn wire(&self) -> ctrs_proto::Limits {
+        let set = |list: &str| ctrs_proto::CpuSet::parse(list).unwrap_or_default();
+        let swap = match (self.memory_max, self.memory_swap) {
+            (_, -1) => ctrs_proto::Swap::Unlimited,
+            (0, _) => ctrs_proto::Swap::Unset,
+            (m, 0) => ctrs_proto::Swap::Bytes(m),
+            (m, total) => ctrs_proto::Swap::Bytes((total as u64).saturating_sub(m)),
+        };
+        let (cpu_quota, cpu_period) = match self.nano_cpus {
+            0 => (self.cpu_quota, self.cpu_period),
+            n => (n * 100_000 / 1_000_000_000, 100_000),
+        };
         ctrs_proto::Limits {
             memory_max: self.memory_max,
-            cpu_quota: self.cpu_quota,
-            cpu_period: self.cpu_period,
+            cpu_quota,
+            cpu_period,
             cpu_weight: self.cpu_weight,
             pids_max: self.pids_max,
             shm_size: self.shm_size,
+            cpuset_cpus: set(&self.cpuset_cpus),
+            cpuset_mems: set(&self.cpuset_mems),
+            memory_low: self.memory_reservation,
+            swap,
+            blkio_weight: self.blkio_weight,
+        }
+    }
+}
+
+/// One `HostConfig` per-device block IO setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIo {
+    /// The `HostConfig` field: `BlkioWeightDevice`, `BlkioDeviceReadBps`,
+    /// `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps` or `BlkioDeviceWriteIOps`.
+    pub field: String,
+    /// The device in the guest (or on a Linux host).
+    pub path: String,
+    /// The weight, or the rate in bytes or operations a second.
+    pub value: u64,
+}
+
+impl DeviceIo {
+    /// The guest's `opts` line.
+    fn line(&self) -> String {
+        match self.field.as_str() {
+            "BlkioWeightDevice" => format!("ioweight\t{}\t{}", self.path, self.value),
+            field => {
+                let key = match field {
+                    "BlkioDeviceReadBps" => "rbps",
+                    "BlkioDeviceWriteBps" => "wbps",
+                    "BlkioDeviceReadIOps" => "riops",
+                    _ => "wiops",
+                };
+                format!("iomax\t{}\t{key}\t{}", self.path, self.value)
+            }
         }
     }
 }
@@ -293,7 +388,41 @@ impl Spec {
     /// The guest's `opts` lines for a start or an exec. `net_host`: it runs
     /// in the VM's (or host's) network namespace.
     pub fn guest_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
-        super::hostopts::guest_lines(&self.host_opts, net_host).map_err(Error::BadRequest)
+        let mut lines = super::hostopts::guest_lines(&self.host_opts, net_host).map_err(Error::BadRequest)?;
+        if self.oom_score_adj != 0 {
+            lines.push(format!("oom_score_adj\t{}", self.oom_score_adj));
+        }
+        lines.extend(self.device_io.iter().map(DeviceIo::line));
+        if !self.cgroup_parent.is_empty() {
+            lines.push(format!("cgroup_parent\t{}", self.cgroup_parent));
+        }
+        lines.extend(self.namespace_lines());
+        Ok(lines)
+    }
+
+    /// The guest's `ns` lines: every namespace that is not the container's own.
+    fn namespace_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match self.pid_mode.as_str() {
+            "host" => lines.push("ns\tpid\thost".to_owned()),
+            m => lines.extend(m.strip_prefix("container:").map(|id| format!("ns\tpid\tcontainer\t{id}"))),
+        }
+        match self.ipc_mode.as_str() {
+            m @ ("shareable" | "none" | "host") => lines.push(format!("ns\tipc\t{m}")),
+            m => lines.extend(m.strip_prefix("container:").map(|id| format!("ns\tipc\tcontainer\t{id}"))),
+        }
+        if self.uts_mode == "host" {
+            lines.push("ns\tuts\thost".to_owned());
+        }
+        if self.cgroupns_mode == "host" {
+            lines.push("ns\tcgroup\thost".to_owned());
+        }
+        lines
+    }
+
+    /// Containers whose namespaces this one joins, which must run first.
+    pub fn joins(&self) -> impl Iterator<Item = &str> {
+        [&self.network_mode, &self.pid_mode, &self.ipc_mode].into_iter().filter_map(|m| m.strip_prefix("container:"))
     }
 
     /// Whether `--sysctl net.ipv6.conf.{all,default,<ifname>}.disable_ipv6=1`
@@ -1010,7 +1139,7 @@ impl Engine {
             }
             // Containers that join another's network or link to others start
             // after those, as Docker orders them.
-            restart.sort_by_key(|id| st.containers.get(id).is_some_and(|c| c.spec.network_mode.starts_with("container:") || !c.spec.links.is_empty()));
+            restart.sort_by_key(|id| st.containers.get(id).is_some_and(|c| c.spec.joins().next().is_some() || !c.spec.links.is_empty()));
             drop(st);
             // Boot now only when containers restart; otherwise the engine
             // starts asleep (Ready · Sleeping) and the first request boots
@@ -2513,21 +2642,21 @@ impl Engine {
     }
 
     /// `docker update`: new limits now, and at every later start.
+    /// A change the running container refuses changes nothing, as with Docker.
     pub fn update(&self, key: &str, limits: Limits, restart: Option<RestartPolicy>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let running = {
+        if self.is_running(&id) {
+            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Io(io::Error::other(format!("Cannot update container {id}: {e}"))))?;
+        }
+        {
             let mut st = self.lock();
             let c = st.containers.get_mut(&id).expect("resolved");
             c.spec.limits = limits;
             if let Some(r) = restart {
                 c.spec.restart = r;
             }
-            c.status == Status::Running
-        };
-        self.save();
-        if running {
-            self.vm()?.update(&id, limits.wire())?;
         }
+        self.save();
         self.emit_container("update", &id, &[]);
         Ok(())
     }

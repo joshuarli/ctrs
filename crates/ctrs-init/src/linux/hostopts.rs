@@ -1,8 +1,8 @@
 //! HostConfig settings applied when a container starts, from the `opts`
 //! lines of `Run` and `Exec`: resource limits (`--ulimit`), sysctls,
-//! devices and device rules, and supplementary groups (`--group-add`). The
-//! daemon has checked them already; this side refuses anything malformed
-//! rather than trusting it.
+//! devices and device rules, supplementary groups (`--group-add`), the OOM
+//! score and per-device block IO limits. The daemon has checked them
+//! already; this side refuses anything malformed rather than trusting it.
 
 use std::ffi::CString;
 use std::fs;
@@ -53,6 +53,73 @@ pub struct Node {
     pub gid: u32,
 }
 
+/// One `io.max` key for a block device (`--device-read-bps` and the like).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoMaxKey {
+    Rbps,
+    Wbps,
+    Riops,
+    Wiops,
+}
+
+impl IoMaxKey {
+    fn parse(s: &str) -> Option<IoMaxKey> {
+        Some(match s {
+            "rbps" => IoMaxKey::Rbps,
+            "wbps" => IoMaxKey::Wbps,
+            "riops" => IoMaxKey::Riops,
+            "wiops" => IoMaxKey::Wiops,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            IoMaxKey::Rbps => "rbps",
+            IoMaxKey::Wbps => "wbps",
+            IoMaxKey::Riops => "riops",
+            IoMaxKey::Wiops => "wiops",
+        }
+    }
+}
+
+/// A limit or weight for one block device, named by its path in the guest.
+#[derive(Debug)]
+pub struct DeviceIo {
+    pub path: String,
+    pub limit: DeviceIoLimit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceIoLimit {
+    Max(IoMaxKey, u64),
+    /// `--blkio-weight-device`: BFQ's per-device weight, 10–1000.
+    Weight(u16),
+}
+
+/// A PID namespace: the container's own, the engine host's, or another
+/// running container's (`--pid container:<id>`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PidMode {
+    #[default]
+    Private,
+    Host,
+    Join(String),
+}
+
+/// `--ipc`: an own namespace that others may join (`shareable`) or not
+/// (`private`), none at all for /dev/shm (`none`), the engine host's, or
+/// another container's.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum IpcMode {
+    #[default]
+    Private,
+    Shareable,
+    None,
+    Host,
+    Join(String),
+}
+
 #[derive(Debug, Default)]
 pub struct HostOpts {
     /// (RLIMIT_* resource, soft, hard); u64::MAX is unlimited.
@@ -62,6 +129,22 @@ pub struct HostOpts {
     pub rules: Vec<Rule>,
     /// `--group-add`: names (looked up in the container's /etc/group) or ids.
     pub groups: Vec<String>,
+    /// `--oom-score-adj`, -1000–1000; execs get it too.
+    pub oom_score_adj: Option<i32>,
+    pub device_io: Vec<DeviceIo>,
+    /// `--cgroup-parent`, relative to the root of the cgroup tree.
+    pub cgroup_parent: Option<String>,
+    pub pid: PidMode,
+    pub ipc: IpcMode,
+    /// `--uts host`: the engine host's hostname, which the container may not change for it.
+    pub uts_host: bool,
+    /// `--cgroupns host`: the whole cgroup tree in view.
+    pub cgroupns_host: bool,
+}
+
+/// A container id as the daemon names one: never a path.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn bad(line: &str) -> io::Error {
@@ -110,6 +193,36 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             }
             ["devrule", kind, major, minor, perms] => o.rules.push(devices::parse_rule(kind, major, minor, perms).ok_or_else(|| bad(line))?),
             ["group", g] if !g.is_empty() => o.groups.push((*g).to_owned()),
+            ["oom_score_adj", n] => {
+                let n: i32 = n.parse().map_err(|_| bad(line))?;
+                if !(-1000..=1000).contains(&n) {
+                    return Err(bad(line));
+                }
+                o.oom_score_adj = Some(n);
+            }
+            ["iomax", path, key, value] if path.starts_with('/') => {
+                let key = IoMaxKey::parse(key).ok_or_else(|| bad(line))?;
+                let value = value.parse().map_err(|_| bad(line))?;
+                o.device_io.push(DeviceIo { path: (*path).to_owned(), limit: DeviceIoLimit::Max(key, value) });
+            }
+            ["ioweight", path, weight] if path.starts_with('/') => {
+                let weight: u16 = weight.parse().map_err(|_| bad(line))?;
+                if !(10..=1000).contains(&weight) {
+                    return Err(bad(line));
+                }
+                o.device_io.push(DeviceIo { path: (*path).to_owned(), limit: DeviceIoLimit::Weight(weight) });
+            }
+            ["ns", "pid", "host"] => o.pid = PidMode::Host,
+            ["ns", "pid", "container", id] if valid_id(id) => o.pid = PidMode::Join((*id).to_owned()),
+            ["ns", "ipc", "shareable"] => o.ipc = IpcMode::Shareable,
+            ["ns", "ipc", "none"] => o.ipc = IpcMode::None,
+            ["ns", "ipc", "host"] => o.ipc = IpcMode::Host,
+            ["ns", "ipc", "container", id] if valid_id(id) => o.ipc = IpcMode::Join((*id).to_owned()),
+            ["ns", "uts", "host"] => o.uts_host = true,
+            ["ns", "cgroup", "host"] => o.cgroupns_host = true,
+            ["cgroup_parent", parent] if !parent.is_empty() && !parent.starts_with('/') && !parent.split('/').any(|c| c.is_empty() || c == "." || c == "..") => {
+                o.cgroup_parent = Some((*parent).to_owned());
+            }
             _ => return Err(bad(line)),
         }
     }
@@ -234,6 +347,29 @@ pub fn apply_sysctls(pid: libc::pid_t, sysctls: &[Sysctl]) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes `--device-read-bps` and the other per-device limits into the
+/// container's cgroup, as runc does: `io.max` lines by major:minor, and
+/// device weights only where BFQ keeps them (without it runc drops them).
+pub fn apply_device_io(cgroup: &Path, io: &[DeviceIo]) -> io::Result<()> {
+    let bfq = cgroup.join("io.bfq.weight").exists();
+    for d in io {
+        let meta = fs::metadata(&d.path).map_err(|e| io::Error::new(e.kind(), format!("stat {}: {}", d.path, errno_text(&e))))?;
+        let (major, minor) = (libc::major(meta.rdev()), libc::minor(meta.rdev()));
+        let (file, line) = match d.limit {
+            DeviceIoLimit::Max(key, value) => ("io.max", format!("{major}:{minor} {}={value}", key.name())),
+            DeviceIoLimit::Weight(_) if !bfq => continue,
+            DeviceIoLimit::Weight(w) => ("io.bfq.weight", format!("{major}:{minor} {w}")),
+        };
+        fs::write(cgroup.join(file), line).map_err(|e| io::Error::new(e.kind(), format!("{file}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Sets the process's OOM score adjustment, while it may still lower it.
+pub fn set_oom_score_adj(adj: i32) -> io::Result<()> {
+    fs::write("/proc/self/oom_score_adj", adj.to_string()).map_err(|e| io::Error::new(e.kind(), format!("oom_score_adj: {e}")))
+}
+
 /// Two /proc/*/ns files name the same namespace when their inodes match.
 fn same_namespace(a: &fs::File, b: &fs::File) -> io::Result<bool> {
     let (a, b) = (a.metadata()?, b.metadata()?);
@@ -333,7 +469,21 @@ mod tests {
 
     #[test]
     fn parses_and_refuses() {
-        let buf = list(&["rlimit\t7\t65536\t65536", "sysctl\tnet\tnet/core/somaxconn\t1024", "device\t/dev/fuse\t/dev/fuse\trwm", "devrule\tc\t10\t229\trwm", "group\tvideo"]);
+        let buf = list(&[
+            "rlimit\t7\t65536\t65536",
+            "sysctl\tnet\tnet/core/somaxconn\t1024",
+            "device\t/dev/fuse\t/dev/fuse\trwm",
+            "devrule\tc\t10\t229\trwm",
+            "group\tvideo",
+            "oom_score_adj\t-500",
+            "iomax\t/dev/vda\trbps\t1048576",
+            "ioweight\t/dev/vda\t300",
+            "cgroup_parent\tci/jobs",
+            "ns\tpid\tcontainer\tabc123",
+            "ns\tipc\tshareable",
+            "ns\tuts\thost",
+            "ns\tcgroup\thost",
+        ]);
         let ctrs_proto::Msg::Retain(l) = ctrs_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
         assert_eq!(o.rlimits, [(7, 65536, 65536)]);
@@ -341,7 +491,27 @@ mod tests {
         assert_eq!(o.devices[0].container, "/dev/fuse");
         assert_eq!(o.rules.len(), 1);
         assert_eq!(o.groups, ["video"]);
-        for bad in ["sysctl\tnet\tkernel/core_pattern\t|x", "sysctl\tipc\tkernel/../x\t1", "sysctl\tuts\tkernel/hostname\tx", "rlimit\t99\t1\t1", "device\tdev\t/x\trwm", "nope"] {
+        assert_eq!(o.oom_score_adj, Some(-500));
+        assert_eq!(o.cgroup_parent.as_deref(), Some("ci/jobs"));
+        assert_eq!((o.pid, o.ipc, o.uts_host, o.cgroupns_host), (PidMode::Join("abc123".into()), IpcMode::Shareable, true, true));
+        assert_eq!(o.device_io.iter().map(|d| (d.path.as_str(), d.limit)).collect::<Vec<_>>(), [("/dev/vda", DeviceIoLimit::Max(IoMaxKey::Rbps, 1 << 20)), ("/dev/vda", DeviceIoLimit::Weight(300))]);
+        for bad in [
+            "sysctl\tnet\tkernel/core_pattern\t|x",
+            "sysctl\tipc\tkernel/../x\t1",
+            "sysctl\tuts\tkernel/hostname\tx",
+            "rlimit\t99\t1\t1",
+            "device\tdev\t/x\trwm",
+            "oom_score_adj\t1001",
+            "iomax\tdev/vda\trbps\t1",
+            "iomax\t/dev/vda\tbps\t1",
+            "ioweight\t/dev/vda\t5",
+            "cgroup_parent\t../escape",
+            "cgroup_parent\t/abs",
+            "ns\tpid\tcontainer\t../x",
+            "ns\tipc\tprivate",
+            "ns\tnet\thost",
+            "nope",
+        ] {
             let buf = list(&[bad]);
             let ctrs_proto::Msg::Retain(l) = ctrs_proto::decode(&buf).unwrap() else { panic!() };
             assert!(parse(l).is_err(), "{bad}");

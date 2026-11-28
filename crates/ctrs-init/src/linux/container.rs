@@ -49,6 +49,8 @@ pub struct NetCtx<'a> {
     pub upstream_dns: &'a [[u8; 4]],
     /// For `--network container:<id>`: that container's PID 1, if running.
     pub join_pid: Option<libc::pid_t>,
+    /// A running container's PID 1 by id, for `--pid` and `--ipc container:<id>`.
+    pub running: &'a dyn Fn(&str) -> Option<libc::pid_t>,
 }
 
 /// Where containers live under the data directory.
@@ -84,6 +86,10 @@ pub struct Process {
     /// the host's and for execs. Says whether a namespace outlives this
     /// container (see `teardown`).
     pub netns: u64,
+    /// A container sharing another PID namespace (`--pid host` or
+    /// `container:`) is not that namespace's init, so its other processes
+    /// do not die with its main one: they are killed then, as runc does.
+    shares_pid_ns: bool,
     /// What to undo when a container exits; None for execs.
     teardown: Option<Teardown>,
 }
@@ -94,6 +100,20 @@ struct Teardown {
     rootfs: PathBuf,
     cgroup: PathBuf,
     remove: bool,
+    /// Kill what is left in the cgroup before removing it.
+    kill_rest: bool,
+}
+
+/// What the container's /dev/shm is.
+#[derive(Debug)]
+enum Shm {
+    /// A tmpfs of this many bytes, its own.
+    Own(u64),
+    /// This guest path, bound in: a shareable container's tmpfs (its own or
+    /// the one it joined) or the engine host's /dev/shm.
+    Bind(CString),
+    /// `--ipc none`.
+    None,
 }
 
 /// Everything the child needs, prepared before clone so the child does as
@@ -108,6 +128,10 @@ struct Prepared {
     /// `--network container:<id>`: that container's network namespace, joined
     /// instead of a new one.
     net_join: Option<fs::File>,
+    /// `--ipc container:<id>`: that container's IPC namespace.
+    ipc_join: Option<fs::File>,
+    /// `--uts host`: the hostname stays the engine host's.
+    uts_host: bool,
     /// Generated /etc files to bind over the image's: (source, target relative to the root).
     etc_files: Vec<(CString, CString)>,
     mounts: Vec<Mount>,
@@ -125,7 +149,7 @@ struct Prepared {
     seccomp: bool,
     no_new_privs: bool,
     readonly_rootfs: bool,
-    shm_size: u64,
+    shm: Shm,
     /// `--init`: PID 1 supervises the program instead of being it.
     init: bool,
     /// Ulimits, groups and device nodes from the `opts` lines.
@@ -138,6 +162,7 @@ struct HostApplied {
     rlimits: Vec<(u32, u64, u64)>,
     groups: Vec<String>,
     nodes: Vec<super::hostopts::Node>,
+    oom_score_adj: Option<i32>,
 }
 
 /// Docker's default capability set as a mask.
@@ -233,9 +258,14 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     let rootfs = mount_rootfs(paths, spec.id, spec.layers)?;
     let base = paths.containers.join(spec.id);
 
-    let cgroup = paths.cgroup.join(spec.id);
+    let parsed = super::hostopts::parse(spec.opts);
+    let cgroup = match parsed.as_ref().ok().and_then(|h| h.cgroup_parent.as_deref()) {
+        Some(parent) => Path::new(CGROUP_ROOT).join(parent).join(spec.id),
+        None => paths.cgroup.join(spec.id),
+    };
     let remove = spec.flags & run_flags::REMOVE != 0;
-    let undo = Teardown { base: base.clone(), rootfs: rootfs.clone(), cgroup: cgroup.clone(), remove };
+    let shares_pid_ns = parsed.as_ref().is_ok_and(|h| h.pid != super::hostopts::PidMode::Private);
+    let undo = Teardown { base: base.clone(), rootfs: rootfs.clone(), cgroup: cgroup.clone(), remove, kill_rest: shares_pid_ns };
     // A restart that fails must not take the stopped container's files with it.
     let cleanup = |e: io::Error| {
         undo_now(&undo, remove);
@@ -247,12 +277,16 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if !paths.cgroup.is_dir() {
         super::containers_cgroup(&paths.cgroup);
     }
+    let mut host = parsed.map_err(cleanup)?;
+    if let Some(parent) = &host.cgroup_parent {
+        make_cgroup_parent(parent).map_err(cleanup)?;
+    }
     let _ = fs::create_dir(&cgroup);
     if spec.limits != ctrs_proto::Limits::default() {
         super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
     }
+    super::hostopts::apply_device_io(&cgroup, &host.device_io).map_err(cleanup)?;
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
-    let mut host = super::hostopts::parse(spec.opts).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
     }
@@ -273,9 +307,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if !device_filtered {
         prepared.caps &= !(1 << super::devices::CAP_MKNOD);
     }
-    if spec.limits.shm_size > 0 {
-        prepared.shm_size = spec.limits.shm_size;
-    }
+    let shm_size = if spec.limits.shm_size > 0 { spec.limits.shm_size } else { 64 << 20 };
+    prepared.shm = Shm::Own(shm_size);
+    prepared.uts_host = host.uts_host;
     prepared.domainname = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()).map(|d| d.as_bytes().to_vec());
     let mut netns = 0;
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
@@ -284,12 +318,44 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         netns = netns_inode(&joined);
         prepared.net_join = Some(joined);
     }
-    prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes };
+    prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes, oom_score_adj: host.oom_score_adj };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/ctrs").join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec, net.dns.relay));
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
+    let joined_ns = |what: &str, kind: &str, id: &str| -> io::Result<fs::File> {
+        let pid = (net.running)(id).ok_or_else(|| io::Error::other(format!("failed to join {what} namespace: container {id} is not running")))?;
+        fs::File::open(format!("/proc/{pid}/ns/{kind}"))
+    };
+    let pid_join = match &host.pid {
+        super::hostopts::PidMode::Join(id) => Some(joined_ns("PID", "pid", id).map_err(cleanup)?),
+        _ => None,
+    };
+    match &host.ipc {
+        super::hostopts::IpcMode::Private => {}
+        super::hostopts::IpcMode::None => prepared.shm = Shm::None,
+        super::hostopts::IpcMode::Shareable => {
+            let shm = etc_dir.join("shm");
+            fs::create_dir_all(&shm).map_err(cleanup)?;
+            let opts = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
+            sys::mount(c"shm", &sys::cstr(&shm).map_err(cleanup)?, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some(&opts)).map_err(cleanup)?;
+            prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
+        }
+        super::hostopts::IpcMode::Host => {
+            host_shm().map_err(cleanup)?;
+            prepared.shm = Shm::Bind(c"/dev/shm".to_owned());
+        }
+        super::hostopts::IpcMode::Join(id) => {
+            prepared.ipc_join = Some(joined_ns("IPC", "ipc", id).map_err(cleanup)?);
+            valid_id(id).map_err(cleanup)?;
+            let shm = PathBuf::from("/run/ctrs").join(id).join("shm");
+            if !is_mount_point(&shm) {
+                return Err(cleanup(io::Error::other(format!("failed to join IPC namespace: container {id}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)"))));
+            }
+            prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
+        }
+    }
     prepared.mounts = parse_mounts(spec.mounts).map_err(cleanup)?;
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
@@ -309,19 +375,46 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     let (parent_io, child_io) = stdio(&prepared).map_err(cleanup)?;
     let rootfs_c = sys::cstr(&rootfs).map_err(cleanup)?;
 
-    let mut flags = (libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP)
-        as u64
-        | CLONE_INTO_CGROUP;
+    let mut flags = libc::CLONE_NEWNS as u64 | CLONE_INTO_CGROUP;
+    if host.pid == super::hostopts::PidMode::Private {
+        flags |= libc::CLONE_NEWPID as u64;
+    }
+    if matches!(host.ipc, super::hostopts::IpcMode::Private | super::hostopts::IpcMode::Shareable | super::hostopts::IpcMode::None) {
+        flags |= libc::CLONE_NEWIPC as u64;
+    }
+    if !host.uts_host {
+        flags |= libc::CLONE_NEWUTS as u64;
+    }
+    if !host.cgroupns_host {
+        flags |= libc::CLONE_NEWCGROUP as u64;
+    }
     if spec.flags & run_flags::NET_HOST == 0 && prepared.net_join.is_none() {
         flags |= libc::CLONE_NEWNET as u64;
     }
     let args = CloneArgs { flags, exit_signal: libc::SIGCHLD as u64, cgroup: cgroup_fd.as_raw_fd() as u64, ..Default::default() };
 
+    // setns(CLONE_NEWPID) only changes where the agent's children go, as for
+    // an exec; the agent's own is put back right after the clone.
+    let own_pid_ns = match &pid_join {
+        Some(target) => {
+            let own = fs::File::open("/proc/self/ns/pid").map_err(cleanup)?;
+            sys::setns(target.as_raw_fd(), libc::CLONE_NEWPID).map_err(cleanup)?;
+            Some(own)
+        }
+        None => None,
+    };
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
-    let pid = unsafe { sys::clone3(&args) }.map_err(cleanup)?;
-    if pid == 0 {
+    let cloned = unsafe { sys::clone3(&args) };
+    if let Ok(0) = cloned {
         container_child(&prepared, &rootfs_c, &child_io);
     }
+    if let Some(own) = &own_pid_ns
+        && let Err(e) = sys::setns(own.as_raw_fd(), libc::CLONE_NEWPID)
+    {
+        eprintln!("ctrs-init: cannot return to its own PID namespace: {e}");
+        std::process::abort();
+    }
+    let pid = cloned.map_err(cleanup)?;
     if flags & libc::CLONE_NEWNET as u64 != 0 {
         netns = fs::File::open(format!("/proc/{pid}/ns/net")).map_or(0, |f| netns_inode(&f));
     }
@@ -405,8 +498,66 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         dns_entries: (bridged && embedded_dns).then(|| (spec.net.bridge.to_owned(), spec.net.ip)).into_iter().collect(),
         veths,
         netns,
-        teardown: Some(Teardown { base, rootfs, cgroup, remove }),
+        shares_pid_ns,
+        teardown: Some(Teardown { base, rootfs, cgroup, remove, kill_rest: shares_pid_ns }),
     })
+}
+
+/// The engine host's /dev/shm for `--ipc host`: in the VM, a tmpfs made
+/// there the first time a container asks.
+fn host_shm() -> io::Result<()> {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        fs::create_dir_all(shm)?;
+    }
+    if !is_mount_point(shm) {
+        sys::mount(c"shm", c"/dev/shm", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=1777"))?;
+    }
+    Ok(())
+}
+
+/// Whether `path` is a directory something is mounted on.
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(path), path.parent().map(fs::metadata)) {
+        (Ok(m), Some(Ok(parent))) => m.is_dir() && m.dev() != parent.dev(),
+        _ => false,
+    }
+}
+
+/// After a container's main process exits: when it shared a PID namespace
+/// its other processes are still running, holding its output open, and
+/// are killed now (cgroup.kill does not wait).
+pub fn kill_others(p: &Process) {
+    if p.shares_pid_ns
+        && let Some(t) = &p.teardown
+    {
+        let _ = fs::write(t.cgroup.join("cgroup.kill"), "1");
+    }
+}
+
+/// Where cgroup v2 is mounted, the root `--cgroup-parent` is relative to.
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Makes `--cgroup-parent`'s cgroups, each passing the controllers a
+/// container's limits need on to the next.
+fn make_cgroup_parent(parent: &str) -> io::Result<()> {
+    let enable = |dir: &Path| {
+        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+            let _ = fs::write(dir.join("cgroup.subtree_control"), c);
+        }
+    };
+    let mut dir = PathBuf::from(CGROUP_ROOT);
+    for part in parent.split('/') {
+        enable(&dir);
+        dir.push(part);
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(io::Error::new(e.kind(), format!("cgroup parent {parent}: {e}"))),
+            _ => {}
+        }
+    }
+    enable(&dir);
+    Ok(())
 }
 
 /// Mounts a container's root: its image layers under its writable layer,
@@ -445,7 +596,7 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
 }
 
 /// Starts a process inside a running container: same namespaces, same cgroup.
-pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths) -> io::Result<Process> {
+pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Path) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
@@ -461,12 +612,12 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths) -> io::
         (ns("mnt")?, libc::CLONE_NEWNS),
     ];
     let own_pid_ns = fs::File::open("/proc/self/ns/pid")?;
-    let cgroup_fd = fs::File::open(paths.cgroup.join(spec.container_id))?;
+    let cgroup_fd = fs::File::open(container_cgroup)?;
 
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
     // The container's ulimits and groups apply to its execs too, as with runc.
     let host = super::hostopts::parse(spec.opts)?;
-    prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, nodes: Vec::new() };
+    prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, nodes: Vec::new(), oom_score_adj: host.oom_score_adj };
     let (parent_io, child_io) = stdio(&prepared)?;
     let args = CloneArgs {
         flags: CLONE_INTO_CGROUP,
@@ -521,13 +672,16 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths) -> io::
         dns_entries: Vec::new(),
         veths: Vec::new(),
         netns: 0,
+        shares_pid_ns: false,
         teardown: None,
     })
 }
 
-/// Unmounts a container and, for `--rm`, deletes its writable layer.
-/// Runs after the exit has been reported, off the critical path. Execs have
-/// nothing to undo.
+/// A container's cgroup; None for an exec.
+pub fn cgroup(p: &Process) -> Option<&Path> {
+    p.teardown.as_ref().map(|t| t.cgroup.as_path())
+}
+
 /// Whether the container's processes were killed for memory. Read before
 /// `teardown`, which removes the cgroup.
 pub fn oom_killed(p: &Process) -> bool {
@@ -573,7 +727,10 @@ fn remove_cgroup(dir: &std::path::Path) {
 fn undo_now(t: &Teardown, remove_files: bool) {
     let _ = sys::umount_lazy(&t.rootfs);
     if let Some(id) = t.base.file_name() {
-        let _ = fs::remove_dir_all(PathBuf::from("/run/ctrs").join(id));
+        remove_run_dir(&PathBuf::from("/run/ctrs").join(id));
+    }
+    if t.kill_rest {
+        kill_cgroup(&t.cgroup);
     }
     remove_cgroup(&t.cgroup);
     if remove_files {
@@ -581,7 +738,14 @@ fn undo_now(t: &Teardown, remove_files: bool) {
     }
 }
 
-/// Deletes a stopped container's directory (its writable layer).
+/// Deletes a container's runtime files, unmounting a shareable /dev/shm
+/// first: its files belong to the containers that joined it, not to this
+/// delete.
+fn remove_run_dir(dir: &Path) {
+    let _ = sys::umount_lazy(&dir.join("shm"));
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Deletes a named volume's data.
 /// Where volumes live: `<name>/_data` under it.
 pub const VOLUMES: &str = "/var/lib/ctrs/volumes";
@@ -626,7 +790,7 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
         }
         kill_cgroup(&cg);
         let _ = sys::umount_lazy(&paths.containers.join(id).join("rootfs"));
-        let _ = fs::remove_dir_all(PathBuf::from("/run/ctrs").join(id));
+        remove_run_dir(&PathBuf::from("/run/ctrs").join(id));
         remove_cgroup(&cg);
     }
     // Host-side veths are kv<9 characters of the id><4 hex digits>.
@@ -709,6 +873,8 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         hostname: hostname.map(|h| h.as_bytes().to_vec()),
         domainname: None,
         net_join: None,
+        ipc_join: None,
+        uts_host: false,
         etc_files: Vec::new(),
         mounts: Vec::new(),
         net_ready: None,
@@ -722,7 +888,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
         readonly_rootfs: flags & run_flags::READONLY_ROOTFS != 0,
-        shm_size: 64 << 20,
+        shm: Shm::Own(64 << 20),
         init: flags & run_flags::INIT != 0,
         host: HostApplied::default(),
     })
@@ -1075,13 +1241,16 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     if let Some(ns) = &p.net_join {
         sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("join network container", e));
     }
+    if let Some(ns) = &p.ipc_join {
+        sys::setns(ns.as_raw_fd(), libc::CLONE_NEWIPC).unwrap_or_else(|e| fail("join IPC container", e));
+    }
     // SAFETY: `rootfs` is a valid NUL-terminated path.
     if unsafe { libc::chdir(rootfs.as_ptr()) } != 0 {
         fail("enter rootfs", io::Error::last_os_error());
     }
     let root = inroot::open_root(Path::new(".")).unwrap_or_else(|e| fail("enter rootfs", e));
     let root = root.as_fd();
-    mount_container_filesystems(p.privileged, p.shm_size).unwrap_or_else(|e| fail("mount", e));
+    mount_container_filesystems(p.privileged, &p.shm).unwrap_or_else(|e| fail("mount", e));
     super::hostopts::make_nodes(root, &p.host.nodes).unwrap_or_else(|e| fail("devices", e));
     for (src, target) in &p.etc_files {
         bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
@@ -1109,10 +1278,10 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
         // Only the root itself: volumes, tmpfs and /dev stay as they are.
         sys::mount(c"none", c"/", c"none", libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY, None).unwrap_or_else(|e| fail("read-only root", e));
     }
-    if let Some(h) = &p.hostname {
+    if let Some(h) = p.hostname.as_ref().filter(|_| !p.uts_host) {
         sys::sethostname(h).unwrap_or_else(|e| fail("hostname", e));
     }
-    if let Some(d) = &p.domainname {
+    if let Some(d) = p.domainname.as_ref().filter(|_| !p.uts_host) {
         sys::setdomainname(d).unwrap_or_else(|e| fail("domainname", e));
     }
     if p.net_none {
@@ -1208,9 +1377,12 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // which is where the user will see why a start failed.
     let fail = |what: &str, e: io::Error| -> ! { child_fail(2, what, e) };
 
-    // While still root with every capability: raising a hard limit needs
-    // CAP_SYS_RESOURCE.
+    // While still root with every capability: raising a hard limit, or
+    // lowering the OOM score, needs CAP_SYS_RESOURCE.
     super::hostopts::set_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+    if let Some(adj) = p.host.oom_score_adj {
+        super::hostopts::set_oom_score_adj(adj).unwrap_or_else(|e| fail("oom score", e));
+    }
 
     for cap in 0..=LAST_CAP {
         if !p.privileged && p.caps & (1 << cap) == 0 {
@@ -1288,7 +1460,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
 /// /dev/pts, /dev/shm, /dev/mqueue and a read-only cgroup view. Relative
 /// paths: the current directory is the container root. A privileged
 /// container gets the VM's devices and writable /sys and cgroups instead.
-fn mount_container_filesystems(privileged: bool, shm_size: u64) -> io::Result<()> {
+fn mount_container_filesystems(privileged: bool, shm: &Shm) -> io::Result<()> {
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let ro = if privileged { 0 } else { libc::MS_RDONLY };
     for d in [c"proc", c"sys", c"dev"] {
@@ -1343,12 +1515,22 @@ fn mount_container_filesystems(privileged: bool, shm_size: u64) -> io::Result<()
             libc::symlink(target.as_ptr(), link.as_ptr())
         };
     }
-    for d in [c"dev/pts", c"dev/shm", c"dev/mqueue"] {
+    for d in [c"dev/pts", c"dev/mqueue"] {
         sys::mkdir(d, 0o755);
     }
     sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
-    let shm = CString::new(format!("mode=1777,size={}k", shm_size.div_ceil(1024))).expect("no NUL");
-    sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&shm))?;
+    match shm {
+        Shm::Own(size) => {
+            sys::mkdir(c"dev/shm", 0o755);
+            let opts = CString::new(format!("mode=1777,size={}k", size.div_ceil(1024))).expect("no NUL");
+            sys::mount(c"shm", c"dev/shm", c"tmpfs", nosuid_nodev_noexec, Some(&opts))?;
+        }
+        Shm::Bind(source) => {
+            sys::mkdir(c"dev/shm", 0o755);
+            sys::mount(source, c"dev/shm", c"none", libc::MS_BIND, None)?;
+        }
+        Shm::None => {}
+    }
     sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
     sys::mkdir(c"sys/fs/cgroup", 0o755);
     sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;

@@ -1399,7 +1399,6 @@ fn merge_entry_cmd(entry: Option<Vec<String>>, cmd: Option<Vec<String>>, image_e
     (entry.unwrap_or_else(|| image_entry.to_vec()), cmd.unwrap_or_default())
 }
 
-/// cgroup limits from a HostConfig (create) or an update body, on top of `base`.
 /// Capability names as Docker writes them (`NET_ADMIN`, `CAP_NET_ADMIN`, `ALL`).
 const CAPS: [&str; 41] = [
     "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
@@ -1439,29 +1438,252 @@ fn caps_from(host: &Value) -> Result<u64, Error> {
     Ok(if mask == 0 { 1u64 << 63 } else { mask })
 }
 
-pub(super) fn limits_from(h: &Value, base: super::engine::Limits) -> super::engine::Limits {
-    let mut l = base;
-    if let Some(m) = h["Memory"].as_u64().filter(|m| *m > 0) {
-        l.memory_max = m;
+/// Docker's smallest memory limit and reservation.
+const MIN_MEMORY: i64 = 6 << 20;
+
+fn int(v: &Value, key: &str) -> i64 {
+    v[key].as_i64().unwrap_or(0)
+}
+
+/// runc's conversion from cgroup v1 CPU shares (2–262144, default 1024) to
+/// the v2 weight (1–10000, default 100): a quadratic in log2 that keeps
+/// both ends and the default where they were.
+fn cpu_weight(shares: u64) -> u32 {
+    match shares {
+        0 => 0,
+        ..=2 => 1,
+        262_144.. => 10_000,
+        s => {
+            let l = (s as f64).log2();
+            let exponent = (l * l + 125.0 * l) / 612.0 - 7.0 / 34.0;
+            10f64.powf(exponent).ceil() as u32
+        }
     }
-    if let Some(n) = h["NanoCpus"].as_u64().filter(|n| *n > 0) {
-        // --cpus 1.5 → 150 ms of CPU time every 100 ms.
-        l.cpu_period = 100_000;
-        l.cpu_quota = n * 100_000 / 1_000_000_000;
+}
+
+/// Docker's checks on the resource fields of a create body or an update
+/// (`update`), in its order and words, and the warnings it gives for
+/// settings this kernel cannot apply.
+fn check_resources(h: &Value, update: bool, cpus: usize, warnings: &mut Vec<String>) -> Result<(), Error> {
+    let bad = |m: String| Err(Error::BadRequest(m));
+    let (memory, swap, reservation) = (int(h, "Memory"), int(h, "MemorySwap"), int(h, "MemoryReservation"));
+    if memory != 0 && memory < MIN_MEMORY {
+        return bad("Minimum memory limit allowed is 6MB".into());
     }
-    if let Some(q) = h["CpuQuota"].as_i64().filter(|q| *q > 0) {
-        l.cpu_quota = q as u64;
-        l.cpu_period = h["CpuPeriod"].as_u64().filter(|p| *p > 0).unwrap_or(100_000) as u32;
+    if memory > 0 && swap > 0 && swap < memory {
+        return bad("Minimum memoryswap limit should be larger than memory limit, see usage".into());
     }
+    if memory == 0 && swap > 0 && !update {
+        return bad("You should always set the Memory limit when using Memoryswap limit, see usage".into());
+    }
+    if h["MemorySwappiness"].as_i64().is_some_and(|s| s != -1) {
+        warnings.push("Your kernel does not support memory swappiness capabilities or the cgroup is not mounted. Memory swappiness discarded.".into());
+    }
+    if reservation > 0 && reservation < MIN_MEMORY {
+        return bad("Minimum memory reservation allowed is 6MB".into());
+    }
+    if memory > 0 && reservation > 0 && memory < reservation {
+        return bad("Minimum memory limit can not be less than memory reservation limit, see usage".into());
+    }
+    if h["OomKillDisable"].as_bool() == Some(true) {
+        warnings.push("Your kernel does not support OomKillDisable. OomKillDisable discarded.".into());
+    }
+    let (nano, period, quota) = (int(h, "NanoCpus"), int(h, "CpuPeriod"), int(h, "CpuQuota"));
+    if nano > 0 && period > 0 {
+        return bad("Conflicting options: Nano CPUs and CPU Period cannot both be set".into());
+    }
+    if nano > 0 && quota > 0 {
+        return bad("Conflicting options: Nano CPUs and CPU Quota cannot both be set".into());
+    }
+    if nano < 0 || nano > cpus as i64 * 1_000_000_000 {
+        return bad(format!("Range of CPUs is from 0.01 to {cpus}.00, as there are only {cpus} CPUs available"));
+    }
+    if period != 0 && !(1000..=1_000_000).contains(&period) {
+        return bad("CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)".into());
+    }
+    if quota > 0 && quota < 1000 {
+        return bad("CPU cfs quota can not be less than 1ms (i.e. 1000)".into());
+    }
+    if int(h, "CpuPercent") > 0 {
+        warnings.push("linux does not support CPU percent. Percent discarded.".into());
+    }
+    if int(h, "CpuRealtimePeriod") != 0 || int(h, "CpuRealtimeRuntime") != 0 {
+        return bad("kernel does not support CPU real-time scheduler".into());
+    }
+    let available = ctrs_proto::CpuSet::first(cpus as u32);
+    for (key, what) in [("CpusetCpus", "cpus"), ("CpusetMems", "mems")] {
+        let list = h[key].as_str().unwrap_or("");
+        match ctrs_proto::CpuSet::parse(list) {
+            Err(ctrs_proto::CpuSetError::Format) => return bad(format!("Invalid value {list} for cpuset {what}: invalid format: {list}")),
+            Err(ctrs_proto::CpuSetError::Range) => return bad(format!("Invalid value {list} for cpuset {what}: invalid range format: {list}")),
+            Err(ctrs_proto::CpuSetError::TooLarge) if what == "mems" => return bad(format!("Invalid value {list} for cpuset mems: value out of range: {list}")),
+            Ok(set) if what == "cpus" && !set.is_subset(&available) => {
+                return bad(format!("Requested CPUs are not available - requested {list}, available: {}", available.list()));
+            }
+            Err(ctrs_proto::CpuSetError::TooLarge) => {
+                return bad(format!("Requested CPUs are not available - requested {list}, available: {}", available.list()));
+            }
+            Ok(_) => {}
+        }
+    }
+    let weight = int(h, "BlkioWeight");
+    if weight > 0 && !(10..=1000).contains(&weight) {
+        return bad("Range of blkio weight is from 10 to 1000".into());
+    }
+    if int(h, "IOMaximumBandwidth") != 0 {
+        return bad("invalid option: QoS maximum bandwidth configuration is not supported on linux".into());
+    }
+    if int(h, "IOMaximumIOps") != 0 {
+        return bad("invalid option: QoS maximum IOPs configuration is not supported on linux".into());
+    }
+    Ok(())
+}
+
+/// The limits a create body asks for, checked already by [`check_resources`].
+fn limits_from(h: &Value) -> super::engine::Limits {
+    let memory = int(h, "Memory").max(0) as u64;
+    let mut l = super::engine::Limits {
+        memory_max: memory,
+        shm_size: h["ShmSize"].as_u64().unwrap_or(0),
+        cpuset_cpus: h["CpusetCpus"].as_str().unwrap_or("").to_owned(),
+        cpuset_mems: h["CpusetMems"].as_str().unwrap_or("").to_owned(),
+        memory_reservation: int(h, "MemoryReservation").max(0) as u64,
+        // Docker's default: as much swap as memory.
+        memory_swap: match int(h, "MemorySwap") {
+            0 if memory > 0 => 2 * memory as i64,
+            s => s,
+        },
+        blkio_weight: int(h, "BlkioWeight") as u16,
+        ..Default::default()
+    };
+    set_cpu(&mut l, int(h, "NanoCpus"), int(h, "CpuQuota"), int(h, "CpuPeriod"));
     if let Some(shares) = h["CpuShares"].as_u64().filter(|s| *s > 0) {
-        // runc's conversion from v1 shares (2–262144) to v2 weight (1–10000).
-        let shares = shares.clamp(2, 262_144);
-        l.cpu_weight = (1 + (shares - 2) * 9999 / 262_142) as u32;
+        l.cpu_shares = shares;
+        l.cpu_weight = cpu_weight(shares);
     }
     if let Some(p) = h["PidsLimit"].as_i64().filter(|p| *p > 0) {
         l.pids_max = p as u32;
     }
     l
+}
+
+/// `--cpus` or `--cpu-quota`/`--cpu-period`, as given; nothing given
+/// leaves them. Docker refuses both kinds together.
+fn set_cpu(l: &mut super::engine::Limits, nano: i64, quota: i64, period: i64) {
+    if nano > 0 {
+        l.nano_cpus = nano as u64;
+    }
+    if quota > 0 {
+        l.cpu_quota = quota as u64;
+    }
+    if period > 0 {
+        l.cpu_period = period as u32;
+    }
+}
+
+/// `docker update`: the body's resources over the container's, as Docker
+/// merges them (0 and "" leave a setting as it is).
+pub(super) fn update_limits(b: &Value, base: &super::engine::Limits, cpus: usize) -> Result<(super::engine::Limits, Vec<String>), Error> {
+    let mut warnings = Vec::new();
+    check_resources(b, true, cpus, &mut warnings)?;
+    let conflict = |m: &str| Err(Error::Conflict(m.to_owned()));
+    let (nano, quota, period) = (int(b, "NanoCpus"), int(b, "CpuQuota"), int(b, "CpuPeriod"));
+    let base_quota = base.cpu_quota > 0;
+    let base_period = base.cpu_period > 0;
+    if nano > 0 && base_period {
+        return conflict("Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set");
+    }
+    if nano > 0 && base_quota {
+        return conflict("Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+    }
+    if period > 0 && base.nano_cpus > 0 {
+        return conflict("Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set");
+    }
+    if quota > 0 && base.nano_cpus > 0 {
+        return conflict("Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+    }
+    let mut l = base.clone();
+    let weight = int(b, "BlkioWeight");
+    if weight != 0 {
+        l.blkio_weight = weight as u16;
+    }
+    if let Some(shares) = b["CpuShares"].as_u64().filter(|s| *s > 0) {
+        l.cpu_shares = shares;
+        l.cpu_weight = cpu_weight(shares);
+    }
+    set_cpu(&mut l, nano, quota, period);
+    for (key, field) in [("CpusetCpus", &mut l.cpuset_cpus), ("CpusetMems", &mut l.cpuset_mems)] {
+        if let Some(v) = b[key].as_str().filter(|v| !v.is_empty()) {
+            *field = v.to_owned();
+        }
+    }
+    let (memory, swap, reservation) = (int(b, "Memory"), int(b, "MemorySwap"), int(b, "MemoryReservation"));
+    if memory != 0 {
+        if memory > l.memory_swap && swap == 0 {
+            return conflict("Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time");
+        }
+        l.memory_max = memory as u64;
+    }
+    if swap != 0 {
+        l.memory_swap = swap;
+    }
+    if reservation != 0 {
+        l.memory_reservation = reservation as u64;
+    }
+    if let Some(p) = b["PidsLimit"].as_i64() {
+        l.pids_max = p.max(0) as u32;
+    }
+    Ok((l, warnings))
+}
+
+/// `HostConfig.BlkioWeightDevice` and the four throttle lists, checked.
+fn device_io_from(h: &Value) -> Result<Vec<super::engine::DeviceIo>, Error> {
+    let mut out = Vec::new();
+    for (field, value_key) in [
+        ("BlkioWeightDevice", "Weight"),
+        ("BlkioDeviceReadBps", "Rate"),
+        ("BlkioDeviceWriteBps", "Rate"),
+        ("BlkioDeviceReadIOps", "Rate"),
+        ("BlkioDeviceWriteIOps", "Rate"),
+    ] {
+        for d in h[field].as_array().into_iter().flatten() {
+            let path = d["Path"].as_str().unwrap_or("");
+            if !path.starts_with('/') || path.contains(['\t', '\n']) {
+                return Err(Error::BadRequest(format!("invalid device path for {field}: {path:?}")));
+            }
+            let value = d[value_key].as_u64().ok_or_else(|| Error::BadRequest(format!("invalid {value_key} for {field} {path}")))?;
+            if field == "BlkioWeightDevice" && !(10..=1000).contains(&value) {
+                return Err(Error::BadRequest(format!("invalid weight for device: {path}:{value}")));
+            }
+            out.push(super::engine::DeviceIo { field: field.to_owned(), path: path.to_owned(), value });
+        }
+    }
+    Ok(out)
+}
+
+/// `HostConfig` fields that ask for something ctrs is not: another runtime,
+/// Windows isolation, a storage quota. Docker's words where it refuses too.
+fn check_platform_fields(h: &Value) -> Result<(), Error> {
+    match h["Runtime"].as_str().unwrap_or("") {
+        "" | "runc" | "io.containerd.runc.v2" | "ctrs" => {}
+        r => return Err(Error::BadRequest(format!("unknown or invalid runtime name: {r}"))),
+    }
+    match h["Isolation"].as_str().unwrap_or("") {
+        "" | "default" => {}
+        i => return Err(Error::BadRequest(format!("invalid isolation ({i}): linux only supports 'default'"))),
+    }
+    if h["StorageOpt"].as_object().is_some_and(|o| !o.is_empty()) {
+        return Err(Error::BadRequest("--storage-opt is not supported: ctrs keeps no per-container storage quota".into()));
+    }
+    let adj = int(h, "OomScoreAdj");
+    if !(-1000..=1000).contains(&adj) {
+        return Err(Error::BadRequest(format!("Invalid value {adj}, range for oom score adj is [-1000, 1000]")));
+    }
+    let parent = h["CgroupParent"].as_str().unwrap_or("");
+    if parent.contains(['\t', '\n']) || parent.split('/').any(|c| c == "..") {
+        return Err(Error::BadRequest(format!("invalid cgroup parent {parent:?}")));
+    }
+    Ok(())
 }
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -1472,9 +1694,11 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let host = &body["HostConfig"];
     let network_mode = match host["NetworkMode"].as_str().unwrap_or("default") {
+        _ if body["NetworkDisabled"].as_bool() == Some(true) => "none".to_owned(),
         "" | "default" => "bridge".to_owned(),
         m => m.to_owned(),
     };
+    let namespaces = namespace_modes(&body, engine)?;
     let network = match network_mode.strip_prefix("container:") {
         Some(target) => Some(container_network_mode(&body, engine, target)?),
         None => engine.lock_net().find(&network_mode).map(|n| n.name.clone()),
@@ -1537,7 +1761,10 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let ip = if ip == "host-gateway" { super::ports::HOST_ADDR } else { ip };
         extra_hosts.push(format!("{ip}\t{name}"));
     }
-    let warnings: Vec<&str> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    check_platform_fields(host)?;
+    check_resources(host, false, engine.cpus(), &mut warnings)?;
+    let device_io = device_io_from(host)?;
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
     // refused now with Docker's error rather than at start.
     let host_opts = super::hostopts::from_host(host);
@@ -1597,7 +1824,15 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         user: pick("User", &image.config.user),
         auto_remove: host["AutoRemove"].as_bool().unwrap_or(false),
         privileged: host["Privileged"].as_bool().unwrap_or(false),
-        limits: super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default()) },
+        limits: limits_from(host),
+        oom_score_adj: int(host, "OomScoreAdj") as i32,
+        device_io,
+        cgroup_parent: host["CgroupParent"].as_str().unwrap_or("").trim_matches('/').to_owned(),
+        pid_mode: namespaces.pid,
+        ipc_mode: namespaces.ipc,
+        uts_mode: namespaces.uts,
+        cgroupns_mode: namespaces.cgroupns,
+        userns_mode: host["UsernsMode"].as_str().unwrap_or("").to_owned(),
         caps: caps_from(host)?,
         cap_add: strings(&host["CapAdd"]).unwrap_or_default(),
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
@@ -1653,6 +1888,62 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
     Ok(json!({"Id": id, "Warnings": warnings}))
+}
+
+/// `--pid`, `--ipc`, `--uts` and `--cgroupns`, as a container keeps them.
+struct Namespaces {
+    pid: String,
+    ipc: String,
+    uts: String,
+    cgroupns: String,
+}
+
+/// The namespace modes of a create body, checked as Docker checks them:
+/// a `container:` target must exist now (and run at start), and only a
+/// `shareable` one lends its IPC namespace.
+fn namespace_modes(body: &Value, engine: &Engine) -> Result<Namespaces, Error> {
+    let host = &body["HostConfig"];
+    let mode = |key: &str| host[key].as_str().unwrap_or("");
+    let target = |m: &str| -> Result<Option<String>, Error> {
+        match m.strip_prefix("container:") {
+            Some(t) if !t.is_empty() => engine.resolve(t).map(Some),
+            _ => Ok(None),
+        }
+    };
+    let pid = match mode("PidMode") {
+        m @ ("" | "host") => m.to_owned(),
+        m => match target(m)? {
+            Some(id) => format!("container:{id}"),
+            None => return Err(Error::BadRequest(format!("invalid PID mode: {m}"))),
+        },
+    };
+    let ipc = match mode("IpcMode") {
+        "" => "private".to_owned(),
+        m @ ("private" | "shareable" | "none" | "host") => m.to_owned(),
+        m => match target(m)? {
+            Some(id) => {
+                let shareable = engine.with(&id, |c| c.spec.ipc_mode == "shareable")?;
+                if !shareable {
+                    return Err(Error::BadRequest(format!("failed to join IPC namespace: container {id}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)")));
+                }
+                format!("container:{id}")
+            }
+            None => return Err(Error::BadRequest(format!("invalid IPC mode: {m}"))),
+        },
+    };
+    let uts = match mode("UTSMode") {
+        m @ ("" | "host") => m.to_owned(),
+        m => return Err(Error::BadRequest(format!("invalid UTS mode: {m}"))),
+    };
+    if uts == "host" && body["Hostname"].as_str().is_some_and(|h| !h.is_empty()) {
+        return Err(Error::BadRequest("conflicting options: hostname and the UTS mode".into()));
+    }
+    let cgroupns = match mode("CgroupnsMode") {
+        "" => "private".to_owned(),
+        m @ ("private" | "host") => m.to_owned(),
+        m => return Err(Error::BadRequest(format!("invalid cgroup namespace mode: {m}"))),
+    };
+    Ok(Namespaces { pid, ipc, uts, cgroupns })
 }
 
 /// `--network container:<target>`: Docker's checks, then the mode as it is
@@ -1980,36 +2271,77 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
             "AttachStderr": true,
             "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
         },
-        "HostConfig": {
-            "AutoRemove": c.spec.auto_remove,
-            "Privileged": c.spec.privileged,
-            "CapAdd": c.spec.cap_add,
-            "CapDrop": c.spec.cap_drop,
-            "SecurityOpt": c.spec.security_opt,
-            "ReadonlyRootfs": c.spec.readonly_rootfs,
-            "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
-            "Memory": c.spec.limits.memory_max,
-            "NanoCpus": if c.spec.limits.cpu_period > 0 { c.spec.limits.cpu_quota * 1_000_000_000 / u64::from(c.spec.limits.cpu_period) } else { 0 },
-            "CpuQuota": c.spec.limits.cpu_quota,
-            "CpuPeriod": c.spec.limits.cpu_period,
-            "CpuShares": if c.spec.limits.cpu_weight > 0 { 2 + (u64::from(c.spec.limits.cpu_weight) - 1) * 262_142 / 9999 } else { 0 },
-            "PidsLimit": if c.spec.limits.pids_max > 0 { Value::from(c.spec.limits.pids_max) } else { Value::Null },
-            "NetworkMode": c.spec.network_mode,
-            "Dns": c.spec.dns,
-            "DnsSearch": c.spec.dns_search,
-            "DnsOptions": c.spec.dns_options,
-            "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
-            "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
-            "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
-            "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
-            "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
-            "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
-            "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
-            "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
-        },
+        "HostConfig": host_config(c),
         "NetworkSettings": network_settings(c, nets),
         "Mounts": c.spec.mount_info,
     })
+}
+
+/// Inspect's `HostConfig`.
+fn host_config(c: &Container) -> Value {
+    let mut v = json!({
+        "AutoRemove": c.spec.auto_remove,
+        "Privileged": c.spec.privileged,
+        "CapAdd": c.spec.cap_add,
+        "CapDrop": c.spec.cap_drop,
+        "SecurityOpt": c.spec.security_opt,
+        "ReadonlyRootfs": c.spec.readonly_rootfs,
+        "NetworkMode": c.spec.network_mode,
+        "PidMode": c.spec.pid_mode,
+        "IpcMode": if c.spec.ipc_mode.is_empty() { "private" } else { c.spec.ipc_mode.as_str() },
+        "UTSMode": c.spec.uts_mode,
+        "CgroupnsMode": if c.spec.cgroupns_mode.is_empty() { "private" } else { c.spec.cgroupns_mode.as_str() },
+        "UsernsMode": c.spec.userns_mode,
+        "Dns": c.spec.dns,
+        "DnsSearch": c.spec.dns_search,
+        "DnsOptions": c.spec.dns_options,
+        "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
+        "RestartPolicy": {"Name": c.spec.restart.name, "MaximumRetryCount": c.spec.restart.max_retries},
+        "LogConfig": {"Type": c.spec.log_config.kind, "Config": c.spec.log_config.config},
+        "Ulimits": super::hostopts::inspect(&c.spec.host_opts, "Ulimits"),
+        "Sysctls": super::hostopts::inspect(&c.spec.host_opts, "Sysctls"),
+        "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
+        "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
+        "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
+    
+    });
+    if let (Some(all), Value::Object(resources)) = (v.as_object_mut(), resources_json(c)) {
+        all.extend(resources);
+    }
+    v
+}
+
+/// Inspect's `HostConfig` resource fields.
+fn resources_json(c: &Container) -> Value {
+    json!({
+        "ShmSize": if c.spec.limits.shm_size > 0 { c.spec.limits.shm_size } else { 64 << 20 },
+        "Memory": c.spec.limits.memory_max,
+        "MemoryReservation": c.spec.limits.memory_reservation,
+        "MemorySwap": c.spec.limits.memory_swap,
+        "NanoCpus": c.spec.limits.nano_cpus,
+        "CpuQuota": c.spec.limits.cpu_quota,
+        "CpuPeriod": c.spec.limits.cpu_period,
+        "CpuShares": match (c.spec.limits.cpu_shares, c.spec.limits.cpu_weight) {
+            (0, w) if w > 0 => 2 + (u64::from(w) - 1) * 262_142 / 9999,
+            (shares, _) => shares,
+        },
+        "CpusetCpus": c.spec.limits.cpuset_cpus,
+        "CpusetMems": c.spec.limits.cpuset_mems,
+        "BlkioWeight": c.spec.limits.blkio_weight,
+        "BlkioWeightDevice": device_io_json(&c.spec.device_io, "BlkioWeightDevice", "Weight"),
+        "BlkioDeviceReadBps": device_io_json(&c.spec.device_io, "BlkioDeviceReadBps", "Rate"),
+        "BlkioDeviceWriteBps": device_io_json(&c.spec.device_io, "BlkioDeviceWriteBps", "Rate"),
+        "BlkioDeviceReadIOps": device_io_json(&c.spec.device_io, "BlkioDeviceReadIOps", "Rate"),
+        "BlkioDeviceWriteIOps": device_io_json(&c.spec.device_io, "BlkioDeviceWriteIOps", "Rate"),
+        "OomScoreAdj": c.spec.oom_score_adj,
+        "CgroupParent": c.spec.cgroup_parent,
+        "PidsLimit": if c.spec.limits.pids_max > 0 { Value::from(c.spec.limits.pids_max) } else { Value::Null },
+    })
+}
+
+/// One of inspect's per-device block IO lists.
+fn device_io_json(io: &[super::engine::DeviceIo], field: &str, value_key: &str) -> Value {
+    Value::Array(io.iter().filter(|d| d.field == field).map(|d| json!({"Path": d.path, value_key: d.value})).collect())
 }
 
 fn network_settings(c: &Container, nets: &[super::network::Network]) -> Value {
@@ -3093,5 +3425,107 @@ mod network_option_tests {
         assert_eq!(super::pull_hint(&status(401), "docker.io", None).unwrap(), "Docker Hub asked for a login: docker login");
         assert_eq!(super::pull_hint(&status(500), "docker.io", None), None);
         assert_eq!(super::pull_hint(&Error::NotFound("no such image".into()), "docker.io", p), None);
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    fn refused(h: Value, update: bool) -> String {
+        match check_resources(&h, update, 6, &mut Vec::new()) {
+            Err(Error::BadRequest(m)) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cpu_shares_become_runc_weights() {
+        let weights: Vec<(u64, u32)> = [2, 3, 10, 100, 256, 512, 1000, 1024, 1500, 2048, 4096, 10_000, 100_000, 262_143, 262_144].iter().map(|s| (*s, cpu_weight(*s))).collect();
+        assert_eq!(
+            weights,
+            [(2, 1), (3, 2), (10, 4), (100, 17), (256, 35), (512, 59), (1000, 99), (1024, 100), (1500, 136), (2048, 174), (4096, 303), (10_000, 627), (100_000, 4340), (262_143, 10_000), (262_144, 10_000)]
+        );
+        assert_eq!(cpu_weight(0), 0);
+    }
+
+    #[test]
+    fn resources_are_checked_in_dockers_words() {
+        let mb = |n: i64| n << 20;
+        assert_eq!(refused(json!({"Memory": mb(1)}), false), "Minimum memory limit allowed is 6MB");
+        assert_eq!(refused(json!({"Memory": -1}), false), "Minimum memory limit allowed is 6MB");
+        assert_eq!(refused(json!({"Memory": mb(64), "MemorySwap": mb(32)}), false), "Minimum memoryswap limit should be larger than memory limit, see usage");
+        assert_eq!(refused(json!({"MemorySwap": mb(64)}), false), "You should always set the Memory limit when using Memoryswap limit, see usage");
+        assert!(check_resources(&json!({"MemorySwap": mb(64)}), true, 6, &mut Vec::new()).is_ok(), "an update may set swap alone");
+        assert_eq!(refused(json!({"MemoryReservation": mb(1)}), false), "Minimum memory reservation allowed is 6MB");
+        assert_eq!(refused(json!({"Memory": mb(32), "MemoryReservation": mb(64)}), false), "Minimum memory limit can not be less than memory reservation limit, see usage");
+        assert_eq!(refused(json!({"CpusetCpus": "0-63"}), false), "Requested CPUs are not available - requested 0-63, available: 0-5");
+        assert_eq!(refused(json!({"CpusetCpus": "5000"}), false), "Requested CPUs are not available - requested 5000, available: 0-5");
+        assert_eq!(refused(json!({"CpusetCpus": "abc"}), false), "Invalid value abc for cpuset cpus: invalid format: abc");
+        assert_eq!(refused(json!({"CpusetCpus": "3-1"}), false), "Invalid value 3-1 for cpuset cpus: invalid range format: 3-1");
+        assert_eq!(refused(json!({"CpusetMems": "x"}), false), "Invalid value x for cpuset mems: invalid format: x");
+        assert_eq!(refused(json!({"NanoCpus": 7_000_000_000i64}), false), "Range of CPUs is from 0.01 to 6.00, as there are only 6 CPUs available");
+        assert_eq!(refused(json!({"NanoCpus": 1_000_000_000, "CpuQuota": 50_000}), false), "Conflicting options: Nano CPUs and CPU Quota cannot both be set");
+        assert_eq!(refused(json!({"CpuPeriod": 500}), false), "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)");
+        assert_eq!(refused(json!({"CpuQuota": 500}), false), "CPU cfs quota can not be less than 1ms (i.e. 1000)");
+        assert_eq!(refused(json!({"CpuRealtimeRuntime": 950_000}), true), "kernel does not support CPU real-time scheduler");
+        assert_eq!(refused(json!({"BlkioWeight": 5}), false), "Range of blkio weight is from 10 to 1000");
+        assert_eq!(refused(json!({"IOMaximumIOps": 100}), false), "invalid option: QoS maximum IOPs configuration is not supported on linux");
+        // What Docker's CLI sends for every flag left out passes.
+        let defaults = json!({"Memory": 0, "MemorySwap": 0, "MemorySwappiness": -1, "CpusetCpus": "", "CpusetMems": "", "BlkioWeight": 0, "CpuRealtimePeriod": 0, "OomKillDisable": false, "CpuPercent": 0});
+        let mut warnings = Vec::new();
+        check_resources(&defaults, false, 6, &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        check_resources(&json!({"MemorySwappiness": 10, "OomKillDisable": true, "CpuPercent": 50}), false, 6, &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 3);
+    }
+
+    #[test]
+    fn swap_reaches_the_guest_as_docker_sizes_it() {
+        let swap = |h: Value| limits_from(&h).wire().swap;
+        let mb = |n: u64| n << 20;
+        assert_eq!(swap(json!({"Memory": mb(64)})), ctrs_proto::Swap::Bytes(mb(64)), "twice the memory by default");
+        assert_eq!(swap(json!({"Memory": mb(64), "MemorySwap": mb(128)})), ctrs_proto::Swap::Bytes(mb(64)));
+        assert_eq!(swap(json!({"Memory": mb(64), "MemorySwap": mb(64)})), ctrs_proto::Swap::Bytes(0));
+        assert_eq!(swap(json!({"Memory": mb(64), "MemorySwap": -1})), ctrs_proto::Swap::Unlimited);
+        assert_eq!(swap(json!({})), ctrs_proto::Swap::Unset);
+        assert_eq!(limits_from(&json!({"Memory": mb(64)})).memory_swap, 2 * mb(64) as i64);
+    }
+
+    #[test]
+    fn updates_merge_over_the_container_as_docker_does() {
+        let mb = |n: i64| n << 20;
+        let base = limits_from(&json!({"Memory": mb(64), "CpusetCpus": "1", "NanoCpus": 1_000_000_000}));
+        let (l, _) = update_limits(&json!({"CpusetCpus": "", "Memory": 0, "MemoryReservation": mb(16), "CpuShares": 2048}), &base, 6).unwrap();
+        assert_eq!((l.cpuset_cpus.as_str(), l.memory_max, l.memory_reservation, l.cpu_weight, l.nano_cpus), ("1", mb(64) as u64, mb(16) as u64, 174, 1_000_000_000));
+        let (l, _) = update_limits(&json!({"Memory": mb(128), "MemorySwap": mb(256)}), &base, 6).unwrap();
+        assert_eq!((l.memory_max, l.memory_swap), (mb(128) as u64, mb(256)));
+        let conflict = |b: Value, base: &crate::daemon::engine::Limits| match update_limits(&b, base, 6) {
+            Err(Error::Conflict(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(conflict(json!({"Memory": mb(256)}), &base), "Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time");
+        assert_eq!(conflict(json!({"CpuQuota": 50_000}), &base), "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+        let quota = limits_from(&json!({"CpuQuota": 50_000}));
+        assert_eq!(conflict(json!({"NanoCpus": 500_000_000}), &quota), "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+        let (l, _) = update_limits(&json!({"CpuPeriod": 200_000}), &quota, 6).unwrap();
+        assert_eq!((l.wire().cpu_quota, l.wire().cpu_period), (50_000, 200_000));
+        assert_eq!((base.wire().cpu_quota, base.wire().cpu_period), (100_000, 100_000), "--cpus 1: 100 ms every 100 ms");
+    }
+
+    #[test]
+    fn platform_fields_ctrs_cannot_honor_are_refused() {
+        let refused = |h: Value| match check_platform_fields(&h) {
+            Err(Error::BadRequest(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({"Runtime": "runsc"})), "unknown or invalid runtime name: runsc");
+        assert_eq!(refused(json!({"Isolation": "hyperv"})), "invalid isolation (hyperv): linux only supports 'default'");
+        assert!(refused(json!({"StorageOpt": {"size": "1G"}})).starts_with("--storage-opt is not supported"));
+        assert_eq!(refused(json!({"OomScoreAdj": 1001})), "Invalid value 1001, range for oom score adj is [-1000, 1000]");
+        assert!(refused(json!({"CgroupParent": "../x"})).contains("invalid cgroup parent"));
+        for ok in [json!({"Runtime": "runc"}), json!({"Isolation": "default", "StorageOpt": {}, "OomScoreAdj": -1000, "CgroupParent": "/ci/jobs/"}), json!({})] {
+            assert!(check_platform_fields(&ok).is_ok(), "{ok}");
+        }
     }
 }

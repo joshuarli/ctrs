@@ -44,7 +44,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 8 added `HostRelay`, which an older agent would answer "unexpected" to.
 /// 9 put a kind byte after the token on the `HostRelay` listener, for the
 /// published-port legs the agent opens there; an 8 agent's header is short.
-pub const PROTOCOL: u16 = 9;
+/// 10 added cpusets, memory reservation, swap and block IO weight to
+/// [`Limits`], which a 9 agent reads short and would drop from `Update`.
+pub const PROTOCOL: u16 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
@@ -452,8 +454,9 @@ pub struct RunSpec<'a> {
     pub opts: StrList<'a>,
 }
 
-/// cgroup limits (`--memory`, `--cpus`, `--cpu-shares`, `--pids-limit`).
-/// Zero means no limit.
+/// cgroup limits (`--memory`, `--cpus`, `--cpu-shares`, `--pids-limit`,
+/// `--cpuset-cpus`, `--memory-reservation`, `--memory-swap`,
+/// `--blkio-weight`). Zero and empty mean no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Limits {
     pub memory_max: u64,
@@ -465,6 +468,124 @@ pub struct Limits {
     pub pids_max: u32,
     /// `--shm-size` in bytes; 0 means 64 MiB.
     pub shm_size: u64,
+    /// `cpuset.cpus`; empty keeps every CPU the parent cgroup has.
+    pub cpuset_cpus: CpuSet,
+    /// `cpuset.mems`; empty keeps every memory node.
+    pub cpuset_mems: CpuSet,
+    /// `memory.low`: memory the kernel reclaims from this container only
+    /// after everything unprotected (`--memory-reservation`).
+    pub memory_low: u64,
+    pub swap: Swap,
+    /// `--blkio-weight`, 10–1000.
+    pub blkio_weight: u16,
+}
+
+/// `memory.swap.max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Swap {
+    /// Left as the kernel creates it: unlimited.
+    #[default]
+    Unset,
+    Unlimited,
+    Bytes(u64),
+}
+
+/// CPU or memory-node numbers below [`CpuSet::CAPACITY`], as cgroup
+/// `cpuset` files and Docker's `--cpuset-cpus` list them: `0-3,8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuSet([u64; 16]);
+
+/// Why a cpuset list did not parse, in Docker's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuSetError {
+    /// Not numbers and ranges: `invalid format`.
+    Format,
+    /// A range that runs backwards: `invalid range format`.
+    Range,
+    /// A number at or above [`CpuSet::CAPACITY`].
+    TooLarge,
+}
+
+impl CpuSet {
+    pub const CAPACITY: u32 = 1024;
+
+    /// Every number below `n`.
+    pub fn first(n: u32) -> CpuSet {
+        let mut s = CpuSet::default();
+        for i in 0..n.min(Self::CAPACITY) {
+            s.0[(i / 64) as usize] |= 1 << (i % 64);
+        }
+        s
+    }
+
+    /// `0-3,8`, as Docker's `parsers.ParseUintList` reads it; empty is the empty set.
+    pub fn parse(list: &str) -> Result<CpuSet, CpuSetError> {
+        let mut s = CpuSet::default();
+        if list.is_empty() {
+            return Ok(s);
+        }
+        let number = |n: &str| -> Result<u32, CpuSetError> {
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(CpuSetError::Format);
+            }
+            let v: u64 = n.parse().map_err(|_| CpuSetError::TooLarge)?;
+            if v >= u64::from(Self::CAPACITY) {
+                return Err(CpuSetError::TooLarge);
+            }
+            Ok(v as u32)
+        };
+        for part in list.split(',') {
+            let (lo, hi) = match part.split_once('-') {
+                Some((a, b)) => (number(a)?, number(b)?),
+                None => {
+                    let n = number(part)?;
+                    (n, n)
+                }
+            };
+            if hi < lo {
+                return Err(CpuSetError::Range);
+            }
+            for i in lo..=hi {
+                s.0[(i / 64) as usize] |= 1 << (i % 64);
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+
+    pub fn is_subset(&self, of: &CpuSet) -> bool {
+        self.0.iter().zip(of.0.iter()).all(|(a, b)| a & !b == 0)
+    }
+
+    fn contains(&self, i: u32) -> bool {
+        i < Self::CAPACITY && self.0[(i / 64) as usize] & (1 << (i % 64)) != 0
+    }
+
+    /// The list as the kernel writes it: ranges where numbers run on.
+    pub fn list(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let mut out = alloc::string::String::new();
+        let mut i = 0;
+        while i < Self::CAPACITY {
+            if !self.contains(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i + 1 < Self::CAPACITY && self.contains(i + 1) {
+                i += 1;
+            }
+            if !out.is_empty() {
+                out.push(',');
+            }
+            let _ = if start == i { write!(out, "{start}") } else { write!(out, "{start}-{i}") };
+            i += 1;
+        }
+        out
+    }
 }
 
 fn put_limits(out: &mut Vec<u8>, l: &Limits) {
@@ -474,10 +595,39 @@ fn put_limits(out: &mut Vec<u8>, l: &Limits) {
     put_u32(out, l.cpu_weight);
     put_u32(out, l.pids_max);
     put_u64(out, l.shm_size);
+    for set in [&l.cpuset_cpus, &l.cpuset_mems] {
+        for w in set.0 {
+            put_u64(out, w);
+        }
+    }
+    put_u64(out, l.memory_low);
+    match l.swap {
+        Swap::Unset => out.push(0),
+        Swap::Unlimited => out.push(1),
+        Swap::Bytes(n) => {
+            out.push(2);
+            put_u64(out, n);
+        }
+    }
+    out.extend_from_slice(&l.blkio_weight.to_le_bytes());
 }
 
 fn read_limits(r: &mut Reader<'_>) -> Result<Limits, DecodeError> {
-    Ok(Limits { memory_max: r.u64()?, cpu_quota: r.u64()?, cpu_period: r.u32()?, cpu_weight: r.u32()?, pids_max: r.u32()?, shm_size: r.u64()? })
+    let mut l = Limits { memory_max: r.u64()?, cpu_quota: r.u64()?, cpu_period: r.u32()?, cpu_weight: r.u32()?, pids_max: r.u32()?, shm_size: r.u64()?, ..Limits::default() };
+    for set in [&mut l.cpuset_cpus, &mut l.cpuset_mems] {
+        for w in set.0.iter_mut() {
+            *w = r.u64()?;
+        }
+    }
+    l.memory_low = r.u64()?;
+    l.swap = match r.u8()? {
+        0 => Swap::Unset,
+        1 => Swap::Unlimited,
+        2 => Swap::Bytes(r.u64()?),
+        _ => return Err(DecodeError::Truncated),
+    };
+    l.blkio_weight = r.u16()?;
+    Ok(l)
 }
 
 /// One container's resource use, read from its cgroup and network namespace.
@@ -1383,7 +1533,7 @@ mod tests {
     fn run_spec_lists_survive_encoding() {
         let mut buf = Vec::new();
         let net = Net { bridge: "ctrs0", ip: [172, 17, 0, 2], prefix: 16, gateway: [172, 17, 0, 1], extra_hosts: &["1.2.3.4 x"], dns_names: &["web"], opts: &["netns=c0", "nameserver=8.8.8.8"] };
-        let limits = Limits { memory_max: 256 << 20, cpu_quota: 150_000, cpu_period: 100_000, cpu_weight: 100, pids_max: 64, shm_size: 1 << 20 };
+        let limits = Limits { memory_max: 256 << 20, cpu_quota: 150_000, cpu_period: 100_000, cpu_weight: 100, pids_max: 64, shm_size: 1 << 20, cpuset_cpus: CpuSet::parse("1,3").unwrap(), swap: Swap::Bytes(1 << 20), ..Limits::default() };
         encode_run(&mut buf, "c1", &["sha256:top", "sha256:base"], &["echo", "hi"], &["A=1"], "/", "", "c1", 3, net, &["/a\t/b\tro"], &limits, 0b101, &["rlimit\t7\t1024\t2048"]);
         let Msg::Run(r) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(r.id, "c1");
@@ -1439,7 +1589,11 @@ mod tests {
         round(Msg::RemoveBridge { bridge: "ctrs3" });
         round(Msg::CopyStat { entry: FsEntry { name: "hosts", mode: 0o100644, size: 9, mtime: 3, mtime_nsec: 4, ino: 5 }, link: "" });
         round(Msg::CopyDone);
-        round(Msg::Update { id: "c1", limits: Limits { memory_max: 1, cpu_quota: 2, cpu_period: 3, cpu_weight: 4, pids_max: 5, shm_size: 6 } });
+        round(Msg::Update { id: "c1", limits: Limits { memory_max: 1, cpu_quota: 2, cpu_period: 3, cpu_weight: 4, pids_max: 5, shm_size: 6, ..Limits::default() } });
+        for swap in [Swap::Unset, Swap::Unlimited, Swap::Bytes(7)] {
+            let all = Limits { cpuset_cpus: CpuSet::parse("0,63-64,1023").unwrap(), cpuset_mems: CpuSet::first(1), memory_low: 8, swap, blkio_weight: 500, ..Limits::default() };
+            round(Msg::Update { id: "c1", limits: all });
+        }
         round(Msg::Freeze { id: "c1", frozen: true });
         round(Msg::StatsQuery { id: "c1" });
         round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, ..Default::default() }));
@@ -1482,6 +1636,26 @@ mod tests {
         let mut again = Vec::new();
         Msg::Copy(c).encode(&mut again);
         assert_eq!(buf, again);
+    }
+
+    #[test]
+    fn cpusets_read_and_write_as_docker_and_the_kernel_list_them() {
+        assert_eq!(CpuSet::parse("1,3").unwrap().list(), "1,3");
+        assert_eq!(CpuSet::parse("0-2,4").unwrap().list(), "0-2,4");
+        assert_eq!(CpuSet::parse("3,0,1,2").unwrap().list(), "0-3");
+        assert_eq!(CpuSet::parse("5-5").unwrap().list(), "5");
+        assert_eq!(CpuSet::parse("1023").unwrap().list(), "1023");
+        assert!(CpuSet::parse("").unwrap().is_empty());
+        assert_eq!(CpuSet::first(6).list(), "0-5");
+        for bad in ["abc", "1,", ",1", "1-", "-1", "1 ,2", "+1", "1-2-3"] {
+            assert_eq!(CpuSet::parse(bad), Err(CpuSetError::Format), "{bad}");
+        }
+        assert_eq!(CpuSet::parse("3-1"), Err(CpuSetError::Range));
+        assert_eq!(CpuSet::parse("1024"), Err(CpuSetError::TooLarge));
+        assert_eq!(CpuSet::parse("99999999999999999999"), Err(CpuSetError::TooLarge));
+        let six = CpuSet::first(6);
+        assert!(CpuSet::parse("1,3").unwrap().is_subset(&six));
+        assert!(!CpuSet::parse("0-63").unwrap().is_subset(&six));
     }
 
     #[test]

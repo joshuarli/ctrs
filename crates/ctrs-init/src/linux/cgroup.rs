@@ -6,16 +6,42 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use ctrs_proto::{ContainerStats, Limits};
+use ctrs_proto::{ContainerStats, Limits, Swap};
 
 use super::sys;
 
 /// Writes the limits into the cgroup. Zero fields mean "no limit".
 pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
     let write = |file: &str, value: String| fs::write(dir.join(file), value).map_err(|e| io::Error::new(e.kind(), format!("{file}: {e}")));
+    if l.blkio_weight > 0 {
+        // runc's choice: BFQ's own weight when the scheduler has one, else
+        // the io controller's, converted from blkio's 10–1000 range.
+        if dir.join("io.bfq.weight").exists() {
+            write("io.bfq.weight", l.blkio_weight.to_string())?;
+        } else {
+            write("io.weight", (1 + (u64::from(l.blkio_weight.max(10)) - 10) * 9999 / 990).to_string())?;
+        }
+    }
+    if !l.cpuset_cpus.is_empty() {
+        write("cpuset.cpus", l.cpuset_cpus.list())?;
+    }
+    if !l.cpuset_mems.is_empty() {
+        write("cpuset.mems", l.cpuset_mems.list())?;
+    }
     write("memory.max", if l.memory_max == 0 { "max".into() } else { l.memory_max.to_string() })?;
-    // No swap in the VM: a limit is a limit.
-    let _ = fs::write(dir.join("memory.swap.max"), "0");
+    let swap = match l.swap {
+        Swap::Unset => None,
+        Swap::Unlimited => Some("max".to_owned()),
+        Swap::Bytes(n) => Some(n.to_string()),
+    };
+    // A kernel without swap accounting has no swap to limit, which is
+    // where Docker leaves swap unlimited too.
+    if let Some(v) = swap
+        && dir.join("memory.swap.max").exists()
+    {
+        write("memory.swap.max", v)?;
+    }
+    write("memory.low", l.memory_low.to_string())?;
     let period = if l.cpu_period == 0 { 100_000 } else { l.cpu_period };
     write("cpu.max", if l.cpu_quota == 0 { format!("max {period}") } else { format!("{} {period}", l.cpu_quota) })?;
     write("cpu.weight", if l.cpu_weight == 0 { "100".into() } else { l.cpu_weight.clamp(1, 10_000).to_string() })?;

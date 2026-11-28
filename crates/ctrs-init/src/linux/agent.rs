@@ -824,10 +824,11 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             wait_for_lease(&mut dhcp, std::time::Duration::from_secs(3));
                         }
                         let join_pid = ctrs_proto::net_opts::values(spec.net.opts, ctrs_proto::net_opts::NETNS).next().and_then(|t| running_pid(&procs, t));
+                        let running = |id: &str| running_pid(&procs, id);
                         container::spawn(
                             &spec,
                             paths,
-                            NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns), join_pid },
+                            NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns), join_pid, running: &running },
                         )
                     };
                     match prepared {
@@ -844,9 +845,9 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 }
                 Ok(Msg::Exec(spec)) => {
                     let target = procs.values().find(|p| p.run.container.is_none() && p.run.id == spec.container_id);
-                    match target.map(|p| p.run.pid) {
+                    match target.and_then(|p| Some((p.run.pid, container::cgroup(&p.run)?.to_owned()))) {
                         None => Msg::Error(&format!("container {} is not running", spec.container_id)).encode(&mut out),
-                        Some(pid) => match container::exec(&spec, pid, paths) {
+                        Some((pid, cgroup)) => match container::exec(&spec, pid, &cgroup) {
                             Ok(run) => {
                                 let cloned_ns = sys::boottime_ns();
                                 Msg::Started { id: &run.id, pid: run.pid as u32 }.encode(&mut out);
@@ -986,30 +987,30 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     }
                     continue;
                 }
-                Ok(Msg::Update { id, limits }) => match running_pid(&procs, id) {
-                    Some(_) => match super::cgroup::apply_limits(&paths.cgroup.join(id), &limits) {
+                Ok(Msg::Update { id, limits }) => match running_cgroup(&procs, id) {
+                    Some(cg) => match super::cgroup::apply_limits(&cg, &limits) {
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::Freeze { id, frozen }) => match running_pid(&procs, id) {
-                    Some(_) => match super::cgroup::freeze(&paths.cgroup.join(id), frozen) {
+                Ok(Msg::Freeze { id, frozen }) => match running_cgroup(&procs, id) {
+                    Some(cg) => match super::cgroup::freeze(&cg, frozen) {
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&format!("freeze: {e}")).encode(&mut out),
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::StatsQuery { id }) => match running_pid(&procs, id) {
-                    Some(pid) => match super::cgroup::stats(&paths.cgroup.join(id), pid) {
+                Ok(Msg::StatsQuery { id }) => match running_pid(&procs, id).zip(running_cgroup(&procs, id)) {
+                    Some((pid, cg)) => match super::cgroup::stats(&cg, pid) {
                         Ok(s) => Msg::ContainerStats(s).encode(&mut out),
                         Err(e) => Msg::Error(&format!("stats: {e}")).encode(&mut out),
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::TopQuery { id }) => match running_pid(&procs, id) {
-                    Some(_) => {
-                        let lines = super::cgroup::top(&paths.cgroup.join(id));
+                Ok(Msg::TopQuery { id }) => match running_cgroup(&procs, id) {
+                    Some(cg) => {
+                        let lines = super::cgroup::top(&cg);
                         ctrs_proto::encode_top(&mut out, &lines);
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
@@ -1129,6 +1130,11 @@ fn memory_pressure_trigger() -> Option<std::fs::File> {
 /// A running container's init (not an exec).
 fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid_t> {
     procs.iter().find(|(_, p)| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).map(|(pid, _)| *pid)
+}
+
+/// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
+fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::path::PathBuf> {
+    procs.values().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
 }
 
 /// The host side of a container's `eth{n}` for n > 0: 15 characters at most.
@@ -1327,6 +1333,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
             continue;
         };
         if let Some(p) = procs.get_mut(&pid) {
+            container::kill_others(&p.run);
             p.exited = Some((code, sys::boottime_ns()));
             // Nobody will read input any more.
             p.input.clear();
