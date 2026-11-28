@@ -1,0 +1,17 @@
+{
+  "name": "ctrs-qualification",
+  "image": "public.ecr.aws/docker/library/alpine:3.22",
+  "features": {
+    "./local-marker": {"greeting": "hello-from-feature"},
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "installZsh": false,
+      "installOhMyZsh": false,
+      "username": "dev",
+      "userUid": "1000",
+      "userGid": "1000"
+    }
+  },
+  "remoteUser": "dev",
+  "containerEnv": {"QUALIFY_CONTAINER_ENV": "set"},
+  "postCreateCommand": "echo post-create-ran > /tmp/post-create"
+}

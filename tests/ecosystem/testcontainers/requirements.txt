@@ -1,0 +1,3 @@
+testcontainers[redis]==4.15.0
+redis==8.2.0
+psycopg[binary]==3.3.9
