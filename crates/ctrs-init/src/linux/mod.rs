@@ -55,6 +55,10 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
+        // Shared, as Docker Desktop's VM is: a bind with `rshared` or
+        // `rslave` propagation then has a peer to propagate with. Each
+        // container makes its own copy private before it mounts anything.
+        sys::remount(c"/", libc::MS_REC | libc::MS_SHARED)?;
         sys::sethostname(b"ctrs")?;
         // Containers may bind the VM's /etc/hostname, as on a Linux host.
         let _ = std::fs::write("/etc/hostname", "ctrs\n");

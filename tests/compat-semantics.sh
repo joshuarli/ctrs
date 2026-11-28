@@ -148,9 +148,9 @@ api_run() {
   return "$api_run_status"
 }
 
-# A shell in the engine host's mount namespace: the VM for ctrs, the
-# machine (or dind container) dockerd runs in for Docker.
-hostsh() { $D run --rm --privileged --pid host --network none "$I" nsenter -t 1 -m -- sh -c "$1"; }
+# What the engine host's PID 1 sees: the VM for ctrs, the machine (or dind
+# container) dockerd runs in for Docker. The VM has no shell to run there.
+host_cat() { $D run --rm --privileged --pid host "$I" cat "/proc/1/$1"; }
 
 # The engine host's own namespace of a kind, as its PID 1 has it.
 host_ns() { $D run --rm --privileged --pid host "$I" readlink "/proc/1/ns/$1"; }
@@ -445,7 +445,7 @@ fi
 
 if want mounts; then
   section "mounts"
-  matches host-root-shared "shared:[0-9]+" hostsh "grep ' / / ' /proc/self/mountinfo"
+  matches host-root-shared "^[0-9]+ [0-9]+ [0-9:]+ / / [^ ]+ shared:[0-9]+" host_cat mountinfo
   B=/srv/compat-$$
   propagation='grep " /m " /proc/self/mountinfo | grep -oE "(shared|master):" | tr -d "\n"; echo .'
   eq bind-rprivate "." $D run --rm -v "$B/a:/m" "$I" sh -c "$propagation"
@@ -465,17 +465,20 @@ if want mounts; then
   $D run -d --name cs-m3 -v "$B/s:/m" "$I" sleep 300 >/dev/null
   $D exec cs-m1 sh -c 'mkdir -p /m/sub && mount -t tmpfs tmpfs /m/sub && echo from-a > /m/sub/f'
   eq propagation-to-slave "from-a" $D exec cs-m2 cat /m/sub/f
-  eq propagation-to-host "from-a" hostsh "cat $B/s/sub/f"
+  eq propagation-to-host "from-a" host_cat "root$B/s/sub/f"
   eq propagation-private "missing" $D exec cs-m3 sh -c 'cat /m/sub/f 2>/dev/null || echo missing'
-  hostsh "umount $B/s/sub" >/dev/null 2>&1
-  hostsh "mkdir -p $B/r/sub && mount -t tmpfs tmpfs $B/r/sub && echo inner > $B/r/sub/f" >/dev/null
+  $D exec cs-m1 umount /m/sub
+  named cs-m4
+  $D run -d --name cs-m4 --privileged -v "$B/r:/m:rshared" "$I" sleep 300 >/dev/null
+  $D exec cs-m4 sh -c 'mkdir -p /m/sub && mount -t tmpfs tmpfs /m/sub && echo inner > /m/sub/f'
+
   eq bind-recursive "inner" $D run --rm -v "$B/r:/m" "$I" cat /m/sub/f
   touched='touch /m/x 2>&1 | sed "s/.*: //"; touch /m/sub/y 2>&1 | sed "s/.*: //"; echo done'
   eq bind-ro-recursive "Read-only file system|Read-only file system|done" $D run --rm -v "$B/r:/m:ro" "$I" sh -c "$touched"
   eq bind-nonrecursive "missing" $D run --rm --mount "type=bind,src=$B/r,dst=/m,bind-recursive=disabled" "$I" sh -c 'cat /m/sub/f 2>/dev/null || echo missing'
   eq bind-ro-nonrecursive "Read-only file system|done" $D run --rm --mount "type=bind,src=$B/r,dst=/m,readonly,bind-recursive=writable" "$I" sh -c "$touched"
   eq bind-ro-force-recursive "Read-only file system|Read-only file system|done" $D run --rm --mount "type=bind,src=$B/r,dst=/m,readonly,bind-recursive=readonly,bind-propagation=rprivate" "$I" sh -c "$touched"
-  hostsh "umount $B/r/sub" >/dev/null 2>&1
+  $D exec cs-m4 umount /m/sub
   fails bind-source-missing "bind source path does not exist: $B/nope" $D run --rm --mount "type=bind,src=$B/nope,dst=/m" "$I" true
   eq bind-create-mountpoint "d" api_run "{\"Image\":\"$I\",\"Cmd\":[\"sh\",\"-c\",\"stat -c %F /m | cut -c1\"],\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"$B/created\",\"Target\":\"/m\",\"BindOptions\":{\"CreateMountpoint\":true}}]}}"
   has bind-options-on-volume 'BindOptions must not be specified on mount type \"volume\"' api POST /containers/create "{\"Image\":\"$I\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"cs-v\",\"Target\":\"/v\",\"BindOptions\":{\"Propagation\":\"rshared\"}}]}}"
@@ -494,7 +497,7 @@ if want mounts; then
   $D volume rm cs-nocopy >/dev/null
   eq volume-copy "5" $D run --rm --mount type=volume,src=cs-nocopy,dst=/etc/apk "$I" sh -c 'ls /etc/apk | wc -l'
   $D volume rm -f cs-sub cs-nocopy >/dev/null 2>&1
-  hostsh "rm -rf $B" >/dev/null 2>&1
+  $D run --rm -v /srv:/srv-of-host "$I" rm -rf "/srv-of-host/compat-$$"
   cleanup
 fi
 

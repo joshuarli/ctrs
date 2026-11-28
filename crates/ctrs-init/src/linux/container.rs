@@ -1043,6 +1043,8 @@ struct Mount {
     /// Relative to the container root (the child mounts before pivot_root).
     target: CString,
     ro: bool,
+    /// How a read-only bind treats the mounts under it.
+    ro_kind: ReadOnly,
     dir: bool,
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
@@ -1051,13 +1053,52 @@ struct Mount {
     tmpfs_opts: Option<CString>,
     /// tmpfs mount flags (`noexec`, `nosuid`, `nodev`, `ro`).
     tmpfs_flags: libc::c_ulong,
+    /// The mounts under the source come along (Docker's default; not with
+    /// `bind-recursive=disabled`).
+    recursive: bool,
+    propagation: Propagation,
+    /// A detached copy of the source made in the agent's namespace, which
+    /// the child attaches: for shared and slave binds, so it stays a peer
+    /// of the source's mount when the child makes its own copy private,
+    /// and for a volume subpath, found where the agent sees the volume.
+    tree: Option<OwnedFd>,
 }
 
-/// `source\ttarget\tflags` entries. Flags: `ro`, `create` (make the source
-/// directory), `copyup`, `tmpfs` (source ignored) and tmpfs options and
-/// flags (`noexec`, `exec`, `nosuid`, …; later ones win). A volume with
-/// driver options adds `\ttype\tdevice\tflags(hex)\tdata`, and is mounted
-/// at its source first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnly {
+    /// The bind and every mount under it, where the kernel can (Docker 25+).
+    Recursive,
+    /// Only the bind (`bind-recursive=writable`).
+    TopOnly,
+    /// Every mount under it too, or fail (`bind-recursive=readonly`).
+    ForceRecursive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Propagation {
+    Private,
+    Shared,
+    Slave,
+}
+
+impl Propagation {
+    fn flags(self) -> libc::c_ulong {
+        match self {
+            Propagation::Private => libc::MS_PRIVATE,
+            Propagation::Shared => libc::MS_SHARED,
+            Propagation::Slave => libc::MS_SLAVE,
+        }
+    }
+}
+
+/// `source\ttarget\tflags` entries. Flags: `ro` (with `ro-nonrec` or
+/// `ro-rec`), `create` (make the source directory), `copyup`, `nonrec`, a
+/// propagation (`rprivate`, `rshared`, `rslave` and their non-recursive
+/// forms), `tmpfs` (source ignored) and tmpfs options and flags (`noexec`,
+/// `exec`, `nosuid`, …; later ones win). A volume with driver options adds
+/// `\ttype\tdevice\tflags(hex)\tdata`, and is mounted at its source
+/// first; after those (empty without a driver) may come a subpath of the
+/// volume to mount instead of all of it.
 fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
     let mut out = Vec::with_capacity(list.len());
     for m in list.iter() {
@@ -1077,7 +1118,19 @@ fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
             let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
             let tmpfs_flags = tmpfs_flags(&flags);
             let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-            out.push(Mount { source: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags });
+            out.push(Mount {
+                source: None,
+                target,
+                ro,
+                ro_kind: ReadOnly::Recursive,
+                dir: true,
+                copy_up: false,
+                tmpfs_opts: Some(CString::new(opts)?),
+                tmpfs_flags,
+                recursive: true,
+                propagation: Propagation::Private,
+                tree: None,
+            });
             continue;
         }
         // A missing source becomes a directory, as Docker does; one that is
@@ -1085,25 +1138,110 @@ fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
         if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
             fs::create_dir_all(src)?;
         }
-        if let (Some(kind), Some(device), Some(mflags), data) = (parts.next().filter(|k| !k.is_empty()), parts.next(), parts.next(), parts.next()) {
+        let (kind, device, mflags, data, subpath) = (parts.next().filter(|k| !k.is_empty()), parts.next(), parts.next(), parts.next(), parts.next());
+        if let (Some(kind), Some(device), Some(mflags)) = (kind, device, mflags) {
             super::volmount::ensure(src, kind, device, mflags, data.unwrap_or(""))?;
         }
-        let meta = fs::metadata(src).map_err(|e| io::Error::new(e.kind(), format!("mount source {src}: {e}")))?;
-        out.push(Mount {
-            source: Some(sys::cstr(src)?),
-            target,
-            ro,
-            dir: meta.is_dir(),
-            copy_up: flags.contains(&"copyup"),
-            tmpfs_opts: None,
-            tmpfs_flags: 0,
-        });
+        let meta = fs::metadata(src).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::new(e.kind(), format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")),
+            _ => io::Error::new(e.kind(), format!("mount source {src}: {e}")),
+        })?;
+        let propagation = match flags.iter().rev().find(|f| PROPAGATIONS.contains(f)).copied() {
+            Some("rshared" | "shared") => Propagation::Shared,
+            Some("rslave" | "slave") => Propagation::Slave,
+            _ => Propagation::Private,
+        };
+        let recursive = !flags.contains(&"nonrec");
+        let source = sys::cstr(src)?;
+        if propagation != Propagation::Private {
+            check_shared(&source, propagation)?;
+        }
+        let (dir, tree) = match subpath.filter(|s| !s.is_empty()) {
+            Some(sub) => {
+                // Looked up inside the volume, so its links cannot lead out.
+                let root = inroot::open_root(Path::new(src))?;
+                let found = inroot::open(root.as_fd(), Path::new(sub), Last::Exists)
+                    .map_err(|e| io::Error::new(e.kind(), format!("cannot access path {src}/{sub}: lstat {src}/{sub}: {}", super::hostopts::errno_text(&e))))?;
+                let dir = fs::metadata(Path::new(std::ffi::OsStr::from_bytes(found.proc_path().as_bytes()))).is_ok_and(|m| m.is_dir());
+                (dir, Some(clone_tree(Some(found.fd.as_fd()), c"", recursive)?))
+            }
+            None if propagation != Propagation::Private => (meta.is_dir(), Some(clone_tree(None, &source, recursive)?)),
+            None => (meta.is_dir(), None),
+        };
+        let ro_kind = if flags.contains(&"ro-nonrec") {
+            ReadOnly::TopOnly
+        } else if flags.contains(&"ro-rec") {
+            ReadOnly::ForceRecursive
+        } else {
+            ReadOnly::Recursive
+        };
+        out.push(Mount { source: Some(source), target, ro, ro_kind, dir, copy_up: flags.contains(&"copyup"), tmpfs_opts: None, tmpfs_flags: 0, recursive, propagation, tree });
     }
     // Parents before what's under them, as Docker sorts mounts: the CLI sends
     // `-v` in no set order, and `/app/node_modules` mounted before `/app`
     // would be hidden by it. The sort is stable, so equal depths keep theirs.
     out.sort_by_key(|m| depth(&m.target));
     Ok(out)
+}
+
+const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
+
+/// Docker's check before a shared or slave bind: the source must be on a
+/// shared mount (or a slave one, for `slave`), or there is nothing to
+/// propagate with.
+fn check_shared(source: &CStr, propagation: Propagation) -> io::Result<()> {
+    let path = Path::new(std::ffi::OsStr::from_bytes(source.to_bytes()));
+    let (mount_point, fields) = mount_of(path)?;
+    let shared = fields.iter().any(|f| f.starts_with("shared:"));
+    let slave = fields.iter().any(|f| f.starts_with("master:"));
+    if !shared && !(propagation == Propagation::Slave && slave) {
+        let what = if propagation == Propagation::Shared { "a shared" } else { "a shared or slave" };
+        return Err(io::Error::other(format!("path {} is mounted on {} but it is not {what} mount", path.display(), mount_point)));
+    }
+    Ok(())
+}
+
+/// A detached copy of the mount tree at `path` (relative to `dir`, or the
+/// object `dir` itself with an empty path), as a bind would make it. A copy
+/// of a shared mount stays in its peer group.
+fn clone_tree(dir: Option<BorrowedFd<'_>>, path: &CStr, recursive: bool) -> io::Result<OwnedFd> {
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    let mut flags = OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint;
+    if recursive {
+        flags |= libc::AT_RECURSIVE as libc::c_uint;
+    }
+    if dir.is_some() && path.is_empty() {
+        flags |= libc::AT_EMPTY_PATH as libc::c_uint;
+    }
+    let dirfd = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    // SAFETY: a valid descriptor (or AT_FDCWD) and NUL-terminated path; the
+    // result is a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_open_tree, dirfd, path.as_ptr(), flags) };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("bind {}: {e}", path.to_string_lossy())));
+    }
+    // SAFETY: a descriptor the kernel just returned, owned only here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// The mount `path` is on, from /proc/self/mountinfo: its mount point and
+/// its optional fields (`shared:N`, `master:N`).
+fn mount_of(path: &Path) -> io::Result<(String, Vec<String>)> {
+    let real = fs::canonicalize(path)?;
+    let info = fs::read_to_string("/proc/self/mountinfo")?;
+    let mut best: Option<(String, Vec<String>)> = None;
+    for line in info.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = f.iter().position(|x| *x == "-") else { continue };
+        let Some(point) = f.get(4) else { continue };
+        let point = point.replace("\\040", " ");
+        let within = real.starts_with(&point);
+        if within && best.as_ref().is_none_or(|(b, _)| point.len() >= b.len()) {
+            best = Some((point, f[6..sep].iter().map(|s| (*s).to_owned()).collect()));
+        }
+    }
+    best.ok_or_else(|| io::Error::other(format!("no mount holds {}", path.display())))
 }
 
 /// How deep a mount target is: `.` is 0, `app` 1, `app/node_modules` 2.
@@ -1170,12 +1308,61 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
             }
         }
     }
-    sys::mount(src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
+    match &m.tree {
+        Some(tree) => move_mount(tree, at.fd.as_fd())?,
+        None => sys::mount(src, &target, c"none", libc::MS_BIND | if m.recursive { libc::MS_REC } else { 0 }, None)?,
+    }
+    // The descriptor is the directory under the new mount; look again to
+    // reach the mount itself.
+    let mounted_at = inroot::open(root, t, Last::Exists)?;
+    let mounted = mounted_at.proc_path();
+    if m.tree.is_some() {
+        // An attached copy keeps the propagation of what it copied.
+        sys::remount(&mounted, m.propagation.flags() | if m.recursive { libc::MS_REC } else { 0 })?;
+    }
     if m.ro {
-        // The descriptor is the directory under the new mount; look again
-        // to reach the mount itself.
-        let at = inroot::open(root, t, Last::Exists)?;
-        sys::mount(c"none", &at.proc_path(), c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC, None)?;
+        sys::mount(c"none", &mounted, c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None)?;
+        if m.recursive && m.ro_kind != ReadOnly::TopOnly {
+            match read_only_below(&mounted) {
+                Err(e) if m.ro_kind == ReadOnly::ForceRecursive || e.raw_os_error() != Some(libc::ENOSYS) => {
+                    return Err(io::Error::new(e.kind(), format!("recursive read-only: {e}")));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Attaches a detached mount tree (from `clone_tree`) on the directory or
+/// file `target` is open on.
+fn move_mount(tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<()> {
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 4;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
+    // SAFETY: descriptors we own and empty NUL-terminated paths.
+    let r = unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), c"".as_ptr(), target.as_raw_fd(), c"".as_ptr(), MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("move_mount: {e}")));
+    }
+    Ok(())
+}
+
+/// Makes every mount under `path` read-only too (mount_setattr, Linux 5.12+).
+fn read_only_below(path: &CStr) -> io::Result<()> {
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    const MOUNT_ATTR_RDONLY: u64 = 1;
+    let attr = MountAttr { attr_set: MOUNT_ATTR_RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
+    // SAFETY: a valid NUL-terminated path and a mount_attr of the size passed.
+    let r = unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, path.as_ptr(), libc::AT_RECURSIVE, &attr as *const MountAttr, std::mem::size_of::<MountAttr>()) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1867,7 +2054,19 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0 };
+        let m = |t: &str| super::Mount {
+            source: None,
+            target: std::ffi::CString::new(t).unwrap(),
+            ro: false,
+            ro_kind: super::ReadOnly::Recursive,
+            dir: true,
+            copy_up: false,
+            tmpfs_opts: None,
+            tmpfs_flags: 0,
+            recursive: true,
+            propagation: super::Propagation::Private,
+            tree: None,
+        };
         let mut mounts = [m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();

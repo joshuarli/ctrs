@@ -1115,6 +1115,9 @@ fn resolve_server(host: &str) -> Option<String> {
     addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).map(|a| a.ip().to_string())
 }
 
+/// Bind propagation modes, as `-v` and `--mount` name them.
+const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
+
 /// `-v`, `--mount`, `--tmpfs`, `-v /path` and the image's VOLUME lines.
 fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mounts, Error> {
     let host = &body["HostConfig"];
@@ -1126,8 +1129,11 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         Ok(())
     };
     // One entry: kind is "bind" | "volume" | "tmpfs"; for binds `create_missing`
-    // says whether a missing source directory is made (-v) or an error (--mount).
-    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, out: &mut Mounts| -> Result<(), Error> {
+    // says whether a missing source directory is made (-v) or an error (--mount),
+    // and `extra` holds the guest's bind flags (propagation, recursion, kind
+    // of read-only); for a volume, `nocopy`, and `subpath` mounts only that
+    // directory of it.
+    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, subpath: Option<&str>, out: &mut Mounts| -> Result<(), Error> {
         check_target(dst)?;
         let flag = |more: &str| {
             let mut f: Vec<&str> = more.split(',').filter(|x| !x.is_empty()).collect();
@@ -1139,14 +1145,16 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Ctrs's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket(src) } else { None };
+        let propagation = extra.split(',').find(|f| PROPAGATIONS.contains(f)).unwrap_or("rprivate");
+        let bind_flags = |create: bool| [if create { "create" } else { "" }, extra].iter().filter(|f| !f.is_empty()).copied().collect::<Vec<_>>().join(",");
         match kind {
             "bind" if engine_sock.is_some() => {
-                out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag(&bind_flags(false))));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": propagation}));
             }
             "bind" if src == SSH_AGENT_SOCK => {
-                out.guest.push(format!("{src}\t{dst}\t{}", flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{src}\t{dst}\t{}", flag(&bind_flags(false))));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": propagation}));
             }
             "bind" => {
                 if !src.starts_with('/') {
@@ -1157,8 +1165,8 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
                 let here = if cfg!(target_os = "macos") { mac_source(src) } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    out.guest.push(format!("{src}\t{dst}\t{}", flag(if create_missing { "create" } else { "" })));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                    out.guest.push(format!("{src}\t{dst}\t{}", flag(&bind_flags(create_missing))));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": propagation}));
                     return Ok(());
                 };
                 let p = std::path::Path::new(&here);
@@ -1169,17 +1177,24 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
                     std::fs::create_dir_all(p).map_err(Error::Io)?;
                 }
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src), flag("")));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": "rprivate"}));
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src), flag(&bind_flags(false))));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": propagation}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
                 let v = engine.volume_ensure(&name, json!({}), anonymous)?;
                 let path = super::volumes::guest_path(&name);
-                let copy = if extra.contains("nocopy") { "create" } else { "create,copyup" };
+                let copy = if extra.split(',').any(|f| f == "nocopy") || subpath.is_some() { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
-                let vol = super::volumes::guest_mount_fields(&v.options, guest_bind_source, resolve_server);
+                let mut vol = super::volumes::guest_mount_fields(&v.options, guest_bind_source, resolve_server);
+                if let Some(sub) = subpath {
+                    if vol.is_empty() {
+                        vol.push_str("\t\t\t\t");
+                    }
+                    vol.push('\t');
+                    vol.push_str(sub);
+                }
                 out.guest.push(format!("{path}\t{dst}\t{}{vol}", flag(copy)));
                 out.info.push(json!({"Type": "volume", "Name": name, "Source": path, "Destination": dst, "Driver": "local", "Mode": "z", "RW": !ro, "Propagation": ""}));
                 if anonymous {
@@ -1201,10 +1216,21 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
     for b in strings(&host["Binds"]).unwrap_or_default() {
         let (src, dst, opts) = super::binds::split(&b)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
-        let ro = opts.split(',').any(|o| o == "ro");
+        let modes: Vec<&str> = opts.split(',').filter(|o| !o.is_empty()).collect();
+        let valid = modes.iter().all(|o| matches!(*o, "rw" | "ro" | "z" | "Z" | "nocopy" | "consistent" | "cached" | "delegated") || PROPAGATIONS.contains(o))
+            && modes.iter().filter(|o| matches!(**o, "rw" | "ro")).count() <= 1
+            && modes.iter().filter(|o| PROPAGATIONS.contains(o)).count() <= 1;
+        if !valid {
+            return Err(Error::BadRequest(format!("invalid mode: {opts}")));
+        }
+        let ro = modes.contains(&"ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
-        let extra = if opts.split(',').any(|o| o == "nocopy") { "nocopy" } else { "" };
-        add(kind, src, dst, ro, extra, true, &mut out)?;
+        let extra = match kind {
+            "volume" if modes.contains(&"nocopy") => "nocopy",
+            "bind" => modes.iter().find(|o| PROPAGATIONS.contains(o)).copied().unwrap_or(""),
+            _ => "",
+        };
+        add(kind, src, dst, ro, extra, true, None, &mut out)?;
     }
     for m in host["Mounts"].as_array().into_iter().flatten() {
         let kind = m["Type"].as_str().unwrap_or("bind");
@@ -1213,8 +1239,48 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         let src = src.as_str();
         let dst = m["Target"].as_str().unwrap_or("");
         let ro = m["ReadOnly"].as_bool().unwrap_or(false);
+        for (options, owner) in [("BindOptions", "bind"), ("VolumeOptions", "volume"), ("TmpfsOptions", "tmpfs")] {
+            if !m[options].is_null() && kind != owner && matches!(kind, "bind" | "volume" | "tmpfs") {
+                return Err(Error::BadRequest(format!("{options} must not be specified on mount type {kind:?}")));
+            }
+        }
+        let invalid = |why: String| Error::BadRequest(format!("invalid mount config for type {kind:?}: {why}"));
         let extra = match kind {
-            "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
+            "bind" => {
+                let b = &m["BindOptions"];
+                let mut f = Vec::new();
+                match b["Propagation"].as_str().unwrap_or("") {
+                    "" => {}
+                    p if PROPAGATIONS.contains(&p) => f.push(p),
+                    p => return Err(invalid(format!("invalid propagation mode: {p}"))),
+                }
+                let set = |k: &str| b[k].as_bool() == Some(true);
+                if set("NonRecursive") {
+                    f.push("nonrec");
+                }
+                if ro && set("ReadOnlyNonRecursive") {
+                    f.push("ro-nonrec");
+                } else if ro && set("ReadOnlyForceRecursive") {
+                    f.push("ro-rec");
+                }
+                if set("CreateMountpoint") {
+                    f.push("create");
+                }
+                f.join(",")
+            }
+            "volume" => {
+                let v = &m["VolumeOptions"];
+                let mut f = Vec::new();
+                if v["NoCopy"].as_bool() == Some(true) {
+                    f.push("nocopy".to_owned());
+                }
+                if let Some(sub) = v["Subpath"].as_str().filter(|s| !s.is_empty())
+                    && (sub.starts_with('/') || sub.split('/').any(|c| c == "..") || sub.contains(['\t', '\n']))
+                {
+                    return Err(invalid("subpath must be a relative path within the volume".into()));
+                }
+                f.join(",")
+            }
             "tmpfs" => {
                 let mut o = Vec::new();
                 if let Some(size) = m["TmpfsOptions"]["SizeBytes"].as_u64() {
@@ -1223,11 +1289,13 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
                 if let Some(mode) = m["TmpfsOptions"]["Mode"].as_u64() {
                     o.push(format!("mode={mode:o}"));
                 }
-                // API 1.46+: `[["exec"], ["nr_inodes", "1000"]]`.
+                // API 1.46+: `[["exec"]]`; Docker takes no other option here.
                 for kv in m["TmpfsOptions"]["Options"].as_array().into_iter().flatten() {
                     let kv: Vec<&str> = kv.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    if !kv.is_empty() {
-                        o.push(kv.join("="));
+                    match kv.as_slice() {
+                        [] => {}
+                        [flag @ ("exec" | "noexec")] => o.push((*flag).to_owned()),
+                        [name, ..] => return Err(invalid(format!("invalid option: {name}"))),
                     }
                 }
                 o.join(",")
@@ -1245,13 +1313,16 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
             engine.volume_ensure_with(src, m["VolumeOptions"]["Labels"].clone(), options)?;
         }
-        add(kind, src, dst, ro, &extra, false, &mut out)?;
+        let create = extra.split(',').any(|f| f == "create");
+        let extra = extra.split(',').filter(|f| *f != "create").collect::<Vec<_>>().join(",");
+        let subpath = m["VolumeOptions"]["Subpath"].as_str().filter(|s| kind == "volume" && !s.is_empty());
+        add(kind, src, dst, ro, &extra, create, subpath, &mut out)?;
     }
     if let Some(map) = host["Tmpfs"].as_object() {
         for (dst, opts) in map {
             // `--tmpfs /x:noexec,size=64m`: flags and options alike.
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
-            add("tmpfs", "", dst, false, &opts, false, &mut out)?;
+            add("tmpfs", "", dst, false, &opts, false, None, &mut out)?;
         }
     }
     // `-v /path` (no source) arrives in `Volumes`; the image's VOLUME lines
@@ -1266,7 +1337,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
     for dst in anonymous {
         let taken = out.info.iter().any(|i| i["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.trim_end_matches('/')));
         if !taken {
-            add("volume", "", &dst, false, "", false, &mut out)?;
+            add("volume", "", &dst, false, "", false, None, &mut out)?;
         }
     }
     Ok(out)
