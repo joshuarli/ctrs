@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | `8354088` for the Compose, ecosystem and e2e results; `d670da8` for `tests/compat-buildx.sh`; the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
+| ctrs | `8354088` for the Compose, ecosystem and e2e results; `95d9865` for `tests/compat-buildx.sh` (default 164/168, container 126/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -44,7 +44,7 @@ run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
 guest kernel patches this run's `Image` predates; that row rests on the last
 green full run at `b5ec34b`.
 
-**Rows:** 127 — verified 104 (one of them at `b5ec34b`), unqualified 8, refused 9, wrong 6. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 130 — verified 107 (one of them at `b5ec34b`), unqualified 8, refused 8, wrong 7. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -89,7 +89,7 @@ green full run at `b5ec34b`.
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
 | LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*` | |
 | LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown` | a slow destination drops lines where Docker blocks (CTRS-34); TLS transports refused |
-| `platform` query | verified | e2e `rosetta-*`, `native-again` | |
+| `platform` query | verified | e2e `rosetta-*`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
 
 ## Containers: operations
@@ -121,9 +121,9 @@ green full run at `b5ec34b`.
 | --- | --- | --- | --- |
 | pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth` | |
 | pull `--all-tags` | wrong | `api.rs` `pull` | an absent tag pulls `latest` only |
-| push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push` | single-platform manifest only; CTRS-33 |
+| push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms pushes the one present, with Docker's message |
 | tag, remove | verified | e2e `tag*`, `rmi*` | |
-| save, load (docker archive) | verified | e2e `save`, `load*` | |
+| save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`) |
 | import | unqualified | `api.rs` `import_image` | |
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
@@ -143,14 +143,16 @@ green full run at `b5ec34b`.
 | Default driver, untagged build | wrong | compat-buildx `untagged` | the reported image ID is the index digest, which image lookup does not match yet, so `docker run $(docker build -q .)` fails |
 | Default driver `--push`, `-o type=image`, push without a local copy | verified | compat-buildx `push`, `output-image`, `push-nostore` | |
 | OCI, tar, local and `type=docker,dest=` exports; multiple outputs | verified | compat-buildx `oci-dest`, `tar-dest`, `local-dest`, `docker-dest`, `multi-output*` | |
-| Annotations | verified when pushed; refused into the local store | compat-buildx `annotation-push`, `annotation-store` | CTRS-33 |
+| Annotations | verified | compat-buildx `annotation-push`, `annotation-store` | |
 | docker-container builder, every case above | verified | compat-buildx `container` | |
 | Secrets, SSH, registry auth, named contexts (directory and `docker-image://`), cache local/registry/inline, Bake | verified | compat-buildx `secret`, `ssh`, `auth`, `contexts`, `context-local-image`, `cache-*`, `bake` | both drivers |
 | Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart`; compat-buildx `engine-restart` | |
-| Build cancellation by the client; builder restart | verified | compose `cancel-build-*`; compat-buildx `cancel`, `builder-restart` | |
+| Build cancellation by the buildx client | wrong | compat-buildx `cancel` fails on both drivers from `d61f610`; passed at `d670da8`; compose `cancel-build-*` passed at `8354088` | the client never exits after SIGINT; CTRS-41 |
+| Builder restart | verified | compat-buildx `builder-restart` | |
 | Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
-| Local multi-platform index, explicit SBOM and provenance, `docker load` of a multi-platform archive | refused | compat-buildx `multiplatform-image`, `attest-image`, `load-multiplatform-oci`, `load-sbom-oci` | pushed intact with `store=false`; CTRS-33 |
-| buildx automatic provenance in the local copy | wrong | `docs/decisions.md` 2026-11-28 | dropped locally, kept on push; CTRS-33 |
+| Local multi-platform index, explicit SBOM and provenance, `docker load` of a multi-platform archive | verified | compat-buildx `multiplatform-image`, `attest-image`, `load-multiplatform-oci`, `load-sbom-oci` | `--load` of these is still refused by buildx, since ctrs reports no containerd store |
+| Other platforms of a default-driver multi-platform build from a locally pulled base | wrong | compat-buildx `multiplatform-image` `run --platform linux/amd64` | the build mirror serves the local single-platform pull for every platform; CTRS-40 |
+| buildx automatic provenance in the local copy | verified | compat-buildx `provenance-default` | |
 | `docker load` of a single-platform OCI layout | verified | compat-buildx `load-oci` | |
 | Classic builder (`/build`) | unqualified | `daemon/builder.rs` | |
 
@@ -166,6 +168,7 @@ green full run at `b5ec34b`.
 | Network prune | unqualified | `api.rs` `network_prune` | `until` refused |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
 | Published UDP port, or a container's own published port, via the gateway | wrong | D4 lane differential | Docker answers both; CTRS-37 |
+| `host.docker.internal` when the macOS firewall has not allowed the ctrs binary | verified | `ports::tests::the_nat_relay_is_announced_only_after_the_probe_reaches_it`; e2e `host-internal*` | host traffic stays on vsock until a probe reaches the NAT relay; the allowed NAT path is not run end to end |
 | Fixed published port beside another program's listener in the other address form | verified | e2e `port-shared-with-wildcard`, `port-shared-with-address` | refused with the holder named, as Docker refuses it |
 | Volume create, inspect, list filters, remove, in-use refusal, prune | verified | e2e `vol-*`, `filter-volume-*` | |
 | Volume drivers other than local | refused | `api.rs` `volume_create` | |

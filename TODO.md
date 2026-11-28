@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 40
+Next: 42
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -25,6 +25,24 @@ Next: 40
 - **Where:** crates/ctrs/src/daemon/ports.rs; host relay vsock path
 - **Problem:** When the daemon binary lacks macOS Local Network access, host traffic uses vsock; on that path host.docker.internal stops answering once any port has been published and stays broken after the container is removed. Reproduced on main 791b8fc alone by the D4 lane.
 - **Recommendation:** Reproduce with a daemon lacking Local Network access, find where publishing changes the host-relay path, fix it, and add a regression test.
+- **Fix with:** root-cause
+- **Effort:** M
+
+### CTRS-40 · P2 · Multi-platform default-driver builds get the local single-platform pull for every platform
+
+- **Area:** ctrs · build mirror
+- **Where:** crates/ctrs/src/daemon/mirror.rs (manifest GET answers a local pull); ctrs-image pull keeps one platform
+- **Problem:** A FROM of an image pulled locally for one platform is served by the build mirror as a single manifest, which BuildKit accepts for every platform: the amd64 child of a two-platform build gets arm64 alpine (same layer in both children). Docker resolves each platform from the registry index.
+- **Recommendation:** Keep the registry index as the root on pull, serve that index from the mirror, and let absent children fall through to the registry; test with compat-buildx multiplatform-image run --platform linux/amd64.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-41 · P2 · buildx cancel: the interrupted client never exits after SIGINT
+
+- **Area:** ctrs · buildkit session
+- **Where:** crates/ctrs/src/daemon/buildgrpc.rs and the /session hijack; tests/compat-buildx.sh cancel
+- **Problem:** compat-buildx cancel fails on both the default and container drivers at d61f610 and later: after SIGINT the buildx client keeps running instead of exiting, where Docker cancels the solve and the client exits. It passed at d670da8.
+- **Recommendation:** Bisect d670da8..d61f610, find which side holds the session or solve stream open after the client cancels, and fix it with the cancel case as the regression.
 - **Fix with:** root-cause
 - **Effort:** M
 
