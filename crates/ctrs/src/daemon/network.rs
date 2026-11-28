@@ -539,6 +539,56 @@ pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ip
     Ok((out, out6))
 }
 
+/// The MTU of a container's interfaces, which the bridge takes from them.
+const CONTAINER_MTU: i64 = 1500;
+
+/// `strconv.ParseBool`, in Docker's words when it fails.
+fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(format!("failed to parse {key} value: {value} (strconv.ParseBool: parsing {value:?}: invalid syntax)")),
+    }
+}
+
+/// Checks `docker network create -o` options as Docker's bridge driver
+/// parses them. A value is kept only when ctrs's bridge behaves as it
+/// asks, which for every option but one is its default; any other is
+/// refused. Options Docker does not know are kept: they change nothing on
+/// either engine.
+fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> Result<(), String> {
+    let Some(options) = options.as_object() else { return Ok(()) };
+    for (key, value) in options {
+        let value = value.as_str().ok_or_else(|| format!("invalid network option {key}: the value must be a string"))?;
+        let parse_error = |why: &str| format!("failed to parse {key} value: {value} ({why})");
+        let applied = match key.as_str() {
+            "com.docker.network.driver.mtu" => {
+                let mtu: i64 = value.parse().map_err(|_| parse_error(&format!("strconv.Atoi: parsing {value:?}: invalid syntax")))?;
+                if mtu < 0 {
+                    return Err(format!("invalid MTU number: {mtu}"));
+                }
+                mtu == 0 || mtu == CONTAINER_MTU
+            }
+            "com.docker.network.bridge.enable_icc" | "com.docker.network.bridge.enable_ip_masquerade" => parse_bool(key, value)?,
+            "com.docker.network.bridge.inhibit_ipv4" => !parse_bool(key, value)?,
+            "com.docker.network.enable_ipv4" => parse_bool(key, value)? == ipv4,
+            "com.docker.network.enable_ipv6" => parse_bool(key, value)? == ipv6,
+            "com.docker.network.bridge.host_binding_ipv4" => value.parse::<std::net::IpAddr>().map_err(|_| parse_error("nil ip"))? == std::net::Ipv4Addr::UNSPECIFIED,
+            "com.docker.network.bridge.gateway_mode_ipv4" | "com.docker.network.bridge.gateway_mode_ipv6" => match value {
+                "" | "nat" => true,
+                "nat-unprotected" | "routed" | "isolated" => false,
+                _ => return Err(parse_error(&format!("unknown gateway mode {value}"))),
+            },
+            "com.docker.network.bridge.name" | "com.docker.network.container_iface_prefix" | "com.docker.network.bridge.trusted_host_interfaces" => value.is_empty(),
+            _ => true,
+        };
+        if !applied {
+            return Err(format!("ctrs does not support network option {key}={value}"));
+        }
+    }
+    Ok(())
+}
+
 impl Networks {
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
         let path = root.join("networks.json");
@@ -612,6 +662,7 @@ impl Networks {
         if s.no_ipv4 && s.ipam.is_some() {
             return Err("invalid network config: an IPv4 subnet was given, but IPv4 is disabled (--ipv4=false)".into());
         }
+        check_driver_options(&s.options, !s.no_ipv4, s.ipv6)?;
         let taken: Vec<([u8; 4], u8)> = self.list.iter().filter(|n| !n.bridge.is_empty()).map(|n| (n.subnet, n.prefix)).collect();
         let (subnet, gateway) = match &s.ipam {
             Some(ipam) => {
@@ -879,6 +930,58 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ctrs-net-test-{}-{}", std::process::id(), now_ns()));
         std::fs::create_dir_all(&dir).unwrap();
         (Networks::load(&dir).unwrap(), dir)
+    }
+
+    /// Docker's bridge options: bad values fail in Docker's words, defaults
+    /// and options Docker does not know are kept, and every value whose
+    /// effect ctrs does not apply is refused rather than ignored.
+    #[test]
+    fn bridge_driver_options_are_checked_and_unapplied_ones_refused() {
+        let (mut n, dir) = nets();
+        let mut create = |opts: serde_json::Value| n.create(&format!("o{}", now_ns()), Settings { options: opts, ..Default::default() }).map(|net| net.options);
+        let kept = serde_json::json!({
+            "com.docker.network.driver.mtu": "0",
+            "com.docker.network.bridge.enable_icc": "true",
+            "com.docker.network.bridge.enable_ip_masquerade": "1",
+            "com.docker.network.bridge.host_binding_ipv4": "0.0.0.0",
+            "com.docker.network.bridge.name": "",
+            "com.docker.network.bridge.inhibit_ipv4": "false",
+            "com.docker.network.bridge.gateway_mode_ipv4": "nat",
+            "com.docker.network.enable_ipv6": "false",
+            "foo": "bar",
+        });
+        assert_eq!(create(kept.clone()).unwrap(), kept);
+        let container_mtu = serde_json::json!({"com.docker.network.driver.mtu": "1500", "com.docker.network.enable_ipv4": "true"});
+        assert_eq!(create(container_mtu.clone()).unwrap(), container_mtu);
+        for (key, value, error) in [
+            ("com.docker.network.driver.mtu", "abc", "failed to parse com.docker.network.driver.mtu value: abc (strconv.Atoi: parsing \"abc\": invalid syntax)"),
+            ("com.docker.network.driver.mtu", "-1", "invalid MTU number: -1"),
+            ("com.docker.network.bridge.enable_icc", "maybe", "failed to parse com.docker.network.bridge.enable_icc value: maybe (strconv.ParseBool: parsing \"maybe\": invalid syntax)"),
+            ("com.docker.network.bridge.host_binding_ipv4", "nope", "failed to parse com.docker.network.bridge.host_binding_ipv4 value: nope (nil ip)"),
+            ("com.docker.network.bridge.gateway_mode_ipv4", "bogus", "failed to parse com.docker.network.bridge.gateway_mode_ipv4 value: bogus (unknown gateway mode bogus)"),
+        ] {
+            assert_eq!(create(serde_json::json!({ key: value })).unwrap_err(), error, "{key}={value}");
+        }
+        for (key, value) in [
+            ("com.docker.network.driver.mtu", "1400"),
+            ("com.docker.network.bridge.enable_icc", "false"),
+            ("com.docker.network.bridge.enable_ip_masquerade", "false"),
+            ("com.docker.network.bridge.host_binding_ipv4", "127.0.0.1"),
+            ("com.docker.network.bridge.name", "br-mine"),
+            ("com.docker.network.bridge.inhibit_ipv4", "true"),
+            ("com.docker.network.bridge.gateway_mode_ipv4", "routed"),
+            ("com.docker.network.bridge.gateway_mode_ipv6", "isolated"),
+            ("com.docker.network.container_iface_prefix", "net"),
+            ("com.docker.network.bridge.trusted_host_interfaces", "eth1"),
+            ("com.docker.network.enable_ipv6", "true"),
+        ] {
+            let e = create(serde_json::json!({ key: value })).unwrap_err();
+            assert_eq!(e, format!("ctrs does not support network option {key}={value}"), "{key}={value}");
+        }
+        assert!(create(serde_json::json!({"com.docker.network.driver.mtu": 1400})).unwrap_err().contains("string"));
+        drop(create);
+        assert_eq!(n.all().len(), 5, "only the three built-in networks and the two accepted ones exist");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
