@@ -96,6 +96,23 @@ Default profile = Docker's deny-list shape, enforced per container:
   with the x32 mask because the released VM is aarch64 (the x32 block
   exists in source for the x86_64 build).
 
+A `--security-opt seccomp=<profile>` profile replaces the default filter,
+as on Docker, with three deliberate differences at the VM boundary:
+
+- The host boundary (vsock and io_uring, above) still comes first: a
+  profile that allows them does not reach them.
+- Only the native architecture's syscalls run. A profile's
+  `architectures` and `archMap` are ignored; every other architecture gets
+  EPERM, as with the default filter.
+- `SECCOMP_FILTER_FLAG_SPEC_ALLOW` applies only when the profile lists it,
+  as runc does. The default filter always sets it (see the reason in
+  `crates/ctrs-init/src/linux/seccomp.rs`).
+
+A profile is checked at create, not at the first start, and is not read
+for a `--privileged` container, which runs without one on both engines.
+`tests/compat-semantics.sh seccomp` runs Docker's own default profile and
+a profile with argument and capability conditions against both engines.
+
 The matrix fixture (`conformance/seccomp/run.sh`) compiles a static probe
 and replays every probe syscall under default, `no-new-privileges`,
 `seccomp=unconfined`, `--privileged`, eight single `--cap-add` modes, and
@@ -129,10 +146,51 @@ the guest.
   asked. Every host page the guest reads through virtiofs is also
   readable by anything in the guest.
 - A container can see only its own rootfs, its volumes, and its mounts.
-  Mount propagation inside the guest is private; the host never sees a
-  container's mount table.
+  Its mounts are private to it unless it asks for `rshared` or `rslave`
+  propagation on a bind (below); the Mac never sees a container's mount
+  table.
 - The engine maps container uids through the guest's user namespace, so
   host file ownership does not leak into a container as root.
+
+### Host namespaces and other Docker options at the VM boundary
+
+On Docker Desktop and OrbStack, "host" in a container option means the
+VM, and so it does here. Each of these is Docker's semantics, and each
+gives a container more of the guest than the default:
+
+- `--pid host`: the container sees every process in the VM, including
+  other containers' and the agent. With `CAP_KILL` (a default capability)
+  it can signal any of them except the agent: the agent is the VM's PID 1
+  and handles no signal, so the kernel drops what the container sends it.
+  Reading another process's `/proc/<pid>/environ` or memory still needs
+  `CAP_SYS_PTRACE`. A container that shares a PID namespace (`host` or
+  `container:<id>`) is not its init; when its main process exits, the
+  agent kills the rest of its cgroup, as runc does.
+- `--ipc host` shares the VM's SysV IPC and `/dev/shm`. A `shareable`
+  container's `/dev/shm` is a tmpfs the agent mounts under
+  `/run/ctrs/<id>/shm`, so `--ipc container:<id>` joiners see the same
+  files; only a `shareable` container lends its namespace.
+- `--uts host` gives the VM's hostname (`ctrs`); with `CAP_SYS_ADMIN` the
+  container could change it for the whole VM.
+- `--cgroupns host` shows the VM's whole cgroup tree, read-only unless the
+  container is privileged or asks for `writable-cgroups=true`.
+- The VM's root mount is shared, as Docker Desktop's is, so `rshared` and
+  `rslave` binds propagate. A mount a container makes under an `rshared`
+  bind appears in the VM at the source path and in every container that
+  binds it `rslave` or `rshared`. Default binds stay `rprivate`.
+- `systempaths=unconfined` (empty `MaskedPaths` and `ReadonlyPaths`)
+  leaves `/proc/sys` writable, which includes `kernel.core_pattern`: a path
+  to code the VM's kernel runs as root. That is a VM compromise, not a Mac
+  one, and the same grant as on Docker.
+- No LSM is loaded in the guest kernel, so `apparmor=` and `label=` change
+  nothing, as on Docker on such a kernel.
+
+Log drivers (`syslog`, `gelf`, `fluentd`) send from the daemon on the
+Mac, where dockerd sends from its own host: on Docker Desktop that is the
+VM. Here a log address such as `udp://127.0.0.1:514` is the Mac's
+loopback, which reaches a container's published port. ctrs has no TLS
+client for log drivers, so `tcp+tls://` syslog and fluentd TLS are
+refused.
 
 ### DNS relay and the Mac
 
