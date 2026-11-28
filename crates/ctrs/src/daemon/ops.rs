@@ -389,6 +389,10 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if used.contains(&i.config_digest) || (dangling_only && !i.name.starts_with("sha256:")) {
             continue;
         }
+        let created = std::time::UNIX_EPOCH + Duration::from_secs(time::parse_unix(&i.created).max(0) as u64);
+        if !f.labels(&super::api::image_labels(engine, &i)) || !until_ok(&f, created) {
+            continue;
+        }
         if engine.store.remove_image(&i.name)?.is_some() {
             reclaimed += i.size;
             deleted.push(json!({"Untagged": i.name}));

@@ -477,8 +477,9 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     Ok(Value::Array(
         list.iter()
-            .filter(|i| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(&Value::Null))
-            .map(|i| {
+            .map(|i| (i, image_labels(engine, i)))
+            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels))
+            .map(|(i, labels)| {
                 json!({
                     "Id": i.config_digest,
                     "ParentId": "",
@@ -488,7 +489,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
                     "Size": i.size,
                     "SharedSize": -1,
                     "VirtualSize": i.size,
-                    "Labels": null,
+                    "Labels": labels,
                     "Containers": -1,
                     // Not Docker's: when this image arrived here, for the window.
                     "Pulled": i.pulled_at,
@@ -496,6 +497,15 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             .collect(),
     ))
+}
+
+/// An image's labels, from its config: an object, or null with none.
+pub(super) fn image_labels(engine: &Engine, image: &ctrs_image::Image) -> Value {
+    let cfg: Value = engine.store.read_config(&image.config_digest).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    match &cfg["config"]["Labels"] {
+        Value::Object(m) if !m.is_empty() => Value::Object(m.clone()),
+        _ => Value::Null,
+    }
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {

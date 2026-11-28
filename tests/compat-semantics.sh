@@ -6,7 +6,8 @@
 #   CTRS_SOCKET=/path/to/ctrs.sock tests/compat-semantics.sh [SECTION...]
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
-# Sections: resources update namespaces security seccomp logging mounts fields.
+# Sections: resources update namespaces security seccomp logging mounts fields
+# images.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -513,6 +514,31 @@ if want fields; then
   eq volume-driver-local "ok" $D run --rm --volume-driver local -v cs-vd:/v "$I" sh -c 'touch /v/x && echo ok'
   cleanup
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1
+fi
+
+if want images; then
+  section "image filters"
+  named cs-img
+  $D run --name cs-img "$I" true >/dev/null
+  $D commit -c 'LABEL compat.mark=1' cs-img compat-img:labelled >/dev/null
+  $D commit cs-img compat-img:plain >/dev/null
+  $D rm cs-img >/dev/null
+  kept() {
+    for i in compat-img:labelled compat-img:plain; do
+      if $D image inspect "$i" >/dev/null 2>&1; then printf '%s ' "$i"; fi
+    done
+  }
+  eq images-label-filter "compat-img:labelled" $D images --filter label=compat.mark=1 --format '{{.Repository}}:{{.Tag}}'
+  eq images-label-filter-key "compat-img:labelled" $D images --filter label=compat.mark --format '{{.Repository}}:{{.Tag}}'
+  $D image prune -a -f --filter label=compat.absent=1 >/dev/null
+  eq image-prune-label-matches-nothing "compat-img:labelled compat-img:plain " kept
+  $D image prune -a -f --filter label=compat.mark=1 --filter until=24h >/dev/null
+  eq image-prune-until-keeps-new "compat-img:labelled compat-img:plain " kept
+  $D image prune -a -f --filter label!=compat.mark --filter label=compat.absent >/dev/null
+  eq image-prune-label-not "compat-img:labelled compat-img:plain " kept
+  $D image prune -a -f --filter label=compat.mark=1 >/dev/null
+  eq image-prune-label "compat-img:plain " kept
+  $D rmi compat-img:plain >/dev/null 2>&1
 fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
