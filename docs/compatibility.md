@@ -35,7 +35,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | `tests/compose.py` | 127 / 7 | 134 / 0 |
 | `tests/ecosystem/testcontainers.py` | 0 / 6 (defaults); 10 / 1 with `TESTCONTAINERS_HOST_OVERRIDE` | 11 / 0 |
 | `tests/ecosystem/devcontainer.py` | 1 / 1 | 12 / 0 |
-| `conformance/http/connection-close.py` | fail | pass |
+| `conformance/http/connection-close.py` | pass (D4 lane) | pass |
 | `tests/e2e.sh` (ctrs only, unchanged since `8354088`) | 498 / 11 | — |
 
 The reference sees Mac paths through ctrs's own virtiofs, so it is not an
@@ -44,7 +44,7 @@ run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
 guest kernel patches this run's `Image` predates; that row rests on the last
 green full run at `b5ec34b`.
 
-**Rows:** 125 — verified 98 (one of them at `b5ec34b`), unqualified 8, refused 9, wrong 10. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 127 — verified 104 (one of them at `b5ec34b`), unqualified 8, refused 9, wrong 6. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -160,17 +160,19 @@ green full run at `b5ec34b`.
 | --- | --- | --- | --- |
 | Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*` | |
 | Network drivers other than bridge | refused | `api.rs` `network_create` | |
-| Network driver options (`com.docker.network.*`) | wrong | `network.rs`; `-o com.docker.network.driver.mtu=1400` gives MTU 1500 (reference: 1400) | stored and shown, never applied |
+| Network driver options: `com.docker.network.driver.mtu`; other bridge options | verified; refused unless default | `network::tests::bridge_driver_options_are_checked_and_unapplied_ones_refused`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | unknown keys kept as Docker keeps them; CTRS-39 |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
 | Network connect, disconnect, aliases | verified | e2e `connect*`, `disconnect*` | |
 | Network prune | unqualified | `api.rs` `network_prune` | `until` refused |
-| Published port from inside a container via the bridge gateway | wrong | Testcontainers default run; `redis-cli -h <gateway> -p <published>` refused | reachable through `host.docker.internal` |
+| Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
+| Published UDP port, or a container's own published port, via the gateway | wrong | D4 lane differential | Docker answers both; CTRS-37 |
+| Fixed published port beside another program's listener in the other address form | verified | e2e `port-shared-with-wildcard`, `port-shared-with-address` | refused with the holder named, as Docker refuses it |
 | Volume create, inspect, list filters, remove, in-use refusal, prune | verified | e2e `vol-*`, `filter-volume-*` | |
 | Volume drivers other than local | refused | `api.rs` `volume_create` | |
 | `/_ping`, `/version`, `/info`, `/auth` | verified | e2e engine section, `login*` | `/info` `ContainersPaused` always 0 |
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
-| A request for an API version newer than 1.47 | wrong | `GET /v1.99/version` answers 200 | Docker 29 answers 400 "client version is too new"; ctrs serves 1.47 semantics (Docker 29: 1.54), so features after 1.47 are absent |
-| HTTP `Connection: close` and HTTP/1.0 | wrong | `conformance/http/connection-close.py` fails on ctrs | connection stays open |
+| A request for an API version newer than 1.47 | verified | `http::version_tests` | 400 "client version 1.99 is too new. Maximum supported API version is 1.47"; ctrs serves 1.47 semantics (Docker 29: 1.54), so features after 1.47 are unavailable |
+| HTTP `Connection: close` and HTTP/1.0 | verified | `conformance/http/connection-close.py`; `http::persistence_tests` | ctrs answers `HTTP/1.1` where Docker answers `HTTP/1.0`, and streams chunked to HTTP/1.0 clients |
 | events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code` | `daemon`, `scope` filters accepted, not applied |
 | system df | verified | e2e `system-df*` | |
 | Engine socket mounted into a container | verified | Testcontainers `ryuk-reaps-session` (override run); Dev Containers builds | |
@@ -213,7 +215,7 @@ port mappings and single project share are not adopted.
 - Streaming, close and error propagation: `logs-follow-streams-to-exit`,
   `attach-exit-code`, `run-stdin-full-duplex`, `run-die-event-exit-code`,
   `build-error-propagates`, `pull-error-propagates` (verified); a requested
-  close is not honored (`connection-close.py`, wrong).
+  close is honored (`connection-close.py`, verified).
 - Bind-source identity: `bind-*` in `tests/compose.py` (verified).
 - Build-result locality: `build-result-in-local-store`,
   `build-local-image-no-pull` and tagless names (verified).
@@ -228,7 +230,7 @@ port mappings and single project share are not adopted.
 
 | Workload | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| Testcontainers with defaults, in a container on the engine | wrong | `tests/ecosystem/testcontainers.py` | fails: Ryuk unreachable (gateway port refused, CTRS-28) |
+| Testcontainers with defaults, in a container on the engine | verified | `tests/ecosystem/testcontainers.py` | 11/0 on ctrs main `791b8fc` plus the D4 lane |
 | Testcontainers with `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` | verified | same suite: Postgres, Redis, network name and alias, exec, logs, Ryuk reaping | diagnostic run |
 | Testcontainers Ryuk prune | verified | `ryuk-prune-keeps-unlabelled-images` | |
 | Dev Containers `up` with local and published features | wrong | `tests/ecosystem/devcontainer.py` `up-succeeds` | fails: the CLI's UID rebuild `FROM` the tagless features image (Build row) |
