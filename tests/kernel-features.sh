@@ -7,7 +7,7 @@
 # every line. Started from issue #14's probe. Any engine can run it:
 #
 #   docker run --rm --privileged -v "$PWD/tests/kernel-features.sh:/k.sh" alpine:3.22 sh /k.sh
-timeout 120 apk add -q nftables iptables ip6tables ebtables iproute2 iproute2-ss ipset ipvsadm >/dev/null 2>&1 || { echo "setup FAIL: apk add"; exit 1; }
+timeout 120 apk add -q nftables iptables ip6tables ebtables iproute2 iproute2-ss ipset ipvsadm util-linux-misc python3 >/dev/null 2>&1 || { echo "setup FAIL: apk add"; exit 1; }
 
 say() { if [ "$2" = 0 ]; then echo "$1 ok"; else echo "$1 FAIL: $(head -c 200 /tmp/e | tr '\n' ' ')"; fi; }
 # run NAME COMMAND...: one check, ok when the command succeeds.
@@ -21,6 +21,37 @@ nftr() {
 
 # process accounting that supervisors read
 run proc-children test -r "/proc/$$/task/$$/children"
+# syscalls debuggers, CRIU and libc tests expect of a distribution kernel
+cat >/tmp/sys.py <<'PY'
+import ctypes, os, platform, sys
+libc = ctypes.CDLL(None, use_errno=True)
+arm = platform.machine() == "aarch64"
+nr = {"kcmp": 272 if arm else 312, "userfaultfd": 282 if arm else 323}
+def check(ok):
+    if not ok:
+        sys.exit(os.strerror(ctypes.get_errno()))
+which = sys.argv[1]
+if which == "process_vm_readv":
+    class iovec(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+    src = ctypes.create_string_buffer(b"crossmem"); dst = ctypes.create_string_buffer(8)
+    local, remote = iovec(ctypes.addressof(dst), 8), iovec(ctypes.addressof(src), 8)
+    check(libc.process_vm_readv(os.getpid(), ctypes.byref(local), 1, ctypes.byref(remote), 1, 0) == 8 and dst.raw == b"crossmem")
+elif which == "tid-address":
+    out = ctypes.c_void_p()
+    check(libc.prctl(40, ctypes.byref(out), 0, 0, 0) == 0)
+elif which == "kcmp":
+    check(libc.syscall(nr["kcmp"], os.getpid(), os.getpid(), 0, 0, 0) == 0)
+elif which == "userfaultfd":
+    check(libc.syscall(nr["userfaultfd"], os.O_CLOEXEC | 1) >= 0)
+elif which == "dnotify":
+    fd = os.open("/tmp", os.O_RDONLY)
+    check(libc.fcntl(fd, 1026, 4) == 0)
+elif which == "tagged-addr":
+    check(not arm or libc.prctl(56, 0, 0, 0, 0) >= 0)
+PY
+for c in process_vm_readv tid-address kcmp userfaultfd dnotify tagged-addr; do run "syscall-$c" python3 /tmp/sys.py "$c"; done
+run loop-device sh -c 'f=$(losetup -f) && truncate -s 1M /tmp/loop.img && losetup "$f" /tmp/loop.img && losetup -d "$f"'
 
 # nftables expressions (issue #14's list first)
 nftr reject-tcp inet prerouting "meta l4proto tcp reject with tcp reset"
