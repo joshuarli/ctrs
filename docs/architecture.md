@@ -81,4 +81,4 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Linux host proof | `tests/linux-host.sh` — needs Linux (N-1) |
 | Firewall | netns fixtures in `conformance/fixtures/` (CTRS-11/13) — needs the guest VM or Linux root |
-| Guest kernel options | `guest::kernel_option_tests`, xtask `page_size_*`; `tests/guest-memory.sh` (huge pages, hugetlbfs, NUMA) in a container — needs an engine |
+| Guest kernel options | `guest::kernel_option_tests`, xtask `page_size_*`; `tests/guest-memory.sh` (huge pages, hugetlbfs, NUMA) and `tests/sched-fifo-progress.sh` in a container — need an engine |

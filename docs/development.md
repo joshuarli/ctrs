@@ -241,7 +241,8 @@ docker run --rm --cap-add SYS_NICE alpine numactl --hardware   # after apk add n
   the volume `o=pagesize=2M` or `o=pagesize=1G`.
 
 `tests/guest-memory.sh` checks huge pages, hugetlbfs and NUMA placement in a
-container. Its header shows how to run it.
+container. `tests/sched-fifo-progress.sh` checks `SCHED_FIFO` progress.
+Both scripts' headers show how to run them.
 
 ## Architecture
 

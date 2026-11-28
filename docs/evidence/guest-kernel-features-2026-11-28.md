@@ -1,8 +1,8 @@
-# Guest kernel features for crabc: huge pages, NUMA, 16 KiB pages (2026-11-28)
+# Guest kernel features for crabc: huge pages, NUMA, 16 KiB pages, SCHED_FIFO (2026-11-28)
 
-CTRS-17 to CTRS-19 were filed for crabc (`~/d/crabc`). Its mimalloc port must
-qualify `MAP_HUGETLB` and hugetlbfs, NUMA placement with `mbind` and 16 KiB
-base pages natively on arm64 Linux. The OrbStack guests
+CTRS-17 to CTRS-20 were filed for crabc (`~/d/crabc`). Its mimalloc port must
+qualify `MAP_HUGETLB` and hugetlbfs, NUMA placement with `mbind`, 16 KiB base
+pages and `SCHED_FIFO` progress natively on arm64 Linux. The OrbStack guests
 it used have none of these. The user-facing options are in
 [development.md](../development.md#guest-kernel-options), and the decisions
 in [decisions.md](../decisions.md).
@@ -129,3 +129,62 @@ with the unchanged `ctrs-init`. Results on it:
   checks fail in `env` on a `PATH` entry containing a space
   (`Custom.app/Contents/MacOS`).
 
+## CTRS-20: SCHED_FIFO progress
+
+`tests/sched-fifo-progress.sh` reproduces crabc's stall on the ctrs guest:
+
+```sh
+docker run --rm --cap-add SYS_NICE -v "$PWD/tests:/t:ro" alpine:3.22 sh /t/sched-fifo-progress.sh 6   # exit 1
+```
+
+```text
+sched_rt_runtime_us 950000
+pair trial 2 STALL: phase 1, progress 0, owner ops 334181677, no progress for 302 ms
+  task 22 (fifo) R ... -21 0 2 ... 16 20 1 ...      (waiter: runnable, CPU 16, FIFO 20, never ran)
+pair: 4 of 6 trials stalled; pair-sleep: 0 of 6; saturate: 6 of 6 ok, longest ordinary-thread gap 950-1247 ms
+```
+
+The stalls in `pair`:
+
+- **Trigger.** A running SCHED_OTHER thread changes itself to SCHED_FIFO 10
+  with `pthread_setschedparam` and spins without blocking. A SCHED_FIFO 20
+  thread pinned to the same CPU then wakes from its own `nanosleep` timer and
+  is never scheduled. That is crabc's `getset` setup.
+- **Frequency.** 4 of 6, 4 of 8 and 4 of 8 trials in separate runs, on CPU 16
+  and on CPU 5 alike. crabc saw 3 of 6 on OrbStack.
+- **What a stall looks like.** The owner runs at full speed (1.3 to 1.6 G
+  loop iterations and 500 ms of `se.sum_exec_runtime` per 0.5 s). The waiter
+  stays runnable with `nr_switches` 1 and no runtime, until `RLIMIT_RTTIME`
+  or `SIGKILL` ends the owner. A SCHED_OTHER task pinned to that CPU is not
+  served by the fair deadline server either: one was runnable there for
+  minutes with no runtime.
+- **What ends it.** The CPU recovers once the switched thread blocks. With
+  one 1 ms sleep after the policy change (`pair-sleep`), and when the owner
+  turned FIFO before the waiter existed and then blocked waiting for it,
+  0 trials of 6, 8 and 8 stalled. Once running, the waiter's 5,900
+  preemptions per trial all happen, with gaps of at most 13 ms.
+
+Ruled out:
+
+- **RT throttling.** In 6.18.58 `sched_rt_runtime_exceeded()` is compiled only
+  with `CONFIG_RT_GROUP_SCHED` (`kernel/sched/rt.c`). ctrs leaves that off, so
+  `sched_rt_runtime_us` throttles nothing. CFS tasks get 50 ms a second from
+  the fair deadline server instead: `saturate` (one FIFO spinner per vCPU)
+  kept an ordinary thread progressing with gaps of 949 to 1,247 ms in 16 of
+  16 trials.
+- **`CONFIG_RT_GROUP_SCHED`.** It is off, so `SCHED_FIFO` is allowed in
+  container cgroups and there is no per-group RT budget.
+- **Timer migration.** `kernel.timer_migration=0` stalled 4 of 6 as well.
+- **IPI delivery and vCPU preemption.** 12,000
+  `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` calls, each an IPI to a vCPU
+  spinning in user space (SCHED_OTHER and SCHED_FIFO, CPUs 16 and 5),
+  returned in 5 to 14 µs on average, 23 ms at worst, and never hung. During
+  a stall the vCPU runs the owner at full speed, and the VM process used one
+  host core.
+
+The defect is in the guest kernel's scheduler (Linux 6.18.58): after a
+running thread switches itself into SCHED_FIFO, its CPU stops preempting it
+until it blocks. No ctrs setting or option causes this. A fix needs the
+upstream scheduler change identified, then a patch or kernel update. Until
+then a program avoids the stall by blocking once after it changes its own
+policy. Both tested orderings did that.
