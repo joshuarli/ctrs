@@ -74,10 +74,10 @@ success (see `crates/ctrs/src/daemon/mirror.rs`,
    attrs: `type=docker`/`type=image` without push →
    `type=image,"name=<mirror-repo>/<requested-tag>",push=true,
    registry=<mirror>`. Untagged builds get the archive-convention
-   config-digest name (existing retag logic). Multi-platform /
-   attestation exporters need the same treatment or an explicit
-   refusal — decide during implementation, do not silently drop
-   attestations (orbstack emits a provenance manifest list today).
+   config-digest name (existing retag logic). Multi-platform builds,
+   attestations and annotations take the same path: the store keeps
+   the index BuildKit pushes to the mirror as the image's root, with
+   every platform and attestation in it (decided 2026-11-28).
 
 5. **Result.** Image lands in the ctrs store via mirror ingest +
    retag — compressed blobs, content dedup, no docker-archive tar,
@@ -128,8 +128,8 @@ strictly larger. Status quo (documented structural gap, matched
   `Exporter{Type=1, Attrs=2 map<string,string>}`). gRPC frame =
   1B flag + 4B BE len + protobuf. Rewrite type `docker`/`image`
   without `push=true` → `type=image`, `name=<mirror push ref>`,
-  `push=true`, `registry=<mirror>`. Multi-platform/attestation/
-  `--push`/`--output` → fail closed.
+  `push=true`, `registry=<mirror>`. Unknown exporter options fail
+  closed; multi-platform and attestation exports are stored whole.
 - `/session` conn: buildx is the h2 **server** (session attachables);
   buildkitd reaches it via `session.Manager.HandleConn` →
   `grpcClientConn` (h2 **client**). HandleConn is in-process only —

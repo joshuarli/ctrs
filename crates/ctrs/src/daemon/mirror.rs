@@ -411,6 +411,8 @@ fn parse_push(path: &str, token: &str) -> Option<Push> {
 }
 
 const MAX_MANIFEST: u64 = 8 << 20;
+/// The media type of an attestation manifest's layers.
+const IN_TOTO: &str = "application/vnd.in-toto+json";
 
 /// The body as a reader of exactly its bytes (content-length or
 /// chunked), for `r` positioned just past the headers.
@@ -648,13 +650,20 @@ fn manifests_ref_insert(repo: &str, reference: &str, digest: &str) {
     refs().lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{repo}:{reference}"), digest.to_owned());
 }
 
-/// A pushed manifest: an image index resolves to its selected platform
-/// manifest; an image manifest becomes an image record named after the
-/// push repo and ref (the build retags it when it ends).
+/// A pushed manifest, kept in the store as a blob so the image keeps the
+/// root it came in, every platform and attestation: an image index resolves
+/// to its selected platform manifest; an image manifest becomes an image
+/// record named after the push repo and ref (the build retags it when it
+/// ends), unless it holds attestations.
 fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -> io::Result<()> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {e}")))?;
     let digest = ctrs_image::store::sha256_digest(bytes);
     crate::diag::debug!("mirror manifest PUT", repo = repo, reference = reference, digest = digest.clone(), index = v["manifests"].is_array());
+    if !engine.store.blob_path(&digest)?.is_file() {
+        let mut blob = engine.store.blob_writer(&digest)?;
+        blob.write_all(bytes)?;
+        blob.finish()?;
+    }
     manifests().lock().unwrap_or_else(|e| e.into_inner()).insert(digest.clone(), bytes.to_vec());
     if let Some(entries) = v["manifests"].as_array() {
         // An index (or manifest list): pick the entry for this host's
@@ -684,9 +693,9 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
             media_type: l["mediaType"].as_str().unwrap_or_default().to_owned(),
         });
     }
-    // Attestation manifests carry no layers; they are not images.
-    if layers.is_empty() {
-        crate::diag::debug!("mirror manifest skipped", repo = repo, reference = reference, reason = "no layers");
+    // Attestation manifests hold in-toto statements, not filesystem layers.
+    if layers.is_empty() || layers.iter().all(|l| l.media_type == IN_TOTO) {
+        crate::diag::debug!("mirror manifest skipped", repo = repo, reference = reference, reason = "not an image");
         return Ok(());
     }
     // A registry refuses a manifest whose blobs it does not have

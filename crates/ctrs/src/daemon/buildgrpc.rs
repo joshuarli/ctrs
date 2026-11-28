@@ -549,10 +549,6 @@ const CARRY_ATTRS: &[&str] = &[
 /// buildx sends `prefer-image-digest` with every docker-driver export and
 /// `unpack=false` with `type=registry`.
 const DROP_ATTRS: &[&str] = &["prefer-image-digest", "unpack"];
-/// The provenance buildx requests for every build on a driver that can
-/// attest (build/opt.go), unless the user set `--provenance`.
-const DEFAULT_PROVENANCE: &str = "mode=min,inline-only=true";
-const PUSH_WITHOUT_STORE: &str = "push without a local copy (--output type=registry,name=NAME,store=false) or export to a file (--output type=oci,dest=FILE)";
 
 /// Go's `strconv.ParseBool`, with BuildKit's empty value meaning true.
 fn export_bool(key: &str, value: &str) -> Result<bool, String> {
@@ -569,7 +565,6 @@ struct MobyExport {
     names: Vec<String>,
     push: bool,
     store: bool,
-    annotations: Vec<String>,
     carried: Vec<(String, String)>,
 }
 
@@ -586,11 +581,7 @@ fn read_moby(attrs: &[(String, String)]) -> Result<MobyExport, String> {
                 }
             }
             key if DROP_ATTRS.contains(&key) => {}
-            key if key.starts_with("annotation") => {
-                m.annotations.push(key.to_owned());
-                m.carried.push((k.clone(), v.clone()));
-            }
-            key if CARRY_ATTRS.contains(&key) => m.carried.push((k.clone(), v.clone())),
+            key if key.starts_with("annotation") || CARRY_ATTRS.contains(&key) => m.carried.push((k.clone(), v.clone())),
             key => return Err(format!("ctrs does not implement the image export option {key} for the docker driver: use a docker-container builder")),
         }
     }
@@ -605,27 +596,6 @@ fn local_tag(name: &str) -> Result<String, String> {
         return Err(format!("invalid reference format: {name}: a tag, not a digest"));
     }
     Ok(r.short())
-}
-
-/// What the local store cannot keep from this solve's frontend request:
-/// it holds one platform per image and no attestations.
-fn unstorable(frontend: &[(String, String)]) -> Option<String> {
-    let get = |k: &str| frontend.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
-    if let Some(p) = get("platform").filter(|p| p.split(',').filter(|s| !s.trim().is_empty()).count() > 1) {
-        return Some(format!("ctrs keeps one platform per image, so a --platform {p} build cannot load into its image store without losing platforms: {PUSH_WITHOUT_STORE}, or build one platform"));
-    }
-    let attests: Vec<&str> = frontend
-        .iter()
-        .filter(|(k, v)| k.starts_with("attest:") && !(k == "attest:provenance" && v == DEFAULT_PROVENANCE))
-        .map(|(k, _)| k.trim_start_matches("attest:"))
-        .collect();
-    if !attests.is_empty() {
-        return Some(format!(
-            "ctrs's image store keeps no attestations, so the {} attestation cannot load into it: {PUSH_WITHOUT_STORE}, or drop it (--provenance=false --sbom=false)",
-            attests.join(" and ")
-        ));
-    }
-    None
 }
 
 fn exporter_message(attrs: &[(String, String)]) -> Vec<u8> {
@@ -644,9 +614,6 @@ fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<PushTarget>
     let mut targets = Vec::new();
     let mut load = None;
     if m.store {
-        if !m.annotations.is_empty() {
-            return Err(format!("ctrs's image store keeps no manifest annotations, so {} cannot load into it: {PUSH_WITHOUT_STORE}", m.annotations.join(", ")));
-        }
         let tags = m.names.iter().map(|n| local_tag(n)).collect::<Result<Vec<_>, _>>()?;
         let target = mirror().ok_or("ctrs's image mirror is not listening, so the build cannot load into its image store; the daemon log says why")?;
         targets.push(target.push_ref);
@@ -688,8 +655,6 @@ fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Sol
     if !exporters.iter().any(|(_, kind, _)| kind == "moby") {
         return SolvePlan::Forward;
     }
-    let frontend: Option<Vec<_>> = fields.iter().filter(|f| f.field == 7 && f.wire == 2).map(|f| parse_map_entry(&msg[f.content.0..f.content.1])).collect();
-    let Some(frontend) = frontend else { return SolvePlan::Forward };
     let mut replaced = HashMap::new();
     let mut appended = Vec::new();
     let mut loads = Vec::new();
@@ -701,11 +666,6 @@ fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Sol
             Ok(m) => m,
             Err(e) => return SolvePlan::Refuse(e),
         };
-        if m.store
-            && let Some(why) = unstorable(&frontend)
-        {
-            return SolvePlan::Refuse(why);
-        }
         let (em, load) = match translate_moby(&m, mirror) {
             Ok(t) => t,
             Err(e) => return SolvePlan::Refuse(e),
@@ -1752,16 +1712,19 @@ mod tests {
     }
 
     #[test]
-    fn what_the_store_cannot_keep_is_refused_not_flattened() {
-        let tagged: &[(&str, &str)] = &[("name", "app")];
-        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("platform", "linux/amd64,linux/arm64")]))).contains("one platform per image"));
-        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("attest:sbom", ""), ("attest:provenance", "mode=max")]))).contains("sbom and provenance attestation"));
-        assert!(refusal(plan(&solve(&[("moby", tagged)], &[("attest:provenance", "mode=min")]))).contains("attestation"));
-        assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("annotation.org.opencontainers.image.title", "t")])], &[]))).contains("annotation.org.opencontainers.image.title"));
+    fn every_platform_attestation_and_annotation_loads_into_the_store() {
+        let title = ("annotation.org.opencontainers.image.title", "t");
+        for frontend in [
+            vec![("platform", "linux/amd64,linux/arm64")],
+            vec![("attest:sbom", ""), ("attest:provenance", "mode=max")],
+            vec![("attest:provenance", "mode=min,inline-only=true"), ("platform", "linux/arm64")],
+        ] {
+            let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[("name", "app"), title])], &frontend)));
+            assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true"), title]))]);
+            assert_eq!(loads[0].tags, vec!["app:latest".to_owned()]);
+        }
         assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("name-canonical", "true")])], &[]))).contains("name-canonical"));
         assert!(refusal(plan(&solve(&[("moby", &[("name", "app"), ("store", "maybe")])], &[]))).contains("non-bool"));
-        // buildx's own default provenance and a single platform load.
-        rewritten(plan(&solve(&[("moby", tagged)], &[("attest:provenance", DEFAULT_PROVENANCE), ("platform", "linux/arm64")])));
     }
 
     #[test]

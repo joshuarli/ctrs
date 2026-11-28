@@ -777,15 +777,17 @@ case_platform() {
     miss "could not copy the OCI export out of the harness"; plat_rc=1
   fi
 
-  echo "-- multi-platform local load is refused"
-  local load_err
-  if load_err=$(isoc "docker load < /root/export.oci.tar" 2>&1); then
-    miss "multi-platform OCI load unexpectedly succeeded"; plat_rc=1
-  else
-    case "$load_err" in
-      *"one platform per image"*) ok "multi-platform OCI load fails clearly: $(head -1 <<< "$load_err")" ;;
-      *) miss "multi-platform OCI load message unexpected: $load_err"; plat_rc=1 ;;
+  echo "-- multi-platform local load keeps both platforms"
+  local load_out loaded_id
+  if load_out=$(isoc "docker load < /root/export.oci.tar" 2>&1); then
+    loaded_id=$(sed -n 's/^Loaded image ID: //p' <<< "$load_out" | head -1)
+    case "$(isoc "docker image inspect --format '{{.Architecture}}' $loaded_id" 2>&1)" in
+      arm64) ok "multi-platform OCI load kept, arm64 by default: $loaded_id" ;;
+      *) miss "multi-platform OCI load: no arm64 image $loaded_id ($load_out)"; plat_rc=1 ;;
     esac
+    isoc "docker rmi -f $loaded_id" >/dev/null 2>&1 || true
+  else
+    miss "multi-platform OCI load failed: $load_out"; plat_rc=1
   fi
 
   isoc "docker rmi -f $tag" >/dev/null 2>&1 || true

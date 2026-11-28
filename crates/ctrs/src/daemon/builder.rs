@@ -1563,13 +1563,14 @@ fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_ima
 /// `retag_pushed` with the tag list spelled out: the h2c path learns
 /// the tags from the SolveRequest's exporter attrs, not build Options.
 /// Each image keeps the manifest and root digests BuildKit pushed it as,
-/// which is how buildx names a docker-driver build's image.
+/// which is how buildx names a docker-driver build's image, and the root
+/// itself with every platform and attestation in it. The temporary records
+/// go only once the kept ones name the root, which keeps their blobs.
 pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -> Result<Vec<ctrs_image::Image>, String> {
     let pushed = super::mirror::take_pushed(repo);
-    for name in &pushed.drop {
-        let _ = engine.store.remove_image(name);
-    }
+    let root = pushed.root.clone().filter(|r| engine.store.blob_path(r).is_ok_and(|p| p.is_file()));
     let mut out = Vec::new();
+    let mut temporary = pushed.drop;
     for super::mirror::PushedImage { name, manifest } in pushed.keep {
         let Some(image) = engine.store.find(&name).map_err(|e| e.to_string())? else { continue };
         let tags: Vec<String> = if tags.is_empty() { vec![image.config_digest.clone()] } else { tags.to_vec() };
@@ -1578,11 +1579,17 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -
             if !manifest.is_empty() {
                 tagged.digest = manifest.clone();
                 tagged.index_digest = pushed.root.clone().filter(|r| *r != manifest);
+                tagged.root = root.clone();
             }
             engine.store.put_image(tagged.clone()).map_err(|e| e.to_string())?;
             out.push(tagged);
         }
-        engine.store.remove_image(&name).map_err(|e| e.to_string())?;
+        temporary.push(name);
+    }
+    for name in &temporary {
+        if out.iter().all(|i| i.name != *name) {
+            engine.store.remove_image(name).map_err(|e| e.to_string())?;
+        }
     }
     if out.is_empty() {
         Err("BuildKit pushed no image".into())
@@ -1746,6 +1753,7 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: ctrs_image::RunConfig::default(),
+            root: None,
         }
     }
 

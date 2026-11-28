@@ -7,20 +7,22 @@ Subcommands print one value and exit 0 when they could read it:
   wait-registry HOST:PORT        until /v2/ answers (30 s)
   registry HOST:PORT REPO REF FIELD
                                  the pushed manifest, read as a client would;
-                                 FIELD is label, platforms, attestations or
-                                 annotation:KEY; prints "missing (...)" when
+                                 FIELD is label, platforms, attestations,
+                                 digest or annotation:KEY; prints "missing (...)" when
                                  the registry has no such manifest
                                  (FIELD exists prints present);
                                  COMPAT_REGISTRY_AUTH=USER:PASSWORD sends
                                  basic credentials
   oci-label FILE                 the compat.case label of an OCI layout tar
   archive-tags FILE              RepoTags of a docker archive's manifest.json
+  archive-root FILE              the digests index.json names in an archive
 
 Invoked as docker-credential-* it is a file-backed credential helper that
 keeps credentials in $DOCKER_CONFIG/creds.json.
 """
 
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -104,20 +106,26 @@ def registry(reg: str, repo: str, ref: str, field: str) -> None:
     if auth := os.environ.get("COMPAT_REGISTRY_AUTH"):
         headers["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
 
-    def get(path: str) -> dict:
+    def read(path: str) -> bytes:
         req = urllib.request.Request(f"http://{reg}/v2/{repo}/{path}", headers=headers)
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read())
+            return r.read()
+
+    def get(path: str) -> dict:
+        return json.loads(read(path))
 
     try:
-        root = get(f"manifests/{ref}")
+        raw = read(f"manifests/{ref}")
     except OSError as e:
         print(f"missing ({e})")
         return
+    root = json.loads(raw)
     entries = root.get("manifests")
     images = [m for m in entries or [] if not is_attestation(m)]
     if field == "exists":
         print("present")
+    elif field == "digest":
+        print("sha256:" + hashlib.sha256(raw).hexdigest())
     elif field == "platforms":
         if entries is None:
             print("single")
@@ -157,6 +165,12 @@ def archive_tags(path: str) -> None:
     print(",".join(tag for m in manifest for tag in m.get("RepoTags") or []))
 
 
+def archive_root(path: str) -> None:
+    with tarfile.open(path) as t:
+        index = json.load(t.extractfile("index.json"))
+    print(",".join(m["digest"] for m in index["manifests"]))
+
+
 def main(argv: list[str]) -> int:
     if os.path.basename(argv[0]).startswith("docker-credential-"):
         return credential(argv[1])
@@ -171,6 +185,8 @@ def main(argv: list[str]) -> int:
         oci_label(*args)
     elif command == "archive-tags":
         archive_tags(*args)
+    elif command == "archive-root":
+        archive_root(*args)
     else:
         print(__doc__, file=sys.stderr)
         return 2

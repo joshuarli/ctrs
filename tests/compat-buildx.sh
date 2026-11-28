@@ -5,7 +5,9 @@
 # run against the reference engine (Docker Engine 29 with its containerd
 # image store, e.g. the dockerd in examples/devbox) and against ctrs; where
 # ctrs refuses a request, the case checks that it fails clearly and leaves
-# nothing behind.
+# nothing behind. Images kept with their index and attestations are checked
+# through docker push and docker save as well: the registry's manifest, the
+# RepoDigest and the root docker save writes are one digest.
 #
 #   DOCKER_HOST=unix://SOCKET tests/compat-buildx.sh default [CASE...]
 #   DOCKER_HOST=unix://SOCKET tests/compat-buildx.sh container [CASE...]
@@ -30,7 +32,7 @@ usage() {
   exit 2
 }
 
-CASES_DEFAULT="tagged untagged load push output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
+CASES_DEFAULT="tagged provenance-default untagged load push output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
 CASES_CONTAINER="tagged untagged load push push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
 
 CASES_EXTRA="engine-restart"
@@ -67,7 +69,7 @@ if ! ENGINE=$(docker version --format '{{.Server.Platform.Name}}'); then
 fi
 ARCH=$(docker version --format '{{.Server.Arch}}')
 case $ENGINE in Ctrs) CTRS=true ;; *) CTRS=false ;; esac
-case $ARCH in arm64) OTHER=linux/amd64 ;; *) OTHER=linux/arm64 ;; esac
+case $ARCH in arm64) OTHER=linux/amd64 OTHER_UNAME=x86_64 ;; *) OTHER=linux/arm64 OTHER_UNAME=aarch64 ;; esac
 PLATFORMS=$(printf 'linux/%s\n%s\n' "$ARCH" "$OTHER" | sort | paste -sd, -)
 
 PLUGIN=$(docker info --format '{{range .ClientInfo.Plugins}}{{if eq .Name "buildx"}}{{.Path}}{{end}}{{end}}')
@@ -186,6 +188,8 @@ listed() {
 registry() { python3 "$HELPER" registry "$CLIENT_REG" "$@" 2>&1 || :; }
 oci_label() { python3 "$HELPER" oci-label "$1" 2>&1 || :; }
 archive_tags() { python3 "$HELPER" archive-tags "$1" 2>&1 || :; }
+archive_root() { python3 "$HELPER" archive-root "$1" 2>&1 || :; }
+repo_digests() { docker image inspect "$1" --format '{{range .RepoDigests}}{{.}} {{end}}' 2>&1 || :; }
 
 expect_image() {
   MADE_IMAGES="$MADE_IMAGES $1"
@@ -209,6 +213,22 @@ push_local() {
   docker tag "$1" "$CLIENT_REG/compat/$CASE:v1" >/dev/null 2>&1 || :
   MADE_IMAGES="$MADE_IMAGES $CLIENT_REG/compat/$CASE:v1"
   docker push -q "$CLIENT_REG/compat/$CASE:v1" >/dev/null 2>&1 || :
+}
+
+# root_kept NAME: after push_local, the manifest the registry holds is the
+# image's own root: the pushed tag's RepoDigest and the root that docker
+# save writes for NAME in index.json name the same digest.
+root_kept() {
+  pushed=$(registry "compat/$CASE" v1 digest)
+  contains "RepoDigests after docker push" "$(repo_digests "$CLIENT_REG/compat/$CASE:v1")" "$CLIENT_REG/compat/$CASE@$pushed"
+  docker save -o "$SCRATCH/$CASE.save.tar" "$1" > "$SCRATCH/$CASE.save.log" 2>&1 || :
+  check "docker save index.json root" "$(archive_root "$SCRATCH/$CASE.save.tar")" "$pushed"
+}
+
+# other_platform NAME: the image's other platform runs with --platform.
+other_platform() {
+  out=$(docker run --rm --platform "$OTHER" "$1" uname -m 2>&1) || :
+  check "run --platform $OTHER" "$(printf '%s' "$out" | tr '\n' ' ')" "$OTHER_UNAME"
 }
 
 case_tagged() {
@@ -302,14 +322,11 @@ case_multi_output_oci() {
 
 case_annotation_store() {
   build -o "type=image,name=compat/$CASE,annotation.org.opencontainers.image.title=$CASE"
-  if $CTRS; then
-    refused "annotation" "compat/$CASE:latest"
-    return
-  fi
   check "build exit" "$RC" 0
   expect_image "compat/$CASE:latest"
   push_local "compat/$CASE:latest"
   check "annotation after docker push" "$(registry "compat/$CASE" v1 annotation:org.opencontainers.image.title)" "$CASE"
+  root_kept "compat/$CASE:latest"
 }
 
 case_annotation_push() {
@@ -318,26 +335,27 @@ case_annotation_push() {
   check "registry annotation" "$(registry "compat/$CASE" v1 annotation:org.opencontainers.image.title)" "$CASE"
 }
 
-# multiplatform WHY ARG...: a two-platform build into the local store. ctrs
-# keeps one platform per image, so it must refuse rather than keep one; WHY
-# is the refusal's subject (buildx's own for --load, ctrs's for the docker
-# driver's default image export).
+# multiplatform WHY ARG...: a two-platform build into the local store. WHY
+# is buildx's own refusal subject for --load on ctrs, which reports no
+# containerd image store, or empty where ctrs keeps the index as Docker does.
 multiplatform() {
   why=$1
   shift
   build -t "compat/$CASE" --platform "linux/$ARCH,$OTHER" --provenance=false "$@"
-  if $CTRS; then
+  if $CTRS && [ -n "$why" ]; then
     refused "$why" "compat/$CASE:latest"
     return
   fi
   check "build exit" "$RC" 0
   expect_image "compat/$CASE:latest"
+  other_platform "compat/$CASE:latest"
   push_local "compat/$CASE:latest"
   check "platforms after docker push" "$(registry "compat/$CASE" v1 platforms)" "$PLATFORMS"
+  root_kept "compat/$CASE:latest"
 }
 
 case_multiplatform_load() { multiplatform "manifest lists" --load; }
-case_multiplatform_image() { multiplatform "platform"; }
+case_multiplatform_image() { multiplatform ""; }
 
 case_multiplatform_push() {
   build -o "type=registry,name=$REG/compat/$CASE:v1,store=false" --platform "linux/$ARCH,$OTHER" --provenance=false
@@ -345,13 +363,13 @@ case_multiplatform_push() {
   check "registry platforms" "$(registry "compat/$CASE" v1 platforms)" "$PLATFORMS"
 }
 
-# attest WHY ARG...: SBOM and provenance into the local store, which keeps
-# no attestations on ctrs; WHY as for multiplatform.
+# attest WHY ARG...: SBOM and provenance into the local store; WHY as for
+# multiplatform.
 attest() {
   why=$1
   shift
   build -t "compat/$CASE" --sbom=true --provenance=mode=max "$@"
-  if $CTRS; then
+  if $CTRS && [ -n "$why" ]; then
     refused "$why" "compat/$CASE:latest"
     return
   fi
@@ -359,10 +377,22 @@ attest() {
   expect_image "compat/$CASE:latest"
   push_local "compat/$CASE:latest"
   check "attestations after docker push" "$(registry "compat/$CASE" v1 attestations)" 1
+  root_kept "compat/$CASE:latest"
 }
 
 case_attest_load() { attest "manifest lists" --load; }
-case_attest_image() { attest "attestation"; }
+case_attest_image() { attest ""; }
+
+# provenance-default: buildx's own provenance, which it asks of every
+# default-driver build, stays with the image in the local store.
+case_provenance_default() {
+  build -t "compat/$CASE"
+  check "build exit" "$RC" 0
+  expect_image "compat/$CASE:latest"
+  push_local "compat/$CASE:latest"
+  check "attestations after docker push" "$(registry "compat/$CASE" v1 attestations)" 1
+  root_kept "compat/$CASE:latest"
+}
 
 # step_ran LOG MARKER: whether a RUN step printing MARKER executed, as
 # plain progress shows its output (`#7 0.214 MARKER`); a step answered
@@ -591,38 +621,32 @@ case_builder_restart() {
   after_interruption
 }
 
-# load_oci WHAT ARG...: an OCI layout export loaded with docker load. WHAT
-# is ctrs's refusal subject, or empty when ctrs loads it as Docker does.
+# load_oci ARG...: an OCI layout export loaded with docker load.
 load_oci() {
-  what=$1
-  shift
   build -t "compat/$CASE" -o "type=oci,dest=$SCRATCH/$CASE.tar" "$@"
   check "export exit" "$RC" 0
   LOG=$SCRATCH/$CASE.load.log
   RC=0
   docker load -i "$SCRATCH/$CASE.tar" > "$LOG" 2>&1 || RC=$?
-  if $CTRS && [ -n "$what" ]; then
-    refused "$what" "compat/$CASE:latest"
-    return
-  fi
   check "load exit" "$RC" 0
   expect_image "compat/$CASE:latest"
 }
 
-case_load_oci() { load_oci ""; }
+case_load_oci() { load_oci; }
 
 case_load_multiplatform_oci() {
-  load_oci "one platform per image" --platform "linux/$ARCH,$OTHER" --provenance=false
-  $CTRS && return
+  load_oci --platform "linux/$ARCH,$OTHER" --provenance=false
+  other_platform "compat/$CASE:latest"
   push_local "compat/$CASE:latest"
   check "platforms after docker push" "$(registry "compat/$CASE" v1 platforms)" "$PLATFORMS"
+  root_kept "compat/$CASE:latest"
 }
 
 case_load_sbom_oci() {
-  load_oci "attestation" --sbom=true
-  $CTRS && return
+  load_oci --sbom=true
   push_local "compat/$CASE:latest"
   check "attestations after docker push" "$(registry "compat/$CASE" v1 attestations)" 1
+  root_kept "compat/$CASE:latest"
 }
 
 # engine-restart: the build cache and images survive an engine restart

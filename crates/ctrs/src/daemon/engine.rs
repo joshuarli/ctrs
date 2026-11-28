@@ -1792,9 +1792,10 @@ impl Engine {
             return Ok(());
         }
         let images = self.store.images()?;
+        let in_roots: Vec<ctrs_image::Layer> = images.iter().filter_map(|i| i.root.as_deref()).flat_map(|r| self.store.root_layers(r)).collect();
         let mut wanted = Vec::with_capacity(missing.len());
         for digest in missing {
-            let Some(l) = images.iter().flat_map(|i| &i.layers).find(|l| &l.digest == digest) else {
+            let Some(l) = images.iter().flat_map(|i| &i.layers).chain(&in_roots).find(|l| &l.digest == digest) else {
                 return Err(Error::Conflict(format!("layer {digest} is gone from the engine and no image has it any more: remove this container and create it again")));
             };
             wanted.push((l.digest.as_str(), l.media_type.as_str()));
@@ -3395,6 +3396,7 @@ fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
             || is_id(&i.config_digest)
             || is_id(&i.digest)
             || i.index_digest.as_deref().is_some_and(is_id)
+            || i.root.as_deref().is_some_and(is_id)
     })
 }
 
@@ -3444,6 +3446,7 @@ mod image_lookup_tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         }
     }
 

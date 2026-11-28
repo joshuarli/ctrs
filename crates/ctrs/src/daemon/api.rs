@@ -556,7 +556,8 @@ fn image_remove(engine: &Engine, name: &str) -> Result<Value, Error> {
     let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     // With another tag on the same image, removing this one only untags it.
     let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
-    let in_use = if other_tags { Vec::new() } else { engine.each(|c| (c.spec.image_id == i.config_digest).then(|| c.short_id().to_owned())) };
+    let held = engine.store.blobs_of(&i);
+    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| c.short_id().to_owned())) };
     if let Some(c) = in_use.first() {
         return Err(Error::Conflict(format!(
             "conflict: unable to remove repository reference \"{name}\" (must force) - container {c} is using its referenced image"
@@ -845,6 +846,7 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
         ctrs_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
         ctrs_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
         ctrs_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
+        ctrs_image::PushProgress::OnePlatform => line(json!({"status": "Not all multiplatform-content is present and only the available single-platform image was pushed"})),
     });
     match result {
         Ok((digest, size)) => {
@@ -1927,17 +1929,16 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         parse_signal(s)?;
     }
 
-    let image = engine.image(image_name)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
-    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
-        return Err(Error::BadRequest(why));
-    }
-    // A local image for another platform is not the one asked for: the CLI
-    // pulls the right one when told there is none.
+    let mut image = engine.image(image_name)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
+    // The CLI pulls the image for its platform when told there is none here.
     if let Some(raw) = req.query("platform").filter(|p| !p.is_empty()) {
         let p = Platform::parse(raw).ok_or_else(|| Error::BadRequest(format!("invalid platform {raw:?}: want os/arch (e.g. linux/arm64, linux/amd64)")))?;
         if image.platform != p.to_string() {
-            return Err(Error::NotFound(format!("No such image: {image_name} for {p}")));
+            image = engine.store.platform_image(&image, &p)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name} for {p}")))?;
         }
+    }
+    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
+        return Err(Error::BadRequest(why));
     }
     // The image's own config, for what Ctrs's image model does not keep.
     let image_cfg: Value = engine.store.read_config(&image.config_digest).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);

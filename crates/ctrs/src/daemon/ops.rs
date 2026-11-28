@@ -265,12 +265,7 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running))?;
-    let base = engine
-        .store
-        .images()?
-        .into_iter()
-        .find(|i| i.config_digest == spec.image_id)
-        .ok_or_else(|| Error::NotFound(format!("the image of container {} is gone", &id[..12])))?;
+    let base = engine.store.config_image(&spec.image_id)?.ok_or_else(|| Error::NotFound(format!("the image of container {} is gone", &id[..12])))?;
     let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
     // What the container ran with becomes the image's config.
     cfg["config"]["Cmd"] = json!(spec.cmd);
@@ -386,7 +381,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut deleted = Vec::new();
     let mut reclaimed = 0u64;
     for i in engine.store.images()? {
-        if used.contains(&i.config_digest) || (dangling_only && !i.name.starts_with("sha256:")) {
+        let held = engine.store.blobs_of(&i);
+        if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.name.starts_with("sha256:")) {
             continue;
         }
         let created = std::time::UNIX_EPOCH + Duration::from_secs(time::parse_unix(&i.created).max(0) as u64);

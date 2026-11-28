@@ -3,11 +3,13 @@
 //! Layout under the data directory:
 //!
 //! ```text
-//! blobs/sha256/<hex>     compressed layers and configs, exactly as the registry served them
+//! blobs/sha256/<hex>     compressed layers, configs, and the manifests and indexes of
+//!                        image roots, exactly as the registry or BuildKit served them
 //! images.json            the image index
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -21,9 +23,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_CONFIG: u64 = 16 << 20;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
+use crate::registry::Platform;
+
+/// How BuildKit marks an index entry that attests another.
+const ATTESTATION: &str = "attestation-manifest";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Layer {
@@ -69,6 +76,12 @@ pub struct Image {
     /// Unix seconds when this image was pulled.
     pub pulled_at: u64,
     pub config: RunConfig,
+    /// The index or manifest this image was stored from, kept whole in the
+    /// store with every platform and attestation it names, for a build or
+    /// a `docker load`: push and save replay it, and `--platform` finds
+    /// another of its platforms. None for a pull, which keeps one platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 impl Image {
@@ -175,6 +188,134 @@ impl Store {
         std::fs::read(path)
     }
 
+    /// A manifest or index kept in the store, parsed, bounded as a config is.
+    pub(crate) fn read_manifest(&self, digest: &str) -> io::Result<Value> {
+        let path = self.blob_path(digest)?;
+        let len = fs::metadata(&path)?.len();
+        if len > MAX_CONFIG {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("manifest {digest} is {len} bytes; the limit is {MAX_CONFIG}")));
+        }
+        serde_json::from_slice(&fs::read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest {digest}: {e}")))
+    }
+
+    /// Every blob `root` reaches: itself, each manifest an index lists
+    /// (attestations and nested indexes too), and each manifest's config
+    /// and layers. A manifest the store does not have ends its branch.
+    pub(crate) fn root_blobs(&self, root: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::from([root.to_owned()]);
+        for (digest, m) in self.root_manifests(root) {
+            out.insert(digest);
+            out.extend(m["manifests"].as_array().into_iter().flatten().filter_map(|c| c["digest"].as_str()).map(str::to_owned));
+            out.extend(std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter_map(|b| b["digest"].as_str()).map(str::to_owned));
+        }
+        out
+    }
+
+    /// The manifests and indexes `root` reaches that the store has, parsed.
+    fn root_manifests(&self, root: &str) -> Vec<(String, Value)> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_owned()];
+        while let Some(digest) = todo.pop() {
+            if !seen.insert(digest.clone()) {
+                continue;
+            }
+            let Ok(m) = self.read_manifest(&digest) else { continue };
+            todo.extend(m["manifests"].as_array().into_iter().flatten().filter_map(|c| c["digest"].as_str()).map(str::to_owned));
+            out.push((digest, m));
+        }
+        out
+    }
+
+    /// The blobs an image record keeps: its config, its layers, and all
+    /// its root reaches.
+    pub fn blobs_of(&self, image: &Image) -> BTreeSet<String> {
+        let mut out = image.root.as_deref().map(|r| self.root_blobs(r)).unwrap_or_default();
+        out.insert(image.config_digest.clone());
+        out.extend(image.layers.iter().map(|l| l.digest.clone()));
+        out
+    }
+
+    /// The record for root `root`, under `name`: the root itself if it is
+    /// a manifest, or the manifest an index lists for this machine's
+    /// platform, else its first platform. Err if that manifest's config or
+    /// layers are not in the store.
+    pub(crate) fn root_image(&self, name: String, root: &str) -> io::Result<Image> {
+        let m = self.read_manifest(root)?;
+        if m["manifests"].is_null() {
+            return self.manifest_image(name, root, root)?.ok_or_else(|| missing_content(root));
+        }
+        let host = Platform::host_linux();
+        let entry = platform_entry(&m, &host).or_else(|| image_entries(&m).next()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root} lists no image")))?;
+        let manifest = entry["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root}: an entry without a digest")))?;
+        self.manifest_image(name, root, manifest)?.ok_or_else(|| missing_content(manifest))
+    }
+
+    /// `image` for another platform its root lists: the record for that
+    /// platform's manifest, if its config and layers are in the store.
+    pub fn platform_image(&self, image: &Image, platform: &Platform) -> io::Result<Option<Image>> {
+        let Some(root) = image.root.as_deref() else { return Ok(None) };
+        let index = self.read_manifest(root)?;
+        let Some(manifest) = platform_entry(&index, platform).and_then(|e| e["digest"].as_str()) else { return Ok(None) };
+        self.manifest_image(image.name.clone(), root, manifest)
+    }
+
+    /// The image whose config is `config_digest`: a record, or the record
+    /// for a manifest in a record's root, which `--platform` makes
+    /// containers from.
+    pub fn config_image(&self, config_digest: &str) -> io::Result<Option<Image>> {
+        let images = self.images()?;
+        if let Some(i) = images.iter().find(|i| i.config_digest == config_digest) {
+            return Ok(Some(i.clone()));
+        }
+        for i in &images {
+            let Some(root) = i.root.as_deref() else { continue };
+            for (digest, m) in self.root_manifests(root) {
+                if m["config"]["digest"].as_str() == Some(config_digest)
+                    && let Some(found) = self.manifest_image(i.name.clone(), root, &digest)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every layer of every manifest `root` reaches, with its media type.
+    pub fn root_layers(&self, root: &str) -> Vec<Layer> {
+        self.root_manifests(root).iter().flat_map(|(_, m)| m["layers"].as_array().into_iter().flatten().filter_map(layer_of)).collect()
+    }
+
+    /// The record for one manifest of `root`, or None if its config or a
+    /// layer is not in the store.
+    fn manifest_image(&self, name: String, root: &str, manifest: &str) -> io::Result<Option<Image>> {
+        let m = self.read_manifest(manifest)?;
+        let config_digest = m["config"]["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("manifest {manifest} has no config")))?;
+        let entries = m["layers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let layers: Vec<Layer> = entries.iter().filter_map(layer_of).collect();
+        if layers.len() != entries.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("manifest {manifest}: a layer without digest and size")));
+        }
+        if !self.blob_path(config_digest)?.is_file() || !layers.iter().all(|l| self.has_blob(&l.digest, l.size)) {
+            return Ok(None);
+        }
+        let config: Value = serde_json::from_slice(&self.read_config(config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
+        let mut image = crate::archive::from_config(name, config_digest, &config, layers)?;
+        image.digest = manifest.to_owned();
+        image.index_digest = (manifest != root).then(|| root.to_owned());
+        image.root = Some(root.to_owned());
+        Ok(Some(image))
+    }
+
+    /// The registry identity of an image whose root is `root`: the manifest
+    /// for `config_digest` and the index that lists it, or the root alone
+    /// when it is a manifest.
+    pub(crate) fn root_identity(&self, root: &str, config_digest: &str) -> (String, Option<String>) {
+        let Some(entries) = self.read_manifest(root).ok().and_then(|m| m["manifests"].as_array().cloned()) else { return (root.to_owned(), None) };
+        let manifest = entries.iter().filter_map(|e| e["digest"].as_str()).find(|d| self.read_manifest(d).is_ok_and(|m| m["config"]["digest"].as_str() == Some(config_digest)));
+        (manifest.unwrap_or(root).to_owned(), Some(root.to_owned()))
+    }
+
     pub fn blob_path(&self, digest: &str) -> io::Result<PathBuf> {
         Ok(self.root.join("blobs/sha256").join(digest_hex(digest)?))
     }
@@ -229,14 +370,14 @@ impl Store {
     /// Records the manifest a push of `name` left in its registry, so
     /// RepoDigests names what the registry has, as Docker's does: deploy tools
     /// pin to it. Every tag of the image in that repository gets it, as there.
-    /// Not if `name` became another image during the push.
+    /// Not if `name` became another image during the push. A push of an
+    /// image's root leaves the root, and its manifest is the one in it.
     pub fn set_pushed(&self, name: &str, config_digest: &str, digest: &str) -> io::Result<()> {
         let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut images = self.images()?;
         let Some(repo) = images.iter().find(|i| i.name == name && i.config_digest == config_digest).map(|i| i.repo().to_owned()) else { return Ok(()) };
         for i in images.iter_mut().filter(|i| i.config_digest == config_digest && i.repo() == repo) {
-            i.digest = digest.to_owned();
-            i.index_digest = None;
+            (i.digest, i.index_digest) = if i.root.as_deref() == Some(digest) { self.root_identity(digest, config_digest) } else { (digest.to_owned(), None) };
         }
         self.write_index(&images)
     }
@@ -248,11 +389,9 @@ impl Store {
         let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
         let removed = images.remove(pos);
         self.write_index(&images)?;
-        let in_use = |d: &str| images.iter().any(|i| i.config_digest == d || i.layers.iter().any(|l| l.digest == d));
-        for d in std::iter::once(&removed.config_digest).chain(removed.layers.iter().map(|l| &l.digest)) {
-            if !in_use(d)
-                && let Ok(path) = self.blob_path(d)
-            {
+        let in_use: BTreeSet<String> = images.iter().flat_map(|i| self.blobs_of(i)).collect();
+        for d in self.blobs_of(&removed).difference(&in_use) {
+            if let Ok(path) = self.blob_path(d) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -269,6 +408,24 @@ impl Store {
         fs::rename(&tmp, self.root.join("images.json"))?;
         fs::File::open(&self.root)?.sync_all()
     }
+}
+
+/// The entries of an index that are images, not attestations.
+pub(crate) fn image_entries(index: &Value) -> impl Iterator<Item = &Value> {
+    index["manifests"].as_array().into_iter().flatten().filter(|m| m["annotations"]["vnd.docker.reference.type"].as_str() != Some(ATTESTATION))
+}
+
+/// The image entry of an index for `platform`, by OS and architecture.
+fn platform_entry<'a>(index: &'a Value, platform: &Platform) -> Option<&'a Value> {
+    image_entries(index).find(|m| m["platform"]["os"].as_str() == Some(platform.os.as_str()) && m["platform"]["architecture"].as_str() == Some(platform.architecture.as_str()))
+}
+
+fn layer_of(l: &Value) -> Option<Layer> {
+    Some(Layer { digest: l["digest"].as_str()?.to_owned(), size: l["size"].as_u64()?, media_type: l["mediaType"].as_str().unwrap_or_default().to_owned() })
+}
+
+fn missing_content(digest: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("the content of {digest} is missing: its config or a layer is not here"))
 }
 
 /// Writes a blob to a temporary file, hashing as it goes, and only moves it
@@ -402,6 +559,7 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         };
         store.put_image(image).unwrap();
         store.remove_image("malicious:latest").unwrap();
@@ -426,6 +584,7 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         };
         assert_eq!(image.repo(), "kindest/node");
         assert_eq!(image.repo_digest(), Some(format!("kindest/node@{index}")));
@@ -453,6 +612,7 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         };
         // Loaded here: no manifest, so no RepoDigest, as with Docker.
         store.put_image(image("localhost:5000/built:1", "1", None)).unwrap();
@@ -498,6 +658,7 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         };
         assert_eq!(built(d("c")).repo_digest(), None);
         assert_eq!(built("app:latest".into()).repo_digest(), Some(format!("app@{}", d("b"))));
@@ -516,11 +677,53 @@ mod tests {
             created: String::new(),
             pulled_at: 0,
             config: RunConfig::default(),
+            root: None,
         };
         assert_eq!(named("alpine:latest").repo(), "alpine");
         assert_eq!(named("localhost:5000/app:1").repo(), "localhost:5000/app");
         assert_eq!(named("localhost:5000/app").repo(), "localhost:5000/app");
         assert_eq!(named(&format!("kindest/node@sha256:{}", "a".repeat(64))).repo(), "kindest/node");
+    }
+
+    #[test]
+    fn a_root_keeps_its_blobs_through_tags_until_the_last_name_goes() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-root-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let mut layers = Vec::new();
+        let mut entries = Vec::new();
+        for arch in ["arm64", "amd64"] {
+            let (config, config_size) = put(&serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": arch, "config": {}})).unwrap());
+            let (layer, layer_size) = put(format!("layer-{arch}").as_bytes());
+            layers.push(Layer { digest: layer.clone(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() });
+            let (m, m_size) = put(&serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "config": {"digest": config, "size": config_size}, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": layer_size}]})).unwrap());
+            entries.push(serde_json::json!({"digest": m, "size": m_size, "platform": {"os": "linux", "architecture": arch}}));
+        }
+        let (index, _) = put(&serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "manifests": entries})).unwrap());
+        let built = store.root_image("app:latest".into(), &index).unwrap();
+        assert_eq!(built.root.as_deref(), Some(index.as_str()));
+        store.put_image(built.clone()).unwrap();
+        store.put_image(built.tagged("localhost:5000/app:v1".into())).unwrap();
+        let (config, _) = put(b"{\"os\":\"linux\",\"architecture\":\"arm64\",\"config\":{}}");
+        store.put_image(Image { name: "other:latest".into(), digest: config.clone(), index_digest: None, config_digest: config, layers: vec![layers[0].clone()], size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: RunConfig::default(), root: None }).unwrap();
+        let present = |d: &str| store.blob_path(d).unwrap().is_file();
+
+        store.remove_image("app:latest").unwrap();
+        assert!(store.root_blobs(&index).iter().all(|d| present(d)), "the tag in another repository keeps the root");
+        let tagged = store.find("localhost:5000/app:v1").unwrap().unwrap();
+        assert_eq!((tagged.root.as_deref(), tagged.repo_digest()), (Some(index.as_str()), None));
+        store.set_pushed("localhost:5000/app:v1", &tagged.config_digest, &index).unwrap();
+        let pushed = store.find("localhost:5000/app:v1").unwrap().unwrap();
+        assert_eq!((pushed.digest.as_str(), pushed.repo_digest()), (built.digest.as_str(), Some(format!("localhost:5000/app@{index}"))));
+
+        store.remove_image("localhost:5000/app:v1").unwrap();
+        assert!(!present(&index) && !present(&layers[1].digest), "the last name frees the root");
+        assert!(present(&layers[0].digest), "a layer another image uses stays");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -539,6 +742,7 @@ mod tests {
                 created: String::new(),
                 pulled_at: 0,
                 config: RunConfig::default(),
+                root: None,
             }
         }
         let store = &store;

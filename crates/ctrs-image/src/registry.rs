@@ -150,9 +150,13 @@ pub enum PushProgress {
     Exists { digest: String },
     Uploading { digest: String, size: u64 },
     Pushed { digest: String },
+    /// The image's index lists content this engine does not have, so only
+    /// the image's own platform is pushed, as Docker's containerd store does.
+    OnePlatform,
 }
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
 /// Docker layer media types, spelled the OCI way for an OCI manifest.
 fn oci_layer_type(media_type: &str) -> &str {
@@ -640,6 +644,7 @@ impl Client {
                 working_dir: run.working_dir.unwrap_or_default(),
                 user: run.user.unwrap_or_default(),
             },
+            root: None,
         };
         // The last moment a cancel can stop it: after this it is pulled.
         if cancel.is_cancelled() {
@@ -949,14 +954,33 @@ impl Client {
     }
 
     /// Uploads `image` as `target` (`docker push`): blobs the registry
-    /// lacks, then a manifest. Returns the manifest's digest and size.
+    /// lacks, then its manifests. An image kept with its root sends that
+    /// root as it is stored, with every manifest it lists by digest, so the
+    /// registry's digest is the image's own; when the root lists content
+    /// that is not here, only the image's own platform manifest goes. Any
+    /// other image gets a manifest made from its record. Returns the digest
+    /// and size of what the tag names.
     pub fn push(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress)) -> Result<(String, u64), Error> {
         let base = target.api_base();
         let repo = &target.repository;
-        let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
-        let blobs: Vec<(String, u64)> =
-            image.layers.iter().map(|l| (l.digest.clone(), l.size)).chain(std::iter::once((image.config_digest.clone(), config_size))).collect();
-        for (digest, size) in &blobs {
+        let upload = match image.root.as_deref() {
+            Some(root) => match root_upload(store, root)? {
+                Some(whole) => whole,
+                None => {
+                    progress(PushProgress::OnePlatform);
+                    let (manifest, _) = store.root_identity(root, &image.config_digest);
+                    root_upload(store, &manifest)?.ok_or_else(|| Error::Manifest(format!("{}'s manifest {manifest} is not complete in this engine's store", image.name)))?
+                }
+            },
+            None => record_upload(store, image)?,
+        };
+        let mut blobs: Vec<&(String, u64)> = Vec::new();
+        for b in &upload.blobs {
+            if !blobs.iter().any(|(d, _)| *d == b.0) {
+                blobs.push(b);
+            }
+        }
+        for (digest, size) in blobs {
             let url = format!("{base}/v2/{repo}/blobs/{digest}");
             let head = self.authed(target, "pull,push", |auth| {
                 let mut req = Request { method: "HEAD", url: url.clone(), headers: Vec::new(), body: Body::Empty };
@@ -994,24 +1018,92 @@ impl Client {
             ok(put, &put_url)?;
             progress(PushProgress::Pushed { digest: digest.clone() });
         }
-        let manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST,
-            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
-            "layers": image.layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
-        });
-        let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
-        let url = format!("{base}/v2/{repo}/manifests/{}", target.reference);
-        let put = self.authed(target, "pull,push", |auth| {
-            let mut req = Request { method: "PUT", url: url.clone(), headers: vec![("Content-Type".to_owned(), OCI_MANIFEST.to_owned())], body: Body::Bytes(bytes.clone()) };
-            if let Some(a) = auth {
-                req = req.header("Authorization", a);
-            }
-            self.transport.send(req)
-        })?;
-        ok(put, &url)?;
-        Ok((sha256_digest(&bytes), bytes.len() as u64))
+        let mut named = None;
+        for (i, m) in upload.manifests.iter().enumerate() {
+            let digest = sha256_digest(&m.bytes);
+            let last = i + 1 == upload.manifests.len();
+            let reference = if last { target.reference.as_str() } else { digest.as_str() };
+            let url = format!("{base}/v2/{repo}/manifests/{reference}");
+            let put = self.authed(target, "pull,push", |auth| {
+                let mut req = Request { method: "PUT", url: url.clone(), headers: vec![("Content-Type".to_owned(), m.media_type.clone())], body: Body::Bytes(m.bytes.clone()) };
+                if let Some(a) = auth {
+                    req = req.header("Authorization", a);
+                }
+                self.transport.send(req)
+            })?;
+            ok(put, &url)?;
+            named = Some((digest, m.bytes.len() as u64));
+        }
+        named.ok_or_else(|| Error::Manifest("nothing to push".into()))
     }
+}
+
+/// What a push sends: blobs first, then manifests in order, the last under
+/// the tag and the others by digest.
+struct Upload {
+    blobs: Vec<(String, u64)>,
+    manifests: Vec<PushedManifest>,
+}
+
+struct PushedManifest {
+    media_type: String,
+    bytes: Vec<u8>,
+}
+
+/// A manifest made from an image record, for an image with no root.
+fn record_upload(store: &Store, image: &Image) -> Result<Upload, Error> {
+    let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
+    let blobs = image.layers.iter().map(|l| (l.digest.clone(), l.size)).chain(std::iter::once((image.config_digest.clone(), config_size))).collect();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
+        "layers": image.layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
+    Ok(Upload { blobs, manifests: vec![PushedManifest { media_type: OCI_MANIFEST.to_owned(), bytes }] })
+}
+
+/// `root` as stored, after every manifest it lists and their blobs; None
+/// if any of them is not in the store, since an index pushed without its
+/// children would name content the registry does not have.
+fn root_upload(store: &Store, root: &str) -> Result<Option<Upload>, Error> {
+    let mut upload = Upload { blobs: Vec::new(), manifests: Vec::new() };
+    Ok(add_manifest(store, root, None, &mut upload, 0)?.then_some(upload))
+}
+
+/// Adds `digest` and all it reaches to `upload`, children first; false if
+/// some of it is not in the store.
+fn add_manifest(store: &Store, digest: &str, listed_as: Option<&str>, upload: &mut Upload, depth: usize) -> Result<bool, Error> {
+    let path = store.blob_path(digest)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    if depth > 2 {
+        return Err(Error::Manifest(format!("index {digest} nests indexes more than two deep")));
+    }
+    let bytes = std::fs::read(&path)?;
+    let m: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(format!("{digest}: {e}")))?;
+    if let Some(entries) = m["manifests"].as_array() {
+        for e in entries {
+            let child = e["digest"].as_str().ok_or_else(|| Error::Manifest(format!("index {digest}: an entry without a digest")))?;
+            if !add_manifest(store, child, e["mediaType"].as_str(), upload, depth + 1)? {
+                return Ok(false);
+            }
+        }
+    }
+    for b in std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter(|b| !b.is_null()) {
+        let (Some(d), Some(size)) = (b["digest"].as_str(), b["size"].as_u64()) else {
+            return Err(Error::Manifest(format!("manifest {digest}: a blob without digest and size")));
+        };
+        if !store.has_blob(d, size) {
+            return Ok(false);
+        }
+        upload.blobs.push((d.to_owned(), size));
+    }
+    let media_type = m["mediaType"].as_str().or(listed_as).map(str::to_owned).unwrap_or_else(|| if m["manifests"].is_array() { OCI_INDEX } else { OCI_MANIFEST }.to_owned());
+    upload.manifests.push(PushedManifest { media_type, bytes });
+    Ok(true)
 }
 
 /// Parses `Bearer realm="…",service="…",scope="…"`.
@@ -1696,5 +1788,112 @@ mod tests {
     #[test]
     fn pull_accepts_a_matching_config_and_records_the_platform() {
         pull_case("linux/arm64", image_routes("linux", Some("arm64"), None), None);
+    }
+
+    /// A manifest PUT as the registry got it: (reference, content type, body).
+    type ManifestPut = (String, String, Vec<u8>);
+
+    /// A registry on loopback that takes pushes: blob HEADs answer 404,
+    /// uploads are accepted, and every manifest PUT is kept.
+    fn push_stub() -> (String, std::thread::JoinHandle<Vec<ManifestPut>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut puts = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < end {
+                let Ok((mut c, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                c.set_nonblocking(false).unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                if head.starts_with("QUIT") || head.is_empty() {
+                    break;
+                }
+                let mut words = head.lines().next().unwrap_or_default().split_whitespace();
+                let (method, path) = (words.next().unwrap_or_default().to_owned(), words.next().unwrap_or_default().to_owned());
+                let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_owned()));
+                let mut body = vec![0u8; header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
+                c.read_exact(&mut body).unwrap();
+                let status = match method.as_str() {
+                    "HEAD" => "404 Not Found",
+                    "POST" => "202 Accepted\r\nLocation: /v2/test/repo/blobs/uploads/u1",
+                    _ => {
+                        if let Some((_, reference)) = path.split_once("/manifests/") {
+                            puts.push((reference.to_owned(), header("content-type").unwrap_or_default(), body));
+                        }
+                        "201 Created"
+                    }
+                };
+                let _ = c.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+            }
+            puts
+        });
+        (host, server)
+    }
+
+    #[test]
+    fn a_push_replays_the_root_with_every_manifest_it_lists() {
+        let root_dir = tmp_root("push-root");
+        let store = Store::open(&root_dir).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let manifest_for = |arch: &str| {
+            let (config, config_size) = put(&serde_json::to_vec(&json!({"os": "linux", "architecture": arch, "config": {}})).unwrap());
+            let (layer, layer_size) = put(format!("layer-{arch}").as_bytes());
+            let m = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": config, "size": config_size},
+                "layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": layer, "size": layer_size}]})).unwrap();
+            let (digest, size) = put(&m);
+            json!({"mediaType": "application/vnd.docker.distribution.manifest.v2+json", "digest": digest, "size": size, "platform": {"os": "linux", "architecture": arch}})
+        };
+        let (arm, amd) = (manifest_for("arm64"), manifest_for("amd64"));
+        let list = "application/vnd.docker.distribution.manifest.list.v2+json";
+        let index_bytes = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": list, "manifests": [arm.clone(), amd.clone()]})).unwrap();
+        let (root, _) = put(&index_bytes);
+        let image = store.root_image("app:latest".into(), &root).unwrap();
+
+        let (host, server) = push_stub();
+        let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
+        let (digest, size) = test_client().push(&store, &image, &target, &|_| {}).unwrap();
+        quit(&host);
+        let puts = server.join().unwrap();
+        assert_eq!((digest.as_str(), size), (root.as_str(), index_bytes.len() as u64), "the registry's digest is the image's own");
+        let refs: Vec<&str> = puts.iter().map(|(r, _, _)| r.as_str()).collect();
+        assert_eq!(refs, vec![arm["digest"].as_str().unwrap(), amd["digest"].as_str().unwrap(), "v1"], "children by digest, then the root under the tag");
+        assert_eq!((puts[2].1.as_str(), puts[2].2.as_slice()), (list, index_bytes.as_slice()));
+        assert_eq!(puts[0].1, "application/vnd.docker.distribution.manifest.v2+json");
+
+        let other = if image.digest == arm["digest"] { &amd } else { &arm };
+        let other_manifest = store.read_manifest(other["digest"].as_str().unwrap()).unwrap();
+        std::fs::remove_file(store.blob_path(other_manifest["layers"][0]["digest"].as_str().unwrap()).unwrap()).unwrap();
+        let own = image.digest.clone();
+        let image = image.tagged("elsewhere/app:latest".into());
+        let (host, server) = push_stub();
+        let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
+        let one_platform = std::sync::atomic::AtomicBool::new(false);
+        let said = |p: PushProgress| {
+            if matches!(p, PushProgress::OnePlatform) {
+                one_platform.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let (digest, _) = test_client().push(&store, &image, &target, &said).unwrap();
+        quit(&host);
+        let puts = server.join().unwrap();
+        assert_eq!(digest, own);
+        assert_eq!(puts.iter().map(|(r, _, _)| r.as_str()).collect::<Vec<_>>(), vec!["v1"]);
+        assert_eq!(puts[0].2, std::fs::read(store.blob_path(&own).unwrap()).unwrap());
+        assert!(one_platform.load(std::sync::atomic::Ordering::Relaxed), "the push says it sent one platform");
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }
