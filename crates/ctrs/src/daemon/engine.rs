@@ -3331,15 +3331,21 @@ fn valid_container_name(n: &str) -> bool {
 /// The image `name` means: a name, an ID, or `name@digest` and
 /// `name:tag@digest` by the platform manifest's digest or the index's it was
 /// pulled by.
+/// The image a name, a tag or an id names. An id is the config's digest,
+/// or the manifest's or index's, which buildx's default driver reports as
+/// the image id (`docker run $(docker build -q .)`); its hex may be cut
+/// to 12 characters or more, as Docker allows.
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     let reference = ctrs_image::Reference::parse(name).ok();
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
+    let is_id = |digest: &str| digest == name || digest.strip_prefix("sha256:").is_some_and(|h| name.len() >= 12 && h.starts_with(name.strip_prefix("sha256:").unwrap_or(name)));
     images.into_iter().find(|i| {
         i.name == short
             || i.name == name
             || reference.as_ref().is_some_and(|r| i.matches(r))
-            || i.config_digest == name
-            || i.config_digest.strip_prefix("sha256:").is_some_and(|h| name.len() >= 12 && h.starts_with(name))
+            || is_id(&i.config_digest)
+            || is_id(&i.digest)
+            || i.index_digest.as_deref().is_some_and(is_id)
     })
 }
 
@@ -3719,5 +3725,31 @@ mod cpu_default_tests {
         assert_eq!(super::default_cpus(16), 15);
         assert_eq!(super::default_cpus(3), 2);
         assert_eq!(super::default_cpus(1), 2);
+    }
+}
+
+#[cfg(test)]
+mod image_named_tests {
+    fn image(name: &str, config: &str, digest: &str, index: Option<&str>) -> super::Image {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "digest": digest, "index_digest": index, "config_digest": config, "layers": [], "size": 0,
+            "platform": "linux/arm64", "pulled_at": 0, "config": {},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ids_name_an_image_by_any_of_its_digests() {
+        let a = format!("sha256:{}", "a".repeat(64));
+        let b = format!("sha256:{}", "b".repeat(64));
+        let c = format!("sha256:{}", "c".repeat(64));
+        let images = vec![image("web:latest", &a, &b, Some(&c)), image(&format!("sha256:{}", "d".repeat(64)), &format!("sha256:{}", "d".repeat(64)), &format!("sha256:{}", "e".repeat(64)), None)];
+        let found = |n: &str| super::image_named(images.clone(), n).map(|i| i.name);
+        for n in [a.as_str(), b.as_str(), c.as_str(), "web", "web:latest", "aaaaaaaaaaaa", "cccccccccccc", &c[..19]] {
+            assert_eq!(found(n).as_deref(), Some("web:latest"), "{n}");
+        }
+        assert!(found(&format!("sha256:{}", "e".repeat(64))).is_some_and(|n| n.starts_with("sha256:d")));
+        assert_eq!(found("aaaa"), None, "shorter than 12 is no id");
+        assert_eq!(found("ffffffffffff"), None);
     }
 }

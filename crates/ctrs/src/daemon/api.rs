@@ -471,19 +471,15 @@ pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
 fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["reference", "dangling", "label"])?;
     let list = engine.store.images()?;
-    // Every stored image is tagged, so there are no dangling ones.
-    if f.bool("dangling") == Some(true) {
-        return Ok(json!([]));
-    }
     Ok(Value::Array(
         list.iter()
             .map(|i| (i, image_labels(engine, i)))
-            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels))
+            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels) && f.bool("dangling").is_none_or(|d| d == untagged(i)))
             .map(|(i, labels)| {
                 json!({
                     "Id": i.config_digest,
                     "ParentId": "",
-                    "RepoTags": [i.name],
+                    "RepoTags": repo_tags(i),
                     "RepoDigests": i.repo_digest().into_iter().collect::<Vec<_>>(),
                     "Created": time::parse_unix(&i.created),
                     "Size": i.size,
@@ -497,6 +493,17 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             .collect(),
     ))
+}
+
+/// An untagged image (a build without `-t`, a load of an untagged archive)
+/// is kept under its id.
+fn untagged(i: &ctrs_image::Image) -> bool {
+    i.name.starts_with("sha256:")
+}
+
+/// `RepoTags`: none for an untagged image, which the CLI shows as `<none>`.
+fn repo_tags(i: &ctrs_image::Image) -> Value {
+    if untagged(i) { json!([]) } else { json!([i.name]) }
 }
 
 /// An image's labels, from its config: an object, or null with none.
@@ -514,7 +521,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let rootfs = image_rootfs(&cfg, i.layers.len())?;
     Ok(json!({
         "Id": i.config_digest,
-        "RepoTags": [i.name],
+        "RepoTags": repo_tags(&i),
         "RepoDigests": i.repo_digest().into_iter().collect::<Vec<_>>(),
         "Created": i.created,
         "Size": i.size,
