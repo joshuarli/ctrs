@@ -99,15 +99,6 @@ Next: 33
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-22 · P3 · docker build -t through buildx stores the tag without :latest
-
-- **Area:** daemon · build
-- **Where:** crates/ctrs/src/daemon/buildgrpc.rs:690; classic path builder.rs:1105
-- **Problem:** Through the default buildx driver, docker build -t name stores the image tag without :latest, so docker image ls does not list it; the classic builder adds :latest.
-- **Recommendation:** Normalize the buildx export tag as the classic path does and add a regression test that docker image ls lists name:latest.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-23 · P3 · Some daemon state ignores CTRS_DATA_DIR and CTRS_STATE_DIR
 
 - **Area:** daemon · config
