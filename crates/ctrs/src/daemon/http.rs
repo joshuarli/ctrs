@@ -226,89 +226,155 @@ impl<T: BufRead + std::any::Any> DynBufRead for T {
     }
 }
 
-/// Reads the next request on a connection. `Ok(None)` is a clean close.
-/// When `stream(method, path)` is true the body stays unread: the handler
-/// reads it through [`Body`].
-///
-/// The head is the only phase with a read deadline: a peer that connects
-/// and sends nothing must not hold the thread forever. The body and any
-/// upgraded stream keep no deadline, so legitimate long-running or idle
-/// streams (exec, attach) are never cut.
-pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: impl Fn(&str, &str) -> bool) -> io::Result<Option<Request>> {
-    r.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-    // The request line and headers are read through a cap, so a client
-    // cannot exhaust memory with an endless line. The body is read after.
-    let (method, path, query, headers) = {
-        let mut head = (&mut *r).take(MAX_HEAD);
-        let mut line = String::new();
-        if head.read_line(&mut line)? == 0 {
-            return Ok(None);
+/// Whether a connection carries another request after the response, as RFC
+/// 9112 section 9.3 decides it: HTTP/1.1 persists unless the request names
+/// `close`, HTTP/1.0 only when it names `keep-alive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Persistence {
+    /// HTTP/1.1's default; the response says nothing about it.
+    Persistent,
+    /// HTTP/1.0 that asked for `keep-alive`; the response confirms it.
+    KeptAlive,
+    /// The response says `close`, and no later request on the connection
+    /// is read, pipelined or not.
+    Closing,
+}
+
+impl Persistence {
+    fn of(version: &str, headers: &[(String, String)]) -> Persistence {
+        let options: Vec<&str> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("connection")).flat_map(|(_, v)| v.split(',')).map(str::trim).collect();
+        let named = |option: &str| options.iter().any(|o| o.eq_ignore_ascii_case(option));
+        match (version == "HTTP/1.0", named("close"), named("keep-alive")) {
+            (_, true, _) | (true, false, false) => Persistence::Closing,
+            (true, false, true) => Persistence::KeptAlive,
+            (false, false, _) => Persistence::Persistent,
         }
-        let mut parts = line.split_whitespace();
-        let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
-        };
-        let method = method.to_owned();
-        let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-        let path = strip_version(raw_path).to_owned();
-        let query: Vec<(String, String)> = raw_query
-            .split('&')
-            .filter(|kv| !kv.is_empty())
-            .map(|kv| {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                (percent_decode(k), percent_decode(v))
-            })
-            .collect();
-        let mut headers = Vec::new();
-        loop {
-            line.clear();
-            if head.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "headers too large or cut short"));
-            }
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = l.split_once(':') {
-                headers.push((k.trim().to_owned(), v.trim().to_owned()));
-            }
+    }
+
+    fn header(self) -> &'static str {
+        match self {
+            Persistence::Persistent => "",
+            Persistence::KeptAlive => "Connection: keep-alive\r\n",
+            Persistence::Closing => "Connection: close\r\n",
         }
-        (method, path, query, headers)
+    }
+}
+
+thread_local! {
+    /// What the request this connection thread is answering asked of the
+    /// connection. Each connection has a thread of its own, so this is the
+    /// connection's state: response heads state it, and [`read_request`]
+    /// reads nothing after a `Closing` one.
+    static PERSISTENCE: std::cell::Cell<Persistence> = const { std::cell::Cell::new(Persistence::Persistent) };
+}
+
+/// A request line and its headers.
+struct Head {
+    method: String,
+    target: String,
+    /// `HTTP/1.1`; empty when the request line has none.
+    version: String,
+    headers: Vec<(String, String)>,
+}
+
+/// The request line and headers, read through a cap so that a client
+/// cannot exhaust memory with an endless line. `None` is a clean close.
+fn read_head(r: &mut BufReader<UnixStream>) -> io::Result<Option<Head>> {
+    let mut capped = (&mut *r).take(MAX_HEAD);
+    let mut line = String::new();
+    if capped.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
     };
-    r.get_ref().set_read_timeout(None)?;
-    let framing = parse_framing(&headers)?;
-    if expects_continue(&headers) {
-        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        w.flush()?;
+    let mut head = Head { method: method.to_owned(), target: target.to_owned(), version: parts.next().unwrap_or_default().to_owned(), headers: Vec::new() };
+    loop {
+        line.clear();
+        if capped.read_line(&mut line)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "headers too large or cut short"));
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            head.headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
     }
-    let streamed = stream(&method, &path);
-    let mut req = Request { method, path, query, headers, body: Vec::new(), framing };
-    if streamed {
-        return Ok(Some(req));
-    }
-    if req.framing == Framing::Chunked {
-        loop {
+    Ok(Some(head))
+}
+
+/// A body read into memory, at most [`MAX_BODY`] bytes.
+fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    match framing {
+        Framing::Empty => {}
+        Framing::Chunked => loop {
             // A chunk-size line is short hex (plus an optional ;extension).
             let n = read_chunk_size(r)? as usize;
             if n == 0 {
                 consume_trailers(r)?;
                 break;
             }
-            if req.body.len().checked_add(n).is_none_or(|t| t > MAX_BODY) {
+            if body.len().checked_add(n).is_none_or(|t| t > MAX_BODY) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
             }
-            let start = req.body.len();
-            req.body.resize(start + n, 0);
-            r.read_exact(&mut req.body[start..])?;
+            let start = body.len();
+            body.resize(start + n, 0);
+            r.read_exact(&mut body[start..])?;
             read_chunk_crlf(r)?;
+        },
+        Framing::ContentLength(len) => {
+            if len > MAX_BODY as u64 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
+            }
+            body.resize(len as usize, 0);
+            r.read_exact(&mut body)?;
         }
-    } else if let Framing::ContentLength(len) = req.framing {
-        if len > MAX_BODY as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
-        }
-        let len = len as usize;
-        req.body.resize(len, 0);
-        r.read_exact(&mut req.body)?;
+    }
+    Ok(body)
+}
+
+/// Reads the next request on a connection. `Ok(None)` is a clean close,
+/// and the answer once a response has said `Connection: close`. When
+/// `stream(method, path)` is true the body stays unread: the handler reads
+/// it through [`Body`].
+///
+/// The head is the only phase with a read deadline: a peer that connects
+/// and sends nothing must not hold the thread forever. The body and any
+/// upgraded stream keep no deadline, so legitimate long-running or idle
+/// streams (exec, attach) are never cut.
+pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: impl Fn(&str, &str) -> bool) -> io::Result<Option<Request>> {
+    if PERSISTENCE.get() == Persistence::Closing {
+        return Ok(None);
+    }
+    r.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let Some(Head { method, target, version, headers }) = read_head(r)? else {
+        return Ok(None);
+    };
+    r.get_ref().set_read_timeout(None)?;
+    let framing = parse_framing(&headers)?;
+    PERSISTENCE.set(Persistence::of(&version, &headers));
+    let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
+    let path = strip_version(raw_path);
+    let query: Vec<(String, String)> = raw_query
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect();
+    if expects_continue(&headers) {
+        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        w.flush()?;
+    }
+    let streamed = stream(&method, path);
+    let mut req = Request { method, path: path.to_owned(), query, headers, body: Vec::new(), framing };
+    if !streamed {
+        req.body = read_buffered_body(r, framing)?;
     }
     Ok(Some(req))
 }
@@ -436,9 +502,10 @@ fn head(w: &mut impl Write, status: u16, extra: &str) -> io::Result<()> {
     if status >= 400 {
         note_failure(status);
     }
+    let connection = if status == 101 { "" } else { PERSISTENCE.get().header() };
     write!(
         w,
-        "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: ctrs/{} (linux)\r\n{extra}\r\n",
+        "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: ctrs/{} (linux)\r\n{extra}{connection}\r\n",
         reason(status),
         env!("CARGO_PKG_VERSION")
     )
@@ -642,6 +709,92 @@ mod close_tests {
         drop(server);
         writing.join().unwrap();
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn connection() -> (UnixStream, BufReader<UnixStream>, UnixStream) {
+        let (server, client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let r = BufReader::new(server.try_clone().unwrap());
+        (client, r, server)
+    }
+
+    fn next(r: &mut BufReader<UnixStream>, w: &mut UnixStream) -> io::Result<Option<Request>> {
+        read_request(r, w, |_, _| false)
+    }
+
+    fn ping(w: &mut UnixStream) {
+        respond(w, 200, "text/plain", b"OK").unwrap();
+    }
+
+    fn response_head(client: &mut UnixStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    fn answers_then_closes(request: &[u8]) -> String {
+        let (mut client, mut r, mut w) = connection();
+        client.write_all(request).unwrap();
+        let req = next(&mut r, &mut w).unwrap().expect("the request");
+        assert_eq!(req.path, "/_ping");
+        ping(&mut w);
+        let began = Instant::now();
+        assert!(next(&mut r, &mut w).unwrap().is_none(), "a second request was read");
+        assert!(began.elapsed() < Duration::from_secs(1), "waited {:?} for a request that may not come", began.elapsed());
+        response_head(&mut client)
+    }
+
+    #[test]
+    fn connection_close_ends_the_connection_after_the_response() {
+        let head = answers_then_closes(b"GET /_ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+    }
+
+    #[test]
+    fn a_close_token_among_others_counts() {
+        answers_then_closes(b"GET /_ping HTTP/1.1\r\nHost: x\r\nConnection: TE, Close\r\n\r\n");
+    }
+
+    #[test]
+    fn http_1_0_closes_unless_it_asks_to_keep_alive() {
+        answers_then_closes(b"GET /_ping HTTP/1.0\r\nHost: x\r\n\r\n");
+    }
+
+    #[test]
+    fn a_request_pipelined_behind_a_close_is_not_served() {
+        answers_then_closes(b"GET /_ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /_ping HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[test]
+    fn http_1_0_keep_alive_keeps_the_connection_and_says_so() {
+        let (mut client, mut r, mut w) = connection();
+        client.write_all(b"GET /_ping HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /_ping HTTP/1.0\r\n\r\n").unwrap();
+        assert!(next(&mut r, &mut w).unwrap().is_some());
+        ping(&mut w);
+        assert!(response_head(&mut client).contains("\r\nConnection: keep-alive\r\n"));
+        assert!(next(&mut r, &mut w).unwrap().is_some(), "the second request was not read");
+        ping(&mut w);
+        assert!(response_head(&mut client).contains("\r\nConnection: close\r\n"));
+        assert!(next(&mut r, &mut w).unwrap().is_none());
+    }
+
+    #[test]
+    fn http_1_1_keeps_the_connection_by_default() {
+        let (mut client, mut r, mut w) = connection();
+        client.write_all(b"GET /_ping HTTP/1.1\r\n\r\nGET /version HTTP/1.1\r\n\r\n").unwrap();
+        assert!(next(&mut r, &mut w).unwrap().is_some());
+        ping(&mut w);
+        assert!(!response_head(&mut client).contains("Connection:"));
+        assert_eq!(next(&mut r, &mut w).unwrap().expect("the second request").path, "/version");
     }
 }
 
