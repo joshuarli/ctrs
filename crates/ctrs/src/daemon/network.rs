@@ -162,6 +162,11 @@ impl V6 {
 }
 
 impl Network {
+    /// `com.docker.network.driver.mtu`, unless it is the default.
+    pub fn mtu(&self) -> Option<u32> {
+        self.options["com.docker.network.driver.mtu"].as_str().and_then(|m| m.parse().ok()).filter(|m| *m != 0)
+    }
+
     pub fn builtin(&self) -> bool {
         matches!(self.name.as_str(), "bridge" | "host" | "none")
     }
@@ -539,8 +544,9 @@ pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ip
     Ok((out, out6))
 }
 
-/// The MTU of a container's interfaces, which the bridge takes from them.
-const CONTAINER_MTU: i64 = 1500;
+/// The MTUs Linux takes for a bridge port: IPv4's minimum to the largest.
+const MIN_MTU: i64 = 68;
+const MAX_MTU: i64 = 65535;
 
 /// `strconv.ParseBool`, in Docker's words when it fails.
 fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
@@ -553,9 +559,9 @@ fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
 
 /// Checks `docker network create -o` options as Docker's bridge driver
 /// parses them. A value is kept only when ctrs's bridge behaves as it
-/// asks, which for every option but one is its default; any other is
-/// refused. Options Docker does not know are kept: they change nothing on
-/// either engine.
+/// asks: any MTU the kernel takes, and every other option's default; any
+/// other is refused. Options Docker does not know are kept: they change
+/// nothing on either engine.
 fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> Result<(), String> {
     let Some(options) = options.as_object() else { return Ok(()) };
     for (key, value) in options {
@@ -567,7 +573,10 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> 
                 if mtu < 0 {
                     return Err(format!("invalid MTU number: {mtu}"));
                 }
-                mtu == 0 || mtu == CONTAINER_MTU
+                if mtu != 0 && !(MIN_MTU..=MAX_MTU).contains(&mtu) {
+                    return Err("invalid argument".into());
+                }
+                true
             }
             "com.docker.network.bridge.enable_icc" | "com.docker.network.bridge.enable_ip_masquerade" => parse_bool(key, value)?,
             "com.docker.network.bridge.inhibit_ipv4" => !parse_bool(key, value)?,
@@ -951,11 +960,13 @@ mod tests {
             "foo": "bar",
         });
         assert_eq!(create(kept.clone()).unwrap(), kept);
-        let container_mtu = serde_json::json!({"com.docker.network.driver.mtu": "1500", "com.docker.network.enable_ipv4": "true"});
-        assert_eq!(create(container_mtu.clone()).unwrap(), container_mtu);
+        let mtu = serde_json::json!({"com.docker.network.driver.mtu": "1400", "com.docker.network.enable_ipv4": "true"});
+        assert_eq!(create(mtu.clone()).unwrap(), mtu);
         for (key, value, error) in [
             ("com.docker.network.driver.mtu", "abc", "failed to parse com.docker.network.driver.mtu value: abc (strconv.Atoi: parsing \"abc\": invalid syntax)"),
             ("com.docker.network.driver.mtu", "-1", "invalid MTU number: -1"),
+            ("com.docker.network.driver.mtu", "67", "invalid argument"),
+            ("com.docker.network.driver.mtu", "65536", "invalid argument"),
             ("com.docker.network.bridge.enable_icc", "maybe", "failed to parse com.docker.network.bridge.enable_icc value: maybe (strconv.ParseBool: parsing \"maybe\": invalid syntax)"),
             ("com.docker.network.bridge.host_binding_ipv4", "nope", "failed to parse com.docker.network.bridge.host_binding_ipv4 value: nope (nil ip)"),
             ("com.docker.network.bridge.gateway_mode_ipv4", "bogus", "failed to parse com.docker.network.bridge.gateway_mode_ipv4 value: bogus (unknown gateway mode bogus)"),
@@ -963,7 +974,6 @@ mod tests {
             assert_eq!(create(serde_json::json!({ key: value })).unwrap_err(), error, "{key}={value}");
         }
         for (key, value) in [
-            ("com.docker.network.driver.mtu", "1400"),
             ("com.docker.network.bridge.enable_icc", "false"),
             ("com.docker.network.bridge.enable_ip_masquerade", "false"),
             ("com.docker.network.bridge.host_binding_ipv4", "127.0.0.1"),
@@ -980,6 +990,8 @@ mod tests {
         }
         assert!(create(serde_json::json!({"com.docker.network.driver.mtu": 1400})).unwrap_err().contains("string"));
         drop(create);
+        assert_eq!(n.all()[4].mtu(), Some(1400));
+        assert_eq!(n.all()[3].mtu(), None, "MTU 0 is the default");
         assert_eq!(n.all().len(), 5, "only the three built-in networks and the two accepted ones exist");
         std::fs::remove_dir_all(dir).unwrap();
     }

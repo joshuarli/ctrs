@@ -15,7 +15,8 @@ pub const UPLINK: &str = "eth0";
 pub const HOST_ADDR: [u8; 4] = [198, 19, 248, 254];
 /// Where the redirect lands: the agent's listener for host-bound connections.
 pub const HOST_RELAY_PORT: u16 = 1026;
-/// Container interfaces stay below this, so any uplink MTU fits.
+/// Container interfaces stay below this, so any uplink MTU fits, unless
+/// their network asks for another.
 const CONTAINER_MTU: u32 = 1500;
 
 #[derive(Debug, Clone, Default)]
@@ -71,12 +72,19 @@ pub struct Plug {
     pub internal: bool,
     /// IPv6-only: no IPv4 address on the container or the bridge.
     pub no_ipv4: bool,
+    /// The network's MTU, when it is not [`CONTAINER_MTU`]; the bridge
+    /// takes the smallest of its ports'.
+    pub mtu: Option<u32>,
 }
 
 impl Plug {
     pub fn from_opts(opts: ctrs_proto::StrList<'_>) -> Plug {
         use ctrs_proto::net_opts as k;
-        Plug { internal: k::values(opts, k::INTERNAL).next().is_some(), no_ipv4: k::values(opts, k::NO_IPV4).next().is_some() }
+        Plug {
+            internal: k::values(opts, k::INTERNAL).next().is_some(),
+            no_ipv4: k::values(opts, k::NO_IPV4).next().is_some(),
+            mtu: k::values(opts, k::MTU).next().and_then(|m| m.parse().ok()),
+        }
     }
 }
 
@@ -669,7 +677,7 @@ pub fn attach_container(
 /// MAC is made from it): neither the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug) -> io::Result<()> {
-    let Plug { internal, no_ipv4 } = plug;
+    let Plug { internal, no_ipv4, mtu } = plug;
     let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
     let bridge_index = bridges.ensure(bridge, (!no_ipv4).then_some(gateway), prefix, v6)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
@@ -677,7 +685,7 @@ pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc:
     // A stopped container's veth may still hold this address and MAC.
     delete_retired(&mut host);
     let ifname = format!("eth{n}");
-    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, CONTAINER_MTU, &ifname, mac)?;
+    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac)?;
     // By name: a new namespace may have tunl0, gre0 … before it.
     let index = netlink::index_in(&netns, &ifname)?;
     if v6.is_none() {
