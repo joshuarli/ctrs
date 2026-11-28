@@ -1417,6 +1417,24 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
     keep(to, &meta)
 }
 
+/// The empty /.dockerenv Docker puts in every container, by which tools
+/// such as Testcontainers tell they run in one. `docker diff` and commit
+/// leave it out, as Docker keeps it out of the container's layer.
+fn docker_env(root: BorrowedFd<'_>) -> io::Result<()> {
+    let at = inroot::open(root, Path::new(DOCKER_ENV), Last::File)?;
+    if at.created {
+        let path = at.proc_path();
+        // SAFETY: valid NUL-terminated path.
+        if unsafe { libc::chmod(path.as_ptr(), 0o755) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Relative to the container root.
+pub const DOCKER_ENV: &str = ".dockerenv";
+
 /// Binds `src` over `target` (relative to the container root, looked up
 /// inside it), creating the target (and /etc) first if the image does not
 /// have it.
@@ -1463,6 +1481,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     for (src, target) in &p.etc_files {
         bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
     }
+    docker_env(root).unwrap_or_else(|e| fail("/.dockerenv", e));
     // The image's tree without the mounts made on it, for filling new
     // volumes; closed (and so unmounted) once they are all in place.
     let image = if p.mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };

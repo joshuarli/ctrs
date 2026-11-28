@@ -408,6 +408,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
     done(conn)?;
     if spec.op == copy_op::DIFF {
         let in_lower = |rel: &std::path::Path| {

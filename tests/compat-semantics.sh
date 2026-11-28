@@ -525,6 +525,10 @@ if want fields; then
   eq archive-absolute-member "200" api_archive cs-cp "$tarball" "path=/&noOverwriteDirNonDir=true"
   eq archive-absolute-member-lands "compat-secret 1" $D exec -i cs-cp python3 - /run/compat-secret/token <"$H/xattr_probe.py"
   rm "$tarball"
+  eq dockerenv "755 0 regular empty file" $D run --rm "$I" stat -c '%a %s %F' /.dockerenv
+  named cs-diff
+  $D run --name cs-diff "$I" true >/dev/null
+  eq dockerenv-not-in-diff "" sh -c "$D diff cs-diff | grep dockerenv || true"
   eq volume-driver-local "ok" $D run --rm --volume-driver local -v cs-vd:/v "$I" sh -c 'touch /v/x && echo ok'
   cleanup
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1
