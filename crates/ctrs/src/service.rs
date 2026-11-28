@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ctrs engine start | ctrs engine stop | ctrs engine status [--json] | ctrs engine restart\n       (`ctrs start|stop|restart CONTAINER` drive containers, as docker does)";
 
+/// Longer than the daemon's own shutdown: up to 120 s for its containers'
+/// stop timeouts, 2 s after their SIGKILL, then 10 s for the VM.
+const SHUTDOWN_SECS: u64 = 150;
+
 fn socket() -> io::Result<PathBuf> {
     super::config::socket()
 }
@@ -218,14 +222,22 @@ fn start() -> io::Result<()> {
 fn stop() -> io::Result<()> {
     // The engine itself: the same teardown as SIGTERM, asked for over the
     // socket rather than signalled at a pid.
+    let engine_pid = socket_pid();
     if let Ok(r) = super::client::request("POST", "/ctrs/shutdown", None)
         && r.ok()
     {
-        if wait_socket_dead(10) {
-            println!("ctrs: stopped");
-            return Ok(());
+        if !wait_socket_dead(10) {
+            return Err(io::Error::other("the engine did not exit within 10s of being asked to stop"));
         }
-        return Err(io::Error::other("the engine did not exit within 10s of being asked to stop"));
+        // The daemon removes its socket first, then stops its containers and
+        // the VM while it still holds the data root.
+        if let Some(pid) = engine_pid
+            && !wait_gone(pid, SHUTDOWN_SECS)
+        {
+            return Err(io::Error::other(format!("the engine (pid {pid}) did not exit within {SHUTDOWN_SECS}s of being asked to stop")));
+        }
+        println!("ctrs: stopped");
+        return Ok(());
     }
     // Fallback: a wedged socket or a daemon that never came up. The pidfile
     // gets signalled only when its process is verified against the OS.
