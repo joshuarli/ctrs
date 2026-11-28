@@ -10,24 +10,6 @@ Next: 42
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-33 · P2 · Local image store keeps one platform and drops attestations
-
-- **Area:** images · store
-- **Where:** crates/ctrs-image/src/store.rs; crates/ctrs/src/daemon/mirror.rs; crates/ctrs-image/src/registry.rs push; docs/decisions.md (2026-11-28 multi-platform design); tests/compat-buildx.sh
-- **Problem:** Docker 29 with the containerd store keeps a multi-platform index, SBOM and provenance locally through build, load, tag, save and push. ctrs keeps one platform per image: such requests are now refused clearly, and buildx automatic provenance is silently dropped from the local copy (kept on push).
-- **Recommendation:** Implement the recorded design: store the index and attestation manifests on the image record, make blob GC follow them, replay the stored index on push and save, and honor --platform on create; then flip the refusal cases in tests/compat-buildx.sh to verified.
-- **Fix with:** reference-parity
-- **Effort:** L
-
-### CTRS-38 · P2 · host.docker.internal stops answering on the vsock fallback after a port is published
-
-- **Area:** daemon · host relay
-- **Where:** crates/ctrs/src/daemon/ports.rs; host relay vsock path
-- **Problem:** When the daemon binary lacks macOS Local Network access, host traffic uses vsock; on that path host.docker.internal stops answering once any port has been published and stays broken after the container is removed. Reproduced on main 791b8fc alone by the D4 lane.
-- **Recommendation:** Reproduce with a daemon lacking Local Network access, find where publishing changes the host-relay path, fix it, and add a regression test.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-40 · P2 · Multi-platform default-driver builds get the local single-platform pull for every platform
 
 - **Area:** ctrs · build mirror
