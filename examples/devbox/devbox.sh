@@ -19,8 +19,10 @@ engine's data disk and survive stop, start and engine restarts.
   exec    run a command in /work
 
 Environment: CTRS_SOCKET selects the engine (default
-~/.local/share/ctrs/run/docker.sock); DEVBOX_NAME names the container and the
-prefix of its volumes (default devbox). Every docker command goes to that
+~/.local/share/ctrs/run/docker.sock); DEVBOX_NAME names the container, its
+image and the prefix of its volumes (default devbox); DEVBOX_PACKAGES adds
+Alpine packages to the image at create. To change packages, docker rm the
+stopped container and create again; the volumes are kept. Every docker command goes to that
 socket, never to a docker context, and the script refuses an endpoint that is
 not ctrs.
 EOF
@@ -38,7 +40,7 @@ esac
 
 socket=${CTRS_SOCKET:-$HOME/.local/share/ctrs/run/docker.sock}
 name=${DEVBOX_NAME:-devbox}
-image=ctrs-devbox:1
+image=ctrs-devbox-$name:1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 unset DOCKER_CONTEXT
 DOCKER_HOST=unix://$socket
@@ -77,7 +79,7 @@ case $cmd in
             printf 'devbox: %s exists; use devbox.sh start\n' "$name" >&2
             exit 1
         fi
-        docker build -t "$image" "$here"
+        docker build --build-arg "DEVBOX_PACKAGES=${DEVBOX_PACKAGES:-}" -t "$image" "$here"
         docker run -d --name "$name" --hostname "$name" --privileged --restart unless-stopped --stop-timeout 60 \
             -v "$name-docker:/var/lib/docker" -v "$name-work:/work" "$@" "$image" >/dev/null
         ready

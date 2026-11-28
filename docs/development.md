@@ -170,8 +170,11 @@ examples/devbox/devbox.sh start
   checkout lets the devbox `git clone` or `rsync` it into `/work`.
 - The devbox comes back when the engine restarts, unless you stopped it.
   Its Docker Engine gets 60 s to stop its own containers.
-- `DEVBOX_NAME` names the container and the prefix of its two volumes, so
-  several devboxes can run side by side.
+- `DEVBOX_NAME` names the container, its image and the prefix of its two
+  volumes, so several devboxes can run side by side.
+- `DEVBOX_PACKAGES` adds Alpine packages at `create`, for example
+  `DEVBOX_PACKAGES="bash curl tar xz"`. To change them later, stop the
+  devbox, `docker rm` the container and `create` again; the volumes stay.
 - The script refuses any endpoint that does not identify as ctrs, so it
   cannot reach OrbStack's engine by mistake.
 - Work inside the devbox counts against the ctrs VM's memory, 8 GiB by
