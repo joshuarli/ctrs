@@ -115,6 +115,58 @@ socket path defaults to `~/.local/share/ctrs/run/docker.sock` (override with
 (`/usr/local/bin`, `launchd`, `/etc/resolver`); see docs/launchd.md for an
 optional user service example.
 
+### Guest kernel options
+
+These let software be qualified against huge pages, NUMA placement and
+16 KiB pages on macOS. All are off by default, and a default engine boots
+exactly as before. The daemon reads them each time it boots the VM, so set
+them on `ctrs daemon` and restart it (or let the VM sleep) to change them.
+A malformed value or an oversized pool stops the VM from booting. The error
+names the variable, and the daemon log and the failed request both show it.
+Linux hosts use their own kernel and ignore these variables.
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `CTRS_HUGEPAGES_2M` | number of pages, default 0 | reserves 2 MiB huge pages at boot (`hugepagesz=2M hugepages=N`) |
+| `CTRS_HUGEPAGES_1G` | number of pages, default 0 | reserves 1 GiB huge pages at boot (`hugepagesz=1G hugepages=N`) |
+| `CTRS_NUMA_NODES` | 1 to 16, default 1 | splits guest memory into N emulated NUMA nodes (`numa=fake=N`) |
+| `CTRS_PAGE_SIZE` | `4k` (default) or `16k` | boots `Image-16k`, the 16 KiB base-page kernel (build it first) |
+
+```sh
+CTRS_HUGEPAGES_2M=512 CTRS_HUGEPAGES_1G=2 CTRS_NUMA_NODES=2 ./target/release/ctrs daemon &
+docker run --rm --cap-add SYS_NICE alpine numactl --hardware   # after apk add numactl-tools
+```
+
+- **Huge pages.** The pools come out of the VM's memory (`CTRS_MEMORY_MIB`
+  or `vm.json`), and at least 1 GiB must stay unreserved. Reserved pages count
+  as used memory, so the balloon leaves them in place. Anonymous
+  `MAP_HUGETLB` mappings (`MAP_HUGE_2MB`, `MAP_HUGE_1GB`) need no setup, and
+  without a pool they fail with `ENOMEM`. For hugetlbfs files,
+  give a container a local volume:
+  `docker volume create --opt type=hugetlbfs --opt device=nodev --opt o=pagesize=2M NAME`
+  (or `pagesize=1G`).
+- **NUMA.** Virtualization.framework describes no NUMA topology, so the guest
+  kernel's NUMA emulation splits memory into equal nodes. The distance
+  between them is 10, the same as a node's distance to itself, and every CPU
+  appears in each node's `cpulist`. Placement is real: `mbind`,
+  `set_mempolicy` and `move_pages` act on the nodes, and boot-time huge pages
+  are spread across them. Under the default seccomp profile those calls need
+  `--cap-add SYS_NICE`, as on Docker.
+- **16 KiB pages.** Apple silicon implements 4 KiB and 16 KiB translation
+  granules but not 64 KiB, so there is no 64 KiB kernel. Most arm64 images
+  run unchanged (Alpine, Debian, Ubuntu, Python, Node and Redis's
+  jemalloc). A program built for 4 KiB pages fails: for example, jemalloc
+  configured `--with-lg-page=12` prints `<jemalloc>: Unsupported system page
+  size` and crashes. amd64 images do not run: Rosetta fails with
+  `rosetta error: unable to mmap ELF: 22`. Transparent huge pages are
+  32 MiB, and the kernel then keeps 5% of memory free (`min_free_kbytes`).
+  hugetlbfs defaults to 32 MiB pages, for which ctrs reserves no pool, so give
+  the volume `o=pagesize=2M` or `o=pagesize=1G`.
+
+`tests/guest-memory.sh` checks huge pages, hugetlbfs and NUMA placement in a
+container. `tests/sched-fifo-progress.sh` checks `SCHED_FIFO` progress.
+Both scripts' headers show how to run them.
+
 ## Running beside OrbStack
 
 ctrs and OrbStack can run at the same time on one Mac. Each has its own VM,
@@ -191,58 +243,6 @@ examples/devbox/devbox.sh start
 
 The guest kernel has no loop devices, so the devbox uses the data disk
 directly rather than a loop-mounted ext4 image.
-
-### Guest kernel options
-
-These let software be qualified against huge pages, NUMA placement and
-16 KiB pages on macOS. All are off by default, and a default engine boots
-exactly as before. The daemon reads them each time it boots the VM, so set
-them on `ctrs daemon` and restart it (or let the VM sleep) to change them.
-A malformed value or an oversized pool stops the VM from booting. The error
-names the variable, and the daemon log and the failed request both show it.
-Linux hosts use their own kernel and ignore these variables.
-
-| Variable | Values | Effect |
-| --- | --- | --- |
-| `CTRS_HUGEPAGES_2M` | number of pages, default 0 | reserves 2 MiB huge pages at boot (`hugepagesz=2M hugepages=N`) |
-| `CTRS_HUGEPAGES_1G` | number of pages, default 0 | reserves 1 GiB huge pages at boot (`hugepagesz=1G hugepages=N`) |
-| `CTRS_NUMA_NODES` | 1 to 16, default 1 | splits guest memory into N emulated NUMA nodes (`numa=fake=N`) |
-| `CTRS_PAGE_SIZE` | `4k` (default) or `16k` | boots `Image-16k`, the 16 KiB base-page kernel (build it first) |
-
-```sh
-CTRS_HUGEPAGES_2M=512 CTRS_HUGEPAGES_1G=2 CTRS_NUMA_NODES=2 ./target/release/ctrs daemon &
-docker run --rm --cap-add SYS_NICE alpine numactl --hardware   # after apk add numactl-tools
-```
-
-- **Huge pages.** The pools come out of the VM's memory (`CTRS_MEMORY_MIB`
-  or `vm.json`), and at least 1 GiB must stay unreserved. Reserved pages count
-  as used memory, so the balloon leaves them in place. Anonymous
-  `MAP_HUGETLB` mappings (`MAP_HUGE_2MB`, `MAP_HUGE_1GB`) need no setup, and
-  without a pool they fail with `ENOMEM`. For hugetlbfs files,
-  give a container a local volume:
-  `docker volume create --opt type=hugetlbfs --opt device=nodev --opt o=pagesize=2M NAME`
-  (or `pagesize=1G`).
-- **NUMA.** Virtualization.framework describes no NUMA topology, so the guest
-  kernel's NUMA emulation splits memory into equal nodes. The distance
-  between them is 10, the same as a node's distance to itself, and every CPU
-  appears in each node's `cpulist`. Placement is real: `mbind`,
-  `set_mempolicy` and `move_pages` act on the nodes, and boot-time huge pages
-  are spread across them. Under the default seccomp profile those calls need
-  `--cap-add SYS_NICE`, as on Docker.
-- **16 KiB pages.** Apple silicon implements 4 KiB and 16 KiB translation
-  granules but not 64 KiB, so there is no 64 KiB kernel. Most arm64 images
-  run unchanged (Alpine, Debian, Ubuntu, Python, Node and Redis's
-  jemalloc). A program built for 4 KiB pages fails: for example, jemalloc
-  configured `--with-lg-page=12` prints `<jemalloc>: Unsupported system page
-  size` and crashes. amd64 images do not run: Rosetta fails with
-  `rosetta error: unable to mmap ELF: 22`. Transparent huge pages are
-  32 MiB, and the kernel then keeps 5% of memory free (`min_free_kbytes`).
-  hugetlbfs defaults to 32 MiB pages, for which ctrs reserves no pool, so give
-  the volume `o=pagesize=2M` or `o=pagesize=1G`.
-
-`tests/guest-memory.sh` checks huge pages, hugetlbfs and NUMA placement in a
-container. `tests/sched-fifo-progress.sh` checks `SCHED_FIFO` progress.
-Both scripts' headers show how to run them.
 
 ## Architecture
 

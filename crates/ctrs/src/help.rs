@@ -22,7 +22,9 @@ const NATIVE: &[Command] = &[
     Command { path: concat!(cli_diag!(), " ", cli_report!()), usage: concat!("ctrs ", cli_diag!(), " ", cli_report!(), " [", cli_long_out!(), " PATH]"), description: "Write a redacted support report.", details: concat!(cli_short_o!(), ", ", cli_long_out!(), " PATH  Output file (default: Desktop if present, otherwise HOME)."), example: concat!("ctrs ", cli_diag!(), " ", cli_report!(), " ", cli_long_out!(), " report.txt") },
 ];
 
-const ENVIRONMENT: &str = "Environment: CTRS_SOCKET overrides the engine socket; HOME determines default paths.\nCTRS_STATE_DIR overrides diagnostic state; CTRS_LOG sets the log level; CTRS_OP tags logs.\nThe daemon also reads CTRS_GUEST_DIR, CTRS_CPUS, CTRS_MEMORY_MIB, CTRS_IDLE_SECS,\nCTRS_BUILDER_IDLE_SECS, CTRS_BUILD_CACHE_GB and CTRS_SOCKET_GROUP.\nOn Linux, CTRS_AGENT selects the agent and CTRS_BRIDGE_IPV6 enables IPv6.\nOn macOS, CTRS_VMNET, CTRS_NO_BALLOON and CTRS_BALLOON_QUIET_SECS affect the VM.\nDocker routes use DOCKER_CONFIG and BUILDX_CONFIG, set DOCKER_HOST, remove\nDOCKER_CONTEXT and may set BUILDX_BUILDER.";
+const ENVIRONMENT: &str = "Environment: CTRS_SOCKET overrides the engine socket; HOME determines default paths.\nCTRS_STATE_DIR overrides diagnostic state; CTRS_LOG sets the log level; CTRS_OP tags logs.\nThe daemon also reads CTRS_GUEST_DIR, CTRS_CPUS, CTRS_MEMORY_MIB, CTRS_IDLE_SECS,\nCTRS_BUILDER_IDLE_SECS, CTRS_BUILD_CACHE_GB and CTRS_SOCKET_GROUP.\nOn Linux, CTRS_AGENT selects the agent and CTRS_BRIDGE_IPV6 enables IPv6.\nOn macOS, CTRS_VMNET, CTRS_NO_BALLOON and CTRS_BALLOON_QUIET_SECS affect the VM;
+CTRS_PAGE_SIZE, CTRS_HUGEPAGES_2M, CTRS_HUGEPAGES_1G and CTRS_NUMA_NODES select
+opt-in guest kernel features.\nDocker routes use DOCKER_CONFIG and BUILDX_CONFIG, set DOCKER_HOST, remove\nDOCKER_CONTEXT and may set BUILDX_BUILDER.";
 
 fn block(out: &mut String, command: &Command) {
     let _ = writeln!(out, "  {}\n    {}", command.usage, command.description);
