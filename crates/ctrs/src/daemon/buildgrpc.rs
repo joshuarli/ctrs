@@ -1012,8 +1012,7 @@ fn relay_c2b_run<R: Read>(
     // Client stream ids whose first gRPC message was already relayed;
     // only that message is eligible for the Solve rewrite.
     let mut seen_first: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // Client streams ctrs answered itself → the builder stream it reset.
-    let mut refused: HashMap<u32, u32> = HashMap::new();
+    let mut refused_builder_sid: HashMap<u32, u32> = HashMap::new();
     loop {
         if dead.load(Ordering::Relaxed) {
             return Ok(());
@@ -1057,13 +1056,13 @@ fn relay_c2b_run<R: Read>(
                 let end_headers = f.flags & FL_END_HEADERS != 0;
                 // A refused stream's header blocks still reach BuildKit:
                 // its HPACK decoder must see every block the client encoded.
-                let b = match refused.get(&f.sid) {
+                let b = match refused_builder_sid.get(&f.sid) {
                     Some(&b) => b,
                     None => sids.lock().unwrap_or_else(|e| e.into_inner()).open_b(f.sid),
                 };
                 send_head(&be_ep, &be_send, b, f.ftype, &block, end_stream, end_headers)?;
             }
-            F_DATA | F_RST if refused.contains_key(&f.sid) => {}
+            F_DATA | F_RST if refused_builder_sid.contains_key(&f.sid) => {}
             F_DATA if f.sid != 0 => {
                 let (data, _) = strip_flags(&f.payload, f.flags);
                 let end = f.flags & FL_END_STREAM != 0;
@@ -1109,7 +1108,7 @@ fn relay_c2b_run<R: Read>(
                                 sids.lock().unwrap_or_else(|e| e.into_inner()).close(f.sid, b);
                                 be_send.close(b);
                                 cli_send.close(f.sid);
-                                refused.insert(f.sid, b);
+                                refused_builder_sid.insert(f.sid, b);
                                 continue;
                             }
                         }
@@ -1203,8 +1202,7 @@ fn relay_b2c_run<R: Read>(
     engine: Arc<Engine>,
     _dead: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    // Response bytes of rewritten solves, until their message is whole.
-    let mut responses: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut partial_responses: HashMap<u32, Vec<u8>> = HashMap::new();
     let r = (|| -> io::Result<()> {
     loop {
         let Some(f) = rd.frame()? else { break Ok(()) };
@@ -1242,10 +1240,10 @@ fn relay_b2c_run<R: Read>(
             }
             F_HEADERS | F_CONTINUATION if f.sid != 0 => {
                 let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
-                // A rewritten solve still pending at its trailers sent no
-                // response message: it failed, so nothing it pushed is kept.
+                // gRPC ends a failed unary call with trailers and no
+                // response message: nothing that solve pushed is kept.
                 if f.ftype == F_HEADERS && end_stream {
-                    responses.remove(&f.sid);
+                    partial_responses.remove(&f.sid);
                     for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).into_iter().flatten() {
                         super::builder::discard_pushed(&engine, &load.repo);
                     }
@@ -1277,16 +1275,15 @@ fn relay_b2c_run<R: Read>(
                 let (data, _) = strip_flags(&f.payload, f.flags);
                 let end = f.flags & FL_END_STREAM != 0;
                 let data = if pending.lock().unwrap_or_else(|x| x.into_inner()).contains_key(&f.sid) {
-                    // The success response of a rewritten solve: the
-                    // mirror holds what it pushed, so tag it before buildx
-                    // hears the build is done.
-                    let buf = responses.entry(f.sid).or_default();
+                    // buildx takes the solve's response as the build's end,
+                    // so the image must be tagged before it is relayed.
+                    let buf = partial_responses.entry(f.sid).or_default();
                     buf.extend_from_slice(&data);
                     let whole = buf.len() >= 5 && buf.len() >= 5 + u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
                     if !whole && !end {
                         continue;
                     }
-                    let buf = responses.remove(&f.sid).unwrap_or_default();
+                    let buf = partial_responses.remove(&f.sid).unwrap_or_default();
                     let loads = pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).unwrap_or_default();
                     finish_loads(&engine, buf, &loads)
                 } else {

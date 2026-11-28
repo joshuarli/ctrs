@@ -115,8 +115,8 @@ fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool,
         }
         files.insert(path, (digest, size));
     }
-    // What index.json names decides what the archive holds; manifest.json
-    // only lists the images a docker load of it records.
+    // Docker's containerd store names every platform and attestation in
+    // index.json and only the host platform in manifest.json.
     let roots = match &oci_index {
         Some(bytes) => oci_roots(store, bytes)?,
         None => Vec::new(),
