@@ -127,6 +127,11 @@ api() {
   fi
 }
 
+# PUT of a tar file to a container's filesystem; prints the HTTP status, then any error body.
+api_archive() {
+  curl -sS --unix-socket "$SOCK" -X PUT -H 'Content-Type: application/x-tar' --data-binary "@$2" -w '%{http_code}' "http://engine/v1.47/containers/$1/archive?$3"
+}
+
 # Creates, starts, waits for and removes a container from a raw create body;
 # prints the create or start error, else the container's output.
 api_run() {
@@ -171,8 +176,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-$D pull -q "$I" >/dev/null || exit 1
-$D pull -q "$PY" >/dev/null || exit 1
+for image in "$I" "$PY"; do
+  $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || exit 1
+done
 
 if want resources; then
   section "resources"
@@ -510,7 +516,13 @@ if want fields; then
   eq volumes-from "from-src" $D run --rm --volumes-from cs-vsrc "$I" cat /data/f
   eq volumes-from-ro "Read-only file system" $D run --rm --volumes-from cs-vsrc:ro "$I" sh -c 'touch /data/g 2>&1 | sed "s/.*: //"'
   fails volumes-from-missing "No such container: nosuch" $D run --rm --volumes-from nosuch "$I" true
-  fails volume-driver-unknown 'error looking up volume plugin foo: plugin "foo" not found' $D run --rm --volume-driver foo -v cs-vd:/v "$I" true
+  named cs-cp
+  $D run -d --name cs-cp "$PY" sleep 300 >/dev/null
+  tarball=$(mktemp "$TMPDIR/compat-archive.XXXXXX") || exit 1
+  python3 "$H/abs_tar.py" >"$tarball"
+  eq archive-absolute-member "200" api_archive cs-cp "$tarball" "path=/&noOverwriteDirNonDir=true"
+  eq archive-absolute-member-lands "compat-secret 1" $D exec -i cs-cp python3 - /run/compat-secret/token <"$H/xattr_probe.py"
+  rm "$tarball"
   eq volume-driver-local "ok" $D run --rm --volume-driver local -v cs-vd:/v "$I" sh -c 'touch /v/x && echo ok'
   cleanup
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1

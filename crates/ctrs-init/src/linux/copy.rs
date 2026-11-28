@@ -125,16 +125,18 @@ fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) ->
 /// attacker on the network.
 const MAX_COPY: u64 = 64 << 30;
 
-/// The extraction path for an archive member: relative, made only of normal
-/// components, as `unpack_in` requires. Used for the pre-check so it cannot
-/// stat a path outside the destination.
+/// Where `unpack_in` puts an archive member: under `dest`, a leading `/`
+/// and `.` components dropped (Compose sends `/run/secrets/x`), `..`
+/// refused. Used for the pre-check and the xattrs, so neither can reach a
+/// path outside the destination.
 fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<PathBuf> {
+    use std::path::Component;
     let mut out = dest.to_path_buf();
     for part in path.components() {
         match part {
-            std::path::Component::Normal(n) => out.push(n),
-            std::path::Component::CurDir => {}
-            _ => {
+            Component::Normal(n) => out.push(n),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("archive member path {} escapes the destination", path.display())));
             }
         }
@@ -167,8 +169,8 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
             let xattrs = super::layers::pax_xattrs(&mut entry)?;
+            let target = checked_join(dest, &path)?;
             if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0 {
-                let target = checked_join(dest, &path)?;
                 if let Ok(m) = fs::symlink_metadata(&target)
                     && m.is_dir() != entry.header().entry_type().is_dir()
                 {
@@ -184,7 +186,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("archive member {} escapes the destination", path.display())));
             }
             for (key, value) in xattrs {
-                super::layers::set_pax_xattr(&dest.join(&path), &key, &value);
+                super::layers::set_pax_xattr(&target, &key, &value);
             }
         }
     }
@@ -480,6 +482,17 @@ fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn members_land_where_unpack_in_puts_them() {
+        let dest = std::path::Path::new("/c/rootfs");
+        let join = |p: &str| checked_join(dest, std::path::Path::new(p)).map(|p| p.display().to_string());
+        assert_eq!(join("/run/secrets/token").unwrap(), "/c/rootfs/run/secrets/token");
+        assert_eq!(join("./etc/./x").unwrap(), "/c/rootfs/etc/x");
+        assert_eq!(join("a/b").unwrap(), "/c/rootfs/a/b");
+        assert!(join("../escape").is_err());
+        assert!(join("/a/../../escape").is_err());
+    }
 
     #[test]
     fn chunks_end_at_the_empty_chunk_and_leave_the_rest() {
