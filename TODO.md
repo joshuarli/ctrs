@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 33
+Next: 34
 ### CTRS-24 · P1 · Image prune ignores label and until filters and deletes every unused image
 
 - **Area:** daemon · images
@@ -53,6 +53,15 @@ Next: 33
 - **Recommendation:** Accept published ports on the bridge gateway address as Docker does, with the testcontainers.py default-host case.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-33 · P2 · Local image store keeps one platform and drops attestations
+
+- **Area:** images · store
+- **Where:** crates/ctrs-image/src/store.rs; crates/ctrs/src/daemon/mirror.rs; crates/ctrs-image/src/registry.rs push; docs/decisions.md (2026-11-28 multi-platform design); tests/compat-buildx.sh
+- **Problem:** Docker 29 with the containerd store keeps a multi-platform index, SBOM and provenance locally through build, load, tag, save and push. ctrs keeps one platform per image: such requests are now refused clearly, and buildx automatic provenance is silently dropped from the local copy (kept on push).
+- **Recommendation:** Implement the recorded design: store the index and attestation manifests on the image record, make blob GC follow them, replay the stored index on push and save, and honor --platform on create; then flip the refusal cases in tests/compat-buildx.sh to verified.
+- **Fix with:** reference-parity
+- **Effort:** L
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 

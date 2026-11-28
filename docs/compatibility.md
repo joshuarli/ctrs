@@ -14,7 +14,7 @@ campaign closes; [README](../README.md) claims nothing beyond it.
 | **refused** | Unsupported: the request fails with an error. Still a missing feature. |
 | **wrong** | Accepted with wrong behavior: success is returned, but the effect differs from the reference or is absent. |
 
-Rows marked *in D1* or *in D2* are being changed by those lanes; the status
+Rows marked *in D1* are being changed by that lane; the status
 shown is the one at the recorded revision. Kubernetes is excluded.
 
 ## Recorded run
@@ -45,7 +45,7 @@ run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
 guest kernel patches this run's `Image` predates; that row rests on the last
 green full run at `b5ec34b`.
 
-**Rows:** 121 — verified 74 (one of them at `b5ec34b`), unqualified 11, refused 11, wrong 25; 11 rows are in D1 and 8 in D2. Kubernetes is the one excluded row.
+**Rows:** 125 — verified 79 (one of them at `b5ec34b`), unqualified 9, refused 11, wrong 26; 11 rows are in D1. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -122,7 +122,7 @@ green full run at `b5ec34b`.
 | --- | --- | --- | --- |
 | pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth` | |
 | pull `--all-tags` | wrong | `api.rs` `pull` | an absent tag pulls `latest` only |
-| push (auth, RepoDigest) | verified | e2e `push*` | single-platform manifest only (index: *in D2*) |
+| push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push` | single-platform manifest only; CTRS-33 |
 | tag, remove | verified | e2e `tag*`, `rmi*` | |
 | save, load (docker archive) | verified | e2e `save`, `load*` | |
 | import | unqualified | `api.rs` `import_image` | |
@@ -134,20 +134,26 @@ green full run at `b5ec34b`.
 | prune with `label` or `until` filter | wrong | Testcontainers `ryuk-prune-keeps-unlabelled-images`; API reproduction | filters ignored: every unused image is deleted |
 | distribution inspect | refused | not routed | |
 
-## Build (*in D2*)
+## Build
+
+`tests/compat-buildx.sh <default|container>` checks each artifact (image contents, tags, architecture, metadata, registry manifests) on any engine; ctrs `d670da8`: default 131/133, container 117/117; reference: default 154/154, container 129/129.
 
 | Surface | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| Default driver, tagged `--load` (Compose `up --build`) | verified, *in D2* | compose `build-result-in-local-store`, `rebuild-*`, `build-local-image-no-pull`; W7 | |
-| Default driver, `-t NAME` without a tag | wrong, *in D2* | compose `build-default-name-normalized`, `build-from-local-default-name`; Dev Containers `up-succeeds` | stored as `NAME`, not `NAME:latest`: `docker images` omits it and `FROM NAME` fails |
-| Default driver: untagged, `--push`, multiple outputs, OCI export | unqualified, *in D2* | review §2 (`moby` exporter forwarded unchanged) | |
-| docker-container builder `--load` | verified, *in D2* | e2e `build*` | |
-| Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart` | |
-| Build cancellation by the client | verified | compose `cancel-build-*` | |
+| Default driver, `-t NAME` (with and without a tag), `--load` | verified | compat-buildx `tagged`, `load`; compose `build-default-name-normalized`, `build-result-in-local-store` | `NAME` is stored as `NAME:latest` (CTRS-22) |
+| Default driver, untagged build | wrong | compat-buildx `untagged` | the reported image ID is the index digest, which image lookup does not match yet, so `docker run $(docker build -q .)` fails |
+| Default driver `--push`, `-o type=image`, push without a local copy | verified | compat-buildx `push`, `output-image`, `push-nostore` | |
+| OCI, tar, local and `type=docker,dest=` exports; multiple outputs | verified | compat-buildx `oci-dest`, `tar-dest`, `local-dest`, `docker-dest`, `multi-output*` | |
+| Annotations | verified when pushed; refused into the local store | compat-buildx `annotation-push`, `annotation-store` | CTRS-33 |
+| docker-container builder, every case above | verified | compat-buildx `container` | |
+| Secrets, SSH, registry auth, named contexts (directory and `docker-image://`), cache local/registry/inline, Bake | verified | compat-buildx `secret`, `ssh`, `auth`, `contexts`, `context-local-image`, `cache-*`, `bake` | both drivers |
+| Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart`; compat-buildx `engine-restart` | |
+| Build cancellation by the client; builder restart | verified | compose `cancel-build-*`; compat-buildx `cancel`, `builder-restart` | |
 | Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
-| Local multi-platform index, provenance, SBOM | refused, *in D2* | `tests/arm64-build.sh` requires load to fail | |
-| Secrets, SSH, named contexts, cache import/export, Bake | unqualified, *in D2* | | |
-| Classic builder (`/build`) | unqualified, *in D2* | `daemon/builder.rs` | |
+| Local multi-platform index, explicit SBOM and provenance, `docker load` of a multi-platform archive | refused | compat-buildx `multiplatform-image`, `attest-image`, `load-multiplatform-oci`, `load-sbom-oci` | pushed intact with `store=false`; CTRS-33 |
+| buildx automatic provenance in the local copy | wrong | `docs/decisions.md` 2026-11-28 | dropped locally, kept on push; CTRS-33 |
+| `docker load` of a single-platform OCI layout | verified | compat-buildx `load-oci` | |
+| Classic builder (`/build`) | unqualified | `daemon/builder.rs` | |
 
 ## Networks, volumes and system
 
@@ -211,7 +217,7 @@ port mappings and single project share are not adopted.
   close is not honored (`connection-close.py`, wrong).
 - Bind-source identity: `bind-*` in `tests/compose.py` (verified).
 - Build-result locality: `build-result-in-local-store`,
-  `build-local-image-no-pull` (verified); tagless names (wrong, *in D2*).
+  `build-local-image-no-pull` and tagless names (verified).
 - Cache and volume persistence across restart:
   `build-cache-survives-engine-restart`, `named-volume-survives-*` (verified).
 - Recovery truthfulness: `recovery-truthful`, `*-state-truthful`,
