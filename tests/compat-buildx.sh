@@ -30,8 +30,8 @@ usage() {
   exit 2
 }
 
-CASES_DEFAULT="tagged untagged load push output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel"
-CASES_CONTAINER="tagged untagged load push push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart"
+CASES_DEFAULT="tagged untagged load push output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
+CASES_CONTAINER="tagged untagged load push push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
 
 CASES_EXTRA="engine-restart"
 
@@ -195,7 +195,8 @@ expect_image() {
   check "run $1" "$(image_run "$1")" "$CASE-$RUN from context "
 }
 
-# refused WHAT NAME...: ctrs's clear refusal, with nothing left in the store.
+# refused WHAT NAME...: ctrs's clear refusal of the command logged in LOG,
+# with nothing left in the store.
 refused() {
   check "build exit" "$RC" 1
   contains "refusal" "$(cat "$LOG")" "$1"
@@ -588,6 +589,40 @@ case_builder_restart() {
   slow_build
   docker restart -t 2 "buildx_buildkit_${BX}0" >/dev/null
   after_interruption
+}
+
+# load_oci WHAT ARG...: an OCI layout export loaded with docker load. WHAT
+# is ctrs's refusal subject, or empty when ctrs loads it as Docker does.
+load_oci() {
+  what=$1
+  shift
+  build -t "compat/$CASE" -o "type=oci,dest=$SCRATCH/$CASE.tar" "$@"
+  check "export exit" "$RC" 0
+  LOG=$SCRATCH/$CASE.load.log
+  RC=0
+  docker load -i "$SCRATCH/$CASE.tar" > "$LOG" 2>&1 || RC=$?
+  if $CTRS && [ -n "$what" ]; then
+    refused "$what" "compat/$CASE:latest"
+    return
+  fi
+  check "load exit" "$RC" 0
+  expect_image "compat/$CASE:latest"
+}
+
+case_load_oci() { load_oci ""; }
+
+case_load_multiplatform_oci() {
+  load_oci "one platform per image" --platform "linux/$ARCH,$OTHER" --provenance=false
+  $CTRS && return
+  push_local "compat/$CASE:latest"
+  check "platforms after docker push" "$(registry "compat/$CASE" v1 platforms)" "$PLATFORMS"
+}
+
+case_load_sbom_oci() {
+  load_oci "attestation" --sbom=true
+  $CTRS && return
+  push_local "compat/$CASE:latest"
+  check "attestations after docker push" "$(registry "compat/$CASE" v1 attestations)" 1
 }
 
 # engine-restart: the build cache and images survive an engine restart

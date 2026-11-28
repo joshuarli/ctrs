@@ -783,7 +783,7 @@ case_platform() {
     miss "multi-platform OCI load unexpectedly succeeded"; plat_rc=1
   else
     case "$load_err" in
-      *"no manifest.json"*|*"not an image archive"*) ok "multi-platform OCI load fails clearly: $(head -1 <<< "$load_err")" ;;
+      *"one platform per image"*) ok "multi-platform OCI load fails clearly: $(head -1 <<< "$load_err")" ;;
       *) miss "multi-platform OCI load message unexpected: $load_err"; plat_rc=1 ;;
     esac
   fi

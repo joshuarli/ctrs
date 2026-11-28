@@ -1,7 +1,9 @@
 //! `docker load` and `docker save`: image tarballs in Docker's format
 //! (`manifest.json` naming a config and layer files per image), which is
-//! also what `docker buildx build --load` produces. Archives are streamed:
-//! each file goes straight into the blob store as it is read.
+//! also what `docker buildx build --load` produces, and OCI image layouts
+//! (`index.json` naming the root), which BuildKit's oci exporter and
+//! Docker's containerd store write. Archives are streamed: each file goes
+//! straight into the blob store as it is read.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -21,6 +23,9 @@ const MAX_BLOB: u64 = 64 << 30;
 /// Largest whole archive kept while reading: a crafted tar of many sub-cap
 /// blobs would otherwise fill the disk. Fails closed past the budget.
 const MAX_TOTAL: u64 = 64 << 30;
+/// How BuildKit marks an index entry that attests another.
+const ATTESTATION: &str = "attestation-manifest";
+const PROVENANCE: &str = "https://slsa.dev/provenance/";
 
 /// A reader that fails once more than `left` bytes have come through.
 struct Capped<R> {
@@ -78,16 +83,21 @@ fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool,
     // Archive path → blob digest and size, for every regular file.
     let mut files: HashMap<String, (String, u64)> = HashMap::new();
     let mut manifest: Option<Vec<u8>> = None;
+    let mut oci_index: Option<Vec<u8>> = None;
     for entry in tar.entries()? {
         let mut entry = entry?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
         let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
-        if path == "manifest.json" {
+        if path == "manifest.json" || path == "index.json" {
             let mut buf = Vec::new();
             (&mut entry).take(MAX_JSON).read_to_end(&mut buf)?;
-            manifest = Some(buf);
+            if path == "manifest.json" {
+                manifest = Some(buf);
+            } else {
+                oci_index = Some(buf);
+            }
             continue;
         }
         // Every other file is kept, `.json` ones too: in the classic layout
@@ -105,7 +115,23 @@ fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool,
         }
         files.insert(path, (digest, size));
     }
-    let manifest = manifest.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an image archive: no manifest.json"))?;
+    // What index.json names decides what the archive holds; manifest.json
+    // only lists the images a docker load of it records.
+    let roots = match &oci_index {
+        Some(bytes) => oci_roots(store, bytes)?,
+        None => Vec::new(),
+    };
+    let Some(manifest) = manifest else {
+        if roots.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not an image archive: no manifest.json or index.json"));
+        }
+        for root in &roots {
+            let image = load_root(store, root)?;
+            store.put_image(image.clone())?;
+            loaded.push(image);
+        }
+        return Ok(());
+    };
     let entries: Vec<Value> = serde_json::from_slice(&manifest).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest.json: {e}")))?;
     let lookup = |p: &str| files.get(p.trim_start_matches("./")).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("archive is missing {p}")));
     for m in &entries {
@@ -127,13 +153,121 @@ fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool,
             .collect();
         // An untagged image is known by its id.
         let names = if names.is_empty() { vec![config_digest.clone()] } else { names };
+        let root = roots.iter().find(|r| r.config == config_digest);
         for name in names {
-            let image = from_config(name, &config_digest, &config, layers.clone())?;
+            let mut image = from_config(name, &config_digest, &config, layers.clone())?;
+            if let Some(r) = root {
+                image.digest = r.manifest.clone();
+                image.index_digest = r.index.clone();
+            }
             store.put_image(image.clone())?;
             loaded.push(image);
         }
     }
     Ok(())
+}
+
+/// One image an OCI layout's index.json names: its platform manifest, the
+/// index that manifest was picked from, and the name the root carries.
+struct OciRoot {
+    manifest: String,
+    index: Option<String>,
+    name: Option<String>,
+    config: String,
+}
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// A manifest or index the archive carried, already in the store.
+fn read_json(store: &Store, digest: &str) -> io::Result<Value> {
+    let path = store.blob_path(digest)?;
+    if !path.is_file() {
+        return Err(invalid(format!("archive is missing {digest}")));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_JSON).read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{digest}: {e}")))
+}
+
+fn platform_of(d: &Value) -> String {
+    let p = &d["platform"];
+    let mut s = format!("{}/{}", p["os"].as_str().unwrap_or("?"), p["architecture"].as_str().unwrap_or("?"));
+    if let Some(v) = p["variant"].as_str() {
+        s = format!("{s}/{v}");
+    }
+    s
+}
+
+/// The images index.json names, refusing what the store cannot keep: it
+/// holds one platform per image and no attestations, so an index of
+/// several platforms, or attesting anything but provenance, is refused
+/// rather than cut down. Provenance is dropped: Docker's containerd store
+/// saves buildx's default provenance with every image it built.
+fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
+    let index: Value = serde_json::from_slice(index_json).map_err(|e| invalid(format!("index.json: {e}")))?;
+    let mut roots = Vec::new();
+    for root in index["manifests"].as_array().into_iter().flatten() {
+        let digest = root["digest"].as_str().ok_or_else(|| invalid("index.json: a manifest without a digest"))?;
+        let name = root["annotations"]["io.containerd.image.name"].as_str().and_then(|n| Reference::parse(n).ok()).map(|r| r.short());
+        let content = read_json(store, digest)?;
+        let Some(entries) = content["manifests"].as_array() else {
+            let config = content["config"]["digest"].as_str().unwrap_or_default().to_owned();
+            roots.push(OciRoot { manifest: digest.to_owned(), index: None, name, config });
+            continue;
+        };
+        let (attestations, images): (Vec<&Value>, Vec<&Value>) = entries.iter().partition(|m| m["annotations"]["vnd.docker.reference.type"].as_str() == Some(ATTESTATION));
+        if images.len() > 1 {
+            let mut platforms: Vec<String> = images.iter().map(|m| platform_of(m)).collect();
+            platforms.sort();
+            return Err(invalid(format!(
+                "ctrs keeps one platform per image, so it cannot load this archive's {} image without losing platforms: load one platform (docker save --platform, buildx build --platform)",
+                platforms.join(", ")
+            )));
+        }
+        let image = images.first().ok_or_else(|| invalid(format!("index {digest} names no image")))?;
+        if image["manifests"].is_array() || image["mediaType"].as_str().is_some_and(|t| t.contains("index") || t.contains("manifest.list")) {
+            return Err(invalid(format!("index {digest} nests another index, which ctrs does not load")));
+        }
+        for a in attestations {
+            let manifest = read_json(store, a["digest"].as_str().unwrap_or_default())?;
+            for layer in manifest["layers"].as_array().into_iter().flatten() {
+                let predicate = layer["annotations"]["in-toto.io/predicate-type"].as_str().unwrap_or("an unknown");
+                if !predicate.starts_with(PROVENANCE) {
+                    return Err(invalid(format!(
+                        "ctrs's image store keeps no attestations, so it cannot load this archive's {predicate} attestation: save or export the image without it (buildx build --sbom=false)"
+                    )));
+                }
+            }
+        }
+        let manifest = image["digest"].as_str().ok_or_else(|| invalid(format!("index {digest}: an entry without a digest")))?;
+        let config = read_json(store, manifest)?["config"]["digest"].as_str().unwrap_or_default().to_owned();
+        roots.push(OciRoot { manifest: manifest.to_owned(), index: Some(digest.to_owned()), name, config });
+    }
+    Ok(roots)
+}
+
+/// The image record for an OCI layout root with no manifest.json entry.
+fn load_root(store: &Store, root: &OciRoot) -> io::Result<Image> {
+    let m = read_json(store, &root.manifest)?;
+    let config_digest = Some(root.config.as_str()).filter(|c| !c.is_empty()).ok_or_else(|| invalid(format!("manifest {} has no config", root.manifest)))?;
+    let config: Value = serde_json::from_slice(&store.read_config(config_digest)?).map_err(|e| invalid(format!("image config: {e}")))?;
+    let mut layers = Vec::new();
+    for l in m["layers"].as_array().into_iter().flatten() {
+        let (Some(digest), Some(size)) = (l["digest"].as_str(), l["size"].as_u64()) else {
+            return Err(invalid(format!("manifest {}: a layer without digest and size", root.manifest)));
+        };
+        if !store.has_blob(digest, size) {
+            return Err(invalid(format!("archive is missing layer {digest}")));
+        }
+        layers.push(Layer { digest: digest.to_owned(), size, media_type: l["mediaType"].as_str().unwrap_or_default().to_owned() });
+    }
+    let name = root.name.clone().unwrap_or_else(|| config_digest.to_owned());
+    let mut image = from_config(name, config_digest, &config, layers)?;
+    image.digest = root.manifest.clone();
+    image.index_digest = root.index.clone();
+    Ok(image)
 }
 
 /// Writes `images` as one archive `docker load` reads back.
@@ -490,6 +624,170 @@ mod tests {
         assert!(store.find("keep:1").unwrap().is_some());
         let blobs = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
         assert_eq!(blobs, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An OCI image layout as BuildKit's oci exporter and `docker save` on
+    /// Docker's containerd store write it: blobs, then index.json naming
+    /// the root, optionally manifest.json for the host platform.
+    struct Layout {
+        files: Vec<(String, Vec<u8>)>,
+    }
+
+    impl Layout {
+        fn new() -> Self {
+            Layout { files: Vec::new() }
+        }
+
+        fn blob(&mut self, bytes: &[u8]) -> Value {
+            let digest = crate::store::sha256_digest(bytes);
+            self.files.push((format!("blobs/sha256/{}", &digest[7..]), bytes.to_vec()));
+            json!({"digest": digest, "size": bytes.len()})
+        }
+
+        fn json_blob(&mut self, media_type: &str, v: &Value) -> Value {
+            let mut d = self.blob(&serde_json::to_vec(v).unwrap());
+            d["mediaType"] = json!(media_type);
+            d
+        }
+
+        /// One platform's image: its config labels it, its layer is a tar.
+        fn image(&mut self, arch: &str) -> Value {
+            let config = self.json_blob("application/vnd.oci.image.config.v1+json", &json!({"os": "linux", "architecture": arch, "config": {"Cmd": ["/bin/true"], "Labels": {"arch": arch}}}));
+            let mut layer = self.blob(format!("layer-{arch}").as_bytes());
+            layer["mediaType"] = json!("application/vnd.oci.image.layer.v1.tar+gzip");
+            let mut m = self.json_blob(OCI_MANIFEST, &json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": config, "layers": [layer]}));
+            m["platform"] = json!({"os": "linux", "architecture": arch});
+            m
+        }
+
+        fn attestation(&mut self, of: &Value, predicate: &str) -> Value {
+            let config = self.json_blob("application/vnd.oci.image.config.v1+json", &json!({}));
+            let mut statement = self.blob(b"{}");
+            statement["mediaType"] = json!("application/vnd.in-toto+json");
+            statement["annotations"] = json!({"in-toto.io/predicate-type": predicate});
+            let mut m = self.json_blob(OCI_MANIFEST, &json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": config, "layers": [statement]}));
+            m["platform"] = json!({"os": "unknown", "architecture": "unknown"});
+            m["annotations"] = json!({"vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": of["digest"]});
+            m
+        }
+
+        fn index(&mut self, manifests: Vec<Value>) -> Value {
+            self.json_blob(OCI_INDEX, &json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": manifests}))
+        }
+
+        /// The archive: `root` named in index.json, plus `manifest_json`.
+        fn tar(mut self, mut root: Value, name: Option<&str>, manifest_json: Option<Value>) -> Vec<u8> {
+            if let Some(n) = name {
+                root["annotations"] = json!({"io.containerd.image.name": n, "org.opencontainers.image.ref.name": "latest"});
+            }
+            self.files.push(("oci-layout".into(), br#"{"imageLayoutVersion":"1.0.0"}"#.to_vec()));
+            self.files.push(("index.json".into(), serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [root]})).unwrap()));
+            if let Some(m) = manifest_json {
+                self.files.push(("manifest.json".into(), serde_json::to_vec(&m).unwrap()));
+            }
+            let mut b = tar::Builder::new(Vec::new());
+            for (name, data) in &self.files {
+                let mut h = tar::Header::new_ustar();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_entry_type(tar::EntryType::Regular);
+                b.append_data(&mut h, name, data.as_slice()).unwrap();
+            }
+            b.into_inner().unwrap()
+        }
+    }
+
+    const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+    const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+    const PROVENANCE: &str = "https://slsa.dev/provenance/v0.2";
+
+    /// docker save on the reference: the host platform in manifest.json.
+    fn docker_save_entry(image: &Value, layout: &Layout) -> Value {
+        let manifest = layout.files.iter().find(|(n, _)| n.ends_with(&image["digest"].as_str().unwrap()[7..])).map(|(_, b)| serde_json::from_slice::<Value>(b).unwrap()).unwrap();
+        let path = |d: &Value| format!("blobs/sha256/{}", &d["digest"].as_str().unwrap()[7..]);
+        json!([{"Config": path(&manifest["config"]), "RepoTags": ["app:latest"], "Layers": manifest["layers"].as_array().unwrap().iter().map(path).collect::<Vec<_>>()}])
+    }
+
+    fn blob_count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir.join("blobs/sha256")).map(|d| d.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_multi_platform_index_is_refused_not_cut_to_one_platform() {
+        for with_manifest_json in [false, true] {
+            let dir = scratch();
+            let store = Store::open(&dir).unwrap();
+            let mut l = Layout::new();
+            let (arm, amd) = (l.image("arm64"), l.image("amd64"));
+            let entry = docker_save_entry(&arm, &l);
+            let index = l.index(vec![arm, amd]);
+            let bytes = l.tar(index, Some("docker.io/library/app:latest"), with_manifest_json.then_some(entry));
+            let err = load(&store, bytes.as_slice()).unwrap_err().to_string();
+            assert!(err.contains("one platform per image") && err.contains("linux/amd64, linux/arm64"), "{err}");
+            assert!(store.images().unwrap().is_empty());
+            assert_eq!(blob_count(&dir), 0, "a refused load parks nothing");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_oci_layout_without_manifest_json_loads_its_platform() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let arm = l.image("arm64");
+        let provenance = l.attestation(&arm, PROVENANCE);
+        let index = l.index(vec![arm.clone(), provenance]);
+        let root = index["digest"].as_str().unwrap().to_owned();
+        let loaded = load(&store, l.tar(index, Some("docker.io/library/app:latest"), None).as_slice()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let app = store.find("app:latest").unwrap().unwrap();
+        assert_eq!((app.platform.as_str(), app.digest.as_str(), app.index_digest.as_deref()), ("linux/arm64", arm["digest"].as_str().unwrap(), Some(root.as_str())));
+        assert_eq!(app.layers[0].media_type, "application/vnd.oci.image.layer.v1.tar+gzip");
+        assert_eq!(blob_count(&dir), 2, "the config and the layer stay; the provenance goes");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A bare manifest root with no name loads untagged.
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let amd = l.image("amd64");
+        let loaded = load(&store, l.tar(amd, None, None).as_slice()).unwrap();
+        assert_eq!(loaded[0].name, loaded[0].config_digest);
+        assert_eq!(loaded[0].platform, "linux/amd64");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_docker_save_with_provenance_loads_with_its_digests() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let arm = l.image("arm64");
+        let entry = docker_save_entry(&arm, &l);
+        let provenance = l.attestation(&arm, PROVENANCE);
+        let index = l.index(vec![arm.clone(), provenance]);
+        let root = index["digest"].as_str().unwrap().to_owned();
+        load(&store, l.tar(index, Some("docker.io/library/app:latest"), Some(entry)).as_slice()).unwrap();
+        let app = store.find("app:latest").unwrap().unwrap();
+        assert_eq!(app.digest, arm["digest"].as_str().unwrap());
+        assert_eq!(app.repo_digest(), Some(format!("app@{root}")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attestations_other_than_provenance_are_refused() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let arm = l.image("arm64");
+        let entry = docker_save_entry(&arm, &l);
+        let sbom = l.attestation(&arm, "https://spdx.dev/Document");
+        let index = l.index(vec![arm, sbom]);
+        let err = load(&store, l.tar(index, Some("app"), Some(entry)).as_slice()).unwrap_err().to_string();
+        assert!(err.contains("https://spdx.dev/Document attestation"), "{err}");
+        assert!(store.images().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
