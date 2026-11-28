@@ -474,25 +474,40 @@ pub struct Dnat {
     pub to_port: u16,
 }
 
-/// `[ip daddr <host_ip> | fib daddr type local ip daddr != 127.0.0.0/8]
-/// <tcp|udp> dport <host_port> dnat to <to_ip>:<to_port>`.
-fn dnat_rule(chain: &str, d: &Dnat) -> Msg {
-    dnat_rule_from(chain, d, None)
+/// Where the packets a published port's DNAT rule takes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Anywhere: a Linux host's LAN and the host itself.
+    Anywhere,
+    /// One peer on one interface: in the VM, the Mac (`ip saddr`, its
+    /// address on the NAT network) on the uplink (`iif`).
+    Peer { iif: i32, saddr: [u8; 4] },
+    /// The containers: any ctrs bridge (`iifname "ctrs*"`).
+    Bridges,
 }
 
-/// `dnat_rule`, matching only packets that arrive on interface `from.0`
-/// from address `from.1` (`iif <uplink> ip saddr <gateway> ...`).
-fn dnat_rule_from(chain: &str, d: &Dnat, from: Option<(i32, [u8; 4])>) -> Msg {
+/// `[ip daddr <host_ip> | fib daddr type local ip daddr != 127.0.0.0/8]
+/// <tcp|udp> dport <host_port> dnat to <to_ip>:<to_port>`, matching only
+/// packets from `source`.
+fn dnat_rule_from(chain: &str, d: &Dnat, source: Source) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, chain);
     rule.nest(4);
-    if let Some((iif, saddr)) = from {
-        // meta iif (NFT_META_IIF is 4) => reg 1; cmp eq the interface index
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 4).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &(iif as u32).to_ne_bytes()).end().end().end();
-        // payload network header + 12 (saddr), 4 bytes => reg 1; cmp eq saddr
-        rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &saddr).end().end().end();
+    match source {
+        Source::Anywhere => {}
+        Source::Peer { iif, saddr } => {
+            // meta iif (NFT_META_IIF is 4) => reg 1; cmp eq the interface index
+            rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 4).end().end();
+            rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &(iif as u32).to_ne_bytes()).end().end().end();
+            // payload network header + 12 (saddr), 4 bytes => reg 1; cmp eq saddr
+            rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
+            rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &saddr).end().end().end();
+        }
+        Source::Bridges => {
+            // meta iifname (NFT_META_IIFNAME is 6) => reg 1; cmp eq the "ctrs" prefix
+            rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+            rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        }
     }
     if d.host_ip == [0; 4] {
         // fib daddr type => reg 1 (NFTA_FIB_DREG, RESULT = ADDRTYPE 3, FLAGS = DADDR 2); cmp eq RTN_LOCAL
@@ -542,6 +557,26 @@ fn published_masq_rule(uplink_index: i32, gateway: [u8; 4]) -> Msg {
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
     // masq, NFTA_MASQ_FLAGS = NF_NAT_RANGE_PROTO_RANDOM_FULLY (16)
     rule.nest(1).attr_str(1, "masq").nest(2).attr_be32(1, 16).end().end();
+    rule.end();
+    rule
+}
+
+/// `oifname "ctrs*" ct status dnat masquerade`: in the VM, a container's
+/// connection to a published port at the guest's own address reaches the
+/// container from that container's gateway, as Docker's proxy connects,
+/// and its replies come back through the guest even on the same bridge.
+fn bridge_published_masq_rule() -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
+    rule.nest(4);
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    // ct status => reg 1; reg 1 &= IPS_DST_NAT; cmp neq 0
+    rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 2).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &CT_STATUS_DNAT.to_ne_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "masq").end();
     rule.end();
     rule
 }
@@ -726,9 +761,14 @@ fn host_relay_guard(port: u16) -> Msg {
 /// nft_fib_ipv4, so no `fib daddr type local`) one per address of this
 /// machine for a port published on every address.
 fn dnat_rules(chain: &str, d: &Dnat, local: Option<&[[u8; 4]]>) -> Vec<Msg> {
+    dnat_rules_from(chain, d, Source::Anywhere, local)
+}
+
+/// `dnat_rules`, matching only packets from `source`.
+fn dnat_rules_from(chain: &str, d: &Dnat, source: Source, local: Option<&[[u8; 4]]>) -> Vec<Msg> {
     match local {
-        Some(addrs) if d.host_ip == [0; 4] => addrs.iter().map(|a| dnat_rule(chain, &Dnat { host_ip: *a, ..*d })).collect(),
-        _ => vec![dnat_rule(chain, d)],
+        Some(addrs) if d.host_ip == [0; 4] => addrs.iter().map(|a| dnat_rule_from(chain, &Dnat { host_ip: *a, ..*d }, source)).collect(),
+        _ => vec![dnat_rule_from(chain, d, source)],
     }
 }
 
@@ -827,6 +867,10 @@ pub fn remove_nat() -> io::Result<()> {
 /// Mac reaches over the NAT network, so they match only connections from
 /// the uplink's gateway `gateway` (the Mac itself): other VMs on the NAT
 /// network, or the LAN routed through the Mac, never reach a container.
+/// Those with host address 0.0.0.0 are instead the Mac's ports published on
+/// every address, as containers reach them at the guest's own addresses:
+/// they match only connections from the bridges, and the container serving
+/// one sees the connection come from its gateway.
 #[allow(clippy::too_many_arguments)]
 pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
@@ -886,11 +930,18 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
     msgs.extend(forward_filter(bridges));
     msgs.extend(localnet_guard());
     msgs.push(host_relay_guard(host_port));
-    for d in dnat.iter().filter(|d| !d.udp) {
-        msgs.push(dnat_rule_from("prerouting", d, Some((uplink_index, gateway))));
+    let (from_bridges, from_mac): (Vec<&Dnat>, Vec<&Dnat>) = dnat.iter().filter(|d| !d.udp).partition(|d| d.host_ip == [0; 4]);
+    for d in &from_mac {
+        msgs.push(dnat_rule_from("prerouting", d, Source::Peer { iif: uplink_index, saddr: gateway }));
     }
-    if dnat.iter().any(|d| !d.udp) {
+    for d in &from_bridges {
+        msgs.extend(dnat_rules_from("prerouting", d, Source::Bridges, local));
+    }
+    if !from_mac.is_empty() {
         msgs.push(published_masq_rule(uplink_index, gateway));
+    }
+    if !from_bridges.is_empty() {
+        msgs.push(bridge_published_masq_rule());
     }
     msgs.push(end);
     nl.request(&mut msgs)

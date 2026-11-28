@@ -504,6 +504,15 @@ t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 'http://[::1]:18180'
 t port-ipv6-only "[::1]:18183" bash -c "$D run -d --name pub6 -p '[::1]:18183:80' nginx:alpine >/dev/null; $D port pub6"
 t port-ipv6-only-curl "Welcome to nginx" bash -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:18183' && break; sleep 0.2; done"
 code port-ipv6-only-not-v4 7 curl -s -m 2 http://127.0.0.1:18183
+# From containers a port published on every address answers on the gateway
+# of any network, and the container serving it sees that gateway as the
+# peer, as with Docker's proxy. One published on loopback does not.
+t port-gateway "Welcome to nginx" $D run --rm alpine wget -qO- -T 5 "http://$BRIDGE_GW:18180"
+$D network create pubnet >/dev/null
+t port-gateway-other-network "Welcome to nginx" $D run --rm --network pubnet alpine sh -c 'wget -qO- -T 5 "http://$(ip route | awk "/default/ {print \$3}"):18180"'
+t port-gateway-peer "$BRIDGE_GW - " bash -c "$D logs pub 2>/dev/null | grep 'GET / ' | tail -1"
+$D run -d --name publo -p 127.0.0.1:18184:80 nginx:alpine >/dev/null; nginx_up publo
+code port-gateway-not-loopback-binding 1 $D run --rm alpine wget -qO- -T 3 "http://$BRIDGE_GW:18184"
 # Another program's listener on the other form of the address: macOS binds
 # a wildcard and an address side by side, and connections would split.
 SHARED_BY="port is already allocated"
@@ -515,7 +524,8 @@ kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 stand_in 127.0.0.1 18186
 t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p 18186:80 nginx:alpine
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
-$D rm -f pub pub2 puball pub6 pubshared pubshared2 >/dev/null
+$D rm -f pub pub2 puball pub6 publo pubshared pubshared2 >/dev/null
+$D network rm pubnet >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
 
 section "host.docker.internal"

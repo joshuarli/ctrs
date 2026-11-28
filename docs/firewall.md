@@ -19,6 +19,7 @@ the call sites.
 | `redirect_rule()` | host.docker.internal → local listener | `install_nat_from` |
 | `dns_redirect_rule()` | UDP/53 to the reserved address → bridge-gateway DNS | `install_nat_from` |
 | `published_masq_rule()` | MASQ of VM-uplink→bridge traffic from the Mac | `install_nat_from` (VM mode, TCP dnat only) |
+| `bridge_published_masq_rule()` | MASQ of container→published-port traffic | `install_nat_from` (VM mode, ports published on every address) |
 | `forward_filter_in()` | filter isolation, IPv4 + IPv6 | `install_nat_from`, `install_nat6` |
 | `localnet_guard()` | containers → host loopback guard | `install_nat_from` |
 | `host_relay_guard()` | only redirected connections to the relay port | `install_nat_from` (VM mode) |
@@ -61,8 +62,10 @@ Attribute numbering follows the nftables UAPI: `NFTA_TABLE_NAME` = 1,
 table ip ctrs {                                  # created iff the engine manages any network
   chain postrouting { type nat hook postrouting priority 100; policy accept;
     oif <uplink> masquerade
-    # VM mode with >=1 published TCP port:
+    # VM mode with >=1 published TCP port the Mac dials over the NAT network:
     iif <uplink> ip saddr <gateway> oifname "ctrs*" masquerade fully-random
+    # VM mode with >=1 TCP port published on every address:
+    oifname "ctrs*" ct status dnat masquerade
   }
   chain prerouting { type nat hook prerouting priority -100; policy accept;
     # VM mode (redirect=true):
@@ -70,6 +73,8 @@ table ip ctrs {                                  # created iff the engine manage
     iifname "ctrs*" udp dport 53 ip daddr 198.19.248.254 redirect to :53           # dns_redirect_rule
     iif <uplink> ip saddr <gateway> fib daddr type local                           # published TCP ports,
       ip daddr != 127.0.0.0/8 tcp dport <hp> dnat to <ip>:<p>                      #   from the Mac only
+    iifname "ctrs*" fib daddr type local                                           # TCP ports published on
+      ip daddr != 127.0.0.0/8 tcp dport <hp> dnat to <ip>:<p>                      #   every address, from containers
     # Linux host mode (redirect=false):
     [iif <any>] [ip daddr X | fib daddr type local ip daddr != 127.0.0.0/8]
       tcp|udp dport <hp> dnat to <ip>:<p>
@@ -125,6 +130,13 @@ rules, not by chain policy.
    source port reused within the container's 60 s TIME_WAIT never meets the
    old socket. Verified live in the VM (CTRS-13): the rule appears in
    postrouting, not prerouting as first drafted here.
+3. VM mode, only with ≥1 TCP port published on every address:
+   `bridge_published_masq_rule()` — `oifname "ctrs*"` `and` `ct status &
+   dnat != 0` `masq`. A container's connection to such a port at a guest
+   address (prerouting rule 4) reaches the published container from that
+   container's own gateway, as Docker's proxy connects. On the same bridge
+   the packet is bridged by br_netfilter, so no `iifname` is known here;
+   DNAT from the Mac has matched rule 2 first.
 
 ### prerouting (IPv4, VM mode)
 1. `redirect_rule(…, from_bridges = true)`: `iifname "ctrs*"` (4-byte prefix
@@ -152,6 +164,16 @@ rules, not by chain policy.
    The `!= 127.0.0.0/8` clause exists so that a packet for 127.0.0.1 is
    never rewritten before routing: one arriving from the LAN would
    otherwise reach a container instead of being dropped.
+4. Per **TCP** port the Mac publishes on every IPv4 address (the daemon
+   sends it with host address 0.0.0.0, `ports::publish_gateway`),
+   `dnat_rules_from("prerouting", d, Source::Bridges, local)`: `iifname
+   "ctrs*"`, then `fib daddr type local`, `!= 127.0.0.0/8`, `tcp dport
+   <hp>` → dnat. A container reaches the published port at any address of
+   the guest, its network's gateway among them, as Docker's proxy answers
+   on every address of its host; Testcontainers reaches Ryuk that way. A
+   port published on one address (`-p 127.0.0.1:P:80`) is not forwarded,
+   as with Docker. Without nft_fib_ipv4 there is one rule per local
+   address, as in Linux-host mode.
 
 ### prerouting (IPv4, Linux-host mode)
 Per published port, TCP **and** UDP, `dnat_rules("prerouting", d, local)`:
@@ -267,14 +289,18 @@ forwarding only while an IPv6 network exists, `NODAD` addresses, `nft`
 tables with `DESTROYTABLE` (6.3+), `nft_fib_ipv4` **optional** (per-address
 fallback), `nft_fib_ipv6` deliberately **unused** (prefix-match tables
 instead), no `br_netfilter` requirement (if loaded, same-bridge traffic
-passes rule 4).
+passes rule 4). The guest kernel has br_netfilter built in, and a
+container reaches a port published to a container on its own bridge at
+the gateway through it (bridged DNAT).
 
 ## Known gaps, to feed the CTRS-11/13 design
 
 1. Crash leaves stale tables on a Linux host (see *Crash* above).
 2. UDP published ports are not DNATed in the VM (daemon relays them) and
    are DNATed only in Linux-host mode; IPv6 published ports are never
-   DNATed by the kernel anywhere.
+   DNATed by the kernel anywhere. In the VM a container therefore reaches
+   a UDP published port only through host.docker.internal, not at its
+   gateway as with Docker: the agent refuses a UDP `Publish` in VM mode.
 3. `iifname`/`oifname "ctrs*"` is a 4-byte prefix match: a bridge named
    `ctrsfoo` that is not ctrs.s would match. Bridges are named `ctrs<N>`
    from ctrs.s own sequence.
@@ -285,3 +311,7 @@ passes rule 4).
    relay clients in the VM rely on; removing it breaks `host.docker.internal`.
 6. On a Linux host, `host_uplink()` writes `ip_forward=1` globally and
    never restores it — a host's forwarding posture changes silently.
+7. In the VM a container does not reach its own published port at its
+   gateway: bridged DNAT would send the frame out of the bridge port it
+   came in by, and container ports have no hairpin mode. Docker's proxy
+   answers it.

@@ -215,6 +215,9 @@ pub struct Forwards {
     /// In the VM: the guest ports its kernel forwards for these listeners;
     /// dropping tells the agent to stop, then frees the ports.
     nat: Option<(Arc<VmLink>, String, Vec<NatPort>)>,
+    /// In the VM: the guest forwards connections containers make to its own
+    /// addresses at these ports; dropping tells the agent to stop.
+    gateway: Option<(Arc<VmLink>, String)>,
     /// What was actually bound: (binding, host address, host port).
     pub bound: Vec<(Binding, String, u16)>,
 }
@@ -231,6 +234,9 @@ impl Drop for Forwards {
             let _ = vm.unpublish(&id);
         }
         if let Some((vm, id, _ports)) = self.nat.take() {
+            let _ = vm.unpublish(&id);
+        }
+        if let Some((vm, id)) = self.gateway.take() {
             let _ = vm.unpublish(&id);
         }
         // Closing the write ends wakes every listener thread.
@@ -521,7 +527,7 @@ fn bind_all(bindings: &[Binding]) -> io::Result<(BoundSockets<TcpListener>, Boun
 /// one accept thread per listener.
 pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]) -> io::Result<Forwards> {
     let (mut listeners, mut udp) = bind_all(bindings)?;
-    let mut fw = Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, bound: Vec::new() };
+    let mut fw = Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, gateway: None, bound: Vec::new() };
     // On a Linux host the daemon shares the kernel with the containers, so
     // the kernel can rewrite the packets (nftables DNAT) instead of two
     // user-space relays copying every byte; that serves every address but
@@ -566,6 +572,16 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         })?);
         fw.bound.push((b, ip, port));
     }
+    // Docker's proxy answers containers at their gateway, as at any other
+    // address of the host, on a port published on every IPv4 address. In
+    // the VM the guest kernel forwards those connections.
+    if cfg!(target_os = "macos") && target_ip != [127, 0, 0, 1] {
+        match publish_gateway(&vm, id, &listeners, target_ip) {
+            Ok(true) => fw.gateway = Some((vm.clone(), id.to_owned())),
+            Ok(false) => {}
+            Err(e) => crate::diag::warn!("published ports not forwarded from the bridge gateways", id = &id[..id.len().min(12)], error = e),
+        }
+    }
     // In the VM: the guest kernel forwards each TCP binding from a port of
     // its own on the NAT network — only when CTRS_VMNET opts in; the framed
     // vsock relay is the default path (see vmnet_enabled). A target on
@@ -591,6 +607,23 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         fw.bound.push((b, ip, port));
     }
     Ok(fw)
+}
+
+/// Asks the agent to forward connections from containers to any address of
+/// the guest at each listener's port on every IPv4 address (host address
+/// 0.0.0.0 in the guest's terms) to the container. All or nothing; false
+/// when no listener is on every address.
+fn publish_gateway(vm: &VmLink, id: &str, listeners: &BoundSockets<TcpListener>, target_ip: [u8; 4]) -> io::Result<bool> {
+    let mut any = false;
+    for (b, _, port, _) in listeners.iter().filter(|(_, ip, ..)| ip == "0.0.0.0") {
+        let publish = ctrs_proto::Publish { id, udp: false, host_ip: [0; 4], host_port: *port, to_ip: target_ip, to_port: b.container_port };
+        if let Err(e) = vm.publish(publish) {
+            let _ = vm.unpublish(id);
+            return Err(e);
+        }
+        any = true;
+    }
+    Ok(any)
 }
 
 /// Asks the agent to forward a guest port to each container port, from the
