@@ -4,6 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+- 2026-11-28 owner direction: Docker replacement compatibility is the primary milestone, ahead of performance work; Kubernetes stays excluded. OrbStack remains the fallback until the milestone passes. Its campaign is [Docker replacement compatibility](#campaign-docker-replacement-compatibility); lanes D1 to D3 run in parallel, beside the guest kernel lane for CTRS-17 to 20 that the crabc consumer needs.
 - paused 2026-11-28; native performance campaign stopped after the W12/W13 diagnosis, before Linux evidence preservation. Resume prompt: "resume the roadmap". First command with a Linux host available: L1 below.
 - Last accepted source revision `c395d39`. Integration was green at `b5ec34b` on Mac (smoke 21/21, e2e 509/0/0, watch recovery, inode bound and layer expansion); no later full integration result is recorded.
 - All macOS performance gates remain open. W1 warm, W6, W7 and W8 were remeasured at `b5ec34b`; other cells retain their recorded binary identities.
@@ -26,6 +27,26 @@ This is the single plan for this repository: all current and future work, and th
 | L2 | Native performance | Linux runtime, `crates/ctrs-init/`, `tests/` | L1; owned Linux engine and isolated Docker | `CARGO_ENCODED_RUSTFLAGS="" cargo xtask linux --arch amd64`, `make test`, `make lint`, root `cargo test -p ctrs-init --target x86_64-unknown-linux-musl`, `tests/linux-host.sh`, `tests/kernel-features.sh`, and `tests/e2e.sh` on each owned engine. |
 | L3 | Native performance | Linux layer store | L2; running ctrs | `CTRS_SOCKET=<sock> CTRS_LAYER_ROOT=/var/lib/ctrs/layers tests/layer-expansion.sh`, including zstd-refusal-cleanup. |
 | W11 | Native performance | `bench/native/`, owned Mac engines | frozen cell contract, durability admission, bounded growth and review | Run one 12-hour mixed leg per engine with the finite supervisor; verify outputs, errors and growth. |
+
+## Campaign: Docker replacement compatibility
+
+### Goal
+
+A stock Docker CLI, buildx and Compose perform the relevant Linux-container workflows with the same observable behavior as the reference engine. A request ctrs cannot honor fails clearly; that refusal is still a missing feature until it is implemented and qualified. Returning success, a routed endpoint or a passing performance workload is not evidence of compatibility.
+
+Reference: Docker Engine 29 with its default containerd image store, run as the dockerd inside a ctrs devbox (`examples/devbox/`) on the same guest kernel, or OrbStack's engine for Mac-boundary behavior. Record the CLI, Compose, buildx, BuildKit, reference engine and ctrs identities with every result.
+
+Source: an owner-supplied review of `4e1de56` (resource, namespace, SecurityOpt, logging and mount options accepted without effect; buildx default-driver `moby` exporter forwarded to standalone BuildKit for untagged and push builds; local multi-platform index and attestations flattened; Compose and client ecosystem coverage narrower than full parity).
+
+### Lanes
+
+| ID | Scope | Owned files | Acceptance |
+| --- | --- | --- | --- |
+| D1 | Silent semantic mismatches: CpusetCpus/Mems, memory reservation and swap, other resource fields, `docker update`, PID/IPC/UTS/network namespace modes, custom seccomp and other SecurityOpt, logging drivers, bind propagation and volume subpaths | `crates/ctrs/src/daemon/api.rs`, `engine.rs` (container create/update, not VM boot), `logfile.rs`, `crates/ctrs-init/`, matching tests | Each field either takes effect, verified by its observable effect against the reference, or fails with a clear error; no field that changes behavior is silently accepted. |
+| D2 | buildx: default Docker driver and docker-container builder qualified separately; untagged, tagged, `--load`, `--push`, annotations, multiple outputs, OCI export; secrets, SSH, auth, named contexts, cache import/export, Bake, cancellation, builder restart; local multi-platform index, provenance and SBOM | `crates/ctrs/src/daemon/buildgrpc.rs`, `builder.rs`, `mirror.rs`, `crates/ctrs-image/`, `tests/build*` | Each case's image contents, tags, architecture, metadata and registry artifacts match the reference or fail clearly; the `moby` exporter path is reproduced and fixed. |
+| D3 | Contract and ecosystem: the field- and operation-level compatibility table, Compose matrix (`up --build --wait`, health, jobs, recreate, scale, profiles, exit propagation, file secrets/configs, `develop.watch`, external resources, interruption), Testcontainers and Dev Containers workloads, strudel's host-boundary contracts not already covered | `docs/compatibility.md`, `tests/compose*`, `tests/ecosystem/`, `README.md` compatibility wording | The table states verified, implemented-but-unqualified, unsupported and wrong-behavior for every row, each verified row pointing at a test that checks the effect. |
+
+Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. Full-bind performance losses stay recorded separately.
 
 ## Campaign: Native performance
 
