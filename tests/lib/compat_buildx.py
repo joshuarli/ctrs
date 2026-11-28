@@ -10,6 +10,9 @@ Subcommands print one value and exit 0 when they could read it:
                                  FIELD is label, platforms, attestations or
                                  annotation:KEY; prints "missing (...)" when
                                  the registry has no such manifest
+                                 (FIELD exists prints present);
+                                 COMPAT_REGISTRY_AUTH=USER:PASSWORD sends
+                                 basic credentials
   oci-label FILE                 the compat.case label of an OCI layout tar
   archive-tags FILE              RepoTags of a docker archive's manifest.json
 
@@ -17,12 +20,14 @@ Invoked as docker-credential-* it is a file-backed credential helper that
 keeps credentials in $DOCKER_CONFIG/creds.json.
 """
 
+import base64
 import json
 import os
 import socket
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 
 LABEL = "compat.case"
@@ -83,6 +88,10 @@ def wait_registry(reg: str) -> int:
         try:
             with urllib.request.urlopen(f"http://{reg}/v2/", timeout=5):
                 return 0
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                return 0
+            raise
         except OSError:
             if time.monotonic() > deadline:
                 print(f"registry {reg} did not answer", file=sys.stderr)
@@ -91,8 +100,12 @@ def wait_registry(reg: str) -> int:
 
 
 def registry(reg: str, repo: str, ref: str, field: str) -> None:
+    headers = {"Accept": ACCEPT}
+    if auth := os.environ.get("COMPAT_REGISTRY_AUTH"):
+        headers["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+
     def get(path: str) -> dict:
-        req = urllib.request.Request(f"http://{reg}/v2/{repo}/{path}", headers={"Accept": ACCEPT})
+        req = urllib.request.Request(f"http://{reg}/v2/{repo}/{path}", headers=headers)
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read())
 
@@ -103,7 +116,9 @@ def registry(reg: str, repo: str, ref: str, field: str) -> None:
         return
     entries = root.get("manifests")
     images = [m for m in entries or [] if not is_attestation(m)]
-    if field == "platforms":
+    if field == "exists":
+        print("present")
+    elif field == "platforms":
         if entries is None:
             print("single")
         else:
