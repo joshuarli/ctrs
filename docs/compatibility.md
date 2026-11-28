@@ -1,0 +1,242 @@
+# Docker compatibility contract
+
+What a stock Docker client gets from ctrs today, operation by operation and,
+where behavior changes, field by field. Each status comes from the source
+and, where one exists, a test or reproduction that checks the effect, never
+from a routed endpoint or a count of passing checks. This is the table the
+[Docker replacement compatibility](roadmap.md#campaign-docker-replacement-compatibility)
+campaign closes; [README](../README.md) claims nothing beyond it.
+
+| Status | Meaning |
+| --- | --- |
+| **verified** | A cited test checks the effect, and it passed on ctrs in the recorded run (or at the revision the row names). |
+| **unqualified** | Implemented-but-unqualified: source applies it, but no test checks the effect. |
+| **refused** | Unsupported: the request fails with an error. Still a missing feature. |
+| **wrong** | Accepted with wrong behavior: success is returned, but the effect differs from the reference or is absent. |
+
+Rows marked *in D1* or *in D2* are being changed by those lanes; the status
+shown is the one at the recorded revision. Kubernetes is excluded.
+
+## Recorded run
+
+| Identity | Value |
+| --- | --- |
+| ctrs | `8354088` host binary and initramfs; guest kernel `Image` built 2026-11-16 (predates `guest/kernel/patches/0006`–`0017`) |
+| ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
+| Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
+| docker CLI | 29.10.0 |
+| Compose | v5.5.0 |
+| buildx | v0.39.0 |
+| BuildKit | ctrs: v0.35.0 (`moby/buildkit@sha256:aa632b92…`, the managed builder); reference: v0.30.0 (dockerd's) |
+| Testcontainers | testcontainers-python 4.15.0, docker-py 7.2.0, Ryuk 0.8.1 |
+| Dev Containers | `@devcontainers/cli` 0.91.0 in `node:22-alpine` with Alpine's docker-cli 29.9.3 and buildx 0.38.1 |
+
+| Suite (at `a7d188a`) | ctrs passed / failed | Reference passed / failed |
+| --- | --- | --- |
+| `tests/compose.py` | 127 / 7 | 134 / 0 |
+| `tests/ecosystem/testcontainers.py` | 0 / 6 (defaults); 10 / 1 with `TESTCONTAINERS_HOST_OVERRIDE` | 11 / 0 |
+| `tests/ecosystem/devcontainer.py` | 1 / 1 | 12 / 0 |
+| `conformance/http/connection-close.py` | fail | pass |
+| `tests/e2e.sh` (ctrs only, unchanged since `8354088`) | 498 / 11 | — |
+
+The reference sees Mac paths through ctrs's own virtiofs, so it is not an
+independent oracle for Mac-boundary file behavior; OrbStack is, and was not
+run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
+guest kernel patches this run's `Image` predates; that row rests on the last
+green full run at `b5ec34b`.
+
+**Rows:** 121 — verified 74 (one of them at `b5ec34b`), unqualified 11, refused 11, wrong 25; 11 rows are in D1 and 8 in D2. Kubernetes is the one excluded row.
+
+## Containers: create fields
+
+| Field | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Image, Cmd, Entrypoint (moby merge, empty Cmd) | verified | e2e `entrypoint`, `entrypoint-image`, `create-empty-cmd` | |
+| Env, WorkingDir, User, Hostname, Domainname | verified | e2e `env`, `env-image`, `workdir*`, `user-*`, `hostname-*`, `domainname*` | |
+| Labels | verified | e2e `filter-label*`; compose label scoping | |
+| Tty, OpenStdin, ConsoleSize | verified | e2e `tty-*`, `stdin-*` | `StdinOnce` is not read |
+| Healthcheck (image and request, start period) | verified | compose `build-wait-healthy-on-return`, `wait-unhealthy-status`, `deps-*` | |
+| StopSignal, StopTimeout | verified | e2e `stop-signal*` | |
+| RestartPolicy | verified | e2e `on-failure`, `always`, `stop-ends-always`; compose `recovery-restart-policy-honored` | |
+| AutoRemove | verified | e2e `rm-with-restart-refused` and every `--rm` run | |
+| Binds and Mounts: bind, volume (copy-up, nocopy), tmpfs | verified | e2e `bind-read`, `bind-write`, `bind-ro`, `bind-file`, `vol-*`, `tmpfs*`, `anon-from-image`; compose `bind-*` | |
+| Bind change notification: Mac edits raise inotify events | verified at `b5ec34b` | e2e `bind-inotify-*`, `bind-mixed-writer`, `bind-root-churn`, `bind-rescan-keeps-mounts` | failed in this run: the guest kernel asset predates the patches |
+| Bind sources through symlinks, spaces, non-ASCII | verified | compose `bind-symlinked-project-up`, `bind-through-symlink-cli`, `bind-unicode-space-path` | |
+| Mounts: missing bind source | verified | e2e `bind-mount-missing`; compose `bind-missing-source-refused` | |
+| Mounts: volume driver options (`type=nfs`, `o=bind`) | unqualified | `daemon/volumes.rs` | |
+| Mounts: `npipe`, `cluster`, `image` types | refused | `api.rs` `mounts` | |
+| Mounts: BindOptions.Propagation | wrong, *in D1* | `api.rs` `mounts` reads no BindOptions | |
+| Mounts: VolumeOptions.Subpath | wrong, *in D1* | `api.rs` `mounts` | |
+| VolumesFrom | wrong | compose `volumes-from-mounts` fails on ctrs | not read at all; the container starts without the mounts |
+| Memory, NanoCpus, CpuQuota/CpuPeriod, CpuShares, PidsLimit | verified | e2e `limit-*`, `oom-kill` | |
+| CpusetCpus, CpusetMems | wrong, *in D1* | `api.rs` `limits_from`; `--cpuset-cpus 0` leaves `Cpus_allowed_list 0-5` (reference: `0`) | not read; no warning |
+| MemoryReservation, MemorySwap, MemorySwappiness | wrong, *in D1* | `api.rs` `limits_from` | |
+| OomKillDisable, OomScoreAdj, Blkio*, CpuRealtime* | wrong, *in D1* | `api.rs` `limits_from` | |
+| ShmSize | verified | e2e `shm-size`, `shm-default` | |
+| Ulimits | unqualified | `daemon/hostopts.rs` | no test checks a limit; `nofile` defaults to 1048576 |
+| Sysctls | verified | e2e `unpriv-sysctl-wins` | |
+| Devices, DeviceCgroupRules, GroupAdd | unqualified | `daemon/hostopts.rs` | |
+| DeviceRequests (`--gpus`) | refused | `hostopts::check_device_requests` | |
+| Init | unqualified | `engine.rs` | |
+| Privileged, CapAdd, CapDrop | verified | e2e `priv-*`, `cap-*` | |
+| ReadonlyRootfs | verified | e2e `read-only*` | |
+| SecurityOpt `seccomp=unconfined`, `no-new-privileges` | verified | e2e `seccomp-unconfined`, `no-new-privs` | |
+| SecurityOpt custom seccomp profile, apparmor, label | wrong, *in D1* | `engine.rs` `security_flags` | stored and shown by inspect, never applied |
+| PidMode, IpcMode, UTSMode | wrong, *in D1* | `ctrs-init` `container.rs` always makes new PID, UTS and IPC namespaces; `--pid host` sees 3 processes (reference: the host's) | |
+| UsernsMode, CgroupnsMode, CgroupParent | wrong, *in D1* | not read | |
+| NetworkMode bridge, none, host, `container:` | verified | e2e `none-*`, `host-net`, `netns-*` | |
+| NetworkingConfig: several networks, aliases, IPv4/IPv6 address, MAC | verified | e2e `static-*`, `ipv6-static*`, `dns-alias`; compose `scale-dns-every-replica` | |
+| PortBindings, PublishAllPorts, ExposedPorts | verified | e2e `port-*`, `udp-*` | |
+| Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
+| LogConfig `json-file`, `local`, `none`, max-size/max-file | unqualified, *in D1* | `daemon/logfile.rs` | |
+| LogConfig other drivers (syslog, fluentd, gelf, …) | wrong, *in D1* | `logfile.rs` `LogConfig::from_host` | kept locally only, nothing delivered |
+| `platform` query | verified | e2e `rosetta-*`, `native-again` | |
+| `/.dockerenv` in the container | wrong | Testcontainers default run; `ls /.dockerenv` | absent; Docker creates it and tools detect containers by it |
+
+## Containers: operations
+
+| Operation | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| start, stop, restart, kill | verified | e2e lifecycle section | |
+| wait (`not-running`) | verified | e2e `wait`; compose `exit-code-from` | `next-exit`, `removed` unqualified |
+| attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code` | `/attach/ws` refused (not routed) |
+| exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex` | |
+| logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
+| logs since/until/tail/timestamps | unqualified | `api.rs` `logs` | |
+| stats (stream, one-shot, memory, pids) | verified | e2e `stats*` | CPU throttling and `num_procs` always zero |
+| top | verified | e2e `top*` | `ps_args` ignored: fixed columns |
+| update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*` | |
+| update: other resource fields | wrong, *in D1* | `ops.rs` `update` | |
+| rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*` | |
+| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*` | |
+| archive GET/HEAD, PUT relative members | verified | e2e `cp-*` | |
+| archive PUT absolute member names with `noOverwriteDirNonDir` | refused | compose `secrets-injected-up` | Docker accepts; Compose's `environment:`/`content:` secrets and configs fail |
+| remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
+| prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
+| list filters | verified | e2e `filter-*` | |
+| checkpoint | refused | not routed | |
+
+## Images
+
+| Operation | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth` | |
+| pull `--all-tags` | wrong | `api.rs` `pull` | an absent tag pulls `latest` only |
+| push (auth, RepoDigest) | verified | e2e `push*` | single-platform manifest only (index: *in D2*) |
+| tag, remove | verified | e2e `tag*`, `rmi*` | |
+| save, load (docker archive) | verified | e2e `save`, `load*` | |
+| import | unqualified | `api.rs` `import_image` | |
+| history, inspect | verified | e2e `history*`, `image-inspect-*` | |
+| search | verified | e2e `search*` | |
+| list `reference` and `dangling` filters | verified | e2e `filter-images-*` | |
+| list `label` filter | wrong | `api.rs` `images` matches labels against null; a `LABEL`led image is not listed (reference lists it) | never matches |
+| dangling images after a re-tag | wrong | `api.rs` `images` | ctrs keeps no untagged image; `dangling=true` is always empty |
+| prune with `label` or `until` filter | wrong | Testcontainers `ryuk-prune-keeps-unlabelled-images`; API reproduction | filters ignored: every unused image is deleted |
+| distribution inspect | refused | not routed | |
+
+## Build (*in D2*)
+
+| Surface | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Default driver, tagged `--load` (Compose `up --build`) | verified, *in D2* | compose `build-result-in-local-store`, `rebuild-*`, `build-local-image-no-pull`; W7 | |
+| Default driver, `-t NAME` without a tag | wrong, *in D2* | compose `build-default-name-normalized`, `build-from-local-default-name`; Dev Containers `up-succeeds` | stored as `NAME`, not `NAME:latest`: `docker images` omits it and `FROM NAME` fails |
+| Default driver: untagged, `--push`, multiple outputs, OCI export | unqualified, *in D2* | review §2 (`moby` exporter forwarded unchanged) | |
+| docker-container builder `--load` | verified, *in D2* | e2e `build*` | |
+| Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart` | |
+| Build cancellation by the client | verified | compose `cancel-build-*` | |
+| Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
+| Local multi-platform index, provenance, SBOM | refused, *in D2* | `tests/arm64-build.sh` requires load to fail | |
+| Secrets, SSH, named contexts, cache import/export, Bake | unqualified, *in D2* | | |
+| Classic builder (`/build`) | unqualified, *in D2* | `daemon/builder.rs` | |
+
+## Networks, volumes and system
+
+| Surface | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*` | |
+| Network drivers other than bridge | refused | `api.rs` `network_create` | |
+| Network driver options (`com.docker.network.*`) | wrong | `network.rs`; `-o com.docker.network.driver.mtu=1400` gives MTU 1500 (reference: 1400) | stored and shown, never applied |
+| Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
+| Network connect, disconnect, aliases | verified | e2e `connect*`, `disconnect*` | |
+| Network prune | unqualified | `api.rs` `network_prune` | `until` refused |
+| Published port from inside a container via the bridge gateway | wrong | Testcontainers default run; `redis-cli -h <gateway> -p <published>` refused | reachable through `host.docker.internal` |
+| Volume create, inspect, list filters, remove, in-use refusal, prune | verified | e2e `vol-*`, `filter-volume-*` | |
+| Volume drivers other than local | refused | `api.rs` `volume_create` | |
+| `/_ping`, `/version`, `/info`, `/auth` | verified | e2e engine section, `login*` | `/info` `ContainersPaused` always 0 |
+| API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
+| A request for an API version newer than 1.47 | wrong | `GET /v1.99/version` answers 200 | Docker 29 answers 400 "client version is too new"; ctrs serves 1.47 semantics (Docker 29: 1.54), so features after 1.47 are absent |
+| HTTP `Connection: close` and HTTP/1.0 | wrong | `conformance/http/connection-close.py` fails on ctrs | connection stays open |
+| events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code` | `daemon`, `scope` filters accepted, not applied |
+| system df | verified | e2e `system-df*` | |
+| Engine socket mounted into a container | verified | Testcontainers `ryuk-reaps-session` (override run); Dev Containers builds | |
+| Plugins | refused | not routed | out of scope |
+| Swarm: swarm, nodes, services, tasks, secrets, configs | refused | not routed | out of scope; Compose file secrets are not Swarm secrets |
+| Kubernetes | — | | excluded |
+
+## Compose
+
+Each row is `tests/compose.py`; every check passed on the reference.
+
+| Behavior | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| `up --build --wait` returns healthy | verified | `build-wait-*`, `build-context-content` | |
+| `up --wait` on an unhealthy service fails | verified | `wait-unhealthy-*` | |
+| `service_healthy`, `service_completed_successfully`, failed job, unhealthy dependency | verified | `deps-*` | |
+| `--exit-code-from`, `--abort-on-container-exit`, `run` exit code | verified | `exit-code-from*`, `abort-on-container-exit-*`, `run-rm-exit-code` | |
+| Recreate on change, `--no-recreate`, `--force-recreate` | verified | `recreate-*`, `no-recreate-*`, `force-recreate-*` | |
+| `--scale` up and down, DNS for every replica | verified | `scale-*` | |
+| Profiles | verified | `profiles-*` | |
+| File secrets and configs: content, read-only, live edit | verified | `secret-file-*`, `config-file-*` | |
+| `environment:` secrets, `content:` configs, mode | refused | `secrets-injected-up`, `secret-env-content`, `config-content-*` | the archive PUT row above |
+| `develop.watch` sync, atomic save, burst, delete | verified | `watch-sync-*` | |
+| `develop.watch` sync+restart, rebuild | verified | `watch-sync-restart`, `watch-rebuild*` | |
+| External network and volume; `down -v` keeps them | verified | `external-*`, `down-v-keeps-*` | |
+| Named volume across `down`/`up` and engine restart | verified | `named-volume-survives-*` | |
+| Cleanup scoped to the project | verified | `down-v-removes-project-volume`, `down-v-keeps-other-project`, `down-v-keeps-bystander`, `*-cleaned` | |
+| Client cancellation during build and during `up` | verified | `cancel-build-*`, `cancelup-*` | |
+| Engine restart during `up`; truthful state, convergence | verified | `restartup-*`, `recovery-truthful` | |
+| `volumes_from` | wrong | `volumes-from-mounts` | the VolumesFrom row |
+
+## Host-boundary contracts
+
+The acceptance contracts of strudel `b64507b`
+(`Tests/IntegrationFixtures/compose/README.md` lines 101-138) that earlier
+ctrs tests did not cover, mapped onto the rows above; its backend, fixed
+port mappings and single project share are not adopted.
+
+- API readiness: `*-api-ready-contract` (verified).
+- Streaming, close and error propagation: `logs-follow-streams-to-exit`,
+  `attach-exit-code`, `run-stdin-full-duplex`, `run-die-event-exit-code`,
+  `build-error-propagates`, `pull-error-propagates` (verified); a requested
+  close is not honored (`connection-close.py`, wrong).
+- Bind-source identity: `bind-*` in `tests/compose.py` (verified).
+- Build-result locality: `build-result-in-local-store`,
+  `build-local-image-no-pull` (verified); tagless names (wrong, *in D2*).
+- Cache and volume persistence across restart:
+  `build-cache-survives-engine-restart`, `named-volume-survives-*` (verified).
+- Recovery truthfulness: `recovery-truthful`, `*-state-truthful`,
+  `recovery-restart-policy-honored` (verified).
+- Cleanup that leaves unrelated state alone: `down-v-keeps-*`, `*-cleaned`
+  (verified); label-scoped image prune (wrong).
+
+## Client ecosystem
+
+| Workload | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Testcontainers with defaults, in a container on the engine | wrong | `tests/ecosystem/testcontainers.py` | fails: Ryuk unreachable (no `/.dockerenv`, gateway port refused) |
+| Testcontainers with `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` | verified | same suite: Postgres, Redis, network name and alias, exec, logs, Ryuk reaping | diagnostic run |
+| Testcontainers Ryuk prune | wrong | `ryuk-prune-keeps-unlabelled-images` | deletes every unused image |
+| Dev Containers `up` with local and published features | wrong | `tests/ecosystem/devcontainer.py` `up-succeeds` | fails: the CLI's UID rebuild `FROM` the tagless features image (Build row) |
+
+## Running the suites
+
+Each suite takes the engine from `DOCKER_HOST` and refuses to run without it;
+`TMPDIR` must be visible to the engine at the same path.
+
+```sh
+DOCKER_HOST=unix://$CTRS_SOCKET tests/compose.py              # ENGINE_STOP/ENGINE_START enable the restart cases
+DOCKER_HOST=unix://$CTRS_SOCKET tests/ecosystem/testcontainers.py
+DOCKER_HOST=unix://$CTRS_SOCKET tests/ecosystem/devcontainer.py
+python3 conformance/http/connection-close.py "$CTRS_SOCKET"
+CTRS_SOCKET=$CTRS_SOCKET tests/e2e.sh
+```

@@ -2,7 +2,12 @@
 
 An experimental, fast container engine for macOS and Linux, with no UI and
 no system service required. The daemon serves the Docker Engine API on a
-local Unix socket, so the Docker CLI, Compose and buildx work unchanged.
+local Unix socket for the stock Docker CLI, Compose and buildx.
+
+Compatibility is partial. [docs/compatibility.md](docs/compatibility.md)
+lists, per operation and field, what is verified against Docker Engine 29,
+what is implemented but untested, what is refused, and what is accepted but
+behaves differently; anything it does not list is untested.
 
 On macOS a small Linux guest runs under Apple's Virtualization.framework;
 on Linux the agent runs directly on the host kernel.
