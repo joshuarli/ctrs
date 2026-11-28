@@ -926,7 +926,7 @@ t limit-memory "134217728" $D exec lim cat /sys/fs/cgroup/memory.max
 t limit-cpus "50000 100000" $D exec lim cat /sys/fs/cgroup/cpu.max
 t limit-pids "50" $D exec lim cat /sys/fs/cgroup/pids.max
 if $CTRS_ENGINE; then
-  t limit-shares "20" $D exec lim cat /sys/fs/cgroup/cpu.weight
+  t limit-shares "59" $D exec lim cat /sys/fs/cgroup/cpu.weight
 else
   code limit-shares 0 bash -c "low=\$($D exec lim cat /sys/fs/cgroup/cpu.weight) && base=\$($D run --rm --cpu-shares 1024 alpine cat /sys/fs/cgroup/cpu.weight) && [[ \$low =~ ^[0-9]+$ && \$base =~ ^[0-9]+$ ]] && ((low > 0 && low < base))"
 fi
