@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 37
+Next: 40
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -10,24 +10,6 @@ Next: 37
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-21 · P2 · Published port shares a Mac port with another engine wildcard listener
-
-- **Area:** daemon · ports
-- **Where:** crates/ctrs/src/daemon/ports.rs bind_socket
-- **Problem:** macOS lets a specific-address listener share a port with a wildcard one. ctrs -p 127.0.0.1:P:80 beside another engine on *:P binds and takes the loopback traffic, and ctrs -p P:80 beside an OrbStack machine forward on 127.0.0.1:P also binds, so connections split by address. Reproduced with a stand-in Mac listener. Exact-address clashes are already refused with the holder named.
-- **Recommendation:** On macOS, before binding, probe the other form of the address (wildcard vs loopback/specific) and refuse with the holder named, as for an exact clash; add a test with a stand-in listener.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-28 · P2 · Published ports are refused on the bridge gateway from containers
-
-- **Area:** daemon · ports / guest firewall
-- **Where:** crates/ctrs/src/daemon/ports.rs; guest firewall
-- **Problem:** From a container, 172.17.0.1:<published port> is refused while host.docker.internal answers; Docker answers on the gateway. Testcontainers cannot reach Ryuk without an override.
-- **Recommendation:** Accept published ports on the bridge gateway address as Docker does, with the testcontainers.py default-host case.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-33 · P2 · Local image store keeps one platform and drops attestations
 
 - **Area:** images · store
@@ -36,6 +18,15 @@ Next: 37
 - **Recommendation:** Implement the recorded design: store the index and attestation manifests on the image record, make blob GC follow them, replay the stored index on push and save, and honor --platform on create; then flip the refusal cases in tests/compat-buildx.sh to verified.
 - **Fix with:** reference-parity
 - **Effort:** L
+
+### CTRS-38 · P2 · host.docker.internal stops answering on the vsock fallback after a port is published
+
+- **Area:** daemon · host relay
+- **Where:** crates/ctrs/src/daemon/ports.rs; host relay vsock path
+- **Problem:** When the daemon binary lacks macOS Local Network access, host traffic uses vsock; on that path host.docker.internal stops answering once any port has been published and stays broken after the container is removed. Reproduced on main 791b8fc alone by the D4 lane.
+- **Recommendation:** Reproduce with a daemon lacking Local Network access, find where publishing changes the host-relay path, fix it, and add a regression test.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -91,33 +82,6 @@ Next: 37
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-29 · P3 · Connection: close and HTTP/1.0 are not honored
-
-- **Area:** daemon · http
-- **Where:** crates/ctrs/src/daemon/api.rs serve_requests; http.rs
-- **Problem:** After a response to a Connection: close or HTTP/1.0 request the connection stays open for 3 s; Docker closes it.
-- **Recommendation:** Close after the response when the request asks for it; conformance/http/connection-close.py checks it.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-30 · P3 · Requests for a newer API version are served
-
-- **Area:** daemon · http
-- **Where:** crates/ctrs/src/daemon/http.rs
-- **Problem:** GET /v1.99/version returns 200 served as 1.47; Docker returns 400 client version too new.
-- **Recommendation:** Reject versions above the maximum with Docker's 400 message, keeping lower versions negotiable, with a test.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-32 · P3 · Network driver options are ignored
-
-- **Area:** daemon · network
-- **Where:** crates/ctrs/src/daemon/network.rs; crates/ctrs-init/src/linux/net.rs
-- **Problem:** docker network create -o com.docker.network.driver.mtu=1400 gives MTU 1500 on ctrs and 1400 on Docker; other bridge driver options are likewise unapplied.
-- **Recommendation:** Apply the bridge driver options Docker documents or refuse unknown ones, with a differential test.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-34 · P3 · Remote log drivers drop lines where Docker blocks
 
 - **Area:** daemon · logging
@@ -136,6 +100,15 @@ Next: 37
 - **Fix with:** none
 - **Effort:** S
 
+### CTRS-37 · P3 · UDP published ports and hairpin traffic do not answer at the bridge gateway
+
+- **Area:** ctrs-init · networking
+- **Where:** crates/ctrs-init/src/linux/agent.rs (VM-mode UDP Publish refused); netlink.rs create_veth (no hairpin mode)
+- **Problem:** Since CTRS-28, TCP ports published on all addresses answer from containers at the gateway, but UDP publishes do not, and a container cannot reach its own published port through the gateway; Docker answers both.
+- **Recommendation:** Accept VM-mode UDP Publish from the bridges and set hairpin mode on bridge ports, with gateway tests for both.
+- **Fix with:** reference-parity
+- **Effort:** M
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -144,4 +117,13 @@ Next: 37
 - **Recommendation:** Exclude engine-managed mount points from diff as /.dockerenv is, with a test.
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-39 · P4 · Bridge options other than MTU are refused instead of applied
+
+- **Area:** daemon · network
+- **Where:** crates/ctrs/src/daemon/network.rs check_driver_options; engine.rs; ctrs-init netlink.rs
+- **Problem:** bridge.name, enable_icc=false, enable_ip_masquerade=false and host_binding_ipv4 are refused when not default; Docker applies them.
+- **Recommendation:** Apply each through the network attach options and the guest firewall, with differential tests.
+- **Fix with:** reference-parity
+- **Effort:** M
 
