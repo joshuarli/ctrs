@@ -2469,7 +2469,7 @@ fn host_config(c: &Container) -> Value {
         "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
         "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
         "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
-    
+
     });
     if let (Some(all), Value::Object(resources)) = (v.as_object_mut(), resources_json(c)) {
         all.extend(resources);
