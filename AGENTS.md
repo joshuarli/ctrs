@@ -71,6 +71,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 | Topic | Doc |
 | --- | --- |
 | Build, run, layout, verification | `docs/development.md` |
+| Docker compatibility table (per operation and field) | `docs/compatibility.md` |
 | Code map, delegation audit, verification map | `docs/architecture.md` |
 | Guest firewall (nftables) semantics and fixtures | `docs/firewall.md` |
 | Threat model, seccomp differential, failure harness | `docs/security.md` |

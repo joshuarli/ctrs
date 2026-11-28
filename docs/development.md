@@ -348,8 +348,10 @@ loss and recovery, and normal daemon shutdown using an isolated engine. It
 checks the pinned common portfolio and saves results under `.work/tmp`.
 
 `conformance/smoke.sh` boots the VM with scratch roots and round-trips a
-container. `tests/e2e.sh` runs the full compatibility suite against a
-running engine (see its header). `cargo test --workspace` runs the unit
+container. `tests/e2e.sh` runs the Docker CLI end-to-end suite against a
+running engine (see its header); `tests/compose.py` and `tests/ecosystem/`
+qualify Compose, Testcontainers and Dev Containers, and
+[compatibility.md](compatibility.md) says what each one covers. `cargo test --workspace` runs the unit
 suite (as root; the `ctrs-init` layers tests need chown to uid/gid 0, so
 on unprivileged hosts run them in a root container — CI does this).
 `tests/arm64-build.sh --case compatibility` runs the ARM64-on-AMD64
