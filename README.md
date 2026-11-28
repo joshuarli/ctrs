@@ -34,6 +34,11 @@ installed system-wide. Build and run details, including the optional
 launchd example: [docs/development.md](docs/development.md) and
 [docs/launchd.md](docs/launchd.md).
 
+ctrs runs beside OrbStack without touching its socket, docker context or
+networks; see [Running beside OrbStack](docs/development.md#running-beside-orbstack).
+For a persistent arm64 Linux environment with its own Docker Engine, see
+the [devbox](docs/development.md#devbox-a-long-lived-arm64-linux-environment).
+
 ## Bind mounts and volumes on macOS
 
 Bind mounts (`-v ./src:/app`) share Mac files with the guest through Apple's

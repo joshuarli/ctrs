@@ -109,6 +109,80 @@ socket path defaults to `~/.local/share/ctrs/run/docker.sock` (override with
 (`/usr/local/bin`, `launchd`, `/etc/resolver`); see docs/launchd.md for an
 optional user service example.
 
+## Running beside OrbStack
+
+ctrs and OrbStack can run at the same time on one Mac. Each has its own VM,
+socket, network and data, and ctrs changes nothing that OrbStack owns. The
+checks below were run on 2026-11-28 on an 18-core, 48 GB Apple Silicon Mac
+while OrbStack ran its Docker engine and an arm64 Linux machine.
+
+| Shared surface | What ctrs does | Check |
+| --- | --- | --- |
+| Docker socket and context | Serves only `CTRS_SOCKET`. It never creates, edits or selects a docker context, and its Docker routes set `DOCKER_HOST` and remove `DOCKER_CONTEXT`. | `docker context ls` still marks `orbstack` as current. |
+| `/var/run/docker.sock` | Never touches it. | `ls -l /var/run/docker.sock` still points at `~/.orbstack/run/docker.sock`. |
+| `docker build` | While OrbStack is installed, ctrs leaves the CLI's `builder` alias and buildx's current builder alone. Only `ctrs build-with ctrs` routes `docker build` to ctrs. | `ctrs build-with` reports that OrbStack's builds stay OrbStack's. |
+| Docker CLI state in `~/.docker` | The docker CLI, not ctrs, keeps per-endpoint buildx records there. A `docker buildx` command run with `DOCKER_HOST` set to ctrs rewrites `buildx/current` for that endpoint. The `orbstack` context still selects its own builder. | `docker buildx inspect` without `DOCKER_HOST` prints `Name: orbstack`. A separate `DOCKER_CONFIG` keeps the files apart. |
+| NAT subnet and gateway | The VM's NAT attachment uses the macOS shared network, 192.168.64.0/24 with gateway 192.168.64.1. OrbStack uses its own networks, here 192.168.138.0/23 and 192.168.215.0/24. | `netstat -rn -f inet \| grep bridge` shows one bridge per subnet. Outbound fetches from both guests at once succeed. |
+| Published ports | Refuses a port that another program holds on the same address, and names the holder: `port is already allocated (in use by OrbStack)`. | `lsof -nP -iTCP:PORT -sTCP:LISTEN` before publishing. See the caution below. |
+| launchd | Installs no job. The optional user agent in docs/launchd.md is `dev.ctrs.engine`; OrbStack's jobs are `dev.orbstack.*`. | `launchctl list \| grep -i -E 'orb\|ctrs'` |
+| DNS resolver files | Neither engine installs `/etc/resolver` files. The ctrs guest relays queries to the Mac's own resolvers. | `ls /etc/resolver` and `scutil --dns` |
+| CPUs and memory | The VM gets all but one of the Mac's CPUs and half its RAM, up to 8 GiB. OrbStack has its own settings, here 17 CPUs and 44 GiB. | `orb config show`, and the `VM booted` line in ctrs's `logs/daemon.log`. |
+
+Caution: macOS lets an address-specific listener share a port with a
+wildcard one, which Linux refuses. A ctrs `-p 127.0.0.1:8080:80` next to
+OrbStack's `*:8080` starts without error. So does a ctrs `-p 8080:80` next
+to an OrbStack machine's forward on `127.0.0.1:8080`. Connections then
+reach one engine or the other depending on the address the client uses.
+Publish ports that `lsof` shows free.
+
+vCPUs are host threads, so both VMs share the Mac's cores. Each VM takes
+memory as it uses it, and the two ceilings can add up to more than the Mac
+has. When both run heavy work, lower one of them: `CTRS_CPUS`,
+`CTRS_MEMORY_MIB` or `vm.json` for ctrs, `orb config` for OrbStack.
+
+A second ctrs engine needs its own `CTRS_DATA_DIR`, `CTRS_SOCKET` and
+`CTRS_STATE_DIR`. A data root serves one engine at a time, and a second
+engine on the same root exits with `the data root … is in use by another
+engine`.
+
+## Devbox: a long-lived arm64 Linux environment
+
+`examples/devbox/devbox.sh` runs a privileged Alpine 3.23 container on the
+ctrs engine with its own Docker Engine, buildx, git, python3, rsync and
+e2fsprogs, the toolset of an OrbStack Alpine machine. Its `/work` and
+`/var/lib/docker` are named volumes, so they live on the guest's ext4 data
+disk: 1 TiB sparse and 67,108,864 inodes, shared with ctrs's own image store.
+They are never on virtiofs. Inside it, `docker run -v /work/x:/w` binds a
+path on that disk, and `docker build` and `docker load` produce linux/arm64
+images.
+
+```sh
+export CTRS_SOCKET=$HOME/.local/share/ctrs/run/docker.sock    # the default
+examples/devbox/devbox.sh create -v "$HOME/src:$HOME/src:ro"   # build the image, start, wait for dockerd
+examples/devbox/devbox.sh exec docker run --rm alpine uname -m  # aarch64
+examples/devbox/devbox.sh exec df -i /work
+examples/devbox/devbox.sh shell
+examples/devbox/devbox.sh stop
+examples/devbox/devbox.sh start
+```
+
+- Options after `create` go to `docker run`. A read-only bind of a Mac
+  checkout lets the devbox `git clone` or `rsync` it into `/work`.
+- The devbox comes back when the engine restarts, unless you stopped it.
+  Its Docker Engine gets 60 s to stop its own containers.
+- `DEVBOX_NAME` names the container and the prefix of its two volumes, so
+  several devboxes can run side by side.
+- The script refuses any endpoint that does not identify as ctrs, so it
+  cannot reach OrbStack's engine by mistake.
+- Work inside the devbox counts against the ctrs VM's memory, 8 GiB by
+  default; raise `CTRS_MEMORY_MIB` for large builds.
+- To delete it, run `docker rm -f devbox` and
+  `docker volume rm devbox-docker devbox-work` with `DOCKER_HOST` set to the
+  ctrs socket.
+
+The guest kernel has no loop devices, so the devbox uses the data disk
+directly rather than a loop-mounted ext4 image.
+
 ## Architecture
 
 ```
