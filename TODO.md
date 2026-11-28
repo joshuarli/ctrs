@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 21
+Next: 24
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
 - **Area:** bench
@@ -8,6 +8,15 @@ Next: 21
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
+
+### CTRS-21 · P2 · Published port shares a Mac port with another engine wildcard listener
+
+- **Area:** daemon · ports
+- **Where:** crates/ctrs/src/daemon/ports.rs bind_socket
+- **Problem:** macOS lets a specific-address listener share a port with a wildcard one. ctrs -p 127.0.0.1:P:80 beside another engine on *:P binds and takes the loopback traffic, and ctrs -p P:80 beside an OrbStack machine forward on 127.0.0.1:P also binds, so connections split by address. Reproduced with a stand-in Mac listener. Exact-address clashes are already refused with the holder named.
+- **Recommendation:** On macOS, before binding, probe the other form of the address (wildcard vs loopback/specific) and refuse with the holder named, as for an exact clash; add a test with a stand-in listener.
+- **Fix with:** none
+- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -80,4 +89,22 @@ Next: 21
 - **Recommendation:** Run a SCHED_FIFO progress test (one FIFO thread per vCPU plus a normal thread, as root in a container) in the ctrs guest; if it stalls, check RT throttling (sched_rt_runtime_us) and vCPU preemption and document or fix the cause.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### CTRS-22 · P3 · docker build -t through buildx stores the tag without :latest
+
+- **Area:** daemon · build
+- **Where:** crates/ctrs/src/daemon/buildgrpc.rs:690; classic path builder.rs:1105
+- **Problem:** Through the default buildx driver, docker build -t name stores the image tag without :latest, so docker image ls does not list it; the classic builder adds :latest.
+- **Recommendation:** Normalize the buildx export tag as the classic path does and add a regression test that docker image ls lists name:latest.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-23 · P3 · Some daemon state ignores CTRS_DATA_DIR and CTRS_STATE_DIR
+
+- **Area:** daemon · config
+- **Where:** crates/ctrs/src/daemon/mod.rs state_dir
+- **Problem:** build-mirror-token, proxy.json, builder.json and the stopped marker always live in ~/.local/share/ctrs, so engines with private data roots share them.
+- **Recommendation:** Derive them from the engine's own state directory and add a test running two engines with distinct roots.
+- **Fix with:** none
+- **Effort:** S
 
