@@ -516,6 +516,8 @@ if want fields; then
   eq volumes-from "from-src" $D run --rm --volumes-from cs-vsrc "$I" cat /data/f
   eq volumes-from-ro "Read-only file system" $D run --rm --volumes-from cs-vsrc:ro "$I" sh -c 'touch /data/g 2>&1 | sed "s/.*: //"'
   fails volumes-from-missing "No such container: nosuch" $D run --rm --volumes-from nosuch "$I" true
+  # Through the API: the CLI takes this not-found error for a missing image and pulls.
+  has volume-driver-unknown 'error looking up volume plugin foo: plugin \"foo\" not found' api POST /containers/create "{\"Image\":\"$I\",\"HostConfig\":{\"VolumeDriver\":\"foo\",\"Binds\":[\"cs-vd:/v\"]}}"
   named cs-cp
   $D run -d --name cs-cp "$PY" sleep 300 >/dev/null
   tarball=$(mktemp "$TMPDIR/compat-archive.XXXXXX") || exit 1

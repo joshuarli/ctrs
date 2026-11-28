@@ -1223,6 +1223,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         }
         Ok(())
     };
+    let volume_driver = host["VolumeDriver"].as_str().unwrap_or("");
     for b in strings(&host["Binds"]).unwrap_or_default() {
         let (src, dst, opts) = super::binds::split(&b)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
@@ -1235,6 +1236,9 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         }
         let ro = modes.contains(&"ro");
         let kind = if src.starts_with('/') { "bind" } else { "volume" };
+        if kind == "volume" && !matches!(volume_driver, "" | "local") && engine.volume_get(src).is_none() {
+            return Err(Error::NotFound(format!("create {src}: error looking up volume plugin {volume_driver}: plugin \"{volume_driver}\" not found")));
+        }
         let extra = match kind {
             "volume" if modes.contains(&"nocopy") => "nocopy",
             "bind" => modes.iter().find(|o| PROPAGATIONS.contains(o)).copied().unwrap_or(""),
@@ -1334,6 +1338,32 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
             add("tmpfs", "", dst, false, &opts, false, None, &mut out)?;
         }
+    }
+    // `--volumes-from`: the other container's binds and volumes where this
+    // one mounts nothing itself, read-only with `:ro` (`:rw` keeps theirs).
+    for from in strings(&host["VolumesFrom"]).unwrap_or_default() {
+        let (name, mode) = match from.rsplit_once(':') {
+            Some((n, m @ ("ro" | "rw"))) => (n, m),
+            _ => (from.as_str(), ""),
+        };
+        let id = engine.resolve(name).map_err(invalid_reference)?;
+        let (guest, info, named, anonymous) = engine.with(&id, |c| (c.spec.mounts.clone(), c.spec.mount_info.clone(), c.spec.volumes.clone(), c.spec.anon_volumes.clone()))?;
+        for (line, mut i) in guest.into_iter().zip(info) {
+            let dst = i["Destination"].as_str().unwrap_or("").trim_end_matches('/').to_owned();
+            let taken = out.info.iter().any(|o| o["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str()));
+            if i["Type"] == "tmpfs" || taken {
+                continue;
+            }
+            let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+            if mode == "ro" && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
+                fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
+                i["RW"] = false.into();
+            }
+            out.guest.push(fields.join("\t"));
+            out.info.push(i);
+        }
+        // In use while this container exists; still theirs to remove.
+        out.volumes.extend(named.into_iter().chain(anonymous));
     }
     // `-v /path` (no source) arrives in `Volumes`; the image's VOLUME lines
     // are in its config. Each becomes an anonymous volume, unless something
@@ -2008,6 +2038,15 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"Id": id, "Warnings": warnings}))
 }
 
+/// A container a create body names that is not there: a bad request, as
+/// Docker answers, not a 404, which the CLI takes for a missing image and pulls.
+fn invalid_reference(e: Error) -> Error {
+    match e {
+        Error::NotFound(m) => Error::BadRequest(m),
+        e => e,
+    }
+}
+
 /// `--pid`, `--ipc`, `--uts` and `--cgroupns`, as a container keeps them.
 struct Namespaces {
     pid: String,
@@ -2024,7 +2063,7 @@ fn namespace_modes(body: &Value, engine: &Engine) -> Result<Namespaces, Error> {
     let mode = |key: &str| host[key].as_str().unwrap_or("");
     let target = |m: &str| -> Result<Option<String>, Error> {
         match m.strip_prefix("container:") {
-            Some(t) if !t.is_empty() => engine.resolve(t).map(Some),
+            Some(t) if !t.is_empty() => engine.resolve(t).map(Some).map_err(invalid_reference),
             _ => Ok(None),
         }
     };
