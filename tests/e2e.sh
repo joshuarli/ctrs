@@ -1062,6 +1062,9 @@ t stdin-200mb "200000000" bash -c "head -c 200000000 /dev/zero | $D run --rm -i 
 t stdin-slow-reader "30000000" bash -c "head -c 30000000 /dev/zero | $D run --rm -i alpine sh -c 'sleep 2; wc -c'"
 t seccomp-fork "node ok" $D run --rm node:22-alpine node -e 'require("child_process").execSync("true"); console.log("node ok")'
 t cap-default "00000000a80425fb" $D run --rm alpine grep CapEff /proc/self/status
+t cap-default-permitted "00000000a80425fb" $D run --rm alpine grep CapPrm /proc/self/status
+t cap-inheritable-empty "0000000000000000" $D run --rm alpine grep CapInh /proc/self/status
+t priv-inheritable-empty "0000000000000000" $D run --rm --privileged alpine grep CapInh /proc/self/status
 t cap-drop-all "0000000000000000" $D run --rm --cap-drop ALL alpine grep CapEff /proc/self/status
 # ping needs no NET_RAW: it uses ping sockets, which ping_group_range opens
 # to every group, as on Docker. Without them, dropping NET_RAW stops it.

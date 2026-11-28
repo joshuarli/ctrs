@@ -130,6 +130,49 @@ pub unsafe fn clone3(args: &CloneArgs) -> io::Result<libc::pid_t> {
     check(ret, "clone3").map(|p| p as libc::pid_t)
 }
 
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CapData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+
+const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// This thread's capability sets, as capget(2) returns them: two words each.
+pub fn capget() -> io::Result<[CapData; 2]> {
+    let mut header = CapHeader { version: CAPABILITY_VERSION_3, pid: 0 };
+    let mut data = [CapData::default(); 2];
+    // SAFETY: a v3 header and the two data words it requires.
+    check(unsafe { libc::syscall(libc::SYS_capget, &mut header as *mut CapHeader, data.as_mut_ptr()) }, "capget")?;
+    Ok(data)
+}
+
+pub fn capset(data: &[CapData; 2]) -> io::Result<()> {
+    let mut header = CapHeader { version: CAPABILITY_VERSION_3, pid: 0 };
+    // SAFETY: a v3 header and the two data words it requires.
+    check(unsafe { libc::syscall(libc::SYS_capset, &mut header as *mut CapHeader, data.as_ptr()) }, "capset").map(drop)
+}
+
+/// Empties the inheritable set, and with it the ambient set. A container
+/// starts with none, as runc starts Docker's. On a Linux host the agent
+/// inherits whatever its parent had, and a root exec makes the inheritable
+/// set permitted, beyond the bounding set the container was given.
+pub fn clear_inheritable_caps() -> io::Result<()> {
+    let mut data = capget()?;
+    for word in &mut data {
+        word.inheritable = 0;
+    }
+    capset(&data)
+}
+
 /// Writes `msg` straight to `fd` and exits without unwinding or running any
 /// destructors. Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
@@ -293,4 +336,51 @@ pub fn kernel_release() -> String {
     }
     // SAFETY: the kernel NUL-terminates every utsname field.
     unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAP_NET_ADMIN: u32 = 12;
+
+    fn ambient_raised(cap: u32) -> bool {
+        // SAFETY: a plain prctl query.
+        unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_IS_SET, cap as libc::c_ulong, 0, 0) == 1 }
+    }
+
+    /// Runs in a forked child so the test process keeps its own sets.
+    #[test]
+    fn clearing_inheritable_caps_also_empties_ambient() {
+        // SAFETY: the child only makes syscalls and exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let verdict = (|| -> io::Result<bool> {
+                let mut data = capget()?;
+                // A root test process can raise its permitted capabilities
+                // into the inheritable and ambient sets, as an inherited
+                // session can hand them to the agent.
+                let raised = data[0].permitted & (1 << CAP_NET_ADMIN);
+                data[0].inheritable |= raised;
+                capset(&data)?;
+                if raised != 0 {
+                    // SAFETY: a plain prctl.
+                    unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, CAP_NET_ADMIN as libc::c_ulong, 0, 0) };
+                    if !ambient_raised(CAP_NET_ADMIN) {
+                        return Ok(false);
+                    }
+                }
+                clear_inheritable_caps()?;
+                let after = capget()?;
+                Ok(after.iter().all(|w| w.inheritable == 0) && !ambient_raised(CAP_NET_ADMIN) && after[0].permitted & raised == raised)
+            })();
+            // SAFETY: leaving the forked child without running the harness.
+            unsafe { libc::_exit(if matches!(verdict, Ok(true)) { 0 } else { 1 }) }
+        }
+        let mut status = 0;
+        // SAFETY: waiting for the child forked above.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status}");
+    }
 }

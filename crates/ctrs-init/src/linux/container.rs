@@ -1626,6 +1626,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
         }
     }
+    sys::clear_inheritable_caps().unwrap_or_else(|e| fail("capabilities", e));
 
     if p.no_new_privs {
         // SAFETY: a plain prctl.
