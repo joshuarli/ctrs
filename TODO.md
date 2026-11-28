@@ -1,13 +1,5 @@
 Prefix: CTRS
-Next: 34
-### CTRS-24 · P1 · Image prune ignores label and until filters and deletes every unused image
-
-- **Area:** daemon · images
-- **Where:** crates/ctrs/src/daemon/ops.rs image_prune; docs/compatibility.md; tests/ecosystem/testcontainers.py
-- **Problem:** POST /images/prune with a filter for a nonexistent label removed 13 images on ctrs and none on Docker 29.5.2. Testcontainers Ryuk cleanup deleted alpine, redis and postgres, and the managed builder image was untagged. Data loss on a routine client path.
-- **Recommendation:** Apply the label, label! and until filters exactly as Docker does before removing anything, with a differential test that a non-matching filter removes nothing.
-- **Fix with:** reference-parity
-- **Effort:** S
+Next: 37
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -25,24 +17,6 @@ Next: 34
 - **Problem:** macOS lets a specific-address listener share a port with a wildcard one. ctrs -p 127.0.0.1:P:80 beside another engine on *:P binds and takes the loopback traffic, and ctrs -p P:80 beside an OrbStack machine forward on 127.0.0.1:P also binds, so connections split by address. Reproduced with a stand-in Mac listener. Exact-address clashes are already refused with the holder named.
 - **Recommendation:** On macOS, before binding, probe the other form of the address (wildcard vs loopback/specific) and refuse with the holder named, as for an exact clash; add a test with a stand-in listener.
 - **Fix with:** none
-- **Effort:** S
-
-### CTRS-25 · P2 · Archive upload rejects absolute member names with noOverwriteDirNonDir
-
-- **Area:** ctrs-init · copy
-- **Where:** crates/ctrs-init/src/linux/copy.rs checked_join and set_pax_xattr
-- **Problem:** PUT /containers/{id}/archive?noOverwriteDirNonDir=true with an absolute member such as /run/secrets/envtoken returns 400 "escapes the destination" on ctrs and 200 on Docker, so Compose environment secrets and content configs fail.
-- **Recommendation:** Strip the leading slash as tar unpack_in does before the escape check, and apply PAX xattrs to the same joined path; cover it with the compose.py secrets and configs cases.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-26 · P2 · VolumesFrom is never applied
-
-- **Area:** daemon · create
-- **Where:** crates/ctrs/src/daemon/api.rs mounts
-- **Problem:** HostConfig.VolumesFrom is ignored, so the container starts without the source container mounts; Compose volumes_from fails with cannot open /shared/marker.
-- **Recommendation:** Resolve VolumesFrom (with :ro/:rw) to the source container mounts at create, as Docker does, with the compose.py volumes-from-mounts case.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-28 · P2 · Published ports are refused on the bridge gateway from containers
@@ -117,15 +91,6 @@ Next: 34
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-27 · P3 · Containers have no /.dockerenv
-
-- **Area:** ctrs-init · rootfs
-- **Where:** crates/ctrs-init rootfs setup
-- **Problem:** Docker creates an empty /.dockerenv in every container; ctrs does not, so Testcontainers and other tools conclude they are not in a container.
-- **Recommendation:** Create an empty /.dockerenv in each container rootfs, with a test.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-29 · P3 · Connection: close and HTTP/1.0 are not honored
 
 - **Area:** daemon · http
@@ -144,15 +109,6 @@ Next: 34
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-31 · P3 · docker images --filter label= never matches
-
-- **Area:** daemon · images
-- **Where:** crates/ctrs/src/daemon/api.rs images
-- **Problem:** Label filters match against a null label set, so an image built with the label is not listed.
-- **Recommendation:** Match image config labels, with a differential test.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-32 · P3 · Network driver options are ignored
 
 - **Area:** daemon · network
@@ -161,4 +117,31 @@ Next: 34
 - **Recommendation:** Apply the bridge driver options Docker documents or refuse unknown ones, with a differential test.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-34 · P3 · Remote log drivers drop lines where Docker blocks
+
+- **Area:** daemon · logging
+- **Where:** crates/ctrs/src/daemon/logfile/remote.rs; docs/decisions.md 2026-11-28 logging
+- **Problem:** In Docker's default blocking log mode a slow syslog, gelf or fluentd destination blocks the container's writes; ctrs drops lines instead, so logs are lost where Docker would apply back-pressure. Only mode=non-blocking drops in Docker.
+- **Recommendation:** Block the container stream in mode=blocking as Docker does, keep dropping only in mode=non-blocking with max-buffer-size, and add a slow-receiver test.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-35 · P3 · Guest kernel lacks io.weight and io.max
+
+- **Area:** guest kernel
+- **Where:** guest/kernel/ctrs.config (BLK_CGROUP_IOCOST, BLK_DEV_THROTTLING); tests/compat-semantics.sh blkio-*
+- **Problem:** BlkioWeight and device bps/iops limits fail at start because the guest cgroup has no io.weight or io.max; a stock distribution kernel has both, so Docker there applies them.
+- **Recommendation:** Enable CONFIG_BLK_CGROUP_IOCOST and CONFIG_BLK_DEV_THROTTLING, then flip the blkio cases in compat-semantics.sh to expect the limits in effect.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-36 · P4 · docker diff lists the /etc mount points
+
+- **Area:** ctrs-init · copy
+- **Where:** crates/ctrs-init/src/linux/copy.rs layer_job
+- **Problem:** docker diff reports /etc and /etc/resolv.conf, which Docker hides as engine-managed mounts.
+- **Recommendation:** Exclude engine-managed mount points from diff as /.dockerenv is, with a test.
+- **Fix with:** reference-parity
+- **Effort:** S
 
