@@ -342,41 +342,58 @@ fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Re
 /// `stream(method, path)` is true the body stays unread: the handler reads
 /// it through [`Body`].
 ///
+/// A request for an API version above [`API_VERSION`] is answered here
+/// with Docker's 400, and the next request is read. Its body is read and
+/// dropped first; one that could be any size, or that waits for `100
+/// Continue`, ends the connection instead.
+///
 /// The head is the only phase with a read deadline: a peer that connects
 /// and sends nothing must not hold the thread forever. The body and any
 /// upgraded stream keep no deadline, so legitimate long-running or idle
 /// streams (exec, attach) are never cut.
 pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: impl Fn(&str, &str) -> bool) -> io::Result<Option<Request>> {
-    if PERSISTENCE.get() == Persistence::Closing {
-        return Ok(None);
+    loop {
+        if PERSISTENCE.get() == Persistence::Closing {
+            return Ok(None);
+        }
+        r.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let Some(Head { method, target, version, headers }) = read_head(r)? else {
+            return Ok(None);
+        };
+        r.get_ref().set_read_timeout(None)?;
+        let framing = parse_framing(&headers)?;
+        PERSISTENCE.set(Persistence::of(&version, &headers));
+        let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
+        let (api_version, path) = split_version(raw_path);
+        let query: Vec<(String, String)> = raw_query
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (percent_decode(k), percent_decode(v))
+            })
+            .collect();
+        let streamed = stream(&method, path);
+        let mut req = Request { method, path: path.to_owned(), query, headers, body: Vec::new(), framing };
+        if let Some(v) = api_version.filter(|v| newer_than(v, API_VERSION)) {
+            serving(&req.method, &req.path, &req.query_string());
+            if streamed || expects_continue(&req.headers) {
+                PERSISTENCE.set(Persistence::Closing);
+            } else {
+                read_buffered_body(r, framing)?;
+            }
+            error(w, 400, &format!("client version {v} is too new. Maximum supported API version is {API_VERSION}"))?;
+            continue;
+        }
+        if expects_continue(&req.headers) {
+            w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            w.flush()?;
+        }
+        if !streamed {
+            req.body = read_buffered_body(r, framing)?;
+        }
+        return Ok(Some(req));
     }
-    r.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-    let Some(Head { method, target, version, headers }) = read_head(r)? else {
-        return Ok(None);
-    };
-    r.get_ref().set_read_timeout(None)?;
-    let framing = parse_framing(&headers)?;
-    PERSISTENCE.set(Persistence::of(&version, &headers));
-    let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
-    let path = strip_version(raw_path);
-    let query: Vec<(String, String)> = raw_query
-        .split('&')
-        .filter(|kv| !kv.is_empty())
-        .map(|kv| {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .collect();
-    if expects_continue(&headers) {
-        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        w.flush()?;
-    }
-    let streamed = stream(&method, path);
-    let mut req = Request { method, path: path.to_owned(), query, headers, body: Vec::new(), framing };
-    if !streamed {
-        req.body = read_buffered_body(r, framing)?;
-    }
-    Ok(Some(req))
 }
 
 /// A streamed request body: Content-Length or chunked, read as it arrives.
@@ -429,13 +446,40 @@ impl Read for Body<'_> {
 }
 
 /// `/v1.47/containers/json` → `/containers/json`.
+#[cfg(feature = "h12tiny")]
 pub(crate) fn strip_version(path: &str) -> &str {
+    split_version(path).1
+}
+
+/// `/v1.47/containers/json` → (`1.47`, `/containers/json`).
+fn split_version(path: &str) -> (Option<&str>, &str) {
     if let Some(rest) = path.strip_prefix("/v")
         && let Some(i) = rest.find('/')
-            && rest[..i].bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                return &rest[i..];
-            }
-    path
+        && rest[..i].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return (Some(&rest[..i]), &rest[i..]);
+    }
+    (None, path)
+}
+
+/// Whether dotted version `v` is above `max`, field by field as numbers,
+/// as Docker's `versions.GreaterThan` compares them: a missing or empty
+/// field is 0, and one too large for a number is the largest.
+fn newer_than(v: &str, max: &str) -> bool {
+    let number = |field: Option<&str>| match field {
+        None | Some("") => 0,
+        Some(f) => f.parse::<u64>().unwrap_or(u64::MAX),
+    };
+    let (mut v, mut max) = (v.split('.'), max.split('.'));
+    loop {
+        match (v.next(), max.next()) {
+            (None, None) => return false,
+            (a, b) => match number(a).cmp(&number(b)) {
+                std::cmp::Ordering::Equal => {}
+                order => return order == std::cmp::Ordering::Greater,
+            },
+        }
+    }
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -596,10 +640,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_api_version() {
-        assert_eq!(strip_version("/v1.47/containers/json"), "/containers/json");
-        assert_eq!(strip_version("/_ping"), "/_ping");
-        assert_eq!(strip_version("/volumes"), "/volumes");
+    fn splits_api_version() {
+        assert_eq!(split_version("/v1.47/containers/json"), (Some("1.47"), "/containers/json"));
+        assert_eq!(split_version("/_ping"), (None, "/_ping"));
+        assert_eq!(split_version("/volumes"), (None, "/volumes"));
+        assert_eq!(split_version("/v1.4x/_ping"), (None, "/v1.4x/_ping"));
+    }
+
+    #[test]
+    fn compares_versions_as_docker_does() {
+        assert!(newer_than("1.99", "1.47"));
+        assert!(newer_than("1.470", "1.47"));
+        assert!(newer_than("2", "1.47"));
+        assert!(newer_than("1.47.1", "1.47"));
+        assert!(newer_than("1.99999999999999999999", "1.47"));
+        assert!(!newer_than("1.47", "1.47"));
+        assert!(!newer_than("1.47.0", "1.47"));
+        assert!(!newer_than("1.5", "1.47"));
+        assert!(!newer_than("1..47", "1.47"));
+        assert!(!newer_than("", "1.47"));
     }
 
     #[test]
@@ -795,6 +854,66 @@ mod persistence_tests {
         ping(&mut w);
         assert!(!response_head(&mut client).contains("Connection:"));
         assert_eq!(next(&mut r, &mut w).unwrap().expect("the second request").path, "/version");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    fn exchange(request: &[u8], stream: bool) -> (io::Result<Option<Request>>, String) {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(request).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut r = BufReader::new(server.try_clone().unwrap());
+        let mut w = server;
+        let got = read_request(&mut r, &mut w, |_, _| stream);
+        drop(w);
+        drop(r);
+        let mut answered = String::new();
+        client.read_to_string(&mut answered).unwrap();
+        (got, answered)
+    }
+
+    const TOO_NEW: &str = "{\"message\":\"client version 1.99 is too new. Maximum supported API version is 1.47\"}";
+
+    #[test]
+    fn a_newer_version_than_the_maximum_is_refused_and_the_connection_kept() {
+        let (got, answered) = exchange(b"GET /v1.99/version HTTP/1.1\r\n\r\nGET /v1.47/version HTTP/1.1\r\n\r\n", false);
+        assert!(answered.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{answered}");
+        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert!(!answered.contains("Connection: close"), "{answered}");
+        assert_eq!(got.unwrap().expect("the next request").path, "/version");
+    }
+
+    #[test]
+    fn a_refused_request_body_is_consumed_before_the_next_request() {
+        let (got, answered) = exchange(b"POST /v1.99/containers/create HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}GET /_ping HTTP/1.1\r\n\r\n", false);
+        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert_eq!(got.unwrap().expect("the next request").path, "/_ping");
+    }
+
+    #[test]
+    fn a_refused_streamed_body_ends_the_connection() {
+        let (got, answered) = exchange(b"POST /v1.99/images/load HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcdGET /_ping HTTP/1.1\r\n\r\n", true);
+        assert!(answered.contains("\r\nConnection: close\r\n"), "{answered}");
+        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert!(got.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_major_version_above_the_maximum_is_refused() {
+        let (_, answered) = exchange(b"GET /v2/_ping HTTP/1.1\r\n\r\n", false);
+        assert!(answered.ends_with("{\"message\":\"client version 2 is too new. Maximum supported API version is 1.47\"}"), "{answered}");
+    }
+
+    #[test]
+    fn the_maximum_lower_versions_and_no_version_are_served() {
+        for path in ["/v1.47/_ping", "/v1.47.0/_ping", "/v1.24/_ping", "/v1.5/_ping", "/_ping"] {
+            let (got, answered) = exchange(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes(), false);
+            assert_eq!(got.unwrap().expect(path).path, "/_ping", "{path}");
+            assert!(answered.is_empty(), "{path}: {answered}");
+        }
     }
 }
 
