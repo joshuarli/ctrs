@@ -1321,8 +1321,9 @@ fn host_bound(stream: ctrs_vmm::VsockStream, framed: bool) -> io::Result<()> {
 /// Accepts `host.docker.internal` connections the guest makes over the VM's
 /// NAT network, on the Mac's address there. Each opens with the per-boot
 /// token; only the Mac's loopback is relayed, so services see 127.0.0.1 as
-/// they do over vsock. The listener lives as long as the VM: it is polled
-/// once a second and closes when `vm` is gone.
+/// they do over vsock. Until the agent is told of it, host-bound
+/// connections use vsock. The listener lives as long as the VM: it is
+/// polled once a second and closes when `vm` is gone.
 pub fn start_nat_host_bound(vm: std::sync::Weak<super::vmlink::VmLink>) {
     let _ = std::thread::Builder::new().name("ctrs-nat-host-bound".into()).spawn(move || {
         let deadline = Instant::now() + NAT_UPLINK_WAIT;
@@ -1351,23 +1352,105 @@ pub fn start_nat_host_bound(vm: std::sync::Weak<super::vmlink::VmLink>) {
             return;
         }
         let Ok(port) = listener.local_addr().map(|a| a.port()) else { return };
-        let timeout = libc::timeval { tv_sec: 1, tv_usec: 0 };
-        // SAFETY: setsockopt with a timeval of the stated size on a socket we own.
-        unsafe { libc::setsockopt(listener.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&timeout as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as libc::socklen_t) };
-        match vm.upgrade().map(|link| link.host_relay(gateway, port, token)) {
-            Some(Ok(())) => {}
-            _ => return,
-        }
-        crate::diag::info!("NAT host relay listening", addr = format!("{}:{port}", std::net::Ipv4Addr::from(gateway)));
+        let gone = || io::Error::new(io::ErrorKind::NotConnected, "the VM stopped");
+        let probe = || vm.upgrade().ok_or_else(gone).and_then(|link| probe_nat_relay(&link, gateway, port, &token));
+        let announce = || {
+            vm.upgrade().ok_or_else(gone)?.host_relay(gateway, port, token)?;
+            crate::diag::info!("NAT host relay listening", addr = format!("{}:{port}", std::net::Ipv4Addr::from(gateway)));
+            NAT_LEGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            Ok(())
+        };
+        serve_nat_relay(&listener, &token, probe, announce, || vm.strong_count() > 0);
         NAT_LEGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        while vm.strong_count() > 0 {
-            let Ok((conn, _)) = listener.accept() else { continue };
+    });
+}
+
+/// A connection the agent opens to the NAT relay at `addr:port` on the
+/// daemon's behalf, through the vsock relay a published port uses, carrying
+/// the token and `NAT_PROBE`. It arrives the way the agent's own
+/// connections to the relay would.
+fn probe_nat_relay(vm: &VmLink, addr: [u8; 4], port: u16, token: &[u8; 16]) -> io::Result<ctrs_vmm::VsockStream> {
+    let guest = open_relay(vm, addr, port)?;
+    let mut header = [0u8; 23];
+    header[..16].copy_from_slice(token);
+    header[16] = NAT_PROBE;
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    Ok(guest)
+}
+
+/// Serves the NAT relay while `alive`. The agent learns of it (`announce`)
+/// only once `probe`'s connection has arrived with the token; every
+/// connection after that is relayed.
+///
+/// A completed connect does not show that this process will receive the
+/// connection: the macOS Application Firewall completes the handshake for a
+/// program it has not yet allowed to accept incoming connections and holds
+/// the flow while it asks the user, and delivers it only if they allow it.
+fn serve_nat_relay<P>(listener: &TcpListener, token: &[u8; 16], probe: impl FnOnce() -> io::Result<P>, announce: impl FnOnce() -> io::Result<()>, alive: impl Fn() -> bool) {
+    if let Err(e) = listener.set_nonblocking(true) {
+        crate::diag::info!("NAT host relay unavailable; host-bound connections use vsock", error = e);
+        return;
+    }
+    let mut waiting = match probe() {
+        Ok(probe) => Some((probe, announce)),
+        Err(e) => {
+            crate::diag::info!("NAT host relay unavailable; host-bound connections use vsock", error = e);
+            return;
+        }
+    };
+    let probed_at = Instant::now();
+    let mut warned = false;
+    let token = *token;
+    while alive() {
+        if waiting.is_some() && !warned && probed_at.elapsed() >= NAT_PROBE_WAIT {
+            warned = true;
+            crate::diag::warn!("the VM's connections to ctrs over the NAT network do not arrive, so host.docker.internal goes over vsock (it still works); the macOS firewall holding incoming connections for this ctrs binary usually causes this");
+        }
+        let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: polling one descriptor we own.
+        if unsafe { libc::poll(&mut pfd, 1, 1000) } != 1 {
+            continue;
+        }
+        let Ok((mut conn, _)) = listener.accept() else { continue };
+        if conn.set_nonblocking(false).is_err() {
+            continue;
+        }
+        if waiting.is_none() {
             let _ = std::thread::Builder::new().name("ctrs-nat-host-bound-conn".into()).spawn(move || {
                 let _ = nat_host_bound(conn, &token);
             });
+            continue;
         }
-        NAT_LEGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    });
+        if !matches!(relay_header(&mut conn, &token), Ok((NAT_PROBE, _))) {
+            continue;
+        }
+        if let Some((_probe, announce)) = waiting.take()
+            && announce().is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// How long the probe may take before the daemon says host-bound
+/// connections stay on vsock.
+const NAT_PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// A NAT relay connection's opening: the token, compared in constant time,
+/// then the kind byte and the six bytes that follow it.
+fn relay_header(from_guest: &mut TcpStream, token: &[u8; 16]) -> io::Result<(u8, [u8; 6])> {
+    from_guest.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut header = [0u8; 23];
+    from_guest.read_exact(&mut header)?;
+    from_guest.set_read_timeout(None)?;
+    // Constant time, so a wrong guess learns nothing about the token.
+    if header[..16].iter().zip(token).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        crate::diag::warn!("refused a NAT host-bound connection without the boot token");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad token"));
+    }
+    let mut rest = [0u8; 6];
+    rest.copy_from_slice(&header[17..]);
+    Ok((header[16], rest))
 }
 
 const NAT_UPLINK_WAIT: Duration = Duration::from_secs(30);
@@ -1375,6 +1458,8 @@ const NAT_UPLINK_WAIT: Duration = Duration::from_secs(30);
 /// What a connection to the NAT relay is for, the byte after the token.
 const NAT_HOST_BOUND: u8 = 0;
 const NAT_PUBLISHED_LEG: u8 = 1;
+/// The daemon's own probe, relayed by the agent without being read there.
+const NAT_PROBE: u8 = 2;
 /// Idle published-port legs kept beyond the agent's few; extra ones close.
 const NAT_LEGS_MAX: usize = 16;
 static NAT_LEGS: Mutex<Vec<(u16, TcpStream)>> = Mutex::new(Vec::new());
@@ -1415,28 +1500,20 @@ pub fn relay_counts() -> serde_json::Value {
 }
 
 fn nat_host_bound(mut from_guest: TcpStream, token: &[u8; 16]) -> io::Result<()> {
-    from_guest.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut header = [0u8; 23];
-    from_guest.read_exact(&mut header)?;
-    from_guest.set_read_timeout(None)?;
-    // Constant time, so a wrong guess learns nothing about the token.
-    if header[..16].iter().zip(token).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
-        crate::diag::warn!("refused a NAT host-bound connection without the boot token");
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad token"));
-    }
-    if header[16] == NAT_PUBLISHED_LEG {
+    let (kind, target) = relay_header(&mut from_guest, token)?;
+    if kind == NAT_PUBLISHED_LEG {
         from_guest.set_nodelay(true)?;
         let mut legs = NAT_LEGS.lock().unwrap_or_else(|e| e.into_inner());
         if legs.len() < NAT_LEGS_MAX {
-            legs.push((u16::from_be_bytes([header[17], header[18]]), from_guest));
+            legs.push((u16::from_be_bytes([target[0], target[1]]), from_guest));
         }
         return Ok(());
     }
-    if header[16] != NAT_HOST_BOUND {
+    if kind != NAT_HOST_BOUND {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown NAT connection kind"));
     }
-    let ip = std::net::Ipv4Addr::new(header[17], header[18], header[19], header[20]);
-    let port = u16::from_be_bytes([header[21], header[22]]);
+    let ip = std::net::Ipv4Addr::new(target[0], target[1], target[2], target[3]);
+    let port = u16::from_be_bytes([target[4], target[5]]);
     if ip != std::net::Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not loopback"));
     }
@@ -1658,6 +1735,57 @@ mod tests {
         assert_eq!(send(&good, b"hello"), b"hello");
         assert_eq!(server.join().unwrap(), vec![false, false, true]);
     }
+    #[test]
+    fn the_nat_relay_is_announced_only_after_the_probe_reaches_it() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let token = [5u8; 16];
+        let header = |token: [u8; 16]| {
+            let mut h = token.to_vec();
+            h.push(super::NAT_PROBE);
+            h.extend_from_slice(&[0; 6]);
+            h
+        };
+        let serve = |probe_to: std::net::SocketAddr, relay: TcpListener| {
+            let (announced, rx) = mpsc::channel();
+            let alive = Arc::new(AtomicBool::new(true));
+            let running = alive.clone();
+            let served = std::thread::spawn(move || {
+                let probe = || -> std::io::Result<TcpStream> {
+                    let mut c = TcpStream::connect(probe_to)?;
+                    c.write_all(&header(token))?;
+                    Ok(c)
+                };
+                super::serve_nat_relay(&relay, &token, probe, || announced.send(()).map_err(std::io::Error::other), || running.load(Ordering::Relaxed));
+            });
+            (rx, alive, served)
+        };
+
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (announced, alive, served) = serve(addr, relay);
+        announced.recv_timeout(Duration::from_secs(5)).expect("announced once the probe arrived");
+        alive.store(false, Ordering::Relaxed);
+        served.join().unwrap();
+
+        // The Mac's firewall completes the handshake of a connection to a
+        // program it has not allowed yet and holds it: a listener nothing accepts.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (announced, alive, served) = serve(held.local_addr().unwrap(), relay);
+        TcpStream::connect(addr).unwrap().write_all(&header([6; 16])).unwrap();
+        assert!(announced.recv_timeout(Duration::from_millis(1500)).is_err(), "announced a relay the probe never reached");
+        TcpStream::connect(addr).unwrap().write_all(&header(token)).unwrap();
+        announced.recv_timeout(Duration::from_secs(5)).expect("announced once a held probe arrived");
+        alive.store(false, Ordering::Relaxed);
+        served.join().unwrap();
+        drop(held);
+    }
+
     #[test]
     fn published_legs_wait_in_the_pool_and_carry_one_client_each() {
         use std::io::{Read, Write};
