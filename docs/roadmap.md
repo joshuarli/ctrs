@@ -4,15 +4,19 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- active: native performance campaign; Linux evidence preservation is the next slice.
-- Last accepted source revision: `4cad4ed`. Integration was green at `b5ec34b` on Mac (smoke 21/21, e2e 509/0/0, watch recovery, inode bound and layer expansion); no later full integration result is recorded.
+- paused 2026-11-28; native performance campaign stopped after the W12/W13 diagnosis, before Linux evidence preservation. Resume prompt: "resume the roadmap". First command with a Linux host available: L1 below.
+- Last accepted source revision `c395d39`. Integration was green at `b5ec34b` on Mac (smoke 21/21, e2e 509/0/0, watch recovery, inode bound and layer expansion); no later full integration result is recorded.
 - All macOS performance gates remain open. W1 warm, W6, W7 and W8 were remeasured at `b5ec34b`; other cells retain their recorded binary identities.
-- Registry vsock `campaign/build-mirror-vsock-b5ec34b` is parked after no strict W6/W7 win; retry with a new causal hypothesis.
-- W12 full-bind transport is parked by the owner; retry only with a design addressing FUSE protocol, security and semantics or evidence of a cheaper lever.
-- W11 branches `campaign/w11-bind-completed-cycles`, `campaign/w11-required-cells-20261117` and `campaign/w11-admission-20261117` are unaccepted; review, native proof, durability admission and bounded growth precede 12-hour legs.
-- Full sync `campaign/np-full-sync` needs a durability decision and fresh resource confirmation. Refusal TTL candidates remain unpromoted; re-establish the baseline before retry.
-- The candidate checkout and 47 older linked worktrees were preserved without a complete retirement audit; compare source and consumers before retiring any.
-- Next: copy and verify Linux evidence before VM retirement, then qualify the integrated Linux runtime. Do not repeat finished Linux performance investigations.
+- `.work/` was deleted on 2026-11-28 (132 GiB). Unique scratch scripts and reports are on `archive/ctrs-scratch`; conclusions are in tracked docs. Rebuild order before the first gate:
+  1. `mkdir -p .work/tmp .work/native-perf/inputs && export TMPDIR="$PWD/.work/tmp"`
+  2. `python3 bench/native/fixtures/w12/prepare.py`
+  3. `python3 bench/native/fixtures/w8-v6/prepare.py`
+  4. Export/save the pinned worker from OrbStack as in `bench/native/fixtures/w11-v2/README.md` lines 11-17, then `python3 bench/native/fixtures/w11-v2/restore.py .work/tmp/w11-worker.tar`
+  5. `python3 bench/native/fixtures/w7/httpie/prepare_wheels.py`
+  6. `make test-bench`
+- Recoverable: rejected full-sync candidate `8a233fe` (Fsync to Full) — `git show archive/ctrs-scratch:patches/mac-w3v4-full-sync.patch | git apply`. Restore any archived scratch file with `git show archive/ctrs-scratch:<path> > <path>`.
+- Parked branches: `campaign/build-mirror-vsock-b5ec34b` (no strict W6/W7 win; retry with a new causal hypothesis), `diagnostic/vsock-rtt` (diagnostic only, not for main), W12 full-bind (needs a transport design), W11 `campaign/w11-bind-completed-cycles`, `campaign/w11-required-cells-20261117` and `campaign/w11-admission-20261117` (unaccepted; review, native proof, durability admission and bounded growth), `campaign/np-full-sync` (durability decision and fresh resources), refusal TTL candidates (re-establish the baseline first).
+- Next: copy and verify Linux evidence (L1), then qualify the integrated Linux runtime (L2). Do not repeat finished Linux performance investigations.
 
 ## Sequence
 
