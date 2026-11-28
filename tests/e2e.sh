@@ -504,7 +504,18 @@ t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 'http://[::1]:18180'
 t port-ipv6-only "[::1]:18183" bash -c "$D run -d --name pub6 -p '[::1]:18183:80' nginx:alpine >/dev/null; $D port pub6"
 t port-ipv6-only-curl "Welcome to nginx" bash -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:18183' && break; sleep 0.2; done"
 code port-ipv6-only-not-v4 7 curl -s -m 2 http://127.0.0.1:18183
-$D rm -f pub pub2 puball pub6 >/dev/null
+# Another program's listener on the other form of the address: macOS binds
+# a wildcard and an address side by side, and connections would split.
+SHARED_BY="port is already allocated"
+if $MAC_VM; then SHARED_BY="port is already allocated (in use by "; fi
+stand_in() { python3 "$(dirname "${BASH_SOURCE[0]}")/lib/stand_in_listener.py" "$@" & STAND_IN=$!; sleep 0.5; }
+stand_in 0.0.0.0 18185
+t port-shared-with-wildcard "$SHARED_BY" $D run -d --name pubshared -p 127.0.0.1:18185:80 nginx:alpine
+kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
+stand_in 127.0.0.1 18186
+t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p 18186:80 nginx:alpine
+kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
+$D rm -f pub pub2 puball pub6 pubshared pubshared2 >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
 
 section "host.docker.internal"

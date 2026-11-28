@@ -280,10 +280,20 @@ fn relays_too(ip: &str) -> bool {
     !kernel_forwards(ip) || kernel_host_ip(ip) == Some([0; 4])
 }
 
+/// A listening socket bound to `addr`, as [`bound_socket`] binds it.
+fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
+    let sock = bound_socket(addr, udp)?;
+    // SAFETY: listen on a bound stream socket we own.
+    if !udp && unsafe { libc::listen(sock.as_raw_fd(), 1024) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
 /// A socket bound to `addr`; an IPv6 one with IPV6_V6ONLY, so `[::]:port`
 /// sits beside `0.0.0.0:port` (as Docker binds both) instead of clashing
 /// with it, and serves IPv6 alone.
-fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
+fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
     let (family, ty) = (if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET }, if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM });
     // SAFETY: plain socket creation; owned at once.
     let fd = unsafe { libc::socket(family, ty, 0) };
@@ -309,11 +319,67 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
     if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: listen on a bound stream socket we own.
-    if !udp && unsafe { libc::listen(sock.as_raw_fd(), 1024) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
     Ok(sock)
+}
+
+/// Whether another socket holds `addr`'s TCP port in the other form: the
+/// wildcard when `addr` is an address, an address of this Mac when `addr`
+/// is the wildcard. With SO_REUSEADDR, which TCP listeners keep so that a
+/// port in TIME_WAIT can be bound again, macOS binds either form beside the
+/// other, and connections then split between them by the address they were
+/// made to. A probe bound with SO_REUSEADDR meets only a socket bound to
+/// exactly its own address, never a connection. Linux refuses both binds
+/// itself.
+fn shares_port(addr: SocketAddr) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let other_form = if addr.ip().is_unspecified() {
+        local_addrs(addr.is_ipv6())
+    } else {
+        vec![SocketAddr::new(if addr.is_ipv6() { IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED) } else { IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED) }, 0)]
+    };
+    other_form.into_iter().any(|mut other| {
+        other.set_port(addr.port());
+        matches!(bound_socket(other, false), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+    })
+}
+
+/// This machine's addresses of one family, each with port 0.
+fn local_addrs(ipv6: bool) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; entries are read only while it lives.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return out;
+    }
+    let mut p = list;
+    while !p.is_null() {
+        // SAFETY: `p` is an entry of the list getifaddrs returned.
+        let ifa = unsafe { &*p };
+        // SAFETY: a non-null ifa_addr points at a sockaddr whose family says how long it is.
+        let family = (!ifa.ifa_addr.is_null()).then(|| i32::from(unsafe { (*ifa.ifa_addr).sa_family }));
+        let addr = match family {
+            Some(libc::AF_INET) if !ipv6 => {
+                // SAFETY: an AF_INET address is a sockaddr_in.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                Some(SocketAddr::from((sin.sin_addr.s_addr.to_ne_bytes(), 0)))
+            }
+            Some(libc::AF_INET6) if ipv6 => {
+                // SAFETY: an AF_INET6 address is a sockaddr_in6.
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                Some(SocketAddr::V6(std::net::SocketAddrV6::new(sin6.sin6_addr.s6_addr.into(), 0, 0, sin6.sin6_scope_id)))
+            }
+            _ => None,
+        };
+        if let Some(a) = addr.filter(|a| !out.contains(a)) {
+            out.push(a);
+        }
+        p = ifa.ifa_next;
+    }
+    // SAFETY: the list getifaddrs returned, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    out
 }
 
 fn sockaddr_of(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
@@ -395,9 +461,13 @@ fn holder_in(lsof: &str) -> Option<String> {
     lsof.lines().filter_map(|l| l.strip_prefix('c')).map(str::trim).find(|c| !c.is_empty() && !c.to_ascii_lowercase().starts_with("ctrs")).map(str::to_owned)
 }
 
-/// Binds every port first (so a clash fails the start cleanly), then starts
-/// one accept thread per listener.
-pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]) -> io::Result<Forwards> {
+/// Sockets bound for bindings: (binding, host address, host port, socket).
+type BoundSockets<S> = Vec<(Binding, String, u16, S)>;
+
+/// Binds every address of every binding, or none: the first clash fails
+/// in Docker's words, naming the program that has the port when it is not
+/// ctrs.
+fn bind_all(bindings: &[Binding]) -> io::Result<(BoundSockets<TcpListener>, BoundSockets<UdpSocket>)> {
     let mut listeners = Vec::with_capacity(bindings.len());
     let mut udp = Vec::new();
     for b in bindings {
@@ -416,7 +486,11 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
                     e
                 }
             };
-            let bound = bind_socket(addr, b.proto == "udp");
+            let bound = if b.proto != "udp" && port != 0 && shares_port(addr) {
+                Err(io::Error::from(io::ErrorKind::AddrInUse))
+            } else {
+                bind_socket(addr, b.proto == "udp")
+            };
             let sock = match bound {
                 Ok(s) => s,
                 Err(e) if required => return Err(taken(e)),
@@ -440,6 +514,13 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
             listeners.push((b.clone(), ip, port, l));
         }
     }
+    Ok((listeners, udp))
+}
+
+/// Binds every port first (so a clash fails the start cleanly), then starts
+/// one accept thread per listener.
+pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]) -> io::Result<Forwards> {
+    let (mut listeners, mut udp) = bind_all(bindings)?;
     let mut fw = Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, bound: Vec::new() };
     // On a Linux host the daemon shares the kernel with the containers, so
     // the kernel can rewrite the packets (nftables DNAT) instead of two
@@ -1659,6 +1740,74 @@ mod tests {
         assert_eq!(holder_in("p10\ncctrs\nf7\n"), None);
         assert_eq!(holder_in("p10\ncCtrs Dev\n"), None);
         assert_eq!(holder_in(""), None);
+    }
+
+    fn tcp(host_ip: &str, host_port: u16) -> super::Binding {
+        super::Binding { container_port: 80, proto: "tcp".into(), host_ip: host_ip.into(), host_port }
+    }
+
+    /// A stand-in for another program's listener, on a port no socket has
+    /// in any form. std's bind sets SO_REUSEADDR, under which macOS may
+    /// hand out a port another test's socket holds on another address.
+    fn stand_in(ip: &str) -> std::net::TcpListener {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let addr: std::net::SocketAddr = super::host_addr(ip, 0).unwrap();
+        let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+        // SAFETY: plain socket creation; owned at once.
+        let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is fresh and ours.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (storage, len) = super::sockaddr_of(addr);
+        // SAFETY: the sockaddr storage is filled for `addr`'s family and sized to match.
+        let bound = unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) };
+        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: listen on a bound stream socket we own.
+        assert_eq!(unsafe { libc::listen(sock.as_raw_fd(), 8) }, 0, "{}", std::io::Error::last_os_error());
+        std::net::TcpListener::from(sock)
+    }
+
+    fn refusal(bindings: &[super::Binding]) -> String {
+        match super::bind_all(bindings) {
+            Ok(_) => panic!("{bindings:?} bound beside another listener of the port"),
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+                e.to_string()
+            }
+        }
+    }
+
+    /// macOS binds an address beside a wildcard listener of the same port,
+    /// and the wildcard beside an address's, and connections then split by
+    /// address; Linux refuses both itself. The probe meets listeners only:
+    /// a port whose last connection is in TIME_WAIT, as after a container
+    /// restarts, binds again in either form. One test, so that no other of
+    /// these takes the port between its steps.
+    #[test]
+    fn a_port_held_in_the_other_address_form_is_refused() {
+        use std::io::Read;
+        let wildcard = stand_in("0.0.0.0");
+        let p = wildcard.local_addr().unwrap().port();
+        assert_eq!(refusal(&[tcp("127.0.0.1", p)]), format!("Bind for 127.0.0.1:{p} failed: port is already allocated"));
+        drop(wildcard);
+        let loopback = stand_in("127.0.0.1");
+        let p = loopback.local_addr().unwrap().port();
+        assert_eq!(refusal(&[tcp("", p)]), format!("Bind for 0.0.0.0:{p} failed: port is already allocated"));
+        assert_eq!(refusal(&[tcp("0.0.0.0", p)]), format!("Bind for 0.0.0.0:{p} failed: port is already allocated"));
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let (served, _) = loopback.accept().unwrap();
+        drop(served);
+        let _ = client.read(&mut [0u8; 1]);
+        drop(client);
+        drop(loopback);
+        let (wildcard_bound, _) = super::bind_all(&[tcp("", p)]).expect("the wildcard beside a connection in TIME_WAIT");
+        drop(wildcard_bound);
+        super::bind_all(&[tcp("127.0.0.1", p)]).expect("the address beside a connection in TIME_WAIT");
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            let loopback6 = stand_in("::1");
+            let p = loopback6.local_addr().unwrap().port();
+            assert_eq!(refusal(&[tcp("::", p)]), format!("Bind for [::]:{p} failed: port is already allocated"));
+        }
     }
 
     #[test]
