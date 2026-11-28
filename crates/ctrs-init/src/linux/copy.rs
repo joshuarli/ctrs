@@ -170,15 +170,14 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
             let path = entry.path()?.into_owned();
             let xattrs = super::layers::pax_xattrs(&mut entry)?;
             let target = checked_join(dest, &path)?;
-            if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0 {
-                if let Ok(m) = fs::symlink_metadata(&target)
-                    && m.is_dir() != entry.header().entry_type().is_dir()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("cannot overwrite {} {} with {}", if m.is_dir() { "directory" } else { "non-directory" }, target.display(), if m.is_dir() { "non-directory" } else { "directory" }),
-                    ));
-                }
+            if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0
+                && let Ok(m) = fs::symlink_metadata(&target)
+                && m.is_dir() != entry.header().entry_type().is_dir()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("cannot overwrite {} {} with {}", if m.is_dir() { "directory" } else { "non-directory" }, target.display(), if m.is_dir() { "non-directory" } else { "directory" }),
+                ));
             }
             // unpack_in refuses entries whose paths escape the destination;
             // refuse them loudly too, rather than record a short copy.

@@ -202,15 +202,15 @@ pub fn profile_lines(json: &str, caps: &[String]) -> Result<Option<Vec<String>>,
             names.push(call.name.clone());
         }
         let (inc, exc) = (call.includes.as_ref(), call.excludes.as_ref());
-        if let Some(e) = exc {
-            if e.arches.iter().any(|a| a == arch) || e.caps.iter().any(has) {
-                continue 'calls;
-            }
+        if let Some(e) = exc
+            && (e.arches.iter().any(|a| a == arch) || e.caps.iter().any(has))
+        {
+            continue 'calls;
         }
-        if let Some(i) = inc {
-            if (!i.arches.is_empty() && !i.arches.iter().any(|a| a == arch)) || !i.caps.iter().all(has) {
-                continue 'calls;
-            }
+        if let Some(i) = inc
+            && ((!i.arches.is_empty() && !i.arches.iter().any(|a| a == arch)) || !i.caps.iter().all(has))
+        {
+            continue 'calls;
         }
         names.retain(|n| !n.is_empty());
         if names.is_empty() {

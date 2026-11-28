@@ -48,6 +48,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// [`Limits`], which a 9 agent reads short and would drop from `Update`.
 pub const PROTOCOL: u16 = 10;
 
+// A view decoded from one frame and used in place, never stored: boxing
+// the big variants would cost an allocation per frame.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     /// Guest → host, sent once on connect.
