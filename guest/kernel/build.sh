@@ -18,9 +18,16 @@ apt-get update -qq && apt-get install -y -qq build-essential flex bison bc libss
 cd /build
 [ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz" | tar xJ; }
 cd "linux-$KVER"
-# ctrs's kernel patches. Reverse-apply first so re-runs on a cached tree stay clean.
+# ctrs's kernel patches. On a cached tree, reverse them newest first (later
+# patches change files earlier ones create), then apply them all in order.
+set --
 for p in /src/patches/*.patch; do
+  set -- "$p" "$@"
+done
+for p in "$@"; do
   patch -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1 && patch -p1 -R -s < "$p"
+done
+for p in /src/patches/*.patch; do
   patch -p1 -s < "$p"
 done
 config=/src/ctrs.config
