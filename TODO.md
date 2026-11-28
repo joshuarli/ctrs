@@ -1,5 +1,14 @@
 Prefix: CTRS
-Next: 24
+Next: 33
+### CTRS-24 · P1 · Image prune ignores label and until filters and deletes every unused image
+
+- **Area:** daemon · images
+- **Where:** crates/ctrs/src/daemon/ops.rs image_prune; docs/compatibility.md; tests/ecosystem/testcontainers.py
+- **Problem:** POST /images/prune with a filter for a nonexistent label removed 13 images on ctrs and none on Docker 29.5.2. Testcontainers Ryuk cleanup deleted alpine, redis and postgres, and the managed builder image was untagged. Data loss on a routine client path.
+- **Recommendation:** Apply the label, label! and until filters exactly as Docker does before removing anything, with a differential test that a non-matching filter removes nothing.
+- **Fix with:** reference-parity
+- **Effort:** S
+
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
 - **Area:** bench
@@ -17,6 +26,33 @@ Next: 24
 - **Recommendation:** On macOS, before binding, probe the other form of the address (wildcard vs loopback/specific) and refuse with the holder named, as for an exact clash; add a test with a stand-in listener.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-25 · P2 · Archive upload rejects absolute member names with noOverwriteDirNonDir
+
+- **Area:** ctrs-init · copy
+- **Where:** crates/ctrs-init/src/linux/copy.rs checked_join and set_pax_xattr
+- **Problem:** PUT /containers/{id}/archive?noOverwriteDirNonDir=true with an absolute member such as /run/secrets/envtoken returns 400 "escapes the destination" on ctrs and 200 on Docker, so Compose environment secrets and content configs fail.
+- **Recommendation:** Strip the leading slash as tar unpack_in does before the escape check, and apply PAX xattrs to the same joined path; cover it with the compose.py secrets and configs cases.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-26 · P2 · VolumesFrom is never applied
+
+- **Area:** daemon · create
+- **Where:** crates/ctrs/src/daemon/api.rs mounts
+- **Problem:** HostConfig.VolumesFrom is ignored, so the container starts without the source container mounts; Compose volumes_from fails with cannot open /shared/marker.
+- **Recommendation:** Resolve VolumesFrom (with :ro/:rw) to the source container mounts at create, as Docker does, with the compose.py volumes-from-mounts case.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-28 · P2 · Published ports are refused on the bridge gateway from containers
+
+- **Area:** daemon · ports / guest firewall
+- **Where:** crates/ctrs/src/daemon/ports.rs; guest firewall
+- **Problem:** From a container, 172.17.0.1:<published port> is refused while host.docker.internal answers; Docker answers on the gateway. Testcontainers cannot reach Ryuk without an override.
+- **Recommendation:** Accept published ports on the bridge gateway address as Docker does, with the testcontainers.py default-host case.
+- **Fix with:** reference-parity
+- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -80,4 +116,49 @@ Next: 24
 - **Recommendation:** Derive them from the engine's own state directory and add a test running two engines with distinct roots.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-27 · P3 · Containers have no /.dockerenv
+
+- **Area:** ctrs-init · rootfs
+- **Where:** crates/ctrs-init rootfs setup
+- **Problem:** Docker creates an empty /.dockerenv in every container; ctrs does not, so Testcontainers and other tools conclude they are not in a container.
+- **Recommendation:** Create an empty /.dockerenv in each container rootfs, with a test.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-29 · P3 · Connection: close and HTTP/1.0 are not honored
+
+- **Area:** daemon · http
+- **Where:** crates/ctrs/src/daemon/api.rs serve_requests; http.rs
+- **Problem:** After a response to a Connection: close or HTTP/1.0 request the connection stays open for 3 s; Docker closes it.
+- **Recommendation:** Close after the response when the request asks for it; conformance/http/connection-close.py checks it.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-30 · P3 · Requests for a newer API version are served
+
+- **Area:** daemon · http
+- **Where:** crates/ctrs/src/daemon/http.rs
+- **Problem:** GET /v1.99/version returns 200 served as 1.47; Docker returns 400 client version too new.
+- **Recommendation:** Reject versions above the maximum with Docker's 400 message, keeping lower versions negotiable, with a test.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-31 · P3 · docker images --filter label= never matches
+
+- **Area:** daemon · images
+- **Where:** crates/ctrs/src/daemon/api.rs images
+- **Problem:** Label filters match against a null label set, so an image built with the label is not listed.
+- **Recommendation:** Match image config labels, with a differential test.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-32 · P3 · Network driver options are ignored
+
+- **Area:** daemon · network
+- **Where:** crates/ctrs/src/daemon/network.rs; crates/ctrs-init/src/linux/net.rs
+- **Problem:** docker network create -o com.docker.network.driver.mtu=1400 gives MTU 1500 on ctrs and 1400 on Docker; other bridge driver options are likewise unapplied.
+- **Recommendation:** Apply the bridge driver options Docker documents or refuse unknown ones, with a differential test.
+- **Fix with:** reference-parity
+- **Effort:** M
 
