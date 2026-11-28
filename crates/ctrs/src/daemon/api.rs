@@ -2869,7 +2869,7 @@ fn exec_inspect(e: &super::engine::Exec) -> Value {
 
 fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
     use super::logfile::{Record, parse_tail, parse_time};
-    let (want_out, want_err, stamps) = (req.flag("stdout"), req.flag("stderr"), req.flag("timestamps"));
+    let (want_out, want_err, stamps, details) = (req.flag("stdout"), req.flag("stderr"), req.flag("timestamps"), req.flag("details"));
     if !want_out && !want_err {
         error(w, Error::BadRequest("Bad parameters: you must choose at least one stream".into()))?;
         return Ok(Next::KeepAlive);
@@ -2892,6 +2892,7 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
         }
     };
     let tty = logs.tty;
+    let attrs = if details && !logs.details.is_empty() { format!("{} ", logs.details) } else { String::new() };
     let content_type = if tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" };
     http::begin_stream(w, 200, content_type)?;
     // Frames are gathered into chunks of up to 32 KiB: one write per line
@@ -2906,10 +2907,13 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
         if !wanted || since.is_some_and(|s| r.time < s) {
             return Ok(());
         }
-        let data = if stamps {
+        let data = if stamps || !attrs.is_empty() {
             line.clear();
-            line.extend_from_slice(time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(r.time)).as_bytes());
-            line.push(b' ');
+            if stamps {
+                line.extend_from_slice(time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(r.time)).as_bytes());
+                line.push(b' ');
+            }
+            line.extend_from_slice(attrs.as_bytes());
             line.extend_from_slice(&r.data);
             &line[..]
         } else {

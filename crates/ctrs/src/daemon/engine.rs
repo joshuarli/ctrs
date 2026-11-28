@@ -560,6 +560,32 @@ impl Container {
     pub fn short_id(&self) -> &str {
         &self.id[..12]
     }
+
+    /// What its log driver knows of it.
+    pub fn log_context(&self) -> super::logfile::LogContext {
+        super::logfile::LogContext {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            image: self.spec.image.clone(),
+            image_id: self.spec.image_id.clone(),
+            command: self.argv(),
+            created: super::time::rfc3339(self.created),
+            labels: self.spec.labels.clone(),
+            env: self.spec.env.clone(),
+            daemon_host: host_name(),
+        }
+    }
+}
+
+/// This machine's name, as the log drivers give it.
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into the buffer.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -595,6 +621,8 @@ pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
     pub live: Option<Receiver<super::logfile::Record>>,
+    /// What `--details` puts before each line (`labels`, `env`, `tag`).
+    pub details: String,
 }
 
 fn lock_log(l: &Mutex<super::logfile::Log>) -> MutexGuard<'_, super::logfile::Log> {
@@ -2045,6 +2073,20 @@ impl Engine {
             if st.containers.get(&id).is_some_and(|c| c.status == Status::Running)
                 && let Some(watcher) = self.fs_events.get() { watcher.add(&id, roots); }
         }
+        // A remote log driver connects now, so an unreachable destination
+        // fails the start, as on Docker.
+        let log = self.lock().containers.get(&id).map(|c| (c.log.clone(), c.log_context()));
+        let connected = match &log {
+            Some((log, ctx)) => lock_log(log).connect(&spec.log_config, ctx),
+            None => Ok(()),
+        };
+        if let Err(e) = connected {
+            let e = Error::Io(io::Error::other(format!("failed to create task for container: failed to initialize logging driver: {e}")));
+            #[cfg(target_os = "macos")]
+            if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
+            self.fail_start(&id, &spec, &e);
+            return Err(e);
+        }
         match vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
                 if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
@@ -2431,6 +2473,7 @@ impl Engine {
             return Ok(None);
         }
         let (tty, running) = (c.spec.tty, c.status != Status::Exited);
+        let details = c.spec.log_config.attrs(&c.log_context());
         // Under the engine's lock, so an exit can't end followers between
         // the status check and joining them.
         let log = c.log.clone();
@@ -2443,7 +2486,7 @@ impl Engine {
             (None, None)
         };
         let past = log.snapshot(tx);
-        Ok(Some(Logs { tty, past, live }))
+        Ok(Some(Logs { tty, past, live, details }))
     }
 
     /// Where a container's log is, for inspect's `LogPath`.

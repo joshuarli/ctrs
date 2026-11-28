@@ -24,6 +24,12 @@
 //! as it exits, unread. Writing them cost 5–7% of output throughput on
 //! Windows (a 200 MB `docker run` wrote 200 MB to the distro's disk), for
 //! nothing. `docker logs` on it while it runs still works, from memory.
+//!
+//! With `--log-driver syslog`, `gelf` or `fluentd` the output also goes to
+//! that destination (see [`remote`]); the local copy stays, as Docker's
+//! dual logging keeps one, unless `cache-disabled=true`.
+
+mod remote;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -73,11 +79,106 @@ impl Default for LogConfig {
     }
 }
 
+/// What the log drivers know of a container, as Docker's `logger.Info`.
+#[derive(Debug, Clone)]
+pub struct LogContext {
+    pub id: String,
+    /// Without the leading `/`.
+    pub name: String,
+    pub image: String,
+    pub image_id: String,
+    pub command: Vec<String>,
+    /// RFC 3339 with nanoseconds, UTC.
+    pub created: String,
+    pub labels: serde_json::Value,
+    pub env: Vec<String>,
+    /// This daemon's host's name.
+    pub daemon_host: String,
+}
+
+/// The drivers Docker has that ctrs does not; asking for one fails at
+/// create rather than logging nowhere.
+const UNSUPPORTED: [&str; 6] = ["journald", "awslogs", "splunk", "gcplogs", "logentries", "etwlogs"];
+/// Options every driver takes.
+const COMMON: [&str; 2] = ["mode", "max-buffer-size"];
+/// The local copy's options for a remote driver.
+const CACHE: [&str; 4] = ["cache-disabled", "cache-max-size", "cache-max-file", "cache-compress"];
+/// What `labels`, `env` and `tag` add to every record (and `--details`).
+const ATTRS: [&str; 5] = ["labels", "labels-regex", "env", "env-regex", "tag"];
+
+/// Go's `strconv.ParseBool`.
+fn parse_bool(v: &str) -> Option<bool> {
+    match v {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// `syslog-facility` by name or number; `daemon` when none is given.
+fn syslog_facility(v: &str) -> Result<u8, String> {
+    const NAMES: [&str; 24] = [
+        "kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "", "", "", "", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7",
+    ];
+    if v.is_empty() {
+        return Ok(3);
+    }
+    if let Ok(n) = v.parse::<u8>()
+        && n < 24
+    {
+        return Ok(n);
+    }
+    NAMES.iter().position(|n| !n.is_empty() && *n == v).map(|i| i as u8).ok_or_else(|| "invalid syslog facility".to_owned())
+}
+
+/// A `tag` template: `{{.ID}}` (Docker's default), `{{.FullID}}`,
+/// `{{.Name}}`, `{{.ImageID}}`, `{{.ImageFullID}}`, `{{.ImageName}}` and
+/// `{{.DaemonName}}`, with any text around them.
+pub fn render_tag(template: &str, ctx: &LogContext) -> Result<String, String> {
+    let template = if template.is_empty() { "{{.ID}}" } else { template };
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let end = rest[start..].find("}}").ok_or_else(|| format!("template: tag: unclosed action in {template:?}"))? + start;
+        let image_hex = ctx.image_id.strip_prefix("sha256:").unwrap_or(&ctx.image_id);
+        out.push_str(match rest[start + 2..end].trim() {
+            ".ID" => &ctx.id[..ctx.id.len().min(12)],
+            ".FullID" => &ctx.id,
+            ".Name" => &ctx.name,
+            ".ImageID" => &image_hex[..image_hex.len().min(12)],
+            ".ImageFullID" => &ctx.image_id,
+            ".ImageName" => &ctx.image,
+            ".DaemonName" => "docker",
+            other => return Err(format!("template: tag: ctrs's log tags have no {other:?}")),
+        });
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The container labels named by `labels` and environment variables named
+/// by `env` that it has, sorted, as Docker adds them to each record.
+fn extras(config: &LogConfig, ctx: &LogContext) -> Vec<(String, String)> {
+    let mut out = BTreeMap::new();
+    let listed = |k: &str| config.config.get(k).map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).collect::<Vec<_>>()).unwrap_or_default();
+    for key in listed("labels") {
+        if let Some(v) = ctx.labels.get(key).and_then(serde_json::Value::as_str) {
+            out.insert(key.to_owned(), v.to_owned());
+        }
+    }
+    for key in listed("env") {
+        if let Some(v) = ctx.env.iter().find_map(|e| e.strip_prefix(key).and_then(|r| r.strip_prefix('='))) {
+            out.insert(key.to_owned(), v.to_owned());
+        }
+    }
+    out.into_iter().collect()
+}
+
 impl LogConfig {
-    /// From a create body's `HostConfig.LogConfig`. Every driver but `none`
-    /// is kept as `json-file` would keep it (Docker's "dual logging" does
-    /// the same for drivers it cannot read back); the type is still what
-    /// inspect shows.
+    /// From a create body's `HostConfig.LogConfig`, checked as Docker
+    /// checks it: the driver, then each option for that driver.
     pub fn from_host(v: &serde_json::Value) -> Result<LogConfig, String> {
         let kind = match v["Type"].as_str() {
             Some("") | None => "json-file".to_owned(),
@@ -94,18 +195,127 @@ impl LogConfig {
             }
         }
         let c = LogConfig { kind, config };
-        c.limits()?;
+        c.check()?;
         Ok(c)
     }
 
-    /// Whether `docker logs` can read it back: not with `none`.
-    pub fn readable(&self) -> bool {
-        self.kind != "none"
+    fn check(&self) -> Result<(), String> {
+        let opt = |k: &str| self.config.get(k).map(String::as_str).unwrap_or("");
+        let driver = self.kind.as_str();
+        if driver == "none" {
+            return Ok(());
+        }
+        let mode = opt("mode");
+        if !matches!(mode, "" | "blocking" | "non-blocking") {
+            return Err(format!("logger: logging mode not supported: {mode}"));
+        }
+        if let Some(size) = self.config.get("max-buffer-size") {
+            if mode != "non-blocking" {
+                return Err("logger: max-buffer-size option is only supported with 'mode=non-blocking'".into());
+            }
+            parse_size(size).ok_or_else(|| format!("error parsing option max-buffer-size: invalid size: '{size}'"))?;
+        }
+        if UNSUPPORTED.contains(&driver) {
+            return Err(format!("logger: the {driver} log driver is not supported by ctrs"));
+        }
+        let (own, unknown): (&[&str], String) = match driver {
+            "json-file" => (&["max-file", "max-size", "compress"], "for json-file log driver".into()),
+            "local" => (&["max-file", "max-size", "compress"], "for log driver local".into()),
+            "syslog" => (&["syslog-address", "syslog-facility", "syslog-format", "syslog-tls-ca-cert", "syslog-tls-cert", "syslog-tls-key", "syslog-tls-skip-verify"], "for syslog log driver".into()),
+            "gelf" => (&["gelf-address", "gelf-compression-level", "gelf-compression-type", "gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay"], "for gelf log driver".into()),
+            "fluentd" => (
+                &[
+                    "fluentd-address",
+                    "fluentd-buffer-limit",
+                    "fluentd-retry-wait",
+                    "fluentd-max-retries",
+                    "fluentd-async",
+                    "fluentd-async-connect",
+                    "fluentd-async-reconnect-interval",
+                    "fluentd-sub-second-precision",
+                    "fluentd-request-ack",
+                    "fluentd-write-timeout",
+                ],
+                "for fluentd log driver".into(),
+            ),
+            other => return Err(format!("error looking up logging plugin {other}: plugin \"{other}\" not found")),
+        };
+        let remote = self.remote();
+        for key in self.config.keys() {
+            let known = own.contains(&key.as_str())
+                || COMMON.contains(&key.as_str())
+                || (driver != "local" && ATTRS.contains(&key.as_str()))
+                || (remote && CACHE.contains(&key.as_str()));
+            if !known {
+                return Err(format!("unknown log opt '{key}' {unknown}"));
+            }
+        }
+        for key in ["labels-regex", "env-regex"] {
+            if self.config.contains_key(key) {
+                return Err(format!("the {key} log option is not supported by ctrs"));
+            }
+        }
+        for key in ["compress", "cache-disabled", "cache-compress", "fluentd-async", "fluentd-async-connect", "fluentd-sub-second-precision", "fluentd-request-ack", "syslog-tls-skip-verify"] {
+            if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
+                && parse_bool(v).is_none()
+            {
+                return Err(format!("invalid value for {key}: {v}"));
+            }
+        }
+        if parse_bool(opt("fluentd-request-ack")) == Some(true) {
+            return Err("fluentd-request-ack is not supported by ctrs: it sends without waiting for acknowledgements".into());
+        }
+        match driver {
+            "syslog" => {
+                remote::syslog_address(opt("syslog-address"))?;
+                syslog_facility(opt("syslog-facility"))?;
+                if !matches!(opt("syslog-format"), "" | "rfc3164" | "rfc5424" | "rfc5424micro") {
+                    return Err("Invalid syslog format".into());
+                }
+            }
+            "gelf" => {
+                remote::gelf_address(opt("gelf-address"))?;
+                if !matches!(opt("gelf-compression-type"), "" | "gzip" | "zlib" | "none") {
+                    return Err(format!("Unknown gelf compression type: {}", opt("gelf-compression-type")));
+                }
+            }
+            "fluentd" => {
+                remote::fluentd_address(opt("fluentd-address"))?;
+            }
+            _ => {}
+        }
+        self.limits()?;
+        Ok(())
     }
 
-    /// (max-size in bytes, max-file), from the options or the defaults.
+    /// Whether records also go to a destination of the driver's.
+    pub fn remote(&self) -> bool {
+        matches!(self.kind.as_str(), "syslog" | "gelf" | "fluentd")
+    }
+
+    /// Whether `docker logs` can read it back: not with `none`, nor a remote
+    /// driver told to keep no local copy.
+    pub fn readable(&self) -> bool {
+        self.kind != "none" && !(self.remote() && self.config.get("cache-disabled").and_then(|v| parse_bool(v)) == Some(true))
+    }
+
+    /// What `docker logs --details` puts before each line: the `labels` and
+    /// `env` values the container has and the `tag`, as `k=v,…` sorted.
+    pub fn attrs(&self, ctx: &LogContext) -> String {
+        let mut attrs: BTreeMap<String, String> = extras(self, ctx).into_iter().collect();
+        if let Some(tag) = self.config.get("tag").filter(|t| !t.is_empty())
+            && let Ok(t) = render_tag(tag, ctx)
+        {
+            attrs.insert("tag".into(), t);
+        }
+        attrs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+    }
+
+    /// (max-size in bytes, max-file) of the local copy, from the options or
+    /// the defaults; a remote driver's local copy takes its `cache-` ones.
     pub fn limits(&self) -> Result<(u64, u32), String> {
-        let size = match self.config.get("max-size").map(String::as_str) {
+        let (size_key, file_key) = if self.remote() { ("cache-max-size", "cache-max-file") } else { ("max-size", "max-file") };
+        let size = match self.config.get(size_key).map(String::as_str) {
             None | Some("") | Some("-1") => DEFAULT_MAX_SIZE,
             Some(s) => {
                 let n = parse_size(s).ok_or_else(|| format!("invalid size: '{s}'"))?;
@@ -115,7 +325,7 @@ impl LogConfig {
                 n
             }
         };
-        let files = match self.config.get("max-file").map(String::as_str) {
+        let files = match self.config.get(file_key).map(String::as_str) {
             None | Some("") => DEFAULT_MAX_FILE,
             Some(s) => {
                 let n: i64 = s.parse().map_err(|_| format!("strconv.Atoi: parsing \"{s}\": invalid syntax"))?;
@@ -207,6 +417,8 @@ pub struct Log {
     followers: Vec<Sender<Record>>,
     /// Kept in memory, not on disk (see `keep_in_memory`).
     ring: Option<Ring>,
+    /// A remote driver's destination while the container runs.
+    remote: Option<remote::Sink>,
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -251,7 +463,18 @@ impl Log {
             flushed: Instant::now(),
             followers: Vec::new(),
             ring: None,
+            remote: None,
         }
+    }
+
+    /// Opens a remote driver's destination as the container starts: an
+    /// error is why it cannot. Nothing for local drivers.
+    pub fn connect(&mut self, config: &LogConfig, ctx: &LogContext) -> Result<(), String> {
+        self.remote = None;
+        if config.remote() {
+            self.remote = Some(remote::Sink::open(config, ctx)?);
+        }
+        Ok(())
     }
 
     /// Keeps output in memory from now on rather than on disk: for a `--rm`
@@ -274,6 +497,9 @@ impl Log {
             return;
         }
         for line in split(data) {
+            if let Some(r) = &self.remote {
+                r.send(Record { stream, time, data: line.to_vec() });
+            }
             if !self.followers.is_empty() {
                 let rec = Record { stream, time, data: line.to_vec() };
                 self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
@@ -321,15 +547,17 @@ impl Log {
         self.buf.clear();
     }
 
-    /// Ends every `docker logs -f`: the container stopped.
+    /// Ends every `docker logs -f` and closes a remote destination: the container stopped.
     pub fn end_follow(&mut self) {
         self.followers.clear();
+        self.remote = None;
         self.flush();
     }
 
     /// Deletes the files: the container is gone.
     pub fn remove(&mut self) {
         self.gone = true;
+        self.remote = None;
         self.followers.clear();
         self.buf.clear();
         self.ring = None;
@@ -657,10 +885,62 @@ mod tests {
         assert_eq!(config("1m", "5").limits(), Ok((1 << 20, 5)));
         assert!(config("1m", "0").limits().is_err());
         assert!(config("big", "2").limits().is_err());
-        let c = LogConfig::from_host(&serde_json::json!({"Type": "syslog", "Config": {"syslog-address": "udp://x:514"}})).unwrap();
-        assert_eq!((c.kind.as_str(), c.readable()), ("syslog", true));
         assert_eq!(LogConfig::from_host(&serde_json::Value::Null).unwrap(), LogConfig::default());
         assert!(!LogConfig::from_host(&serde_json::json!({"Type": "none"})).unwrap().readable());
+    }
+
+    fn host(kind: &str, opts: serde_json::Value) -> Result<LogConfig, String> {
+        LogConfig::from_host(&serde_json::json!({"Type": kind, "Config": opts}))
+    }
+
+    #[test]
+    fn drivers_and_options_are_checked_as_docker_checks_them() {
+        let syslog = host("syslog", serde_json::json!({"syslog-address": "udp://x:514", "tag": "{{.Name}}"})).unwrap();
+        assert!(syslog.remote() && syslog.readable(), "a remote driver keeps a local copy");
+        assert!(!host("gelf", serde_json::json!({"gelf-address": "udp://x:1", "cache-disabled": "true"})).unwrap().readable());
+        let refused = |kind: &str, opts: serde_json::Value| host(kind, opts).unwrap_err();
+        assert_eq!(refused("syslog", serde_json::json!({"foo": "bar"})), "unknown log opt 'foo' for syslog log driver");
+        assert_eq!(refused("json-file", serde_json::json!({"foo": "bar"})), "unknown log opt 'foo' for json-file log driver");
+        assert_eq!(refused("local", serde_json::json!({"tag": "x"})), "unknown log opt 'tag' for log driver local");
+        assert_eq!(refused("json-file", serde_json::json!({"cache-disabled": "true"})), "unknown log opt 'cache-disabled' for json-file log driver");
+        assert_eq!(refused("nosuch", serde_json::json!({})), "error looking up logging plugin nosuch: plugin \"nosuch\" not found");
+        assert_eq!(refused("json-file", serde_json::json!({"mode": "xx"})), "logger: logging mode not supported: xx");
+        assert_eq!(refused("json-file", serde_json::json!({"max-buffer-size": "1m"})), "logger: max-buffer-size option is only supported with 'mode=non-blocking'");
+        assert!(refused("journald", serde_json::json!({})).contains("journald"));
+        assert_eq!(refused("syslog", serde_json::json!({"syslog-address": "http://x"})), "unsupported scheme: 'http'");
+        assert_eq!(refused("syslog", serde_json::json!({"syslog-facility": "nope"})), "invalid syslog facility");
+        assert_eq!(refused("gelf", serde_json::json!({})), "gelf-address is a required parameter");
+        assert!(refused("json-file", serde_json::json!({"labels-regex": "^a"})).contains("not supported"));
+        assert!(refused("fluentd", serde_json::json!({"fluentd-request-ack": "true"})).contains("not supported"));
+        assert!(host("none", serde_json::json!({"anything": "goes"})).is_ok());
+        assert!(host("json-file", serde_json::json!({"mode": "non-blocking", "max-buffer-size": "1m", "compress": "true", "labels": "a", "tag": "t"})).is_ok());
+        assert!(host("fluentd", serde_json::json!({"fluentd-address": "logs:24224", "fluentd-async": "true", "cache-max-size": "5m"})).is_ok());
+    }
+
+    fn ctx() -> LogContext {
+        LogContext {
+            id: "0123456789abcdef".repeat(4),
+            name: "web".into(),
+            image: "alpine:3.23".into(),
+            image_id: format!("sha256:{}", "f".repeat(64)),
+            command: vec!["true".into()],
+            created: "2026-11-28T00:00:00.000000000Z".into(),
+            labels: serde_json::json!({"a": "1", "b": "2"}),
+            env: vec!["E=2".into(), "PATH=/bin".into()],
+            daemon_host: "mac".into(),
+        }
+    }
+
+    #[test]
+    fn tags_and_details_follow_dockers_templates() {
+        let c = ctx();
+        assert_eq!(render_tag("", &c).unwrap(), "0123456789ab");
+        assert_eq!(render_tag("{{.Name}}/{{.ImageName}}:{{.ImageID}}", &c).unwrap(), "web/alpine:3.23:ffffffffffff");
+        assert_eq!(render_tag("app-{{ .FullID }}", &c).unwrap(), format!("app-{}", c.id));
+        assert!(render_tag("{{.Labels}}", &c).is_err());
+        let details = host("json-file", serde_json::json!({"labels": "a,missing", "env": "E", "tag": "tg"})).unwrap();
+        assert_eq!(details.attrs(&c), "E=2,a=1,tag=tg");
+        assert_eq!(LogConfig::default().attrs(&c), "");
     }
 
     #[test]

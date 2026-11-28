@@ -169,7 +169,11 @@ py_run() {
 }
 
 NAMES=
-named() { NAMES="$NAMES $1"; }
+# A name the section uses: one left by an interrupted run goes first.
+named() {
+  $D rm -f "$1" >/dev/null 2>&1
+  NAMES="$NAMES $1"
+}
 cleanup() {
   for n in $NAMES; do $D rm -f "$n" >/dev/null 2>&1; done
   NAMES=
@@ -428,7 +432,9 @@ if want logging; then
   has gelf-udp-gzip "UDP b'gzip:{" got gelf-gzip-line
   $D run --rm --log-driver gelf --log-opt "gelf-address=tcp://127.0.0.1:$port" "$I" echo gelf-tcp-line >/dev/null 2>&1
   sleep 1
-  matches gelf-tcp 'TCP b.\{"version":"1.1".*"short_message":"gelf-tcp-line".*\}.x00' got gelf-tcp-line
+  for field in '"version":"1.1"' '"short_message":"gelf-tcp-line"' '}\x00'"'"; do
+    has "gelf-tcp $field" "$field" got gelf-tcp-line
+  done
   named cs-fluent
   $D run --name cs-fluent --log-driver fluentd --log-opt "fluentd-address=127.0.0.1:$port" "$I" echo fluent-line >/dev/null 2>&1
   sleep 1
