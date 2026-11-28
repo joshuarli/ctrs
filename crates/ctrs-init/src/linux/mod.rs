@@ -17,6 +17,7 @@ mod pid1;
 mod relay;
 mod seccomp;
 mod sys;
+mod syscalls;
 mod transport;
 mod usage;
 mod volmount;

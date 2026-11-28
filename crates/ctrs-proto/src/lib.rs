@@ -373,6 +373,27 @@ pub mod run_flags {
     pub const INIT: u32 = 1 << 16;
 }
 
+/// Docker's default `MaskedPaths`: what leaks host memory or kernel
+/// addresses, hidden in every unprivileged container.
+pub const DEFAULT_MASKED_PATHS: [&str; 12] = [
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/sys/devices/virtual/powercap",
+    "/sys/firmware",
+];
+
+/// Docker's default `ReadonlyPaths`: settings that are not namespaced, such
+/// as `kernel.core_pattern`, a path to code run on the host.
+pub const DEFAULT_READONLY_PATHS: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+
 /// A container's network, as `Run` carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetSpec<'a> {

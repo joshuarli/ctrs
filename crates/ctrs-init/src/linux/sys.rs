@@ -282,3 +282,14 @@ pub fn resize_pty(fd: RawFd, rows: u16, cols: u16) {
     // SAFETY: TIOCSWINSZ with a valid winsize on a descriptor we own.
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as libc::Ioctl, &ws) };
 }
+
+/// The kernel's release, as `uname -r` prints it.
+pub fn kernel_release() -> String {
+    // SAFETY: uname fills the zeroed struct it is given.
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return String::new();
+    }
+    // SAFETY: the kernel NUL-terminates every utsname field.
+    unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned()
+}

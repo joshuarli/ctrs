@@ -4,7 +4,13 @@
 //! container holds the capability that would make them legitimate. A deny
 //! list rather than Docker's allow list: the same protection for a fraction
 //! of the program length, so every syscall pays fewer instructions.
+//!
+//! A container started with `--security-opt seccomp=<profile>` gets that
+//! profile instead, compiled here from the rules the daemon resolved (see
+//! [`Profile`]); the host boundary (no vsock, no io_uring) comes first in
+//! every filter.
 
+use std::collections::BTreeMap;
 use std::io;
 
 /// The architecture syscalls must come from. On Apple silicon Rosetta
@@ -16,13 +22,27 @@ const AUDIT_ARCH: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
 
 const RET_ALLOW: u32 = 0x7fff_0000;
 const RET_ERRNO: u32 = 0x0005_0000;
+const RET_KILL_THREAD: u32 = 0;
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+const RET_TRAP: u32 = 0x0003_0000;
+const RET_TRACE: u32 = 0x7ff0_0000;
+const RET_LOG: u32 = 0x7ffc_0000;
 
 const LD_W_ABS: u16 = 0x20;
 const JEQ_K: u16 = 0x15;
 const JSET_K: u16 = 0x45;
-#[cfg(target_arch = "x86_64")]
 const JGE_K: u16 = 0x35;
+const JGT_K: u16 = 0x25;
+const JA: u16 = 0x05;
+const AND_K: u16 = 0x54;
 const RET_K: u16 = 0x06;
+
+/// The kernel's limit on a filter's length.
+const MAX_INSNS: usize = 4096;
+
+/// Filter flags a profile may ask for.
+const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+const SECCOMP_FILTER_FLAG_LOG: libc::c_ulong = 1 << 1;
 
 /// Without it the kernel turns on the Speculative Store Bypass mitigation
 /// for every filtered task, which in a VM is a firmware call on each
@@ -42,7 +62,7 @@ const SYS_KEXEC_FILE_LOAD: libc::c_long = 320;
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-/// seccomp_data offsets.
+/// seccomp_data offsets. The six arguments are 64-bit, little-endian.
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
@@ -65,9 +85,10 @@ const NS_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWNET
     | libc::CLONE_NEWCGROUP) as u32;
 
+/// One classic BPF instruction, as `struct sock_filter` lays it out.
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Insn {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
     code: u16,
     jt: u8,
     jf: u8,
@@ -219,23 +240,390 @@ fn program(caps: u64) -> Vec<Insn> {
     p
 }
 
-/// Installs the default filter on this process, or with `None` only the
-/// host boundary; what it execs inherits it. Needs CAP_SYS_ADMIN (or
-/// no_new_privs), so it runs before the user switch.
-pub fn install(caps: Option<u64>) -> io::Result<()> {
-    let insns = caps.map_or_else(boundary, program);
+/// The filter a process gets.
+#[derive(Debug)]
+pub enum Filter {
+    /// `--privileged` and `seccomp=unconfined`: only the host boundary.
+    Boundary,
+    /// ctrs's default profile for a container keeping these capabilities.
+    Default(u64),
+    /// A `--security-opt seccomp=<profile>` profile, compiled.
+    Custom { insns: Vec<Insn>, flags: libc::c_ulong },
+}
+
+/// Installs the filter on this process; what it execs inherits it. Needs
+/// CAP_SYS_ADMIN (or no_new_privs), so it runs before the user switch.
+pub fn install(filter: &Filter) -> io::Result<()> {
+    let (insns, flags) = match filter {
+        Filter::Boundary => (boundary(), SECCOMP_FILTER_FLAG_SPEC_ALLOW),
+        Filter::Default(caps) => (program(*caps), SECCOMP_FILTER_FLAG_SPEC_ALLOW),
+        Filter::Custom { insns, flags } => (insns.clone(), *flags),
+    };
     let prog = Prog { len: insns.len() as u16, filter: insns.as_ptr() };
     // SAFETY: a valid sock_fprog whose instructions outlive the call.
-    let ret = unsafe { libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, SECCOMP_FILTER_FLAG_SPEC_ALLOW, &prog as *const Prog) };
+    let ret = unsafe { libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, flags, &prog as *const Prog) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// What a rule (or the profile's default) does to a syscall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Allow,
+    Errno(u16),
+    KillThread,
+    KillProcess,
+    Trap,
+    Trace(u16),
+    Log,
+}
+
+impl Action {
+    /// `allow`, `errno=1`, `kill_thread`, `kill_process`, `trap`, `trace=1`, `log`.
+    fn parse(s: &str) -> Option<Action> {
+        let number = |v: &str| v.parse::<u16>().ok();
+        Some(match s.split_once('=') {
+            Some(("errno", n)) => Action::Errno(number(n)?),
+            Some(("trace", n)) => Action::Trace(number(n)?),
+            Some(_) => return None,
+            None => match s {
+                "allow" => Action::Allow,
+                "kill_thread" => Action::KillThread,
+                "kill_process" => Action::KillProcess,
+                "trap" => Action::Trap,
+                "log" => Action::Log,
+                _ => return None,
+            },
+        })
+    }
+
+    fn ret(self) -> Insn {
+        let k = match self {
+            Action::Allow => RET_ALLOW,
+            Action::Errno(n) => RET_ERRNO | u32::from(n),
+            Action::KillThread => RET_KILL_THREAD,
+            Action::KillProcess => RET_KILL_PROCESS,
+            Action::Trap => RET_TRAP,
+            Action::Trace(n) => RET_TRACE | u32::from(n),
+            Action::Log => RET_LOG,
+        };
+        stmt(RET_K, k)
+    }
+}
+
+/// libseccomp's argument comparisons, on the whole 64-bit argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Ne,
+    Lt,
+    Le,
+    Eq,
+    Ge,
+    Gt,
+    /// `(arg & value) == value_two`.
+    MaskedEq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cond {
+    pub index: u8,
+    pub op: Op,
+    pub value: u64,
+    pub value_two: u64,
+}
+
+impl Cond {
+    /// `index,op,value,value_two`, the op as `ne`, `lt`, `le`, `eq`, `ge`, `gt` or `masked_eq`.
+    fn parse(s: &str) -> Option<Cond> {
+        let mut f = s.split(',');
+        let index: u8 = f.next()?.parse().ok().filter(|i| *i < 6)?;
+        let op = match f.next()? {
+            "ne" => Op::Ne,
+            "lt" => Op::Lt,
+            "le" => Op::Le,
+            "eq" => Op::Eq,
+            "ge" => Op::Ge,
+            "gt" => Op::Gt,
+            "masked_eq" => Op::MaskedEq,
+            _ => return None,
+        };
+        let (value, value_two) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+        f.next().is_none().then_some(Cond { index, op, value, value_two })
+    }
+}
+
+/// One profile rule: these syscalls get `action` when every condition
+/// holds, on kernels from `min_kernel` and below `below_kernel` (Docker's
+/// `includes.minKernel` and `excludes.minKernel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub action: Action,
+    pub min_kernel: Option<(u32, u32)>,
+    pub below_kernel: Option<(u32, u32)>,
+    pub names: Vec<String>,
+    pub conds: Vec<Cond>,
+}
+
+/// A profile as the daemon sends it: Docker's JSON with its capability and
+/// architecture filters already applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub default: Action,
+    pub flags: libc::c_ulong,
+    pub rules: Vec<Rule>,
+}
+
+fn kernel_version(s: &str) -> Option<(u32, u32)> {
+    let mut f = s.split(['.', '-']);
+    Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+}
+
+impl Profile {
+    pub fn new(default: &str) -> Option<Profile> {
+        Some(Profile { default: Action::parse(default)?, flags: 0, rules: Vec::new() })
+    }
+
+    /// A `flag` line: `log`, `spec_allow` or `tsync`.
+    pub fn flag(&mut self, name: &str) -> Option<()> {
+        self.flags |= match name {
+            "log" => SECCOMP_FILTER_FLAG_LOG,
+            "spec_allow" => SECCOMP_FILTER_FLAG_SPEC_ALLOW,
+            "tsync" => SECCOMP_FILTER_FLAG_TSYNC,
+            _ => return None,
+        };
+        Some(())
+    }
+
+    /// A `rule` line's fields: action, minimum kernel and kernel to stay
+    /// below (`-` for none), syscall names joined by commas, then conditions.
+    pub fn rule(&mut self, f: &[&str]) -> Option<()> {
+        let (action, min, below, names) = (f.first()?, f.get(1)?, f.get(2)?, f.get(3)?);
+        let kernel = |k: &str| if k == "-" { Some(None) } else { kernel_version(k).map(Some) };
+        let conds = f[4..].iter().map(|c| Cond::parse(c)).collect::<Option<Vec<_>>>()?;
+        let names: Vec<String> = names.split(',').filter(|n| !n.is_empty()).map(str::to_owned).collect();
+        if names.is_empty() || names.iter().any(|n| !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return None;
+        }
+        self.rules.push(Rule { action: Action::parse(action)?, min_kernel: kernel(min)?, below_kernel: kernel(below)?, names, conds });
+        Some(())
+    }
+
+    /// The filter for this kernel (`release` as uname gives it).
+    pub fn filter(&self, release: &str) -> io::Result<Filter> {
+        Ok(Filter::Custom { insns: self.compile(release)?, flags: self.flags })
+    }
+
+    /// Names this architecture or kernel lacks are left out, as runc leaves them.
+    fn compile(&self, release: &str) -> io::Result<Vec<Insn>> {
+        let kernel = kernel_version(release).unwrap_or((0, 0));
+        let mut by_nr: BTreeMap<u32, Vec<&Rule>> = BTreeMap::new();
+        for r in &self.rules {
+            if r.min_kernel.is_some_and(|m| kernel < m) || r.below_kernel.is_some_and(|b| kernel >= b) {
+                continue;
+            }
+            for name in &r.names {
+                if let Ok(i) = super::syscalls::SYSCALLS.binary_search_by(|(n, _)| (*n).cmp(name.as_str())) {
+                    let list = by_nr.entry(super::syscalls::SYSCALLS[i].1).or_default();
+                    if !list.contains(&r) {
+                        list.push(r);
+                    }
+                }
+            }
+        }
+        let mut blocks = Vec::with_capacity(by_nr.len());
+        for (nr, rules) in by_nr {
+            let mut block = Vec::new();
+            for r in rules {
+                block.extend(rule_code(r)?);
+            }
+            block.push(self.default.ret());
+            blocks.push((nr, block));
+        }
+        let mut p = head();
+        for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
+            deny(&mut p, nr);
+        }
+        deny_vsock(&mut p);
+        p.extend(dispatch(&blocks, self.default.ret()));
+        if p.len() > MAX_INSNS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("seccomp profile compiles to {} instructions, over the kernel's {MAX_INSNS}", p.len())));
+        }
+        Ok(p)
+    }
+}
+
+/// A rule's code: each condition jumps past the rest of the rule when it
+/// fails; when all hold, the rule's action.
+fn rule_code(r: &Rule) -> io::Result<Vec<Insn>> {
+    const FAIL: u8 = u8::MAX;
+    let mut code = Vec::new();
+    for c in &r.conds {
+        let lo = OFF_ARG0 + 8 * u32::from(c.index);
+        let hi = lo + 4;
+        let (vhi, vlo) = ((c.value >> 32) as u32, c.value as u32);
+        let cond = match c.op {
+            Op::Eq => vec![stmt(LD_W_ABS, hi), jump(JEQ_K, vhi, 0, FAIL), stmt(LD_W_ABS, lo), jump(JEQ_K, vlo, 0, FAIL)],
+            Op::Ne => vec![stmt(LD_W_ABS, hi), jump(JEQ_K, vhi, 0, 2), stmt(LD_W_ABS, lo), jump(JEQ_K, vlo, FAIL, 0)],
+            Op::MaskedEq => {
+                let (dhi, dlo) = ((c.value_two >> 32) as u32, c.value_two as u32);
+                vec![stmt(LD_W_ABS, hi), stmt(AND_K, vhi), jump(JEQ_K, dhi, 0, FAIL), stmt(LD_W_ABS, lo), stmt(AND_K, vlo), jump(JEQ_K, dlo, 0, FAIL)]
+            }
+            Op::Gt => vec![stmt(LD_W_ABS, hi), jump(JGT_K, vhi, 3, 0), jump(JEQ_K, vhi, 0, FAIL), stmt(LD_W_ABS, lo), jump(JGT_K, vlo, 0, FAIL)],
+            Op::Ge => vec![stmt(LD_W_ABS, hi), jump(JGT_K, vhi, 3, 0), jump(JEQ_K, vhi, 0, FAIL), stmt(LD_W_ABS, lo), jump(JGE_K, vlo, 0, FAIL)],
+            Op::Lt => vec![stmt(LD_W_ABS, hi), jump(JGT_K, vhi, FAIL, 0), jump(JEQ_K, vhi, 0, 2), stmt(LD_W_ABS, lo), jump(JGE_K, vlo, FAIL, 0)],
+            Op::Le => vec![stmt(LD_W_ABS, hi), jump(JGT_K, vhi, FAIL, 0), jump(JEQ_K, vhi, 0, 2), stmt(LD_W_ABS, lo), jump(JGT_K, vlo, FAIL, 0)],
+        };
+        code.extend(cond);
+    }
+    code.push(r.action.ret());
+    // The failure target is the first instruction after the rule.
+    let len = code.len();
+    for (i, insn) in code.iter_mut().enumerate() {
+        for off in [&mut insn.jt, &mut insn.jf] {
+            if *off == FAIL {
+                *off = u8::try_from(len - i - 1).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seccomp rule too long"))?;
+            }
+        }
+    }
+    Ok(code)
+}
+
+/// Finds the block for the loaded syscall number by binary search over
+/// `blocks` (sorted by number, each ending in a return); numbers without
+/// one get `default`. Long jumps go through `ja`, whose offset has 32 bits.
+fn dispatch(blocks: &[(u32, Vec<Insn>)], default: Insn) -> Vec<Insn> {
+    if blocks.len() <= 4 {
+        let mut out = Vec::new();
+        for (nr, block) in blocks {
+            out.push(jump(JEQ_K, *nr, 1, 0));
+            out.push(stmt(JA, block.len() as u32));
+            out.extend_from_slice(block);
+        }
+        out.push(default);
+        return out;
+    }
+    let (left, right) = blocks.split_at(blocks.len() / 2);
+    let (l, r) = (dispatch(left, default), dispatch(right, default));
+    let mut out = vec![jump(JGE_K, right[0].0, 0, 1), stmt(JA, l.len() as u32)];
+    out.extend(l);
+    out.extend(r);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a classic BPF program over one seccomp_data, as the kernel would.
+    fn run(p: &[Insn], nr: u32, args: [u64; 6]) -> u32 {
+        let mut data = [0u8; 64];
+        data[..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&AUDIT_ARCH.to_le_bytes());
+        for (i, a) in args.iter().enumerate() {
+            data[16 + 8 * i..24 + 8 * i].copy_from_slice(&a.to_le_bytes());
+        }
+        let (mut a, mut pc) = (0u32, 0usize);
+        loop {
+            let i = p[pc];
+            pc += 1;
+            match i.code {
+                LD_W_ABS => a = u32::from_le_bytes(data[i.k as usize..i.k as usize + 4].try_into().unwrap()),
+                AND_K => a &= i.k,
+                JA => pc += i.k as usize,
+                RET_K => return i.k,
+                JEQ_K | JGE_K | JGT_K | JSET_K => {
+                    let t = match i.code {
+                        JEQ_K => a == i.k,
+                        JGE_K => a >= i.k,
+                        JGT_K => a > i.k,
+                        _ => a & i.k != 0,
+                    };
+                    pc += usize::from(if t { i.jt } else { i.jf });
+                }
+                other => panic!("opcode {other:#x}"),
+            }
+        }
+    }
+
+    fn profile(lines: &[&str]) -> Profile {
+        let mut p = Profile::new("allow").unwrap();
+        for l in lines {
+            let f: Vec<&str> = l.split('\t').collect();
+            p.rule(&f).unwrap();
+        }
+        p
+    }
+
+    fn nr(name: &str) -> u32 {
+        super::super::syscalls::SYSCALLS.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    #[test]
+    fn profiles_compile_to_what_their_rules_say() {
+        let p = profile(&[
+            "errno=1\t-\t-\tuname,no_such_call",
+            "errno=22\t-\t-\tpersonality\t0,eq,291,0",
+            "errno=93\t-\t-\tsocket\t1,masked_eq,15,2",
+            "errno=75\t-\t-\tgetpriority\t1,ge,100,0",
+            "errno=9\t-\t-\tdup3\t0,gt,4294967296,0",
+            "errno=8\t-\t-\tclose\t0,lt,3,0\t0,ne,1,0",
+            "kill_process\t-\t5.0\tmkdirat",
+            "trap\t99.0\t-\tchdir",
+        ]);
+        let code = p.compile("6.18.58-ctrs").unwrap();
+        let errno = |n: u32| RET_ERRNO | n;
+        assert_eq!(run(&code, nr("uname"), [0; 6]), errno(1));
+        assert_eq!(run(&code, nr("getpid"), [0; 6]), RET_ALLOW);
+        assert_eq!(run(&code, nr("personality"), [291, 0, 0, 0, 0, 0]), errno(22));
+        assert_eq!(run(&code, nr("personality"), [0xffff_ffff, 0, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(run(&code, nr("personality"), [291 | 1 << 32, 0, 0, 0, 0, 0]), RET_ALLOW, "all 64 bits compare");
+        assert_eq!(run(&code, nr("socket"), [2, 2 | 0x80000, 0, 0, 0, 0]), errno(93), "SOCK_DGRAM with SOCK_CLOEXEC");
+        assert_eq!(run(&code, nr("socket"), [2, 1, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(run(&code, nr("getpriority"), [0, 100, 0, 0, 0, 0]), errno(75));
+        assert_eq!(run(&code, nr("getpriority"), [0, 99, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(run(&code, nr("getpriority"), [0, 1 << 32, 0, 0, 0, 0]), errno(75));
+        assert_eq!(run(&code, nr("dup3"), [1 << 33, 0, 0, 0, 0, 0]), errno(9));
+        assert_eq!(run(&code, nr("dup3"), [1 << 32, 0, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(run(&code, nr("close"), [2, 0, 0, 0, 0, 0]), errno(8));
+        assert_eq!(run(&code, nr("close"), [1, 0, 0, 0, 0, 0]), RET_ALLOW, "both conditions must hold");
+        assert_eq!(run(&code, nr("close"), [3, 0, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(run(&code, nr("mkdirat"), [0; 6]), RET_ALLOW, "only below kernel 5.0");
+        assert_eq!(run(&code, nr("chdir"), [0; 6]), RET_ALLOW, "only from kernel 99.0");
+        // The host boundary comes first whatever the profile allows.
+        assert_eq!(run(&code, libc::SYS_io_uring_setup as u32, [0; 6]), errno(libc::EPERM as u32));
+        assert_eq!(run(&code, libc::SYS_socket as u32, [libc::AF_VSOCK as u64, 1, 0, 0, 0, 0]), errno(libc::EAFNOSUPPORT as u32));
+    }
+
+    #[test]
+    fn an_allow_list_profile_denies_the_rest_by_binary_search() {
+        let mut p = Profile::new("errno=1").unwrap();
+        let names: Vec<&str> = super::super::syscalls::SYSCALLS.iter().map(|(n, _)| *n).filter(|n| *n != "uname").collect();
+        let joined = names.join(",");
+        p.rule(&["allow", "-", "-", &joined]).unwrap();
+        let code = p.compile("6.18").unwrap();
+        assert!(code.len() < MAX_INSNS, "{}", code.len());
+        for (name, n) in super::super::syscalls::SYSCALLS {
+            let want = match name {
+                "uname" => RET_ERRNO | 1,
+                n if n.starts_with("io_uring_") => RET_ERRNO | libc::EPERM as u32,
+                _ => RET_ALLOW,
+            };
+            assert_eq!(run(&code, n, [0; 6]), want, "{name}");
+        }
+        assert_eq!(run(&code, 9999, [0; 6]), RET_ERRNO | 1, "a number no name has");
+    }
+
+    #[test]
+    fn malformed_rules_are_refused() {
+        let mut p = Profile::new("allow").unwrap();
+        for bad in [&["allow", "-", "-", ""][..], &["nope", "-", "-", "uname"], &["allow", "x", "-", "uname"], &["allow", "-", "-", "uname", "6,eq,1,0"], &["allow", "-", "-", "uname", "0,approx,1,0"], &["allow", "-", "-", "../x"]] {
+            assert!(p.rule(bad).is_none(), "{bad:?}");
+        }
+        assert!(Profile::new("errno=x").is_none());
+        assert!(p.flag("new_listener").is_none());
+    }
 
     #[test]
     fn capabilities_relax_the_filter() {

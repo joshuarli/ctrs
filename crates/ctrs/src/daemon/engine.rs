@@ -228,6 +228,12 @@ pub struct Spec {
     /// `--read-only`.
     #[serde(default)]
     pub readonly_rootfs: bool,
+    /// `HostConfig.MaskedPaths` and `ReadonlyPaths`; Docker's defaults for
+    /// None, nothing for a privileged container.
+    #[serde(default)]
+    pub masked_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub readonly_paths: Option<Vec<String>>,
     /// `--hostname`; empty means the short container id, as Docker does.
     #[serde(default)]
     pub hostname: String,
@@ -397,7 +403,27 @@ impl Spec {
             lines.push(format!("cgroup_parent\t{}", self.cgroup_parent));
         }
         lines.extend(self.namespace_lines());
+        let security = self.security()?;
+        if !self.privileged {
+            if let super::api::security::Seccomp::Profile(json) = &security.seccomp {
+                let caps = super::api::cap_names(self.caps);
+                lines.extend(super::api::security::profile_lines(json, &caps).map_err(Error::BadRequest)?.unwrap_or_default());
+            }
+            if let (Some(masked), Some(readonly)) = (&self.masked_paths, &self.readonly_paths) {
+                lines.push("paths\tset".to_owned());
+                lines.extend(masked.iter().map(|p| format!("paths\tmasked\t{p}")));
+                lines.extend(readonly.iter().map(|p| format!("paths\treadonly\t{p}")));
+            }
+            if security.writable_cgroups {
+                lines.push("cgroups\twritable".to_owned());
+            }
+        }
         Ok(lines)
+    }
+
+    /// `--security-opt`, as Docker reads it.
+    pub fn security(&self) -> Result<super::api::security::SecurityOpts, Error> {
+        super::api::security::parse(&self.security_opt).map_err(Error::BadRequest)
     }
 
     /// The guest's `ns` lines: every namespace that is not the container's own.
@@ -433,18 +459,24 @@ impl Spec {
     }
 
     /// The security flags for the guest: seccomp, no-new-privileges, read-only root.
-    pub fn security_flags(&self) -> u32 {
+    pub fn security_flags(&self) -> Result<u32, Error> {
+        let security = self.security()?;
         let mut f = 0;
-        if self.security_opt.iter().any(|o| o == "seccomp=unconfined" || o == "seccomp:unconfined") {
+        let unconfined = match &security.seccomp {
+            super::api::security::Seccomp::Unconfined => true,
+            super::api::security::Seccomp::Profile(json) => super::api::security::profile_lines(json, &[]).map_err(Error::BadRequest)?.is_none(),
+            super::api::security::Seccomp::Default => false,
+        };
+        if unconfined {
             f |= run_flags::NO_SECCOMP;
         }
-        if self.security_opt.iter().any(|o| o == "no-new-privileges" || o == "no-new-privileges:true" || o == "no-new-privileges=true") {
+        if security.no_new_privileges {
             f |= run_flags::NO_NEW_PRIVS;
         }
         if self.readonly_rootfs {
             f |= run_flags::READONLY_ROOTFS;
         }
-        f
+        Ok(f)
     }
 }
 
@@ -1968,7 +2000,13 @@ impl Engine {
         if spec.init == Some(true) {
             flags |= run_flags::INIT;
         }
-        flags |= spec.security_flags();
+        match spec.security_flags() {
+            Ok(f) => flags |= f,
+            Err(e) => {
+                self.fail_start(&id, &spec, &e);
+                return Err(e);
+            }
+        }
         // Every container can reach the Mac, as with Docker Desktop and OrbStack.
         let mut hosts = vec![
             format!("{}\thost.docker.internal host.ctrs.internal", super::ports::HOST_ADDR),
@@ -3016,7 +3054,7 @@ impl Engine {
             // Subscribe before the process exists, so no output is missed.
             e.attached.push(tx);
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
-            let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
+            let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
             let opts = st.containers.get(&container_id).map(|c| c.spec.guest_opts(false).unwrap_or_default()).unwrap_or_default();
             exec_security = (security, caps, opts);

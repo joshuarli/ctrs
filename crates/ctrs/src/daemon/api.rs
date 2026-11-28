@@ -18,6 +18,8 @@ use super::filters::Filters;
 use super::http::{self, Request};
 use super::time;
 
+pub(super) mod security;
+
 /// Serves one client connection until it closes.
 pub fn serve(mut stream: UnixStream, engine: Arc<Engine>) -> io::Result<()> {
     let result = serve_requests(&stream, engine);
@@ -430,7 +432,7 @@ fn info(engine: &Engine) -> Value {
         "CgroupVersion": "2",
         "DefaultRuntime": "ctrs",
         "Runtimes": {"ctrs": {"path": "ctrs-init"}},
-        "SecurityOptions": ["name=cgroupns"],
+        "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
         // Not in Docker's /info (the ping's Builder-Version header is), but
         // tools print it: the classic builder API, served by builder.rs.
         "BuilderVersion": "1",
@@ -1412,6 +1414,15 @@ const CAPS: [&str; 41] = [
 const DEFAULT_CAPS: [&str; 14] =
     ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "NET_BIND_SERVICE", "NET_RAW", "SYS_CHROOT", "MKNOD", "AUDIT_WRITE", "SETFCAP"];
 
+/// The capabilities a `caps` mask keeps, as Docker names them (`CAP_CHOWN`).
+pub(super) fn cap_names(mask: u64) -> Vec<String> {
+    let kept = |i: usize| match mask {
+        0 => DEFAULT_CAPS.contains(&CAPS[i]),
+        m => m & (1 << i) != 0,
+    };
+    (0..CAPS.len()).filter(|i| kept(*i)).map(|i| format!("CAP_{}", CAPS[i])).collect()
+}
+
 /// `--cap-add`/`--cap-drop` as a mask; 0 when they change nothing.
 fn caps_from(host: &Value) -> Result<u64, Error> {
     let add = strings(&host["CapAdd"]).unwrap_or_default();
@@ -1763,6 +1774,30 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let mut warnings: Vec<String> = Vec::new();
     check_platform_fields(host)?;
+    let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
+    let privileged = host["Privileged"].as_bool().unwrap_or(false);
+    let caps = caps_from(host)?;
+    let security = security::parse(&security_opt).map_err(Error::BadRequest)?;
+    // A privileged container runs without a filter, as on Docker, which
+    // then never reads the profile.
+    if let (security::Seccomp::Profile(json), false) = (&security.seccomp, privileged) {
+        security::profile_lines(json, &cap_names(caps)).map_err(Error::BadRequest)?;
+    }
+    let system_path = |key: &str| -> Result<Option<Vec<String>>, Error> {
+        let defaults: &[&str] = if key == "MaskedPaths" { &ctrs_proto::DEFAULT_MASKED_PATHS } else { &ctrs_proto::DEFAULT_READONLY_PATHS };
+        match (&host[key], privileged) {
+            (_, true) => Ok(None),
+            (Value::Null, false) => Ok(Some(defaults.iter().map(|p| (*p).to_owned()).collect())),
+            (v, false) => {
+                let list = strings(v).unwrap_or_default();
+                if let Some(bad) = list.iter().find(|p| !p.starts_with('/') || p.contains(['\t', '\n']) || p.split('/').any(|c| c == "..")) {
+                    return Err(Error::BadRequest(format!("invalid {key} entry {bad:?}: must be an absolute path")));
+                }
+                Ok(Some(list))
+            }
+        }
+    };
+    let (masked_paths, readonly_paths) = (system_path("MaskedPaths")?, system_path("ReadonlyPaths")?);
     check_resources(host, false, engine.cpus(), &mut warnings)?;
     let device_io = device_io_from(host)?;
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
@@ -1823,7 +1858,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         cwd: pick("WorkingDir", &image.config.working_dir),
         user: pick("User", &image.config.user),
         auto_remove: host["AutoRemove"].as_bool().unwrap_or(false),
-        privileged: host["Privileged"].as_bool().unwrap_or(false),
+        privileged,
         limits: limits_from(host),
         oom_score_adj: int(host, "OomScoreAdj") as i32,
         device_io,
@@ -1833,11 +1868,13 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         uts_mode: namespaces.uts,
         cgroupns_mode: namespaces.cgroupns,
         userns_mode: host["UsernsMode"].as_str().unwrap_or("").to_owned(),
-        caps: caps_from(host)?,
+        caps,
         cap_add: strings(&host["CapAdd"]).unwrap_or_default(),
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
-        security_opt: strings(&host["SecurityOpt"]).unwrap_or_default(),
+        security_opt,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
+        masked_paths,
+        readonly_paths,
         hostname: body["Hostname"].as_str().unwrap_or_default().to_owned(),
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
             // The image's STOPSIGNAL.
@@ -2284,7 +2321,9 @@ fn host_config(c: &Container) -> Value {
         "Privileged": c.spec.privileged,
         "CapAdd": c.spec.cap_add,
         "CapDrop": c.spec.cap_drop,
-        "SecurityOpt": c.spec.security_opt,
+        "SecurityOpt": if c.spec.security_opt.is_empty() { Value::Null } else { json!(c.spec.security_opt) },
+        "MaskedPaths": c.spec.masked_paths,
+        "ReadonlyPaths": c.spec.readonly_paths,
         "ReadonlyRootfs": c.spec.readonly_rootfs,
         "NetworkMode": c.spec.network_mode,
         "PidMode": c.spec.pid_mode,

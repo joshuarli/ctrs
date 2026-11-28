@@ -140,6 +140,27 @@ pub struct HostOpts {
     pub uts_host: bool,
     /// `--cgroupns host`: the whole cgroup tree in view.
     pub cgroupns_host: bool,
+    /// `--security-opt seccomp=<profile>`, in place of the default filter.
+    pub seccomp: Option<super::seccomp::Profile>,
+    /// `MaskedPaths` and `ReadonlyPaths`; None keeps Docker's defaults.
+    pub system_paths: Option<SystemPaths>,
+    /// `--security-opt writable-cgroups=true`.
+    pub writable_cgroups: bool,
+}
+
+/// Paths in the container hidden (`masked`) or made read-only, after
+/// Docker's `MaskedPaths` and `ReadonlyPaths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPaths {
+    pub masked: Vec<String>,
+    pub readonly: Vec<String>,
+}
+
+impl Default for SystemPaths {
+    fn default() -> Self {
+        let own = |l: &[&str]| l.iter().map(|p| (*p).to_owned()).collect();
+        SystemPaths { masked: own(&ctrs_proto::DEFAULT_MASKED_PATHS), readonly: own(&ctrs_proto::DEFAULT_READONLY_PATHS) }
+    }
 }
 
 /// A container id as the daemon names one: never a path.
@@ -220,6 +241,19 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["ns", "ipc", "container", id] if valid_id(id) => o.ipc = IpcMode::Join((*id).to_owned()),
             ["ns", "uts", "host"] => o.uts_host = true,
             ["ns", "cgroup", "host"] => o.cgroupns_host = true,
+            ["seccomp", "default", action] if o.seccomp.is_none() => o.seccomp = Some(super::seccomp::Profile::new(action).ok_or_else(|| bad(line))?),
+            ["seccomp", "flag", name] => o.seccomp.as_mut().and_then(|p| p.flag(name)).ok_or_else(|| bad(line))?,
+            ["seccomp", "rule", rest @ ..] => o.seccomp.as_mut().and_then(|p| p.rule(rest)).ok_or_else(|| bad(line))?,
+            ["paths", "set"] => o.system_paths = Some(SystemPaths { masked: Vec::new(), readonly: Vec::new() }),
+            ["paths", kind, path] if path.starts_with('/') && !path.split('/').any(|c| c == "..") => {
+                let paths = o.system_paths.as_mut().ok_or_else(|| bad(line))?;
+                match *kind {
+                    "masked" => paths.masked.push((*path).to_owned()),
+                    "readonly" => paths.readonly.push((*path).to_owned()),
+                    _ => return Err(bad(line)),
+                }
+            }
+            ["cgroups", "writable"] => o.writable_cgroups = true,
             ["cgroup_parent", parent] if !parent.is_empty() && !parent.starts_with('/') && !parent.split('/').any(|c| c.is_empty() || c == "." || c == "..") => {
                 o.cgroup_parent = Some((*parent).to_owned());
             }
@@ -483,6 +517,12 @@ mod tests {
             "ns\tipc\tshareable",
             "ns\tuts\thost",
             "ns\tcgroup\thost",
+            "seccomp\tdefault\terrno=1",
+            "seccomp\tflag\tlog",
+            "seccomp\trule\tallow\t4.8\t-\tptrace,uname\t0,eq,1,0",
+            "paths\tset",
+            "paths\tmasked\t/proc/version",
+            "cgroups\twritable",
         ]);
         let ctrs_proto::Msg::Retain(l) = ctrs_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
@@ -494,6 +534,10 @@ mod tests {
         assert_eq!(o.oom_score_adj, Some(-500));
         assert_eq!(o.cgroup_parent.as_deref(), Some("ci/jobs"));
         assert_eq!((o.pid, o.ipc, o.uts_host, o.cgroupns_host), (PidMode::Join("abc123".into()), IpcMode::Shareable, true, true));
+        assert_eq!(o.system_paths, Some(SystemPaths { masked: vec!["/proc/version".into()], readonly: Vec::new() }));
+        assert!(o.writable_cgroups);
+        let profile = o.seccomp.unwrap();
+        assert_eq!((profile.default, profile.rules.len(), profile.rules[0].names.len(), profile.rules[0].min_kernel), (super::super::seccomp::Action::Errno(1), 1, 2, Some((4, 8))));
         assert_eq!(o.device_io.iter().map(|d| (d.path.as_str(), d.limit)).collect::<Vec<_>>(), [("/dev/vda", DeviceIoLimit::Max(IoMaxKey::Rbps, 1 << 20)), ("/dev/vda", DeviceIoLimit::Weight(300))]);
         for bad in [
             "sysctl\tnet\tkernel/core_pattern\t|x",
@@ -510,6 +554,8 @@ mod tests {
             "ns\tpid\tcontainer\t../x",
             "ns\tipc\tprivate",
             "ns\tnet\thost",
+            "seccomp\trule\tallow\t-\t-\tuname",
+            "paths\tmasked\t/proc/kcore",
             "nope",
         ] {
             let buf = list(&[bad]);

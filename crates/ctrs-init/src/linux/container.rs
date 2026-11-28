@@ -147,8 +147,15 @@ struct Prepared {
     /// Capabilities kept, one bit each.
     caps: u64,
     seccomp: bool,
+    /// `--security-opt seccomp=<profile>`, compiled: the filter in place of
+    /// the default one.
+    profile: Option<super::seccomp::Filter>,
     no_new_privs: bool,
     readonly_rootfs: bool,
+    /// Masked and read-only paths, applied after pivot_root so an image's
+    /// links resolve inside it; None for a privileged container.
+    system_paths: Option<super::hostopts::SystemPaths>,
+    writable_cgroups: bool,
     shm: Shm,
     /// `--init`: PID 1 supervises the program instead of being it.
     init: bool,
@@ -310,6 +317,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     let shm_size = if spec.limits.shm_size > 0 { spec.limits.shm_size } else { 64 << 20 };
     prepared.shm = Shm::Own(shm_size);
     prepared.uts_host = host.uts_host;
+    if !prepared.privileged {
+        prepared.system_paths = Some(host.system_paths.clone().unwrap_or_default());
+    }
+    prepared.writable_cgroups = host.writable_cgroups;
     prepared.domainname = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()).map(|d| d.as_bytes().to_vec());
     let mut netns = 0;
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
@@ -319,6 +330,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         prepared.net_join = Some(joined);
     }
     prepared.host = HostApplied { rlimits: host.rlimits.clone(), groups: host.groups.clone(), nodes, oom_score_adj: host.oom_score_adj };
+    prepared.profile = custom_filter(&host).map_err(cleanup)?;
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/ctrs").join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
@@ -503,6 +515,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     })
 }
 
+/// The container's own seccomp profile, compiled for this kernel.
+fn custom_filter(host: &super::hostopts::HostOpts) -> io::Result<Option<super::seccomp::Filter>> {
+    host.seccomp.as_ref().map(|profile| profile.filter(&sys::kernel_release())).transpose()
+}
+
 /// The engine host's /dev/shm for `--ipc host`: in the VM, a tmpfs made
 /// there the first time a container asks.
 fn host_shm() -> io::Result<()> {
@@ -617,6 +634,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
     let mut prepared = prepare(spec.argv, spec.env, spec.cwd, spec.user, None, spec.flags, spec.caps)?;
     // The container's ulimits and groups apply to its execs too, as with runc.
     let host = super::hostopts::parse(spec.opts)?;
+    prepared.profile = custom_filter(&host)?;
     prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, nodes: Vec::new(), oom_score_adj: host.oom_score_adj };
     let (parent_io, child_io) = stdio(&prepared)?;
     let args = CloneArgs {
@@ -886,8 +904,11 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         privileged: flags & run_flags::PRIVILEGED != 0,
         caps: if caps == 0 { default_caps() } else { caps },
         seccomp: flags & (run_flags::PRIVILEGED | run_flags::NO_SECCOMP) == 0,
+        profile: None,
         no_new_privs: flags & run_flags::NO_NEW_PRIVS != 0,
         readonly_rootfs: flags & run_flags::READONLY_ROOTFS != 0,
+        system_paths: None,
+        writable_cgroups: false,
         shm: Shm::Own(64 << 20),
         init: flags & run_flags::INIT != 0,
         host: HostApplied::default(),
@@ -1250,7 +1271,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     }
     let root = inroot::open_root(Path::new(".")).unwrap_or_else(|e| fail("enter rootfs", e));
     let root = root.as_fd();
-    mount_container_filesystems(p.privileged, &p.shm).unwrap_or_else(|e| fail("mount", e));
+    mount_container_filesystems(p.privileged, p.writable_cgroups, &p.shm).unwrap_or_else(|e| fail("mount", e));
     super::hostopts::make_nodes(root, &p.host.nodes).unwrap_or_else(|e| fail("devices", e));
     for (src, target) in &p.etc_files {
         bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
@@ -1273,6 +1294,9 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     unsafe {
         libc::umount2(c".".as_ptr(), libc::MNT_DETACH);
         libc::chdir(c"/".as_ptr());
+    }
+    if let Some(paths) = &p.system_paths {
+        hide_system_paths(paths).unwrap_or_else(|e| fail("masked paths", e));
     }
     if p.readonly_rootfs {
         // Only the root itself: volumes, tmpfs and /dev stay as they are.
@@ -1383,6 +1407,11 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     if let Some(adj) = p.host.oom_score_adj {
         super::hostopts::set_oom_score_adj(adj).unwrap_or_else(|e| fail("oom score", e));
     }
+    // Before the filter, as runc does, so a profile need not allow reading
+    // /etc/passwd and /etc/group.
+    let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
+    // The user's /etc/group memberships and --group-add, as Docker gives them.
+    let groups = super::hostopts::supplementary_groups(&p.user, uid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
 
     for cap in 0..=LAST_CAP {
         if !p.privileged && p.caps & (1 << cap) == 0 {
@@ -1401,10 +1430,12 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // While still root with CAP_SYS_ADMIN, which installing a filter needs.
     // Without the default profile the host boundary stays: vsock is not
     // namespaced, and privileges inside the VM are no reason to reach the host.
-    super::seccomp::install(p.seccomp.then_some(p.caps)).unwrap_or_else(|e| fail("seccomp", e));
-    let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
-    // The user's /etc/group memberships and --group-add, as Docker gives them.
-    let groups = super::hostopts::supplementary_groups(&p.user, uid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
+    let filter = match (&p.profile, p.seccomp) {
+        (_, false) => &super::seccomp::Filter::Boundary,
+        (Some(custom), true) => custom,
+        (None, true) => &super::seccomp::Filter::Default(p.caps),
+    };
+    super::seccomp::install(filter).unwrap_or_else(|e| fail("seccomp", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
@@ -1460,7 +1491,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
 /// /dev/pts, /dev/shm, /dev/mqueue and a read-only cgroup view. Relative
 /// paths: the current directory is the container root. A privileged
 /// container gets the VM's devices and writable /sys and cgroups instead.
-fn mount_container_filesystems(privileged: bool, shm: &Shm) -> io::Result<()> {
+fn mount_container_filesystems(privileged: bool, writable_cgroups: bool, shm: &Shm) -> io::Result<()> {
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let ro = if privileged { 0 } else { libc::MS_RDONLY };
     for d in [c"proc", c"sys", c"dev"] {
@@ -1533,10 +1564,8 @@ fn mount_container_filesystems(privileged: bool, shm: &Shm) -> io::Result<()> {
     }
     sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
     sys::mkdir(c"sys/fs/cgroup", 0o755);
-    sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | ro, None)?;
-    if !privileged {
-        harden_proc()?;
-    }
+    let cgroups_ro = if writable_cgroups { 0 } else { ro };
+    sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | cgroups_ro, None)?;
     Ok(())
 }
 
@@ -1582,33 +1611,42 @@ fn copy_host_devices(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes the dangerous parts of /proc read-only or hides them, as Docker's
-/// default `readonlyPaths` and `maskedPaths` do. The container is real root
-/// (no user namespace), and these sysctls and files are not namespaced, so
-/// without this a container could set `kernel.core_pattern` or
-/// `kernel.modprobe` and run code on the host. Paths are relative to the
-/// container root (the current directory before pivot_root).
-fn harden_proc() -> io::Result<()> {
-    let ro = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-    // /proc/sys holds writable sysctls (core_pattern, modprobe, …): a path
-    // to host code. This one must succeed.
-    sys::mount(c"proc/sys", c"proc/sys", c"none", libc::MS_BIND, None)?;
-    sys::remount(c"proc/sys", ro as libc::c_ulong)?;
-    // The rest are best-effort: a path the guest kernel lacks is already
-    // absent, so failing to cover it is not a hole.
-    for p in [c"proc/sysrq-trigger", c"proc/irq", c"proc/bus", c"proc/fs"] {
-        if sys::mount(p, p, c"none", libc::MS_BIND, None).is_ok() {
-            let _ = sys::remount(p, ro as libc::c_ulong);
+/// Hides `paths.masked` (a file behind /dev/null, a directory behind an
+/// empty read-only tmpfs) and makes `paths.readonly` read-only, as runc
+/// does with Docker's `MaskedPaths` and `ReadonlyPaths`. The container is
+/// real root (no user namespace) and much of /proc is not namespaced, so
+/// the defaults keep it from setting `kernel.core_pattern` and running code
+/// on the host. Runs in the container's root: a path it lacks is skipped.
+fn hide_system_paths(paths: &super::hostopts::SystemPaths) -> io::Result<()> {
+    let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    for p in &paths.readonly {
+        let c = CString::new(p.as_str())?;
+        match sys::mount(&c, &c, c"none", libc::MS_BIND | libc::MS_REC, None) {
+            Err(e) if missing(&e) => continue,
+            r => r.map_err(|e| io::Error::new(e.kind(), format!("{p}: {e}")))?,
         }
+        // The flags the mount already has must stay: the kernel refuses a
+        // remount that would drop a locked one.
+        // SAFETY: statvfs fills the zeroed struct for a valid path.
+        let kept = unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC)
+        };
+        sys::mount(&c, &c, c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | kept as libc::c_ulong, None).map_err(|e| io::Error::new(e.kind(), format!("{p}: {e}")))?;
     }
-    // Hide files that leak host memory or kernel addresses, by covering them
-    // with /dev/null (already created above).
-    for p in [c"proc/kcore", c"proc/keys", c"proc/latency_stats", c"proc/timer_list", c"proc/timer_stats", c"proc/sched_debug", c"proc/interrupts"] {
-        let _ = sys::mount(c"dev/null", p, c"none", libc::MS_BIND, None);
-    }
-    // Directories to hide, covered with an empty read-only tmpfs.
-    for p in [c"proc/scsi", c"proc/acpi", c"proc/asound", c"sys/firmware", c"sys/devices/virtual/powercap"] {
-        let _ = sys::mount(c"tmpfs", p, c"tmpfs", (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, Some(c"size=0k"));
+    for p in &paths.masked {
+        let c = CString::new(p.as_str())?;
+        match sys::mount(c"/dev/null", &c, c"none", libc::MS_BIND, None) {
+            Ok(()) => {}
+            Err(e) if missing(&e) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                sys::mount(c"tmpfs", &c, c"tmpfs", libc::MS_RDONLY, None).map_err(|e| io::Error::new(e.kind(), format!("{p}: {e}")))?;
+            }
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{p}: {e}"))),
+        }
     }
     Ok(())
 }
