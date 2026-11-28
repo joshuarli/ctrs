@@ -14,14 +14,13 @@ campaign closes; [README](../README.md) claims nothing beyond it.
 | **refused** | Unsupported: the request fails with an error. Still a missing feature. |
 | **wrong** | Accepted with wrong behavior: success is returned, but the effect differs from the reference or is absent. |
 
-Rows marked *in D1* are being changed by that lane; the status
-shown is the one at the recorded revision. Kubernetes is excluded.
+The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 ## Recorded run
 
 | Identity | Value |
 | --- | --- |
-| ctrs | `8354088` host binary and initramfs; guest kernel `Image` built 2026-11-16 (predates `guest/kernel/patches/0006`–`0017`) |
+| ctrs | `8354088` for the Compose, ecosystem and e2e results; `d670da8` for `tests/compat-buildx.sh`; the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -45,7 +44,7 @@ run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
 guest kernel patches this run's `Image` predates; that row rests on the last
 green full run at `b5ec34b`.
 
-**Rows:** 125 — verified 79 (one of them at `b5ec34b`), unqualified 9, refused 11, wrong 26; 11 rows are in D1. Kubernetes is the one excluded row.
+**Rows:** 125 — verified 98 (one of them at `b5ec34b`), unqualified 8, refused 9, wrong 10. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -65,13 +64,13 @@ green full run at `b5ec34b`.
 | Mounts: missing bind source | verified | e2e `bind-mount-missing`; compose `bind-missing-source-refused` | |
 | Mounts: volume driver options (`type=nfs`, `o=bind`) | unqualified | `daemon/volumes.rs` | |
 | Mounts: `npipe`, `cluster`, `image` types | refused | `api.rs` `mounts` | |
-| Mounts: BindOptions.Propagation | wrong, *in D1* | `api.rs` `mounts` reads no BindOptions | |
-| Mounts: VolumeOptions.Subpath | wrong, *in D1* | `api.rs` `mounts` | |
-| VolumesFrom | wrong | compose `volumes-from-mounts` fails on ctrs | not read at all; the container starts without the mounts |
+| Mounts: BindOptions (Propagation, NonRecursive, ReadOnlyNonRecursive, ReadOnlyForceRecursive, CreateMountpoint) | verified | compat-semantics `bind-*`, `propagation-*` | read-only binds are recursive, as Docker 25+ |
+| Mounts: VolumeOptions.Subpath | verified | compat-semantics `volume-subpath*` | escapes refused |
+| VolumesFrom | verified | compat-semantics `volumes-from*`; compose `volumes-from-mounts` | a VolumeDriver other than `local` is refused |
 | Memory, NanoCpus, CpuQuota/CpuPeriod, CpuShares, PidsLimit | verified | e2e `limit-*`, `oom-kill` | |
-| CpusetCpus, CpusetMems | wrong, *in D1* | `api.rs` `limits_from`; `--cpuset-cpus 0` leaves `Cpus_allowed_list 0-5` (reference: `0`) | not read; no warning |
-| MemoryReservation, MemorySwap, MemorySwappiness | wrong, *in D1* | `api.rs` `limits_from` | |
-| OomKillDisable, OomScoreAdj, Blkio*, CpuRealtime* | wrong, *in D1* | `api.rs` `limits_from` | |
+| CpusetCpus, CpusetMems | verified | compat-semantics `cpuset-*`, `update-cpuset` | |
+| MemoryReservation, MemorySwap; MemorySwappiness | verified; warned | compat-semantics `memory-*`, `*-discarded` | swappiness gets Docker's discard warning on cgroup v2 |
+| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-*`, `cpu-rt-*` | blkio limits fail at start on this guest kernel as on the reference (CTRS-35) |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
 | Ulimits | unqualified | `daemon/hostopts.rs` | no test checks a limit; `nofile` defaults to 1048576 |
 | Sysctls | verified | e2e `unpriv-sysctl-wins` | |
@@ -81,17 +80,17 @@ green full run at `b5ec34b`.
 | Privileged, CapAdd, CapDrop | verified | e2e `priv-*`, `cap-*` | |
 | ReadonlyRootfs | verified | e2e `read-only*` | |
 | SecurityOpt `seccomp=unconfined`, `no-new-privileges` | verified | e2e `seccomp-unconfined`, `no-new-privs` | |
-| SecurityOpt custom seccomp profile, apparmor, label | wrong, *in D1* | `engine.rs` `security_flags` | stored and shown by inspect, never applied |
-| PidMode, IpcMode, UTSMode | wrong, *in D1* | `ctrs-init` `container.rs` always makes new PID, UTS and IPC namespaces; `--pid host` sees 3 processes (reference: the host's) | |
-| UsernsMode, CgroupnsMode, CgroupParent | wrong, *in D1* | not read | |
+| SecurityOpt: custom seccomp profile, no-new-privileges, systempaths, writable-cgroups; apparmor and label | verified; same as reference | compat-semantics `seccomp-*`, `no-new-privileges*`, `masked-*`, `writable-cgroups`, `apparmor-no-lsm` | the guest kernel has no LSM, as on the reference |
+| PidMode, IpcMode, UTSMode (host, container, shareable, none) | verified | compat-semantics `pid-*`, `ipc-*`, `uts-*` | |
+| CgroupnsMode, CgroupParent, UsernsMode host; other UsernsMode values | verified; same as reference | compat-semantics `cgroupns-*`, `cgroup-parent`, `userns-host` | |
 | NetworkMode bridge, none, host, `container:` | verified | e2e `none-*`, `host-net`, `netns-*` | |
 | NetworkingConfig: several networks, aliases, IPv4/IPv6 address, MAC | verified | e2e `static-*`, `ipv6-static*`, `dns-alias`; compose `scale-dns-every-replica` | |
 | PortBindings, PublishAllPorts, ExposedPorts | verified | e2e `port-*`, `udp-*` | |
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
-| LogConfig `json-file`, `local`, `none`, max-size/max-file | unqualified, *in D1* | `daemon/logfile.rs` | |
-| LogConfig other drivers (syslog, fluentd, gelf, …) | wrong, *in D1* | `logfile.rs` `LogConfig::from_host` | kept locally only, nothing delivered |
+| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*` | |
+| LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown` | a slow destination drops lines where Docker blocks (CTRS-34); TLS transports refused |
 | `platform` query | verified | e2e `rosetta-*`, `native-again` | |
-| `/.dockerenv` in the container | wrong | Testcontainers default run; `ls /.dockerenv` | absent; Docker creates it and tools detect containers by it |
+| `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
 
 ## Containers: operations
 
@@ -106,11 +105,11 @@ green full run at `b5ec34b`.
 | stats (stream, one-shot, memory, pids) | verified | e2e `stats*` | CPU throttling and `num_procs` always zero |
 | top | verified | e2e `top*` | `ps_args` ignored: fixed columns |
 | update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*` | |
-| update: other resource fields | wrong, *in D1* | `ops.rs` `update` | |
+| update: every resource field | verified | compat-semantics `update-*` | real-time CPU fields refused on update (the reference accepts them with no effect) |
 | rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*` | |
 | export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*` | |
 | archive GET/HEAD, PUT relative members | verified | e2e `cp-*` | |
-| archive PUT absolute member names with `noOverwriteDirNonDir` | refused | compose `secrets-injected-up` | Docker accepts; Compose's `environment:`/`content:` secrets and configs fail |
+| archive PUT absolute member names with `noOverwriteDirNonDir` | verified | compat-semantics `archive-absolute-member*`; compose `secrets-injected-up` | |
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
 | prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
 | list filters | verified | e2e `filter-*` | |
@@ -129,9 +128,9 @@ green full run at `b5ec34b`.
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*` | |
-| list `label` filter | wrong | `api.rs` `images` matches labels against null; a `LABEL`led image is not listed (reference lists it) | never matches |
+| list `label` filter | verified | compat-semantics `images-label-*` | |
 | dangling images after a re-tag | wrong | `api.rs` `images` | ctrs keeps no untagged image; `dangling=true` is always empty |
-| prune with `label` or `until` filter | wrong | Testcontainers `ryuk-prune-keeps-unlabelled-images`; API reproduction | filters ignored: every unused image is deleted |
+| prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images` | |
 | distribution inspect | refused | not routed | |
 
 ## Build
@@ -193,7 +192,7 @@ Each row is `tests/compose.py`; every check passed on the reference.
 | `--scale` up and down, DNS for every replica | verified | `scale-*` | |
 | Profiles | verified | `profiles-*` | |
 | File secrets and configs: content, read-only, live edit | verified | `secret-file-*`, `config-file-*` | |
-| `environment:` secrets, `content:` configs, mode | refused | `secrets-injected-up`, `secret-env-content`, `config-content-*` | the archive PUT row above |
+| `environment:` secrets, `content:` configs, mode | verified | `secrets-injected-up`, `secret-env-content`, `config-content-*` | |
 | `develop.watch` sync, atomic save, burst, delete | verified | `watch-sync-*` | |
 | `develop.watch` sync+restart, rebuild | verified | `watch-sync-restart`, `watch-rebuild*` | |
 | External network and volume; `down -v` keeps them | verified | `external-*`, `down-v-keeps-*` | |
@@ -201,7 +200,7 @@ Each row is `tests/compose.py`; every check passed on the reference.
 | Cleanup scoped to the project | verified | `down-v-removes-project-volume`, `down-v-keeps-other-project`, `down-v-keeps-bystander`, `*-cleaned` | |
 | Client cancellation during build and during `up` | verified | `cancel-build-*`, `cancelup-*` | |
 | Engine restart during `up`; truthful state, convergence | verified | `restartup-*`, `recovery-truthful` | |
-| `volumes_from` | wrong | `volumes-from-mounts` | the VolumesFrom row |
+| `volumes_from` | verified | `volumes-from-mounts` | |
 
 ## Host-boundary contracts
 
@@ -223,15 +222,15 @@ port mappings and single project share are not adopted.
 - Recovery truthfulness: `recovery-truthful`, `*-state-truthful`,
   `recovery-restart-policy-honored` (verified).
 - Cleanup that leaves unrelated state alone: `down-v-keeps-*`, `*-cleaned`
-  (verified); label-scoped image prune (wrong).
+  (verified); label-scoped image prune (verified).
 
 ## Client ecosystem
 
 | Workload | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| Testcontainers with defaults, in a container on the engine | wrong | `tests/ecosystem/testcontainers.py` | fails: Ryuk unreachable (no `/.dockerenv`, gateway port refused) |
+| Testcontainers with defaults, in a container on the engine | wrong | `tests/ecosystem/testcontainers.py` | fails: Ryuk unreachable (gateway port refused, CTRS-28) |
 | Testcontainers with `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` | verified | same suite: Postgres, Redis, network name and alias, exec, logs, Ryuk reaping | diagnostic run |
-| Testcontainers Ryuk prune | wrong | `ryuk-prune-keeps-unlabelled-images` | deletes every unused image |
+| Testcontainers Ryuk prune | verified | `ryuk-prune-keeps-unlabelled-images` | |
 | Dev Containers `up` with local and published features | wrong | `tests/ecosystem/devcontainer.py` `up-succeeds` | fails: the CLI's UID rebuild `FROM` the tagless features image (Build row) |
 
 ## Running the suites
