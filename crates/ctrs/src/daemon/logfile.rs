@@ -106,6 +106,33 @@ const CACHE: [&str; 4] = ["cache-disabled", "cache-max-size", "cache-max-file", 
 /// What `labels`, `env` and `tag` add to every record (and `--details`).
 const ATTRS: [&str; 5] = ["labels", "labels-regex", "env", "env-regex", "tag"];
 
+/// A Go duration as the drivers' options take one: `500ms`, `2s`, `1m30s`;
+/// a bare number is milliseconds, as fluentd's options read it.
+fn parse_duration(v: &str) -> Option<Duration> {
+    if let Ok(ms) = v.parse::<u64>() {
+        return Some(Duration::from_millis(ms));
+    }
+    let mut total = Duration::ZERO;
+    let mut rest = v;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').filter(|i| *i > 0)?;
+        let n: f64 = rest[..digits].parse().ok()?;
+        let unit_end = rest[digits..].find(|c: char| c.is_ascii_digit()).map_or(rest.len(), |i| i + digits);
+        let scale = match &rest[digits..unit_end] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += Duration::from_secs_f64(n * scale);
+        rest = &rest[unit_end..];
+    }
+    Some(total)
+}
+
 /// Go's `strconv.ParseBool`.
 fn parse_bool(v: &str) -> Option<bool> {
     match v {
@@ -261,6 +288,25 @@ impl LogConfig {
             {
                 return Err(format!("invalid value for {key}: {v}"));
             }
+        }
+        for key in ["gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay", "fluentd-max-retries"] {
+            if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
+                && v.parse::<u64>().is_err()
+            {
+                return Err(format!("invalid value for {key}: {v}"));
+            }
+        }
+        for key in ["fluentd-retry-wait", "fluentd-write-timeout", "fluentd-async-reconnect-interval"] {
+            if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
+                && parse_duration(v).is_none()
+            {
+                return Err(format!("invalid value for {key}: {v}"));
+            }
+        }
+        if let Some(v) = self.config.get("fluentd-buffer-limit").filter(|v| !v.is_empty())
+            && parse_size(v).is_none()
+        {
+            return Err(format!("invalid value for fluentd-buffer-limit: {v}"));
         }
         if parse_bool(opt("fluentd-request-ack")) == Some(true) {
             return Err("fluentd-request-ack is not supported by ctrs: it sends without waiting for acknowledgements".into());
@@ -912,9 +958,15 @@ mod tests {
         assert_eq!(refused("gelf", serde_json::json!({})), "gelf-address is a required parameter");
         assert!(refused("json-file", serde_json::json!({"labels-regex": "^a"})).contains("not supported"));
         assert!(refused("fluentd", serde_json::json!({"fluentd-request-ack": "true"})).contains("not supported"));
+        assert_eq!(refused("fluentd", serde_json::json!({"fluentd-retry-wait": "soon"})), "invalid value for fluentd-retry-wait: soon");
+        assert_eq!(refused("gelf", serde_json::json!({"gelf-address": "tcp://x:1", "gelf-tcp-max-reconnect": "-1"})), "invalid value for gelf-tcp-max-reconnect: -1");
         assert!(host("none", serde_json::json!({"anything": "goes"})).is_ok());
         assert!(host("json-file", serde_json::json!({"mode": "non-blocking", "max-buffer-size": "1m", "compress": "true", "labels": "a", "tag": "t"})).is_ok());
         assert!(host("fluentd", serde_json::json!({"fluentd-address": "logs:24224", "fluentd-async": "true", "cache-max-size": "5m"})).is_ok());
+        assert_eq!(parse_duration("1500"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2x"), None);
     }
 
     fn ctx() -> LogContext {

@@ -23,8 +23,11 @@ use ctrs_proto::Stream;
 use super::{LogConfig, LogContext, Record};
 
 /// Records a sink holds for a destination that is slower than the
-/// container: beyond this many lines, new ones are dropped.
+/// container: beyond this many lines, or the driver's buffer limit in
+/// bytes, new ones are dropped.
 const QUEUE: usize = 4096;
+/// The buffer limit when the options set none: fluentd's default.
+const BUFFER: usize = 1 << 20;
 /// The longest one write may take before the record is given up.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a closing sink keeps sending what is still queued.
@@ -130,8 +133,9 @@ enum Conn {
 }
 
 impl Conn {
-    /// Dials as Go's `net.Dial` does, with its error text.
-    fn dial(address: &Address) -> Result<Conn, String> {
+    /// Dials as Go's `net.Dial` does, with its error text; writes on a
+    /// stream give up after `write_timeout`.
+    fn dial(address: &Address, write_timeout: Duration) -> Result<Conn, String> {
         let dial_err = |proto: &str, addr: &str, e: io::Error| format!("dial {proto} {addr}: connect: {}", go_error(&e));
         match address {
             Address::Udp(a) => {
@@ -146,7 +150,7 @@ impl Conn {
                 for target in a.to_socket_addrs().map_err(|e| format!("dial tcp {a}: {}", go_error(&e)))? {
                     match TcpStream::connect_timeout(&target, WRITE_TIMEOUT) {
                         Ok(s) => {
-                            s.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| dial_err("tcp", a, e))?;
+                            s.set_write_timeout(Some(write_timeout)).map_err(|e| dial_err("tcp", a, e))?;
                             return Ok(Conn::Tcp(s));
                         }
                         Err(e) => last = dial_err("tcp", &target.to_string(), e),
@@ -156,7 +160,7 @@ impl Conn {
             }
             Address::Unix(p) => {
                 let s = UnixStream::connect(p).map_err(|e| dial_err("unix", &p.display().to_string(), e))?;
-                s.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| dial_err("unix", &p.display().to_string(), e))?;
+                s.set_write_timeout(Some(write_timeout)).map_err(|e| dial_err("unix", &p.display().to_string(), e))?;
                 Ok(Conn::Unix(s))
             }
             Address::Unixgram(p) => {
@@ -215,6 +219,18 @@ enum Compression {
     None,
 }
 
+/// How a sink sends a message again after a failed write: a fresh
+/// connection, after `wait` (doubling each time with `backoff`), up to
+/// `attempts` times. srslog tries once; go-gelf's TCP writer and the
+/// fluent logger take their counts from `gelf-tcp-max-reconnect`,
+/// `gelf-tcp-reconnect-delay`, `fluentd-max-retries` and `fluentd-retry-wait`.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    attempts: u32,
+    wait: Duration,
+    backoff: bool,
+}
+
 /// A container's open log destination. Dropping it stops its thread, after
 /// sending what is queued for at most [`DRAIN`] and one write, and joins it.
 pub struct Sink {
@@ -223,6 +239,9 @@ pub struct Sink {
     thread: Option<JoinHandle<()>>,
     id: String,
     warned: AtomicBool,
+    /// Bytes queued and not yet sent, against `limit`.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
 }
 
 impl std::fmt::Debug for Sink {
@@ -247,6 +266,18 @@ impl Sink {
     /// the container cannot start.
     pub fn open(config: &LogConfig, ctx: &LogContext) -> Result<Sink, String> {
         let opt = |k: &str| config.config.get(k).map(String::as_str).unwrap_or("");
+        let number = |k: &str, default: u64| -> Result<u64, String> {
+            match opt(k) {
+                "" => Ok(default),
+                v => v.parse().map_err(|_| format!("invalid value for {k}: {v}")),
+            }
+        };
+        let duration = |k: &str, default: Duration| -> Result<Duration, String> {
+            match opt(k) {
+                "" => Ok(default),
+                v => super::parse_duration(v).ok_or_else(|| format!("invalid value for {k}: {v}")),
+            }
+        };
         let tag = super::render_tag(opt("tag"), ctx)?;
         let (address, format, lazy) = match config.kind.as_str() {
             "syslog" => {
@@ -284,35 +315,77 @@ impl Sink {
             }
             other => return Err(format!("{other} is not a remote log driver")),
         };
-        let conn = if lazy { None } else { Some(Conn::dial(&address)?) };
+        let retry = match config.kind.as_str() {
+            "gelf" if matches!(address, Address::Tcp(_)) => {
+                Retry { attempts: number("gelf-tcp-max-reconnect", 3)? as u32, wait: Duration::from_secs(number("gelf-tcp-reconnect-delay", 1)?), backoff: false }
+            }
+            // An async logger reconnects at its own interval, when one is given.
+            "fluentd" if lazy && !opt("fluentd-async-reconnect-interval").is_empty() => Retry {
+                attempts: number("fluentd-max-retries", u64::from(i32::MAX as u32))?.min(u64::from(u32::MAX)) as u32,
+                wait: duration("fluentd-async-reconnect-interval", Duration::from_secs(1))?,
+                backoff: false,
+            },
+            "fluentd" => Retry {
+                attempts: number("fluentd-max-retries", u64::from(i32::MAX as u32))?.min(u64::from(u32::MAX)) as u32,
+                wait: duration("fluentd-retry-wait", Duration::from_secs(1))?,
+                backoff: true,
+            },
+            _ => Retry { attempts: 1, wait: Duration::ZERO, backoff: false },
+        };
+        let limit = match (config.kind.as_str(), opt("fluentd-buffer-limit"), opt("max-buffer-size")) {
+            ("fluentd", v, _) if !v.is_empty() => super::parse_size(v).ok_or_else(|| format!("invalid value for fluentd-buffer-limit: {v}"))? as usize,
+            (_, _, v) if !v.is_empty() => super::parse_size(v).ok_or_else(|| format!("invalid value for max-buffer-size: {v}"))? as usize,
+            _ => BUFFER,
+        };
+        let write_timeout = duration("fluentd-write-timeout", WRITE_TIMEOUT)?;
+        let conn = if lazy { None } else { Some(Conn::dial(&address, write_timeout)?) };
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let closing = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let id = ctx.id[..ctx.id.len().min(12)].to_owned();
-        let stop = closing.clone();
-        let thread = std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(rx, &stop, address, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
-        Ok(Sink { tx: Some(tx), closing, thread: Some(thread), id, warned: AtomicBool::new(false) })
+        let link = Link { address, write_timeout, retry };
+        let (stop, sent) = (closing.clone(), queued.clone());
+        let thread = std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(rx, &stop, &sent, link, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
+        Ok(Sink { tx: Some(tx), closing, thread: Some(thread), id, warned: AtomicBool::new(false), queued, limit })
     }
 
     /// Queues a record; one that does not fit is dropped, with one warning.
     pub fn send(&self, rec: Record) {
-        if let Some(Err(TrySendError::Full(_))) = self.tx.as_ref().map(|tx| tx.try_send(rec))
-            && !self.warned.swap(true, Ordering::Relaxed)
-        {
+        let size = rec.data.len();
+        let full = self.queued.load(Ordering::Relaxed) + size > self.limit
+            || match self.tx.as_ref().map(|tx| tx.try_send(rec)) {
+                Some(Err(TrySendError::Full(_))) => true,
+                _ => {
+                    self.queued.fetch_add(size, Ordering::Relaxed);
+                    false
+                }
+            };
+        if full && !self.warned.swap(true, Ordering::Relaxed) {
             crate::diag::warn!("log destination too slow; dropping output", id = self.id);
         }
     }
 }
 
+/// Where a sink sends and how it reconnects.
+struct Link {
+    address: Address,
+    write_timeout: Duration,
+    retry: Retry,
+}
+
 /// The sending thread: one message per record, sent again on a fresh
 /// connection once if the first try fails, as srslog and go-gelf retry.
 /// Ends when its sink is gone, sending what is left for at most [`DRAIN`].
-fn deliver(rx: Receiver<Record>, closing: &AtomicBool, address: Address, mut conn: Option<Conn>, format: Format) {
+fn deliver(rx: Receiver<Record>, closing: &AtomicBool, queued: &std::sync::atomic::AtomicUsize, link: Link, mut conn: Option<Conn>, format: Format) {
     let mut deadline: Option<Instant> = None;
-    loop {
+    let over = |deadline: &mut Option<Instant>| {
         if deadline.is_none() && closing.load(Ordering::Relaxed) {
-            deadline = Some(Instant::now() + DRAIN);
+            *deadline = Some(Instant::now() + DRAIN);
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        deadline.is_some_and(|d| Instant::now() >= d)
+    };
+    loop {
+        if over(&mut deadline) {
             return;
         }
         let rec = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -320,12 +393,27 @@ fn deliver(rx: Receiver<Record>, closing: &AtomicBool, address: Address, mut con
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        queued.fetch_sub(rec.data.len(), Ordering::Relaxed);
         for msg in format.encode(&rec) {
-            let sent = conn.as_mut().is_some_and(|c| c.send(&msg).is_ok());
-            if !sent {
-                conn = Conn::dial(&address).ok();
-                if let Some(c) = conn.as_mut() {
-                    let _ = c.send(&msg);
+            if conn.as_mut().is_some_and(|c| c.send(&msg).is_ok()) {
+                continue;
+            }
+            let mut wait = link.retry.wait;
+            for _ in 0..link.retry.attempts {
+                // Waits in short steps, so a closing sink does not linger.
+                let until = Instant::now() + wait;
+                while Instant::now() < until && !over(&mut deadline) {
+                    std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
+                }
+                if over(&mut deadline) {
+                    return;
+                }
+                conn = Conn::dial(&link.address, link.write_timeout).ok();
+                if conn.as_mut().is_some_and(|c| c.send(&msg).is_ok()) {
+                    break;
+                }
+                if link.retry.backoff {
+                    wait = (wait * 2).min(Duration::from_secs(60));
                 }
             }
         }
@@ -674,6 +762,42 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert_eq!(got.last(), Some(&0x80), "an empty option map ends it");
+    }
+
+    #[test]
+    fn a_dropped_tcp_connection_is_dialed_again() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let sink = Sink::open(&config("gelf", &[("gelf-address", &format!("tcp://{addr}")), ("gelf-tcp-reconnect-delay", "0")]), &ctx()).unwrap();
+        drop(l.accept().unwrap().0);
+        let again = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            got
+        });
+        // The first write may still land in the closed socket's buffer; keep
+        // writing until the sink notices and dials again.
+        for i in 0..50 {
+            sink.send(rec(Stream::Stdout, &format!("line-{i}\n")));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(sink);
+        let got = String::from_utf8_lossy(&again.join().unwrap()).into_owned();
+        assert!(got.contains("line-49"), "{got}");
+    }
+
+    #[test]
+    fn a_full_buffer_drops_lines_instead_of_waiting() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let sink = Sink::open(&config("fluentd", &[("fluentd-address", &addr), ("fluentd-buffer-limit", "64")]), &ctx()).unwrap();
+        sink.queued.store(60, Ordering::Relaxed);
+        sink.send(rec(Stream::Stdout, "too big for what is left\n"));
+        assert_eq!(sink.queued.load(Ordering::Relaxed), 60, "dropped, not queued");
+        sink.queued.store(0, Ordering::Relaxed);
+        drop(sink);
+        drop(l);
     }
 
     #[test]
