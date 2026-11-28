@@ -32,7 +32,7 @@ Deleted in CTRS-06/07: `ctrs-win`, `ctrs-share-proto`, `crates/ctrs/src/ui/`, `w
 
 ## Engine integration points
 
-- macOS: ad-hoc signed `ctrs` binary with entitlement `com.apple.security.virtualization`; `cargo xtask host` does both. Boots `guest/out/Image` (`cargo xtask kernel`, 6.18.58) with `initramfs.cpio` (`cargo xtask guest`); data disk `data.img` (`cargo xtask disk`). One VM, many containers.
+- macOS: ad-hoc signed `ctrs` binary with entitlement `com.apple.security.virtualization`; `cargo xtask host` does both. Boots `guest/out/Image` (`cargo xtask kernel`, 6.18.58) with `initramfs.cpio` (`cargo xtask guest`); data disk `data.img` (`cargo xtask disk`). One VM, many containers. `CTRS_PAGE_SIZE=16k` boots `guest/out/Image-16k` instead (`cargo xtask kernel --page-size 16k`). `CTRS_HUGEPAGES_2M`, `CTRS_HUGEPAGES_1G` and `CTRS_NUMA_NODES` add boot parameters (`crates/ctrs/src/guest.rs`, `KernelOptions`).
   The ext4 data disk holds named-volume contents as well as image data. An
   unmountable disk aborts guest startup. The VZ attachment uses Cached + Fsync,
   which does not guarantee flushing the drive's internal cache to permanent
@@ -81,3 +81,4 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Linux host proof | `tests/linux-host.sh` — needs Linux (N-1) |
 | Firewall | netns fixtures in `conformance/fixtures/` (CTRS-11/13) — needs the guest VM or Linux root |
+| Guest kernel options | `guest::kernel_option_tests`, xtask `page_size_*`; `tests/guest-memory.sh` (huge pages, hugetlbfs, NUMA) in a container — needs an engine |

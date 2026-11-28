@@ -3,10 +3,19 @@
 # KARCH=arm64 (default): arm64 Image for Apple Silicon. KARCH=x86_64: a
 # bzImage for Intel Macs, from ctrs.config without its Arm platform lines
 # plus ctrs-x86_64.config, cross-compiled when the container is not x86-64.
-# Runs inside a Debian container and writes /out/Image or /out/bzImage.
+# KPAGES=16k (arm64 only): the opt-in 16 KiB base-page kernel, from
+# ctrs.config with its 4 KiB page line replaced by ctrs-16k.config.
+# Runs inside a Debian container and writes /out/Image (/out/Image-16k) or
+# /out/bzImage, with the kernel's .config beside it.
 set -eu
 KVER="${KVER:-6.18.58}"
 KARCH="${KARCH:-arm64}"
+KPAGES="${KPAGES:-4k}"
+case "$KARCH-$KPAGES" in
+  *-4k) image=Image kconfig=.config ;;
+  arm64-16k) image=Image-16k kconfig=.config-16k ;;
+  *) echo "KPAGES must be 4k, or 16k for arm64" >&2; exit 1 ;;
+esac
 case "$KARCH-$(uname -m)" in
   arm64-aarch64) cross="" pkgs="" ;;
   x86_64-x86_64) cross="" pkgs=lz4 ;;
@@ -36,6 +45,11 @@ if [ "$KARCH" = x86_64 ]; then
   grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC)=' /src/ctrs.config > "$config"
   cat /src/ctrs-x86_64.config >> "$config"
 fi
+if [ "$KPAGES" = 16k ]; then
+  config=/tmp/ctrs-16k.all.config
+  grep -vx 'CONFIG_ARM64_4K_PAGES=y' /src/ctrs.config > "$config"
+  cat /src/ctrs-16k.config >> "$config"
+fi
 make -s ARCH="$KARCH" CROSS_COMPILE="$cross" allnoconfig KCONFIG_ALLCONFIG="$config"
 missing=0
 for line in $(grep -E '^CONFIG_[A-Z0-9_]+=y' "$config"); do
@@ -48,6 +62,7 @@ if [ "$KARCH" = x86_64 ]; then
   ls -la /out/bzImage
 else
   make -s -j"$(getconf _NPROCESSORS_ONLN)" ARCH=arm64 CROSS_COMPILE="$cross" Image
-  cp arch/arm64/boot/Image .config /out/
-  ls -la /out/Image
+  cp arch/arm64/boot/Image "/out/$image"
+  cp .config "/out/$kconfig"
+  ls -la "/out/$image"
 fi

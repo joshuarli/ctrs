@@ -37,6 +37,123 @@ pub struct BootOptions {
     pub memory_mib: Option<u64>,
     /// The VM's CPUs; 2 if not set.
     pub cpus: Option<usize>,
+    /// Opt-in guest kernel features; the default boots the 4 KiB kernel with
+    /// no huge pages reserved and one NUMA node.
+    pub kernel: KernelOptions,
+}
+
+/// The guest kernel's base page size: `Image` (4 KiB) or the opt-in
+/// `Image-16k`. Apple silicon has no 64 KiB translation granule.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PageSize {
+    #[default]
+    K4,
+    K16,
+}
+
+impl PageSize {
+    pub fn kib(self) -> u32 {
+        match self {
+            PageSize::K4 => 4,
+            PageSize::K16 => 16,
+        }
+    }
+}
+
+/// Guest kernel features a daemon opts into through its environment, for
+/// software qualified against them (huge pages, NUMA placement, 16 KiB
+/// pages). Each costs nothing unless set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelOptions {
+    /// `CTRS_PAGE_SIZE`: `4k` (the default) or `16k`.
+    pub page_size: PageSize,
+    /// `CTRS_HUGEPAGES_2M`: 2 MiB huge pages reserved at boot.
+    pub hugepages_2m: u32,
+    /// `CTRS_HUGEPAGES_1G`: 1 GiB huge pages reserved at boot.
+    pub hugepages_1g: u32,
+    /// `CTRS_NUMA_NODES`: the nodes the guest splits its memory into
+    /// (`numa=fake=N`); 1 is the VM's own single node.
+    pub numa_nodes: u8,
+}
+
+impl Default for KernelOptions {
+    fn default() -> Self {
+        KernelOptions { page_size: PageSize::K4, hugepages_2m: 0, hugepages_1g: 0, numa_nodes: 1 }
+    }
+}
+
+/// The most nodes the guest kernel supports (CONFIG_NODES_SHIFT=4).
+const MAX_NUMA_NODES: u8 = 16;
+/// What the guest keeps outside its huge page pools, at the least.
+const UNRESERVED_MIB: u64 = 1024;
+
+impl KernelOptions {
+    pub fn from_env() -> io::Result<KernelOptions> {
+        Self::parse(|name| std::env::var(name).ok()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    fn parse(var: impl Fn(&str) -> Option<String>) -> Result<KernelOptions, String> {
+        let var = |name: &str| var(name).filter(|v| !v.is_empty());
+        let mut options = KernelOptions::default();
+        if let Some(v) = var("CTRS_PAGE_SIZE") {
+            options.page_size = match v.as_str() {
+                "4k" | "4096" => PageSize::K4,
+                "16k" | "16384" => PageSize::K16,
+                _ => return Err(format!("CTRS_PAGE_SIZE={v}: want 4k or 16k (Apple silicon has no 64 KiB pages)")),
+            };
+        }
+        for (name, count) in [("CTRS_HUGEPAGES_2M", &mut options.hugepages_2m), ("CTRS_HUGEPAGES_1G", &mut options.hugepages_1g)] {
+            if let Some(v) = var(name) {
+                *count = v.parse().map_err(|_| format!("{name}={v}: want a number of huge pages"))?;
+            }
+        }
+        if let Some(v) = var("CTRS_NUMA_NODES") {
+            options.numa_nodes = v.parse().ok().filter(|n| (1..=MAX_NUMA_NODES).contains(n))
+                .ok_or_else(|| format!("CTRS_NUMA_NODES={v}: want 1 through {MAX_NUMA_NODES}"))?;
+        }
+        Ok(options)
+    }
+
+    /// Bytes the huge page pools take out of the VM's memory.
+    fn reserved_bytes(&self) -> u64 {
+        (u64::from(self.hugepages_2m) << 21) + (u64::from(self.hugepages_1g) << 30)
+    }
+
+    /// Refuses pools that would leave the guest too little memory to boot.
+    fn check(&self, memory_mib: u64) -> Result<(), String> {
+        let reserved_mib = self.reserved_bytes() >> 20;
+        if reserved_mib + UNRESERVED_MIB > memory_mib {
+            return Err(format!(
+                "CTRS_HUGEPAGES_2M={} and CTRS_HUGEPAGES_1G={} reserve {reserved_mib} MiB of the VM's {memory_mib} MiB: \
+                 leave at least {UNRESERVED_MIB} MiB unreserved (reserve fewer, or raise CTRS_MEMORY_MIB)",
+                self.hugepages_2m, self.hugepages_1g
+            ));
+        }
+        Ok(())
+    }
+
+    /// The kernel command-line parameters these options add.
+    fn cmdline(&self) -> String {
+        let mut args = String::new();
+        for (size, count) in [("2M", self.hugepages_2m), ("1G", self.hugepages_1g)] {
+            if count > 0 {
+                args.push_str(&format!(" hugepagesz={size} hugepages={count}"));
+            }
+        }
+        if self.numa_nodes > 1 {
+            args.push_str(&format!(" numa=fake={}", self.numa_nodes));
+        }
+        args
+    }
+
+    /// The kernel file in the guest directory.
+    fn kernel_file(&self) -> Result<&'static str, String> {
+        match self.page_size {
+            PageSize::K4 => Ok(KERNEL),
+            PageSize::K16 if cfg!(target_arch = "aarch64") => Ok("Image-16k"),
+            PageSize::K16 => Err("CTRS_PAGE_SIZE=16k: 16 KiB pages need the arm64 guest of an Apple silicon Mac".into()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -93,10 +210,14 @@ impl Guest {
         if !opts.console && opts.console_file.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         }
+        let memory_mib = opts.memory_mib.unwrap_or(1024);
+        let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
+        opts.kernel.check(memory_mib).map_err(invalid)?;
+        cmdline.push_str(&opts.kernel.cmdline());
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
-            memory_mib: opts.memory_mib.unwrap_or(1024),
-            kernel: dir.join(KERNEL),
+            memory_mib,
+            kernel: dir.join(opts.kernel.kernel_file().map_err(invalid)?),
             initrd: dir.join("initramfs.cpio"),
             cmdline,
             console: console_fd(opts)?,
@@ -326,8 +447,11 @@ fn translated() -> bool {
 fn missing_kernel(kernel: &std::path::Path, exe: Option<&std::path::Path>) -> io::Error {
     let msg = match exe {
         Some(exe) if !exe.exists() => format!("{} was deleted or moved while it ran: rebuild it with `cargo xtask host`", "the ctrs binary"),
-        // The whole path, so it shows where ctrs looked.
-        _ => format!("the guest kernel {} is missing: rebuild it with `cargo xtask kernel`", std::path::absolute(kernel).unwrap_or_else(|_| kernel.to_owned()).display()),
+        _ => {
+            let build = if kernel.file_name().is_some_and(|n| n == "Image-16k") { "cargo xtask kernel --page-size 16k" } else { "cargo xtask kernel" };
+            // The whole path, so it shows where ctrs looked.
+            format!("the guest kernel {} is missing: rebuild it with `{build}`", std::path::absolute(kernel).unwrap_or_else(|_| kernel.to_owned()).display())
+        }
     };
     io::Error::new(io::ErrorKind::NotFound, msg)
 }
@@ -397,5 +521,80 @@ mod disk_expansion_tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(expand_data_disk(&link, 32 * 1024).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod kernel_option_tests {
+    use super::*;
+
+    fn parse(vars: &[(&str, &str)]) -> Result<KernelOptions, String> {
+        KernelOptions::parse(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned()))
+    }
+
+    #[test]
+    fn unset_or_empty_is_the_default_kernel_and_command_line() {
+        for vars in [&[][..], &[("CTRS_PAGE_SIZE", ""), ("CTRS_HUGEPAGES_2M", ""), ("CTRS_NUMA_NODES", "")][..]] {
+            let options = parse(vars).unwrap();
+            assert_eq!(options, KernelOptions::default());
+            assert_eq!(options.cmdline(), "");
+            assert_eq!(options.reserved_bytes(), 0);
+            assert_eq!(options.kernel_file(), Ok(KERNEL));
+        }
+        assert_eq!(parse(&[("CTRS_NUMA_NODES", "1")]).unwrap().cmdline(), "", "one node is the VM's own");
+    }
+
+    #[test]
+    fn options_become_boot_parameters() {
+        let options = parse(&[("CTRS_HUGEPAGES_2M", "512"), ("CTRS_HUGEPAGES_1G", "2"), ("CTRS_NUMA_NODES", "2")]).unwrap();
+        assert_eq!(options.cmdline(), " hugepagesz=2M hugepages=512 hugepagesz=1G hugepages=2 numa=fake=2");
+        assert_eq!(options.reserved_bytes(), 3 << 30);
+        assert_eq!(parse(&[("CTRS_HUGEPAGES_1G", "1")]).unwrap().cmdline(), " hugepagesz=1G hugepages=1");
+    }
+
+    #[test]
+    fn page_size_selects_the_kernel_file() {
+        for value in ["16k", "16384"] {
+            let options = parse(&[("CTRS_PAGE_SIZE", value)]).unwrap();
+            assert_eq!(options.page_size, PageSize::K16, "{value}");
+            assert_eq!(options.page_size.kib(), 16);
+            assert_eq!(options.cmdline(), "", "the page size is the kernel's, not a parameter");
+            if cfg!(target_arch = "aarch64") {
+                assert_eq!(options.kernel_file(), Ok("Image-16k"));
+            } else {
+                assert!(options.kernel_file().is_err(), "an x86-64 guest has no 16 KiB kernel");
+            }
+        }
+        for value in ["4k", "4096"] {
+            assert_eq!(parse(&[("CTRS_PAGE_SIZE", value)]).unwrap().kernel_file(), Ok(KERNEL), "{value}");
+        }
+    }
+
+    #[test]
+    fn malformed_values_are_refused_with_the_variable_named() {
+        for (name, value) in [
+            ("CTRS_PAGE_SIZE", "64k"),
+            ("CTRS_PAGE_SIZE", "16K"),
+            ("CTRS_HUGEPAGES_2M", "-1"),
+            ("CTRS_HUGEPAGES_2M", "lots"),
+            ("CTRS_HUGEPAGES_1G", "4294967296"),
+            ("CTRS_NUMA_NODES", "0"),
+            ("CTRS_NUMA_NODES", "17"),
+            ("CTRS_NUMA_NODES", "two"),
+        ] {
+            let e = parse(&[(name, value)]).unwrap_err();
+            assert!(e.contains(name) && e.contains(value), "{name}={value}: {e}");
+        }
+    }
+
+    #[test]
+    fn pools_must_leave_the_guest_a_gibibyte() {
+        let options = parse(&[("CTRS_HUGEPAGES_1G", "7")]).unwrap();
+        assert_eq!(options.check(8192), Ok(()));
+        let e = parse(&[("CTRS_HUGEPAGES_1G", "8")]).unwrap().check(8192).unwrap_err();
+        assert!(e.contains("8192 MiB") && e.contains("CTRS_MEMORY_MIB"), "{e}");
+        assert!(parse(&[("CTRS_HUGEPAGES_2M", "3585")]).unwrap().check(8192).is_err());
+        assert_eq!(parse(&[("CTRS_HUGEPAGES_2M", "3584")]).unwrap().check(8192), Ok(()));
+        assert_eq!(KernelOptions::default().check(1024), Ok(()));
     }
 }

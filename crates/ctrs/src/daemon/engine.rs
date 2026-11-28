@@ -647,8 +647,16 @@ impl Engine {
             return Err(io::Error::other(STOPPED));
         }
         let (ceiling, cpus) = (memory_ceiling(), vm_cpus());
+        let kernel = if cfg!(target_os = "macos") {
+            crate::guest::KernelOptions::from_env().inspect_err(|e| crate::diag::error!("VM did not boot", error = e))?
+        } else {
+            crate::guest::KernelOptions::default()
+        };
         self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
         self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
+        if kernel != crate::guest::KernelOptions::default() {
+            crate::diag::info!("guest kernel options", page_kib = kernel.page_size.kib(), hugepages_2m = kernel.hugepages_2m, hugepages_1g = kernel.hugepages_1g, numa_nodes = kernel.numa_nodes);
+        }
         let t0 = std::time::Instant::now();
         let console_file = self.store.root().join("vm-console.log");
         let guest = crate::guest::Guest::boot(&crate::guest::BootOptions {
@@ -656,6 +664,7 @@ impl Engine {
             memory_mib: Some(ceiling >> 20),
             cpus: Some(cpus),
             console_file: Some(console_file),
+            kernel,
             ..Default::default()
         })
         .inspect_err(|e| crate::diag::error!("VM did not boot", error = e))?;

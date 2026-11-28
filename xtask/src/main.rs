@@ -11,6 +11,9 @@
 //! `--arch x86_64` (or `intel`) makes guest, kernel, host and linux do the
 //! Intel platform instead: an x86-64 guest in guest/out/x86_64, or an
 //! x86-64 Linux binary in target/linux/.
+//!
+//! `kernel --page-size 16k` builds the opt-in 16 KiB base-page arm64 kernel,
+//! guest/out/Image-16k, beside the default 4 KiB one.
 
 use std::fs;
 use std::io::{self, Write};
@@ -50,10 +53,35 @@ fn parse_arch(value: &str) -> Option<Arch> {
     }
 }
 
-/// Parses `--arch` from the argument slice (everything after the task).
-/// One flag, one value; unknown flags and conflicting `--arch`s are errors.
-fn parse(args: &[String], default: Arch) -> Result<Arch, String> {
+/// The guest kernel's base page size. 16 KiB is an opt-in arm64 variant;
+/// Apple silicon has no 64 KiB granule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum PageSize {
+    #[default]
+    K4,
+    K16,
+}
+
+fn parse_page_size(value: &str) -> Option<PageSize> {
+    match value {
+        "4k" | "4096" => Some(PageSize::K4),
+        "16k" | "16384" => Some(PageSize::K16),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Options {
+    arch: Arch,
+    page_size: PageSize,
+}
+
+/// Parses `--arch` and `--page-size` from the argument slice (everything
+/// after the task). One flag, one value; unknown flags, repeated flags, a
+/// page size for any task but `kernel` and 16 KiB pages on x86-64 are errors.
+fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> {
     let mut arch: Option<Arch> = None;
+    let mut page_size: Option<PageSize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -66,10 +94,26 @@ fn parse(args: &[String], default: Arch) -> Result<Arch, String> {
                 arch = Some(parsed);
                 i += 2;
             }
-            other => return Err(format!("unknown argument {other:?} (known flag: --arch)")),
+            "--page-size" => {
+                let value = args.get(i + 1).ok_or("--page-size needs a value (4k, 16k)")?;
+                let parsed = parse_page_size(value).ok_or_else(|| format!("--page-size {value} is not supported (want 4k or 16k; Apple silicon has no 64 KiB pages)"))?;
+                if page_size.is_some() {
+                    return Err("--page-size given more than once".into());
+                }
+                if task != "kernel" {
+                    return Err("--page-size applies only to `kernel`".into());
+                }
+                page_size = Some(parsed);
+                i += 2;
+            }
+            other => return Err(format!("unknown argument {other:?} (known flags: --arch, --page-size)")),
         }
     }
-    Ok(arch.unwrap_or(default))
+    let options = Options { arch: arch.unwrap_or(default), page_size: page_size.unwrap_or_default() };
+    if options.page_size == PageSize::K16 && options.arch != Arch::Arm64 {
+        return Err("--page-size 16k is for the arm64 kernel only".into());
+    }
+    Ok(options)
 }
 
 impl Arch {
@@ -130,8 +174,8 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
     let args: Vec<String> = std::env::args().skip(2).collect();
-    let arch = match parse(&args, default_arch()) {
-        Ok(arch) => arch,
+    let Options { arch, page_size } = match parse(&task, &args, default_arch()) {
+        Ok(options) => options,
         Err(e) => {
             eprintln!("xtask {task}: {e}");
             return ExitCode::from(2);
@@ -139,13 +183,13 @@ fn main() -> ExitCode {
     };
     let result = match task.as_str() {
         "guest" => guest(&root, arch),
-        "kernel" => kernel(&root, arch),
+        "kernel" => kernel(&root, arch, page_size),
         "disk" => disk(&root),
         "host" => host(&root, arch),
         "linux" => linux(&root, arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [--arch arm64|aarch64|amd64|x86_64|x86-64|intel]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [--arch arm64|aarch64|amd64|x86_64|x86-64|intel] [kernel: --page-size 4k|16k]");
             return ExitCode::from(2);
         }
     };
@@ -192,14 +236,17 @@ fn guest(root: &Path, arch: Arch) -> io::Result<()> {
 }
 
 /// The arm64 kernel builds in the cached tree in the `ctrs-kbuild` volume;
-/// the x86-64 one in its own, `ctrs-kbuild-x86_64`, since both build in the
-/// source tree. On Apple Silicon the x86-64 kernel is cross-compiled.
-fn kernel(root: &Path, arch: Arch) -> io::Result<()> {
+/// the 16 KiB one in `ctrs-kbuild-16k` and the x86-64 one in
+/// `ctrs-kbuild-x86_64`, since each builds in its source tree. On Apple
+/// Silicon the x86-64 kernel is cross-compiled.
+fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
     let src = root.join("guest/kernel");
     let out = arch.guest_out(root)?;
-    let (karch, cache) = match arch {
-        Arch::Arm64 => ("KARCH=arm64", "ctrs-kbuild:/build"),
-        Arch::X86_64 => ("KARCH=x86_64", "ctrs-kbuild-x86_64:/build"),
+    let (karch, kpages, cache) = match (arch, page_size) {
+        (Arch::Arm64, PageSize::K4) => ("KARCH=arm64", "KPAGES=4k", "ctrs-kbuild:/build"),
+        (Arch::Arm64, PageSize::K16) => ("KARCH=arm64", "KPAGES=16k", "ctrs-kbuild-16k:/build"),
+        (Arch::X86_64, PageSize::K4) => ("KARCH=x86_64", "KPAGES=4k", "ctrs-kbuild-x86_64:/build"),
+        (Arch::X86_64, PageSize::K16) => return Err(io::Error::other("16 KiB pages are for the arm64 kernel only")),
     };
     run(Command::new("docker").args([
         "run",
@@ -208,6 +255,8 @@ fn kernel(root: &Path, arch: Arch) -> io::Result<()> {
         "DEBIAN_FRONTEND=noninteractive",
         "-e",
         karch,
+        "-e",
+        kpages,
         "-v",
         cache,
         "-v",
@@ -424,6 +473,10 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn arch(task: &str, v: &[&str], default: Arch) -> Result<Arch, String> {
+        parse(task, &args(v), default).map(|o| o.arch)
+    }
+
     /// Options whose guest experiments were rejected or kept private
     /// (docs/decisions.md); enabling one needs a new recorded decision.
     #[test]
@@ -433,6 +486,10 @@ mod tests {
             assert!(!config.lines().any(|l| l.trim() == format!("{option}=y")), "{option} is enabled");
         }
         assert!(config.lines().any(|l| l.trim() == "CONFIG_PREEMPT_VOLUNTARY=y"));
+        assert!(config.lines().any(|l| l.trim() == "CONFIG_ARM64_4K_PAGES=y"), "the default kernel keeps 4 KiB pages");
+        let pages = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest/kernel/ctrs-16k.config")).unwrap();
+        let set: Vec<&str> = pages.lines().filter(|l| l.starts_with("CONFIG_")).collect();
+        assert_eq!(set, ["CONFIG_ARM64_16K_PAGES=y"], "the 16 KiB kernel differs from the default only in its page size");
     }
 
     #[test]
@@ -445,33 +502,64 @@ mod tests {
             ("x86-64", Arch::X86_64),
             ("intel", Arch::X86_64),
         ] {
-            assert_eq!(parse(&args(&["--arch", given]), Arch::Arm64), Ok(want), "{given}");
+            assert_eq!(arch("guest", &["--arch", given], Arch::Arm64), Ok(want), "{given}");
         }
     }
 
     #[test]
     fn arch_defaults_follow_the_host() {
-        assert_eq!(parse(&args(&[]), Arch::X86_64), Ok(Arch::X86_64));
-        assert_eq!(parse(&args(&[]), Arch::Arm64), Ok(Arch::Arm64));
-        assert_eq!(parse(&args(&["--arch", "arm64"]), Arch::X86_64), Ok(Arch::Arm64));
+        assert_eq!(arch("host", &[], Arch::X86_64), Ok(Arch::X86_64));
+        assert_eq!(arch("host", &[], Arch::Arm64), Ok(Arch::Arm64));
+        assert_eq!(arch("kernel", &["--arch", "arm64"], Arch::X86_64), Ok(Arch::Arm64));
     }
 
     #[test]
     fn arch_refusals() {
         for given in ["--arch", "--arch banana", "--arch arm64 --arch amd64", "--arch arm64 --arch arm64", "--bogus", "-a arm64", "--arch arm64 --bogus"] {
             let parts: Vec<&str> = given.split_whitespace().collect();
-            assert!(parse(&args(&parts), Arch::Arm64).is_err(), "{given}");
+            assert!(parse("kernel", &args(&parts), Arch::Arm64).is_err(), "{given}");
         }
     }
 
     #[test]
     fn arch_error_names_the_flag_and_values() {
-        let e = parse(&args(&["--arch", "banana"]), Arch::Arm64).unwrap_err();
+        let e = arch("kernel", &["--arch", "banana"], Arch::Arm64).unwrap_err();
         assert!(e.contains("banana"));
         assert!(e.contains("arm64"));
         assert!(e.contains("x86_64"));
-        let e = parse(&args(&["--arch"]), Arch::Arm64).unwrap_err();
+        let e = arch("kernel", &["--arch"], Arch::Arm64).unwrap_err();
         assert!(e.contains("--arch"));
+    }
+
+    #[test]
+    fn page_size_selects_the_kernel_variant() {
+        let options = |v: &[&str]| parse("kernel", &args(v), Arch::Arm64);
+        assert_eq!(options(&[]).map(|o| o.page_size), Ok(PageSize::K4));
+        for given in ["16k", "16384"] {
+            assert_eq!(options(&["--page-size", given]), Ok(Options { arch: Arch::Arm64, page_size: PageSize::K16 }), "{given}");
+        }
+        for given in ["4k", "4096"] {
+            assert_eq!(options(&["--page-size", given]).map(|o| o.page_size), Ok(PageSize::K4), "{given}");
+        }
+    }
+
+    #[test]
+    fn page_size_refusals() {
+        for (task, given) in [
+            ("kernel", "--page-size"),
+            ("kernel", "--page-size 64k"),
+            ("kernel", "--page-size 16K"),
+            ("kernel", "--page-size 16k --page-size 16k"),
+            ("kernel", "--arch x86_64 --page-size 16k"),
+            ("kernel", "--page-size 16k --arch amd64"),
+            ("guest", "--page-size 16k"),
+            ("host", "--page-size 4k"),
+        ] {
+            let parts: Vec<&str> = given.split_whitespace().collect();
+            assert!(parse(task, &args(&parts), Arch::Arm64).is_err(), "{task} {given}");
+        }
+        let e = parse("kernel", &args(&["--page-size", "64k"]), Arch::Arm64).unwrap_err();
+        assert!(e.contains("64k") && e.contains("16k"), "{e}");
     }
 
     #[test]

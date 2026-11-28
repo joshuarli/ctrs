@@ -54,33 +54,6 @@ Next: 24
 - **Fix with:** single-source-of-truth
 - **Effort:** M
 
-### CTRS-17 · P3 · Guest kernel lacks hugetlbfs and reserved huge-page pools
-
-- **Area:** guest kernel
-- **Where:** guest/kernel/ctrs.config (no CONFIG_HUGETLBFS/CONFIG_HUGETLB_PAGE); guest boot command line
-- **Problem:** Feature request from crabc (~/d/crabc): its allocator port must qualify MAP_HUGETLB, hugetlbfs and 1 GiB huge-page reservation success against pinned mimalloc on native Linux/arm64. OrbStack guests have no hugetlbfs, so these conditions stay blocked on that host; the ctrs guest config has no hugetlb options either, so ctrs cannot replace OrbStack for this work.
-- **Recommendation:** Enable CONFIG_HUGETLBFS and CONFIG_HUGETLB_PAGE in the guest kernel, mount hugetlbfs, and allow configuring nr_hugepages for 2 MiB and 1 GiB pools (boot hugepagesz=/hugepages= or a daemon option). Prove with a container that mmaps MAP_HUGETLB and MAP_HUGETLB|MAP_HUGE_1GB successfully.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-18 · P3 · Guest exposes a single NUMA node
-
-- **Area:** guest kernel · VMM
-- **Where:** guest/kernel/ctrs.config (no CONFIG_NUMA); crates/ctrs-vmm/src/apple.rs
-- **Problem:** Feature request from crabc: mimalloc NUMA option, mbind and arena node-placement behavior must be qualified natively on arm64 with more than one node. OrbStack guests have no NUMA nodes. Virtualization.framework exposes no NUMA topology, so ctrs needs another route.
-- **Recommendation:** Evaluate guest-kernel NUMA emulation (CONFIG_NUMA plus numa=fake=N on arm64; verify the pinned kernel supports it) behind a daemon option, and prove numactl --hardware reports 2 nodes and mbind(MPOL_BIND) places pages on node 1 inside a container.
-- **Fix with:** none
-- **Effort:** M
-
-### CTRS-19 · P3 · Offer a 16 KiB base-page guest kernel
-
-- **Area:** guest kernel
-- **Where:** guest/kernel/ctrs.config:8 (CONFIG_ARM64_4K_PAGES=y)
-- **Problem:** Feature request from crabc: its allocator and runtime evidence must repeat on 16 KiB and 64 KiB base-page arm64 kernels. OrbStack runs 4 KiB pages only. Apple Silicon implements the 4 KiB and 16 KiB translation granules but not 64 KiB, so 64 KiB needs other hardware; 16 KiB is possible under Virtualization.framework.
-- **Recommendation:** Build a second guest kernel with CONFIG_ARM64_16K_PAGES=y, selectable per daemon or data root, and prove getconf PAGESIZE prints 16384 in a container and that the stock arm64 images still run.
-- **Fix with:** none
-- **Effort:** M
-
 ### CTRS-20 · P3 · SCHED_FIFO threads stall in the guest
 
 - **Area:** Needs environment · guest scheduling
