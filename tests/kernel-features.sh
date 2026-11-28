@@ -19,6 +19,9 @@ nftr() {
   nft delete table "$2" probe 2>/dev/null
 }
 
+# process accounting that supervisors read
+run proc-children test -r "/proc/$$/task/$$/children"
+
 # nftables expressions (issue #14's list first)
 nftr reject-tcp inet prerouting "meta l4proto tcp reject with tcp reset"
 nftr reject-icmpx inet input "reject with icmpx admin-prohibited"
