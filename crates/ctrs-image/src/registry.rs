@@ -108,9 +108,10 @@ pub struct Platform {
 
 impl Platform {
     /// `linux/amd64`, `linux/arm64/v8`, `amd64`, `aarch64`, `x86_64`,
-    /// `intel`: the CLI's `--platform`. `arm64/v8` is baseline `arm64`;
-    /// an unknown variant, an extra component, a non-Linux OS, or an
-    /// unsupported architecture is refused, never dropped.
+    /// `intel`, `linux/s390x`: the CLI's `--platform`. `arm64/v8` is
+    /// baseline `arm64`, and another Linux architecture without a variant
+    /// is pulled as Docker pulls it; a variant ctrs cannot keep, an extra
+    /// component or a non-Linux OS is refused, never dropped.
     pub fn parse(s: &str) -> Option<Platform> {
         let s = s.trim().to_lowercase();
         let mut parts = s.split('/');
@@ -133,6 +134,8 @@ impl Platform {
                     ("arm64" | "aarch64", Some("v8")) | ("arm64" | "aarch64", None) => "arm64",
                     ("amd64" | "x86_64" | "x86-64" | "intel", None) => "amd64",
                     ("386" | "i386" | "i686", None) => "386",
+                    ("arm" | "armhf" | "armel", _) => return None,
+                    (other, None) => return normalize_arch(other).filter(|_| first == "linux").map(|architecture| Platform { os: first.to_owned(), architecture }),
                     _ => return None,
                 };
                 (first, normalized)
@@ -1418,6 +1421,10 @@ mod tests {
             ("X86_64", Platform { os: "linux".into(), architecture: "amd64".into() }),
             ("LINUX/Arm64/V8", Platform { os: "linux".into(), architecture: "arm64".into() }),
             (" linux/arm64 ", Platform { os: "linux".into(), architecture: "arm64".into() }),
+            ("linux/s390x", Platform { os: "linux".into(), architecture: "s390x".into() }),
+            ("linux/ppc64le", Platform { os: "linux".into(), architecture: "ppc64le".into() }),
+            ("linux/riscv64", Platform { os: "linux".into(), architecture: "riscv64".into() }),
+            ("linux/banana", Platform { os: "linux".into(), architecture: "banana".into() }),
         ] {
             assert_eq!(Platform::parse(given), Some(want), "{given}");
         }
@@ -1441,7 +1448,9 @@ mod tests {
             "darwin/arm64",
             "bsd/amd64",
             "banana",
-            "linux/banana",
+            "linux/armhf",
+            "linux/s390x/v1",
+            "linux/ba!nana",
             "arch64",
         ] {
             assert_eq!(Platform::parse(given), None, "{given}");

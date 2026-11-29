@@ -894,6 +894,11 @@ if want images; then
   eq image-pull-name-invalid "400 $lowercase" said POST "/images/create?fromImage=Alpine"
   eq image-push-invalid-tag '400 {"message":"invalid tag format"}' said POST "/images/$I/push?tag=b%21"
   $D rmi compat-tagged:v1 compat-tagged:v2 >/dev/null 2>&1
+  # Any Linux architecture the index has is pulled, as Docker pulls it.
+  other=public.ecr.aws/docker/library/hello-world:latest
+  $D rmi -f "$other" >/dev/null 2>&1
+  eq pull-other-architecture "$other" $D pull -q --platform linux/s390x "$other"
+  $D rmi -f "$other" >/dev/null 2>&1
 fi
 
 if want limits; then
@@ -1396,6 +1401,11 @@ if want import; then
   echo "not a tar archive" >"$imp/bad.tar"
   release=$($D run --rm "$I" cat /etc/alpine-release)
   for t in plain latest stdin gz bz2 msg changes commit amd64 armv7 url bad; do $D rmi -f "compat-import:$t" >/dev/null 2>&1; done
+  # An empty file is an empty layer, named by the digest of no bytes.
+  : >"$imp/empty"
+  $D rmi -f compat-import:empty >/dev/null 2>&1
+  eq import-empty-file '["sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]' sh -c "$D import '$imp/empty' compat-import:empty >/dev/null && $D image inspect -f '{{json .RootFS.Layers}}' compat-import:empty"
+  $D rmi -f compat-import:empty >/dev/null 2>&1
   iid=$($D import "$imp/rootfs.tar" compat-import:plain 2>&1)
   matches import-prints-id '^sha256:[0-9a-f]{64}$' printf '%s' "$iid"
   eq import-id-names-image "$iid" $D image inspect -f '{{.Id}}' compat-import:plain
@@ -1729,6 +1739,9 @@ if want copy; then
   $D run -d --name cs-cp "$I" sh -c 'mkdir -p /d && echo x > /d/a && ln /d/a /d/b && exec sleep 300' >/dev/null
   eq cp-out-hard-link "f 644 2 d/a|h 644 0 d/b -> d/a" sh -c "$D cp cs-cp:/d - | python3 '$tm' list d/a d/b"
   eq export-hard-link "f 644 2 d/a|h 644 0 d/b -> d/a" sh -c "$D export cs-cp | python3 '$tm' list d/a d/b"
+  # A directory's member name ends in a slash, as moby's canonicalTarName writes it.
+  eq cp-out-dir-names "d/|d/a|d/b" sh -c "$D cp cs-cp:/d - | tar -t"
+  eq export-dir-names "d/|d/a|d/b" sh -c "$D export cs-cp | tar -t | grep '^d/'"
   $D exec cs-cp mkdir /in
   python3 "$tm" write >"$TMPDIR/cs-cp.tar"
   eq cp-in-accepted "200" api_archive cs-cp "$TMPDIR/cs-cp.tar" path=/in
@@ -1825,6 +1838,10 @@ if want info; then
   fails no-such-image-save "$missing" $D save -o "$TMPDIR/cs-missing.tar" cs-missing
   has no-such-image-create '{"message":"No such image: cs-missing:latest"}' api POST /containers/create '{"Image":"cs-missing"}'
   has no-such-image-platform "{\"message\":\"image with reference $I was found but does not provide the specified platform (linux/386)\"}" api POST '/containers/create?platform=linux/386' "{\"Image\":\"$I\"}"
+  # moby's WriteJSON ends every body, an error's too, with a newline.
+  last_byte() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47$1" | tail -c 1 | od -An -tx1 | tr -d ' '; }
+  eq json-body-newline 0a last_byte /version
+  eq json-error-body-newline 0a last_byte /containers/cs-absent/json
   # The ping tells a client the node is in no swarm, so the CLI hides the
   # swarm manager's options; it is never cached.
   ping_headers() { curl -sS --unix-socket "$SOCK" -D - -o /dev/null "http://engine$1" | tr -d '\r' | grep -i -e '^swarm:' -e '^cache-control:' -e '^pragma:' | sort -f; }
@@ -1833,6 +1850,27 @@ if want info; then
 fi
 
 if want networks; then
+  section "endpoint DNS names"
+  # moby's buildEndpointDNSNames: on a user-defined network, from the first
+  # start on, the name, aliases, short ID and hostname, each once; never on
+  # the default bridge.
+  for n in cs-dn cs-dn-bridge; do named "$n"; done
+  $D network rm cs-dn-net >/dev/null 2>&1
+  $D network create cs-dn-net >/dev/null
+  dn_id=$($D create --name cs-dn --network cs-dn-net --network-alias cs-dn-alias --hostname cs-dn-host "$I" sleep 300)
+  $D run -d --name cs-dn-bridge "$I" sleep 300 >/dev/null
+  dns_names() { $D inspect -f "{{json (index .NetworkSettings.Networks \"$2\").DNSNames}}" "$1"; }
+  dn_lifecycle() {
+    dns_names cs-dn cs-dn-net
+    $D start cs-dn >/dev/null && dns_names cs-dn cs-dn-net
+    $D stop -t 0 cs-dn >/dev/null && dns_names cs-dn cs-dn-net
+    dns_names cs-dn-bridge bridge
+  }
+  dn_names="[\"cs-dn\",\"cs-dn-alias\",\"$(printf '%.12s' "$dn_id")\",\"cs-dn-host\"]"
+  eq dns-names-lifecycle "null|$dn_names|$dn_names|null" dn_lifecycle
+  cleanup
+  $D network rm cs-dn-net >/dev/null 2>&1
+
   section "network prune"
   nets() { $D network ls --filter label=compat.net --format '{{.Name}}' | sort | tr '\n' ' '; }
   prune() { $D network prune -f --filter label=compat.net=1 "$@" >/dev/null; }

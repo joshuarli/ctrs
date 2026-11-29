@@ -624,8 +624,10 @@ pub fn respond_with(w: &mut impl Write, status: u16, content_type: &str, extra: 
     w.flush()
 }
 
+/// A JSON body as moby's `WriteJSON` sends it: Go's `json.Encoder` ends
+/// every value with a newline.
 pub fn json(w: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
-    respond(w, status, "application/json", body.as_bytes())
+    respond(w, status, "application/json", format!("{body}\n").as_bytes())
 }
 
 pub fn no_content(w: &mut impl Write) -> io::Result<()> {
@@ -801,7 +803,7 @@ mod close_tests {
         lingering_close(&mut server);
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
-        assert!(response.ends_with("{\"message\":\"early error\"}"), "{response}");
+        assert!(response.ends_with("{\"message\":\"early error\"}\n"), "{response}");
     }
 
     #[test]
@@ -966,7 +968,7 @@ mod version_tests {
         }
     }
 
-    const TOO_NEW: &str = "{\"message\":\"client version 1.99 is too new. Maximum supported API version is 1.47\"}";
+    const TOO_NEW: &str = "{\"message\":\"client version 1.99 is too new. Maximum supported API version is 1.47\"}\n";
 
     #[test]
     fn a_newer_version_than_the_maximum_is_refused_and_the_connection_kept() {
@@ -995,7 +997,7 @@ mod version_tests {
     #[test]
     fn a_major_version_above_the_maximum_is_refused() {
         let (_, answered) = exchange(b"GET /v2/_ping HTTP/1.1\r\n\r\n", false);
-        assert!(answered.ends_with("{\"message\":\"client version 2 is too new. Maximum supported API version is 1.47\"}"), "{answered}");
+        assert!(answered.ends_with("{\"message\":\"client version 2 is too new. Maximum supported API version is 1.47\"}\n"), "{answered}");
     }
 
     #[test]

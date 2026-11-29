@@ -860,9 +860,6 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
                 return Err(Error::Io(io::Error::new(why.kind(), format!("failed to unpack image: apply layer error for {image:?}: failed to extract layer {digest}: {why}"))));
             }
         };
-        if size == 0 {
-            return Err(Error::BadRequest("import requires a tar archive on stdin".into()));
-        }
         let (cfg, bytes) = config(&digest)?;
         let mut cw = lease.ingest()?;
         io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
@@ -2763,6 +2760,23 @@ fn ps_status(c: &Container, health: Option<&super::health::Health>) -> String {
     }
 }
 
+/// moby's `buildEndpointDNSNames`: on a user-defined network, once the
+/// container has started, its name, the endpoint's aliases, its short ID
+/// and its hostname, each once; null otherwise.
+fn dns_names(c: &Container, network: &str, aliases: &[String]) -> Value {
+    if matches!(network, "bridge" | "host" | "none") || c.started.is_none() {
+        return Value::Null;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let hostname = if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() };
+    for n in std::iter::once(c.name.as_str()).chain(aliases.iter().map(String::as_str)).chain([c.short_id(), hostname]) {
+        if !n.is_empty() && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    json!(names)
+}
+
 /// Docker's `NetworkSettings.Networks`, the same in inspect and in list
 /// rows: Compose compares each `NetworkID` with the network's id (and list
 /// `Mounts` by volume name) to decide whether a container is up to date.
@@ -2800,7 +2814,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "IPv6Gateway": v6.filter(|v| v.gateway != [0; 16]).map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default(),
                 "GlobalIPv6Address": ip6.map(super::network::ip6_str).unwrap_or_default(),
                 "GlobalIPv6PrefixLen": v6.map_or(0, |v| v.prefix),
-                "DNSNames": null,
+                "DNSNames": dns_names(c, name, aliases),
             }),
         );
     };

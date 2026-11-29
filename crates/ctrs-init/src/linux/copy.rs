@@ -433,6 +433,9 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
         if ft.is_symlink() {
             return b.append_link(&mut h, name, fs::read_link(src)?);
         }
+        if ft.is_dir() {
+            return b.append_data(&mut h, dir_name(name), io::empty());
+        }
         if ft.is_char_device() || ft.is_block_device() {
             let rdev = meta.rdev();
             h.set_device_major(libc::major(rdev))?;
@@ -441,6 +444,16 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
         return b.append_data(&mut h, name, io::empty());
     }
     Ok(())
+}
+
+/// A directory's member name as moby's `canonicalTarName` writes it, with
+/// a trailing slash.
+fn dir_name(name: &std::path::Path) -> PathBuf {
+    let mut dir = name.as_os_str().to_owned();
+    if !dir.as_encoded_bytes().ends_with(b"/") {
+        dir.push("/");
+    }
+    PathBuf::from(dir)
 }
 
 fn done(conn: &mut fs::File) -> io::Result<()> {
@@ -678,7 +691,7 @@ mod tests {
         std::os::unix::fs::symlink("f", d.join("l")).unwrap();
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         let modes: Vec<(String, u32)> = archived(&d).into_iter().map(|(n, _, m, _)| (n, m)).collect();
-        assert_eq!(modes, [("top".into(), 0o755), ("top/f".into(), 0o4750), ("top/l".into(), 0o777), ("top/sub".into(), 0o1777)]);
+        assert_eq!(modes, [("top/".into(), 0o755), ("top/f".into(), 0o4750), ("top/l".into(), 0o777), ("top/sub/".into(), 0o1777)]);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -693,10 +706,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("top".into(), tar::EntryType::Directory, None),
+                ("top/".into(), tar::EntryType::Directory, None),
                 ("top/a".into(), tar::EntryType::Regular, None),
                 ("top/b".into(), tar::EntryType::Link, Some("top/a".into())),
-                ("top/sub".into(), tar::EntryType::Directory, None),
+                ("top/sub/".into(), tar::EntryType::Directory, None),
                 ("top/sub/c".into(), tar::EntryType::Link, Some("top/a".into())),
             ]
         );
