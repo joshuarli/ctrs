@@ -88,6 +88,7 @@ fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<
     json!({
         "id": id,
         "name": format!("/{name}"),
+        "os_type": "linux",
         "read": read,
         "preread": if pre.is_some() { read.clone() } else { time::ZERO.to_owned() },
         "pids_stats": {"current": s.pids},

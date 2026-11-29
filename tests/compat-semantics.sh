@@ -1183,6 +1183,11 @@ if want state; then
   eq stats-not-running-sample "$idle_sample" stats_once
   streamed() { curl -sSN --max-time 3 --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-idle/stats" 2>/dev/null | sample_of | sort | uniq -c | awk '{ print ($1 >= 2 ? "2+" : $1), $2 }'; }
   eq stats-not-running-streams "2+ $idle_sample" streamed
+  # A running container's sample names its OS too.
+  named cs-state-busy
+  $D run -d --name cs-state-busy "$I" sleep 300 >/dev/null
+  os_type() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-busy/stats?stream=0" | sed -n 's/.*"os_type":"\([a-z]*\)".*/\1/p'; }
+  eq stats-running-os-type linux os_type
   cleanup
 fi
 
