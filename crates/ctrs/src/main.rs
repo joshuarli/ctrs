@@ -30,6 +30,8 @@ mod service;
 #[cfg(unix)]
 mod docker;
 #[cfg(unix)]
+mod docker_client;
+#[cfg(unix)]
 mod help;
 
 const USAGE: &str = "\
