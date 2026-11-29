@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 187
+Next: 191
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -17,6 +17,15 @@ Next: 187
 - **Problem:** Owner direction 2026-11-29: when ctrs client is done (C5 trial passes and C10 lands), ctrs becomes the owner official Docker engine and client on macOS and Linux. Today docker on PATH resolves to ~/.local/share/sentry-devenv/bin/docker, ahead of OrbStack xbin, and agents assume stock Docker.
 - **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes. Owner direction 2026-11-29: every project, Sentry's included, uses ctrs once promoted; promotion waits until the open ctrs tickets are fixed (lanes D20, D21, C12).
 - **Fix with:** orchestrate
+- **Effort:** M
+
+### CTRS-187 · P2 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
+
+- **Area:** engine · streams
+- **Where:** daemon attach/archive over the engine socket bind-mounted into a container
+- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13).
+- **Recommendation:** Reproduce without ssh first (docker run -i through the mounted socket with a closing stdin, then a 512 MiB cp), find where half-close and back-pressure stall in the daemon socket relay, and add both as e2e checks.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -109,15 +118,6 @@ Next: 187
 - **Fix with:** make-it-fast
 - **Effort:** M
 
-### CTRS-67 · P4 · Plugins over non-unix endpoints
-
-- **Area:** ctrs client · endpoints
-- **Where:** crates/ctrs/src/docker_client/endpoint.rs
-- **Problem:** ctrs client refuses non-unix endpoints, so plugins cannot reach tcp or ssh engines as under Docker. Lead decision 2026-11-29 under owner autonomy: implement tcp:// (with Docker's TLS flags and DOCKER_CERT_PATH/DOCKER_TLS_VERIFY) and ssh:// (exec ssh … docker system dial-stdio, as the Docker CLI does) for engine endpoints and plugins.
-- **Recommendation:** Decide the transport scope for the client before adding tcp/ssh; keep the refusal explicit until then.
-- **Fix with:** architect
-- **Effort:** M
-
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
 
 - **Area:** upstream · docker cli
@@ -179,24 +179,6 @@ Next: 187
 - **Problem:** Docker includes pids_stats.limit; ctrs omits it (C12).
 - **Recommendation:** Report the pids limit.
 - **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-173 · P4 · Client leftovers: hook flagValue defaults, SAN-less CN wording, remaining fmt verbs
-
-- **Area:** client
-- **Where:** docker_client hooks, http_client TLS errors, template fmt
-- **Problem:** Hooks flagValue of an unset flag gives the zero value, not the Docker flag default; a SAN-less certificate whose CN is the host is worded differently from Go; %+v, %#v, %p, %E, %G, * widths and verbs on non-Stringer structs differ (C12).
-- **Recommendation:** Carry flag defaults into hooks, match Go legacy CN wording, port the remaining fmt verbs.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-174 · P4 · manifest_auth.py cannot run on Linux
-
-- **Area:** tests · client
-- **Where:** tests/client/manifest_auth.py
-- **Problem:** The Docker CLI fails the harness setup on Linux, so the request-by-request manifest comparison runs only on macOS (C12).
-- **Recommendation:** Root-cause the CLI setup failure and run the harness on Linux.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
@@ -287,5 +269,32 @@ Next: 187
 - **Problem:** bzip2 -q prints nothing for a cut stream, so ctrs reports exit status 2: where Docker says unexpected EOF (D22).
 - **Recommendation:** Report a truncated stream as unexpected EOF.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-188 · P4 · Client RSS limit counts the ssh helper the client reaps
+
+- **Area:** tests · client
+- **Where:** tests/client/run.py RSS measurement
+- **Problem:** OpenSSH buffers about the whole stream (~245 MiB) and wait4 charges it to ctrs because ctrs reaps ssh, while Docker exits without reaping it (C13).
+- **Recommendation:** Measure the client process alone, or reap the helper as Docker does.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-189 · P4 · Hook flagValue for repeated and run/create flags; printf Location and width leftovers
+
+- **Area:** client
+- **Where:** docker_client hooks, template fmt
+- **Problem:** flagValue for repeated flags and run/create flags differs; printf of *time.Location internals and per-value width padding differ (C13).
+- **Recommendation:** Match Docker for each.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-190 · P4 · daemon::ports test a_port_held_in_the_other_address_form_is_refused is flaky
+
+- **Area:** tests · engine
+- **Where:** crates/ctrs/src/daemon/ports.rs tests
+- **Problem:** Failed once in C13 runs.
+- **Recommendation:** Root-cause the race before deciding on a fix.
+- **Fix with:** root-cause
 - **Effort:** S
 
