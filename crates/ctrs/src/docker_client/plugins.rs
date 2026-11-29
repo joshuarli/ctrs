@@ -51,6 +51,16 @@ const BUILDX_MISSING_ERROR: &str = "ERROR: BuildKit is enabled but the buildx co
 const BAKE_MISSING_ERROR: &str = "ERROR: docker bake requires the buildx component but it is missing or broken.
        Install the buildx component to use bake:
        https://docs.docker.com/go/buildx/";
+/// The plugins `docs/install.md` installs; when one of them is missing, the
+/// client adds [`install_note`] to Docker's words.
+const INSTALLED_PLUGINS: [&str; 2] = ["buildx", "compose"];
+
+/// The line this client adds where Docker sends a user without buildx or
+/// Compose to Docker's documentation: where ctrs's own installation steps
+/// are.
+pub fn install_note(program: &str) -> String {
+    format!("{program}: to install buildx and Compose for ctrs, follow \"Installing the client plugins\" in ctrs's docs/install.md")
+}
 
 /// A Docker CLI top-level command: a plugin of that name is invalid, and
 /// the command never runs a plugin.
@@ -365,7 +375,7 @@ fn forward(cli: &mut Cli, words: &[&str], args: &[String]) -> Result<(), Failure
     let at = cli.argv.len() - args.len() - words.len();
     let command = cli.argv[at..].to_vec();
     let broken = if cli.globals.debug || cli.env.get_os("DEBUG").is_some() { BrokenLinks::Keep } else { BrokenLinks::Skip };
-    let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, broken).map_err(|e| Failure::general(e.to_string()))? else {
+    let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, broken, &install_note(&cli.program)).map_err(|e| Failure::general(e.to_string()))? else {
         return Err(Failure::general(format!("{p}: {p} {} with the legacy builder is not implemented; it does not fall back to Docker", words.join(" "), p = cli.program)));
     };
     let mut env = Vec::new();
@@ -375,7 +385,7 @@ fn forward(cli: &mut Cli, words: &[&str], args: &[String]) -> Result<(), Failure
     let mut argv = cli.argv[..at].to_vec();
     argv.extend(forwarded.command);
     let Some(plugin) = find(&config, &argv[at]) else {
-        return Err(Failure::general(format!("{p}: unknown command: {p} {}\n\nRun '{p} --help' for more information", argv[at], p = cli.program)));
+        return Err(unknown_command(&cli.program, &argv[at]));
     };
     launch(cli, &plugin, &argv, env, forwarded.command_path)
 }
@@ -440,9 +450,23 @@ struct Forwarded {
     command_path: &'static str,
 }
 
+/// Docker's error for a top-level command that is neither built in nor a
+/// plugin, with [`install_note`] after it for a plugin ctrs's installation
+/// supplies.
+pub fn unknown_command(program: &str, name: &str) -> Failure {
+    let mut message = format!("{program}: unknown command: {program} {name}\n\nRun '{program} --help' for more information");
+    if INSTALLED_PLUGINS.contains(&name) {
+        message.push('\n');
+        message.push_str(&install_note(program));
+    }
+    Failure::general(message)
+}
+
 /// Where a build command goes: to the builder plugin (`buildx`, or the
-/// `builder` alias), or, as `None`, to the legacy builder.
-fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool>, env: &Environment, broken: BrokenLinks) -> io::Result<Option<Forwarded>> {
+/// `builder` alias), or, as `None`, to the legacy builder. `note` follows
+/// Docker's words wherever they send the user to Docker's documentation
+/// for buildx.
+fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool>, env: &Environment, broken: BrokenLinks, note: &str) -> io::Result<Option<Forwarded>> {
     let mut disabled = buildkit == Some(false);
     let mut use_builder = buildkit == Some(true);
     if disabled && command.first().is_some_and(|c| c == "bake") {
@@ -463,8 +487,8 @@ fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool
     };
     if let Some(problem) = problem {
         let with_cause = |msg: &str| match &problem {
-            Some(cause) => format!("{cause}\n\n{msg}"),
-            None => msg.to_owned(),
+            Some(cause) => format!("{cause}\n\n{msg}\n{note}"),
+            None => format!("{msg}\n{note}"),
         };
         if command.first().is_some_and(|c| c == "bake") {
             return Err(io::Error::other(with_cause(BAKE_MISSING_ERROR)));

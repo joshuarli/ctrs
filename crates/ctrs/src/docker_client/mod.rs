@@ -608,7 +608,7 @@ fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, a
             if let Some(result) = plugins::run_named(cli, name) {
                 return result;
             }
-            return Err(Failure::general(format!("{program}: unknown command: {program} {name}\n\nRun '{program} --help' for more information", program = cli.program)));
+            return Err(plugins::unknown_command(&cli.program, name));
         }
         return Err(Failure::general(format!("{}: unknown command: {path} {name}\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));
     };

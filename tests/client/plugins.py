@@ -381,13 +381,52 @@ def case_build_refusals(c: Case) -> None:
         same(f'{config} exit', 1, both(c, ['build', '.'])['code'])
     c.config({})
     (c.extra / 'docker-buildx').unlink()
-    same('bake without buildx', 1, both(c, ['bake'])['code'])
-    same('DOCKER_BUILDKIT=1 without buildx', 1, both(c, ['build', '.'], env=c.env(DOCKER_BUILDKIT='1'))['code'])
+    same('bake without buildx', 1, noted(c, ['bake'], c.env()))
+    same('DOCKER_BUILDKIT=1 without buildx', 1, noted(c, ['build', '.'], c.env(DOCKER_BUILDKIT='1')))
     for env in ({}, {'DOCKER_BUILDKIT': '0'}):
         for which in ('docker', 'ctrs'):
             code, _, stderr, records = c.run(which, ['build', '.'], c.env(**env))
             if code == 0 or records or not stderr.startswith('DEPRECATED: The legacy builder is deprecated'):
                 raise Fail(f'{which} {env}: want the legacy-builder warning and a failure, got {code}: {stderr!r}')
+    _, _, docker, _ = c.run('docker', ['build', '.'], c.env())
+    _, _, ctrs, _ = c.run('ctrs', ['build', '.'], c.env())
+    warning = docker[:docker.index(BUILDX_DOCS) + len(BUILDX_DOCS)]
+    same('the legacy-builder warning, then the install note', warning + '\n' + INSTALL_NOTE + '\n\n', program_neutral(ctrs, 'ctrs')[:len(warning) + len(INSTALL_NOTE) + 3])
+    _, _, ctrs, _ = c.run('ctrs', ['build', '.'], c.env(DOCKER_BUILDKIT='0'))
+    if INSTALL_NOTE in program_neutral(ctrs, 'ctrs'):
+        raise Fail(f'DOCKER_BUILDKIT=0 names no missing plugin, yet the note is there: {ctrs!r}')
+
+
+# The line ctrs client adds wherever Docker sends a user without buildx or
+# Compose to Docker's documentation or calls the plugin's command unknown
+# (a declared difference: docs/decisions.md, lane C8), as program_neutral
+# leaves it.
+BUILDX_DOCS = 'https://docs.docker.com/go/buildx/'
+INSTALL_NOTE = 'docker: to install buildx and Compose for ctrs, follow "Installing the client plugins" in ctrs\'s docs/install.md'
+
+
+def noted(c: Case, args: list[str], env: dict[str, str]) -> int:
+    """Declared difference: Docker's exit status and stderr, with the install
+    note after Docker's words; no plugin runs."""
+    docker = c.run('docker', args, env)
+    ctrs = c.run('ctrs', args, env)
+    same(f'{args} exit', docker[0], ctrs[0])
+    same(f'{args} stderr', docker[2].rstrip('\n') + '\n' + INSTALL_NOTE + '\n', program_neutral(ctrs[2], 'ctrs'))
+    same(f'{args} plugin runs', [], docker[3] + ctrs[3])
+    return ctrs[0]
+
+
+def case_missing_plugins_name_the_install_steps(c: Case) -> None:
+    """Declared difference. Without buildx or Compose, Docker's words, then
+    one line naming ctrs's installation steps; other unknown commands stay
+    Docker's alone."""
+    c.plugin(c.extra, 'probe')
+    for args in (['compose', 'up'], ['buildx', 'ls'], ['--context', 'default', 'compose', 'version'], ['bake', 'all']):
+        same(f'{args} exit', 1, noted(c, args, c.env()))
+    same('another unknown command', 1, both(c, ['nosuch'])['code'])
+    c.config({'aliases': {'builder': 'probe'}})
+    (c.extra / 'docker-probe').unlink()
+    same('a builder alias without its plugin', 1, noted(c, ['build', '.'], c.env()))
 
 
 # --- signals and exit propagation ---------------------------------------------
