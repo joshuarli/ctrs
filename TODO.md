@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 116
+Next: 118
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -8,6 +8,15 @@ Next: 116
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
+- **Effort:** M
+
+### CTRS-116 · P2 · docker cp into a container makes files root-owned
+
+- **Area:** ctrs · archive
+- **Where:** ctrs-init archive extract; copy request
+- **Problem:** Docker keeps the archive owners (a Mac file arrives 502:20); ctrs extracts as 0:0, a silent mismatch. With copyUIDGID and a container user, Docker chowns to that user, which needs an owner in the copy request (wire change) (D14).
+- **Recommendation:** Keep archive owners on extract now; design the copyUIDGID owner field with a wire bump.
+- **Fix with:** reference-parity
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -145,24 +154,6 @@ Next: 116
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-85 · P3 · cp archives drop hard links and extraction does not set directory times
-
-- **Area:** ctrs · archive
-- **Where:** ctrs-init archive and extract
-- **Problem:** docker cp from ctrs loses hard links and leaves extracted directory mtimes at now; Docker keeps both (C3).
-- **Recommendation:** Emit hard links in tar and set directory times after extraction.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-88 · P3 · TTY container stty fails intermittently with stty: standard input
-
-- **Area:** ctrs · tty
-- **Where:** ctrs-init pty setup
-- **Problem:** About 1 in 10 runs of a TTY container, stty reports standard input not a tty, with both clients on ctrs (C3).
-- **Recommendation:** Root-cause the pty setup race.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-90 · P3 · Network engine gaps from C4: enable_icc refused, connect --driver-opt dropped, null DriverOpts/Aliases, rm in-use lists no endpoints
 
 - **Area:** ctrs · networks
@@ -171,15 +162,6 @@ Next: 116
 - **Recommendation:** Match each against the reference with compat cases.
 - **Fix with:** reference-parity
 - **Effort:** M
-
-### CTRS-91 · P3 · Volume engine gaps from C4: Labels/Options {}, cluster options accepted silently, rm -f of missing volume fails
-
-- **Area:** ctrs · volumes
-- **Where:** crates/ctrs/src/daemon/volumes.rs
-- **Problem:** C4 E15, E16, E17 differ from Docker 29; E16 is a silent accept.
-- **Recommendation:** Refuse cluster-volume options on a non-swarm engine; match the rest.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-92 · P3 · Image transfer engine gaps from C4: pull errors in stream, push notes, history sizes, save layout, import Env, export modes
 
@@ -217,15 +199,6 @@ Next: 116
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-100 · P3 · Container mount points live in the writable layer; no init layer
-
-- **Area:** ctrs · runtime
-- **Where:** ctrs-init rootfs setup
-- **Problem:** A fresh container diff shows C /etc and A /etc/resolv.conf and SizeRw is 8192 vs Docker 4096, because ctrs has no init layer for its mount points (with CTRS-36).
-- **Recommendation:** Create mount points in a separate init layer as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-108 · P3 · ctrs-client link missing from xtask linux output and install paths
 
 - **Area:** ctrs · packaging
@@ -235,39 +208,12 @@ Next: 116
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-111 · P3 · run -u USER -w DIR fails when only root can enter DIR
-
-- **Area:** ctrs · runtime
-- **Where:** ctrs-init container start
-- **Problem:** Docker runs it because runc enters the directory as root first; ctrs fails with working directory: Permission denied (D13).
-- **Recommendation:** chdir as root before dropping privileges, as runc does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-112 · P3 · Restart-policy backoff shows exited instead of restarting
-
-- **Area:** ctrs · runtime
-- **Where:** crates/ctrs/src/daemon/engine.rs restart policy
-- **Problem:** Docker shows restarting with State.Restarting true during backoff (D13).
-- **Recommendation:** Track and report the restarting state.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-113 · P3 · No volume mount/unmount events
 
 - **Area:** ctrs · events
 - **Where:** crates/ctrs/src/daemon/events
 - **Problem:** Docker emits volume mount and unmount events around container start and stop; ctrs does not (D13).
 - **Recommendation:** Emit them.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-36 · P4 · docker diff lists the /etc mount points
-
-- **Area:** ctrs-init · copy
-- **Where:** crates/ctrs-init/src/linux/copy.rs layer_job
-- **Problem:** docker diff reports /etc and /etc/resolv.conf, which Docker hides as engine-managed mounts.
-- **Recommendation:** Exclude engine-managed mount points from diff as /.dockerenv is, with a test.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -521,5 +467,14 @@ Next: 116
 - **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
 - **Recommendation:** Make the cases independent of the invoking shell environment.
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-117 · P4 · SizeRootFs leaves out the init layer; restart backoff start/kill edges; volume Mountpoint path
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/
+- **Problem:** SizeRootFs is about 20 KiB under Docker (init layer not counted, needs a guest usage line kind); start on a restarting container answers 204 not 304; kill -s of a non-stop signal calls off the restart where Docker keeps it; volume Mountpoint is /var/lib/ctrs/volumes (D14).
+- **Recommendation:** Match each; the usage line needs a ctrs-proto vocabulary addition.
+- **Fix with:** reference-parity
 - **Effort:** S
 

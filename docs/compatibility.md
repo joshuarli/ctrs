@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `6aebd77` (D13 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (454/3 on ctrs: `import-bzip2` and two shell-dependent cases that fail on the reference too (CTRS-115); the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `2995f89` (D14 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (510/1 on ctrs, the one failure `import-bzip2`; the reference 511/0; the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -126,7 +126,7 @@ not establish native-client support.
 | run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs` | start errors carry a `run ID:` prefix instead of Docker's containerd chain (CTRS-62) |
 | `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
-| `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*` | a fresh container counts its mount points in the writable layer, so bytes differ (CTRS-100) |
+| `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*` | `SizeRw` matches; `SizeRootFs` omits the init layer, about 20 KiB (CTRS-117) |
 | checkpoint | refused | not routed | |
 
 ## Images
