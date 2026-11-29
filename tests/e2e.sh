@@ -866,11 +866,11 @@ t dangling-listed-untagged "<none>:<none> $DANG_A" bash -c "$D images -a --no-tr
 t dangling-inspect-by-id "[] []" $D image inspect -f '{{json .RepoTags}} {{json .RepoDigests}}' "$DANG_A"
 t dangling-runs-by-id "dangling-a" $D run --rm "$DANG_A" cat /dang
 code dangling-rmi-by-id 0 bash -c 'out=$("$1" rmi "$2" 2>&1) && [[ $out == "Deleted: $2" ]]' _ "$D" "$DANG_A"
-code dangling-rmi-by-id-gone 1 $D image inspect "$DANG_A"
+t dangling-rmi-by-id-gone "No such image" $D image inspect "$DANG_A"
 DANG_B=$(dangling_commit ctrs-test/dang:v2 b)
 $D tag ctrs-test/dang:v2 ctrs-test/dang:keep
 $D tag alpine ctrs-test/dang:v2
-code dangling-not-while-named 1 bash -c "$DANG_LS | grep -qF $DANG_B"
+code dangling-not-while-named 0 bash -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_B"
 DANG_C=$(dangling_commit ctrs-test/dang:v3 c)
 $D save -o "$DSD/c.tar" ctrs-test/dang:v3
 DANG_D=$(dangling_commit ctrs-test/dang:v3 d)
@@ -880,7 +880,7 @@ $D load -q -i "$DSD/c.tar" >/dev/null
 t dangling-after-load "$DANG_D" $DANG_LS
 t dangling-load-took-name "dangling-c" $D run --rm ctrs-test/dang:v3 cat /dang
 t dangling-prune "$DANG_D" $DANG_PRUNE
-code dangling-pruned 1 bash -c "$DANG_LS | grep -qF $DANG_D"
+code dangling-pruned 0 bash -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_D"
 t dangling-prune-keeps-names "ctrs-test/dang:keep" bash -c "$D images --format '{{.Repository}}:{{.Tag}}' ctrs-test/dang"
 DANG_E=$(dangling_commit ctrs-test/dang:inuse e)
 $D create --name dang-user ctrs-test/dang:inuse >/dev/null
@@ -890,7 +890,7 @@ t dangling-after-rmi-force "$DANG_E" $DANG_LS
 t dangling-prune-keeps-in-use "$DANG_E" bash -c "$DANG_PRUNE >/dev/null; $DANG_LS"
 t dangling-rmi-id-in-use "image is being used by stopped container" $D rmi "$DANG_E"
 $D rm dang-user >/dev/null
-code dangling-pruned-after-container 1 bash -c "$DANG_PRUNE >/dev/null; $DANG_LS | grep -qF $DANG_E"
+code dangling-pruned-after-container 0 bash -c '$1 >/dev/null && out=$($2) && ! grep -qFx "$3" <<< "$out"' _ "$DANG_PRUNE" "$DANG_LS" "$DANG_E"
 $D rmi ctrs-test/dang:v1 ctrs-test/dang:v2 ctrs-test/dang:v3 ctrs-test/dang:keep >/dev/null 2>&1
 $DANG_PRUNE >/dev/null 2>&1; scratch_remove "$DSD"
 
@@ -1019,7 +1019,7 @@ done
 t pull-all-tags "Downloaded newer image for $RT/multi:a" $D pull --all-tags "$RT/multi"
 t pull-all-tags-each "a b latest" bash -c "$D images --format '{{.Repository}} {{.Tag}}' | awk -v r=$RT/multi '\$1 == r {print \$2}' | sort | paste -sd ' ' -"
 t pull-all-tags-content "tagged-b" $D run --rm --pull never "$RT/multi:b" cat /tag
-code pull-all-tags-missing 1 $D pull --all-tags "$RT/nothing-here"
+t pull-all-tags-missing "repository $RT/nothing-here not found" $D pull --all-tags "$RT/nothing-here"
 # The registry's tag moves from X to Y; the pull that follows leaves X,
 # whose last name it was, untagged.
 tag_commit "$RT/moved:v1" x
