@@ -930,6 +930,16 @@ def refuse_real_helpers(path: str, stubs: Path) -> None:
             raise SystemExit(f"run.py: PATH entry {entry} holds credential helpers ({', '.join(found)}); remove it from PATH so no case can reach a real credential store")
 
 
+def refuse_without_entrypoint(client: Path) -> None:
+    """Plugins run the client again through the `ctrs-client` link beside
+    it; without that link every plugin case would fail on its own."""
+    link = client.with_name("ctrs-client")
+    if not link.exists():
+        raise SystemExit(f"run.py: --plugins needs the ctrs-client link beside the client: {link} is missing; `cargo xtask host` makes it")
+    if not link.samefile(client):
+        raise SystemExit(f"run.py: --plugins needs the ctrs-client link beside the client: {link} is not {client}; replace it with `ln -sf ctrs {link}`")
+
+
 def oracle(docker: str, host: str, command: list[str], env: dict[str, str]) -> Run:
     """A setup, probe or cleanup step: Docker CLI arguments, `@sh COMMAND`
     for a shell command (with DOCKER_HOST set to the engine), and a
@@ -978,6 +988,8 @@ def main() -> int:
     for host in (args.reference, args.ctrs):
         if not host.startswith("unix://"):
             raise SystemExit(f"run.py: {host}: only unix:// endpoints are qualified")
+    if args.plugins:
+        refuse_without_entrypoint(Path(args.client).resolve())
     out = Path(args.out)
     if out.exists():
         shutil.rmtree(out)
