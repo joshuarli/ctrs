@@ -84,6 +84,9 @@ success (see `crates/ctrs/src/daemon/mirror.rs`,
    no `/images/load`. Expected to remove most of the ~0.8–1.5 s
    export+send+import delta measured on W7; residual vs true
    docker-driver is export serialization + push protocol overhead.
+   A manifest root keeps the `config.digest` annotation BuildKit's
+   exporter gives the image it makes, which `docker save` writes
+   (2026-11-29); the classic builder's images have none, as on Docker.
 
 What the mirror holds lives exactly as long as the build that made it
 (2026-11-29). A build's push repo carries its lease, the manifests and
