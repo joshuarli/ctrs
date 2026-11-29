@@ -10,6 +10,7 @@
 pub mod api;
 mod archive;
 mod auth;
+mod base64;
 mod commands;
 mod container_ops;
 mod context;
@@ -797,7 +798,7 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
     let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
     let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
     let index_username = match field("auth") {
-        Some(auth) => base64_decode(auth).and_then(|bytes| String::from_utf8(bytes).ok()).map(|text| text.split(':').next().unwrap_or("").to_owned()),
+        Some(auth) => auth::decode_auth(auth).map(|(user, _)| user),
         None => field("username").map(str::to_owned),
     };
     let plugins = match plugins::Config::from_value(cli.config_dir.clone(), &value) {
@@ -838,31 +839,6 @@ fn custom_headers(value: &str) -> Result<Vec<(String, String)>, String> {
         }
     }
     Ok(out)
-}
-
-/// Standard base64, as `config.json` stores `auth`.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for c in text.bytes().filter(|c| *c != b'=') {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
 }
 
 /// An OS error as Go prints it: the lowercase `strerror` text, without

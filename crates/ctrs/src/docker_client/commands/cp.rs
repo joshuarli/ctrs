@@ -187,36 +187,13 @@ struct PathStat {
 
 fn path_stat(response: &super::super::transport::Response) -> Result<PathStat, String> {
     let encoded = response.header("X-Docker-Container-Path-Stat").unwrap_or("");
-    let decoded = base64_std(encoded).ok_or_else(|| "unable to decode container path stat header: illegal base64 data".to_owned())?;
+    let decoded = super::super::base64::decode(encoded).map_err(|e| format!("unable to decode container path stat header: {e}"))?;
     let v: Value = serde_json::from_slice(&decoded).map_err(|e| format!("unable to decode container path stat header: {e}"))?;
     Ok(PathStat {
         mode: v.get("mode").and_then(Value::as_u64).unwrap_or(0),
         size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
         link_target: v.get("linkTarget").and_then(Value::as_str).unwrap_or("").to_owned(),
     })
-}
-
-fn base64_std(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in text.bytes().filter(|c| *c != b'=') {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
 }
 
 fn stat(api: &mut Api, container: &str, path: &str) -> Result<PathStat, ApiError> {

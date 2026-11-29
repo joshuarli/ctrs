@@ -442,3 +442,16 @@ fn an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out() {
     assert!(kills.len() >= 2 && kills.iter().all(|k| k == "/v1.47/containers/web/kill?signal=INT"), "{kills:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_path_stat_header_that_is_not_base64_fails_at_gos_offset() {
+    let engine = Engine::start(|seen, out, _| {
+        let stat = if seen.target.contains("path=%2Fbang") { "!!!!" } else { "eyJ=YQ==" };
+        let _ = out.write_all(format!("HTTP/1.1 200 OK\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Type: application/x-tar\r\nContent-Length: 0\r\n\r\n").as_bytes());
+    });
+    for (path, at) in [("web:/bang", 0), ("web:/garbage", 4)] {
+        let out = client(&["-H", &engine.host(), "cp", path, "-"], b"");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(text(&out.stderr), format!("unable to get resource stat from response: unable to decode container path stat header: illegal base64 data at input byte {at}\n"));
+    }
+}

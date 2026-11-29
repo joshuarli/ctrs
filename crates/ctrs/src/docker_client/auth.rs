@@ -19,6 +19,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
+use super::base64;
+use super::base64::Alphabet;
 use super::value::parse_json;
 use super::value::Value;
 use super::Cli;
@@ -59,7 +61,7 @@ impl AuthConfig {
 
     /// The `X-Registry-Auth` header: the JSON in URL-safe base64.
     pub fn header(&self) -> String {
-        base64_encode(self.json().as_bytes(), URL_ALPHABET)
+        base64::encode(self.json().as_bytes(), Alphabet::UrlSafe)
     }
 
     fn redacted(&self) -> AuthConfig {
@@ -379,7 +381,7 @@ fn file_store(cli: &mut Cli, doc: &mut ConfigDoc, auth: &AuthConfig) -> Result<(
         return Ok(());
     }
     let mut entry = Vec::new();
-    let encoded = if auth.username.is_empty() && auth.password.is_empty() { String::new() } else { base64_encode(format!("{}:{}", auth.username, auth.password).as_bytes(), STD_ALPHABET) };
+    let encoded = if auth.username.is_empty() && auth.password.is_empty() { String::new() } else { base64::encode(format!("{}:{}", auth.username, auth.password).as_bytes(), Alphabet::Standard) };
     for (key, value) in [("auth", &encoded), ("identitytoken", &auth.identity_token), ("registrytoken", &auth.registry_token)] {
         if !value.is_empty() {
             entry.push((key.to_owned(), Value::str(value.clone())));
@@ -573,46 +575,10 @@ pub fn convert_to_hostname(maybe_url: &str) -> String {
     }
 }
 
-const STD_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// Padded base64 in either alphabet.
-fn base64_encode(data: &[u8], alphabet: &[u8; 64]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(alphabet[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// `decodeAuth`: standard base64 of `user:password`; `None` for anything
 /// Docker refuses.
-fn decode_auth(text: &str) -> Option<(String, String)> {
-    let mut bytes = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for c in text.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = STD_ALPHABET.iter().position(|a| *a == c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
+pub fn decode_auth(text: &str) -> Option<(String, String)> {
+    let decoded = String::from_utf8(base64::decode(text).ok()?).ok()?;
     let (user, password) = decoded.split_once(':')?;
     if user.is_empty() {
         return None;
@@ -630,7 +596,6 @@ mod tests {
         let auth = AuthConfig { username: "u".to_owned(), password: "p?>".to_owned(), server_address: "localhost:5055".to_owned(), ..AuthConfig::default() };
         assert_eq!(auth.json(), r#"{"username":"u","password":"p?\u003e","serveraddress":"localhost:5055"}"#, "json.Marshal escapes HTML");
         assert!(!auth.header().contains(['+', '/']));
-        assert_eq!(base64_encode(b"c4user:c4pass", STD_ALPHABET), "YzR1c2VyOmM0cGFzcw==");
         assert_eq!(decode_auth("YzR1c2VyOmM0cGFzcw=="), Some(("c4user".to_owned(), "c4pass".to_owned())));
         assert_eq!(decode_auth("OnBhc3M="), None, "an empty user name is refused");
     }
