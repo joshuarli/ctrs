@@ -856,7 +856,10 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                                 p.bulk = bulk_connect(&p.run.id);
                                 procs.insert(pid, p);
                             }
-                            Err(e) => Msg::Error(&format!("exec in {}: {e}", spec.container_id)).encode(&mut out),
+                            Err(container::ExecFailure::Program(why)) => {
+                                Msg::Error(&format!("OCI runtime exec failed: exec failed: unable to start container process: {why}")).encode(&mut out)
+                            }
+                            Err(container::ExecFailure::Agent(e)) => Msg::Error(&format!("exec in {}: {e}", spec.container_id)).encode(&mut out),
                         },
                     }
                 }

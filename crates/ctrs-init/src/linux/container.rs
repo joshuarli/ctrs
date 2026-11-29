@@ -161,11 +161,12 @@ struct Prepared {
     init: bool,
     /// Ulimits, groups and device nodes from the `opts` lines.
     host: HostApplied,
-    /// A container's start: where the child says why it could not start
-    /// its program. The agent's end reads EOF once the child has execed
-    /// (the pipe is close-on-exec), so the start fails or succeeds before
-    /// the agent answers it, as Docker's does.
-    start_report: Option<OwnedFd>,
+    /// Where the child says why it could not start its program. The
+    /// agent's end reads EOF once the child has execed (the pipe is
+    /// close-on-exec), so a start or an exec fails or succeeds before the
+    /// agent answers it, as Docker's does. Set before the clone; the agent
+    /// closes its copy after it.
+    report: Option<OwnedFd>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
@@ -424,7 +425,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     }
     let (parent_io, child_io) = stdio(&prepared).map_err(cleanup)?;
     let (report, report_w) = sys::pipe().map_err(cleanup)?;
-    prepared.start_report = Some(report_w);
+    prepared.report = Some(report_w);
     let rootfs_c = sys::cstr(&rootfs).map_err(cleanup)?;
 
     let mut flags = libc::CLONE_NEWNS as u64 | CLONE_INTO_CGROUP;
@@ -466,7 +467,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         eprintln!("ctrs-init: cannot return to its own PID namespace: {e}");
         std::process::abort();
     }
-    drop(prepared.start_report.take());
+    drop(prepared.report.take());
     let pid = cloned.map_err(cleanup)?;
     if flags & libc::CLONE_NEWNET as u64 != 0 {
         netns = fs::File::open(format!("/proc/{pid}/ns/net")).map_or(0, |f| netns_inode(&f));
@@ -655,10 +656,25 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
     Ok(rootfs)
 }
 
-/// Starts a process inside a running container: same namespaces, same cgroup.
-pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Path) -> io::Result<Process> {
+/// Why an exec did not start.
+#[derive(Debug)]
+pub enum ExecFailure {
+    /// Its program could not start, in the words runc gives the reason.
+    Program(String),
+    Agent(io::Error),
+}
+
+impl From<io::Error> for ExecFailure {
+    fn from(e: io::Error) -> Self {
+        ExecFailure::Agent(e)
+    }
+}
+
+/// Starts a process inside a running container: same namespaces, same
+/// cgroup. Returns once the program runs or has failed to start.
+pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Path) -> Result<Process, ExecFailure> {
     if spec.argv.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run").into());
     }
     valid_id(spec.exec_id)?;
     let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
@@ -680,6 +696,8 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
     prepared.profile = custom_filter(&host)?;
     prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, nodes: Vec::new(), oom_score_adj: host.oom_score_adj };
     let (parent_io, child_io) = stdio(&prepared)?;
+    let (report, report_w) = sys::pipe()?;
+    prepared.report = Some(report_w);
     let args = CloneArgs {
         flags: CLONE_INTO_CGROUP,
         exit_signal: libc::SIGCHLD as u64,
@@ -715,13 +733,22 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         exec_child(&prepared, &namespaces, &child_io);
     }
     let restored = sys::setns(own_pid_ns.as_raw_fd(), libc::CLONE_NEWPID);
+    drop(prepared.report.take());
     let pid = cloned?;
     restored?;
     drop(cgroup_fd);
-    let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).inspect_err(|_| {
+    let report = report.as_raw_fd();
+    let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(|e| {
+        let own = child_report(report);
         // SAFETY: killing the child we just cloned.
         unsafe { libc::kill(pid, libc::SIGKILL) };
+        own.map_or(ExecFailure::Agent(e), ExecFailure::Program)
     })?;
+    if let Err(why) = started(report) {
+        // SAFETY: killing the child we just cloned, which has said it failed.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        return Err(ExecFailure::Program(why));
+    }
     Ok(Process {
         id: spec.exec_id.to_owned(),
         container: Some(spec.container_id.to_owned()),
@@ -955,7 +982,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         shm: Shm::Own(64 << 20),
         init: flags & run_flags::INIT != 0,
         host: HostApplied::default(),
-        start_report: None,
+        report: None,
     })
 }
 
@@ -1504,21 +1531,15 @@ fn bind_init(root: BorrowedFd<'_>) -> io::Result<()> {
     sys::mount(c"none", &mounted.proc_path(), c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None)
 }
 
-/// Where the child reports a failure before it has execed: a start's
-/// report pipe; for an exec, the stderr pipe or the pty socket (the agent
-/// reads text there instead of a descriptor).
-fn report_fd(p: &Prepared, io: &ChildStdio) -> RawFd {
-    match (&p.start_report, io) {
-        (Some(report), _) => report.as_raw_fd(),
-        (None, ChildStdio::Tty { sock }) => sock.as_raw_fd(),
-        (None, ChildStdio::Pipes { stderr, .. }) => stderr.as_raw_fd(),
-    }
+/// Where the child reports a failure before it has execed.
+fn report_fd(p: &Prepared) -> RawFd {
+    p.report.as_ref().expect("the report pipe is set before the clone").as_raw_fd()
 }
 
 /// Runs in the cloned child: PID 1 of the container, in its own namespaces
 /// and cgroup. Never returns: it execs or exits 127 with a message.
 fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
-    let err = report_fd(p, io);
+    let err = report_fd(p);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
     // Mount events must not leak back into the agent's namespace.
@@ -1592,7 +1613,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
 /// Runs in the cloned child of an exec: joins the container's remaining
 /// namespaces (the PID namespace was set before clone), then execs.
 fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio) -> ! {
-    let err = report_fd(p, io);
+    let err = report_fd(p);
     for (fd, kind) in namespaces {
         sys::setns(fd.as_raw_fd(), *kind).unwrap_or_else(|e| child_fail(err, "join container", e));
     }
@@ -1616,7 +1637,7 @@ fn bind_console(slave: &OwnedFd) {
 /// user, working directory, exec. `console`: a container's own start, whose
 /// terminal also becomes its /dev/console (an exec's doesn't).
 fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
-    let err = report_fd(p, io);
+    let err = report_fd(p);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
     match io {
@@ -1665,12 +1686,6 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
     }
 
-    // From here on an exec's stderr is its own (the pipe or the terminal),
-    // which is where the user will see why it failed. A start still says
-    // why on its report pipe, which the agent answers the start with.
-    let report = if p.start_report.is_some() { err } else { 2 };
-    let fail = |what: &str, e: io::Error| -> ! { child_fail(report, what, e) };
-
     // While still root with every capability: raising a hard limit, or
     // lowering the OOM score, needs CAP_SYS_RESOURCE.
     super::hostopts::set_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
@@ -1682,12 +1697,20 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
     // The user's /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
-    // Docker makes a container's missing working directory, mkdir -p, as
-    // the container's root, so whichever user runs in it can enter it.
+    // As root, as runc enters it. Docker makes a container's missing
+    // working directory, mkdir -p, so whichever user runs in it can enter
+    // it; an exec's must be there, and only one root cannot enter waits
+    // for the user.
     // SAFETY: valid NUL-terminated path.
-    if console && unsafe { libc::chdir(p.cwd.as_ptr()) } != 0 {
-        // SAFETY: the bytes came from a CString, so they are a valid path.
-        let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
+    let entered = unsafe { libc::chdir(p.cwd.as_ptr()) } == 0;
+    if !entered {
+        let e = io::Error::last_os_error();
+        if console {
+            // SAFETY: the bytes came from a CString, so they are a valid path.
+            let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
+        } else if e.raw_os_error() != Some(libc::EACCES) {
+            cwd_failed(err, &p.cwd, &e);
+        }
     }
 
     for cap in 0..=LAST_CAP {
@@ -1720,14 +1743,14 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
             fail("switch user", io::Error::last_os_error());
         }
-        if libc::chdir(p.cwd.as_ptr()) != 0 {
-            if !console {
-                let _ = fs::create_dir_all(std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()));
-            }
-            if libc::chdir(p.cwd.as_ptr()) != 0 {
-                fail("working directory", io::Error::last_os_error());
-            }
+    }
+    // SAFETY: valid NUL-terminated path.
+    if (console || !entered) && unsafe { libc::chdir(p.cwd.as_ptr()) } != 0 {
+        let e = io::Error::last_os_error();
+        if console {
+            fail("working directory", e);
         }
+        cwd_failed(err, &p.cwd, &e);
     }
 
     // Docker sets HOME from the user's passwd entry when the image and the
@@ -1746,7 +1769,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let (exe, mut argv) = if console && p.init {
         (super::pid1::PATH.to_owned(), [super::pid1::PATH.as_ptr(), c"--".as_ptr()].into_iter().chain(p.argv.iter().map(|a| a.as_ptr())).collect::<Vec<_>>())
     } else {
-        let exe = look_path(&p.argv[0], &p.path_dirs).unwrap_or_else(|e| cannot_run(p, report, &e));
+        let exe = look_path(&p.argv[0], &p.path_dirs).unwrap_or_else(|e| cannot_run(err, &e));
         (exe, p.argv.iter().map(|a| a.as_ptr()).collect())
     };
     argv.push(std::ptr::null());
@@ -2033,12 +2056,10 @@ fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
     })
 }
 
-/// Why a container's program cannot run, in the words Docker shows, and
-/// the exit code Docker gives an exec that fails so.
+/// Why a container's program cannot run, in the words Docker shows.
 #[derive(Debug, PartialEq, Eq)]
 struct NotRunnable {
     why: String,
-    status: i32,
 }
 
 /// The program to run, found as runc finds it with Go's `exec.LookPath`: a
@@ -2048,36 +2069,36 @@ fn look_path(name: &CStr, path_dirs: &[Vec<u8>]) -> Result<CString, NotRunnable>
     let quoted = format!("{:?}", name.to_string_lossy());
     let bytes = name.to_bytes();
     if bytes.contains(&b'/') {
-        return executable(name).map(|()| name.to_owned()).map_err(|(reason, status)| NotRunnable { why: format!("exec: {quoted}: {reason}"), status });
+        return executable(name).map(|()| name.to_owned()).map_err(|reason| NotRunnable { why: format!("exec: {quoted}: {reason}") });
     }
     let found = path_dirs.iter().find_map(|dir| {
         let full = CString::new([dir.as_slice(), b"/", bytes].concat()).ok()?;
         executable(&full).is_ok().then_some(full)
     });
-    found.ok_or_else(|| NotRunnable { why: format!("exec: {quoted}: executable file not found in $PATH"), status: 127 })
+    found.ok_or_else(|| NotRunnable { why: format!("exec: {quoted}: executable file not found in $PATH") })
+}
+
+/// Docker's daemon adds this to any start whose error says "not a
+/// directory".
+const NOT_A_DIRECTORY_HINT: &str = "Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type";
+
+/// `reason` with what Docker's daemon adds to it.
+fn as_docker_says(reason: String, e: &io::Error) -> String {
+    if e.raw_os_error() == Some(libc::ENOTDIR) { format!("{reason}: {NOT_A_DIRECTORY_HINT}") } else { reason }
 }
 
 /// Go's `exec.findExecutable`: why `path` cannot be executed, worded as Go
-/// words it, and Docker's exit code for that.
-fn executable(path: &CStr) -> Result<(), (String, i32)> {
+/// words it.
+fn executable(path: &CStr) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = match fs::metadata(std::ffi::OsStr::from_bytes(path.to_bytes())) {
         Ok(m) => m,
-        Err(e) => {
-            let reason = format!("stat {}: {}", path.to_string_lossy(), super::hostopts::errno_text(&e));
-            return Err(match e.raw_os_error() {
-                Some(libc::ENOENT) => (reason, 127),
-                // Docker's daemon adds this hint to any start that fails with ENOTDIR.
-                Some(libc::ENOTDIR) => (format!("{reason}: Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"), 127),
-                Some(libc::EACCES) => (reason, 126),
-                _ => (reason, 128),
-            });
-        }
+        Err(e) => return Err(as_docker_says(format!("stat {}: {}", path.to_string_lossy(), super::hostopts::errno_text(&e)), &e)),
     };
     if meta.is_dir() {
         // Go says only "is a directory"; Docker's daemon adds the rest so the
         // CLI still exits 126, as it did when Go said "permission denied".
-        return Err(("is a directory: permission denied".into(), 126));
+        return Err("is a directory: permission denied".into());
     }
     // SAFETY: valid NUL-terminated path.
     if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
@@ -2088,21 +2109,22 @@ fn executable(path: &CStr) -> Result<(), (String, i32)> {
         // Go reads the mode bits when the check itself is refused, as a
         // seccomp profile can refuse it.
         Some(libc::ENOSYS | libc::EPERM) if meta.permissions().mode() & 0o111 != 0 => Ok(()),
-        Some(libc::ENOSYS | libc::EPERM | libc::EACCES) => Err(("permission denied".into(), 126)),
-        _ => Err((super::hostopts::errno_text(&e), 128)),
+        Some(libc::ENOSYS | libc::EPERM | libc::EACCES) => Err("permission denied".into()),
+        _ => Err(super::hostopts::errno_text(&e)),
     }
 }
 
-/// Ends a child whose program cannot run, saying why where Docker says it:
-/// a start's report, which fails the start, or an exec's output, with the
-/// exit code Docker's daemon gives the exec.
-fn cannot_run(p: &Prepared, report: RawFd, e: &NotRunnable) -> ! {
-    if p.start_report.is_some() {
-        sys::child_exit(report, &format!("ctrs: cannot start container: {}\n", e.why), 127)
-    }
-    // A terminal already turns the newline into the CRLF Docker writes.
-    let end = if p.tty { "\n" } else { "\r\n" };
-    sys::child_exit(1, &format!("OCI runtime exec failed: exec failed: unable to start container process: {}{end}", e.why), e.status)
+/// Ends a child whose program cannot run, saying why on its report, which
+/// fails the start or the exec.
+fn cannot_run(report: RawFd, e: &NotRunnable) -> ! {
+    sys::child_exit(report, &format!("ctrs: cannot start container: {}\n", e.why), 127)
+}
+
+/// Ends an exec's child that cannot enter its working directory, in
+/// runc's words.
+fn cwd_failed(report: RawFd, cwd: &CStr, e: &io::Error) -> ! {
+    let reason = format!("chdir to cwd ({:?}) set in config.json failed: {}", cwd.to_string_lossy(), super::hostopts::errno_text(e));
+    sys::child_exit(report, &format!("ctrs: cannot start container: {}\n", as_docker_says(reason, e)), 127)
 }
 
 #[cfg(test)]
@@ -2215,14 +2237,13 @@ mod tests {
         let path = [dir.join("bin").as_os_str().as_bytes().to_vec()];
         let err = |name: &std::ffi::CStr| super::look_path(name, &path).unwrap_err();
         let d = dir.display();
-        assert_eq!(err(&c(&plain)), NotRunnable { why: format!("exec: \"{d}/plain\": permission denied"), status: 126 });
-        assert_eq!(err(&c(&dir)), NotRunnable { why: format!("exec: \"{d}\": is a directory: permission denied"), status: 126 });
-        assert_eq!(err(&c(&dir.join("nope"))), NotRunnable { why: format!("exec: \"{d}/nope\": stat {d}/nope: no such file or directory"), status: 127 });
+        assert_eq!(err(&c(&plain)), NotRunnable { why: format!("exec: \"{d}/plain\": permission denied") });
+        assert_eq!(err(&c(&dir)), NotRunnable { why: format!("exec: \"{d}\": is a directory: permission denied") });
+        assert_eq!(err(&c(&dir.join("nope"))), NotRunnable { why: format!("exec: \"{d}/nope\": stat {d}/nope: no such file or directory") });
         let under_a_file = err(&c(&plain.join("x")));
         assert!(under_a_file.why.starts_with(&format!("exec: \"{d}/plain/x\": stat {d}/plain/x: not a directory: Are you trying to mount")), "{}", under_a_file.why);
-        assert_eq!(under_a_file.status, 127);
-        assert_eq!(err(c"nope"), NotRunnable { why: "exec: \"nope\": executable file not found in $PATH".into(), status: 127 });
-        assert_eq!(err(c"listed"), NotRunnable { why: "exec: \"listed\": executable file not found in $PATH".into(), status: 127 }, "a file on PATH that cannot run is passed over");
+        assert_eq!(err(c"nope"), NotRunnable { why: "exec: \"nope\": executable file not found in $PATH".into() });
+        assert_eq!(err(c"listed"), NotRunnable { why: "exec: \"listed\": executable file not found in $PATH".into() }, "a file on PATH that cannot run is passed over");
         assert_eq!(super::look_path(c"tool", &path), Ok(c(&tool)));
         assert_eq!(super::look_path(&c(&tool), &[]), Ok(c(&tool)));
         std::fs::remove_dir_all(&dir).unwrap();

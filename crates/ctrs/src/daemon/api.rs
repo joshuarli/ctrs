@@ -3134,12 +3134,25 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     if let Some(size) = console_size(&body["ConsoleSize"]) {
         engine.exec_console(id, size);
     }
-    let stdin = engine.with_exec(id, |e| e.config.stdin).unwrap_or(false);
+    let (stdin, exec_tty) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or_default();
     let (tty, rx) = match engine.exec_start(id) {
         Ok(v) => v,
-        Err(e) => {
+        Err(e @ (Error::NotFound(_) | Error::Conflict(_))) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
+        }
+        Err(e) if detach => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+        // Docker answers an attached exec before it starts the program,
+        // so why it could not start is the stream's last line.
+        Err(e) => {
+            http::upgrade(w)?;
+            let line = format!("{}\r\n", super::engine::error_text(&e));
+            if exec_tty { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
+            let _ = w.shutdown(std::net::Shutdown::Write);
+            return Ok(Next::Close);
         }
     };
     if detach {

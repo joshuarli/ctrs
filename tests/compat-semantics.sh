@@ -947,6 +947,40 @@ if want programs; then
   eq exec-tty-line-end "480d0a" sh -c "$D exec -t cs-prog nope | tail -c 3 | od -An -tx1 | tr -d ' \n'"
   eq exec-interpreter-missing "exec /bad.sh: no such file or directory|exit 255" exec_err cs-prog /bad.sh
   eq exec-exec-format "exec /garbage: exec format error|exit 255" exec_err cs-prog /garbage
+  # A detached exec whose program cannot start fails its request, which
+  # the CLI reports with exit 1; the exec keeps the exit code it would
+  # have had attached.
+  exec_detached() { $D exec -d "$@" 2>&1; echo "exit $?"; }
+  eq exec-detached-missing-file "Error response from daemon: $oci: exec: \"/nope\": stat /nope: no such file or directory|exit 1" exec_detached cs-prog /nope
+  eq exec-detached-directory "Error response from daemon: $oci: exec: \"/etc\": is a directory: permission denied|exit 1" exec_detached cs-prog /etc
+  eq exec-detached-starts "exit 0" exec_detached cs-prog true
+  exec_api() {
+    exec_api_id=$(api POST /containers/cs-prog/exec '{"Cmd":["/nope"]}' | sed -n 's/.*"Id":"\([0-9a-f]*\)".*/\1/p')
+    exec_api_status=$(curl -sS -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -X POST -H 'Content-Type: application/json' -d '{"Detach":true}' "http://engine/v1.47/exec/$exec_api_id/start")
+    exec_api_json=$(api GET "/exec/$exec_api_id/json")
+    exec_api_running=$(printf '%s' "$exec_api_json" | sed -n 's/.*"Running":\([a-z]*\).*/\1/p')
+    exec_api_code=$(printf '%s' "$exec_api_json" | sed -n 's/.*"ExitCode":\([0-9-]*\).*/\1/p')
+    echo "$exec_api_status $exec_api_running $exec_api_code"
+  }
+  eq exec-detached-status-and-exit-code "400 false 127" exec_api
+  # An exec's working directory is runc's: never made, entered as root
+  # before the user changes, and a failure is the start's.
+  cwd_failed='chdir to cwd ("/nope") set in config.json failed: no such file or directory'
+  eq exec-workdir-missing "$oci: $cwd_failed|exit 127" exec_out -w /nope cs-prog pwd
+  eq exec-workdir-missing-tty "$oci: $cwd_failed|exit 127" exec_out -t -w /nope cs-prog pwd
+  eq exec-detached-workdir-missing "Error response from daemon: $oci: $cwd_failed|exit 1" exec_detached -w /nope cs-prog pwd
+  eq exec-workdir-not-made "absent" $D exec cs-prog sh -c '[ -e /nope ] && echo made || echo absent'
+  eq exec-workdir-only-root-enters "/root|exit 0" exec_out -u 1000 -w /root cs-prog pwd
+  eq exec-workdir-under-a-file "$oci: chdir to cwd (\"/etc/hosts\") set in config.json failed: not a directory: $hint|exit 127" exec_out -w /etc/hosts cs-prog pwd
+  # A healthcheck whose program cannot start gets -1 and the reason.
+  named cs-prog-health
+  api POST "/containers/create?name=cs-prog-health" "{\"Image\":\"$I\",\"Cmd\":[\"sleep\",\"300\"],\"Healthcheck\":{\"Test\":[\"CMD\",\"/nope\"],\"Interval\":500000000,\"Retries\":1}}" >/dev/null
+  $D start cs-prog-health >/dev/null
+  for _ in $(seq 50); do
+    [ "$($D inspect -f '{{.State.Health.Status}}' cs-prog-health)" = unhealthy ] && break
+    sleep 0.2
+  done
+  eq health-program-cannot-start "unhealthy -1 $oci: exec: \"/nope\": stat /nope: no such file or directory" $D inspect -f '{{.State.Health.Status}} {{(index .State.Health.Log 0).ExitCode}} {{(index .State.Health.Log 0).Output}}' cs-prog-health
   cleanup
   $D rmi compat-programs:1 >/dev/null 2>&1
 fi

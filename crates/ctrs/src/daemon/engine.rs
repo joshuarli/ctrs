@@ -3255,15 +3255,16 @@ impl Engine {
                 x.pid = pid;
             }
         if let Err(e) = started {
+            let code = start_exit_code(&e.to_string());
             let mut st = self.lock();
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
-                x.exit_code = Some(126);
+                x.exit_code = Some(code);
                 x.attached.clear();
             }
             drop(st);
             self.changed.notify_all();
-            return Err(Error::Io(e));
+            return Err(if code == START_FAILED_UNKNOWN { Error::Io(e) } else { Error::BadRequest(e.to_string()) });
         }
         if let (true, Some((rows, cols))) = (config.tty, console) {
             let _ = self.vm()?.resize(exec_id, rows, cols);
@@ -3432,9 +3433,13 @@ fn start_exit_code(err: &str) -> i32 {
     } else if ["not a directory", "executable file not found", "no such file or directory", "system cannot find the file specified"].iter().any(|m| err.contains(m)) {
         127
     } else {
-        128
+        START_FAILED_UNKNOWN
     }
 }
+
+/// Docker's exit code for a start whose error it does not recognize; any
+/// other is the request's fault, which Docker answers with 400.
+const START_FAILED_UNKNOWN: i32 = 128;
 
 fn note_removed(st: &mut State, id: &str, code: i32) {
     // A removed container's monitor sees its record gone and quits.
@@ -3613,7 +3618,7 @@ fn close_monitor(h: &mut HealthRun) {
     }
 }
 
-fn error_text(e: &Error) -> String {
+pub(super) fn error_text(e: &Error) -> String {
     match e {
         Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) => m.clone(),
         Error::Io(e) => e.to_string(),
@@ -3868,6 +3873,10 @@ mod start_exit_tests {
         assert_eq!(super::start_exit_code(&io("exec /app: Permission denied (os error 13)")), 126);
         assert_eq!(super::start_exit_code(&io("exec: \"/etc\": is a directory: permission denied")), 126);
         assert_eq!(super::start_exit_code(&io("exec: \"/nope\": stat /nope: no such file or directory")), 127);
+        let exec = |why: &str| io(&format!("OCI runtime exec failed: exec failed: unable to start container process: {why}"));
+        assert_eq!(super::start_exit_code(&exec("chdir to cwd (\"/nope\") set in config.json failed: no such file or directory")), 127);
+        assert_eq!(super::start_exit_code(&exec("chdir to cwd (\"/etc/hosts\") set in config.json failed: not a directory: Are you trying to mount a directory onto a file (or vice-versa)?")), 127);
+        assert_eq!(super::start_exit_code(&exec("chdir to cwd (\"/root\") set in config.json failed: permission denied")), 126);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::Conflict("no free address left on network n".into()))), 128);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::NotFound("network x not found".into()))), 128);
     }
