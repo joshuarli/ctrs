@@ -152,9 +152,9 @@ const IMAGE_ZEROS: &[(&str, Zero)] = &[
     ("Config.Shell", Zero::List),
 ];
 
-const NETWORK_ZEROS: &[(&str, Zero)] = &[("EnableIPv4", Zero::Nil), ("EnableIPv6", Zero::Nil), ("Services", Zero::Map), ("Status", Zero::Nil), ("Peers", Zero::List)];
+pub const NETWORK_ZEROS: &[(&str, Zero)] = &[("EnableIPv4", Zero::Nil), ("EnableIPv6", Zero::Nil), ("Services", Zero::Map), ("Status", Zero::Nil), ("Peers", Zero::List)];
 
-const VOLUME_ZEROS: &[(&str, Zero)] = &[("ClusterVolume", Zero::Nil), ("CreatedAt", Zero::Str), ("Status", Zero::Map), ("UsageData", Zero::Nil)];
+pub const VOLUME_ZEROS: &[(&str, Zero)] = &[("ClusterVolume", Zero::Nil), ("CreatedAt", Zero::Str), ("Status", Zero::Map), ("UsageData", Zero::Nil)];
 
 /// The zero value Docker's Go type gives a field the engine left out: a
 /// nil map or slice prints as empty and encodes as `null`.
@@ -225,7 +225,7 @@ fn insert_zero(node: &mut Value, parts: &[&str], zero: Zero, omitempty: bool) {
 }
 
 /// What to print for the objects found.
-enum Inspector {
+pub enum Inspector {
     Indented,
     Compact,
     Template(Template),
@@ -261,7 +261,7 @@ pub fn run_image(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     inspect_all(cli, &parsed.args, &inspector, |cli, reference| get(cli, "image", reference, false).map(|(v, raw)| Some((v, raw))))
 }
 
-fn inspector(format: &str) -> Result<Inspector, Failure> {
+pub fn inspector(format: &str) -> Result<Inspector, Failure> {
     match format {
         "" => Ok(Inspector::Indented),
         "json" => Ok(Inspector::Compact),
@@ -269,11 +269,11 @@ fn inspector(format: &str) -> Result<Inspector, Failure> {
     }
 }
 
-type Found = Option<(Value, Vec<u8>)>;
+pub type Found = Option<(Value, Vec<u8>)>;
 
 /// `inspect.Inspect`: every reference is looked up and printed; the errors
 /// are joined, one per line, and the status is 1.
-fn inspect_all(cli: &mut Cli, references: &[String], inspector: &Inspector, mut lookup: impl FnMut(&mut Cli, &str) -> Result<Found, Failure>) -> Result<(), Failure> {
+pub fn inspect_all(cli: &mut Cli, references: &[String], inspector: &Inspector, mut lookup: impl FnMut(&mut Cli, &str) -> Result<Found, Failure>) -> Result<(), Failure> {
     cli.api()?;
     let mut raws: Vec<Vec<u8>> = Vec::new();
     let mut buffer = String::new();

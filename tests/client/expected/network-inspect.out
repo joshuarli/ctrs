@@ -1,0 +1,44 @@
+[
+    {
+        "Name": "c4net",
+        "Id": "4e1fbd0e2e9cbe71b53ad3a1c0f42e2bf19c8c3f2e69bb0bd2bd3c5e2a7e9c10",
+        "Created": "2026-11-29T05:23:00.130171154Z",
+        "Scope": "local",
+        "Driver": "bridge",
+        "EnableIPv4": true,
+        "EnableIPv6": false,
+        "IPAM": {
+            "Driver": "default",
+            "Options": null,
+            "Config": [
+                {
+                    "Subnet": "10.252.1.0/24",
+                    "Gateway": "10.252.1.1"
+                }
+            ]
+        },
+        "Internal": false,
+        "Attachable": false,
+        "Ingress": false,
+        "ConfigFrom": {
+            "Network": ""
+        },
+        "ConfigOnly": false,
+        "Options": {},
+        "Labels": {
+            "c4.net": "1",
+            "a": "b"
+        },
+        "Containers": {},
+        "Status": {
+            "IPAM": {
+                "Subnets": {
+                    "10.252.1.0/24": {
+                        "IPsInUse": 3,
+                        "DynamicIPsAvailable": 253
+                    }
+                }
+            }
+        }
+    }
+]

@@ -1,0 +1,4 @@
+{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"","Links":"N/A","Mountpoint":"/var/lib/docker/volumes/5538e94a864e88e03acf70826a040ba2f19980a6a475c21fc4be3bfdb5bbcaf7/_data","Name":"5538e94a864e88e03acf70826a040ba2f19980a6a475c21fc4be3bfdb5bbcaf7","Scope":"local","Size":"N/A","Status":"N/A"}
+{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"a=b,c4.vol=1","Links":"N/A","Mountpoint":"/var/lib/docker/volumes/c4vol/_data","Name":"c4vol","Scope":"local","Size":"N/A","Status":"N/A"}
+{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"","Links":"N/A","Mountpoint":"/var/lib/docker/volumes/c4vol/_data","Name":"c4vol9","Scope":"local","Size":"N/A","Status":"N/A"}
+{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"","Links":"N/A","Mountpoint":"/var/lib/docker/volumes/c4vol/_data","Name":"c4vol10","Scope":"local","Size":"N/A","Status":"N/A"}

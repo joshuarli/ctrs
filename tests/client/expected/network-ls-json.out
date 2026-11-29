@@ -1,0 +1,5 @@
+{"CreatedAt":"2026-11-29 04:42:52.4 +0000 UTC","Driver":"bridge","ID":"0b8c7f1a2d3e","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"bridge","Scope":"local"}
+{"CreatedAt":"2026-11-29 05:23:00.130171154 +0000 UTC","Driver":"bridge","ID":"4e1fbd0e2e9c","IPv4":"true","IPv6":"false","Internal":"false","Labels":"a=b,c4.net=1","Name":"c4net","Scope":"local"}
+{"CreatedAt":"2026-11-29 04:43:00 +0100 +0100","Driver":"bridge","ID":"222222222222","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"net9","Scope":"local"}
+{"CreatedAt":"2026-11-29 04:43:00 +0000 UTC","Driver":"bridge","ID":"111111111111","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"net10","Scope":"local"}
+{"CreatedAt":"2026-11-29 04:42:52.364742214 +0000 UTC","Driver":"null","ID":"e9cc299460fe","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"none","Scope":"local"}

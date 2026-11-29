@@ -33,6 +33,8 @@ pub struct Ping {
     pub os_type: Option<String>,
     pub experimental: bool,
     pub builder_version: Option<String>,
+    /// The `Swarm` header: `STATE` or `STATE/ROLE`.
+    pub swarm: Option<String>,
 }
 
 /// An API call that failed. The message is Docker's text.
@@ -378,6 +380,7 @@ fn ping_of(response: &Response) -> Ping {
         os_type: header("Ostype"),
         experimental: response.header("Docker-Experimental") == Some("true"),
         builder_version: header("Builder-Version"),
+        swarm: header("Swarm"),
     }
 }
 

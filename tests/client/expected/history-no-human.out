@@ -1,0 +1,4 @@
+IMAGE                                                                     CREATED AT             CREATED BY                                                                          SIZE      COMMENT
+sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f   2026-11-05T18:01:07Z   CMD ["/bin/sh"]                                                                     0         buildkit.dockerfile.v0
+<missing>                                                                 2026-11-05T18:01:07Z   ADD alpine-minirootfs-3.22.8-aarch64.tar.gz / # buildkit with a long command line   9199616   
+<missing>                                                                 1970-01-01T00:00:00Z                                                                                       123       imported

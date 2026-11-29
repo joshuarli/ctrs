@@ -1,0 +1,4 @@
+IMAGE          CREATED       CREATED BY                                      SIZE      COMMENT
+49340b346798   3 weeks ago   CMD ["/bin/sh"]                                 0B        buildkit.dockerfile.v0
+<missing>      3 weeks ago   ADD alpine-minirootfs-3.22.8-aarch64.tar.gz …   9.2MB     
+<missing>      N/A                                                           123B      imported

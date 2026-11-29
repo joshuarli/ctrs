@@ -44,13 +44,6 @@ if TYPE_CHECKING:
     from run import Case, Run
 
 IMAGE = "alpine:3.22"
-HEX = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
-
-
-def ids(text: str) -> str:
-    return HEX.sub("<id>", text)
-
-
 def frames(text: str) -> str:
     """A redrawn screen's distinct frames, in order."""
     out: list[str] = []
@@ -95,10 +88,10 @@ def cases(Case: "type[Case]") -> "list[Case]":
     c = []
 
     def add(name: str, *args: str, **kw) -> None:
-        c.append(Case(name, list(args), kw.pop("env", {}), **kw))
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c3", **kw))
 
     for command in ["run", "create", "start", "stop", "restart", "kill", "wait", "rm", "exec", "attach", "logs", "events", "stats", "cp", "container run", "container rm", "system events"]:
-        c.append(Case(f"c3 help {command}", [*command.split(), "--help"], {}, help=True))
+        c.append(Case(f"c3 help {command}", [*command.split(), "--help"], {}, help=True, group="c3"))
 
     # run: exits, streams and arguments after the image.
     add("c3 run exit code and both streams", "run", "--rm", IMAGE, "sh", "-c", "echo out; echo err >&2; exit 3")
@@ -365,7 +358,7 @@ def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: f
 def run_signalled(argv: list[str], env: dict[str, str], timeout: float, stdin: bytes | None, cwd: str | None, signals: list[tuple[float, str]], Run: "type[Run]") -> "Run":
     p = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     code, out, err, rss = wait_with_rusage(p, stdin, timeout, signals)
-    return Run(code, out.decode(errors="replace"), err.decode(errors="replace"), rss=rss, raw_out=out)
+    return Run(code, out.decode(errors="replace"), err.decode(errors="replace"), rss=rss, raw=out)
 
 
 def run_pty(argv: list[str], env: dict[str, str], steps: list[tuple], timeout: float, cwd: str) -> tuple[int, str, bool, str]:
@@ -472,7 +465,7 @@ def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, ho
         text = tar_listing(out) if case.tar_stdout else out.decode(errors="replace")
         if not case.tar_stdout and len(out) > 1 << 20:
             text = f"{len(out)} bytes, sha256 {hashlib.sha256(out).hexdigest()}\n"
-        result = Run(code, text, err.decode(errors="replace"), rss=rss, raw_out=b"")
+        result = Run(code, text, err.decode(errors="replace"), rss=rss)
     for command in case.after:
         r = run([docker, "-H", host, *substitute(command, str(local), t0)], env, timeout=600)
         effects.append(f"{' '.join(command[:2])}: exit {r.code}\n{r.out}{r.err}")

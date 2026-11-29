@@ -14,3 +14,32 @@ GET /images/missing/json 404 No such image: missing:latest
 GET /networks/missing 404 network missing not found
 GET /volumes/missing 404 get missing: no such volume
 GET /plugins/missing/json 404 Error response from daemon: plugin missing found
+POST /images/create 200 pull.json
+POST /images/localhost:5000/pg/push 200 push.json
+POST /images/localhost:5000/denied/push 200 push-error.json
+POST /images/prune 200 prune-images.json
+POST /networks/prune 200 prune-networks.json
+POST /volumes/prune 200 prune-volumes.json
+POST /containers/prune 200 prune-containers.json
+POST /build/prune 200 prune-build.json
+DELETE /images/nginx:1.27 200 rmi.json
+DELETE /images/missing 404 No such image: missing:latest
+POST /images/nginx:1.27/tag 201 created
+GET /images/nginx:1.27/history 200 history.json
+GET /containers/web/top 200 top.json
+GET /containers/web/changes 200 changes.json
+POST /containers/web/pause 204 paused
+POST /containers/missing/pause 404 No such container: missing
+POST /containers/web/update 200 update.json
+POST /containers/web/rename 204 renamed
+POST /commit 200 commit.json
+GET /networks 200 networks.json
+GET /networks/c4net 200 network-c4net.json
+POST /networks/create 200 network-create.json
+DELETE /networks/c4net 204 removed
+GET /volumes 200 volumes.json
+GET /volumes/c4vol 200 volume-c4vol.json
+POST /volumes/create 200 volume-c4vol.json
+DELETE /volumes/c4vol 204 removed
+GET /system/df 200 df.json
+GET /events 200 events.json

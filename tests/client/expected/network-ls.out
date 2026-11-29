@@ -1,0 +1,6 @@
+NETWORK ID     NAME      DRIVER    SCOPE
+0b8c7f1a2d3e   bridge    bridge    local
+4e1fbd0e2e9c   c4net     bridge    local
+222222222222   net9      bridge    local
+111111111111   net10     bridge    local
+e9cc299460fe   none      null      local

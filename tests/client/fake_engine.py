@@ -2,7 +2,8 @@
 """A fake Docker Engine on a Unix socket: fake_engine.py SOCKET.
 
 Answers from fixtures/routes.txt (see its header) with API version 1.47 and
-logs each request line to SOCKET.log. capture.sh runs the pinned Docker CLI
+logs each request line to SOCKET.log. Request bodies are read and dropped;
+a 204 or 304 answer has no body. capture.sh runs the pinned Docker CLI
 against it to record the expected output that crates/ctrs/tests/
 client_offline.rs checks `ctrs client` against, with the same fixtures.
 """
@@ -13,6 +14,7 @@ import re
 import socket
 import sys
 import threading
+from http import HTTPStatus
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent / "fixtures"
@@ -39,6 +41,8 @@ def answer(method: str, target: str) -> bytes:
             if status == 200:
                 body = (HERE / rest).read_bytes()
                 return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+            if status in (204, 304):
+                return f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n{head}\r\n".encode()
             body = json.dumps({"message": rest}).encode() + b"\n"
             return f"HTTP/1.1 {status} Not Found\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
     body = json.dumps({"message": "page not found"}).encode() + b"\n"
@@ -56,6 +60,22 @@ def serve(conn: socket.socket, log) -> None:
                 buf += data
             head, buf = buf.split(b"\r\n\r\n", 1)
             method, target, _ = head.split(b"\r\n", 1)[0].decode().split(" ", 2)
+            headers = head.decode(errors="replace").lower()
+            length = re.search(r"\r\ncontent-length: *(\d+)", headers)
+            if length:
+                while len(buf) < int(length.group(1)):
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    buf += data
+                buf = buf[int(length.group(1)):]
+            elif "\r\ntransfer-encoding: chunked" in headers:
+                while not re.search(rb"(^|\r\n)0\r\n\r\n", buf):
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    buf += data
+                buf = buf[re.search(rb"(^|\r\n)0\r\n\r\n", buf).end():]
             if not target.endswith("/_ping"):
                 log.write(f"{method} {target}\n")
                 log.flush()

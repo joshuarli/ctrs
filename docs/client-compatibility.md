@@ -20,6 +20,7 @@ engine results live in [compatibility.md](compatibility.md).
 | **partial** | Some forms pass; the row names those that do not. |
 | **engine gap** | Both clients agree on ctrs, and ctrs differs from the reference engine. The row names the difference. |
 | **identity** | The output is the engine's identity (version, kernel, OS), so the engine cell is not compared. The integrated cell is the clients' agreement on ctrs. |
+| **state** | The engines hold different objects (the ctrs engine also hosts the reference devbox), so the engine cell is not compared; the integrated cell is the clients' agreement on ctrs. |
 | **intentional** | A declared difference of `ctrs client`. |
 | **refused** | The client fails explicitly. It never falls back to Docker. |
 | **not implemented** | The command fails with `… is not implemented yet; it does not fall back to Docker` (exit 1). |
@@ -31,7 +32,10 @@ normalizations are the client's name in usage and help text, relative times
 ("3 minutes ago", "Up 2 hours") and the column padding they change, and,
 across engines only, object IDs and absolute timestamps. Rows of one image's
 repositories, which Docker orders by Go map iteration, compare as a multiset.
-`tests/client/run.py` documents each rule.
+Lane C3 and C4 cases may declare more, per case: IDs or times within one
+engine, image sizes, a redrawn table's distinct frames, and tar listings in
+place of archive bytes. `tests/client/run.py` and
+`tests/client/stream_cases.py` document each rule.
 
 ## Recorded run
 
@@ -50,6 +54,55 @@ repositories, which Docker orders by Go map iteration, compare as a multiset.
 | `cargo test -p ctrs --test client_offline` | 11 / 0. `fixture_cases_match_the_pinned_docker_cli` checks 29 cases against answers the Docker CLI gave for the same fake-engine responses (`tests/client/capture.sh`). |
 | `tests/client/plugins.py` (C2, Docker CLI 29.10.0) | 21 / 0 at `134f698` |
 | `tests/client/plugins_build.py` (C2) | ctrs 15 / 0; reference 14 / 0 plus one ctrs-only skip, as recorded by lane C2 |
+
+### Lane C3 run
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c3-streams`, head `9d184f9`, merged as `dd6fe0f` |
+| Reference engine | Docker Engine 29.5.2 (containerd image store) in a devbox on lane C3's private ctrs engine |
+| ctrs engine | that private engine |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py` with `tests/client/stream_cases.py`, 211 cases (80 of C1, 131 of C3) | Client 208 / 211, as recorded at the C3 integration: the three are a refusal, a Docker defect and a flaky oracle case. Engine and integrated results were not recorded per case; the engine differences found are E35 to E42. |
+| `cargo test -p ctrs --test client_streams` | 7 / 0 |
+| `tests/client/create_bodies.py` | 40 / 40: both clients send the same create request for each option set |
+| Bounded memory, 512 MiB `cp` each way and 256 MiB of logs | peak RSS 10 to 11 MiB for `ctrs client` against both engines, 28 MiB for the Docker CLI |
+
+### Lane C4 run
+
+| Identity | Value |
+| --- | --- |
+| Source | `c6a6e0a` (lane `lane/c4-commands`), 2026-11-29, for the full four-cell run; the archive, login, logout, credential-store and plugin cases, `config.py` and the large-archive check ran again at `6dd5425` |
+| `ctrs client` | a copy of `target/debug/ctrs` with a `ctrs-client` link beside it, sha256 `f6838377d499cabf8294bb5ba6753ce46011f9ac804d1c0e993e52311fbb0d2c` at `c6a6e0a`, `f30cc7febb5d17bfa8146d313b3a3e3b965014603960ef024e7e45f1de2610d1` at `6dd5425` |
+| Docker CLI | 29.10.0, as above; buildx v0.39.0 release binary (sha256 `0190e4b9…`, the C2 pin) as the plugin |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c4ref` (`bip` 10.250.0.1/16, pool 10.251.0.0/16 size 24) on lane C4's private ctrs engine, reached at `unix:///tmp/c4ref.sock` through `tests/client/relay.py` |
+| ctrs engine | the same private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, guest `Image` `7d4cf91da6ddf710…`, initramfs `a03df925db0ade2b…` built at the lane base. It also hosts the devbox, so object counts differ (status **state**). |
+| Registry | `registry:2` with htpasswd authentication in the devbox, published to `localhost:5055` for both engines, emptied before every registry cell |
+| Credential helpers | stubs only (`osxkeychain`, `pass`, `secretservice`, `c4stub`); every cell's `PATH` is the stub directory and the system directories |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group c4`, 278 cases | Engine 205 pass, 69 differ, 4 state; Client 278 / 0; Integrated 209 pass, 69 engine gap, 0 fail |
+| The same, archive, login, logout, credential-store and plugin cases at `6dd5425` | 47 cases: Client 47 / 0; Integrated 34 pass, 13 engine gap, 0 fail |
+| `tests/client/run.py --group c1` with the C4 client | Client 80 / 0 (the engine cell differs more than C1's record because this engine hosts the devbox) |
+| `tests/client/config.py` | 81 / 0: 75 compared with Docker CLI 29.10.0 and 6 declared differences, each checked; no secret in any output |
+| `cargo test -p ctrs --test client_offline` | 11 / 0; `fixture_cases_match_the_pinned_docker_cli` now checks 72 cases (44 of them lane C4's) |
+| Large archives, a 256 MiB image (reference and ctrs engine) | `save -o`, `save` to stdout, `load -i`, `export -o` and `import`: archives byte-identical to the Docker CLI's, content hashes verified after each round trip, peak RSS 10.8 to 11.2 MiB for `ctrs client` against 28.6 to 29.3 MiB for the Docker CLI. A SIGINT during `save -o` from the reference: `ctrs client` died by SIGINT and left no file; the Docker CLI exited 1 and left a 29.8 MB partial archive at the target. |
+
+### C3 and C4 integration
+
+The integration (`integrate/c4`, C4 merged onto `dd6fe0f`) ran the offline
+suites only; no engine was started.
+
+| Suite | Result |
+| --- | --- |
+| `cargo test -p ctrs` | 357 / 0: unit 334, `client_offline` 11, `client_streams` 7, `engine_stop` 1, `help` 4 |
+| `tests/client/config.py` | 81 / 0 |
+| `tests/client/plugins.py` | 21 / 0 |
+| `tests/client/create_bodies.py` | 40 / 40 |
+| `events` and `system events` against the Docker CLI on a fake engine | same exit status, stdout, stderr and `Accept` headers for templates, `json`, filters, `--since` and `--until` errors, `application/json-seq` and concatenated streams, a truncated stream and an interrupt (130). Docker pings the engine before it reports a bad `--since` or `--until`; `ctrs client` does not. |
 
 ## Global options, endpoint and configuration
 
@@ -120,7 +173,160 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `image inspect` of a missing image | engine gap | verified | engine gap | E6 |
 | `image inspect --platform` | — | refused | refused | not implemented yet |
 | Unknown command | verified | verified | verified | plugin lookup first (C2) |
-| Every other Docker command (`run`, `exec`, `logs`, `pull`, `network`, …) | — | not implemented | not implemented | lanes C3 and C4 |
+| The commands of lane C3 | | | | the next section |
+| `container prune` | — | not implemented | not implemented | |
+| `search`, `manifest`, `plugin`, `checkpoint`, `swarm`, `node`, `service`, `stack`, `secret`, `config` | — | not implemented | not implemented | `manifest`: see the C4 decision (no client-side registry transport) |
+| The commands of lane C4 | | | | [Commands (lane C4)](#commands-lane-c4) |
+
+## Commands (lane C3)
+
+Cases are in `tests/client/stream_cases.py` (four cells, run by
+`tests/client/run.py`), with the offline stream cases of
+`cargo test -p ctrs --test client_streams` and the create requests of
+`tests/client/create_bodies.py` (both clients against a fake engine). A
+case's effect counts with its output: Docker CLI commands before and after
+it report container state, logs and files; a copy compares the local tree
+it leaves; a terminal case compares the PTY transcript and whether the
+terminal came back as it was; large streams record the client's peak RSS.
+Lane C3 recorded the client cell only, so this table has no engine or
+integrated column; the last column names the engine differences it found.
+The behavior is recorded in [decisions.md](decisions.md) (2026-11-28,
+`ctrs client` runs containers and carries their streams).
+
+| Command and options | Client | Engine differences | Evidence and notes |
+| --- | --- | --- | --- |
+| `COMMAND --help` for the commands below | verified | | 17 `c3 help *` cases; the text is Docker's for a Linux engine, where Docker without an engine shows every flag |
+| `run`, `container run`: exit statuses 125, 126 and 127, `--rm`, `-d`, `-a`, `-i`, `-t`, `--name`, arguments after the image | verified | E36, E42 | `c3 run *` |
+| `run` and `create` options: environment, identity, ports, volumes and mounts, resources, security, namespaces, networks, health, restart, logging, platform and `--pull`, with Docker's value checks before any request (125) | verified | E37 | `create_bodies.py` (40 option sets), `c3 run publish expose and volumes`, `c3 run resources`; proxies come from `config.json` |
+| `--gpus`, `--use-api-socket`, `--blkio-weight-device`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, CDI device names | refused | | status 125, nothing sent; `c3 run refused flag` |
+| Options a Linux engine cannot take: `--cpu-count`, `--cpu-percent`, `--io-maxbandwidth`, `--io-maxiops`, `--umask` below API 1.56, `start --checkpoint` | verified | | fail as Docker fails them; `--kernel-memory` and `--disable-content-trust` print Docker's notice and are ignored |
+| Pulls made by `run` and `create` | partial | | credentials are sent only when `config.json` holds them inline (`auths.*.auth`); credential helpers are not called |
+| `create`, `container create` | verified | E37 | `c3 create *` |
+| `start`, `container start`: `-a`, `-i`, several and missing containers | verified | | `c3 start *`, `c3 create then start -a`, `c3 pty start -ai` |
+| `stop`, `restart`: `-t`, deprecated `--time`, `-s` | verified | E35 | `c3 stop *`, `c3 restart` |
+| `kill`: `-s`, a bad signal, several and missing containers | verified | E42 | `c3 kill *` |
+| `wait`: several and missing containers | verified | | `c3 wait several` |
+| `rm`, `container rm`, `remove`: `-f`, `-v`, running and missing containers | verified | E42 | `c3 rm *`, `c3 container remove alias` |
+| `exec`: `-i`, `-t`, `-d`, `-e`, `-w`, `-u`, exit statuses, a missing executable, a stopped container, arguments after the command | verified | E36 | `c3 exec *`; 255 when the exec's inspect cannot connect |
+| `attach`: until the container exits, a stopped container, stdin, `--sig-proxy` | verified | | `c3 attach *` |
+| `logs`: `-f`, `-n`, `--tail`, `-t`, `--since`, `--until`, both streams, a TTY container | verified | E39 | `c3 logs *` |
+| `stats`: `--no-stream`, `--no-trunc`, `--format`, a stream whose container stops | verified | | `c3 stats *`; the stopped container stays on the table, as in Docker; `--format` uses the template engine, whose gaps are listed below |
+| `stats -a` | unqualified | | no cell |
+| `events`, `system events` | verified | E28, E40 | served by lane C4's implementation since the integration; `c3 events *` exercise it, and [System](#system) has its row |
+| `cp`: both directions, `-a`, `-L`, archives on stdin and stdout, links and modes, errors | verified | E38, E42 | `c3 cp *`; progress and the summary go to stderr only on a terminal (`c3 pty cp progress summary`) |
+| `cp` of a local file that grows while it is sent | partial | | sent at its first size; Docker fails the copy |
+| `cp` of a compressed archive from the engine | not implemented | | engines send plain tar |
+| Output streams: `stdcopy` frames, TTY bytes, stdin half-close, binary and large output | verified | | `c3 run stdin *`, `c3 run large stdout integrity`, `client_streams` |
+| Signals: `--sig-proxy` forwarding, a third interrupt forcing the exit, interrupted requests (128 plus the signal) | verified | | `c3 run sig-proxy *`, `c3 run three interrupts force exit`, `c3 wait interrupted`, `c3 events interrupted`, `c3 stats stream interrupted` (0) |
+| Terminals: raw mode, resize and SIGWINCH, detach keys and `--detach-keys`, ^C reaching the container, restore after a forced exit | verified | E41 | `c3 pty *` |
+| Bounded memory | verified | E39 | `c3 cp large out bounded`, `c3 cp large in bounded`, `c3 logs large bounded` (limit 64 MiB); see the C3 run |
+
+## Commands (lane C4)
+
+Cases are in `tests/client/run.py` `c4_cases` (four cells), with
+offline cases in `cases.txt` (Docker CLI answers to the same fake-engine
+responses, checked by `client_offline`) and the credential and context
+cases of `tests/client/config.py` (no engine). Each mutating case starts
+every cell from the same state, made by the Docker CLI, and compares the
+command's effect through Docker CLI probes, not only its output: images
+listed and inspected, containers and networks inspected, registry tag
+lists, archive members (name, type, mode, owner, size, content hash),
+`config.json`, and the calls a stub credential helper received. Every
+option below follows Docker CLI 29.10.0; an option that is not named is
+not one Docker has. Version-gated options fail before the request with
+Docker's `"--X" requires API version` words, which on ctrs (API 1.47) is
+the E7 gap.
+
+### Images and archives
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `pull`, `image pull`: `-a`, `-q`, `--platform` (and `DOCKER_DEFAULT_PLATFORM`), deprecated `--disable-content-trust` | engine gap | verified | engine gap | `pull *` cases against a throwaway htpasswd registry; E19, E34 |
+| `pull` reference, tag and platform errors | verified | verified | verified | parsed as `distribution/reference` and `containerd/platforms` do, before any request |
+| `push`, `image push`: `-a`, `-q`, `--platform`, `--disable-content-trust` | engine gap | verified | engine gap | `push *`, registry tag lists probed; E20 |
+| `push` notes for `manifestPushedInsteadOfIndex` and `contentMissing` | — | verified | — | the reference's single-platform push note; offline `push`, `push-quiet` |
+| `tag`, `image tag` | verified | verified | verified | `tag *`: default tag, missing source, bad and digest targets |
+| `rmi`, `image rm`, `image remove`: `-f`, `--no-prune`, `--platform` | verified | verified | verified, E7 | `rmi *`: several images, missing with and without `-f` (status as Docker: 1, or 0 with the error on stderr), a tag a container uses; `--platform` needs API 1.50 |
+| `history`, `image history`: `--format`, `-H`, `--no-trunc`, `-q`, `--platform` | engine gap | verified | engine gap | `history *`; E21, E7 |
+| `save`, `image save`: `-o`, stdout, `--platform`, several images | engine gap | verified | engine gap | `save *` compare the archives' members; refuses a terminal stdout, bad `-o` directories with Docker's words, and writes mode 0600; E22, E7 |
+| `load`, `image load`: `-i`, stdin, `-q`, `--platform` | engine gap | verified | engine gap | `load *`; quiet when stdout is not a terminal, as Docker; E23, E7 |
+| `import`, `image import`: file, `-`, URL, `-c`, `-m`, `--platform` | engine gap | verified | engine gap | `import *` probe the image's comment, platform, layers, env, cmd and labels; E24 |
+| `export`, `container export`: `-o`, stdout | engine gap | verified | engine gap | `export *` compare the archives' members; E25 |
+| `commit`, `container commit`: `-a`, `-c`, `-m`, `--no-pause`, deprecated `-p` | verified | verified | verified | `commit *` probe author, comment, env and cmd, and run the result |
+| `image prune`: `-a`, `--filter`, `-f`, the confirmation prompt | engine gap | verified | engine gap | `image prune *`, labelled images only; declined and unanswered prompts exit 0 as Docker's cancelled prune; E26 |
+| Large archives | — | verified | verified | a 256 MiB image through `save` (file and stdout), `load`, `export` and `import` on both engines; see the recorded run |
+| `manifest inspect`, `create`, `annotate`, `push`, `rm` | — | not implemented | not implemented | client ticket; decision 2026-11-29 |
+
+### Networks
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `network create`: `-d`, `-o`, `--label`, `--internal`, `--attachable`, `--ingress`, `--ipv4`, `--ipv6`, `--scope`, `--config-only`, `--config-from`, `--ipam-driver`, `--ipam-opt`, `--subnet`, `--ip-range`, `--gateway`, `--aux-address` | engine gap | verified | engine gap | `network create *` probe driver, flags, labels, options and IPAM; client-side IPAM checks (overlap, unmatched range or gateway) and flag errors match; E11, E12 |
+| `network ls`, `list`: `-f`, `--format` (table, `json`, raw, templates, `Label`), `--no-trunc`, `-q`, `networksFormat` | verified | verified | verified | `network ls *`, offline `network-ls*`; natural name order as Docker |
+| `network inspect`: `-f`, `-v`, several and missing networks | verified | verified | verified | `network inspect *` |
+| `network connect`: `--alias`, `--driver-opt`, `--gw-priority`, `--ip`, `--ip6`, `--link`, `--link-local-ip` | engine gap | verified | engine gap | `network connect *` probe the endpoint; E13 |
+| `network disconnect`: `-f` | verified | verified | verified | `network disconnect *` |
+| `network rm`, `remove`: `-f`, several, in use, predefined | engine gap | verified | engine gap | prints Docker's `exit status 1` line after failures; E14 |
+| `network prune`: `--filter`, `-f`, the prompt | verified | verified | verified | `network prune *`, labelled networks only |
+
+### Volumes
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `volume create`: `-d`, `-o`, `--label`, hidden `--name`, the cluster-volume options | engine gap | verified | engine gap | `volume create *` probe driver, labels and options; E12, E15, E16 |
+| `volume ls`, `list`: `-f`, `--format`, `-q`, `--cluster`, `volumesFormat` | engine gap | verified | engine gap | `volume ls *`, offline `volume-ls*`; E15 (mount point) |
+| `volume inspect`: `-f`, several and missing volumes | engine gap | verified | engine gap | E15 |
+| `volume rm`, `remove`: `-f`, several, in use | engine gap | verified | engine gap | E17, E18 |
+| `volume prune`: `-a`, `--filter`, `-f`, the prompt, `--all` with `all=` | verified | verified | verified | `volume prune *`, labelled volumes only |
+| `volume update`: `--availability` | verified | verified | verified | a local volume fails with Docker's `can only update cluster volumes` |
+| Help that hides swarm-manager options | engine gap | verified | engine gap | read from the ping's `Swarm` header, as Docker does; E10 |
+
+### System
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `system df`: `-v`, `--format` (table, raw, `json`, templates) | state | verified | verified | API 1.52 and later read the engine's totals; before 1.52 the client works them out, as the moby client does; the ctrs engine also hosts the reference devbox, so its counts differ |
+| `system prune`: `-a`, `--volumes`, `--filter`, `-f`, the prompt with its filters | engine gap | verified | engine gap | `system prune *`; the `until` filter with `--volumes` fails before the prompt; E27 |
+| `events`, `system events`: `--since`, `--until` (durations, RFC 3339, Unix times), `-f`, `--format` (`json`, templates) | engine gap | verified | engine gap | event windows both clients read; template and time errors with Go's words, status 64 for a bad format; E28. Since the C3 integration this implementation serves both lanes, with C3's interrupt handling (130) |
+| `info`, `system info`, `version` | | | | lane C1, above |
+
+### Container commands of lane C4
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `top`, `container top` with `ps` options | engine gap | verified | engine gap | E31 |
+| `update`, `container update`: `--blkio-weight`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `-c`, `--cpus`, `--cpuset-cpus`, `--cpuset-mems`, `-m`, `--memory-reservation`, `--memory-swap`, `--pids-limit`, `--restart`, deprecated `--kernel-memory` | verified, E29 | verified | verified, E29 | `update *` probe the host config |
+| `rename`, `container rename` | verified, E32 | verified | verified, E32 | |
+| `port`, `container port` | verified | verified | verified | `port *`: all, by port, by protocol, unpublished, malformed |
+| `diff`, `container diff` | engine gap | verified | engine gap | rows compared as a set; E30 |
+| `pause`, `unpause` | verified | verified | verified | `pause *`, `unpause *` probe the state |
+
+### Credentials and configuration
+
+| Item | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `login`: `-u`, `-p`, `--password-stdin`, `SERVER` forms, stored credentials, the non-terminal refusal, terminal prompts | verified, E33 | verified | verified, E33 | `login *`, `config.py` |
+| `logout` | verified | verified | verified | erases the server, its host and both URL forms |
+| `auths` in `config.json`, identity tokens | verified | verified | verified | |
+| `credsStore`, `credHelpers`, the docker-credential-* protocol | verified | verified | verified | stub helpers; get, store and erase calls compared |
+| The platform's default store (`osxkeychain`, `pass`, `secretservice`) | — | verified | — | stub helpers named as the real ones; no real store is reached |
+| `DOCKER_AUTH_CONFIG` | — | verified | — | read before the store; malformed values warned and ignored |
+| `X-Registry-Auth` for `pull` and `push` | — | verified | — | `config.py` decodes what the engine received |
+| Plugins use the selected credentials | verified | verified | verified | `buildx push *`: auths, credsStore, `DOCKER_AUTH_CONFIG`, `--config` |
+| No secret in stdout or stderr | — | verified | — | `config.py` checks every case |
+| Writes keep the rest of `config.json` | — | intentional | intentional | Docker drops keys it does not know |
+| Web-based Docker Hub login | — | refused | refused | `--username` with `--password-stdin` works |
+| `pruneFilters`, `networksFormat`, `volumesFormat` | — | unqualified | — | implemented as Docker's; no cell case |
+
+### Contexts
+
+| Command and options | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `context ls`, `list`: `--format`, `-q` | — | verified | — | `config.py`; the default context's endpoint is the ctrs socket (intentional) |
+| `context inspect`: `-f`, several and missing contexts | — | verified | — | templates see Docker's typed shape (`.Metadata.Metadata`) |
+| `context show` | — | verified, intentional | — | follows C1's precedence, so `currentContext` does not change it |
+| `context use` | — | intentional | — | writes `currentContext` as Docker does, changing only that key, and adds one line saying `ctrs client` does not follow it |
+| `context create`, `export`, `import`, `rm`, `update` | — | not implemented | not implemented | nothing creates or edits a context |
 
 ## Go template expression gaps
 
@@ -147,6 +353,15 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | Program name in usage and help | `docker` | `ctrs client` |
 | Top-level help | every command | native commands, then those not implemented |
 | `User-Agent` | `Docker-Client/29.10.0 (darwin)` | `ctrs-client/VERSION (macos)` |
+| A `config.json` write (`login`, `logout`, `context use`) | rewrites the file from its Go type: unknown keys and fields dropped, `"auths": {}` added | changes only the entry, keeping every other key, value and the key order |
+| A malformed `config.json` | warned about, then overwritten by the next write | warned about, never overwritten |
+| Docker Hub logout with a web-login token | revokes the refresh token with Docker's identity provider | erases the tokens and says they were not revoked |
+| An archive that breaks off, or a signal, during `save -o` or `export -o` | the partial file is renamed into place | no file is left |
+| `context use` | sets the CLI's current context | the same, and a line saying `ctrs client` selects engines only by `--context`, `-H`, `DOCKER_HOST` or `DOCKER_CONTEXT` |
+| Notes and warnings on a terminal | colored | plain |
+| SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
+| An interrupted `logs -f` | exits 130, or 1 with `use of closed network connection`, as its cancellation races | exits 130; `c3 logs follow interrupted` |
+| A stream that ends inside a `stdcopy` frame over 1 MiB | drops the partial frame | writes the part that arrived |
 
 ## Engine gaps found
 
@@ -164,6 +379,39 @@ Engine 29.5.2. They belong to the engine lanes.
 | E7 | API 1.47: features of later API versions are hidden or refused, such as `image inspect --platform` (1.49). |
 | E8 | Inspect JSON keys are in alphabetical order, with a field set that differs from Docker's types. |
 | E9 | The image ID is the config digest; Docker's containerd store reports the index digest. |
+| E10 | The ping has no `Swarm` header, so help shows the swarm-manager options (`volume create` cluster options, `volume ls --cluster`, `volume update --availability`) that Docker hides on a non-manager. |
+| E11 | `network create -o com.docker.network.bridge.enable_icc=false` is refused (`ctrs does not support network option …`). |
+| E12 | An unknown network or volume driver fails with ctrs's words (`Ctrs supports only bridge networks, not X`); Docker's are `plugin "X" not found`. |
+| E13 | `network connect`: the endpoint's `DriverOpts` read back `null` and `--driver-opt` values are not kept; `Aliases` is `null` where Docker has `[]`. |
+| E14 | `network rm` of a network in use does not list its endpoints (`(name:"…" id:"…")`). |
+| E15 | Volumes: `Labels` and `Options` are `{}` where Docker has `null`; the mount point is under `/var/lib/ctrs/volumes`. |
+| E16 | `volume create` with cluster-volume options succeeds on an engine that is not a swarm manager and ignores them; Docker refuses with `This node is not a swarm manager`. |
+| E17 | `volume rm -f` of a missing volume fails; Docker succeeds. |
+| E18 | Removing a volume in use names the container; Docker gives its ID. |
+| E19 | `pull`: registry failures (a missing tag, no credentials) arrive in the progress stream after `Pulling from`, in ctrs's words; Docker fails the request (`failed to resolve reference …`). A present layer prints `Already exists`, and D8's `Downloaded newer image` remains. |
+| E20 | `push`: no `manifestPushedInsteadOfIndex` auxiliary message (ctrs prints that note as a status line, so the client's note is missing); `push -a` of a repository without `latest` fails (`An image does not exist locally with the tag`); a missing tag and missing credentials fail in other words, the missing tag as a request error. |
+| E21 | `history` sizes are compressed sizes (4.13MB where Docker has 9.2MB), as E2. |
+| E22 | `save`: the OCI layout differs: no `blobs` and `blobs/sha256` directory members, blobs mode 0644 (Docker 0444), an `oci-layout` member and another `index.json`. |
+| E23 | `load` of a file that is not an archive, or of empty input, fails in ctrs's words (`failed to read entire block`, `not an image archive: …`); Docker's are `unexpected EOF` and `unrecognized image format`. |
+| E24 | `import`: `Config.Env` is `[]` where Docker has `null`; importing a file that is not a tar fails with `unexpected EOF`. |
+| E25 | `export`: tar modes carry the file-type bits (`040755`), and the entries Docker's container rootfs has (`.dockerenv`, `dev/console`, `dev/pts`, `dev/shm`, `etc/resolv.conf`) are missing. |
+| E26 | `image prune` reports the removed records' sizes (10.24kB for an imported image Docker counts as 970B), as D8 recorded. |
+| E27 | The build-cache prune refuses a `label` filter (`invalid filter 'label'`), so `system prune --filter label=…` fails after the other prunes ran. |
+| E28 | `events` has no network events (`create`, `destroy`). |
+| E29 | `update` errors lack Docker's `Cannot update container ID:` prefix. |
+| E30 | `diff` lists `A /etc/resolv.conf`, which Docker does not. |
+| E31 | `top` ignores `ps` options, and its columns are not those of the reference's `ps`; a stopped container's error says `Container`, Docker's `container`. |
+| E32 | `rename` to a taken name fails in other words. |
+| E33 | A refused login is answered with 401 and the registry's words; Docker's engine answers with another status (`login attempt to … failed with status: 401 Unauthorized`), so for stored credentials Docker prints `Login did not succeed, error: …` and both clients print `Stored credentials invalid or expired` on ctrs. |
+| E34 | `images REPOSITORY` with a registry port lists nothing (D8's finding), so `pull -a` cannot be checked through it. |
+| E35 | `stop -s SIGNAL` does not send the signal: a container that traps SIGUSR1 is killed (137), where Docker's exits 42 from its handler. |
+| E36 | A permission failure of the process to run is worded `Permission denied (os error 13)`, so the Docker CLI exits 125 where Docker's wording gives 126. |
+| E37 | Container inspect has `null` `PortBindings`, `ExposedPorts`, `Volumes` and `Tmpfs` where Docker has `{}` or the values set. |
+| E38 | `cp` from a container drops hard links, and extracted directories keep the time of extraction; Docker keeps both. |
+| E39 | `logs` of a container that wrote 268 MB returned 21 MB; Docker returned all of it. |
+| E40 | `events` has no `attach` events and does not order `start` before `die` as Docker does. |
+| E41 | About one run in ten of a TTY container, `stty` reports that standard input is not a tty, with both clients. |
+| E42 | Name-conflict, `kill`, `rm` and `cp` errors name the container's ID or differ in wording from Docker. |
 
 ## Plugin host (lane C2)
 
