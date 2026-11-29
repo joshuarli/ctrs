@@ -139,6 +139,11 @@ class Case:
     # A redrawn table (`stats`): stdout read as its distinct frames, since
     # how many frames a run draws depends on its timing.
     frames: bool = False
+    # Rows of a table kept: each frame's header and the rows of containers
+    # whose names begin with one of these. `stats -a` on the ctrs engine
+    # also lists the containers that host the reference engine and the
+    # registries, whose PID counts move while the reference engine works.
+    rows: tuple[str, ...] = ()
     # Bytes on stdin. Text is expanded as the arguments are, and
     # `@file:PATH` sends that file.
     stdin: bytes | str | None = None
@@ -608,7 +613,7 @@ def c7_cases() -> list[Case]:
     add("volume ls volumesFormat", "volume", "ls", "--filter", "name=c7vol-a", config='{"volumesFormat": "{{.Name}}|{{.Driver}}"}', setup=[vol_rm, ["volume", "create", "c7vol-a"]], cleanup=[vol_rm])
     stats_before = [stream_cases.rm("c7-stats-up", "c7-stats-down"), stream_cases.sh("c7-stats-up", "sleep 60"), ["create", "--name", "c7-stats-down", IMAGE, "true"]]
     add("stats all streaming", "stats", "-a", "--format", "{{.Name}}", before=stats_before, after=[stream_cases.rm("c7-stats-up", "c7-stats-down")], signals=[(3.0, "SIGINT")], frames=True)
-    add("stats all streaming table", "stats", "-a", "--format", "table {{.Name}}\t{{.PIDs}}", before=stats_before, after=[stream_cases.rm("c7-stats-up", "c7-stats-down")], signals=[(3.0, "SIGINT")], frames=True)
+    add("stats all streaming table", "stats", "-a", "--format", "table {{.Name}}\t{{.PIDs}}", before=stats_before, after=[stream_cases.rm("c7-stats-up", "c7-stats-down")], signals=[(3.0, "SIGINT")], frames=True, rows=("c1-", "c7-stats-"))
     add("search live", "search", "--limit", "2", "--no-trunc", "--format", "{{.Name}}|{{.IsOfficial}}", "alpine", note="Docker Hub, live; one call per cell")
     add("search bad limit", "search", "--limit", "x", "alpine")
     return c
@@ -904,6 +909,8 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
             out = "\n".join(sorted(out.split("\n")))
         if case.map_lines:
             out = "\n".join(map_keys_sorted(line, case.map_lines) for line in out.split("\n"))
+        if case.rows:
+            out = stream_cases.keep_rows(out, case.rows)
         if case.frames:
             out = stream_cases.frames(out)
         return r.code, out, err, normalize(program_name(r.effects), ids, times)

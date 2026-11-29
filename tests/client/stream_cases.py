@@ -44,6 +44,17 @@ if TYPE_CHECKING:
     from run import Case, Run
 
 IMAGE = "alpine:3.22"
+def keep_rows(text: str, prefixes: tuple[str, ...]) -> str:
+    """Each frame of a redrawn table with its header, the rows that begin
+    with one of PREFIXES and the lines that only clear the screen."""
+    kept = []
+    for frame in text.split("\x1b[H"):
+        lines = frame.split("\n")
+        rows = [line for line in lines[1:] if line.startswith(prefixes) or not re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()]
+        kept.append("\n".join(lines[:1] + rows))
+    return "\x1b[H".join(kept)
+
+
 def frames(text: str) -> str:
     """A redrawn screen's distinct frames, in order."""
     out: list[str] = []

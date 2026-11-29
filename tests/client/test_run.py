@@ -1,4 +1,5 @@
-"""run.py's startup refusals, offline: no engine and no Docker CLI.
+"""run.py's startup refusals and output normalizations, offline: no engine
+and no Docker CLI.
 
     python3 -m unittest discover -s tests/client -p 'test_*.py'
 """
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 import scratch
+import stream_cases
 
 HERE = Path(__file__).resolve().parent
 
@@ -62,3 +64,12 @@ class PluginEntrypoint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeptRows(unittest.TestCase):
+    def test_a_redrawn_table_keeps_its_header_its_own_rows_and_its_clearing(self) -> None:
+        frame = "NAME   PIDS\x1b[K\nc7-up  1\x1b[K\nc12ref 54\x1b[K\nc1-web 1\x1b[K\n\x1b[K\n\x1b[J"
+        own = "NAME   PIDS\x1b[K\nc7-up  1\x1b[K\nc1-web 1\x1b[K\n\x1b[K\n\x1b[J"
+        kept = stream_cases.keep_rows("\x1b[H" + frame + "\x1b[H" + frame.replace("c12ref 54", "c12ref 57"), ("c1-", "c7-"))
+        self.assertEqual(kept, "\x1b[H" + own + "\x1b[H" + own)
+        self.assertEqual(stream_cases.frames(kept), own, "a moved row of another container draws no new frame")
