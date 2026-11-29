@@ -1,8 +1,8 @@
 // Command gotypes writes crates/ctrs/src/docker_client/gotypes.rs: the
 // field order, Go names, JSON names, kinds and exported methods of the
-// Engine API types Docker CLI 29.10.0 runs `--format` templates over, read
-// by reflection from the github.com/moby/moby/api and client versions that
-// CLI vendors.
+// types Docker CLI 29.10.0 runs `--format` templates over, read by
+// reflection from the github.com/moby/moby/api and client versions that
+// CLI vendors, and from the copies in cli.go of the CLI's own.
 //
 //	cd tests/client/gotypes && go run . > ../../../crates/ctrs/src/docker_client/gotypes.rs
 package main
@@ -42,6 +42,9 @@ var roots = []struct {
 	{"SYSTEM_INFO", reflect.TypeFor[system.Info]()},
 	{"CONTAINER_INSPECT_PTR", reflect.TypeFor[*container.InspectResponse]()},
 	{"SYSTEM_INFO_PTR", reflect.TypeFor[*system.Info]()},
+	{"VERSION_INFO", reflect.TypeFor[versionInfo]()},
+	{"DOCKER_INFO", reflect.TypeFor[dockerInfo]()},
+	{"PLUGIN", reflect.TypeFor[Plugin]()},
 }
 
 type gen struct {
@@ -76,7 +79,7 @@ func (g *gen) id(t reflect.Type) int {
 func fields(t reflect.Type) []reflect.StructField {
 	var out []reflect.StructField
 	for i := range t.NumField() {
-		if f := t.Field(i); f.IsExported() {
+		if f := t.Field(i); f.IsExported() || f.Anonymous {
 			out = append(out, f)
 		}
 	}
@@ -120,7 +123,9 @@ func (g *gen) kind(t reflect.Type) string {
 				field = fmt.Sprintf("Field::embedded(%q, %d)", f.Name, g.index[f.Type])
 			}
 			if tag == "-" {
-				panic("json:\"-\" on " + t.String() + "." + f.Name)
+				field = fmt.Sprintf("Field::new(%q, \"-\", %d).ignored()", f.Name, g.index[f.Type])
+				b.WriteString("\n        " + field + ",")
+				continue
 			}
 			for _, o := range strings.Split(opts, ",") {
 				switch o {
@@ -221,9 +226,10 @@ func main() {
 		g.id(r.t)
 	}
 	w := os.Stdout
-	fmt.Fprintln(w, "//! The Engine API types Docker CLI 29.10.0 runs templates over, from the")
-	fmt.Fprintln(w, "//! github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors: written by")
-	fmt.Fprintln(w, "//! `tests/client/gotypes` (`go run .`); do not edit.")
+	fmt.Fprintln(w, "//! The types Docker CLI 29.10.0 runs templates over: the Engine API's, from")
+	fmt.Fprintln(w, "//! the github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors, and")
+	fmt.Fprintln(w, "//! the CLI's own for `version` and `info`: written by `tests/client/gotypes`")
+	fmt.Fprintln(w, "//! (`go run .`); do not edit.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "use super::gotype::{Field, Kind, Method, Special, Type};")
 	fmt.Fprintln(w)
@@ -233,7 +239,7 @@ func main() {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "pub static TYPES: [Type; %d] = [\n", len(g.order))
 	for _, t := range g.order {
-		fmt.Fprintf(w, "    Type::new(%q, %s)%s,\n", t.String(), g.kind(t), methods(t))
+		fmt.Fprintf(w, "    Type::new(%q, %s)%s,\n", typeName(t), g.kind(t), methods(t))
 	}
 	fmt.Fprintln(w, "];")
 	fmt.Fprintln(w)

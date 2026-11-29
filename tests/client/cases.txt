@@ -174,3 +174,9 @@ c9-type-map-element	info --format '{{range .Runtimes}}{{.Bogus}}{{end}}'	routes=
 c9-nil-map	info --format '{{.Runtimes.runc.Path}}'	routes=routes-failing.txt
 c9-index-zero-value	info --format '[{{index .Runtimes "x"}}] [{{index .RegistryConfig.IndexConfigs "x"}}]'	routes=routes-c9.txt
 c9-index-at-length	info --format '{{index .Labels 0}}'	routes=routes-c9.txt
+c12-version-components-type	version --format '{{.Server.Components.Name}}'
+c12-info-server-errors-type	info --format '{{.ServerErrors.X}}'
+c12-info-client-errors-type	info --format '{{.ClientErrors.X}}'
+c12-info-plugins-type	info --format '{{.ClientInfo.Plugins.Name}}'
+c12-info-warnings-type	info --format '{{.ClientInfo.Warnings.X}}'
+c12-info-plugins-json	info --format '{{json .ClientInfo.Plugins}}|{{len .ClientInfo.Plugins}}'

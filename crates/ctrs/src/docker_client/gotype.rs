@@ -93,12 +93,14 @@ pub struct Field {
     pub embedded: bool,
 }
 
-/// A field's `omitempty` or `omitzero` tag option.
+/// A field's `omitempty` or `omitzero` tag option, or its `json:"-"`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Omit {
     Never,
     Empty,
     Zero,
+    /// Never encoded nor decoded.
+    Always,
 }
 
 impl Field {
@@ -117,6 +119,10 @@ impl Field {
 
     pub const fn omitzero(self) -> Field {
         Field { omit: Omit::Zero, ..self }
+    }
+
+    pub const fn ignored(self) -> Field {
+        Field { omit: Omit::Always, ..self }
     }
 }
 
@@ -445,6 +451,8 @@ fn structure(ty: u16, fields: &'static [Field], raw: Option<&Value>) -> Value {
         let value = if f.embedded {
             embedded.push(i);
             typed(raw, f.ty)
+        } else if f.omit == Omit::Always {
+            typed(None, f.ty)
         } else {
             typed(lookup(entries, f.json, ty), f.ty)
         };
@@ -469,7 +477,7 @@ fn lookup<'a>(entries: &'a [(String, Value)], name: &str, ty: u16) -> Option<&'a
 /// included.
 fn json_names(ty: u16) -> Box<dyn Iterator<Item = &'static str>> {
     let Kind::Struct(fields) = TYPES[ty as usize].kind else { return Box::new(std::iter::empty()) };
-    Box::new(fields.iter().flat_map(|f| -> Box<dyn Iterator<Item = &'static str>> { if f.embedded { json_names(f.ty) } else { Box::new(std::iter::once(f.json)) } }))
+    Box::new(fields.iter().filter(|f| f.omit != Omit::Always).flat_map(|f| -> Box<dyn Iterator<Item = &'static str>> { if f.embedded { json_names(f.ty) } else { Box::new(std::iter::once(f.json)) } }))
 }
 
 /// The members `encoding/json` writes for a struct's fields.
@@ -488,6 +496,7 @@ fn json_fields(fields: &[Field], values: &[(String, Value)]) -> Vec<(String, Val
             Omit::Never => false,
             Omit::Empty => is_empty(value),
             Omit::Zero => is_zero(value),
+            Omit::Always => true,
         };
         if !omitted {
             out.push((f.json.to_owned(), value.clone()));

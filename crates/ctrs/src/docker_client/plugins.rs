@@ -142,6 +142,9 @@ pub struct Metadata {
     pub short_description: String,
     pub url: String,
     pub hidden: bool,
+    /// `Features`: the optional contracts the plugin declares, as decoded
+    /// JSON (`map[string]any`); `Null` when it declares none.
+    pub features: Value,
 }
 
 /// One candidate plugin, valid or not.
@@ -152,6 +155,8 @@ pub struct Plugin {
     pub metadata: Metadata,
     /// Why this candidate is not a usable plugin, in the Docker CLI's words.
     pub error: Option<String>,
+    /// `ShadowedPaths`: the later candidates of the same name it hides.
+    pub shadowed: Vec<PathBuf>,
 }
 
 /// Whether a broken link counts as a plugin candidate: the Docker CLI keeps
@@ -189,7 +194,7 @@ fn candidates(dirs: &[PathBuf], broken: BrokenLinks) -> BTreeMap<String, Vec<Pat
 /// metadata, which it is run to print, and the metadata's schema and vendor.
 fn validate(path: &Path) -> Plugin {
     let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(NAME_PREFIX)).unwrap_or_default().to_owned();
-    let mut plugin = Plugin { name, path: path.to_owned(), metadata: Metadata::default(), error: None };
+    let mut plugin = Plugin { name, path: path.to_owned(), metadata: Metadata::default(), error: None, shadowed: Vec::new() };
     if !is_valid_name(&plugin.name) {
         plugin.error = Some(format!("plugin candidate {:?} did not match {NAME_FORMAT:?}", plugin.name));
         return plugin;
@@ -261,7 +266,12 @@ fn parse_metadata(raw: &[u8]) -> Result<Metadata, String> {
         Some(Value::Bool(b)) => *b,
         Some(v) => return Err(format!("json: cannot unmarshal {} into Go struct field Metadata.Hidden of type bool", json_kind(v))),
     };
-    Ok(Metadata { schema_version: text("SchemaVersion")?, vendor: text("Vendor")?, version: text("Version")?, short_description: text("ShortDescription")?, url: text("URL")?, hidden })
+    let features = match field(o, "Features") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(v) => return Err(format!("json: cannot unmarshal {} into Go struct field Metadata.Features of type map[string]interface {{}}", json_kind(v))),
+    };
+    Ok(Metadata { schema_version: text("SchemaVersion")?, vendor: text("Vendor")?, version: text("Version")?, short_description: text("ShortDescription")?, url: text("URL")?, hidden, features })
 }
 
 fn json_kind(v: &Value) -> &'static str {
@@ -288,6 +298,68 @@ fn check_schema_version(version: &str) -> Result<(), String> {
         Some(Ok(_)) => Ok(()),
         _ => Err(format!("plugin SchemaVersion {version:?} has wrong format: must be <major>.<minor>.<patch>")),
     }
+}
+
+/// `ListPlugins`: each name's first candidate on the search path, checked
+/// as `newPlugin` checks it (the metadata of all fetched at once), with the
+/// later candidates it shadows, in `sortorder`'s natural order of names.
+pub fn list(config: &Config, broken: BrokenLinks) -> Vec<Plugin> {
+    let found = candidates(&config.plugin_dirs(), broken);
+    let mut plugins: Vec<Plugin> = std::thread::scope(|scope| {
+        let checks: Vec<_> = found
+            .values()
+            .map(|paths| {
+                scope.spawn(move || {
+                    let mut plugin = validate(&paths[0]);
+                    plugin.shadowed = paths[1..].to_vec();
+                    plugin
+                })
+            })
+            .collect();
+        checks.into_iter().map(|check| check.join().expect("a plugin check does not panic")).collect()
+    });
+    plugins.sort_by(|a, b| natural_order(&a.name, &b.name));
+    plugins
+}
+
+/// `sortorder.NaturalLess`: runs of digits compare as numbers, before any
+/// other byte; fewer leading zeros first between equal numbers.
+fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (da, db) = (a[i].is_ascii_digit(), b[j].is_ascii_digit());
+        if da != db {
+            return if da { Ordering::Less } else { Ordering::Greater };
+        }
+        if !da {
+            if a[i] != b[j] {
+                return a[i].cmp(&b[j]);
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        while i < a.len() && a[i] == b'0' {
+            i += 1;
+        }
+        while j < b.len() && b[j] == b'0' {
+            j += 1;
+        }
+        let (start_a, start_b) = (i, j);
+        while i < a.len() && a[i].is_ascii_digit() {
+            i += 1;
+        }
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let order = (i - start_a).cmp(&(j - start_b)).then_with(|| a[start_a..i].cmp(&b[start_b..j])).then_with(|| start_a.cmp(&start_b));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
 }
 
 /// The plugin a name refers to, valid or not, as the builder check looks

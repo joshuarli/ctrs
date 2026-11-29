@@ -7,6 +7,7 @@ use super::api::ApiError;
 use super::api::Query;
 use super::api::MAX_API_VERSION;
 use super::flags::Spec;
+use super::gotypes;
 use super::tabwriter::TabWriter;
 use super::template::Options;
 use super::template::Template;
@@ -308,7 +309,7 @@ fn version_value(client: &ClientVersion, server: Option<&Value>) -> Value {
         object("*system.serverVersion", fields, Some(Value::Map(json)))
     });
     let json = Value::Map(vec![("Client".to_owned(), Value::Map(client.json_fields())), ("Server".to_owned(), server_value.clone())]);
-    object("system.versionInfo", vec![("Client", client_value), ("Server", server_value)], Some(json))
+    object(gotypes::TYPES[gotypes::VERSION_INFO as usize].name, vec![("Client", client_value), ("Server", server_value)], Some(json))
 }
 
 /// Docker's `reformatDate`: an RFC 3339 time in Go's ANSIC layout

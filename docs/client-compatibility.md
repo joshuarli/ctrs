@@ -862,7 +862,7 @@ fake bearer-token registry and compares every request it receives.
 | `define`, `template`, `block`, `call` | supported | refused when parsed |
 | `printf` verbs | all of `fmt` | `%v %s %d %q %x %X %t %f %e %g %c %%` with flags, width and precision; others print `%!verb(…)` |
 | Integer kinds | `int`, `int64`, `uint` differ | one integer kind |
-| Error text | Go's messages | Go's for unknown fields, missing keys, nil pointers, argument counts and types, and method results, at the node Go's execution last stood on (`{{json.State}}` at `<json>`); since lane C9 types are named as `reflect` names them (`int64`, `[]string`, `container.Isolation`, `interface {}` for a member of `inspect`'s raw pass), except the lists `version` and `info` build themselves (`.Server.Components`, `.ServerErrors`, `.ClientInfo.Plugins`), which read `[]interface {}`; other messages may be worded differently |
+| Error text | Go's messages | Go's for unknown fields, missing keys, nil pointers, argument counts and types, and method results, at the node Go's execution last stood on (`{{json.State}}` at `<json>`); since lane C9 types are named as `reflect` names them (`int64`, `[]string`, `container.Isolation`, `interface {}` for a member of `inspect`'s raw pass); since lane C12 also the lists `version` and `info` build (`[]system.ComponentVersion`, `[]string`, `[]manager.Plugin`, CTRS-143); other messages may be worded differently |
 | A member of decoded JSON that is `null`, as an action | `<no value>` | the same since lane C9 (C8 printed `<nil>`) |
 | `len`, `printf` verbs, `%T` and `eq` on Docker's typed values | Go's (`len` of a `HardwareAddr` is its bytes, `%d` of a `time.Month` its number, `%x` of a Stringer its text in hex) | `len` of a `HardwareAddr` counts its text, `%d`, `%x` and `%T` print `%!verb(…)`, `eq` refuses a `time.Month` |
 
@@ -965,5 +965,5 @@ Engine 29.5.2. They belong to the engine lanes.
 | `ctrs-client` reentry; the default endpoint passed to plugins as `DOCKER_HOST` | ctrs only | `tests/client/plugins.py` |
 | `help PLUGIN`, `--help PLUGIN` | verified | `client_offline`; matched by hand against Docker CLI 29.10.0 |
 | Plugin hooks | not implemented | CTRS-65 |
-| Plugins listed in `info` and `--help` | not implemented | CTRS-64 |
+| Plugins listed in `info` and `--help` | verified | `plugins.py` `info_lists_plugins`, `help_lists_plugins` (lane C12, CTRS-64): `ListPlugins`' first candidate of each name with its shadowed paths, in natural name order, broken links only under `-D`; `info`'s client section and its `WARNING: Plugin … is not valid` lines, `.ClientInfo.Plugins` as `[]manager.Plugin` (its fields, `Err` and `MarshalJSON`); the top-level help lists each valid, visible plugin as `NAME*` among its commands and the invalid ones under Docker's `Invalid Plugins:`, padded to the longest root name as cobra pads it. The rest of the top-level help is this client's own (intentional) |
 | Plugins over endpoints that are not Unix sockets | not implemented | CTRS-67 |

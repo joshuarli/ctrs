@@ -597,7 +597,7 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
             let text = format!("{} version {}, build {}\n", cli.program, env!("CARGO_PKG_VERSION"), version::GIT_COMMIT);
             return cli.out(&text);
         }
-        let text = top_help(&cli.program);
+        let text = top_help(&cli);
         return cli.err(&text);
     };
     if name == "help" {
@@ -672,7 +672,7 @@ fn help_for(cli: &mut Cli, prefix: &[String], topic: &[String], asked: HelpAsked
                 return result;
             }
             if asked == HelpAsked::Flag {
-                let text = top_help(&cli.program);
+                let text = top_help(cli);
                 return cli.out(&text);
             }
             return Err(Failure::general(format!("unknown help topic: {}", topic.join(" "))));
@@ -687,7 +687,7 @@ fn help_for(cli: &mut Cli, prefix: &[String], topic: &[String], asked: HelpAsked
         }
     }
     let text = match found {
-        None => top_help(&cli.program),
+        None => top_help(cli),
         Some(command) => match command.serve {
             Serve::Group(_) => {
                 parents.push(command.name);
@@ -708,22 +708,39 @@ fn help_for(cli: &mut Cli, prefix: &[String], topic: &[String], asked: HelpAsked
     cli.out(&text)
 }
 
-fn top_help(program: &str) -> String {
+/// The top-level help: this client's own layout, with the plugin stubs
+/// Docker's `AddPluginCommandStubs` adds to its root command, decorated and
+/// padded as its usage template pads them: to the longest name of any root
+/// command, plugins included, and at least cobra's 11.
+fn top_help(cli: &Cli) -> String {
+    let program = &cli.program;
+    let broken = if cli.debug_enabled() { plugins::BrokenLinks::Keep } else { plugins::BrokenLinks::Skip };
+    let listed = plugins::list(&cli.config.plugins, broken);
+    let padding = COMMANDS.iter().map(|c| c.name.len()).chain(listed.iter().map(|p| p.name.len())).max().unwrap_or(0).max(11);
     let mut out = format!("Usage:  {program} [OPTIONS] COMMAND\n\nA Docker-compatible client for the Docker Engine API; it never runs Docker.\n");
-    let mut native = Vec::new();
+    let mut native: Vec<(String, &str)> = Vec::new();
     let mut missing = Vec::new();
     for command in COMMANDS.iter().filter(|c| c.section != Section::Hidden) {
         match command.serve {
-            Serve::Native(_) | Serve::Group(_) if has_native(command) => native.push(command),
+            Serve::Native(_) | Serve::Group(_) if has_native(command) => native.push((format!("{} ", command.name), command.summary)),
             Serve::Native(_) | Serve::Group(_) | Serve::Missing => missing.push(command.name),
         }
     }
+    native.extend(listed.iter().filter(|p| p.error.is_none() && !p.metadata.hidden).map(|p| (format!("{}*", p.name), p.metadata.short_description.as_str())));
+    native.sort_by(|a, b| a.0[..a.0.len() - 1].cmp(&b.0[..b.0.len() - 1]));
     out.push_str("\nCommands:\n");
-    for command in native {
-        out.push_str(&format!("  {:<11} {}\n", command.name, command.summary));
+    for (name, summary) in native {
+        out.push_str(&format!("  {name:<width$}{summary}\n", width = padding + 1));
     }
     out.push_str("\nNot implemented yet (they fail; nothing falls back to Docker):\n");
     out.push_str(&wrap(&missing.join(", "), 2, 78));
+    let invalid: Vec<&plugins::Plugin> = listed.iter().filter(|p| p.error.is_some()).collect();
+    if !invalid.is_empty() {
+        out.push_str("\nInvalid Plugins:\n");
+        for p in invalid {
+            out.push_str(&format!("  {:<padding$} {}\n", p.name, p.error.as_deref().unwrap_or_default()));
+        }
+    }
     out.push_str(concat!(
         "\nGlobal Options:\n",
         "      --config string      Location of client config files (default\n",

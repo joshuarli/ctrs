@@ -1,6 +1,7 @@
-//! The Engine API types Docker CLI 29.10.0 runs templates over, from the
-//! github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors: written by
-//! `tests/client/gotypes` (`go run .`); do not edit.
+//! The types Docker CLI 29.10.0 runs templates over: the Engine API's, from
+//! the github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors, and
+//! the CLI's own for `version` and `info`: written by `tests/client/gotypes`
+//! (`go run .`); do not edit.
 
 use super::gotype::{Field, Kind, Method, Special, Type};
 
@@ -11,8 +12,11 @@ pub const VOLUME: u16 = 164;
 pub const SYSTEM_INFO: u16 = 197;
 pub const CONTAINER_INSPECT_PTR: u16 = 250;
 pub const SYSTEM_INFO_PTR: u16 = 251;
+pub const VERSION_INFO: u16 = 252;
+pub const DOCKER_INFO: u16 = 261;
+pub const PLUGIN: u16 = 265;
 
-pub static TYPES: [Type; 252] = [
+pub static TYPES: [Type; 268] = [
     Type::new("container.InspectResponse", Kind::Struct(&[
         Field::new("ID", "Id", 1),
         Field::new("Created", "Created", 1),
@@ -1151,6 +1155,82 @@ pub static TYPES: [Type; 252] = [
     ])),
     Type::new("*container.InspectResponse", Kind::Ptr(0)),
     Type::new("*system.Info", Kind::Ptr(197)),
+    Type::new("system.versionInfo", Kind::Struct(&[
+        Field::new("Client", "Client", 253),
+        Field::new("Server", "Server", 256),
+    ])),
+    Type::new("system.clientVersion", Kind::Struct(&[
+        Field::new("Platform", "Platform", 254).omitempty(),
+        Field::new("Version", "Version", 1).omitempty(),
+        Field::new("APIVersion", "ApiVersion", 1).omitempty(),
+        Field::new("DefaultAPIVersion", "DefaultAPIVersion", 1).omitempty(),
+        Field::new("GitCommit", "GitCommit", 1).omitempty(),
+        Field::new("GoVersion", "GoVersion", 1).omitempty(),
+        Field::new("Os", "Os", 1).omitempty(),
+        Field::new("Arch", "Arch", 1).omitempty(),
+        Field::new("BuildTime", "BuildTime", 1).omitempty(),
+        Field::new("Context", "Context", 1),
+    ])),
+    Type::new("*system.platformInfo", Kind::Ptr(255)),
+    Type::new("system.platformInfo", Kind::Struct(&[
+        Field::new("Name", "Name", 1).omitempty(),
+    ])),
+    Type::new("*system.serverVersion", Kind::Ptr(257)),
+    Type::new("system.serverVersion", Kind::Struct(&[
+        Field::new("Platform", "Platform", 258),
+        Field::new("Version", "Version", 1),
+        Field::new("APIVersion", "ApiVersion", 1),
+        Field::new("MinAPIVersion", "MinAPIVersion", 1).omitempty(),
+        Field::new("Os", "Os", 1),
+        Field::new("Arch", "Arch", 1),
+        Field::new("Components", "Components", 259).omitempty(),
+        Field::new("GitCommit", "GitCommit", 1).omitempty(),
+        Field::new("GoVersion", "GoVersion", 1).omitempty(),
+        Field::new("KernelVersion", "KernelVersion", 1).omitempty(),
+        Field::new("Experimental", "Experimental", 6).omitempty(),
+        Field::new("BuildTime", "BuildTime", 1).omitempty(),
+    ])),
+    Type::new("client.PlatformInfo", Kind::Struct(&[
+        Field::new("Name", "Name", 1),
+    ])),
+    Type::new("[]system.ComponentVersion", Kind::Slice(260)),
+    Type::new("system.ComponentVersion", Kind::Struct(&[
+        Field::new("Name", "Name", 1),
+        Field::new("Version", "Version", 1),
+        Field::new("Details", "Details", 18).omitempty(),
+    ])),
+    Type::new("system.dockerInfo", Kind::Struct(&[
+        Field::embedded("Info", 251).omitempty(),
+        Field::new("ServerErrors", "ServerErrors", 2).omitempty(),
+        Field::new("UserName", "-", 1).ignored(),
+        Field::new("ClientInfo", "ClientInfo", 262).omitempty(),
+        Field::new("ClientErrors", "ClientErrors", 2).omitempty(),
+    ])),
+    Type::new("*system.clientInfo", Kind::Ptr(263)),
+    Type::new("system.clientInfo", Kind::Struct(&[
+        Field::new("Debug", "Debug", 6),
+        Field::embedded("clientVersion", 253),
+        Field::new("Plugins", "Plugins", 264),
+        Field::new("Warnings", "Warnings", 2),
+    ])),
+    Type::new("[]manager.Plugin", Kind::Slice(265)),
+    Type::new("manager.Plugin", Kind::Struct(&[
+        Field::embedded("Metadata", 266),
+        Field::new("Name", "Name", 1).omitempty(),
+        Field::new("Path", "Path", 1).omitempty(),
+        Field::new("Err", "Err", 267).omitempty(),
+        Field::new("ShadowedPaths", "ShadowedPaths", 2).omitempty(),
+    ])),
+    Type::new("metadata.Metadata", Kind::Struct(&[
+        Field::new("SchemaVersion", "SchemaVersion", 1).omitempty(),
+        Field::new("Vendor", "Vendor", 1).omitempty(),
+        Field::new("Version", "Version", 1).omitempty(),
+        Field::new("ShortDescription", "ShortDescription", 1).omitempty(),
+        Field::new("URL", "URL", 1).omitempty(),
+        Field::new("Hidden", "Hidden", 6).omitempty(),
+        Field::new("Features", "Features", 193).omitempty(),
+    ])),
+    Type::new("error", Kind::Any),
 ];
 
 /// The methods of the types methods return that are not in [`TYPES`].

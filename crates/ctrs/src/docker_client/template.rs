@@ -891,11 +891,12 @@ impl Held {
         }
     }
 
-    /// The type is `interface {}`.
+    /// The type is `interface {}`, the one interface `evalPipeline`
+    /// looks inside: a nil `error` stays a nil `error`.
     fn is_interface(&self) -> bool {
         match self.ty {
             Static::Interface => true,
-            Static::Go(id) => matches!(TYPES[id as usize].kind, Kind::Any),
+            Static::Go(id) => matches!(TYPES[id as usize].kind, Kind::Any) && TYPES[id as usize].name == "interface {}",
             Static::Own | Static::Named(_) => false,
         }
     }

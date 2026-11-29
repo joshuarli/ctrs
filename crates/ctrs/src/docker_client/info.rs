@@ -1,5 +1,5 @@
-//! `info` and `system info`: Docker's `cli/command/system/info.go`. The
-//! client section lists no plugins until the plugin host lands.
+//! `info` and `system info`: Docker's `cli/command/system/info.go`, with
+//! the client section's plugins as `ListPlugins` finds them.
 
 use std::rc::Rc;
 
@@ -9,6 +9,8 @@ use super::flags::Spec;
 use super::format;
 use super::gotype;
 use super::gotypes;
+use super::opts;
+use super::plugins;
 use super::template::Options;
 use super::template::Template;
 use super::value::parse_json;
@@ -58,11 +60,13 @@ fn info(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
     };
     let context = cli.endpoint()?.context.clone();
     let debug = cli.debug_enabled();
+    let broken = if debug { plugins::BrokenLinks::Keep } else { plugins::BrokenLinks::Skip };
+    let listed = plugins::list(&cli.config.plugins, broken);
     if format.is_empty() {
-        return pretty(cli, &context, debug);
+        return pretty(cli, &context, debug, &listed);
     }
     let template = Template::parse("", &format).map_err(|e| Failure::new(64, format!("template parsing error: {e}")))?;
-    let client = client_info(&ClientVersion::new(&context, ""), debug);
+    let client = client_info(&ClientVersion::new(&context, ""), debug, &listed);
     let placeholder = format.as_bytes().windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_alphabetic());
     let needs_server = format == "{{json .}}" || !placeholder || {
         let sparse = object("system.sparseInfo", vec![("ClientInfo".to_owned(), client.clone()), ("ClientErrors".to_owned(), Value::List(Vec::new()))], None);
@@ -120,14 +124,59 @@ fn object(type_name: &str, fields: Vec<(String, Value)>, json: Option<Value>) ->
 }
 
 /// The CLI's `*clientInfo`, which embeds its `clientVersion`.
-fn client_info(version: &ClientVersion, debug: bool) -> Value {
+fn client_info(version: &ClientVersion, debug: bool, listed: &[plugins::Plugin]) -> Value {
     let embedded = object("system.clientVersion", version.fields(), None);
-    let fields = vec![("Debug".to_owned(), Value::Bool(debug)), ("clientVersion".to_owned(), embedded), ("Plugins".to_owned(), Value::List(Vec::new())), ("Warnings".to_owned(), Value::NilSlice)];
+    let plugins = Value::List(listed.iter().map(plugin_value).collect());
+    let fields = vec![("Debug".to_owned(), Value::Bool(debug)), ("clientVersion".to_owned(), embedded), ("Plugins".to_owned(), plugins.clone()), ("Warnings".to_owned(), Value::NilSlice)];
     let mut json = vec![("Debug".to_owned(), Value::Bool(debug))];
     json.extend(version.json_fields());
-    json.push(("Plugins".to_owned(), Value::List(Vec::new())));
+    json.push(("Plugins".to_owned(), plugins));
     json.push(("Warnings".to_owned(), Value::Nil));
     Value::Object(Rc::new(Object { type_name: "*system.clientInfo".to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(Value::Map(json)), display: None, embedded: vec![1] }))
+}
+
+/// A `manager.Plugin` as templates see it: what `json.Unmarshal` makes of
+/// its `MarshalJSON`, the error as its text.
+fn plugin_value(plugin: &plugins::Plugin) -> Value {
+    let m = &plugin.metadata;
+    let mut doc = serde_json::Map::new();
+    for (key, text) in [("SchemaVersion", &m.schema_version), ("Vendor", &m.vendor), ("Version", &m.version), ("ShortDescription", &m.short_description), ("URL", &m.url)] {
+        doc.insert(key.to_owned(), serde_json::Value::String(text.clone()));
+    }
+    doc.insert("Hidden".to_owned(), serde_json::Value::Bool(m.hidden));
+    doc.insert("Features".to_owned(), m.features.clone());
+    doc.insert("Name".to_owned(), serde_json::Value::String(plugin.name.clone()));
+    doc.insert("Path".to_owned(), serde_json::Value::String(plugin.path.display().to_string()));
+    if let Some(error) = &plugin.error {
+        doc.insert("Err".to_owned(), serde_json::Value::String(error.clone()));
+    }
+    doc.insert("ShadowedPaths".to_owned(), plugin.shadowed.iter().map(|p| serde_json::Value::String(p.display().to_string())).collect());
+    let raw = parse_json(serde_json::to_string(&doc).expect("a JSON map serializes").as_bytes()).expect("serde_json writes JSON");
+    gotype::typed(Some(&raw), gotypes::PLUGIN)
+}
+
+/// `prettyPrintClientInfo`'s plugin lines, and the warnings it prints for
+/// the invalid ones.
+fn plugin_lines(listed: &[plugins::Plugin]) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut warnings = Vec::new();
+    if listed.is_empty() {
+        return (out, warnings);
+    }
+    out.push_str(" Plugins:\n");
+    for p in listed {
+        match &p.error {
+            None => {
+                out.push_str(&format!("  {}: {} ({})\n", p.name, p.metadata.short_description, p.metadata.vendor));
+                if !p.metadata.version.is_empty() {
+                    out.push_str(&format!("    Version:  {}\n", p.metadata.version));
+                }
+                out.push_str(&format!("    Path:     {}\n", p.path.display()));
+            }
+            Some(error) => warnings.push(format!("WARNING: Plugin {} is not valid: {error}", opts::go_quote(&p.path.display().to_string()))),
+        }
+    }
+    (out, warnings)
 }
 
 /// The CLI's `dockerInfo`: the engine's `*system.Info` embedded, so its
@@ -150,7 +199,7 @@ fn info_value(server: Value, server_errors: Vec<Value>, client: Value) -> Value 
     }
     json.push(("ClientInfo".to_owned(), client.clone()));
     let fields = vec![("Info".to_owned(), server), ("ServerErrors".to_owned(), errors), ("UserName".to_owned(), Value::str("")), ("ClientInfo".to_owned(), client), ("ClientErrors".to_owned(), Value::NilSlice)];
-    Value::Object(Rc::new(Object { type_name: "system.dockerInfo".to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(Value::Map(json)), display: None, embedded: vec![0] }))
+    Value::Object(Rc::new(Object { type_name: gotypes::TYPES[gotypes::DOCKER_INFO as usize].name.to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(Value::Map(json)), display: None, embedded: vec![0] }))
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -169,10 +218,15 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 }
 
 /// `prettyPrintInfo`.
-fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
+fn pretty(cli: &mut Cli, context: &str, debug: bool, listed: &[plugins::Plugin]) -> Result<(), Failure> {
     cli.api()?;
     let username = cli.config.index_username.clone();
-    let mut out = format!("Client: {PLATFORM}\n Version:    {}\n Context:    {context}\n Debug Mode: {debug}\n\nServer:\n", env!("CARGO_PKG_VERSION"));
+    let (plugin_text, warnings) = plugin_lines(listed);
+    cli.out(&format!("Client: {PLATFORM}\n Version:    {}\n Context:    {context}\n Debug Mode: {debug}\n{plugin_text}", env!("CARGO_PKG_VERSION")))?;
+    if !warnings.is_empty() {
+        cli.err(&format!("{}\n", warnings.join("\n")))?;
+    }
+    let mut out = "\nServer:\n".to_owned();
     let info = match fetch(cli) {
         Ok(raw) => gotype::typed(Some(&raw), gotypes::SYSTEM_INFO),
         Err(InfoError::Connection(message)) => {

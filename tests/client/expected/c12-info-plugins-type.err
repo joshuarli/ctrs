@@ -1,0 +1,1 @@
+template: :1:13: executing "" at <.ClientInfo.Plugins.Name>: can't evaluate field Name in type []manager.Plugin

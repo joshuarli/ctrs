@@ -693,6 +693,65 @@ def case_current_context(c: Case) -> None:
     same('DOCKER_HOST', None, r['plugin'][0]['env'].get('DOCKER_HOST'))
 
 
+# --- listing -----------------------------------------------------------------
+
+LISTED = '{"SchemaVersion":"0.1.0","Vendor":"Probe Inc.","Version":"v1.2","ShortDescription":"Probe things","URL":"https://probe.test","Features":{"hooks":true,"n":1}}'
+
+
+def listed_plugins(c: Case) -> None:
+    """Valid, shadowed, invalid, hidden, builtin-named, numbered and long-named
+    plugins, and a broken link, which only debugging lists."""
+    where = c.cfg / 'cli-plugins'
+    c.plugin(c.extra, 'probe', LISTED)
+    c.plugin(where, 'probe')
+    c.plugin(where, 'novendor', '{"SchemaVersion":"0.1.0"}')
+    c.plugin(where, 'quiet', '{"SchemaVersion":"0.1.0","Vendor":"q","Hidden":true}')
+    c.plugin(where, 'quietbad', '{"SchemaVersion":"0.1.0","Hidden":true}')
+    for name in ('a10', 'a9', 'a09', 'wait'):
+        c.plugin(where, name)
+    c.plugin(where, 'averyverylongname', '{"SchemaVersion":"0.1.0","Vendor":"x","ShortDescription":"long one"}')
+    (where / 'docker-gone').symlink_to(c.dir / 'nowhere')
+
+
+def outputs(c: Case, args: list[str]) -> dict:
+    """Each client's exit, stdout and stderr, with an engine socket no one
+    listens on whose path is short enough for macOS."""
+    out = {}
+    env = c.env(DOCKER_HOST=f'unix://{c.world.short_tmp}/absent.sock')
+    for which in ('docker', 'ctrs'):
+        code, stdout, stderr, _ = c.run(which, args, env)
+        out[which] = (code, stdout.decode(errors='replace'), program_neutral(stderr, which))
+    return out
+
+
+def case_info_lists_plugins(c: Case) -> None:
+    listed_plugins(c)
+    for args in (['info'], ['-D', 'info']):
+        out = outputs(c, args)
+        for which in out:
+            code, stdout, stderr = out[which]
+            client = stdout.split('\nServer:')[0]
+            out[which] = (code, client[client.index(' Debug Mode:'):], stderr)
+        same(f'{args}', out['docker'], out['ctrs'])
+    for template in ('{{json .ClientInfo.Plugins}}', '{{range .ClientInfo.Plugins}}{{.Name}}|{{.Err}}|{{.ShadowedPaths}}|{{.Hidden}}|{{.Features}}|{{.Metadata}}{{"\\n"}}{{end}}'):
+        out = outputs(c, ['info', '--format', template])
+        same(template, out['docker'], out['ctrs'])
+
+
+def case_help_lists_plugins(c: Case) -> None:
+    listed_plugins(c)
+    for args in (['--help'], ['-D', '--help'], ['help']):
+        out = outputs(c, args)
+        for which in out:
+            code, stdout, stderr = out[which]
+            lines = stdout.splitlines()
+            start = lines.index('Invalid Plugins:') if 'Invalid Plugins:' in lines else len(lines)
+            invalid = lines[start:lines.index('', start) if '' in lines[start:] else len(lines)]
+            plugins = sorted(line for line in lines if re.match(r'^  \S+\*', line) or line.startswith('  run '))
+            out[which] = (code, plugins, invalid, stderr)
+        same(f'{args}', out['docker'], out['ctrs'])
+
+
 CASES = {name[5:]: fn for name, fn in globals().items() if name.startswith('case_')}
 
 
