@@ -208,59 +208,6 @@ fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
     Ok(Next::KeepAlive)
 }
 
-/// Applies one `--change` line (a Dockerfile instruction) to a config.
-pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
-    let (instr, arg) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
-    let arg = arg.trim();
-    // JSON form, or shell form run by /bin/sh -c.
-    let words = |a: &str| -> Value {
-        match serde_json::from_str::<Vec<String>>(a) {
-            Ok(v) => json!(v),
-            Err(_) => json!(["/bin/sh", "-c", a]),
-        }
-    };
-    let c = &mut cfg["config"];
-    match instr.to_ascii_uppercase().as_str() {
-        "CMD" => c["Cmd"] = words(arg),
-        "ENTRYPOINT" => c["Entrypoint"] = words(arg),
-        "WORKDIR" => c["WorkingDir"] = arg.into(),
-        "USER" => c["User"] = arg.into(),
-        "ENV" => {
-            let (k, v) = arg.split_once('=').or_else(|| arg.split_once(' ')).unwrap_or((arg, ""));
-            let mut env: Vec<Value> = c["Env"].as_array().cloned().unwrap_or_default();
-            env.retain(|e| e.as_str().and_then(|e| e.split('=').next()) != Some(k));
-            env.push(format!("{k}={}", v.trim_matches('"')).into());
-            c["Env"] = env.into();
-        }
-        "EXPOSE" => {
-            for port in arg.split_whitespace() {
-                let key = if port.contains('/') { port.to_owned() } else { format!("{port}/tcp") };
-                if !c["ExposedPorts"].is_object() {
-                    c["ExposedPorts"] = json!({});
-                }
-                c["ExposedPorts"][key] = json!({});
-            }
-        }
-        "LABEL" => {
-            let (k, v) = arg.split_once('=').unwrap_or((arg, ""));
-            if !c["Labels"].is_object() {
-                c["Labels"] = json!({});
-            }
-            c["Labels"][k.trim_matches('"')] = v.trim_matches('"').into();
-        }
-        "VOLUME" => {
-            if !c["Volumes"].is_object() {
-                c["Volumes"] = json!({});
-            }
-            for v in serde_json::from_str::<Vec<String>>(arg).unwrap_or_else(|_| arg.split_whitespace().map(str::to_owned).collect()) {
-                c["Volumes"][v] = json!({});
-            }
-        }
-        other => return Err(Error::BadRequest(format!("{other} is not a valid change command"))),
-    }
-    Ok(())
-}
-
 /// `docker commit`: the container's writable layer on top of its image.
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
@@ -283,11 +230,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
     }
-    for change in req.queries("changes") {
-        for line in change.lines().filter(|l| !l.trim().is_empty()) {
-            apply_change(&mut cfg, line)?;
-        }
-    }
+    super::changes::apply(&mut cfg, req.queries("changes"))?;
     // Docker pauses a running container so the layer is consistent.
     let pause = running && req.query("pause").is_none_or(|v| v != "0" && v != "false") && !engine.is_paused(&id);
     if pause {

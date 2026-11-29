@@ -513,6 +513,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let rootfs = image_rootfs(&cfg, i.layers.len())?;
+    let c = &cfg["config"];
     Ok(json!({
         "Id": i.config_digest,
         "RepoTags": repo_tags(&i),
@@ -520,15 +521,24 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         "Created": i.created,
         "Size": i.size,
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
+        "Variant": cfg["variant"].as_str().unwrap_or_default(),
         "Os": "linux",
+        "Author": cfg["author"].as_str().unwrap_or_default(),
+        // Docker's containerd store shows the last history entry's comment.
+        "Comment": cfg["history"].as_array().and_then(|h| h.last()).and_then(|h| h["comment"].as_str()).unwrap_or_default(),
         "Config": {
             "Env": i.config.env,
-            "Cmd": i.config.cmd,
+            "Cmd": c["Cmd"],
             "Entrypoint": if i.config.entrypoint.is_empty() { Value::Null } else { json!(i.config.entrypoint) },
             "WorkingDir": i.config.working_dir,
             "User": i.config.user,
-            "Healthcheck": cfg["config"]["Healthcheck"],
-            "Labels": cfg["config"]["Labels"],
+            "ExposedPorts": c["ExposedPorts"],
+            "Volumes": c["Volumes"],
+            "StopSignal": c["StopSignal"],
+            "OnBuild": c["OnBuild"],
+            "Shell": c["Shell"],
+            "Healthcheck": c["Healthcheck"],
+            "Labels": c["Labels"],
         },
         "RootFS": rootfs,
     }))
@@ -622,30 +632,38 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn ht
     Ok(Next::Close)
 }
 
-/// `docker import`: a rootfs tar becomes one layer of a new image. The
-/// tar streams straight into the store; its digest is the diff id.
+/// `docker import`: a rootfs tar, from the request body or a URL, becomes
+/// the one layer of a new image. A gzip-compressed tar is unpacked on the
+/// way in; the tar streams straight into the store, read as a tar as it
+/// goes, and its digest is the diff id.
 fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    let src = req.query("fromSrc").filter(|s| !s.is_empty()).unwrap_or("-").to_owned();
+    let url = (src != "-").then(|| if src.contains("://") { src.clone() } else { format!("http://{src}") });
     let result = (|| -> Result<String, Error> {
-        let mut ingest = engine.store.ingest()?;
-        let copied = io::copy(&mut http::Body::new(req, r), &mut ingest).map_err(Error::Io)?;
-        if copied == 0 {
+        let (arch, variant) = import_platform(req.query("platform").unwrap_or_default())?;
+        let body: Box<dyn io::Read + '_> = match &url {
+            None => Box::new(http::Body::new(req, r)),
+            Some(u) => Box::new(Client::new().fetch_url(u).map_err(fetch_url_error)?),
+        };
+        let unpack = |e: io::Error| Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")));
+        let (digest, size) = ctrs_image::archive::ingest_tar(&engine.store, decompressed(body)?).map_err(unpack)?;
+        if size == 0 {
             return Err(Error::BadRequest("import requires a tar archive on stdin".into()));
         }
-        let (digest, size) = ingest.finish().map_err(Error::Io)?;
         let now = time::rfc3339(std::time::SystemTime::now());
+        let message = req.query("message").filter(|m| !m.is_empty()).map_or_else(|| format!("Imported from {src}"), str::to_owned);
         let mut cfg = json!({
-            "architecture": req.query("architecture").filter(|a| !a.is_empty()).unwrap_or_else(|| go_arch()),
-            "os": req.query("os").filter(|o| !o.is_empty()).unwrap_or("linux"),
+            "architecture": arch,
+            "os": "linux",
             "created": now,
             "config": {},
             "rootfs": {"type": "layers", "diff_ids": [digest.clone()]},
-            "history": [{"created": now, "created_by": "Imported from -"}],
+            "history": [{"created": now, "comment": message}],
         });
-        for change in req.queries("changes") {
-            for line in change.lines().filter(|l| !l.trim().is_empty()) {
-                super::ops::apply_change(&mut cfg, line)?;
-            }
+        if let Some(v) = variant {
+            cfg["variant"] = v.into();
         }
+        super::changes::apply(&mut cfg, req.queries("changes"))?;
         let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
         let mut cw = engine.store.ingest()?;
         io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
@@ -672,8 +690,10 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
     match result {
         Ok(id) => {
             http::begin_stream(w, 200, "application/json")?;
-            http::chunk(w, format!("{}\n", json!({"status": "Importing layer"})).as_bytes())?;
-            http::chunk(w, format!("{}\n", json!({"aux": {"ID": id}})).as_bytes())?;
+            if let Some(u) = &url {
+                http::chunk(w, format!("{}\n", json!({"status": format!("Downloading from {u}")})).as_bytes())?;
+            }
+            http::chunk(w, format!("{}\n", json!({"status": id})).as_bytes())?;
             http::end(w)?;
         }
         Err(e) => {
@@ -683,6 +703,79 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         }
     }
     Ok(Next::Close)
+}
+
+/// The tar inside an import's body: gzip is unpacked, as Docker unpacks
+/// it; bzip2, xz and zstd are refused, for ctrs has no decoder for them.
+fn decompressed<'a>(mut body: Box<dyn io::Read + 'a>) -> Result<Box<dyn io::Read + 'a>, Error> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(6);
+    (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
+    let compression = match head.as_slice() {
+        [0x1f, 0x8b, 0x08, ..] => Some("gzip"),
+        [b'B', b'Z', b'h', ..] => Some("bzip2"),
+        [0xfd, b'7', b'z', b'X', b'Z', 0x00] => Some("xz"),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => Some("zstd"),
+        _ => None,
+    };
+    let whole = io::Cursor::new(head).chain(body);
+    match compression {
+        None => Ok(Box::new(whole)),
+        Some("gzip") => Ok(Box::new(flate2::read::MultiGzDecoder::new(whole))),
+        Some(other) => Err(Error::BadRequest(format!("cannot import a {other}-compressed archive: ctrs reads tar and gzip-compressed tar"))),
+    }
+}
+
+/// An import URL that did not answer with its content, in Docker's words.
+fn fetch_url_error(e: ctrs_image::registry::Error) -> Error {
+    match e {
+        ctrs_image::registry::Error::Status { url, status, body } => {
+            let m = format!("failed to GET {url} with status {status}: {body}");
+            match status {
+                404 => Error::NotFound(m),
+                401 => Error::Unauthorized(m),
+                400..=499 => Error::BadRequest(m),
+                _ => Error::Io(io::Error::other(m)),
+            }
+        }
+        other => Error::Io(io::Error::other(other.to_string())),
+    }
+}
+
+/// An import's `--platform`, as containerd normalizes it: `linux/arm64`,
+/// `arm64`, `linux/arm/v7`. The architecture and variant; Linux only.
+fn import_platform(p: &str) -> Result<(String, Option<String>), Error> {
+    if p.is_empty() {
+        return Ok((go_arch().to_owned(), None));
+    }
+    let lower = p.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    let (os, arch, variant) = match parts.as_slice() {
+        ["linux"] => ("linux", go_arch(), None),
+        [arch] => ("linux", *arch, None),
+        [os, arch] => (*os, *arch, None),
+        [os, arch, variant] => (*os, *arch, Some(*variant)),
+        _ => return Err(Error::BadRequest(format!("invalid platform: {p}"))),
+    };
+    if os != "linux" {
+        return Err(Error::BadRequest(format!("invalid platform: {p}: ctrs imports Linux images only")));
+    }
+    if arch.is_empty() || !arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || variant.is_some_and(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')) {
+        return Err(Error::BadRequest(format!("invalid platform: {p}")));
+    }
+    let (arch, variant) = match (arch, variant) {
+        ("amd64" | "x86_64", None | Some("v1")) => ("amd64", None),
+        ("amd64" | "x86_64", Some(v)) => ("amd64", Some(v.to_owned())),
+        ("arm64" | "aarch64", None | Some("v8" | "8" | "v8.0")) => ("arm64", None),
+        ("arm64" | "aarch64", Some(v)) => ("arm64", Some(v.to_owned())),
+        ("armhf", None) => ("arm", Some("v7".to_owned())),
+        ("armel", None) => ("arm", Some("v6".to_owned())),
+        ("arm", None | Some("7" | "v7")) => ("arm", Some("v7".to_owned())),
+        ("arm", Some(v @ ("5" | "6" | "8"))) => ("arm", Some(format!("v{v}"))),
+        ("i386" | "i686", None) => ("386", None),
+        (a, v) => (a, v.map(str::to_owned)),
+    };
+    Ok((arch.to_owned(), variant))
 }
 
 /// `docker save`: the named images as one archive.
