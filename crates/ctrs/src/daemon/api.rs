@@ -2999,6 +2999,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
     let mut out = serde_json::Map::new();
     let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>| {
         let net = networks.iter().find(|n| n.name == name || n.id == name);
+        let endpoint = c.endpoints.get(name).filter(|_| running);
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
         let ip6 = ip6.filter(|_| running);
         let gateway = match (ip, net) {
@@ -3012,10 +3013,10 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "IPAMConfig": ipam_config(want4, want6),
                 "Links": null,
                 "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
-                "MacAddress": "",
+                "MacAddress": endpoint.map_or("", |e| e.mac.as_str()),
                 "DriverOpts": driver_opts.map_or(Value::Null, |o| json!(o)),
                 "NetworkID": c.endpoint_networks.get(name).cloned().unwrap_or_default(),
-                "EndpointID": if running { c.id.as_str() } else { "" },
+                "EndpointID": endpoint.map_or("", |e| e.id.as_str()),
                 "Gateway": gateway,
                 "IPAddress": ip.map(super::network::ip_str).unwrap_or_default(),
                 "IPPrefixLen": if ip.is_some() { net.map_or(16, |n| n.prefix) } else { 0 },
@@ -3384,13 +3385,13 @@ fn net_error(m: String) -> Error {
 fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool) -> Value {
     let mut containers = serde_json::Map::new();
     if with_members {
-        for (id, name, ip, ip6) in engine.network_members(&n.name) {
+        for (id, name, ip, ip6, endpoint) in engine.network_members(&n.name) {
             containers.insert(
                 id.clone(),
                 json!({
                     "Name": name,
-                    "EndpointID": id,
-                    "MacAddress": "",
+                    "EndpointID": endpoint.as_ref().map_or(id.as_str(), |e| e.id.as_str()),
+                    "MacAddress": endpoint.as_ref().map_or("", |e| e.mac.as_str()),
                     "IPv4Address": ip.filter(|_| !n.no_ipv4).map(|a| format!("{}/{}", super::network::ip_str(a), n.prefix)).unwrap_or_default(),
                     "IPv6Address": match (ip6, &n.v6) {
                         (Some(a), Some(v)) => format!("{}/{}", super::network::ip6_str(a), v.prefix),

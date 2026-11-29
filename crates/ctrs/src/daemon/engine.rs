@@ -614,7 +614,7 @@ impl Spec {
 type Output = Receiver<(Stream, Vec<u8>)>;
 
 /// A container on a network: (id, name, ip, IPv6 ip).
-pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>);
+pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>, Option<Endpoint>);
 
 /// A volume a container mounts, as its `volume mount` event names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,6 +723,31 @@ struct ExtraEndpoint {
     ip6: Option<[u8; 16]>,
     names: Vec<String>,
     opts: Vec<String>,
+    endpoint: Endpoint,
+}
+
+/// One of a running container's endpoints, as libnetwork makes one at each
+/// start or connect: a new ID, and on a bridge the interface's MAC address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub id: String,
+    pub mac: String,
+}
+
+impl Endpoint {
+    /// `mac` empty for an endpoint with no interface.
+    fn new(mac: String) -> Endpoint {
+        Endpoint { id: random_hex(32), mac }
+    }
+}
+
+/// The MAC an interface on `ip` gets unless its endpoint asks for one:
+/// `02:42` then the address, so a container that takes over a freed
+/// address takes over its MAC, and neighbour tables that still hold the
+/// old container's entry reach the new one. moby 28 gives a random MAC and
+/// announces it with unsolicited ARP, which ctrs does not send.
+fn interface_mac(asked: &str, ip: [u8; 4]) -> String {
+    if asked.is_empty() { format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", ip[0], ip[1], ip[2], ip[3]) } else { asked.to_ascii_lowercase() }
 }
 
 impl ExtraEndpoint {
@@ -835,6 +860,8 @@ pub struct Container {
     /// name: moby keeps an endpoint's NetworkID once the container ran,
     /// and finds the network by it at the next start.
     pub endpoint_networks: BTreeMap<String, String>,
+    /// Its endpoints while it runs, by network, as inspect names them.
+    pub endpoints: BTreeMap<String, Endpoint>,
     /// True while the guest has the process. Until then, input is held here:
     /// `docker run -i` attaches and sends stdin before it starts the container.
     live: bool,
@@ -1679,6 +1706,7 @@ impl Engine {
                 early_close: false,
                 paused: false,
                 extra_ips: Vec::new(),
+                endpoints: BTreeMap::new(),
                 ifaces: Vec::new(),
                 ip6: None,
                 extra_ip6s: Vec::new(),
@@ -1829,6 +1857,7 @@ impl Engine {
                         }
                         c.exits += 1;
                         c.live = false;
+                        c.endpoints.clear();
                         if let Some(ip) = c.ip.take() {
                             self.release_ip(&c.spec.network_mode, ip);
                         }
@@ -1927,6 +1956,7 @@ impl Engine {
                 let mut closed = Vec::new();
                 for c in st.containers.values_mut() {
                     closed.extend(c.forwards.take());
+                    c.endpoints.clear();
                     if let Some(ip) = c.ip.take() {
                         self.release_ip(&c.spec.network_mode, ip);
                     }
@@ -2461,6 +2491,7 @@ impl Engine {
                 early_close: false,
                 paused: false,
                 extra_ips: Vec::new(),
+                endpoints: BTreeMap::new(),
                 ifaces: Vec::new(),
                 ip6: None,
                 extra_ip6s: Vec::new(),
@@ -2693,6 +2724,15 @@ impl Engine {
         }
         let bridged = flags & (run_flags::NET_HOST | run_flags::NET_NONE) == 0 && joined.is_none();
         let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
+        let primary = Endpoint::new(if bridged { interface_mac(&spec.mac_address, ip) } else { String::new() });
+        if bridged && spec.mac_address.is_empty() {
+            opts.push(format!("{}={}", ctrs_proto::net_opts::MAC, primary.mac));
+        }
+        if joined.is_none()
+            && let Some(c) = self.lock().containers.get_mut(&id)
+        {
+            c.endpoints.insert(spec.network_mode.clone(), primary);
+        }
         opts.extend(net6_opts);
         // Docker connects every network before the program runs, so the
         // guest plugs the extra ones in with the first, and one that fails
@@ -2721,6 +2761,7 @@ impl Engine {
                 if let Some(c) = self.lock().containers.get_mut(&id) {
                     c.extra_ips.push((endpoint.net.name.clone(), endpoint.ip));
                     c.extra_ip6s.extend(endpoint.ip6.map(|a| (endpoint.net.name.clone(), a)));
+                    c.endpoints.insert(extra.name.clone(), endpoint.endpoint.clone());
                 }
                 ifaces.push(Iface { network: endpoint.net.name.clone(), ..next });
             }
@@ -3009,6 +3050,7 @@ impl Engine {
             c.finished = prior.finished;
             c.attached.clear();
             lock_log(&c.log).end_follow();
+            c.endpoints.clear();
             if let Some(ip) = c.ip.take() {
                 self.release_ip(&c.spec.network_mode, ip);
             }
@@ -3134,12 +3176,12 @@ impl Engine {
         self.each(|c| {
             let theirs = self.lock_networks().find(&c.spec.network_mode).map(|n| n.name.clone()).unwrap_or_default();
             if theirs == canonical {
-                return Some((c.id.clone(), c.name.clone(), c.ip, c.ip6));
+                return Some((c.id.clone(), c.name.clone(), c.ip, c.ip6, c.endpoints.get(&c.spec.network_mode).cloned()));
             }
             c.spec.extra_networks.iter().any(|x| x.name == canonical).then(|| {
                 let ip = c.extra_ips.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
                 let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == canonical).map(|(_, ip)| *ip);
-                (c.id.clone(), c.name.clone(), ip, ip6)
+                (c.id.clone(), c.name.clone(), ip, ip6, c.endpoints.get(&canonical).cloned())
             })
         })
     }
@@ -3153,8 +3195,8 @@ impl Engine {
             && e.ends_with("has active endpoints")
         {
             // Docker names each endpoint, by its container's name and its
-            // own short id, which is the container's here.
-            let mut active: Vec<(String, String)> = self.network_members(&n.name).into_iter().filter(|(_, _, ip, ip6)| ip.is_some() || ip6.is_some()).map(|(id, name, _, _)| (id, name)).collect();
+            // own short id.
+            let mut active: Vec<(String, String)> = self.network_members(&n.name).into_iter().filter(|(_, _, ip, ip6, _)| ip.is_some() || ip6.is_some()).map(|(id, name, _, _, ep)| (ep.map_or(id, |e| e.id), name)).collect();
             active.sort();
             if !active.is_empty() {
                 let list: Vec<String> = active.iter().map(|(id, name)| format!("name:{name:?} id:{:?}", &id[..id.len().min(12)])).collect();
@@ -3331,7 +3373,8 @@ impl Engine {
         let (name, hostname) = self.lock().containers.get(id).map(|c| (c.name.clone(), c.short_id().to_owned())).unwrap_or_default();
         let mut names = vec![name, hostname];
         names.extend(extra.aliases.iter().cloned());
-        let mut opts: Vec<String> = if extra.mac_address.is_empty() { Vec::new() } else { vec![format!("{}={}", ctrs_proto::net_opts::MAC, extra.mac_address)] };
+        let endpoint = Endpoint::new(interface_mac(&extra.mac_address, ip));
+        let mut opts = vec![format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac)];
         if let (Some(a), Some(v)) = (ip6, &net.v6) {
             opts.push(format!("{}={}/{}", ctrs_proto::net_opts::IP6, super::network::ip6_str(a), v.prefix));
             opts.push(format!("{}={}", ctrs_proto::net_opts::GW6, super::network::ip6_str(v.gateway)));
@@ -3341,7 +3384,7 @@ impl Engine {
         if let Some(c) = self.lock().containers.get_mut(id) {
             c.endpoint_networks.insert(net.name.clone(), net.id.clone());
         }
-        Ok(ExtraEndpoint { net, ip, ip6, names, opts })
+        Ok(ExtraEndpoint { net, ip, ip6, names, opts, endpoint })
     }
 
     /// How a container's start finds the network `name`: by the ID its
@@ -3365,6 +3408,7 @@ impl Engine {
             c.extra_ips.push((ep.net.name.clone(), ep.ip));
             c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
             c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
+            c.endpoints.insert(extra.name.clone(), ep.endpoint);
         }
         Ok(())
     }
@@ -3440,6 +3484,7 @@ impl Engine {
             };
             c.spec.extra_networks.remove(pos);
             c.endpoint_networks.remove(&net.name);
+            c.endpoints.remove(&net.name);
             let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
             if let Some(i) = c.extra_ip6s.iter().position(|(x, _)| *x == net.name) {
                 let (_, a) = c.extra_ip6s.remove(i);

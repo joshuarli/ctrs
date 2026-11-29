@@ -2017,6 +2017,22 @@ fi
 
 if want networks; then
   section "endpoint DNS names"
+  # libnetwork makes an endpoint at each start, with an ID of its own, and
+  # inspect and network inspect show the interface's MAC address.
+  named cs-ep
+  $D run -d --name cs-ep "$I" sleep 300 >/dev/null
+  ep_id() { $D inspect -f '{{.NetworkSettings.Networks.bridge.EndpointID}}' cs-ep; }
+  ep_mac() { $D inspect -f '{{.NetworkSettings.Networks.bridge.MacAddress}}' cs-ep; }
+  ep_listed_mac() { $D network inspect -f '{{range .Containers}}{{if eq .Name "cs-ep"}}{{.MacAddress}}{{end}}{{end}}' bridge; }
+  ep_first_id=$(ep_id)
+  ep_own_id() { case $(ep_id) in "$($D inspect -f '{{.Id}}' cs-ep)") echo "the container's" ;; *) ep_id | grep -Ec '^[0-9a-f]{64}$' ;; esac; }
+  eq endpoint-id-its-own 1 ep_own_id
+  ep_iface_mac=$($D exec cs-ep cat /sys/class/net/eth0/address)
+  eq endpoint-mac-the-interfaces "$ep_iface_mac" ep_mac
+  eq endpoint-mac-listed "$ep_iface_mac" ep_listed_mac
+  $D restart -t 0 cs-ep >/dev/null
+  ep_renewed() { [ "$(ep_id)" != "$ep_first_id" ] && [ "$(ep_mac)" = "$($D exec cs-ep cat /sys/class/net/eth0/address)" ] && echo renewed; }
+  eq endpoint-new-each-start renewed ep_renewed
   # moby's buildEndpointDNSNames: on a user-defined network, from the first
   # start on, the name, aliases, short ID and hostname, each once; never on
   # the default bridge.
