@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D18 lane head (rebased as `fa9e1af`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 553/560 (six Compose cases had no lane-usable Compose plugin, and `rebuild-store-bounded` fails at base too, CTRS-157), buildx default 180/180, container 138/138, compat-semantics 697/698 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D15 head `85a81b2`, was 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); D16's and D17's new sections passed on the reference. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D19 lane head `eb69479` (wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/560 with Compose v5.5.0, buildx default 180/180, container 138/138, compat-semantics 763/764 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D19 head, was 762/764 from the Mac; its two misses read host paths through the devbox share, and those sections pass 103/103 with the devbox's own CLI. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -112,12 +112,12 @@ not establish native-client support.
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex` | |
 | logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
 | logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps have microsecond resolution (CTRS-61) |
-| stats (stream, one-shot, memory, pids) | verified | e2e `stats*`; compat-semantics `stats-not-running-*` | a stopped container's stats are Docker's empty sample with its name; CPU throttling and `num_procs` always zero |
-| top | verified | e2e `top*` | `ps_args` ignored: fixed columns |
-| update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*` | |
+| stats (stream, one-shot, memory, pids) | verified | e2e `stats*`; compat-semantics `stats-not-running-*`; `stats-running-os-type` | a stopped container's stats are Docker's empty sample with its name; CPU throttling and `num_procs` always zero |
+| top | verified | e2e `top*` | `ps_args` ignored: fixed columns (CTRS-161) |
+| update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*`; compat-semantics `error-update-*`, `error-restart-policy-*` | |
 | update: every resource field | verified | compat-semantics `update-*` | real-time CPU fields refused on update (the reference accepts them with no effect) |
-| rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*` | |
-| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*`; compat-semantics `commit-history-*` | commit history records the container's command |
+| rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*`; compat-semantics `error-rename-*`, `error-pause-paused`, `error-unpause-not-paused` | |
+| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*`; compat-semantics `commit-history-*`; `export-dir-names` | commit history records the container's command |
 | archive GET/HEAD, PUT relative members | verified | e2e `cp-*` | |
 | archive PUT absolute member names with `noOverwriteDirNonDir` | verified | compat-semantics `archive-absolute-member*`; compose `secrets-injected-up` | |
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
@@ -133,14 +133,14 @@ not establish native-client support.
 
 | Operation | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth`; compat-semantics `image-size-attestation-here` | the selected platform's attestation manifest, config and statements are fetched |
+| pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth`; compat-semantics `image-size-attestation-here`; `pull-other-architecture`, `image-pull-*` | the selected platform's attestation manifest, config and statements are fetched |
 | pull `--all-tags` | verified | e2e `pull-all-tags*` | registry names that are not valid tags are skipped, as moby skips them |
 | push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms, as a pull's does, pushes the one present, with Docker's message; after that push RepoDigests name the pushed manifest, where Docker 29 names the index |
-| tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image removes one name (CTRS-53) |
+| tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*`; compat-semantics `image-tag-*`, `image-rm-name-invalid` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image removes one name (CTRS-53) |
 | save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; `index.json` lacks Docker's `containerd.io/distribution.source.*` annotations (CTRS-136) |
-| import (tar and gzip; file, stdin, URL; `--change`, `--platform`, `--message`) | verified | compat-semantics `import-*` | |
+| import (tar and gzip; file, stdin, URL; `--change`, `--platform`, `--message`) | verified | compat-semantics `import-*`; `import-empty-file` | |
 | import of bzip2, xz and zstd archives | refused | compat-semantics `import-bzip2` (fails) | Docker decodes them; CTRS-57 |
-| history, inspect | verified | e2e `history*`, `image-inspect-*` | |
+| history, inspect | verified | e2e `history*`, `image-inspect-*`; compat-semantics `image-name-*`, `image-path-*` | |
 | search | verified | e2e `search*` | |
 | image list `Size`, `Manifests`, `Containers` at API 1.47 | verified | compat-semantics `image-size-*` | an image no container used counts no unpacked size (layers unpack at first use, CTRS-99) |
 | missing-image errors (`x:latest`, platform wording) | verified | compat-semantics `no-such-image-*` | |
@@ -183,7 +183,7 @@ not establish native-client support.
 | Network drivers other than bridge | refused | `api.rs` `network_create` | |
 | Network driver options (bridge) | verified; refused | compat-semantics `bridge-*`, `bridge-host-ipv*`, `bridge-refused-host_ipv*`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | `gateway_mode_*` `routed`/`nat-unprotected` and non-empty `trusted_host_interfaces` are refused: nothing outside the VM can route to container addresses; in the VM a non-bridge `bridge.name` is refused at the network's first start, not at create; an existing bridge ctrs did not make is refused, not adopted; bridges appear with the network's first container; `host_ipv4`/`host_ipv6` get Docker's parse error and are otherwise refused: the VM masquerades every network to its one address |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
-| Network connect, disconnect, aliases, endpoint `ifname`/`sysctls` | verified | e2e `connect*`, `disconnect*`; compat-semantics `endpoint-*`, `sysctl-*` | a top-level `eth0` sysctl moves to the first endpoint as moby's `handleSysctlBC` does; interfaces numbered as the lowest free `ethN`; create-time endpoint `DriverOpts` kept; Docker's stray veth on a taken connect name is not copied |
+| Network connect, disconnect, aliases, endpoint `ifname`/`sysctls` | verified | e2e `connect*`, `disconnect*`; compat-semantics `endpoint-*`, `sysctl-*`; `dns-names-lifecycle`, `network-lost-keeps-its-id`, `error-disconnect-*` | a top-level `eth0` sysctl moves to the first endpoint as moby's `handleSysctlBC` does; interfaces numbered as the lowest free `ethN`; create-time endpoint `DriverOpts` kept; Docker's stray veth on a taken connect name is not copied |
 | Missing network at create and start; extra networks at start | verified | compat-semantics `network-missing-*`, `network-extra-*`, `failed-start-names-gone` | create succeeds and start fails with `failed to set up container networking: network X not found`; extra networks connect before the program runs and a failed attach fails the start; a failed start takes the container's names back from the network's DNS; with a missing main network and an extra one, Docker answers either wording depending on Go map order, and ctrs always gives the first |
 | Network prune | verified | compat-semantics `network-prune-*` | |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
@@ -196,7 +196,7 @@ not establish native-client support.
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
 | A request for an API version newer than 1.47 | verified | `http::version_tests` | 400 "client version 1.99 is too new. Maximum supported API version is 1.47"; ctrs serves 1.47 semantics (Docker 29: 1.54), so features after 1.47 are unavailable |
 | HTTP `Connection: close` and HTTP/1.0 | verified | `conformance/http/connection-close.py`; `http::persistence_tests` | ctrs answers `HTTP/1.1` where Docker answers `HTTP/1.0`, and streams chunked to HTTP/1.0 clients |
-| events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code` | `daemon`, `scope` filters accepted, not applied |
+| events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code`; compat-semantics `events-until-replays`, `engine` section (engine stop and start: kill, stop, die and a clean end; `on-failure` restarts at start) | `daemon`, `scope` filters accepted, not applied |
 | system df | verified | e2e `system-df*` | |
 | Engine socket mounted into a container | verified | Testcontainers `ryuk-reaps-session` (override run); Dev Containers builds | |
 | Plugins | refused | not routed | out of scope |

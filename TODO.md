@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 161
+Next: 165
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,15 +18,6 @@ Next: 161
 - **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes.
 - **Fix with:** orchestrate
 - **Effort:** M
-
-### CTRS-158 · P2 · on-failure containers are not restarted when the engine starts again (E46)
-
-- **Area:** engine · restart
-- **Where:** daemon restart policy at engine start
-- **Problem:** A --restart on-failure:3 container that exited 7 when the engine stopped stays exited after ctrs engine start; Docker restarts it. Seen on macOS and Linux engines in the C11 lifecycle trial; Docker CLI against ctrs shows the same. Services relying on on-failure silently stay down after an engine restart.
-- **Recommendation:** Apply moby restart-manager rules at daemon start for on-failure containers whose last exit was non-zero and within the retry count; add a lifecycle check against dockerd restart.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -194,8 +185,26 @@ Next: 161
 
 - **Area:** engine · images
 - **Where:** e2e rebuild-store-bounded; blob GC
-- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps.
+- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it.
 - **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-161 · P3 · top silently ignores ps_args
+
+- **Area:** engine · top
+- **Where:** daemon top handler, guest process listing
+- **Problem:** docker top C aux passes ps arguments; Docker runs the engine host ps with them, ctrs ignores them and prints its default columns, a silent mismatch (D19). The reference devbox ps is BusyBox, so the oracle is procps on a Linux host.
+- **Recommendation:** Carry ps_args on the wire as an additive field and run procps-compatible ps in the guest, or refuse non-default ps_args with an error until then.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-163 · P3 · Build mirror PUSH_MANIFESTS is never cleared
+
+- **Area:** engine · builder
+- **Where:** crates/ctrs/src/daemon/mirror.rs PUSH_MANIFESTS
+- **Problem:** Every build pushed manifests stay in memory for the daemon lifetime (D19), an unbounded growth.
+- **Recommendation:** Drop entries when the build that pushed them ends; add a bound test.
 - **Fix with:** root-cause
 - **Effort:** S
 
@@ -316,33 +325,6 @@ Next: 161
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-89 · P4 · Engine error wording uses IDs where Docker uses the given name
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs errors
-- **Problem:** Name conflict, kill, rm, cp, rename and in-use volume errors name IDs or differ in text from Docker (C3; C4 E18, E29, E32, E12, E23, E33).
-- **Recommendation:** Match Docker error text per endpoint.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-94 · P4 · Ping lacks Swarm header; top ignores ps options; diff shows resolv.conf; daemon logs malformed HTTP request after pulls
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs
-- **Problem:** C4 E10, E31, E30 (with CTRS-36), and an os error 22 log after every pull.
-- **Recommendation:** Fix each; root-cause the post-pull log.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-101 · P4 · API request paths are not percent-decoded; bad image names return 404 not 400
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/http.rs routing
-- **Problem:** /images/alpine%3A3.23/json returns 404; an unparsable image name returns 404 No such image where Docker returns 400 invalid reference format.
-- **Recommendation:** Percent-decode path segments and validate references first.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-102 · P4 · Lanes collide on fixed test ports and share Docker Hub anonymous pull limits
 
 - **Area:** tests
@@ -358,24 +340,6 @@ Next: 161
 - **Where:** tests/compat-semantics.sh
 - **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
 - **Recommendation:** Make the cases independent of the invoking shell environment.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-125 · P4 · D15 small gaps: cp out dir names, error body newline, s390x platform, history rows, empty import, network inspect fields, pull network wording
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/
-- **Problem:** cp out names directories without the trailing slash; JSON error bodies lack the trailing newline; pull --platform linux/s390x is refused; history base rows show <missing> and the top row one tag; importing an empty file is refused; network inspect MacAddress, DNSNames and EndpointID differ; pull network failures use ctrs wording (D15).
-- **Recommendation:** Match each against Docker 29.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-126 · P4 · compat-semantics events-network-stopped is order-dependent on the reference
-
-- **Area:** tests · compat
-- **Where:** tests/compat-semantics.sh events section
-- **Problem:** Docker connects a container two networks in no set order, so the check fails about one run in four on the reference (D15).
-- **Recommendation:** Compare the connect events as a set.
 - **Fix with:** root-cause
 - **Effort:** S
 
@@ -451,60 +415,6 @@ Next: 161
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-152 · P4 · Lost network after a run: Docker names it by ID and keeps its ID
-
-- **Area:** engine · networks
-- **Where:** start network setup, inspect NetworkSettings
-- **Problem:** When a container that ran on a network loses that network, Docker names it by ID in the start error (network <ID> not found) and keeps the ID in inspect; ctrs names it and empties the fields (D18).
-- **Recommendation:** Keep the endpoint network ID and use it in the error as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-153 · P4 · Missing-kernel sysctl wording differs from runc init
-
-- **Area:** engine · lifecycle
-- **Where:** ctrs-init sysctl apply
-- **Problem:** For a sysctl the kernel lacks Docker reports runc init wording (open sysctl … unsafe procfs detected …); ctrs says write sysctl key … (D18).
-- **Recommendation:** Match runc wording for the missing-file case.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-154 · P4 · GET /events with until and no since returns nothing
-
-- **Area:** engine · events
-- **Where:** daemon events handler
-- **Problem:** Docker replays its buffered events for until without since; ctrs returns none (D18).
-- **Recommendation:** Replay the buffered events up to until.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-155 · P4 · Running-container stats lack os_type
-
-- **Area:** engine · stats
-- **Where:** daemon stats
-- **Problem:** Docker includes os_type: linux in running-container stats; ctrs omits it (D18).
-- **Recommendation:** Add the field.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-156 · P4 · Linux host: a removed --mount source fails inside the agent with 500
-
-- **Area:** engine · mounts
-- **Where:** start-time bind source check
-- **Problem:** On a Linux host a --mount source removed since create fails inside the agent (500, exit 128) instead of Docker 400; the start-time check is macOS-only (D18).
-- **Recommendation:** Run the source check on Linux hosts too.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-159 · P4 · events stream at engine stop sends only die and is cut off (E47)
-
-- **Area:** engine · events
-- **Where:** daemon shutdown, events handler
-- **Problem:** Docker sends kill, stop, die and ends the stream cleanly (client exit 0); ctrs sends only die and the client sees unexpected EOF, exit 1 (C11).
-- **Recommendation:** Emit the stop sequence for containers stopped by shutdown and close event streams cleanly.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-160 · P4 · ctrs engine stop waits 150 s when the daemon is a zombie
 
 - **Area:** engine · service
@@ -512,5 +422,23 @@ Next: 161
 - **Problem:** In a container whose PID 1 does not reap children, the exited daemon stays a zombie and ctrs engine stop waits its full 150 s timeout (C11).
 - **Recommendation:** Treat a zombie daemon process as stopped.
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-162 · P4 · Endpoint IDs, MAC addresses and pull network-failure wording
+
+- **Area:** engine · networks
+- **Where:** inspect NetworkSettings; pull errors
+- **Problem:** Docker gives a fresh EndpointID per endpoint and MacAddress per start; ctrs differs. Pull network-failure wording differs (rest of CTRS-125, D19).
+- **Recommendation:** Match moby endpoint ID and MAC lifetime and its pull error chain.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-164 · P4 · cp of / and build tag error wording differ
+
+- **Area:** engine · api
+- **Where:** archive handler; builder.rs, buildgrpc.rs
+- **Problem:** docker cp C:/ names members / and /.dockerenv where ctrs names ./; build tag errors do not use moby sanitizeRepoAndTags wording (D19).
+- **Recommendation:** Match both.
+- **Fix with:** reference-parity
 - **Effort:** S
 
