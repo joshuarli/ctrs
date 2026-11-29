@@ -636,6 +636,25 @@ if want mounts; then
   eq volume-copy "5" $D run --rm --mount type=volume,src=cs-nocopy,dst=/etc/apk "$I" sh -c 'ls /etc/apk | wc -l'
   $D volume rm -f cs-sub cs-nocopy >/dev/null 2>&1
   $D run --rm -v /srv:/srv-of-host "$I" rm -rf "/srv-of-host/compat-$$"
+  # A start error names a bind's source as the client gave it: runc's words
+  # for a file on a directory or a directory on a file, and the daemon's
+  # for a --mount source gone since the create, which it refuses before
+  # the container is touched.
+  M=$(mktemp -d "$TMPDIR/cs-mount-paths.XXXXXX") || exit 1
+  echo f >"$M/file"
+  mkdir "$M/dir" "$M/gone"
+  hint='Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type'
+  bind_said() { $D run --name "$1" -v "$2" "$I" true 2>&1 | sed -n 's/^docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: //p' | sed 's/dstFd=[^,]*, /dstFd=FD, /'; }
+  named cs-m-file-on-dir
+  eq start-file-on-dir-names-source "error mounting \"$M/file\" to rootfs at \"/etc\": mount src=$M/file, dst=/etc, dstFd=FD, flags=MS_BIND|MS_REC: not a directory: $hint" bind_said cs-m-file-on-dir "$M/file:/etc"
+  named cs-m-dir-on-file
+  eq start-dir-on-file-names-source "error mounting \"$M/dir\" to rootfs at \"/etc/passwd\": mount src=$M/dir, dst=/etc/passwd, dstFd=FD, flags=MS_BIND|MS_REC: not a directory: $hint" bind_said cs-m-dir-on-file "$M/dir:/etc/passwd"
+  named cs-m-gone
+  $D create --name cs-m-gone --mount "type=bind,src=$M/gone,dst=/x" "$I" true >/dev/null
+  rmdir "$M/gone"
+  gone_start() { printf '%s|' "$(start_said cs-m-gone)"; $D inspect -f '{{.State.Status}} {{.State.ExitCode}} [{{.State.Error}}]' cs-m-gone; }
+  eq start-bind-source-gone "400 {\"message\":\"invalid mount config for type \\\"bind\\\": bind source path does not exist: $M/gone\"}|created 0 []" gone_start
+  rm -r "$M"
   cleanup
 fi
 

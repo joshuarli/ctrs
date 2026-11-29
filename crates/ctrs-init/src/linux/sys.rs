@@ -182,7 +182,11 @@ pub fn clear_inheritable_caps() -> io::Result<()> {
 /// Writes the agent's start-failure line for `what` to `fd` and exits 127.
 /// Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
-    child_exit(fd, &format!("ctrs: cannot start container: {what}: {err}\n"), 127)
+    child_refuse(fd, &format!("{what}: {err}"))
+}
+
+pub fn child_refuse(fd: RawFd, why: &str) -> ! {
+    child_exit(fd, &format!("ctrs: cannot start container: {why}\n"), 127)
 }
 
 /// Writes `msg` straight to `fd` and exits with `status` without unwinding

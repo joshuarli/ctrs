@@ -1456,6 +1456,10 @@ fn mac_source(src: &str) -> Option<String> {
     if src.strip_prefix("/etc").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) { real } else { None }
 }
 
+pub(super) fn shared_source(guest: &str) -> Option<&str> {
+    guest.strip_prefix(MAC_ROOT).filter(|rest| !MAC_ROOT.is_empty() && rest.starts_with('/'))
+}
+
 /// Where the guest finds a host path given for a bind: the Mac's own under
 /// the shares, else the VM's (on Linux, the host's).
 fn guest_bind_source(src: &str) -> String {

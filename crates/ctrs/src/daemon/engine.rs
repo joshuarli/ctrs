@@ -464,7 +464,30 @@ impl DeviceIo {
     }
 }
 
+struct BindSource<'a> {
+    guest: &'a str,
+    given: &'a str,
+    made_when_missing: bool,
+}
+
 impl Spec {
+    fn bind_sources(&self) -> impl Iterator<Item = BindSource<'_>> {
+        self.mount_info.iter().filter(|m| m["Type"] == "bind").filter_map(|m| {
+            let (given, dst) = (m["Source"].as_str()?, m["Destination"].as_str()?);
+            self.mounts.iter().find_map(|line| {
+                let mut fields = line.split('\t');
+                let (guest, target, flags) = (fields.next()?, fields.next()?, fields.next().unwrap_or(""));
+                (target == dst).then(|| BindSource { guest, given, made_when_missing: flags.split(',').any(|f| f == "create") })
+            })
+        })
+    }
+
+    fn with_given_sources(&self, text: &str) -> String {
+        let mut binds: Vec<BindSource<'_>> = self.bind_sources().filter(|b| b.guest != b.given).collect();
+        binds.sort_by_key(|b| std::cmp::Reverse(b.guest.len()));
+        binds.iter().fold(text.to_owned(), |text, b| replace_path(&text, b.guest, b.given))
+    }
+
     /// The guest's `opts` lines for a start or an exec.
     pub fn guest_opts(&self) -> Result<Vec<String>, Error> {
         let mut lines = super::hostopts::guest_lines(&self.host_opts).map_err(Error::BadRequest)?;
@@ -2387,6 +2410,20 @@ impl Engine {
     }
 
     fn start_inner(&self, key: &str, by_user: bool) -> Result<(), Error> {
+        if by_user {
+            let checked: Vec<(PathBuf, String)> = {
+                let st = self.lock();
+                let c = st.containers.get(&resolve(&st, key)?).expect("resolved");
+                if matches!(c.status, Status::Running | Status::Restarting) {
+                    Vec::new()
+                } else {
+                    c.spec.bind_sources().filter(|b| !b.made_when_missing).filter_map(|b| Some((PathBuf::from(super::api::shared_source(b.guest)?), b.given.to_owned()))).collect()
+                }
+            };
+            if let Some((_, given)) = checked.iter().find(|(path, _)| matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)) {
+                return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {given}")));
+            }
+        }
         let (id, layers, argv, spec, size, actor, prior) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
@@ -2648,6 +2685,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
                 crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
+                let e = io::Error::new(e.kind(), spec.with_given_sources(&e.to_string()));
                 let e = if start_exit_code(&e.to_string()) == START_FAILED_UNKNOWN { Error::Io(e) } else { Error::BadRequest(e.to_string()) };
                 self.drop_failed_network(&id, &spec, &e);
                 self.fail_start(&id, &spec, &e, prior);
@@ -4019,6 +4057,20 @@ const START_FAILED_UNKNOWN: i32 = 128;
 
 const RUNC_CREATE_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: ";
 
+fn replace_path(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let after = &rest[at + from.len()..];
+        let whole = after.chars().next().is_none_or(|c| matches!(c, '/' | '"' | ',' | ':' | ' ' | '\''));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { to } else { from });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// An exec's command as Docker's exec events show it: the program, a space,
 /// then its arguments.
 fn exec_command(argv: &[String]) -> String {
@@ -4487,6 +4539,28 @@ mod net_opts_tests {
         assert_eq!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "1"})), None, ""), ["hostloopback=init"]);
         assert!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "0"})), None, "").is_empty());
         assert!(super::net_opts(&spec(serde_json::json!({})), None, "").is_empty());
+    }
+
+    #[test]
+    fn start_errors_name_bind_sources_as_the_client_gave_them() {
+        let spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "alpine", "image_id": "sha256:x", "entrypoint": [], "cmd": [], "env": [], "cwd": "", "user": "",
+            "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "mounts": ["/mnt/mac/private/tmp/f\t/etc\t", "/mnt/mac/Users/me/d\t/d\tcreate", "/var/lib/ctrs/volumes/v/_data\t/v\tcreate,copyup"],
+            "mount_info": [
+                {"Type": "bind", "Source": "/tmp/f", "Destination": "/etc"},
+                {"Type": "bind", "Source": "/Users/me/d", "Destination": "/d"},
+                {"Type": "volume", "Source": "/var/lib/ctrs/volumes/v/_data", "Destination": "/v"},
+            ],
+        }))
+        .unwrap();
+        let said = "error mounting \"/mnt/mac/private/tmp/f\" to rootfs at \"/etc\": mount src=/mnt/mac/private/tmp/f, dst=/etc, dstFd=/proc/self/fd/9, flags=MS_BIND|MS_REC: not a directory; /mnt/mac/Users/me/d/x /mnt/mac/Users/me/dd";
+        assert_eq!(
+            spec.with_given_sources(said),
+            "error mounting \"/tmp/f\" to rootfs at \"/etc\": mount src=/tmp/f, dst=/etc, dstFd=/proc/self/fd/9, flags=MS_BIND|MS_REC: not a directory; /Users/me/d/x /mnt/mac/Users/me/dd"
+        );
+        let checked: Vec<(&str, &str)> = spec.bind_sources().filter(|b| !b.made_when_missing).map(|b| (b.guest, b.given)).collect();
+        assert_eq!(checked, [("/mnt/mac/private/tmp/f", "/tmp/f")]);
     }
 }
 

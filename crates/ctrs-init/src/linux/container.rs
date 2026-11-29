@@ -1407,11 +1407,22 @@ fn tmpfs_flags(words: &[&str]) -> libc::c_ulong {
 /// pivot_root), creating the target as a directory or an empty file. The
 /// target is looked up inside `root`, so an image's symlink cannot point
 /// the mount, the copy-up or the new directory outside the container.
-fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -> io::Result<()> {
+enum MountFailure {
+    Bind(String),
+    Step(io::Error),
+}
+
+impl From<io::Error> for MountFailure {
+    fn from(e: io::Error) -> Self {
+        MountFailure::Step(e)
+    }
+}
+
+fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -> Result<(), MountFailure> {
     let t = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
     if let Some(opts) = &m.tmpfs_opts {
         let at = inroot::open(root, t, Last::Dir)?;
-        return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts));
+        return Ok(sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts))?);
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
     // A new volume is filled from the image's directory, as Docker does,
@@ -1441,9 +1452,13 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
             }
         }
     }
-    match &m.tree {
-        Some(tree) => move_mount(tree, at.fd.as_fd())?,
-        None => sys::mount(src, &target, c"none", libc::MS_BIND | if m.recursive { libc::MS_REC } else { 0 }, None)?,
+    let flags = libc::MS_BIND | if m.recursive { libc::MS_REC } else { 0 };
+    let bound = match &m.tree {
+        Some(tree) => move_mount(tree, at.fd.as_fd()),
+        None => bind(src, &target, flags),
+    };
+    if let Err(e) = bound {
+        return Err(MountFailure::Bind(bind_failed(src, t, &target, flags, &e)));
     }
     // The descriptor is the directory under the new mount; look again to
     // reach the mount itself.
@@ -1458,7 +1473,7 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
         if m.recursive && m.ro_kind != ReadOnly::TopOnly {
             match read_only_below(&mounted) {
                 Err(e) if m.ro_kind == ReadOnly::ForceRecursive || e.raw_os_error() != Some(libc::ENOSYS) => {
-                    return Err(io::Error::new(e.kind(), format!("recursive read-only: {e}")));
+                    return Err(io::Error::new(e.kind(), format!("recursive read-only: {e}")).into());
                 }
                 _ => {}
             }
@@ -1475,10 +1490,25 @@ fn move_mount(tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: descriptors we own and empty NUL-terminated paths.
     let r = unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), c"".as_ptr(), target.as_raw_fd(), c"".as_ptr(), MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) };
     if r != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("move_mount: {e}")));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn bind(src: &CStr, target: &CStr, flags: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: both paths are valid NUL-terminated strings; a bind reads no type or data.
+    if unsafe { libc::mount(src.as_ptr(), target.as_ptr(), c"none".as_ptr(), flags, std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn bind_failed(src: &CStr, target: &Path, at: &CStr, flags: libc::c_ulong, e: &io::Error) -> String {
+    let src = src.to_string_lossy();
+    let dst = Path::new("/").join(target).display().to_string();
+    let flags = if flags & libc::MS_REC != 0 { "MS_BIND|MS_REC" } else { "MS_BIND" };
+    let at = at.to_string_lossy();
+    as_docker_says(format!("error mounting {src:?} to rootfs at {dst:?}: mount src={src}, dst={dst}, dstFd={at}, flags={flags}: {}", super::hostopts::errno_text(e)), e)
 }
 
 /// Makes every mount under `path` read-only too (mount_setattr, Linux 5.12+).
@@ -1637,7 +1667,11 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     // volumes; closed (and so unmounted) once they are all in place.
     let image = if p.mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
     for m in &p.mounts {
-        apply_mount(root, image.as_ref().map(|f| f.as_fd()), m).unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
+        match apply_mount(root, image.as_ref().map(|f| f.as_fd()), m) {
+            Ok(()) => {}
+            Err(MountFailure::Bind(why)) => sys::child_refuse(err, &why),
+            Err(MountFailure::Step(e)) => fail(&format!("mount {}", m.target.to_string_lossy()), e),
+        }
     }
     drop(image);
 
