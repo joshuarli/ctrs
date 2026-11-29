@@ -1130,7 +1130,7 @@ impl std::fmt::Debug for TlsStream {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().expect("a thread panicked while it held a TLS session's lock")
 }
 
 fn tls_io_error(error: &rustls::Error) -> io::Error {
