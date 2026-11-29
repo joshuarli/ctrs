@@ -1115,7 +1115,9 @@ pub struct TlsStream(Arc<TlsShared>);
 struct TlsShared {
     socket: TcpStream,
     session: Mutex<rustls::ClientConnection>,
-    /// Held by the one reader, with the bytes it read from the socket.
+    /// Held by the one reader, with the bytes it read from the socket and
+    /// has not yet given the session: it takes more only once the
+    /// plaintext it holds has been read.
     reading: Mutex<Vec<u8>>,
     /// Held while records are written, so they reach the socket in order.
     writing: Mutex<()>,
@@ -1176,7 +1178,7 @@ impl Read for &TlsStream {
         if output.is_empty() {
             return Ok(0);
         }
-        let mut raw = lock(&self.0.reading);
+        let mut pending = lock(&self.0.reading);
         loop {
             match lock(&self.0.session).reader().read(output) {
                 Ok(n) => return Ok(n),
@@ -1184,16 +1186,21 @@ impl Read for &TlsStream {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
                 Err(e) => return Err(e),
             }
-            raw.resize(16 * 1024, 0);
-            let n = (&self.0.socket).read(&mut raw)?;
+            let ended = if pending.is_empty() {
+                let mut raw = vec![0u8; 16 * 1024];
+                let n = (&self.0.socket).read(&mut raw)?;
+                pending.extend_from_slice(&raw[..n]);
+                n == 0
+            } else {
+                false
+            };
             let queued = {
                 let mut session = lock(&self.0.session);
-                let mut input = &raw[..n];
-                if n == 0 {
-                    session.read_tls(&mut input)?;
-                }
-                while !input.is_empty() {
-                    session.read_tls(&mut input)?;
+                let mut input = &pending[..];
+                session.read_tls(&mut input)?;
+                let used = pending.len() - input.len();
+                pending.drain(..used);
+                if ended || used > 0 {
                     session.process_new_packets().map_err(|e| tls_io_error(&e))?;
                 }
                 session.wants_write()
@@ -1911,6 +1918,41 @@ CgYIKoZIzj0EAwIDSAAwRQIgRHpNmimULLQ4xHTT6wGvKbOaFqioPqQqevboGGSm
 QIwCIQC9S3eF+OXW2/KL7XGOlj7ien94EQAisQWxZnxf9XVAlg==
 -----END CERTIFICATE-----
 ";
+
+    const SANLESS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgeb4fVZ3Fxrb2NsYm
+Tr0WW7bxzI+pSz52D3ks24vYRwKhRANCAASbH3oqHyTj3QrAT5lsqZ5yGFT9SW0+
+mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn a_tls_stream_carries_more_than_the_session_buffers() {
+        let chain = vec![CertificateDer::from_pem_slice(SANLESS.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(SANLESS_KEY.as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(default_provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (written, all_written) = std::sync::mpsc::channel();
+        let serving = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(server)).unwrap(), tcp);
+            tls.write_all(&[b'a'; 16 * 1024]).unwrap();
+            for _ in 0..200 {
+                tls.write_all(&[b'b'; 100]).unwrap();
+            }
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+            written.send(()).unwrap();
+        });
+        let connector = TlsConnector::new(&TlsSettings { verification: TlsVerification::Skip, ..TlsSettings::default() }).unwrap();
+        let stream = connector.connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), "localhost", Some(Duration::from_secs(10))).unwrap();
+        all_written.recv().unwrap();
+        let mut received = Vec::new();
+        (&stream).read_to_end(&mut received).unwrap();
+        serving.join().unwrap();
+        assert_eq!(received.len(), 16 * 1024 + 200 * 100, "a full record and the small ones after it all arrive, so no read gives the session more than it can hold");
+    }
 
     #[test]
     fn certificate_names_read_as_gos_legacy_check_reads_them() {
