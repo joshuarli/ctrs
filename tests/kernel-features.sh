@@ -21,6 +21,10 @@ nftr() {
 
 # process accounting that supervisors read
 run proc-children test -r "/proc/$$/task/$$/children"
+# the io controller files runc writes for --blkio-weight (iocost) and for
+# device rate limits (throttling)
+run cgroup-io-weight test -f /sys/fs/cgroup/io.weight
+run cgroup-io-max test -f /sys/fs/cgroup/io.max
 # syscalls debuggers, CRIU and libc tests expect of a distribution kernel
 cat >/tmp/sys.py <<'PY'
 import ctypes, os, platform, sys

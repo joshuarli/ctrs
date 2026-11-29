@@ -215,12 +215,21 @@ if want resources; then
   fails oom-score-adj-range "Invalid value 1001, range for oom score adj is [-1000, 1000]" $D run --rm --oom-score-adj 1001 "$I" true
   fails cpu-rt-runtime "kernel does not support CPU real-time scheduler" $D run --rm --cpu-rt-runtime 950000 "$I" true
   fails cpu-rt-period "kernel does not support CPU real-time scheduler" $D run --rm --cpu-rt-period 1000000 "$I" true
-  # The guest kernel has no io.weight or io.max (no BFQ, iocost or
-  # throttling): both engines fail the start on writing them.
-  fails blkio-weight "io.weight" $D run --rm --blkio-weight 300 "$I" true
+  # runc writes a blkio weight to io.weight (iocost), scaled from 10-1000
+  # to 1-10000, when the kernel has no BFQ io.bfq.weight, and only BFQ takes
+  # per-device weights. Device limits go to io.max and slow the device.
+  vda=$($D run --rm "$I" cat /sys/block/vda/dev)
+  eq blkio-weight "default 2930" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/io.weight
   fails blkio-weight-range "Range of blkio weight is from 10 to 1000" $D run --rm --blkio-weight 5 "$I" true
-  fails device-read-bps "io.max" $D run --rm --device-read-bps /dev/vda:1mb "$I" true
-  fails device-write-iops "io.max" $D run --rm --device-write-iops /dev/vda:100 "$I" true
+  eq blkio-weight-device-needs-bfq "default 100" $D run --rm --blkio-weight-device /dev/vda:200 "$I" cat /sys/fs/cgroup/io.weight
+  eq device-read-bps "$vda rbps=1048576 wbps=max riops=max wiops=max" $D run --rm --device-read-bps /dev/vda:1mb "$I" cat /sys/fs/cgroup/io.max
+  eq device-read-bps-slows-reads "slowed" $D run --rm --device /dev/vda:/dev/vda:r --device-read-bps /dev/vda:1mb "$I" \
+    sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
+  eq device-write-iops "$vda rbps=max wbps=max riops=max wiops=100" $D run --rm --device-write-iops /dev/vda:100 "$I" cat /sys/fs/cgroup/io.max
+  eq device-write-iops-slows-writes "slowed" $D run --rm --device-write-iops /dev/vda:100 "$I" \
+    sh -c 's=$(date +%s); dd if=/dev/zero of=/f bs=4k count=300 oflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
+  eq device-limits-unlimited "unlimited" $D run --rm --device /dev/vda:/dev/vda:r "$I" \
+    sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -lt 2 ] && echo unlimited'
   fails device-read-bps-missing "stat /dev/nosuch: no such file or directory" $D run --rm --device-read-bps /dev/nosuch:1mb "$I" true
   weights=
   for s in 2 10 512 1024 4096 262143; do
@@ -267,7 +276,8 @@ if want update; then
   eq update-cpu "2 134217728 33554432 134217728 50000 100000 174 50 2" $D exec cs-upd sh -c "$cg"
   eq update-inspect "2 134217728 33554432 268435456 2048 500000000 50" $D inspect -f '{{.HostConfig.CpusetCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemoryReservation}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuShares}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' cs-upd
   fails update-cpuset-unavailable "Requested CPUs are not available - requested 0-63, available: 0-$((NCPU - 1))" $D update --cpuset-cpus 0-63 cs-upd
-  fails update-blkio-weight "io.weight" $D update --blkio-weight 300 cs-upd
+  $D update --blkio-weight 300 cs-upd >/dev/null
+  eq update-blkio-weight "default 2930 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/io.weight) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
   $D update --cpuset-cpus 3 --memory 64m --memory-swap 128m --memory-reservation 16m cs-upd >/dev/null
   $D restart -t 0 cs-upd >/dev/null
   eq update-kept-across-restart "3 67108864 16777216 67108864" $D exec cs-upd sh -c "echo \$(cat /sys/fs/cgroup/cpuset.cpus /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.low /sys/fs/cgroup/memory.swap.max)"
