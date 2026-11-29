@@ -117,11 +117,11 @@ fn root_lock(root: &Path) -> io::Result<OwnedFd> {
     Ok(OwnedFd::from(file))
 }
 
-/// `~/.local/share/ctrs`: the daemon's state. Always under HOME: `CTRS_SOCKET` may point the
-/// socket anywhere, but it must not move private state into a directory another user can prepare.
+/// The engine's own state, beside its logs: `CTRS_STATE_DIR`, else `~/.local/share/ctrs`.
+/// Never derived from `CTRS_SOCKET`, which may point anywhere, so a socket path cannot
+/// move private state into a directory another user can prepare.
 pub fn state_dir() -> io::Result<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
-    Ok(home.join(".local/share/ctrs"))
+    diag::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))
 }
 
 /// `~/.local/share/ctrs/run/docker.sock`, beside OrbStack's `~/.orbstack/run/docker.sock`.
@@ -338,6 +338,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_engines_state_files_live_in_its_own_state_directory() {
+        let own = crate::diag::state_dir().expect("cargo's [env] sets CTRS_STATE_DIR for tests");
+        assert_eq!(super::state_dir().unwrap(), own);
+        assert_eq!(super::proxy::path().unwrap(), own.join("proxy.json"));
     }
 
     #[test]
