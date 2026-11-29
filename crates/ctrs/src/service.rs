@@ -43,12 +43,40 @@ fn read_pid(path: &std::path::Path) -> Option<(u32, u64)> {
     Some((pid, started))
 }
 
-/// `kill(pid, 0)`: alive (or EPERM, which means alive and not ours — treat as alive).
+/// `kill(pid, 0)`: alive (or EPERM, which means alive and not ours — treat as alive),
+/// unless it is a zombie: a daemon that has exited is stopped whether or not its
+/// parent has reaped it, as a PID 1 that never reaps leaves it.
 fn alive(pid: u32) -> bool {
-    let pid = pid as i32;
     // SAFETY: no target of the signal; only the existence check.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    (rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) && !zombie(pid)
+}
+
+fn zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|stat| stat.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z'))).unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // proc_pidinfo answers ESRCH for a zombie; sysctl does not. libc does
+        // not bind XNU's `struct kinfo_proc` (sys/sysctl.h): 648 bytes, opening
+        // with `struct extern_proc`, whose `char p_stat` is at byte 36.
+        const KINFO_PROC_SIZE: usize = 648;
+        const P_STAT_OFFSET: usize = 36;
+        let mut buf = [0u64; KINFO_PROC_SIZE / 8];
+        let mut len = KINFO_PROC_SIZE;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as libc::c_int];
+        // SAFETY: mib names four levels; buf is a writable buffer of `len` bytes.
+        let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        let p_stat = buf[P_STAT_OFFSET / 8].to_ne_bytes()[P_STAT_OFFSET % 8];
+        rc == 0 && len == KINFO_PROC_SIZE && u32::from(p_stat) == libc::SZOMB
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// This process's start time in unix seconds, from the OS. Used only to
@@ -301,5 +329,13 @@ mod tests {
         assert_eq!(pidfile(std::path::Path::new("/tmp/a.sock")), std::path::Path::new("/tmp/a.sock.pid"));
         assert_eq!(pidfile(std::path::Path::new("/tmp/a.sock")), pidfile(std::path::Path::new("/tmp/a.sock")));
         assert_ne!(pidfile(std::path::Path::new("/tmp/a.sock")), pidfile(std::path::Path::new("/tmp/b.sock")));
+    }
+
+    #[test]
+    fn an_exited_daemon_nobody_reaped_is_gone() {
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let gone = super::wait_gone(child.id(), 5);
+        child.wait().unwrap();
+        assert!(gone, "a zombie counted as alive");
     }
 }
