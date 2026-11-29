@@ -622,18 +622,6 @@ pub fn imported_json(meta: &Value, name: &str) -> String {
     out
 }
 
-/// The Docker endpoint's host an imported context names, when it names
-/// one as a string.
-pub fn imported_host(meta: &Value) -> Option<String> {
-    let Value::Map(entries) = meta else { return None };
-    let Some(Value::Map(endpoints)) = field(entries, "Endpoints") else { return None };
-    let Some(Value::Map(docker)) = endpoints.iter().find(|(k, _)| k == DOCKER_ENDPOINT).map(|(_, v)| v) else { return None };
-    match field(docker, "Host") {
-        Some(Value::Str(host)) => Some(host.clone()),
-        _ => None,
-    }
-}
-
 fn u16_at(b: &[u8], at: usize) -> usize {
     usize::from(u16::from_le_bytes([b[at], b[at + 1]]))
 }
@@ -750,6 +738,5 @@ mod tests {
         assert_eq!(validate_name("-bad").unwrap_err(), "context name \"-bad\" is invalid, names are validated against regexp \"^[a-zA-Z0-9][a-zA-Z0-9_.+-]+$\"");
         let meta = parse_import_meta(br#"{"name":"orig","Metadata":"text","Endpoints":{"docker":{"Host":"unix:///i.sock","x":[1.0]}},"Extra":1}"#).unwrap();
         assert_eq!(imported_json(&meta, "c7i"), r#"{"Name":"c7i","Metadata":"text","Endpoints":{"docker":{"Host":"unix:///i.sock","x":[1]}}}"#);
-        assert_eq!(imported_host(&meta).as_deref(), Some("unix:///i.sock"));
     }
 }

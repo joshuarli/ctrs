@@ -228,6 +228,32 @@ impl Endpoint {
     }
 }
 
+/// `Endpoint.ClientOpts` as `context create` and `update` run it to check
+/// a Docker endpoint before writing it: an `ssh://` host's URL, and for a
+/// host that is not a socket its TLS material, `files` being the TLS files
+/// by name (`ca.pem`, `cert.pem`, `key.pem`).
+///
+/// # Errors
+///
+/// Docker's text for a URL or TLS material its client would refuse.
+pub fn check_options(host: &str, skip_verify: bool, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    if host.is_empty() {
+        return Ok(());
+    }
+    gourl::Url::parse(host)?;
+    let proto = host.split_once("://").map_or("", |(proto, _)| proto);
+    if proto == "ssh" {
+        return super::ssh::Command::ssh(&super::ssh::parse(host)?).map(|_| ());
+    }
+    if matches!(proto, "unix" | "npipe" | "fd") {
+        return Ok(());
+    }
+    let file = |name: &str| files.iter().find(|(n, _)| n == name).map(|(_, data)| data.clone());
+    let data = TlsData { ca: file("ca.pem"), cert: file("cert.pem"), key: file("key.pem") };
+    let any = data.ca.is_some() || data.cert.is_some() || data.key.is_some();
+    TlsMaterial { data: any.then_some(data), skip_verify }.connector().map(|_| ())
+}
+
 /// `os.ReadFile`'s `*PathError` text.
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| {

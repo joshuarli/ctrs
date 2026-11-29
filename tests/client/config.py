@@ -412,19 +412,6 @@ def kept_unknown_keys(d: dict, o: dict) -> list[str]:
     return problems
 
 
-def refused_endpoint(d: dict, o: dict) -> list[str]:
-    """ctrs client refuses to write a context whose endpoint is not a Unix
-    socket and leaves the store as it was; the Docker CLI writes it."""
-    problems = []
-    if o["exit"] != 1 or "endpoints are not supported, only unix:// sockets" not in o["stderr"]:
-        problems.append(f"ctrs client should refuse: exit {o['exit']} {o['stderr']!r}")
-    if d["exit"] != 0:
-        problems.append(f"the Docker CLI should succeed: exit {d['exit']} {d['stderr']!r}")
-    if o["contexts"] != o["contexts before"]:
-        problems.append("ctrs client changed the context store")
-    return problems
-
-
 def nothing_left(d: dict, o: dict) -> list[str]:
     """A failed command leaves nothing in ctrs client's store or working
     directory; the Docker CLI's leaves what it wrote before the failure.
@@ -492,8 +479,16 @@ def context_cases() -> list[Case]:
     add("context create from host flag", "-H", "unix:///tmp/c7-flag.sock", "context", "create", "c7b")
     add("context create from current context", "context", "create", "c7b", config={"currentContext": "c4ctx"})
     add("context create tls", *tls)
-    add("context create tcp", "context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
-    add("context create from tcp", "context", "create", "c7b", "--from", "c7tcp", setup=[["context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375"]], intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+    add("context create tcp", "context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375")
+    add("context create from tcp", "context", "create", "c7b", "--from", "c7tcp", setup=[["context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375"]])
+    add("context create tcp tls", "context", "create", "c13tls", "--docker", "host=tcp://192.0.2.1:2376,ca={fixtures}/c7-ca.pem,cert={fixtures}/c7-cert.pem,key={fixtures}/c7-key.pem")
+    add("context create tcp skip verify", "context", "create", "c13skip", "--docker", "host=tcp://192.0.2.1:2376,skip-tls-verify=true")
+    add("context create tcp ca that is no certificate", "context", "create", "c13bad", "--docker", "host=tcp://192.0.2.1:2376,ca={fixtures}/c7-key.pem")
+    add("context create tcp key as the certificate", "context", "create", "c13bad", "--docker", "host=tcp://192.0.2.1:2376,cert={fixtures}/c7-key.pem,key={fixtures}/c7-key.pem")
+    add("context create unix ca that is no certificate", "context", "create", "c13unix", "--docker", "host=unix:///tmp/c13.sock,ca={fixtures}/c7-key.pem")
+    add("context create ssh", "context", "create", "c13ssh", "--docker", "host=ssh://c13@192.0.2.1:2222/var/run/docker.sock")
+    add("context create ssh password", "context", "create", "c13ssh", "--docker", "host=ssh://c13:secret@192.0.2.1")
+    add("context create ssh bad port", "context", "create", "c13ssh", "--docker", "host=ssh://192.0.2.1:abc")
 
     add("context export", "context", "export", "c4ctx")
     add("context export stdout", "context", "export", "c4ctx", "-")
@@ -531,7 +526,7 @@ def context_cases() -> list[Case]:
     add("context import truncated", "context", "import", "c7i", "{archives}/truncated.tar")
     for bad in ("badpath", "dotdot", "shallow"):
         add(f"context import {bad}", "context", "import", "c7i", f"{{archives}}/{bad}.tar", intentional="a failed import leaves no half-imported context", check=nothing_left)
-    add("context import tcp", "context", "import", "c7i", "{archives}/tcp.tar", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+    add("context import tcp", "context", "import", "c7i", "{archives}/tcp.tar")
 
     add("context rm", "context", "rm", "c4ctx")
     add("context remove alias", "context", "remove", "c4ctx")
@@ -553,7 +548,9 @@ def context_cases() -> list[Case]:
     add("context update reserved", "context", "update", "default", "--description", "x")
     add("context update unknown key", "context", "update", "c4ctx", "--docker", "bogus=1")
     add("context update no argument", "context", "update")
-    add("context update tcp", "context", "update", "c4ctx", "--docker", "host=tcp://192.0.2.1:2375", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+    add("context update tcp", "context", "update", "c4ctx", "--docker", "host=tcp://192.0.2.1:2375")
+    add("context update tcp tls", "context", "update", "c4ctx", "--docker", "host=tcp://192.0.2.1:2376,ca={fixtures}/c7-ca.pem,cert={fixtures}/c7-cert.pem,key={fixtures}/c7-key.pem")
+    add("context update ssh password", "context", "update", "c4ctx", "--docker", "host=ssh://c13:secret@192.0.2.1")
     add("context inspect tls", "context", "inspect", "c7tls", setup=[tls])
     add("context inspect normalized", "context", "inspect", "c7i", setup=[["context", "import", "c7i", "{archives}/ok.tar"]])
 

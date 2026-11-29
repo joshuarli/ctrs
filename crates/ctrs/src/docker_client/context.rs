@@ -101,15 +101,6 @@ fn tls_data(cli: &Cli, name: &str) -> Result<Vec<TlsEndpoint>, String> {
     Store::new(&cli.config_dir).tls_data(name)
 }
 
-/// The refusal for a Docker endpoint `ctrs client` cannot use.
-fn refuse_endpoint(cli: &Cli, host: &str) -> Result<(), Failure> {
-    if host.is_empty() || host.starts_with("unix://") {
-        return Ok(());
-    }
-    let scheme = host.split_once("://").map_or("tcp", |(scheme, _)| scheme);
-    Err(Failure::general(format!("{}: {scheme}:// endpoints are not supported, only unix:// sockets ({host}); the context is not written", cli.program)))
-}
-
 /// pflag's `stringToString` value: one `key=value`, or a CSV record of
 /// them.
 fn string_to_string(value: &str) -> Result<Vec<(String, String)>, String> {
@@ -172,6 +163,7 @@ fn docker_endpoint(cli: &Cli, config: &[(String, String)]) -> Result<(DockerEndp
         Some(v) => parse_bool(v).ok_or_else(|| format!("skip-tls-verify: parsing {}: invalid syntax", opts::go_quote(v)))?,
     };
     let host = get("host").unwrap_or("").to_owned();
+    endpoint::check_options(&host, skip_tls_verify, &files).map_err(|e| format!("invalid docker endpoint options: {e}"))?;
     if !host.is_empty() && host.split_once("://").is_none_or(|(_, addr)| addr.is_empty()) {
         return Err(format!("unable to apply docker endpoint options: unable to parse docker host `{host}`"));
     }
@@ -200,9 +192,6 @@ fn check_new_name(cli: &Cli, name: &str) -> Result<(), Failure> {
 /// `store.Import` after the archive was read: the metadata under the new
 /// name, then its TLS files.
 fn import_into(cli: &Cli, name: &str, imported: &context_store::Imported) -> Result<(), Failure> {
-    if let Some(host) = context_store::imported_host(&imported.meta) {
-        refuse_endpoint(cli, &host)?;
-    }
     let store = Store::new(&cli.config_dir);
     store.write(name, &context_store::imported_json(&imported.meta, name)).map_err(Failure::general)?;
     store.reset_tls(name, &imported.tls).map_err(Failure::general)
@@ -232,7 +221,6 @@ pub fn create(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     } else {
         let config = docker.unwrap_or_default();
         let (docker, files) = docker_endpoint(cli, &config).map_err(|e| Failure::general(format!("unable to create docker endpoint config: {e}")))?;
-        refuse_endpoint(cli, &docker.host)?;
         let meta = Metadata { name: name.clone(), context: Some(DockerContext { description, additional: Vec::new() }), endpoints: vec![(DOCKER_ENDPOINT.to_owned(), Endpoint::Docker(Some(docker)))] };
         let store = Store::new(&cli.config_dir);
         store.write(&name, &meta.to_json()).map_err(Failure::general)?;
@@ -345,9 +333,6 @@ pub fn update(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         let (docker, tls) = docker_endpoint(cli, &config).map_err(|e| Failure::general(format!("unable to create docker endpoint config: {e}")))?;
         meta.set_docker(docker);
         files = Some(tls.unwrap_or_default());
-    }
-    if let Ok(docker) = meta.docker() {
-        refuse_endpoint(cli, &docker.host)?;
     }
     store.write(&name, &meta.to_json()).map_err(Failure::general)?;
     if let Some(files) = files {
