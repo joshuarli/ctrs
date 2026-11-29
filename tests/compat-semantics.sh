@@ -1784,7 +1784,39 @@ if want events; then
   $D create --label compat.ev=1 --name cs-ev-pc "$I" true >/dev/null
   $D container prune -f --filter label=compat.ev=1 >/dev/null
   eq events-prune "network [create] cs-ev-pruned type=bridge|network [destroy] cs-ev-pruned type=bridge|network [prune]  reclaimed|container [create] cs-ev-pc|container [destroy] cs-ev-pc|container [prune]  reclaimed" trace_end cs-ev-
+  # A container mounts its volumes before its networks connect and
+  # unmounts them after they let it go; binds and tmpfs have no events.
+  # Docker mounts several volumes in no set order, so each case has one.
+  $D volume rm -f cs-ev-vol >/dev/null 2>&1
+  $D volume create cs-ev-vol >/dev/null
+  named cs-ev-vrm
+  trace_begin
+  $D run --rm --name cs-ev-vrm -v cs-ev-vol:/data:ro -v "$TMPDIR:/bind:ro" --tmpfs /t "$I" true
+  bridge='network [connect] bridge container=cs-ev-vrm type=bridge'
+  eq events-volume-run-rm "container [create] cs-ev-vrm|container [attach] cs-ev-vrm|volume [mount] cs-ev-vol container=cs-ev-vrm destination=/data driver=local propagation= read/write=false|$bridge|container [start] cs-ev-vrm|network [disconnect] bridge container=cs-ev-vrm type=bridge|volume [unmount] cs-ev-vol container=cs-ev-vrm driver=local|container [die] cs-ev-vrm exitCode=0 execDuration|container [destroy] cs-ev-vrm" trace_end cs-ev-vrm
+  named cs-ev-vanon
+  trace_begin
+  $D run --rm --name cs-ev-vanon -v /anon "$I" true
+  eq events-volume-anonymous-rm "volume [create] <anonymous> driver=local|container [create] cs-ev-vanon|container [attach] cs-ev-vanon|volume [mount] <anonymous> container=cs-ev-vanon destination=/anon driver=local propagation= read/write=true|network [connect] bridge container=cs-ev-vanon type=bridge|container [start] cs-ev-vanon|network [disconnect] bridge container=cs-ev-vanon type=bridge|volume [unmount] <anonymous> container=cs-ev-vanon driver=local|container [die] cs-ev-vanon exitCode=0 execDuration|volume [destroy] <anonymous> driver=local|container [destroy] cs-ev-vanon" trace_end cs-ev-vanon
+  named cs-ev-vlife
+  trace_begin
+  $D run -d --name cs-ev-vlife -v cs-ev-vol:/data "$I" sleep 300 >/dev/null
+  $D kill cs-ev-vlife >/dev/null
+  $D start cs-ev-vlife >/dev/null
+  $D rm -f cs-ev-vlife >/dev/null
+  mount='volume [mount] cs-ev-vol container=cs-ev-vlife destination=/data driver=local propagation= read/write=true'
+  unmount='volume [unmount] cs-ev-vol container=cs-ev-vlife driver=local'
+  conn='network [connect] bridge container=cs-ev-vlife type=bridge'
+  disc='network [disconnect] bridge container=cs-ev-vlife type=bridge'
+  died='container [die] cs-ev-vlife exitCode=137 execDuration'
+  eq events-volume-lifecycle "container [create] cs-ev-vlife|$mount|$conn|container [start] cs-ev-vlife|container [kill] cs-ev-vlife signal=9|$disc|$unmount|$died|$mount|$conn|container [start] cs-ev-vlife|container [kill] cs-ev-vlife signal=9|$disc|$unmount|$died|container [destroy] cs-ev-vlife" trace_end cs-ev-vlife
+  named cs-ev-vfail
+  trace_begin
+  $D run --name cs-ev-vfail -v cs-ev-vol:/data "$I" /nope >/dev/null 2>&1
+  $D rm cs-ev-vfail >/dev/null
+  eq events-volume-failed-start "container [create] cs-ev-vfail|container [attach] cs-ev-vfail|volume [mount] cs-ev-vol container=cs-ev-vfail destination=/data driver=local propagation= read/write=true|network [disconnect] bridge container=cs-ev-vfail type=bridge|volume [unmount] cs-ev-vol container=cs-ev-vfail driver=local|container [destroy] cs-ev-vfail" trace_end cs-ev-vfail
   cleanup
+  $D volume rm -f cs-ev-vol >/dev/null 2>&1
   for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 

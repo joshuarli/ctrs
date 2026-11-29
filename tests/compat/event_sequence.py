@@ -1,14 +1,17 @@
 """Prints the events on stdin (`docker events --format '{{json .}}'`) that
-concern containers or networks named PREFIX..., one per line:
-`TYPE [ACTION] NAME ATTRIBUTES`. A network event names its container by
-the container's last name. Prune events, which name nothing, are kept
-with their attributes' names alone, since what a prune reclaims is the
-engine's own measure. The ACTIONs given after PREFIX are left out.
+concern containers, networks or volumes named PREFIX..., one per line:
+`TYPE [ACTION] NAME ATTRIBUTES`. A network or volume event names its
+container by the container's last name, and an anonymous volume a
+PREFIX container mounts is `<anonymous>`. Prune events, which name
+nothing, are kept with their attributes' names alone, since what a prune
+reclaims is the engine's own measure. The ACTIONs given after PREFIX are
+left out.
 
     event_sequence.py PREFIX [ACTION...]
 """
 
 import json
+import re
 import sys
 
 CONTAINER_ATTRIBUTES = ("exitCode", "signal", "oldName")
@@ -20,9 +23,19 @@ def main(prefix: str, skipped: set[str]) -> None:
     for e in events:
         if e["Type"] == "container":
             names[e["Actor"]["ID"]] = e["Actor"]["Attributes"].get("name", "")
+    anonymous = {e["Actor"]["ID"] for e in events if e["Type"] == "volume" and re.fullmatch("[0-9a-f]{64}", e["Actor"]["ID"]) and names.get(e["Actor"]["Attributes"].get("container", ""), "").startswith(prefix)}
     for e in events:
         kind, action, attrs = e["Type"], e["Action"], e["Actor"]["Attributes"]
-        if action in skipped or kind not in ("container", "network"):
+        if action in skipped or kind not in ("container", "network", "volume"):
+            continue
+        if kind == "volume":
+            volume = "<anonymous>" if e["Actor"]["ID"] in anonymous else e["Actor"]["ID"]
+            container = names.get(attrs.get("container", ""), "")
+            if not (volume.startswith(prefix) or container.startswith(prefix) or volume == "<anonymous>"):
+                continue
+            shown = [f"container={container}"] if container else []
+            shown += [f"{k}={attrs[k]}" for k in sorted(attrs) if k != "container"]
+            print(" ".join([kind, f"[{action}]", volume, *shown]))
             continue
         name = attrs.get("name", "")
         shown: list[str] = []

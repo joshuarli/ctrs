@@ -556,6 +556,32 @@ type Output = Receiver<(Stream, Vec<u8>)>;
 /// A container on a network: (id, name, ip, IPv6 ip).
 pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>);
 
+/// A volume a container mounts, as its `volume mount` event names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeMount {
+    name: String,
+    destination: String,
+    driver: String,
+    propagation: String,
+    rw: bool,
+}
+
+/// The volumes, named and anonymous, among a container's mounts, in the
+/// order of its `Mounts`; binds and tmpfs mounts have no volume events.
+fn volume_mounts(mount_info: &[serde_json::Value]) -> Vec<VolumeMount> {
+    mount_info
+        .iter()
+        .filter(|m| m["Type"] == "volume")
+        .map(|m| VolumeMount {
+            name: m["Name"].as_str().unwrap_or_default().to_owned(),
+            destination: m["Destination"].as_str().unwrap_or_default().to_owned(),
+            driver: m["Driver"].as_str().unwrap_or("local").to_owned(),
+            propagation: m["Propagation"].as_str().unwrap_or_default().to_owned(),
+            rw: m["RW"].as_bool().unwrap_or(true),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtraNetwork {
     pub name: String,
@@ -864,6 +890,29 @@ impl PendingEvent {
             attributes.insert((*k).to_owned(), v.clone().into());
         }
         PendingEvent::new("container", action, id, attributes, Some((id, image)))
+    }
+
+    /// A volume's `mount` or `unmount` by a container, as Docker sends
+    /// them around its start and its exit: the mount names where and how.
+    fn volume_use(action: &str, mount: &VolumeMount, container: &str) -> PendingEvent {
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("container".into(), container.into());
+        if action == "mount" {
+            attributes.insert("destination".into(), mount.destination.clone().into());
+        }
+        attributes.insert("driver".into(), mount.driver.clone().into());
+        if action == "mount" {
+            attributes.insert("propagation".into(), mount.propagation.clone().into());
+            attributes.insert("read/write".into(), mount.rw.to_string().into());
+        }
+        PendingEvent::new("volume", action, &mount.name, attributes, None)
+    }
+
+    /// A volume's `destroy`.
+    fn volume_destroy(name: &str) -> PendingEvent {
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("driver".into(), "local".into());
+        PendingEvent::new("volume", "destroy", name, attributes, None)
     }
 
     /// A network's event; `connect` and `disconnect` name the container.
@@ -1520,7 +1569,7 @@ impl Engine {
                 let mut closed_ports = None;
                 let actor = st.containers.get(id).map(|c| {
                     let ran = c.started.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-                    (c.spec.image.clone(), container_attrs(c), self.joined_networks(&c.spec), ran)
+                    (c.spec.image.clone(), container_attrs(c), self.joined_networks(&c.spec), ran, volume_mounts(&c.spec.mount_info))
                 });
                 // Docker stops a container's healthcheck when it exits.
                 if let Some(h) = st.health.get_mut(id) {
@@ -1587,9 +1636,14 @@ impl Engine {
                     note_removed(&mut st, id, code);
                 }
                 drop(st);
-                if let Some((image, attrs, nets, ran)) = actor {
+                // `--rm` takes the container's anonymous volumes with it,
+                // before the container's own destroy, as Docker's order is.
+                let destroyed: Vec<String> = anon.into_iter().filter(|v| self.forget_volume(v)).collect();
+                if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
+                    events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
+                    events.extend(destroyed.iter().map(|v| PendingEvent::volume_destroy(v)));
                     if remove {
                         events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
                     }
@@ -1599,10 +1653,6 @@ impl Engine {
                 drop(closed_ports);
                 if let Some(log) = removed_log {
                     lock_log(&log).remove();
-                }
-                // `--rm` takes the container's anonymous volumes with it.
-                for v in anon {
-                    self.delete_volume_data(&v);
                 }
                 self.changed.notify_all();
                 if persist {
@@ -2476,7 +2526,8 @@ impl Engine {
         if !spec.auto_remove {
             self.save();
         }
-        let mut announced: Vec<PendingEvent> = self.joined_networks(&spec).iter().map(|n| PendingEvent::network("connect", n, Some(&id))).collect();
+        let mut announced: Vec<PendingEvent> = volume_mounts(&spec.mount_info).iter().map(|m| PendingEvent::volume_use("mount", m, &id)).collect();
+        announced.extend(self.joined_networks(&spec).iter().map(|n| PendingEvent::network("connect", n, Some(&id))));
         let (image, attrs) = self.lock().containers.get(&id).map_or(actor, |c| (c.spec.image.clone(), container_attrs(c)));
         announced.push(PendingEvent::container("start", &id, &image, attrs, &[]));
         starting.announce(announced);
@@ -2665,14 +2716,21 @@ impl Engine {
         }
         drop(st);
         self.changed.notify_all();
-        let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
+        // Docker mounts a container's volumes before its start fails, and
+        // unmounts them after its networks let it go.
+        let mounts = volume_mounts(&spec.mount_info);
+        let mut events: Vec<PendingEvent> = mounts.iter().map(|m| PendingEvent::volume_use("mount", m, id)).collect();
+        events.extend(nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))));
+        events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
         if let Some(c) = removed {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
             }
             lock_log(&c.log).remove();
             for v in c.spec.anon_volumes {
-                self.delete_volume_data(&v);
+                if self.forget_volume(&v) {
+                    events.push(PendingEvent::volume_destroy(&v));
+                }
             }
             if let Some((image, attrs)) = actor {
                 events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
@@ -3357,6 +3415,12 @@ impl Engine {
                 st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
+        if with_volumes {
+            let anon = self.lock().containers.get(&id).map(|c| c.spec.anon_volumes.clone()).unwrap_or_default();
+            for v in anon {
+                self.delete_volume_data(&v);
+            }
+        }
         self.emit_container("destroy", &id, &[]);
         let mut st = self.lock();
         let removed = st.containers.remove(&id);
@@ -3365,7 +3429,6 @@ impl Engine {
         st.execs.retain(|_, e| e.container_id != id);
         drop(st);
         self.changed.notify_all();
-        let anon = removed.as_ref().map(|c| c.spec.anon_volumes.clone()).unwrap_or_default();
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
         }
@@ -3374,11 +3437,6 @@ impl Engine {
         }
         // Its writable layer is still on the guest's disk.
         self.vm()?.remove(&id)?;
-        if with_volumes {
-            for v in anon {
-                self.delete_volume_data(&v);
-            }
-        }
         Ok(())
     }
 
@@ -3438,14 +3496,22 @@ impl Engine {
         Ok(())
     }
 
-    /// Forgets a volume and deletes its data in the guest.
+    /// Forgets a volume and deletes its data in the guest, with its
+    /// `destroy` event.
     fn delete_volume_data(&self, name: &str) {
-        if self.lock_volumes().forget(name) {
-            if let Ok(vm) = self.vm() {
-                let _ = vm.remove_volume(name);
-            }
+        if self.forget_volume(name) {
             self.emit_volume("destroy", name);
         }
+    }
+
+    /// Forgets a volume and deletes its data in the guest; false if there
+    /// was no such volume.
+    fn forget_volume(&self, name: &str) -> bool {
+        let known = self.lock_volumes().forget(name);
+        if known && let Ok(vm) = self.vm() {
+            let _ = vm.remove_volume(name);
+        }
+        known
     }
 
     /// `docker exec` step one: record what to run.
@@ -4164,6 +4230,28 @@ mod net_opts_tests {
         }))
         .unwrap();
         assert!(super::net_opts(&old, None, "").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod volume_event_tests {
+    use super::{PendingEvent, volume_mounts};
+    use serde_json::json;
+
+    #[test]
+    fn a_container_mounts_its_volumes_alone_and_says_how() {
+        let info = [
+            json!({"Type": "bind", "Source": "/x", "Destination": "/bind", "RW": true}),
+            json!({"Type": "volume", "Name": "data", "Destination": "/data", "Driver": "local", "RW": false, "Propagation": ""}),
+            json!({"Type": "tmpfs", "Destination": "/t"}),
+        ];
+        let mounts = volume_mounts(&info);
+        assert_eq!(mounts.len(), 1, "binds and tmpfs mounts have no volume events");
+        let mount = PendingEvent::volume_use("mount", &mounts[0], "c1");
+        assert_eq!((mount.typ, mount.action.as_str(), mount.actor.as_str()), ("volume", "mount", "data"));
+        assert_eq!(json!(mount.attributes), json!({"container": "c1", "destination": "/data", "driver": "local", "propagation": "", "read/write": "false"}));
+        let unmount = PendingEvent::volume_use("unmount", &mounts[0], "c1");
+        assert_eq!(json!(unmount.attributes), json!({"container": "c1", "driver": "local"}));
     }
 }
 
