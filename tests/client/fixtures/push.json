@@ -1,0 +1,7 @@
+{"status": "The push refers to repository [localhost:5000/pg]"}
+{"status": "Preparing", "progressDetail": {}, "id": "a1b2c3d4e5f6"}
+{"status": "Pushing", "progressDetail": {"current": 512, "total": 4096}, "id": "a1b2c3d4e5f6"}
+{"status": "Pushed", "progressDetail": {}, "id": "a1b2c3d4e5f6"}
+{"status": "16: digest: sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f size: 528"}
+{"progressDetail": {}, "aux": {"Tag": "16", "Digest": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f", "Size": 528}}
+{"aux": {"manifestPushedInsteadOfIndex": true, "originalIndex": {"mediaType": "application/vnd.oci.image.index.v1+json", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "size": 1}, "selectedManifest": {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "size": 2}}}

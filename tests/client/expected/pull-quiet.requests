@@ -1,0 +1,1 @@
+POST /v1.47/images/create?fromImage=docker.io%2Flibrary%2Fnginx&tag=latest

@@ -1,0 +1,7 @@
+{"status": "Pulling from library/nginx", "id": "1.27"}
+{"status": "Pulling fs layer", "progressDetail": {}, "id": "a1b2c3d4e5f6"}
+{"status": "Downloading", "progressDetail": {"current": 1024, "total": 4096}, "progress": "[=>  ]", "id": "a1b2c3d4e5f6"}
+{"status": "Download complete", "progressDetail": {}, "id": "a1b2c3d4e5f6"}
+{"status": "Pull complete", "progressDetail": {}, "id": "a1b2c3d4e5f6"}
+{"status": "Digest: sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"}
+{"status": "Status: Downloaded newer image for nginx:1.27"}

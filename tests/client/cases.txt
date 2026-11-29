@@ -30,3 +30,46 @@ inspect-missing	inspect missing
 inspect-several	inspect -f '{{.Id}}' web nginx:1.27 missing
 container-inspect	container inspect -s web
 image-inspect	image inspect -f '{{.Os}}/{{.Architecture}} {{.RepoTags}} {{.Comment}} {{.Author}}x' nginx:1.27
+network-ls	network ls
+network-ls-json	network ls --format json
+network-ls-quiet	network ls -q --no-trunc
+network-ls-format	network ls --format '{{.Name}}|{{.Driver}}|{{.Labels}}|{{.CreatedAt}}|{{.Label "c4.net"}}|{{.IPv4}}'
+network-inspect	network inspect c4net
+network-inspect-format	network inspect -f '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}' c4net missing
+network-create	network create --subnet 10.252.1.0/24 --label a=b c4net
+network-rm	network rm c4net missing
+network-prune	network prune -f
+volume-ls	volume ls
+volume-ls-json	volume ls --format json
+volume-ls-format	volume ls --format '{{.Name}}|{{.Links}}|{{.Size}}|{{.Labels}}|{{.Mountpoint}}'
+volume-inspect	volume inspect c4vol
+volume-create	volume create --label a=b c4vol
+volume-rm	volume rm c4vol missing
+volume-prune	volume prune -a -f
+history	history nginx:1.27
+history-no-human	history -H=false --no-trunc nginx:1.27
+history-json	history --format json nginx:1.27
+rmi	rmi nginx:1.27 missing
+rmi-force	rmi -f missing
+tag	tag nginx:1.27 c4/new:1
+image-prune	image prune -a -f
+pull	pull nginx:1.27
+pull-quiet	pull -q nginx
+push	push localhost:5000/pg:16
+push-quiet	push -q localhost:5000/pg:16
+push-error	push localhost:5000/denied:1
+top	top web
+port	port web
+port-private	port web 80/tcp
+diff	diff web
+pause	pause web missing
+update	update --memory 64m --restart always web
+rename	rename web web2
+commit	commit -m c4 -c 'ENV A=1' web c4/com:1
+system-df	system df
+system-df-verbose	system df -v
+system-df-json	system df --format json
+system-prune	system prune -f --volumes
+events	events --since 1700000000 --until 1700000100
+events-json	events --since 1700000000 --until 1700000100 --format json
+events-format	events --since 1700000000 --until 1700000100 --filter type=container --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}} {{.Scope}} {{.Time}}'

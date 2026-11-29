@@ -1,0 +1,4 @@
+GET /v1.47/networks/c4net
+DELETE /v1.47/networks/c4net
+GET /v1.47/networks/missing
+DELETE /v1.47/networks/missing

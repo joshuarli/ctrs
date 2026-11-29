@@ -1,0 +1,1 @@
+POST /v1.47/volumes/prune?filters=%7B%22all%22%3A%7B%22true%22%3Atrue%7D%7D

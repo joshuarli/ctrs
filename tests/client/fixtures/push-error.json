@@ -1,0 +1,2 @@
+{"status": "The push refers to repository [localhost:5000/pg]"}
+{"errorDetail": {"message": "unauthorized: authentication required"}, "error": "unauthorized: authentication required"}

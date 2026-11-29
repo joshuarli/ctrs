@@ -1,0 +1,2 @@
+DELETE /v1.47/images/nginx:1.27
+DELETE /v1.47/images/missing
