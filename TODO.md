@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 108
+Next: 111
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -9,15 +9,6 @@ Next: 108
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
-
-### CTRS-66 · P2 · Installs must ship the ctrs-client link beside ctrs
-
-- **Area:** ctrs · packaging
-- **Where:** xtask host; install docs and scripts
-- **Problem:** Plugins re-enter through DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND, which needs an executable named ctrs-client that is ctrs; cargo xtask host and installs do not create it, so plugin commands under ctrs client fail with instructions.
-- **Recommendation:** Create the link in xtask host and every install path (C5), with a clean-install check.
-- **Fix with:** root-cause
-- **Effort:** S
 
 ### CTRS-103 · P2 · Attached docker run --rm keeps only its newest 1 MiB of logs
 
@@ -235,15 +226,6 @@ Next: 108
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-95 · P3 · ctrs client run/create pulls ignore credential helpers
-
-- **Area:** ctrs client · auth
-- **Where:** crates/ctrs/src/docker_client/commands/run.rs
-- **Problem:** Pulls made by run and create send only inline auths; C4 has the helper path for pull and push.
-- **Recommendation:** Use C4 credential resolution in run/create pulls.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-96 · P3 · ctrs client refused or missing: manifest, context create/export/import/rm/update, Hub web login, container prune, search
 
 - **Area:** ctrs client
@@ -296,6 +278,15 @@ Next: 108
 - **Problem:** Docker fails exec -d of a missing program (CLI exits 1) and fails -w /nope with 127 and a chdir error; ctrs succeeds and creates the directory (D12).
 - **Recommendation:** Match both against the reference.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-108 · P3 · ctrs-client link missing from xtask linux output and install paths
+
+- **Area:** ctrs · packaging
+- **Where:** xtask linux; install docs
+- **Problem:** C6 made cargo xtask host create target/release/ctrs-client -> ctrs; xtask linux output and installers do not, so plugin commands fail there (rest of CTRS-66).
+- **Recommendation:** Create the link in every build and install path (C5).
+- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
@@ -522,4 +513,22 @@ Next: 108
 - **Recommendation:** Match Docker validation timing and rules; gzip rotated files.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-109 · P4 · ctrs client error wording: undecodable config auth silent, JSON syntax errors, unpadded path-stat header
+
+- **Area:** ctrs client
+- **Where:** crates/ctrs/src/docker_client/
+- **Problem:** Docker warns on an undecodable config.json auth (ctrs treats it as none); Go JSON syntax errors print as serde text; an unpadded path-stat header gets the wrong unexpected EOF text and trailing bytes are not ignored (C6).
+- **Recommendation:** Match each against Docker CLI 29.10.0.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-110 · P4 · Client harness scratch: plugins.py needs a short socket root; run.py hardcodes /tmp
+
+- **Area:** tests · client
+- **Where:** tests/client/plugins.py, tests/client/run.py
+- **Problem:** Socket paths under a worktree .work exceed 104 bytes; run.py writes scratch to /tmp instead of the checkout .work.
+- **Recommendation:** Use a short per-run socket dir and TMPDIR-respecting scratch.
+- **Fix with:** root-cause
+- **Effort:** S
 
