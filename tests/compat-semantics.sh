@@ -7,7 +7,7 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images.
+# images limits devices init volumes logs import build networks.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -563,6 +563,308 @@ if want images; then
   $D image prune -a -f --filter label=compat.mark=1 >/dev/null
   eq image-prune-label "compat-img:plain " kept
   $D rmi compat-img:plain >/dev/null 2>&1
+fi
+
+if want limits; then
+  section "ulimits"
+  limits="sed 1d /proc/self/limits | cut -c27-67 | tr -s ' '"
+  eq ulimit-every-type "100 200 |9999 99999 |unlimited unlimited |1048576 2097152 |unlimited unlimited |123456 123456 |50 60 |1234 2345 |unlimited unlimited |unlimited unlimited |88 88 |77 77 |1000 1000 |5 6 |10 10 |5000 5000 " $D run --rm --ulimit cpu=100:200 --ulimit fsize=9999:99999 --ulimit data=-1 --ulimit stack=1048576:2097152 --ulimit core=-1 --ulimit rss=123456 --ulimit nproc=50:60 --ulimit nofile=1234:2345 --ulimit memlock=-1:-1 --ulimit locks=88 --ulimit sigpending=77 --ulimit msgqueue=1000 --ulimit nice=5:6 --ulimit rtprio=10 --ulimit rttime=5000 "$I" sh -c "$limits"
+  eq ulimit-fsize-enforced "153|4096" $D run --rm --ulimit fsize=4096 "$I" sh -c 'exec 2>/dev/null; head -c 8192 /dev/zero > /tmp/f; echo $?; wc -c < /tmp/f'
+  host_limits=$(host_cat limits | sed 1d | grep -v 'Max open files')
+  eq ulimit-defaults-inherited "$(printf '%s' "$host_limits" | tr '\n' '|')" $D run --rm "$I" sh -c "sed 1d /proc/self/limits | grep -v 'Max open files'"
+  named cs-ulimit
+  $D run -d --name cs-ulimit --ulimit nofile=1234:2345 --ulimit nproc=77 "$I" sleep 300 >/dev/null
+  eq ulimit-exec "1234|2345|77|1234|2345|77" sh -c "$D exec cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'; $D exec -u 1000 cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'"
+  eq ulimit-inspect '[{"Name":"nofile","Hard":2345,"Soft":1234},{"Name":"nproc","Hard":77,"Soft":77}]' $D inspect -f '{{json .HostConfig.Ulimits}}' cs-ulimit
+  named cs-ulimit-none
+  $D create --name cs-ulimit-none "$I" true >/dev/null
+  eq ulimit-inspect-none "null" $D inspect -f '{{json .HostConfig.Ulimits}}' cs-ulimit-none
+  fails ulimit-above-kernel-max "error setting rlimit type 7: operation not permitted" $D run --rm --ulimit nofile=2000000:2000000 "$I" true
+  named cs-ulimit-refused
+  eq ulimit-refused-status "125" sh -c "$D run -d --name cs-ulimit-refused --ulimit nofile=2000000:2000000 $I true >/dev/null 2>&1; echo \$?"
+  cleanup
+fi
+
+if want devices; then
+  section "devices and groups"
+  eq device-renamed "a:c8 600|absent" $D run --rm --device /dev/net/tun:/dev/mytun "$I" sh -c 'stat -c "%t:%T %a" /dev/mytun; test -e /dev/net/tun && echo present || echo absent'
+  eq device-read-only "a:e5|read|Operation not permitted" $D run --rm --device /dev/fuse:/dev/myfuse:r "$I" sh -c 'stat -c "%t:%T" /dev/myfuse; (exec 3</dev/myfuse) && echo read; (exec 3<>/dev/myfuse) 2>&1 | sed "s/.*: //"'
+  eq device-directory "tun" $D run --rm --device /dev/net "$I" ls /dev/net
+  fails device-missing 'error gathering device information while adding custom device "/dev/nosuch": no such file or directory' $D run --rm --device /dev/nosuch "$I" true
+  named cs-dev
+  $D run -d --name cs-dev --device /dev/fuse:/dev/myfuse:rw --device-cgroup-rule 'c 10:200 r' "$I" sleep 300 >/dev/null
+  eq device-exec "opened" $D exec cs-dev sh -c 'exec 3<>/dev/myfuse && echo opened'
+  eq device-inspect '[{"PathOnHost":"/dev/fuse","PathInContainer":"/dev/myfuse","CgroupPermissions":"rw"}] ["c 10:200 r"]' $D inspect -f '{{json .HostConfig.Devices}} {{json .HostConfig.DeviceCgroupRules}}' cs-dev
+  named cs-dev-none
+  $D create --name cs-dev-none "$I" true >/dev/null
+  eq device-inspect-none '[] null null' $D inspect -f '{{json .HostConfig.Devices}} {{json .HostConfig.DeviceCgroupRules}} {{json .HostConfig.GroupAdd}}' cs-dev-none
+  eq group-add-root "Groups:${TAB}0 0 1 2 3 4 6 10 11 18 20 26 27 1234 " $D run --rm --group-add 1234 --group-add audio "$I" grep Groups /proc/self/status
+  eq group-add-user "uid=65534(nobody) gid=65534(nobody) groups=1234,65534(nobody)" $D run --rm -u nobody --group-add 1234 "$I" id
+  eq group-add-numeric-user "uid=1000 gid=0(root) groups=0(root),1234" $D run --rm -u 1000 --group-add 1234 "$I" id
+  eq group-add-user-and-group "uid=1000 gid=1000 groups=1000,1234" $D run --rm -u 1000:1000 --group-add 1234 "$I" id
+  eq user-numeric-primary-group "uid=1000 gid=0(root) groups=0(root)" $D run --rm -u 1000 "$I" id
+  eq group-add-grants-access "root:*::0:::::|Permission denied" sh -c "$D run --rm -u 1000 --group-add shadow $I head -1 /etc/shadow; $D run --rm -u 1000 $I sh -c 'head -1 /etc/shadow 2>&1 | sed \"s/.*: //\"'"
+  named cs-groups
+  $D run -d --name cs-groups --group-add 1234 "$I" sleep 300 >/dev/null
+  eq group-add-exec "uid=1000 gid=0(root) groups=0(root),1234|uid=1000 gid=1000 groups=1000,1234" sh -c "$D exec -u 1000 cs-groups id; $D exec -u 1000:1000 cs-groups id"
+  eq group-add-inspect '["1234"]' $D inspect -f '{{json .HostConfig.GroupAdd}}' cs-groups
+  fails group-add-missing "Unable to find group nosuchgroup: no matching entries in group file" $D run --rm --group-add nosuchgroup "$I" true
+  eq group-add-missing-status "125" sh -c "$D run --rm --group-add nosuchgroup $I true >/dev/null 2>&1; echo \$?"
+  cleanup
+fi
+
+if want init; then
+  section "init"
+  eq init-pid1 'docker-init|/sbin/docker-init -- sh -c cat /proc/1/comm; tr "\0" " " </proc/1/cmdline ' $D run --rm --init "$I" sh -c 'cat /proc/1/comm; tr "\0" " " </proc/1/cmdline'
+  eq init-binary "/sbin/docker-init|executable" $D run --rm --init "$I" sh -c 'readlink /proc/1/exe; test -x /sbin/docker-init && echo executable'
+  eq init-program-own-group "parent 1, own group" $D run --rm --init "$I" sh -c 'set -- $(cat /proc/$$/stat); [ "$4" = 1 ] && [ "$5" = "$$" ] && echo "parent 1, own group"'
+  eq init-user "1000|1000" $D run --rm --init -u 1000 "$I" sh -c 'grep ^Uid /proc/1/status | cut -f2; id -u'
+  eq init-exit-code "3" sh -c "$D run --rm --init $I sh -c 'exit 3'; echo \$?"
+  eq init-killed-status "137" sh -c "$D run --rm --init $I sh -c 'kill -KILL \$\$'; echo \$?"
+  eq init-missing-binary "127" sh -c "$D run --rm --init $I no-such-binary >/dev/null 2>&1; echo \$?"
+  eq init-reaps-orphans "0" $D run --rm --init "$I" sh -c '(sleep 0.2 &); sleep 1; ps -o stat | grep -c "^Z" || true'
+  named cs-init-term
+  named cs-noinit-term
+  $D run -d --name cs-init-term --init "$I" sleep 300 >/dev/null
+  $D run -d --name cs-noinit-term "$I" sleep 300 >/dev/null
+  started=$(date +%s)
+  $D stop -t 20 cs-init-term >/dev/null
+  took=$(($(date +%s) - started))
+  eq init-stop-forwards-sigterm "143 within 10 s" sh -c "echo \$($D inspect -f '{{.State.ExitCode}}' cs-init-term) \$([ $took -lt 10 ] && echo within 10 s || echo after $took s)"
+  $D stop -t 2 cs-noinit-term >/dev/null
+  eq no-init-ignores-sigterm "137" $D inspect -f '{{.State.ExitCode}}' cs-noinit-term
+  named cs-init-usr1
+  $D run -d --name cs-init-usr1 --init "$I" sh -c 'trap "echo got-usr1; exit 0" USR1; while :; do sleep 0.1; done' >/dev/null
+  sleep 1
+  $D kill -s USR1 cs-init-usr1 >/dev/null
+  $D wait cs-init-usr1 >/dev/null
+  eq init-forwards-signal "got-usr1 0" sh -c "echo \$($D logs cs-init-usr1) \$($D inspect -f '{{.State.ExitCode}}' cs-init-usr1)"
+  eq init-inspect "true" $D inspect -f '{{.HostConfig.Init}}' cs-init-usr1
+  eq init-mountpoint-in-diff "C /sbin|A /sbin/docker-init" sh -c "$D diff cs-init-usr1 | grep sbin"
+  cleanup
+fi
+
+if want volumes; then
+  section "volume driver options"
+  vd=$(mktemp -d "$TMPDIR/compat-voldev.XXXXXX") || exit 1
+  chmod 700 "$vd"
+  echo from-host >"$vd/f"
+  for v in cs-vo-bind cs-vo-empty cs-vo-ro cs-vo-tmp cs-vo-nfs cs-vo-missing cs-vo-bad; do $D volume rm -f "$v" >/dev/null 2>&1; done
+  $D volume create --opt type=none --opt o=bind --opt device="$vd" cs-vo-bind >/dev/null
+  eq volume-bind-device-inspect "{\"device\":\"$vd\",\"o\":\"bind\",\"type\":\"none\"} local" $D volume inspect -f '{{json .Options}} {{.Driver}}' cs-vo-bind
+  eq volume-bind-device-read "from-host|700" $D run --rm -v cs-vo-bind:/v "$I" sh -c 'cat /v/f; stat -c %a /v'
+  $D run --rm -v cs-vo-bind:/v "$I" sh -c 'echo from-container > /v/g'
+  eq volume-bind-device-write "from-container|700" sh -c "cat '$vd/g'; python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o7777, \"o\"))' '$vd'"
+  ve=$(mktemp -d "$TMPDIR/compat-voldev-empty.XXXXXX") || exit 1
+  chmod 700 "$ve"
+  $D volume create --opt type=none --opt o=bind --opt device="$ve" cs-vo-empty >/dev/null
+  eq volume-bind-device-empty-keeps-mode "700|700" sh -c "$D run --rm -v cs-vo-empty:/v $I stat -c %a /v; python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o7777, \"o\"))' '$ve'"
+  $D volume create --opt type=none --opt o=bind,ro --opt device="$vd" cs-vo-ro >/dev/null
+  eq volume-bind-device-ro "Read-only file system" $D run --rm -v cs-vo-ro:/v "$I" sh -c 'touch /v/x 2>&1 | sed "s/.*: //"'
+  $D volume create --opt type=none --opt o=bind --opt device="$vd/nosuch" cs-vo-missing >/dev/null
+  fails volume-bind-device-missing "flags: 0x1000: no such file or directory" $D run --rm -v cs-vo-missing:/v "$I" true
+  $D volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=1m,uid=1000,mode=0750 cs-vo-tmp >/dev/null
+  eq volume-tmpfs "1000 750|1024|tmpfs tmpfs rw,size=1024k,mode=750,uid=1000" $D run --rm -v cs-vo-tmp:/v "$I" sh -c "stat -c '%u %a' /v; df -k /v | awk 'NR==2 {print \$2}'; grep ' /v ' /proc/self/mountinfo | sed 's/.* - //'"
+  # The guest kernel has no NFS client, on either engine.
+  $D volume create --opt type=nfs --opt o=addr=10.0.0.1,rw --opt device=:/export cs-vo-nfs >/dev/null
+  fails volume-nfs-no-client "data: addr=10.0.0.1: no such device" $D run --rm -v cs-vo-nfs:/v "$I" true
+  fails volume-option-unknown 'create cs-vo-bad: invalid option: "foo"' $D volume create --opt foo=bar cs-vo-bad
+  fails volume-option-size "create cs-vo-bad: quota size requested but no quota support" $D volume create --opt size=1g cs-vo-bad
+  fails volume-option-no-device 'create cs-vo-bad: missing required option: "device"' $D volume create --opt type=nfs cs-vo-bad
+  for v in cs-vo-bind cs-vo-empty cs-vo-ro cs-vo-tmp cs-vo-nfs cs-vo-missing cs-vo-bad; do $D volume rm -f "$v" >/dev/null 2>&1; done
+  rm -r "$vd" "$ve"
+fi
+
+if want logs; then
+  section "logs"
+  named cs-logs
+  $D run --name cs-logs "$I" sh -c 'for i in 1 2 3 4 5; do echo line$i; sleep 0.2; done; echo err1 >&2' >/dev/null 2>&1
+  lq() { python3 "$H/log_query.py" "$SOCK" "$@"; }
+  all="line1|line2|line3|line4|line5|err1"
+  stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z'
+  matches logs-timestamps "^($stamp line[1-5]\|){5}$stamp err1$" $D logs -t cs-logs
+  eq logs-all "$all" $D logs cs-logs
+  eq logs-tail "line5|err1" $D logs --tail 2 cs-logs
+  eq logs-tail-zero "" $D logs --tail 0 cs-logs
+  eq logs-tail-all "$all" $D logs --tail all cs-logs
+  eq logs-tail-negative "line1 line2 line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&tail=-1'
+  eq logs-tail-not-a-number "line1 line2 line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&tail=abc'
+  eq logs-tail-counts-both-streams "" lq cs-logs 'stdout=1&tail=1'
+  eq logs-since-at-a-line "line2 line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&since={t2}'
+  eq logs-since-after-a-line "line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&since={t2+1}'
+  eq logs-until-at-a-line "line1 line2" lq cs-logs 'stdout=1&stderr=1&until={t2}'
+  eq logs-until-before-a-line "line1" lq cs-logs 'stdout=1&stderr=1&until={t2-1}'
+  eq logs-since-until-one-line "line2" lq cs-logs 'stdout=1&stderr=1&since={t2}&until={t2}'
+  eq logs-tail-before-until "" lq cs-logs 'stdout=1&stderr=1&tail=3&until={t2}'
+  eq logs-tail-before-since "line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&tail=3&since={t2}'
+  eq logs-since-zero "line1 line2 line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&since=0'
+  eq logs-since-negative "line1 line2 line3 line4 line5 err1" lq cs-logs 'stdout=1&stderr=1&since=-5'
+  eq logs-since-invalid '400 invalid value for "since": invalid timestamp "1e5": invalid seconds "1e5": invalid syntax' lq cs-logs 'stdout=1&since=1e5'
+  eq logs-until-invalid '400 invalid value for "until": invalid timestamp "abc": invalid seconds "abc": invalid syntax' lq cs-logs 'stdout=1&until=abc'
+  eq logs-since-out-of-range '400 invalid value for "since": invalid timestamp "99999999999999999999": invalid seconds "99999999999999999999": value out of range' lq cs-logs 'stdout=1&since=99999999999999999999'
+  eq logs-since-invalid-nanoseconds "400 invalid value for \"since\": invalid timestamp \"1.5x\": invalid nanoseconds: invalid character 'x' at position 1" lq cs-logs 'stdout=1&since=1.5x'
+  t2=$(lq cs-logs stamp 2 rfc3339)
+  eq logs-cli-since-rfc3339 "line2|line3|line4|line5|err1" $D logs --since "$t2" cs-logs
+  eq logs-cli-until-rfc3339 "line1|line2" $D logs --until "$t2" cs-logs
+  eq logs-cli-since-zone-offset "line2|line3|line4|line5|err1" $D logs --since "$(lq cs-logs stamp 2 offset)" cs-logs
+  eq logs-cli-since-unix "line2|line3|line4|line5|err1" $D logs --since "$(lq cs-logs stamp 2 unix)" cs-logs
+  eq logs-cli-since-duration "$all" $D logs --since 1h cs-logs
+  eq logs-cli-until-duration "" $D logs --until 1h cs-logs
+  eq logs-timestamps-tail "$(lq cs-logs stamp 6 rfc3339) err1" $D logs -t --tail 1 cs-logs
+  named cs-logs-follow
+  $D run -d --name cs-logs-follow "$I" sh -c 'echo old; sleep 2; echo new; sleep 0.5' >/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if $D logs cs-logs-follow 2>&1 | grep -q old; then break; fi
+    sleep 0.2
+  done
+  eq logs-follow-tail-zero "new" $D logs -f --tail 0 cs-logs-follow
+  named cs-logs-ticks
+  $D run -d --name cs-logs-ticks "$I" sh -c 'i=0; while [ $i -lt 50 ]; do echo tick$i; i=$((i + 1)); sleep 0.2; done' >/dev/null
+  sleep 0.5
+  eq logs-follow-until-future "True 0|true" sh -c "python3 '$H/log_query.py' '$SOCK' cs-logs-ticks follow-until 1.5; $D inspect -f '{{.State.Running}}' cs-logs-ticks"
+  cleanup
+fi
+
+if want import; then
+  section "import"
+  imp=$(mktemp -d "$TMPDIR/compat-import.XXXXXX") || exit 1
+  ARCH=$($D version --format '{{.Server.Arch}}')
+  named cs-imp-src
+  $D create --name cs-imp-src "$I" >/dev/null
+  $D export cs-imp-src >"$imp/rootfs.tar"
+  gzip -c "$imp/rootfs.tar" >"$imp/rootfs.tar.gz"
+  bzip2 -c "$imp/rootfs.tar" >"$imp/rootfs.tar.bz2"
+  echo "not a tar archive" >"$imp/bad.tar"
+  release=$($D run --rm "$I" cat /etc/alpine-release)
+  for t in plain latest stdin gz bz2 msg changes commit amd64 armv7 url bad; do $D rmi -f "compat-import:$t" >/dev/null 2>&1; done
+  iid=$($D import "$imp/rootfs.tar" compat-import:plain 2>&1)
+  matches import-prints-id '^sha256:[0-9a-f]{64}$' printf '%s' "$iid"
+  eq import-id-names-image "$iid" $D image inspect -f '{{.Id}}' compat-import:plain
+  eq import-run "$release" $D run --rm compat-import:plain cat /etc/alpine-release
+  eq import-defaults "$ARCH linux [Imported from -] 1" $D image inspect -f '{{.Architecture}} {{.Os}} [{{.Comment}}] {{len .RootFS.Layers}}' compat-import:plain
+  eq import-history "|Imported from -" $D history --format '{{.CreatedBy}}|{{.Comment}}' compat-import:plain
+  $D import "$imp/rootfs.tar" compat-import >/dev/null
+  eq import-default-tag "compat-import:latest" $D image inspect -f '{{index .RepoTags 0}}' compat-import
+  $D import - compat-import:stdin <"$imp/rootfs.tar" >/dev/null
+  eq import-stdin "$release" $D run --rm compat-import:stdin cat /etc/alpine-release
+  $D import "$imp/rootfs.tar.gz" compat-import:gz >/dev/null
+  eq import-gzip "$release" $D run --rm compat-import:gz cat /etc/alpine-release
+  $D import "$imp/rootfs.tar.bz2" compat-import:bz2 >/dev/null
+  eq import-bzip2 "$release" $D run --rm compat-import:bz2 cat /etc/alpine-release
+  fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
+  $D import -m "my message" "$imp/rootfs.tar" compat-import:msg >/dev/null
+  eq import-message "my message||my message" sh -c "$D image inspect -f '{{.Comment}}' compat-import:msg; $D history --format '{{.CreatedBy}}|{{.Comment}}' compat-import:msg"
+  $D import -c 'CMD ["/bin/echo", "from-cmd"]' -c 'ENV A=1 B="two words"' -c 'ENV C three' -c 'WORKDIR /srv' -c 'WORKDIR sub' -c 'USER nobody' -c 'LABEL x=1 y="2 3"' -c 'EXPOSE 8080 53/udp' -c 'VOLUME /data' -c 'STOPSIGNAL SIGINT' -c 'HEALTHCHECK --interval=5s CMD true' -c 'ONBUILD RUN echo hi' -c 'ENTRYPOINT ["/bin/sh", "-c", "echo $A/$B/$C; pwd; id -un; exec \"$@\"", "--"]' "$imp/rootfs.tar" compat-import:changes >/dev/null
+  eq import-changes-run "1/two words/three|/srv/sub|nobody|from-cmd" $D run --rm compat-import:changes
+  eq import-changes-config '["A=1","B=two words","C=three"] {"x":"1","y":"2 3"} {"53/udp":{},"8080/tcp":{}} {"/data":{}} SIGINT ["RUN echo hi"] {"Test":["CMD-SHELL","true"],"Interval":5000000000}' $D image inspect -f '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.ExposedPorts}} {{json .Config.Volumes}} {{.Config.StopSignal}} {{json .Config.OnBuild}} {{json .Config.Healthcheck}}' compat-import:changes
+  named cs-imp-c
+  $D run -d --name cs-imp-c -P compat-import:changes sh -c 'trap "echo got-int; exit 0" INT; while :; do sleep 0.1; done' >/dev/null
+  eq import-changes-expose "53/udp|8080/tcp" sh -c "$D port cs-imp-c | sed 's/ ->.*//' | sort -u"
+  sleep 1
+  $D stop -t 10 cs-imp-c >/dev/null
+  eq import-changes-stop-signal-and-volume "got-int 0 /data" sh -c "echo \$($D logs cs-imp-c | tail -1) \$($D inspect -f '{{.State.ExitCode}} {{range .Mounts}}{{.Destination}}{{end}}' cs-imp-c)"
+  named cs-imp-commit
+  $D run --name cs-imp-commit "$I" true >/dev/null
+  $D commit -c 'ENTRYPOINT ["/bin/echo"]' cs-imp-commit compat-import:commit >/dev/null
+  eq change-entrypoint-clears-cmd '["/bin/echo"] null' $D image inspect -f '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' compat-import:commit
+  fails import-change-invalid "RUN is not a valid change command" $D import -c 'RUN echo' "$imp/rootfs.tar" compat-import:bad
+  $D import --platform linux/amd64 "$imp/rootfs.tar" compat-import:amd64 >/dev/null
+  eq import-platform "amd64 linux " $D image inspect -f '{{.Architecture}} {{.Os}} {{.Variant}}' compat-import:amd64
+  $D import --platform linux/arm/v7 "$imp/rootfs.tar" compat-import:armv7 >/dev/null
+  eq import-platform-variant "arm linux v7" $D image inspect -f '{{.Architecture}} {{.Os}} {{.Variant}}' compat-import:armv7
+  port=$(awk 'BEGIN { srand(); print 20000 + int(rand() * 20000) }')
+  named cs-imp-http
+  $D run -d --name cs-imp-http -p "127.0.0.1:$port:8000" -v "$imp:/srv:ro" -w /srv "$PY" python3 -m http.server 8000 >/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if $D logs cs-imp-http 2>&1 | grep -q Serving; then break; fi
+    sleep 0.5
+  done
+  url=http://127.0.0.1:$port/rootfs.tar
+  eq import-url "Downloading from $url" sh -c "$D import $url compat-import:url | head -1"
+  eq import-url-run "$release|Imported from $url" sh -c "$D run --rm compat-import:url cat /etc/alpine-release; $D image inspect -f '{{.Comment}}' compat-import:url"
+  fails import-url-not-found "failed to GET http://127.0.0.1:$port/nosuch.tar with status 404" $D import "http://127.0.0.1:$port/nosuch.tar" compat-import:bad
+  cleanup
+  for t in plain latest stdin gz bz2 msg changes commit amd64 armv7 url bad; do $D rmi -f "compat-import:$t" >/dev/null 2>&1; done
+  rm -r "$imp"
+fi
+
+if want build; then
+  section "classic builder"
+  ctx=$(mktemp -d "$TMPDIR/compat-build.XXXXXX") || exit 1
+  printf 'FROM %s AS base\nARG GREETING=hi\nENV G=$GREETING\nRUN echo "$G" > /g\nCOPY . /ctx/\nLABEL stage=base\nFROM base\nWORKDIR /w\nCMD ["cat", "/g"]\nEXPOSE 9000\n' "$I" >"$ctx/Dockerfile"
+  printf 'FROM %s\nRUN echo building\nRUN exit 3\n' "$I" >"$ctx/Dockerfile.fail"
+  printf 'FROM %s\nRUN ["sh", "-c", "exit 4"]\n' "$I" >"$ctx/Dockerfile.exec"
+  printf 'FROM %s\nCMD ["echo", "other"]\n' "$I" >"$ctx/Dockerfile.other"
+  echo content >"$ctx/f.txt"
+  echo ignored >"$ctx/skip.txt"
+  echo skip.txt >"$ctx/.dockerignore"
+  for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
+  classic() { DOCKER_BUILDKIT=0 $D build "$@"; }
+  classic_fails() {
+    classic_out=$(DOCKER_BUILDKIT=0 $D build -f "$1" "$ctx" 2>&1)
+    printf '%s\n%s\n' "$?" "$(printf '%s\n' "$classic_out" | tail -1)"
+  }
+  classic -t compat-classic:one --build-arg GREETING=hello --label extra=1 "$ctx" >/dev/null 2>&1
+  eq classic-build-run "hello" $D run --rm compat-classic:one
+  eq classic-build-config '/w {"extra":"1","stage":"base"} ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","G=hello"] {"9000/tcp":{}}' $D image inspect -f '{{.Config.WorkingDir}} {{json .Config.Labels}} {{json .Config.Env}} {{json .Config.ExposedPorts}}' compat-classic:one
+  eq classic-build-context ".dockerignore|Dockerfile|Dockerfile.exec|Dockerfile.fail|Dockerfile.other|f.txt" $D run --rm compat-classic:one ls -A /ctx
+  classic -t compat-classic:base --target base "$ctx" >/dev/null 2>&1
+  eq classic-build-target '["/bin/sh"] base' $D image inspect -f '{{json .Config.Cmd}} {{.Config.Labels.stage}}' compat-classic:base
+  classic -t compat-classic:other -f "$ctx/Dockerfile.other" "$ctx" >/dev/null 2>&1
+  eq classic-build-file "other" $D run --rm compat-classic:other
+  qid=$(classic -q -t compat-classic:q "$ctx" 2>/dev/null)
+  matches classic-build-quiet '^sha256:[0-9a-f]{64}$' printf '%s' "$qid"
+  eq classic-build-quiet-id "$qid" $D image inspect -f '{{.Id}}' compat-classic:q
+  eq classic-build-failure "3|The command '/bin/sh -c exit 3' returned a non-zero code: 3" classic_fails "$ctx/Dockerfile.fail"
+  eq classic-build-failure-exec-form "4|The command 'sh -c exit 4' returned a non-zero code: 4" classic_fails "$ctx/Dockerfile.exec"
+  tarball=$(mktemp "$TMPDIR/compat-build-ctx.XXXXXX") || exit 1
+  python3 -c 'import sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
+    for n in sys.argv[3:]: t.add(sys.argv[2] + "/" + n, n)' "$tarball" "$ctx" Dockerfile Dockerfile.fail f.txt skip.txt .dockerignore
+  stream=$(curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?t=compat-classic:api")
+  aux=$(printf '%s\n' "$stream" | tr -d '\r' | sed -n 's/^{"aux":{"ID":"\(sha256:[0-9a-f]*\)"}}$/\1/p' | tail -1)
+  eq classic-build-api-id "$aux" $D image inspect -f '{{.Id}}' compat-classic:api
+  short=$(printf '%s' "$aux" | cut -c8-19)
+  has classic-build-api-built "{\"stream\":\"Successfully built $short\\n\"}" printf '%s' "$stream"
+  has classic-build-api-tagged '{"stream":"Successfully tagged compat-classic:api\n"}' printf '%s' "$stream"
+  has classic-build-api-error "{\"error\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\",\"errorDetail\":{\"code\":3,\"message\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\"}}" curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?dockerfile=Dockerfile.fail"
+  for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
+  rm -r "$ctx" "$tarball"
+fi
+
+if want networks; then
+  section "network prune"
+  nets() { $D network ls --filter label=compat.net --format '{{.Name}}' | sort | tr '\n' ' '; }
+  prune() { $D network prune -f --filter label=compat.net=1 "$@" >/dev/null; }
+  for n in cs-net-used cs-net-stopped cs-net-free cs-net-other; do $D network rm "$n" >/dev/null 2>&1; done
+  for n in cs-net-used cs-net-stopped cs-net-free; do $D network create --label compat.net=1 "$n" >/dev/null; done
+  $D network create --label compat.net=2 cs-net-other >/dev/null
+  named cs-net-run
+  named cs-net-stop
+  $D run -d --name cs-net-run --network cs-net-used "$I" sleep 300 >/dev/null
+  $D create --name cs-net-stop --network cs-net-stopped "$I" true >/dev/null
+  prune --filter until=1h
+  eq network-prune-until-duration-keeps-new "cs-net-free cs-net-other cs-net-stopped cs-net-used " nets
+  prune --filter until=2000-01-01T00:00:00Z
+  eq network-prune-until-past-keeps-new "cs-net-free cs-net-other cs-net-stopped cs-net-used " nets
+  sleep 2
+  prune --filter until=1s
+  eq network-prune-until-duration "cs-net-other cs-net-used " nets
+  $D network create --label compat.net=1 cs-net-free >/dev/null
+  prune --filter until=2099-01-01T00:00:00Z
+  eq network-prune-until-rfc3339 "cs-net-other cs-net-used " nets
+  $D network create --label compat.net=1 cs-net-free >/dev/null
+  prune --filter "until=$(($(date +%s) + 5))"
+  eq network-prune-until-unix "cs-net-other cs-net-used " nets
+  $D network create --label compat.net=1 cs-net-free >/dev/null
+  $D network prune -f --filter label=compat.net --filter label!=compat.net=2 --filter until=24h >/dev/null
+  eq network-prune-label-not-and-until "cs-net-free cs-net-other cs-net-used " nets
+  eq network-prune-api '{"NetworksDeleted":["cs-net-free"]}' api POST "/networks/prune?filters=%7B%22label%22%3A%5B%22compat.net%22%5D%2C%22label!%22%3A%5B%22compat.net%3D2%22%5D%7D"
+  eq network-prune-label-not "cs-net-other cs-net-used " nets
+  fails network-prune-until-invalid 'failed to parse value as time or duration: invalid seconds "abc": invalid syntax' $D network prune -f --filter label=compat.net=none --filter until=abc
+  fails network-prune-until-twice "more than one until filter specified" $D network prune -f --filter label=compat.net=none --filter until=1h --filter until=2h
+  cleanup
+  for n in cs-net-used cs-net-stopped cs-net-free cs-net-other; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
