@@ -18,15 +18,24 @@ or use a locally built `.work/release/ctrs-aarch64-apple-darwin` artifact
 from this repository (local builds only — there is no public download yet;
 see `docs/evidence/release.md` for its sha256 and entitlements).
 
-Then:
+Then install the binary, its link and the guest assets, and start the
+engine:
 
 ```sh
-mkdir -p ~/.local/bin
-cp target/release/ctrs ~/.local/bin/ctrs   # or any directory on PATH
-ln -sf ctrs ~/.local/bin/ctrs-client       # beside ctrs; see "The ctrs-client link"
-ctrs daemon &                              # or: ctrs engine start
-DOCKER_HOST=unix://$HOME/.local/share/ctrs/run/docker.sock docker run --rm alpine echo hello
+mkdir -p ~/.local/bin ~/.local/share/ctrs/guest
+cp target/release/ctrs ~/.local/bin/ctrs       # or any directory on PATH
+ln -sf ctrs ~/.local/bin/ctrs-client           # beside ctrs; see "The ctrs-client link"
+cp guest/out/Image guest/out/initramfs.cpio ~/.local/share/ctrs/guest/
+cp -c guest/out/data.img ~/.local/share/ctrs/guest/   # an APFS clone of the sparse template
+export CTRS_GUEST_DIR=~/.local/share/ctrs/guest       # and in your shell profile
+ctrs engine start                              # or: ctrs daemon &
+ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
+
+`ctrs client` is the engine's Docker-compatible client; Compose and buildx
+need [their plugins](#installing-the-client-plugins). No Docker CLI is
+needed, and any Docker client still works against the engine with
+`DOCKER_HOST=unix://$HOME/.local/share/ctrs/run/docker.sock`.
 
 Requirements and notes:
 
@@ -36,7 +45,10 @@ Requirements and notes:
   identity, keep the entitlement or the engine is useless.
 - The guest kernel and initramfs are required assets: build them with
   `cargo xtask kernel`, `cargo xtask guest` (see `docs/development.md`).
-  They land in `guest/out/` (gitignored).
+  They land in `guest/out/` (gitignored). A `ctrs` run from its checkout
+  finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`,
+  which must hold `Image`, `initramfs.cpio` and the data disk template
+  `data.img`.
 - Intel Macs: cross-build with `--arch x86_64` (`cargo xtask host --arch
   x86_64`, kernel via `cargo xtask kernel --arch x86_64`); x86-64 is
   smoke-tested only on Intel hardware and is not qualified (N-3).
@@ -73,9 +85,11 @@ hard link, keeps naming the right file after every rebuild or re-sign
 replaces `ctrs`.
 
 Plugins go in `~/.docker/cli-plugins` (or `$DOCKER_CONFIG/cli-plugins`),
-as for the Docker CLI. To check an installation, or a fresh `cargo xtask
-host` output (`CTRS_BIN=target/release/ctrs`), with the pinned Compose
-and buildx in a directory and neither an engine nor Docker needed:
+as for the Docker CLI; [Installing the client
+plugins](#installing-the-client-plugins) gives the commands. To check an
+installation, or a fresh `cargo xtask host` output
+(`CTRS_BIN=target/release/ctrs`), with the pinned Compose and buildx in a
+directory and neither an engine nor Docker needed:
 
 ```sh
 CTRS_BIN=~/.local/bin/ctrs PLUGINS=/path/to/plugins tests/client/plugins_build.py installed-entrypoint
@@ -84,6 +98,62 @@ CTRS_BIN=~/.local/bin/ctrs PLUGINS=/path/to/plugins tests/client/plugins_build.p
 It runs `compose version` as `ctrs client`, as `ctrs-client` by its path
 and from `PATH`, with a fresh configuration whose only plugins are the
 pinned ones, and fails if any `docker` executable is called.
+
+## Installing the client plugins
+
+`ctrs client build`, `buildx`, `bake` and `compose` run the upstream
+Compose and buildx plugins, as the Docker CLI does. Install the pinned
+release binaries from their GitHub releases into `~/.docker/cli-plugins`
+(`$DOCKER_CONFIG/cli-plugins` when `DOCKER_CONFIG` is set), where
+`ctrs client` and the plugins find each other. Nothing else is needed: no
+Docker CLI, Docker Desktop or Docker Engine.
+
+macOS (Apple Silicon):
+
+```sh
+mkdir -p ~/.docker/cli-plugins && cd ~/.docker/cli-plugins
+curl -fLo docker-compose https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-darwin-aarch64
+curl -fLo docker-buildx https://github.com/docker/buildx/releases/download/v0.39.0/buildx-v0.39.0.darwin-arm64
+cat > SHA256SUMS <<'EOF'
+6777710e5a5db5709e5f4b5985844e74b73cc1a6123e3a6690b6ababf2deaf51  docker-compose
+0190e4b9c85510974290f9a597e86c4d8200be782aeaa3df7d756ab4423d6b2d  docker-buildx
+EOF
+sha256sum -c SHA256SUMS && rm SHA256SUMS
+chmod +x docker-compose docker-buildx
+```
+
+Linux (arm64):
+
+```sh
+mkdir -p ~/.docker/cli-plugins && cd ~/.docker/cli-plugins
+curl -fLo docker-compose https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-linux-aarch64
+curl -fLo docker-buildx https://github.com/docker/buildx/releases/download/v0.39.0/buildx-v0.39.0.linux-arm64
+cat > SHA256SUMS <<'EOF'
+ff42489f5a9b879d5d117c5ffea6defc27390b3286da8ad52cbc9c6ab5df590e  docker-compose
+722cdcdfdd6f3fb943fa1ba75102d057feb18ba72aab93b1b0a8cf2b2b48a25f  docker-buildx
+EOF
+sha256sum -c SHA256SUMS && rm SHA256SUMS
+chmod +x docker-compose docker-buildx
+```
+
+The digests are Compose's `checksums.txt` entries and the buildx release
+assets' digests (buildx's `checksums.txt` lists no macOS binaries);
+`tests/client/plugins_build.py` pins the same. For all users of a Linux
+host, `/usr/local/lib/docker/cli-plugins` works too. On x86-64 Linux the
+assets are `docker-compose-linux-x86_64` and `buildx-v0.39.0.linux-amd64`,
+checked against the same release's checksums; that platform is not
+qualified. A credential helper (`docker-credential-NAME`, named by
+`credsStore` or `credHelpers` in `config.json`) is found on `PATH`, as the
+Docker CLI finds it; none is required.
+
+`tests/client/clean_install.py` qualifies this path: it installs `ctrs`,
+its link and these plugins into a fresh, empty home with these steps, then
+runs a workflow through `ctrs client` alone with no Docker executable
+reachable ([results](client-compatibility.md#clean-install)):
+
+```sh
+CTRS_BIN=target/release/ctrs ENGINE=unix://$HOME/.local/share/ctrs/run/docker.sock tests/client/clean_install.py
+```
 
 ## Linux
 
@@ -113,12 +183,15 @@ yet; see its sha256s). The binaries need a host with:
   see [the ctrs-client link](#the-ctrs-client-link)); no package
   installation at runtime.
 
-Run it foreground as root:
+Run it foreground as root, and the client in another shell:
 
 ```sh
-sudo ./ctrs daemon
-DOCKER_HOST=unix:///root/.local/share/ctrs/run/docker.sock docker run --rm alpine echo hello
+sudo -H ./ctrs daemon
+sudo -H ./ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
+
+Install [the client plugins](#installing-the-client-plugins) for the user
+that runs `ctrs client`.
 
 When the engine runs as root its data root resolves against root's home
 (`/root/.local/share/ctrs`); set `CTRS_DATA_DIR`/`CTRS_SOCKET` explicitly
@@ -137,10 +210,12 @@ docker contexts, and no shell configuration. To remove it:
 1. Stop the engine: `ctrs engine stop` (or `kill` the daemon; the VM exits
    with it).
 2. Remove the binary and its link: `rm ~/.local/bin/ctrs ~/.local/bin/ctrs-client`
-   (or wherever you put them).
+   (or wherever you put them), and the plugins if nothing else uses them:
+   `rm ~/.docker/cli-plugins/docker-compose ~/.docker/cli-plugins/docker-buildx`.
 3. **Destroy the private state** — this deletes every pulled image,
    container record and the VM disk; back up anything you want first:
-   - default install: `rm -rf ~/.local/share/ctrs`
+   - default install: `rm -rf ~/.local/share/ctrs` (the guest assets too,
+     when they are in `~/.local/share/ctrs/guest`)
    - with `CTRS_DATA_DIR` set: also `rm -rf "$CTRS_DATA_DIR"` (image store,
       VM data, data-root `.lock`)
    - with `CTRS_STATE_DIR` set: also remove that directory (vm.json, logs)
