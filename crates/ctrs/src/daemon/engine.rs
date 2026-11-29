@@ -2788,10 +2788,10 @@ impl Engine {
     }
 
     /// The event after a prune of `typ` (`container`, `network`), which
-    /// names nothing. ctrs does not measure what a prune frees.
-    pub fn emit_prune(&self, typ: &'static str) {
+    /// names nothing but the bytes it freed.
+    pub fn emit_prune(&self, typ: &'static str, reclaimed: u64) {
         let mut attrs = serde_json::Map::new();
-        attrs.insert("reclaimed".into(), "0".into());
+        attrs.insert("reclaimed".into(), reclaimed.to_string().into());
         self.emit(typ, "prune", "", attrs, None);
     }
 
@@ -3409,14 +3409,15 @@ impl Engine {
         Ok(())
     }
 
-    /// One `docker stats` sample of a running container.
-    pub fn stats(&self, key: &str) -> Result<(String, String, ctrs_proto::ContainerStats), Error> {
+    /// One `docker stats` sample; none while the container is not running.
+    pub fn stats(&self, key: &str) -> Result<(String, String, Option<ctrs_proto::ContainerStats>), Error> {
         let id = self.resolve(key)?;
         let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
         if !self.is_running(&id) {
-            return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
+            return Ok((id, name, None));
         }
-        Ok((id.clone(), name, self.vm()?.container_stats(&id)?))
+        let sample = self.vm()?.container_stats(&id)?;
+        Ok((id, name, Some(sample)))
     }
 
     /// `docker top`.

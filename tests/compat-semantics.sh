@@ -1061,6 +1061,21 @@ if want state; then
   eq start-keeps-finished-at "running $stopped_at" $D inspect -f '{{.State.Status}} {{.State.FinishedAt}}' cs-state-again
   $D restart -t 0 cs-state-again >/dev/null
   matches restart-finished-at-is-the-stop '^running 2[0-9]{3}-' $D inspect -f '{{.State.Status}} {{.State.FinishedAt}}' cs-state-again
+  # Stats of a container that is not running are Docker's empty sample,
+  # with its name and id, once or every second while streaming.
+  named cs-state-idle
+  $D create --name cs-state-idle "$I" true >/dev/null
+  idle_id=$($D inspect -f '{{.Id}}' cs-state-idle)
+  eq stats-not-running-named "cs-state-idle 0.00% 0B / 0B" $D stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' cs-state-idle
+  idle_sample='{"name":"/cs-state-idle","id":"'"$idle_id"'","read":"0001-01-01T00:00:00Z","preread":"0001-01-01T00:00:00Z","memory_stats":{},"pids_stats":{},"num_procs":0}'
+  sample_of() { python3 -c 'import json, sys
+for line in sys.stdin:
+    s = json.loads(line)
+    print(json.dumps({k: s.get(k) for k in ("name", "id", "read", "preread", "memory_stats", "pids_stats", "num_procs")}, separators=(",", ":")))'; }
+  stats_once() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-idle/stats?stream=0" | sample_of; }
+  eq stats-not-running-sample "$idle_sample" stats_once
+  streamed() { curl -sSN --max-time 3 --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-idle/stats" 2>/dev/null | sample_of | sort | uniq -c | awk '{ print ($1 >= 2 ? "2+" : $1), $2 }'; }
+  eq stats-not-running-streams "2+ $idle_sample" streamed
   cleanup
 fi
 
@@ -1496,6 +1511,15 @@ if want rootfs; then
   eq rootfs-absent-without-size "|" sh -c 'printf "%s|%s" "$1" "$2"' _ "$(listed SizeRw)" "$(inspected SizeRw)"
   has ps-size-virtual " (virtual " $D ps -s --filter "id=$rw_id" --format '{{.Size}}'
   eq rootfs-rw-fresh "4096" echo "${rw_before:-0}"
+  # A prune reclaims what the removed containers' writable layers take, and
+  # its event says so.
+  named cs-pruned
+  $D run --name cs-pruned --label cs-pruned=1 "$I" sh -c 'head -c 65536 /dev/zero >/z' >/dev/null
+  sleep 1
+  prune_since=$(date +%s)
+  reclaimed() { api POST '/containers/prune?filters=%7B%22label%22%3A%5B%22cs-pruned%3D1%22%5D%7D' | grep -oE '"SpaceReclaimed":[0-9]+' | cut -d: -f2; }
+  eq container-prune-reclaims-the-layer 69632 reclaimed
+  eq container-prune-event-reclaimed 69632 $D events --since "$prune_since" --until "$(($(date +%s) + 1))" --filter type=container --filter event=prune --format '{{.Actor.Attributes.reclaimed}}'
   cleanup
 
   section "container root"

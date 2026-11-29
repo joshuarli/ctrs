@@ -3187,7 +3187,7 @@ fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     for n in &unused {
         let _ = engine.network_remove(n);
     }
-    engine.emit_prune("network");
+    engine.emit_prune("network", 0);
     Ok(json!({"NetworksDeleted": unused}))
 }
 

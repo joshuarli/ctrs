@@ -108,34 +108,62 @@ fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<
     })
 }
 
+fn idle_stats_json(id: &str, name: &str) -> Value {
+    let cpu = json!({"cpu_usage": {"total_usage": 0, "usage_in_kernelmode": 0, "usage_in_usermode": 0}, "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0}});
+    let blkio = ["io_service_bytes_recursive", "io_serviced_recursive", "io_queue_recursive", "io_service_time_recursive", "io_wait_time_recursive", "io_merged_recursive", "io_time_recursive", "sectors_recursive"];
+    json!({
+        "id": id,
+        "name": format!("/{name}"),
+        "os_type": "linux",
+        "read": time::ZERO,
+        "preread": time::ZERO,
+        "cpu_stats": cpu,
+        "precpu_stats": cpu,
+        "memory_stats": {},
+        "pids_stats": {},
+        "blkio_stats": blkio.iter().map(|k| (k.to_string(), Value::Null)).collect::<serde_json::Map<_, _>>(),
+        "num_procs": 0,
+        "storage_stats": {},
+    })
+}
+
 /// `docker stats`: a sample a second while streaming, else one with a
-/// short look back so the CPU figure means something.
+/// short look back so the CPU figure means something. A container that is
+/// not running gets Docker's empty sample, which names it.
 fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
     let stream = req.query("stream").is_none_or(|v| v == "1" || v == "true");
     let one_shot = req.flag("one-shot");
     let ceiling = engine.memory().0;
-    let first = match engine.stats(key) {
+    let (id, name, first) = match engine.stats(key) {
         Ok(v) => v,
         Err(e) => return reply(w, Err(e), 200),
     };
     if !stream {
-        let (id, name, a) = first;
-        if one_shot {
-            return reply(w, Ok(stats_json(&id, &name, &a, None, ceiling)), 200);
-        }
-        std::thread::sleep(Duration::from_millis(500));
-        let b = engine.stats(&id).map(|(_, _, s)| s).unwrap_or(a);
-        return reply(w, Ok(stats_json(&id, &name, &b, Some(&a), ceiling)), 200);
+        let sample = match first {
+            None => idle_stats_json(&id, &name),
+            Some(a) if one_shot => stats_json(&id, &name, &a, None, ceiling),
+            Some(a) => {
+                std::thread::sleep(Duration::from_millis(500));
+                let b = engine.stats(&id).ok().and_then(|(_, _, s)| s).unwrap_or(a);
+                stats_json(&id, &name, &b, Some(&a), ceiling)
+            }
+        };
+        return reply(w, Ok(sample), 200);
     }
     http::begin_stream(w, 200, "application/json")?;
-    let (id, name, mut prev) = first;
-    http::chunk(w, format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes())?;
+    let mut prev = None;
+    let mut now = first;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
-        // A stopped container ends the stream; a gone client ends the write.
-        let Ok((_, _, now)) = engine.stats(&id) else { break };
-        http::chunk(w, format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes())?;
+        let sample = match &now {
+            Some(s) => stats_json(&id, &name, s, prev.as_ref(), ceiling),
+            None => idle_stats_json(&id, &name),
+        };
+        http::chunk(w, format!("{sample}\n").as_bytes())?;
         prev = now;
+        std::thread::sleep(Duration::from_secs(1));
+        // A removed container ends the stream; a gone client ends the write.
+        let Ok((_, _, next)) = engine.stats(&id) else { break };
+        now = next;
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
@@ -335,14 +363,20 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let old_enough = until.is_none_or(|u| time::Timestamp::of(c.created) <= u);
         (!c.status.running_for_docker() && f.labels(&labels) && old_enough).then(|| c.id.clone())
     });
+    let sizes = if doomed.is_empty() { None } else { engine.container_sizes() };
+    if sizes.is_none() && !doomed.is_empty() {
+        crate::diag::info!("container prune could not measure the writable layers", containers = doomed.len());
+    }
     let mut deleted = Vec::new();
+    let mut reclaimed = 0;
     for id in doomed {
         if engine.remove(&id, false, false).is_ok() {
+            reclaimed += sizes.as_ref().and_then(|s| s.get(&id)).map_or(0, |&(rw, _)| rw);
             deleted.push(id);
         }
     }
-    engine.emit_prune("container");
-    Ok(json!({"ContainersDeleted": deleted, "SpaceReclaimed": 0}))
+    engine.emit_prune("container", reclaimed);
+    Ok(json!({"ContainersDeleted": deleted, "SpaceReclaimed": reclaimed}))
 }
 
 fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
