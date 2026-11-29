@@ -145,7 +145,7 @@ the E7 gap.
 
 | Command and options | Engine | Client | Integrated | Evidence and notes |
 | --- | --- | --- | --- | --- |
-| `pull`, `image pull`: `-a`, `-q`, `--platform` (and `DOCKER_DEFAULT_PLATFORM`), deprecated `--disable-content-trust` | engine gap | verified | engine gap | `pull *` cases against a throwaway htpasswd registry; E19, and `pull all tags` meets D8's repository-filter gap |
+| `pull`, `image pull`: `-a`, `-q`, `--platform` (and `DOCKER_DEFAULT_PLATFORM`), deprecated `--disable-content-trust` | engine gap | verified | engine gap | `pull *` cases against a throwaway htpasswd registry; E19, E34 |
 | `pull` reference, tag and platform errors | verified | verified | verified | parsed as `distribution/reference` and `containerd/platforms` do, before any request |
 | `push`, `image push`: `-a`, `-q`, `--platform`, `--disable-content-trust` | engine gap | verified | engine gap | `push *`, registry tag lists probed; E20 |
 | `push` notes for `manifestPushedInsteadOfIndex` and `contentMissing` | — | verified | — | the reference's single-platform push note; offline `push`, `push-quiet` |
@@ -280,6 +280,31 @@ Engine 29.5.2. They belong to the engine lanes.
 | E7 | API 1.47: features of later API versions are hidden or refused, such as `image inspect --platform` (1.49). |
 | E8 | Inspect JSON keys are in alphabetical order, with a field set that differs from Docker's types. |
 | E9 | The image ID is the config digest; Docker's containerd store reports the index digest. |
+| E10 | The ping has no `Swarm` header, so help shows the swarm-manager options (`volume create` cluster options, `volume ls --cluster`, `volume update --availability`) that Docker hides on a non-manager. |
+| E11 | `network create -o com.docker.network.bridge.enable_icc=false` is refused (`ctrs does not support network option …`). |
+| E12 | An unknown network or volume driver fails with ctrs's words (`Ctrs supports only bridge networks, not X`); Docker's are `plugin "X" not found`. |
+| E13 | `network connect`: the endpoint's `DriverOpts` read back `null` and `--driver-opt` values are not kept; `Aliases` is `null` where Docker has `[]`. |
+| E14 | `network rm` of a network in use does not list its endpoints (`(name:"…" id:"…")`). |
+| E15 | Volumes: `Labels` and `Options` are `{}` where Docker has `null`; the mount point is under `/var/lib/ctrs/volumes`. |
+| E16 | `volume create` with cluster-volume options succeeds on an engine that is not a swarm manager and ignores them; Docker refuses with `This node is not a swarm manager`. |
+| E17 | `volume rm -f` of a missing volume fails; Docker succeeds. |
+| E18 | Removing a volume in use names the container; Docker gives its ID. |
+| E19 | `pull`: registry failures (a missing tag, no credentials) arrive in the progress stream after `Pulling from`, in ctrs's words; Docker fails the request (`failed to resolve reference …`). A present layer prints `Already exists`, and D8's `Downloaded newer image` remains. |
+| E20 | `push`: no `manifestPushedInsteadOfIndex` auxiliary message (ctrs prints that note as a status line, so the client's note is missing); `push -a` of a repository without `latest` fails (`An image does not exist locally with the tag`); a missing tag and missing credentials fail in other words, the missing tag as a request error. |
+| E21 | `history` sizes are compressed sizes (4.13MB where Docker has 9.2MB), as E2. |
+| E22 | `save`: the OCI layout differs: no `blobs` and `blobs/sha256` directory members, blobs mode 0644 (Docker 0444), an `oci-layout` member and another `index.json`. |
+| E23 | `load` of a file that is not an archive, or of empty input, fails in ctrs's words (`failed to read entire block`, `not an image archive: …`); Docker's are `unexpected EOF` and `unrecognized image format`. |
+| E24 | `import`: `Config.Env` is `[]` where Docker has `null`; importing a file that is not a tar fails with `unexpected EOF`. |
+| E25 | `export`: tar modes carry the file-type bits (`040755`), and the entries Docker's container rootfs has (`.dockerenv`, `dev/console`, `dev/pts`, `dev/shm`, `etc/resolv.conf`) are missing. |
+| E26 | `image prune` reports the removed records' sizes (10.24kB for an imported image Docker counts as 970B), as D8 recorded. |
+| E27 | The build-cache prune refuses a `label` filter (`invalid filter 'label'`), so `system prune --filter label=…` fails after the other prunes ran. |
+| E28 | `events` has no network events (`create`, `destroy`). |
+| E29 | `update` errors lack Docker's `Cannot update container ID:` prefix. |
+| E30 | `diff` lists `A /etc/resolv.conf`, which Docker does not. |
+| E31 | `top` ignores `ps` options, and its columns are not those of the reference's `ps`; a stopped container's error says `Container`, Docker's `container`. |
+| E32 | `rename` to a taken name fails in other words. |
+| E33 | A refused login is answered with 401 and the registry's words; Docker's engine answers with another status (`login attempt to … failed with status: 401 Unauthorized`), so for stored credentials Docker prints `Login did not succeed, error: …` and both clients print `Stored credentials invalid or expired` on ctrs. |
+| E34 | `images REPOSITORY` with a registry port lists nothing (D8's finding), so `pull -a` cannot be checked through it. |
 
 ## Plugin host (lane C2)
 

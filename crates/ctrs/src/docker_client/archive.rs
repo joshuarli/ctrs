@@ -6,9 +6,9 @@
 //! `-o FILE` writes as Docker's `atomicwriter` does: a temporary file
 //! beside the target, mode 0600, renamed over the target only when the
 //! whole archive arrived. Two deliberate differences: an archive that
-//! breaks off, or a SIGINT or SIGTERM, leaves no file (Docker renames what
-//! it has), and the temporary file is removed before the process dies by
-//! that signal.
+//! breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT, leaves no file
+//! (Docker renames what it has), and the temporary file is removed before
+//! the process dies by that signal.
 
 use std::fs::File;
 use std::io;
@@ -305,9 +305,9 @@ extern "C" fn note_signal(signal: libc::c_int) {
     INTERRUPTED.store(signal, Ordering::Relaxed);
 }
 
-/// SIGINT and SIGTERM handlers, without `SA_RESTART`, so that a blocked
-/// read returns and the copy can clean up; the previous handlers come back
-/// on drop.
+/// SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers, without `SA_RESTART`,
+/// so that a blocked read returns and the copy can clean up; the previous
+/// handlers come back on drop, and the process then dies by the signal.
 struct SignalGuard {
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -316,7 +316,7 @@ impl SignalGuard {
     fn install() -> SignalGuard {
         INTERRUPTED.store(0, Ordering::Relaxed);
         let mut previous = Vec::new();
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
             // SAFETY: `sigaction` is a plain C struct; all-zero bits are a
             // valid value with an empty mask and no flags.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
