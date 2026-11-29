@@ -16,12 +16,18 @@ such `docker` is first on PATH, PATH has nothing else but /usr/bin, /bin,
 CTRS_SOCKET. Its TMPDIR is the scratch directory, longer than the Docker
 CLI's cancellation socket allows on macOS (CTRS-41).
 
+The installed-entrypoint case needs neither an engine nor the oracle: it
+runs the `ctrs-client` beside CTRS_BIN itself, as `cargo xtask host` or
+an installation leaves it, with only the pinned plugins installed.
+
 Environment:
   CTRS_BIN       the ctrs binary under test
-  ORACLE_DOCKER  the Docker CLI 29.10.0 executable
+  ORACLE_DOCKER  the Docker CLI 29.10.0 executable (not needed for
+                 installed-entrypoint alone)
   PLUGINS        a directory holding the pinned docker-buildx and docker-compose
   ENGINE         unix:///path or tcp://127.0.0.1:PORT; a TCP engine is
-                 reached through a Unix relay this harness runs
+                 reached through a Unix relay this harness runs (not needed
+                 for installed-entrypoint alone)
   TMPDIR         scratch root (default .work/tmp)
 
 Usage: tests/client/plugins_build.py [CASE...]
@@ -241,19 +247,21 @@ class World:
         root.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix='plugins-build-', dir=root)).resolve()
         self.short = Path(tempfile.mkdtemp(prefix='c2b', dir=short_socket_root())).resolve()
-        self.oracle = Path(os.environ['ORACLE_DOCKER'])
+        self.oracle = Path(os.environ.get('ORACLE_DOCKER', 'docker-oracle-not-given'))
         self.plugins = Path(os.environ['PLUGINS']).resolve()
         self.relay = None
-        engine = os.environ['ENGINE']
+        engine = os.environ.get('ENGINE', '')
         if engine.startswith('unix://'):
             self.socket = Path(engine[len('unix://'):])
         elif engine.startswith('tcp://'):
             host, port = engine[len('tcp://'):].rsplit(':', 1)
             self.socket = self.short / 'engine.sock'
             self.relay = Relay(self.socket, host, int(port))
-        else:
+        elif engine:
             raise SystemExit('ENGINE must be unix:///path or tcp://host:port')
-        self.engine = Engine(self.socket)
+        else:
+            self.socket = self.root / 'no-engine.sock'
+        self.engine = Engine(self.socket) if engine else None
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         shutil.copy2(os.environ['CTRS_BIN'], self.bin / 'ctrs')
@@ -271,7 +279,7 @@ class World:
         self.long_tmp.mkdir()
 
     def close(self) -> None:
-        for ref in self.images:
+        for ref in self.images if self.engine else []:
             self.engine.remove_image(ref)
         if self.relay:
             self.relay.close()
@@ -677,6 +685,28 @@ def case_audit(world: World) -> None:
         raise Fail(f'bake should run standalone against the client\'s engine: {bake[0]}')
 
 
+# --- installation --------------------------------------------------------------
+
+def case_installed_entrypoint(world: World) -> None:
+    """CTRS_BIN where `cargo xtask host` or an installation put it, with the `ctrs-client` beside it, runs Compose with only the pinned plugins installed: as `ctrs client`, and as `ctrs-client` by its path and from PATH."""
+    ctrs = Path(os.environ['CTRS_BIN']).absolute()
+    base = world.root / 'installed'
+    plugins = base / 'cfg' / 'cli-plugins'
+    plugins.mkdir(parents=True)
+    (base / 'home').mkdir()
+    for name in PINS[(platform.system(), platform.machine())]:
+        (plugins / name).symlink_to(world.plugins / name)
+    system = '/usr/bin:/bin:/usr/sbin:/sbin'
+    env = {'HOME': str(base / 'home'), 'DOCKER_CONFIG': str(base / 'cfg'), 'CTRS_SOCKET': str(base / 'absent.sock'), 'TMPDIR': str(world.long_tmp), 'LANG': 'C'}
+    for argv, path in (([str(ctrs), 'client'], f'{world.sentinels}:{system}'), ([str(ctrs.parent / 'ctrs-client')], f'{world.sentinels}:{system}'), (['ctrs-client'], f'{world.sentinels}:{ctrs.parent}:{system}')):
+        p = subprocess.run([*argv, 'compose', 'version'], cwd=base / 'home', env=dict(env, PATH=path), stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        got = (p.returncode, p.stdout.decode(errors='replace'), p.stderr.decode(errors='replace'))
+        if got != (0, 'Docker Compose version v5.5.0\n', ''):
+            raise Fail(f'{" ".join(argv)} compose version: {got}')
+
+
+STANDALONE = {'installed-entrypoint'}
+
 CASES = {name[5:].replace('_', '-'): fn for name, fn in globals().items() if name.startswith('case_')}
 
 
@@ -685,13 +715,15 @@ def main() -> int:
         print('\n'.join(CASES))
         return 0
     selected = sys.argv[1:] or list(CASES)
-    missing = [v for v in ('CTRS_BIN', 'ORACLE_DOCKER', 'PLUGINS', 'ENGINE') if not os.environ.get(v)]
+    standalone = not set(selected) - STANDALONE
+    needed = ('CTRS_BIN', 'PLUGINS') + (() if standalone else ('ORACLE_DOCKER', 'ENGINE'))
+    missing = [v for v in needed if not os.environ.get(v)]
     unknown = [s for s in selected if s not in CASES]
     if missing or unknown:
         print(f'unknown case: {" ".join(unknown)} (see --list)' if unknown else __doc__.strip(), file=sys.stderr)
         return 2
-    version = subprocess.run([os.environ['ORACLE_DOCKER'], '--version'], capture_output=True, text=True).stdout
-    if f'version {ORACLE_VERSION},' not in version:
+    version = '' if standalone else subprocess.run([os.environ['ORACLE_DOCKER'], '--version'], capture_output=True, text=True).stdout
+    if not standalone and f'version {ORACLE_VERSION},' not in version:
         print(f'ORACLE_DOCKER is {version.strip()!r}, want Docker CLI {ORACLE_VERSION}', file=sys.stderr)
         return 2
     pins = PINS.get((platform.system(), platform.machine()))
@@ -704,8 +736,9 @@ def main() -> int:
             print(f'{name} in PLUGINS is {got}, want the pinned {digest}', file=sys.stderr)
             return 2
     world = World()
-    v = world.engine.version()
-    print(f'engine: {v.get("Platform", {}).get("Name")} {v.get("Version")} (API {v.get("ApiVersion")}) at {os.environ["ENGINE"]}')
+    if world.engine:
+        v = world.engine.version()
+        print(f'engine: {v.get("Platform", {}).get("Name")} {v.get("Version")} (API {v.get("ApiVersion")}) at {os.environ["ENGINE"]}')
     print(f'oracle: {version.strip()}; plugins: {world.plugins} (pinned digests match); scratch: {world.root}')
     failed, skipped = [], []
     try:

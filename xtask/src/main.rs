@@ -3,7 +3,8 @@
 //!   guest    build ctrs-init for the guest and pack guest/out/initramfs.cpio
 //!   kernel   build the guest kernel into guest/out/Image (needs a Docker engine)
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
-//!   host     build the `ctrs` binary and sign it with the virtualization entitlement
+//!   host     build the `ctrs` binary, sign it with the virtualization entitlement,
+//!            and link `ctrs-client` to it beside it
 //!   linux    `ctrs` and `ctrs-init` for a Linux host, in target/linux/release
 //!            (built in a Linux container: needs a Docker engine, ctrs works)
 //!   all      guest + host
@@ -309,8 +310,28 @@ fn host(root: &Path, arch: Arch) -> io::Result<()> {
             .arg(root.join("crates/ctrs/ctrs.entitlements"))
             .arg(&bin))?;
     }
+    let link = link_client_entrypoint(&bin)?;
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
+    println!("{} -> {}", link.display(), fs::read_link(&link)?.display());
     Ok(())
+}
+
+/// Makes `ctrs-client` beside `bin` a symlink to it by its file name,
+/// replacing whatever was there in one rename.
+fn link_client_entrypoint(bin: &Path) -> io::Result<PathBuf> {
+    let name = bin.file_name().ok_or_else(|| io::Error::other(format!("{} names no file", bin.display())))?;
+    let link = bin.with_file_name("ctrs-client");
+    let staged = bin.with_file_name(".ctrs-client.new");
+    match fs::remove_file(&staged) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(name, &staged)?;
+    if let Err(e) = fs::rename(&staged, &link) {
+        let _ = fs::remove_file(&staged);
+        return Err(io::Error::new(e.kind(), format!("{}: {e}", link.display())));
+    }
+    Ok(link)
 }
 
 /// The Linux host build, native, in a container: amd64 runs the rust image
@@ -475,6 +496,28 @@ mod tests {
 
     fn arch(task: &str, v: &[&str], default: Arch) -> Result<Arch, String> {
         parse(task, &args(v), default).map(|o| o.arch)
+    }
+
+    #[test]
+    fn the_client_entrypoint_links_to_the_binary_and_replaces_a_stale_copy() {
+        let dir = std::env::temp_dir().join(format!("xtask-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ctrs");
+        fs::write(&bin, b"new build").unwrap();
+        fs::write(dir.join("ctrs-client"), b"an old copy").unwrap();
+        let link = link_client_entrypoint(&bin).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("ctrs"), "relative, so it follows the binary wherever both go");
+        assert_eq!(fs::read(&link).unwrap(), b"new build");
+        fs::write(&bin, b"rebuilt").unwrap();
+        assert_eq!(fs::read(link_client_entrypoint(&bin).unwrap()).unwrap(), b"rebuilt");
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "nothing staged is left: {names:?}");
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        assert!(link_client_entrypoint(&bin).is_err(), "a directory in the way fails rather than being replaced");
+        assert!(!dir.join(".ctrs-client.new").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Options whose guest experiments were rejected or kept private

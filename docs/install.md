@@ -10,7 +10,8 @@ root.
 Build from source:
 
 ```sh
-cargo xtask host    # target/release/ctrs, ad-hoc signed with com.apple.security.virtualization
+cargo xtask host    # target/release/ctrs, ad-hoc signed with com.apple.security.virtualization,
+                    # and target/release/ctrs-client -> ctrs
 ```
 
 or use a locally built `.work/release/ctrs-aarch64-apple-darwin` artifact
@@ -22,6 +23,7 @@ Then:
 ```sh
 mkdir -p ~/.local/bin
 cp target/release/ctrs ~/.local/bin/ctrs   # or any directory on PATH
+ln -sf ctrs ~/.local/bin/ctrs-client       # beside ctrs; see "The ctrs-client link"
 ctrs daemon &                              # or: ctrs engine start
 DOCKER_HOST=unix://$HOME/.local/share/ctrs/run/docker.sock docker run --rm alpine echo hello
 ```
@@ -53,6 +55,35 @@ expansion before the disk changes; free space and retry. The sparse capacity
 does not reserve 1 TiB of host storage. Back up authoritative data before an
 upgrade. Host power-loss and full-disk recovery guarantees remain unqualified.
 
+### The ctrs-client link
+
+Docker CLI plugins (Compose, buildx) run their client again through the
+executable named in `DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND`, a single
+path. `ctrs client` passes them `ctrs-client`, an executable beside `ctrs`
+that is `ctrs` itself: started by that name, ctrs is the native client.
+Without it, `ctrs client compose …`, `buildx …` and `build` fail and say
+how to make it; nothing else needs it.
+
+`cargo xtask host` makes it as a relative symlink, `ctrs-client -> ctrs`.
+Copy only `ctrs` when you install, and make the link again where it goes:
+`cp` follows the link and would install a second copy, which the client
+refuses because it is not the running executable. A symlink, unlike a
+hard link, keeps naming the right file after every rebuild or re-sign
+replaces `ctrs`.
+
+Plugins go in `~/.docker/cli-plugins` (or `$DOCKER_CONFIG/cli-plugins`),
+as for the Docker CLI. To check an installation, or a fresh `cargo xtask
+host` output (`CTRS_BIN=target/release/ctrs`), with the pinned Compose
+and buildx in a directory and neither an engine nor Docker needed:
+
+```sh
+CTRS_BIN=~/.local/bin/ctrs PLUGINS=/path/to/plugins tests/client/plugins_build.py installed-entrypoint
+```
+
+It runs `compose version` as `ctrs client`, as `ctrs-client` by its path
+and from `PATH`, with a fresh configuration whose only plugins are the
+pinned ones, and fails if any `docker` executable is called.
+
 ## Linux
 
 No systemd requirement. The static binaries are built in a container:
@@ -75,8 +106,10 @@ yet; see its sha256s). The binaries need a host with:
   container namespaces; nothing sandboxed is supported;
 - `iptables`/`nftables`-class networking handled by the agent's own
   netlink code — no external nft/`ip` helpers are needed;
-- musl static binaries: copy `ctrs` and `ctrs-init` onto the host; no
-  package installation at runtime.
+- musl static binaries: copy `ctrs` and `ctrs-init` onto the host and
+  make the `ctrs-client` link beside `ctrs` (`ln -s ctrs ctrs-client`,
+  see [the ctrs-client link](#the-ctrs-client-link)); no package
+  installation at runtime.
 
 Run it foreground as root:
 
@@ -101,7 +134,8 @@ docker contexts, and no shell configuration. To remove it:
 
 1. Stop the engine: `ctrs engine stop` (or `kill` the daemon; the VM exits
    with it).
-2. Remove the binary: `rm ~/.local/bin/ctrs` (or wherever you put it).
+2. Remove the binary and its link: `rm ~/.local/bin/ctrs ~/.local/bin/ctrs-client`
+   (or wherever you put them).
 3. **Destroy the private state** — this deletes every pulled image,
    container record and the VM disk; back up anything you want first:
    - default install: `rm -rf ~/.local/share/ctrs`
