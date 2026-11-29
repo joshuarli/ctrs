@@ -938,6 +938,8 @@ pub enum Error {
     Conflict(String),
     BadRequest(String),
     Unauthorized(String),
+    /// Docker's 503: a feature that needs something this engine is not.
+    Unavailable(String),
     Io(io::Error),
 }
 
@@ -3281,7 +3283,7 @@ impl Engine {
 
     /// [`Engine::volume_ensure`] with the local driver's options, which a
     /// new volume keeps (an existing one keeps its own).
-    pub fn volume_ensure_with(&self, name: &str, labels: serde_json::Value, options: std::collections::BTreeMap<String, String>) -> Result<super::volumes::Volume, Error> {
+    pub fn volume_ensure_with(&self, name: &str, labels: serde_json::Value, options: Option<std::collections::BTreeMap<String, String>>) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
         let v = self.lock_volumes().ensure_with(name, labels, false, options).map_err(Error::BadRequest)?;
         if new {
@@ -3303,12 +3305,17 @@ impl Engine {
         self.lock_volumes().get(name).cloned()
     }
 
+    /// Docker's volume removal: a volume in use stays, `force` or not;
+    /// `force` only forgives one that is not there.
     pub fn volume_remove(&self, name: &str, force: bool) -> Result<(), Error> {
         if self.volume_get(name).is_none() {
+            if force {
+                return Ok(());
+            }
             return Err(Error::NotFound(format!("get {name}: no such volume")));
         }
         let users = self.volume_users(name);
-        if !users.is_empty() && !force {
+        if !users.is_empty() {
             return Err(Error::Conflict(format!("remove {name}: volume is in use - [{}]", users.join(", "))));
         }
         self.delete_volume_data(name);
@@ -3786,7 +3793,7 @@ fn close_monitor(h: &mut HealthRun) {
 
 pub(super) fn error_text(e: &Error) -> String {
     match e {
-        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) => m.clone(),
+        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Unavailable(m) => m.clone(),
         Error::Io(e) => e.to_string(),
     }
 }

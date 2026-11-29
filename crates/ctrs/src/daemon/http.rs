@@ -65,6 +65,8 @@ pub struct Request {
     pub method: String,
     /// Path without the `/v1.xx` prefix or the query string.
     pub path: String,
+    /// The `/v1.xx` prefix's version; None for an unversioned path.
+    api_version: Option<String>,
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -74,6 +76,13 @@ pub struct Request {
 impl Request {
     pub fn query(&self, key: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Whether the request is served at API `v` or later, as moby's
+    /// `versions.GreaterThanOrEqualTo` reads it; an unversioned path is
+    /// served at the newest version.
+    pub fn api_at_least(&self, v: &str) -> bool {
+        self.api_version.as_deref().is_none_or(|asked| !newer_than(v, asked))
     }
 
     /// The query, for diagnostics: `a=1&b=2`, decoded and re-encoded so a
@@ -122,7 +131,7 @@ impl Request {
     /// container create), so it goes through the same code as a client's.
     pub fn internal(method: &str, path: &str, query: &[(&str, &str)], body: Vec<u8>) -> Request {
         let query = query.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        Request { method: method.to_owned(), path: path.to_owned(), query, headers: Vec::new(), body, framing: Framing::Empty }
+        Request { method: method.to_owned(), path: path.to_owned(), api_version: None, query, headers: Vec::new(), body, framing: Framing::Empty }
     }
 }
 
@@ -374,7 +383,7 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
             })
             .collect();
         let streamed = stream(&method, path);
-        let mut req = Request { method, path: path.to_owned(), query, headers, body: Vec::new(), framing };
+        let mut req = Request { method, path: path.to_owned(), api_version: api_version.map(str::to_owned), query, headers, body: Vec::new(), framing };
         if let Some(v) = api_version.filter(|v| newer_than(v, API_VERSION)) {
             serving(&req.method, &req.path, &req.query_string());
             if streamed || expects_continue(&req.headers) {
@@ -662,6 +671,15 @@ mod tests {
     }
 
     #[test]
+    fn a_request_is_served_at_its_path_version_or_the_newest() {
+        let at = |v: Option<&str>| Request { api_version: v.map(str::to_owned), ..Request::internal("POST", "/volumes/create", &[], Vec::new()) };
+        assert!(at(Some("1.42")).api_at_least("1.42"));
+        assert!(at(Some("1.47")).api_at_least("1.42"));
+        assert!(!at(Some("1.41")).api_at_least("1.42"));
+        assert!(at(None).api_at_least("1.42"));
+    }
+
+    #[test]
     fn decodes_query_values() {
         assert_eq!(percent_decode("docker.io%2Flibrary%2Falpine"), "docker.io/library/alpine");
         assert_eq!(percent_decode("a+b"), "a b");
@@ -923,7 +941,7 @@ mod body_tests {
     use std::io::Cursor;
 
     fn req_with(framing: Framing) -> Request {
-        Request { method: "POST".into(), path: "/x".into(), query: Vec::new(), headers: Vec::new(), body: Vec::new(), framing }
+        Request { method: "POST".into(), path: "/x".into(), api_version: None, query: Vec::new(), headers: Vec::new(), body: Vec::new(), framing }
     }
 
     fn body_of(bytes: &[u8], framing: Framing) -> io::Result<Vec<u8>> {

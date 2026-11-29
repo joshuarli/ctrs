@@ -119,6 +119,7 @@ pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
         Error::Conflict(m) => http::error(w, 409, &m),
         Error::BadRequest(m) => http::error(w, 400, &m),
         Error::Unauthorized(m) => http::error(w, 401, &m),
+        Error::Unavailable(m) => http::error(w, 503, &m),
         Error::Io(e) => http::error(w, 500, &e.to_string()),
     }
 }
@@ -1447,12 +1448,13 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
-                let v = engine.volume_ensure(&name, json!({}), anonymous)?;
+                let labels = if anonymous { json!({super::volumes::ANONYMOUS_LABEL: ""}) } else { Value::Null };
+                let v = engine.volume_ensure(&name, labels, anonymous)?;
                 let path = super::volumes::guest_path(&name);
                 let copy = if extra.split(',').any(|f| f == "nocopy") || subpath.is_some() { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
                 // mounted at its path by the guest at start, then bound in.
-                let mut vol = super::volumes::guest_mount_fields(&v.options, guest_bind_source, resolve_server);
+                let mut vol = super::volumes::guest_mount_fields(v.options.as_ref(), guest_bind_source, resolve_server);
                 if let Some(sub) = subpath {
                     if vol.is_empty() {
                         vol.push_str("\t\t\t\t");
@@ -1571,16 +1573,18 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             }
             _ => String::new(),
         };
-        // `--mount type=volume,volume-opt=…` creates the volume with those
-        // options when it does not exist yet, as Docker does.
-        let driver_opts = &m["VolumeOptions"]["DriverConfig"];
-        if kind == "volume" && !src.is_empty() && engine.volume_get(src).is_none() && !driver_opts.is_null() {
+        // `--mount type=volume,volume-label=…,volume-opt=…` creates the
+        // volume with those labels and options when it does not exist yet,
+        // as Docker does.
+        let volume_options = &m["VolumeOptions"];
+        if kind == "volume" && !src.is_empty() && engine.volume_get(src).is_none() && volume_options.is_object() {
+            let driver_opts = &volume_options["DriverConfig"];
             match driver_opts["Name"].as_str().unwrap_or("") {
                 "" | "local" => {}
                 d => return Err(Error::BadRequest(format!("Ctrs supports only local volumes, not {d}"))),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
-            engine.volume_ensure_with(src, m["VolumeOptions"]["Labels"].clone(), options)?;
+            engine.volume_ensure_with(src, volume_options["Labels"].clone(), options)?;
         }
         let create = extra.split(',').any(|f| f == "create");
         let extra = extra.split(',').filter(|f| *f != "create").collect::<Vec<_>>().join(",");
@@ -1644,14 +1648,21 @@ fn volume_json(v: &super::volumes::Volume) -> Value {
         "Driver": "local",
         "Mountpoint": super::volumes::guest_path(&v.name),
         "CreatedAt": time::rfc3339(std::time::UNIX_EPOCH + Duration::from_nanos(v.created_ns)),
-        "Labels": if v.labels.is_object() { v.labels.clone() } else { json!({}) },
+        "Labels": if v.labels.is_object() { v.labels.clone() } else { Value::Null },
         "Scope": "local",
         "Options": v.options,
     })
 }
 
+/// Cluster volumes (`ClusterVolumeSpec`, API 1.42) are Swarm's, and this
+/// engine is never a swarm manager.
+const NOT_A_SWARM_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
+
 fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    if !body["ClusterVolumeSpec"].is_null() && req.api_at_least("1.42") {
+        return Err(Error::Unavailable(NOT_A_SWARM_MANAGER.into()));
+    }
     match body["Driver"].as_str().unwrap_or("local") {
         "" | "local" => {}
         d => return Err(Error::BadRequest(format!("Ctrs supports only local volumes, not {d}"))),

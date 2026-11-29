@@ -15,6 +15,9 @@ pub fn guest_path(name: &str) -> String {
     format!("/var/lib/ctrs/volumes/{name}/_data")
 }
 
+/// The label Docker gives every anonymous volume.
+pub const ANONYMOUS_LABEL: &str = "com.docker.volume.anonymous";
+
 /// Docker's rule: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
 pub fn valid_name(name: &str) -> bool {
     name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -29,9 +32,10 @@ pub struct Volume {
     #[serde(default)]
     pub anonymous: bool,
     /// The local driver's options (`--opt`, Compose `driver_opts`):
-    /// `type`, `device`, `o`. Empty for a plain directory.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub options: BTreeMap<String, String>,
+    /// `type`, `device`, `o`, as the request gave them; None when it gave
+    /// none, as for a plain directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug)]
@@ -73,12 +77,12 @@ impl Volumes {
 
     /// Creates the volume if it does not exist yet; returns it either way.
     pub fn ensure(&mut self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<Volume, String> {
-        self.ensure_with(name, labels, anonymous, BTreeMap::new())
+        self.ensure_with(name, labels, anonymous, None)
     }
 
     /// [`Volumes::ensure`] with the local driver's options for a new volume.
     /// An existing volume keeps its own, as Docker's local driver does.
-    pub fn ensure_with(&mut self, name: &str, labels: serde_json::Value, anonymous: bool, options: BTreeMap<String, String>) -> Result<Volume, String> {
+    pub fn ensure_with(&mut self, name: &str, labels: serde_json::Value, anonymous: bool, options: Option<BTreeMap<String, String>>) -> Result<Volume, String> {
         if !valid_name(name) {
             return Err(format!("invalid volume name {name:?}: only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"));
         }
@@ -110,10 +114,10 @@ impl Volumes {
 
 /// Checks `DriverOpts` for the local driver as Docker's does: only `type`,
 /// `device` and `o`, and none of them alone (`size` needs a quota-capable
-/// filesystem, which the data disk is not).
-pub fn local_options(opts: &serde_json::Value) -> Result<BTreeMap<String, String>, String> {
+/// filesystem, which the data disk is not). None when no options were given.
+pub fn local_options(opts: &serde_json::Value) -> Result<Option<BTreeMap<String, String>>, String> {
     let mut out = BTreeMap::new();
-    let Some(map) = opts.as_object() else { return Ok(out) };
+    let Some(map) = opts.as_object() else { return Ok(None) };
     for (k, v) in map {
         let v = v.as_str().unwrap_or_default();
         match k.as_str() {
@@ -138,7 +142,7 @@ pub fn local_options(opts: &serde_json::Value) -> Result<BTreeMap<String, String
             return Err("port not allowed in CIFS device URL, include 'port' in 'o='".into());
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Mount flags by option word, as Docker's `mount.ParseOptions` reads `o`:
@@ -198,7 +202,8 @@ pub fn mount_options(o: &str) -> (u64, String) {
 /// `host_path` maps a bind device to the guest's path for it; `resolve`
 /// turns an NFS or CIFS server name into an address (None leaves it, and
 /// the guest reports it at start, as Docker does).
-pub fn guest_mount_fields(options: &BTreeMap<String, String>, host_path: impl Fn(&str) -> String, resolve: impl Fn(&str) -> Option<String>) -> String {
+pub fn guest_mount_fields(options: Option<&BTreeMap<String, String>>, host_path: impl Fn(&str) -> String, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let Some(options) = options else { return String::new() };
     let Some(kind) = options.get("type").filter(|t| !t.is_empty()) else { return String::new() };
     let device = options.get("device").cloned().unwrap_or_default();
     let (flags, mut data) = mount_options(options.get("o").map_or("", String::as_str));
@@ -246,10 +251,10 @@ mod tests {
 
     #[test]
     fn local_options_like_docker() {
-        let o = local_options(&json!({"type": "none", "o": "bind", "device": "/Users/me/data"})).unwrap();
+        let o = local_options(&json!({"type": "none", "o": "bind", "device": "/Users/me/data"})).unwrap().unwrap();
         assert_eq!(o.len(), 3);
-        assert!(local_options(&json!({})).unwrap().is_empty());
-        assert!(local_options(&serde_json::Value::Null).unwrap().is_empty());
+        assert_eq!(local_options(&json!({})).unwrap(), Some(BTreeMap::new()));
+        assert_eq!(local_options(&serde_json::Value::Null).unwrap(), None);
         assert_eq!(local_options(&json!({"type": "nfs"})).unwrap_err(), "missing required option: \"device\"");
         assert_eq!(local_options(&json!({"device": ":/x"})).unwrap_err(), "missing required option: \"type\"");
         assert_eq!(local_options(&json!({"o": "addr=1.2.3.4", "type": "nfs"})).unwrap_err(), "missing required option: \"device\"");
@@ -270,23 +275,24 @@ mod tests {
 
     #[test]
     fn guest_fields() {
-        let opts = |v: serde_json::Value| local_options(&v).unwrap();
+        let opts = |v: serde_json::Value| local_options(&v).unwrap().unwrap();
         let mac = |p: &str| format!("/mnt/mac{p}");
         let dns = |h: &str| (h == "nas.local").then(|| "10.0.0.9".to_owned());
-        assert_eq!(guest_mount_fields(&BTreeMap::new(), mac, dns), "");
-        assert_eq!(guest_mount_fields(&opts(json!({"type": "none", "o": "bind", "device": "/Users/me/d"})), mac, dns), "\tnone\t/mnt/mac/Users/me/d\t1000\t");
+        assert_eq!(guest_mount_fields(None, mac, dns), "");
+        assert_eq!(guest_mount_fields(Some(&BTreeMap::new()), mac, dns), "");
+        assert_eq!(guest_mount_fields(Some(&opts(json!({"type": "none", "o": "bind", "device": "/Users/me/d"}))), mac, dns), "\tnone\t/mnt/mac/Users/me/d\t1000\t");
         assert_eq!(
-            guest_mount_fields(&opts(json!({"type": "tmpfs", "device": "tmpfs", "o": "size=100m,uid=1000"})), mac, dns),
+            guest_mount_fields(Some(&opts(json!({"type": "tmpfs", "device": "tmpfs", "o": "size=100m,uid=1000"}))), mac, dns),
             "\ttmpfs\ttmpfs\t0\tsize=100m,uid=1000"
         );
         assert_eq!(
-            guest_mount_fields(&opts(json!({"type": "nfs", "device": ":/export", "o": "addr=nas.local,rw,nfsvers=4"})), mac, dns),
+            guest_mount_fields(Some(&opts(json!({"type": "nfs", "device": ":/export", "o": "addr=nas.local,rw,nfsvers=4"}))), mac, dns),
             "\tnfs\t:/export\t0\taddr=10.0.0.9,nfsvers=4"
         );
         // A name that does not resolve is left for the guest to report.
-        assert_eq!(guest_mount_fields(&opts(json!({"type": "nfs", "device": ":/e", "o": "addr=gone"})), mac, dns), "\tnfs\t:/e\t0\taddr=gone");
+        assert_eq!(guest_mount_fields(Some(&opts(json!({"type": "nfs", "device": ":/e", "o": "addr=gone"}))), mac, dns), "\tnfs\t:/e\t0\taddr=gone");
         assert_eq!(
-            guest_mount_fields(&opts(json!({"type": "cifs", "device": "//nas.local/share", "o": "username=u,password=p"})), mac, dns),
+            guest_mount_fields(Some(&opts(json!({"type": "cifs", "device": "//nas.local/share", "o": "username=u,password=p"}))), mac, dns),
             "\tcifs\t//10.0.0.9/share\t0\tusername=u,password=p"
         );
     }

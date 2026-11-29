@@ -1014,6 +1014,51 @@ if want volumes; then
   fails volume-option-no-device 'create cs-vo-bad: missing required option: "device"' $D volume create --opt type=nfs cs-vo-bad
   for v in cs-vo-bind cs-vo-empty cs-vo-ro cs-vo-tmp cs-vo-nfs cs-vo-missing cs-vo-bad; do $D volume rm -f "$v" >/dev/null 2>&1; done
   rm -r "$vd" "$ve"
+
+  section "volume records"
+  # A volume shows the labels and options it was made with, null when none
+  # were given; an anonymous one carries Docker's anonymous label. Cluster
+  # volume options need a swarm manager, and `rm -f` forgives only a
+  # missing volume, never one in use.
+  vr="cs-vr-plain cs-vr-given cs-vr-empty cs-vr-implicit cs-vr-mount cs-vr-mount-opts cs-vr-nocopy cs-vr-cluster cs-vr-old-api cs-vr-used cs-vr-missing"
+  for v in $vr; do $D volume rm -f "$v" >/dev/null 2>&1; done
+  shown='{{json .Labels}} {{json .Options}}'
+  $D volume create cs-vr-plain >/dev/null
+  eq volume-labels-options-none "null null" $D volume inspect -f "$shown" cs-vr-plain
+  $D volume create --label a=b --opt type=tmpfs --opt device=tmpfs cs-vr-given >/dev/null
+  eq volume-labels-options-given '{"a":"b"} {"device":"tmpfs","type":"tmpfs"}' $D volume inspect -f "$shown" cs-vr-given
+  api POST /volumes/create '{"Name":"cs-vr-empty","Labels":{},"DriverOpts":{}}' >/dev/null
+  eq volume-labels-options-empty "{} {}" $D volume inspect -f "$shown" cs-vr-empty
+  listed_volume() { api GET "/volumes?filters=%7B%22name%22%3A%5B%22$1%22%5D%7D" | grep -oE '"(Labels|Options)":[^,}]*'; }
+  eq volume-list-labels-options-none '"Labels":null|"Options":null' listed_volume cs-vr-plain
+  $D run --rm -v cs-vr-implicit:/v "$I" true
+  eq volume-implicit-labels-options "null null" $D volume inspect -f "$shown" cs-vr-implicit
+  named cs-vr-anon
+  $D create --name cs-vr-anon -v /anon "$I" true >/dev/null
+  anon=$($D inspect -f '{{range .Mounts}}{{.Name}}{{end}}' cs-vr-anon)
+  eq volume-anonymous-label '{"com.docker.volume.anonymous":""} null' $D volume inspect -f "$shown" "$anon"
+  eq volume-anonymous-label-filter "$anon" $D volume ls -q --filter label=com.docker.volume.anonymous --filter "name=$anon"
+  $D run --rm --mount type=volume,src=cs-vr-mount,dst=/m,volume-label=a=b "$I" true
+  eq volume-mount-labels '{"a":"b"} null' $D volume inspect -f "$shown" cs-vr-mount
+  $D run --rm --mount type=volume,src=cs-vr-mount-opts,dst=/m,volume-label=a=b,volume-opt=type=tmpfs,volume-opt=device=tmpfs "$I" true
+  eq volume-mount-labels-options '{"a":"b"} {"device":"tmpfs","type":"tmpfs"}' $D volume inspect -f "$shown" cs-vr-mount-opts
+  $D run --rm --mount type=volume,src=cs-vr-nocopy,dst=/m,volume-nocopy "$I" true
+  eq volume-mount-no-labels-options "null null" $D volume inspect -f "$shown" cs-vr-nocopy
+  swarm='This node is not a swarm manager. Use "docker swarm init" or "docker swarm join" to connect this node to swarm and try again.'
+  fails volume-cluster-options-refused "Error response from daemon: $swarm" $D volume create --group g cs-vr-cluster
+  has volume-cluster-spec-refused '503 {"message":"This node is not a swarm manager. Use' sh -c "curl -sS --unix-socket '$SOCK' -X POST -H 'Content-Type: application/json' -d '{\"Name\":\"cs-vr-cluster\",\"ClusterVolumeSpec\":{}}' -o '$TMPDIR/cs-vr-body' -w '%{http_code} ' http://engine/v1.47/volumes/create && cat '$TMPDIR/cs-vr-body'; rm -f '$TMPDIR/cs-vr-body'"
+  eq volume-cluster-not-made "" $D volume ls -q --filter name=cs-vr-cluster
+  eq volume-cluster-spec-ignored-before-1.42 "201 cs-vr-old-api" sh -c "curl -sS --unix-socket '$SOCK' -X POST -H 'Content-Type: application/json' -d '{\"Name\":\"cs-vr-old-api\",\"ClusterVolumeSpec\":{}}' -o /dev/null -w '%{http_code}' http://engine/v1.41/volumes/create; printf ' '; $D volume ls -q --filter name=cs-vr-old-api"
+  eq volume-rm-force-missing "cs-vr-missing" $D volume rm -f cs-vr-missing
+  eq volume-rm-force-missing-api "204" curl -sS --unix-socket "$SOCK" -X DELETE -o /dev/null -w '%{http_code}' "http://engine/v1.47/volumes/cs-vr-missing?force=1"
+  fails volume-rm-missing "no such volume" $D volume rm cs-vr-missing
+  named cs-vr-user
+  $D run -d --name cs-vr-user -v cs-vr-used:/v "$I" sleep 300 >/dev/null
+  fails volume-rm-force-in-use "volume is in use" $D volume rm -f cs-vr-used
+  eq volume-rm-force-in-use-kept "cs-vr-used" $D volume ls -q --filter name=cs-vr-used
+  cleanup
+  $D volume rm -f "$anon" >/dev/null 2>&1
+  for v in $vr; do $D volume rm -f "$v" >/dev/null 2>&1; done
 fi
 
 if want logs; then
