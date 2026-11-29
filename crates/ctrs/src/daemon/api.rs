@@ -1412,6 +1412,10 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     }
     match result {
         Ok(image) => {
+            if let Err(e) = engine.unpack(&image) {
+                crate::diag::warn!("image pull could not unpack", image = reference.short(), error = e);
+                return Err((500, format!("failed to unpack image: {e}")));
+            }
             // Docker reports the digest it was asked for: the index's, if any.
             line(json!({"status": format!("Digest: {}", image.index_digest.as_ref().unwrap_or(&image.digest))}));
             line(json!({"status": format!("Status: Downloaded newer image for {}", image.name)}));

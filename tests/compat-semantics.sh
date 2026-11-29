@@ -1720,6 +1720,20 @@ if want sizes; then
     eq "image-size-$c" "$c yes" sh -c 'printf "%s\n" "$1" | grep "^$2 "' _ "$sizes" "$c"
   done
   eq image-in-use-mark "U" sh -c "$D images '$I' | awk 'NR == 2 { print \$NF }'"
+  # A pull unpacks what it fetched, so an image no container has used
+  # counts its layers unpacked. No other check runs this one.
+  fresh=public.ecr.aws/docker/library/hello-world:latest
+  $D rmi -f "$fresh" >/dev/null 2>&1
+  $D pull -q "$fresh" >/dev/null
+  unpacked_now() {
+    unpacked_rows=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$fresh%22%5D%7D") || return 1
+    case $unpacked_rows in
+      *'"Unpacked":'[1-9]*) echo yes ;;
+      *) printf 'no: %s\n' "$unpacked_rows" ;;
+    esac
+  }
+  eq image-size-unpacked-at-pull yes unpacked_now
+  $D rmi -f "$fresh" >/dev/null 2>&1
   cleanup
 fi
 

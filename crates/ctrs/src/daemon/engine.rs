@@ -2212,6 +2212,12 @@ impl Engine {
         self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
+    /// Unpacks every layer of `image` the guest does not have, as Docker's
+    /// containerd store unpacks a pull. Wakes the VM.
+    pub fn unpack(&self, image: &Image) -> io::Result<()> {
+        self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))
+    }
+
     /// What each of `image`'s layers takes unpacked, in order, as `du`
     /// counts it: the sizes Docker's history reads from its snapshotter,
     /// which has every layer of a pulled image unpacked. A layer the guest
