@@ -26,7 +26,7 @@ use super::base64::Alphabet;
 use super::manifest::Descriptor;
 use super::manifest::ImageManifest;
 use super::manifest::Platform;
-use super::opts::go_quote;
+use super::opts;
 use super::reference::Named;
 use super::value;
 use super::value::Value;
@@ -119,7 +119,7 @@ impl std::fmt::Display for RegistryError {
             },
             RegistryError::Code(code) => f.write_str(&code_text(code)),
             RegistryError::Error { code, message } => write!(f, "{}: {message}", code_text(code)),
-            RegistryError::UnexpectedResponse { status, cause, body } => write!(f, "error parsing HTTP {status} response body: {cause}: {}", go_quote(&String::from_utf8_lossy(body))),
+            RegistryError::UnexpectedResponse { status, cause, body } => write!(f, "error parsing HTTP {status} response body: {cause}: {}", opts::go_quote(&String::from_utf8_lossy(body))),
             RegistryError::UnexpectedStatus(status) => write!(f, "received unexpected HTTP status: {status}"),
             RegistryError::Other(text) => f.write_str(text),
         }
@@ -822,7 +822,7 @@ fn encode_query(pairs: &[(String, String)]) -> String {
 /// `*url.Error`'s text.
 fn url_error(method: &str, url: &str, cause: &str) -> String {
     let op: String = method.chars().take(1).chain(method.chars().skip(1).flat_map(char::to_lowercase)).collect();
-    format!("{op} {}: {cause}", go_quote(url))
+    format!("{op} {}: {cause}", opts::go_quote(url))
 }
 
 /// The error Go's transport reports for a request that got no response.
@@ -1176,7 +1176,7 @@ fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], chal
         } else if folds(key, "issued_at") {
             issued = match v {
                 Value::Nil => issued,
-                Value::Str(text) => Some(rfc3339(text).ok_or_else(|| undecodable(format!("parsing time {} as \"2006-01-02T15:04:05Z07:00\": cannot parse {} as \"2006\"", go_quote(text), go_quote(text))))?),
+                Value::Str(text) => Some(rfc3339(text).ok_or_else(|| undecodable(format!("parsing time {} as \"2006-01-02T15:04:05Z07:00\": cannot parse {} as \"2006\"", opts::go_quote(text), opts::go_quote(text))))?),
                 other => return Err(undecodable(g.mismatch(other, "issued_at", "time.Time"))),
             };
         }
@@ -1481,7 +1481,7 @@ impl Repository {
                 match head.status {
                     200..=399 => {
                         let Some(length) = head.header("Content-Length") else { return Err(RegistryError::Other(format!("missing content-length header for request: {}", stat.text()))) };
-                        length.parse::<i64>().map_err(|_| RegistryError::Other(format!("error parsing content-length: strconv.ParseInt: parsing {}: invalid syntax", go_quote(length))))?;
+                        length.parse::<i64>().map_err(|_| RegistryError::Other(format!("error parsing content-length: strconv.ParseInt: parsing {}: invalid syntax", opts::go_quote(length))))?;
                         Ok(Mounted::Mounted)
                     }
                     404 => Err(RegistryError::Other("unknown blob".to_owned())),
@@ -1668,7 +1668,7 @@ impl RegistryClient {
 
 /// `getManifestOptionsFromReference`: the tag, else the digest.
 fn manifest_reference(named: &Named) -> Result<String, RegistryError> {
-    named.tag.clone().or_else(|| named.digest.clone()).ok_or_else(|| RegistryError::Other(format!("image manifest for {} does not exist", go_quote(&named.full()))))
+    named.tag.clone().or_else(|| named.digest.clone()).ok_or_else(|| RegistryError::Other(format!("image manifest for {} does not exist", opts::go_quote(&named.full()))))
 }
 
 /// `validateManifestDigest`'s check of a reference that names a digest.

@@ -15,7 +15,6 @@ use super::base64;
 use super::base64::Alphabet;
 use super::flags::Spec;
 use super::opts;
-use super::opts::go_quote;
 use super::reference::Named;
 use super::registry_client;
 use super::registry_client::GoDecoder;
@@ -311,7 +310,10 @@ impl Store {
         std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&dir).map_err(|e| format!("mkdir {}: {}", dir.display(), super::errno_text(&e)))?;
         let path = dir.join(filesafe(&manifest.full()));
         let temp = self.root.join(format!(".{}.{}.tmp", filesafe(&manifest.full()), std::process::id()));
-        let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(&temp).and_then(|mut f| io::Write::write_all(&mut f, image.to_json().as_bytes()));
+        let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(&temp).and_then(|mut f| {
+            io::Write::write_all(&mut f, image.to_json().as_bytes())?;
+            f.sync_all()
+        });
         if let Err(e) = written.and_then(|()| std::fs::rename(&temp, &path)) {
             let _ = std::fs::remove_file(&temp);
             return Err(format!("open {}: {}", path.display(), super::errno_text(&e)));
@@ -519,7 +521,7 @@ fn manifest_descriptor(target: &Named, image: &ImageManifest) -> Result<ListEntr
     }
     let d = &image.descriptor;
     let platform = d.platform.as_ref().map(|p| PlatformSpec { architecture: p.architecture.clone(), os: p.os.clone(), os_version: p.os_version.clone(), os_features: p.os_features.clone(), variant: p.variant.clone(), features: Vec::new() }).unwrap_or_default();
-    registry_client::validate_digest(&d.digest).map_err(|e| format!("digest parse of image {} failed: {e}", go_quote(&image.reference_text())))?;
+    registry_client::validate_digest(&d.digest).map_err(|e| format!("digest parse of image {} failed: {e}", opts::go_quote(&image.reference_text())))?;
     Ok(ListEntry { media_type: d.media_type.clone(), size: d.size, digest: d.digest.clone(), platform, ..ListEntry::default() })
 }
 
@@ -597,7 +599,7 @@ fn annotate(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     set(&mut platform.variant, "variant");
     set(&mut platform.os_version, "os-version");
     if platform.os.is_empty() || platform.architecture.is_empty() {
-        return Err(Failure::general(format!("manifest entry for image has missing os/architecture: {}/{}", go_quote(&platform.os), go_quote(&platform.architecture))));
+        return Err(Failure::general(format!("manifest entry for image has missing os/architecture: {}/{}", opts::go_quote(&platform.os), opts::go_quote(&platform.architecture))));
     }
     check_platform(&format_all(platform)).map_err(|e| Failure::general(format!("manifest entry for image has invalid platform: {e}")))?;
     store.save(&target, &named, &image).map_err(Failure::general)
@@ -662,7 +664,7 @@ fn check_platform(spec: &str) -> Result<(), String> {
     const SPECIFIER_RE: &str = "^[A-Za-z0-9_.-]+$";
     let invalid = |detail: String| Err(format!("{detail}: invalid argument"));
     if spec.contains('*') {
-        return invalid(format!("{}: wildcards not yet supported", go_quote(spec)));
+        return invalid(format!("{}: wildcards not yet supported", opts::go_quote(spec)));
     }
     let parts: Vec<&str> = spec.splitn(4, '/').collect();
     let component = |s: &str, extra: &[u8]| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || extra.contains(&b));
@@ -680,11 +682,11 @@ fn check_platform(spec: &str) -> Result<(), String> {
             })
     };
     if !os_ok(parts[0]) {
-        return invalid(format!("{} is an invalid OS component of {}: OSAndVersion specifier component must match {}", go_quote(parts[0]), go_quote(spec), go_quote(OS_RE)));
+        return invalid(format!("{} is an invalid OS component of {}: OSAndVersion specifier component must match {}", opts::go_quote(parts[0]), opts::go_quote(spec), opts::go_quote(OS_RE)));
     }
     for part in &parts[1..] {
         if !component(part, b".") {
-            return invalid(format!("{} is an invalid component of {}: platform specifier component must match {}", go_quote(part), go_quote(spec), go_quote(SPECIFIER_RE)));
+            return invalid(format!("{} is an invalid component of {}: platform specifier component must match {}", opts::go_quote(part), opts::go_quote(spec), opts::go_quote(SPECIFIER_RE)));
         }
     }
     match parts.len() {
@@ -703,11 +705,11 @@ fn check_platform(spec: &str) -> Result<(), String> {
             if KNOWN_OS.contains(&os.as_str()) || KNOWN_ARCH.contains(&arch.as_str()) {
                 Ok(())
             } else {
-                invalid(format!("{}: unknown operating system or architecture", go_quote(spec)))
+                invalid(format!("{}: unknown operating system or architecture", opts::go_quote(spec)))
             }
         }
         2 | 3 => Ok(()),
-        _ => invalid(format!("{}: cannot parse platform specifier", go_quote(spec))),
+        _ => invalid(format!("{}: cannot parse platform specifier", opts::go_quote(spec))),
     }
 }
 
@@ -930,5 +932,20 @@ mod tests {
         assert_eq!(m.raw, b"{}");
         assert_eq!(m.oci.unwrap().canonical, br#"{"schemaVersion":2,"config":{"digest":"sha256:01"},"layers":[]}"#.to_vec());
         assert_eq!(decode_stored(br#"{"Ref":"alpine"}"#, Path::new("/x")).unwrap_err(), "repository name must be canonical");
+        assert!(decode_stored(br#"{"Ref":"localhost:5000/a/b:1","Unknown":[1,{}]}"#, Path::new("/x")).is_ok(), "fields Docker does not know are ignored");
+        assert!(decode_stored(br#"{"Ref":"localhost:5000/a/b:1""#, Path::new("/x")).is_err(), "a cut file is an error");
+    }
+
+    #[test]
+    fn files_older_clients_wrote_get_their_descriptor_from_the_payload() {
+        let manifest = r#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"digest":"sha256:01"},"layers":[]}"#;
+        let digest = registry_client::digest_of(manifest.as_bytes());
+        let old = format!(r#"{{"Ref":"localhost:5000/a/b:1","SchemaV2Manifest":{manifest},"Digest":"{digest}","Platform":{{"architecture":"arm64","os":"linux","variant":"v8"}}}}"#);
+        let m = decode_stored(old.as_bytes(), Path::new("/x")).unwrap();
+        assert_eq!((m.descriptor.digest.as_str(), m.descriptor.size, m.descriptor.media_type.as_str()), (digest.as_str(), manifest.len() as i64, registry_client::DOCKER_MANIFEST));
+        assert_eq!(m.descriptor.platform.map(|p| (p.architecture, p.variant)), Some(("arm64".to_owned(), "v8".to_owned())));
+        let wrong = old.replace(&digest, &registry_client::digest_of(b"other"));
+        let e = decode_stored(wrong.as_bytes(), Path::new("/m/f")).unwrap_err();
+        assert!(e.starts_with("invalid manifest file /m/f: image manifest digest mismatch ("), "{e}");
     }
 }

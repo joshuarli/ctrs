@@ -85,6 +85,28 @@ pub enum SendError {
     Other(String),
 }
 
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Connect(e) => write!(f, "connection failed: {e}"),
+            SendError::NotTls => f.write_str("the server answered TLS with something else"),
+            SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
+            SendError::Tls(text) => write!(f, "TLS failed: {text}"),
+            SendError::Timeout => f.write_str("the request timed out"),
+            SendError::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SendError::Connect(e) => Some(e),
+            SendError::NotTls | SendError::UnknownAuthority | SendError::Tls(_) | SendError::Timeout | SendError::Other(_) => None,
+        }
+    }
+}
+
 /// A blocking HTTP/1.1 client.
 pub struct HttpClient {
     client: h12tiny_client_sync::Client,
@@ -98,9 +120,13 @@ impl std::fmt::Debug for HttpClient {
 
 impl HttpClient {
     /// A client whose connections, TLS handshakes included, must be made
-    /// within `connect_timeout`. With [`TlsVerification::System`] the
-    /// platform's trust store is read now, and a store that cannot be read
-    /// is an error.
+    /// within `connect_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// With [`TlsVerification::System`] the platform's trust store is read
+    /// now, and a store that cannot be read is an error; a zero
+    /// `connect_timeout` is one too.
     pub fn new(verification: TlsVerification, connect_timeout: Duration) -> Result<HttpClient, String> {
         let tls = match verification {
             TlsVerification::System => h12tiny_client_sync::ClientTlsConfigBuilder::new().build().map_err(|e| e.to_string())?,
@@ -117,6 +143,10 @@ impl HttpClient {
 
     /// Sends one request. `timeout` bounds writing it and reading the
     /// response head, not the body.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] says why no response arrived.
     pub fn send(&self, request: HttpRequest<'_>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
         let method = http::Method::from_bytes(request.method.as_bytes()).map_err(|_| SendError::Other(format!("unsupported method {}", request.method)))?;
         let mut builder = http::Request::builder().method(method).uri(request.url);
@@ -152,6 +182,7 @@ fn classify(error: h12tiny_client_sync::Error) -> SendError {
             Some(other) => SendError::Tls(other.to_string()),
             None => SendError::Tls(error.to_string()),
         },
+        ErrorKind::AbsoluteUriRequired | ErrorKind::InvalidPort | ErrorKind::UnsupportedScheme | ErrorKind::TlsUnavailable | ErrorKind::Alpn | ErrorKind::UnsupportedVersion | ErrorKind::UnsupportedUpgrade | ErrorKind::SendRequest | ErrorKind::Response | ErrorKind::InvalidTimeout => SendError::Other(error.to_string()),
         _ => SendError::Other(error.to_string()),
     }
 }
