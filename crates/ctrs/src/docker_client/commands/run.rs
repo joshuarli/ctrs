@@ -281,7 +281,7 @@ fn run_run(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> 
     let env = cli.env.clone();
     let status = ExitWait::send(cli.api()?, &id, container.auto_remove);
     let wait_socket = status.canceller();
-    let stop = |socket: &Option<std::os::unix::net::UnixStream>| {
+    let stop = |socket: &Option<super::super::transport::Conn>| {
         if let Some(s) = socket {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }

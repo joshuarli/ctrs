@@ -420,15 +420,17 @@ pub fn bake(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     forward(cli, &["bake"], args)
 }
 
-/// `system dial-stdio`.
+/// `system dial-stdio`: the client is made and pings first, as Docker's
+/// `Client()` does, then the raw connection is relayed.
 pub fn dial_stdio_command(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     if !args.is_empty() {
         let path = format!("{} system dial-stdio", cli.program);
         return Err(Failure::general(format!("{}: '{path}' accepts no arguments\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));
     }
-    cli.api()?;
-    let socket = cli.endpoint()?.socket.clone();
-    dial_stdio(&socket).map_err(|e| Failure::general(e.to_string()))
+    let api = cli.api()?;
+    api.ping();
+    let transport = api.transport().clone();
+    dial_stdio(&transport).map_err(|e| Failure::general(e.to_string()))
 }
 
 /// What the Docker CLI checks before it runs any command: only a `builder`
@@ -656,8 +658,8 @@ fn names_builder(command: &[String], env: Option<&str>) -> bool {
 /// `system dial-stdio`: the engine connection on stdin and stdout, for a
 /// plugin that reaches the engine through the client (and over SSH). Ends
 /// when the engine closes; stdin's end only closes the sending half.
-pub fn dial_stdio(socket: &Path) -> io::Result<()> {
-    let conn = super::transport::connect(socket).map_err(|e| io::Error::new(e.kind(), format!("failed to open the raw stream connection: dial unix {}: connect: {}", socket.display(), errno_text(&e))))?;
+pub fn dial_stdio(transport: &super::transport::Transport) -> io::Result<()> {
+    let conn = transport.dialer().connect(None).map_err(|e| io::Error::other(format!("failed to open the raw stream connection: {}", e.text())))?;
     let (stop, stopped) = UnixStream::pair()?;
     std::thread::scope(|s| {
         let upload = s.spawn(|| copy_stdin(&conn, &stopped));
@@ -671,7 +673,7 @@ pub fn dial_stdio(socket: &Path) -> io::Result<()> {
 
 /// Stdin to the engine until stdin ends, then closes the sending half;
 /// returns early once `stop` is closed.
-fn copy_stdin(conn: &UnixStream, stop: &UnixStream) -> io::Result<()> {
+fn copy_stdin(conn: &super::transport::Conn, stop: &UnixStream) -> io::Result<()> {
     let mut buf = vec![0; 64 * 1024];
     loop {
         let mut fds = [libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
@@ -707,7 +709,7 @@ fn copy_stdin(conn: &UnixStream, stop: &UnixStream) -> io::Result<()> {
 
 /// Copies to `out` as bytes arrive, flushing each piece through stdout's
 /// line buffer.
-fn copy_flushed(mut from: &UnixStream, out: &mut impl Write) -> io::Result<()> {
+fn copy_flushed(mut from: &super::transport::Conn, out: &mut impl Write) -> io::Result<()> {
     let mut buf = vec![0; 64 * 1024];
     loop {
         let n = match from.read(&mut buf) {

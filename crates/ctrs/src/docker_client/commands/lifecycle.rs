@@ -108,7 +108,7 @@ impl ExitWait {
     }
 
     /// A handle that ends the wait from another thread.
-    pub fn canceller(&self) -> Option<std::os::unix::net::UnixStream> {
+    pub fn canceller(&self) -> Option<super::super::transport::Conn> {
         self.response.as_ref().ok().and_then(|r| r.body.socket().try_clone().ok())
     }
 

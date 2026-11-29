@@ -911,7 +911,7 @@ fn alert_text(code: u8) -> String {
 /// build resolves names with Go's own resolver, the first `nameserver` of
 /// `/etc/resolv.conf` that is an address, at port 53, else `127.0.0.1:53`;
 /// none on macOS, where it asks the system's resolver.
-fn name_server() -> Option<String> {
+pub fn name_server() -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -940,6 +940,16 @@ fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
             let first = std::net::ToSocketAddrs::to_socket_addrs(address).ok().and_then(|mut a| a.next()).map_or_else(|| address.to_owned(), |a| a.to_string());
             format!("dial tcp {first}: connect: {}", super::errno_text(io))
         }
+        SendError::Timeout => "context deadline exceeded (Client.Timeout exceeded while awaiting headers)".to_owned(),
+        SendError::Other(text) => text.clone(),
+        other => tls_text(other).unwrap_or_else(|| other.to_string()),
+    }
+}
+
+/// Go's `crypto/tls` and `net/http` words for a TLS handshake or session
+/// that failed; `None` for a failure that is not TLS's.
+pub fn tls_text(error: &SendError) -> Option<String> {
+    Some(match error {
         SendError::NotTls => "http: server gave HTTP response to HTTPS client".to_owned(),
         SendError::NotTlsRecord => "tls: first record does not look like a TLS handshake".to_owned(),
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
@@ -950,11 +960,10 @@ fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
             let relation = if *expired { "after" } else { "before" };
             format!("tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time {} is {relation} {}", at(*now, super::gotime::Loc::Local), at(*bound, super::gotime::Loc::Utc))
         }
+        SendError::Eof => "EOF".to_owned(),
         SendError::Tls(text) => format!("tls: {text}"),
-        SendError::Timeout => "context deadline exceeded (Client.Timeout exceeded while awaiting headers)".to_owned(),
-        SendError::Other(text) => text.clone(),
-        nested => nested.to_string(),
-    }
+        _ => return None,
+    })
 }
 
 fn read_all(mut response: HttpResponse) -> Result<Vec<u8>, String> {

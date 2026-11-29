@@ -5,7 +5,6 @@
 //! with `--all`) join and those that stop leave.
 
 use std::io::Read;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -21,6 +20,7 @@ use super::super::format;
 use super::super::ps;
 use super::super::streams::OnTerminate;
 use super::super::streams::Signals;
+use super::super::transport::Conn;
 use super::super::value::Value;
 use super::super::Arity;
 use super::super::Cli;
@@ -76,7 +76,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Debug, Default)]
 struct Collectors {
     handles: Vec<std::thread::JoinHandle<()>>,
-    sockets: Arc<Mutex<Vec<UnixStream>>>,
+    sockets: Arc<Mutex<Vec<Conn>>>,
 }
 
 impl Collectors {
@@ -115,7 +115,7 @@ fn remove(shared: &Shared, id: &str) {
 
 /// `collect`: reads the container's stats, marking it invalid after two
 /// seconds without any.
-fn collect(api: &mut Api, id: &str, stream: bool, entry: &Mutex<Entry>, mut first: Option<mpsc::Sender<()>>, sockets: &Mutex<Vec<UnixStream>>) {
+fn collect(api: &mut Api, id: &str, stream: bool, entry: &Mutex<Entry>, mut first: Option<mpsc::Sender<()>>, sockets: &Mutex<Vec<Conn>>) {
     let done = |first: &mut Option<mpsc::Sender<()>>| {
         if let Some(tx) = first.take() {
             let _ = tx.send(());

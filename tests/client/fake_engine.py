@@ -2,7 +2,8 @@
 """A fake Docker Engine on a Unix socket: fake_engine.py SOCKET [ROUTES [API]].
 
 Answers from fixtures/ROUTES (default routes.txt; see its header) with API
-version API (default 1.47) and logs each request line to SOCKET.log. Request bodies are read and dropped;
+version API (default 1.47) and logs each request line to SOCKET.log, with
+its Host header when FAKE_ENGINE_LOG_HOST is set. Request bodies are read and dropped;
 a 204 or 304 answer has no body. capture.sh runs the pinned Docker CLI
 against it to record the expected output that crates/ctrs/tests/
 client_offline.rs checks `ctrs client` against, with the same fixtures.
@@ -87,7 +88,8 @@ def serve(conn: socket.socket, log) -> None:
                     buf += data
                 buf = buf[re.search(rb"(^|\r\n)0\r\n\r\n", buf).end():]
             if not target.endswith("/_ping"):
-                log.write(f"{method} {target}\n")
+                host = re.search(r"\r\nhost: *([^\r]*)", headers)
+                log.write(f"{method} {target}" + (f" host={host.group(1) if host else ''}" if os.environ.get("FAKE_ENGINE_LOG_HOST") else "") + "\n")
                 log.flush()
             data = answer(method, target)
             conn.sendall(data)

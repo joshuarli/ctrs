@@ -56,7 +56,9 @@ pub fn load(dir: &Path, settings: &mut TlsSettings) -> Result<(), String> {
         let path = dir.join(name);
         let shown = |n: &OsStr| n.to_string_lossy().into_owned();
         match Path::new(name).extension().map(OsStr::as_bytes) {
-            Some(b"crt") => settings.append_roots_pem(&read(&path)?),
+            Some(b"crt") => {
+                settings.append_roots_pem(&read(&path)?);
+            }
             Some(b"cert") => {
                 let key = sibling(name, ".cert", ".key");
                 if !names.contains(&key) {
@@ -95,7 +97,7 @@ fn path_error(op: &str, path: &Path, error: &std::io::Error) -> String {
 }
 
 /// `tls.X509KeyPair`'s words for each refusal.
-fn key_pair_text(error: &KeyPairError) -> String {
+pub fn key_pair_text(error: &KeyPairError) -> String {
     match error {
         KeyPairError::NoCertificatePem => "tls: failed to find any PEM data in certificate input".to_owned(),
         KeyPairError::KeyInCertificateInput => "tls: failed to find certificate PEM data in certificate input, but did find a private key; PEM inputs may have been switched".to_owned(),

@@ -21,6 +21,7 @@ pub mod endpoint;
 pub mod flags;
 pub mod format;
 mod gomethod;
+mod gourl;
 mod gotime;
 mod gotype;
 mod gotypes;
@@ -42,6 +43,7 @@ mod reference;
 mod registry_client;
 mod search;
 mod signals;
+mod ssh;
 pub mod streams;
 mod system;
 pub mod tabwriter;
@@ -137,8 +139,10 @@ pub struct GlobalOptions {
     pub debug: bool,
     pub host: Option<String>,
     pub log_level: Option<String>,
-    pub tls: bool,
-    pub tls_verify: bool,
+    /// `--tls` and `--tlsverify` as given; `None` when not given, so
+    /// `DOCKER_TLS` and `DOCKER_TLS_VERIFY` supply them.
+    pub tls: Option<bool>,
+    pub tls_verify: Option<bool>,
     pub tls_ca_cert: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -177,8 +181,8 @@ pub fn parse_globals(program: &str, args: &[String]) -> Result<(GlobalOptions, V
         debug: parsed.bool("debug"),
         host: hosts.first().map(|h| (*h).to_owned()),
         log_level: parsed.last("log-level").map(str::to_owned),
-        tls: parsed.bool("tls"),
-        tls_verify: parsed.bool("tlsverify"),
+        tls: parsed.is_set("tls").then(|| parsed.bool("tls")),
+        tls_verify: parsed.is_set("tlsverify").then(|| parsed.bool("tlsverify")),
         tls_ca_cert: parsed.last("tlscacert").map(str::to_owned),
         tls_cert: parsed.last("tlscert").map(str::to_owned),
         tls_key: parsed.last("tlskey").map(str::to_owned),
@@ -238,17 +242,15 @@ impl Cli {
     }
 
     /// The engine API, negotiated on its first request. Creating it fails
-    /// as the Docker CLI's `Client()` does: `DOCKER_CUSTOM_HEADERS`, then
-    /// the socket path, then `DOCKER_API_VERSION`.
+    /// as the Docker CLI's `Client()` does ([`Api::new`]).
     pub fn api(&mut self) -> Result<&mut Api, Failure> {
         if self.api.is_none() {
             let endpoint = self.endpoint()?.clone();
             let headers = match self.env.get("DOCKER_CUSTOM_HEADERS") {
-                Some(value) => custom_headers(value).map_err(|e| Failure::general(format!("Failed to initialize: {e}")))?,
-                None => self.config.http_headers.clone(),
+                Some(value) => custom_headers(value),
+                None => Ok(self.config.http_headers.clone()),
             };
-            let mut api = Api::new(&endpoint, self.env.get("DOCKER_API_VERSION"))?;
-            api.set_headers(headers);
+            let api = Api::new(&endpoint, &self.config_dir, &self.env, headers, self.env.get("DOCKER_API_VERSION"))?;
             self.api = Some(api);
         }
         Ok(self.api.as_mut().expect("connected above"))
@@ -755,12 +757,11 @@ fn top_help(cli: &Cli) -> String {
         "  -c, --context string     Name of the context to use to connect to the\n",
         "                           daemon (overrides DOCKER_HOST env var)\n",
         "  -D, --debug              Enable debug mode\n",
-        "  -H, --host string        Daemon socket to connect to (unix:// only;\n",
-        "                           default: the ctrs engine's socket)\n",
+        "  -H, --host string        Daemon socket to connect to (default: the\n",
+        "                           ctrs engine's socket)\n",
         "  -l, --log-level string   Set the logging level (\"debug\", \"info\",\n",
         "                           \"warn\", \"error\", \"fatal\") (default \"info\")\n",
-        "      --tls                Use TLS; implied by --tlsverify (ignored for\n",
-        "                           unix sockets)\n",
+        "      --tls                Use TLS; implied by --tlsverify\n",
         "      --tlscacert string   Trust certs signed only by this CA\n",
         "      --tlscert string     Path to TLS certificate file\n",
         "      --tlskey string      Path to TLS key file\n",

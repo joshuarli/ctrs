@@ -1,16 +1,29 @@
-//! HTTP/1.1 over a Unix socket, one connection per request. Bodies stream
-//! through [`ResponseBody`] as they arrive; there is no idle deadline unless
-//! the caller asks for one, so a quiet log or event stream is never cut off.
+//! HTTP/1.1 to an engine, one connection per request, over a Unix socket,
+//! TCP (TLS when the endpoint asks for it) or a connection helper's
+//! command. Bodies stream through [`ResponseBody`] as they arrive; there is
+//! no idle deadline unless the caller asks for one, so a quiet log or event
+//! stream is never cut off.
 
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
+use std::net::Shutdown;
+use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use ctrs_image::http_client::SendError;
+use ctrs_image::http_client::TlsConnector;
+use ctrs_image::http_client::TlsStream;
+
+use super::ssh;
+use super::Environment;
 
 /// The `Host` header Docker's client sends over a local socket.
 pub const DUMMY_HOST: &str = "api.moby.localhost";
@@ -18,6 +31,15 @@ pub const DUMMY_HOST: &str = "api.moby.localhost";
 /// The bytes of a Unix socket path the platform's `sockaddr_un` holds: 104
 /// on macOS, 108 on Linux.
 pub const SUN_PATH_LEN: usize = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+
+/// go-connections' dial timeout for a plain TCP engine (`defaultTimeout`).
+const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The Docker CLI's dial timeout for a TLS engine (`ClientOpts`).
+const TLS_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The keep-alive period moby sets on TCP engine connections.
+const KEEPALIVE: libc::c_int = 30;
 
 /// The check go-connections' `ConfigureTransport` makes when the moby
 /// client is created, before anything is dialled: a path longer than
@@ -36,6 +58,238 @@ pub fn connect(socket: &Path) -> io::Result<UnixStream> {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     UnixStream::connect(socket)
+}
+
+/// How a connection to the engine is made.
+#[derive(Clone, Debug)]
+pub enum Dialer {
+    Unix(PathBuf),
+    /// `address` is `host:port` as the endpoint names it, an IPv6 host in
+    /// brackets; `tls` makes each connection a TLS session with the host.
+    Tcp { address: String, tls: Option<TlsConnector> },
+    /// A connection helper's command, started for each connection with the
+    /// client's environment.
+    Command { command: ssh::Command, env: Environment },
+}
+
+impl Dialer {
+    /// The `Host` header moby's client sends: the dummy name over a socket,
+    /// the address over TCP, the helper's dummy host over a command.
+    pub fn host_header(&self) -> &str {
+        match self {
+            Dialer::Unix(_) => DUMMY_HOST,
+            Dialer::Tcp { address, .. } => address,
+            Dialer::Command { .. } => ssh::HELPER_HOST,
+        }
+    }
+
+    /// `http` or `https`, as moby's client picks the scheme.
+    pub fn scheme(&self) -> &'static str {
+        match self {
+            Dialer::Tcp { tls: Some(_), .. } => "https",
+            _ => "http",
+        }
+    }
+
+    /// A new connection; `timeout` bounds the dial and a TLS handshake.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError`] says why no connection was made.
+    pub fn connect(&self, timeout: Option<Duration>) -> Result<Conn, ConnectError> {
+        match self {
+            Dialer::Unix(path) => connect(path).map(|s| Conn(Stream::Unix(s))).map_err(|error| ConnectError::Dial { network: "unix", address: path.display().to_string(), error }),
+            Dialer::Tcp { address, tls } => {
+                let (host, port) = super::gourl::net_split_host_port(address).ok_or_else(|| ConnectError::Address(format!("address {address}: missing port in address")))?;
+                let port: u16 = port.parse().map_err(|_| ConnectError::Address(format!("address {port}: invalid port")))?;
+                let limit = timeout.unwrap_or(if tls.is_some() { TLS_DIAL_TIMEOUT } else { TCP_DIAL_TIMEOUT });
+                let tcp = dial_tcp(host, port, limit)?;
+                match tls {
+                    None => Ok(Conn(Stream::Tcp(tcp))),
+                    Some(connector) => connector.connect(tcp, host, timeout).map(|s| Conn(Stream::Tls(s))).map_err(ConnectError::Tls),
+                }
+            }
+            Dialer::Command { command, env } => command.start(env).map(|(stream, process)| Conn(Stream::Command(stream, process))).map_err(ConnectError::Command),
+        }
+    }
+}
+
+/// Go's `net.Dial("tcp", …)`: each address of `host` in turn, the first
+/// failure reported; the connection keeps alive as moby sets it.
+fn dial_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
+    let addresses: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
+        Ok(found) => found.collect(),
+        Err(_) => Vec::new(),
+    };
+    if addresses.is_empty() {
+        let text = match super::registry_client::name_server() {
+            Some(server) => format!("lookup {host} on {server}: no such host"),
+            None => format!("lookup {host}: no such host"),
+        };
+        return Err(ConnectError::Lookup(text));
+    }
+    let mut first = None;
+    for candidate in &addresses {
+        match TcpStream::connect_timeout(candidate, timeout) {
+            Ok(stream) => {
+                keep_alive(&stream);
+                return Ok(stream);
+            }
+            Err(error) => {
+                first.get_or_insert(ConnectError::Dial { network: "tcp", address: candidate.to_string(), error });
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| ConnectError::Lookup(format!("lookup {host}: no such host"))))
+}
+
+/// `SetKeepAlive(true)` and `SetKeepAlivePeriod(30s)`; a socket that
+/// refuses them is used as it is.
+fn keep_alive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    #[cfg(target_os = "linux")]
+    let idle_option = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    let idle_option = libc::TCP_KEEPALIVE;
+    let size = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
+    for (level, option, value) in [(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on), (libc::IPPROTO_TCP, idle_option, KEEPALIVE), (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE)] {
+        // SAFETY: the descriptor is the open socket `stream` owns, and the
+        // value points at a c_int that outlives the call, with its size.
+        let _ = unsafe { libc::setsockopt(stream.as_raw_fd(), level, option, (&raw const value).cast(), size) };
+    }
+}
+
+/// Why a connection to the engine could not be made.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// Go's `*net.OpError` of the dial.
+    Dial { network: &'static str, address: String, error: io::Error },
+    /// The host name did not resolve: Go's `*net.DNSError` text.
+    Lookup(String),
+    /// The address has no usable port: Go's `*net.AddrError` text.
+    Address(String),
+    /// The TLS handshake failed.
+    Tls(SendError),
+    /// The connection helper's command did not start; Go's words.
+    Command(String),
+}
+
+impl ConnectError {
+    /// Go's text for the dial's error, as it follows a request in
+    /// `Get "…": …`.
+    pub fn text(&self) -> String {
+        match self {
+            ConnectError::Dial { network, address, error } if error.kind() == io::ErrorKind::TimedOut => format!("dial {network} {address}: i/o timeout"),
+            ConnectError::Dial { network, address, error } => format!("dial {network} {address}: connect: {}", super::errno_text(error)),
+            ConnectError::Lookup(text) | ConnectError::Address(text) => format!("dial tcp: {text}"),
+            ConnectError::Tls(error) => super::registry_client::tls_text(error).unwrap_or_else(|| error.to_string()),
+            ConnectError::Command(text) => text.clone(),
+        }
+    }
+}
+
+/// One connection to the engine. A clone from [`Conn::try_clone`] is
+/// another handle to the same connection, for writing from one thread while
+/// another reads, or for shutting it down from a third.
+#[derive(Debug)]
+pub struct Conn(Stream);
+
+#[derive(Debug)]
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+    Tls(TlsStream),
+    /// The command's standard input and output, and the command.
+    Command(UnixStream, Arc<ssh::Process>),
+}
+
+impl Conn {
+    /// # Errors
+    ///
+    /// The socket could not be duplicated.
+    pub fn try_clone(&self) -> io::Result<Conn> {
+        Ok(Conn(match &self.0 {
+            Stream::Unix(s) => Stream::Unix(s.try_clone()?),
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
+            Stream::Tls(s) => Stream::Tls(s.clone()),
+            Stream::Command(s, process) => Stream::Command(s.try_clone()?, process.clone()),
+        }))
+    }
+
+    /// Shuts the connection down, from any thread. Closing the sending
+    /// half of a TLS session sends a close_notify, as Go's `CloseWrite` does.
+    ///
+    /// # Errors
+    ///
+    /// The shutdown failed.
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match &self.0 {
+            Stream::Unix(s) | Stream::Command(s, _) => s.shutdown(how),
+            Stream::Tcp(s) => s.shutdown(how),
+            Stream::Tls(s) => s.shutdown(how),
+        }
+    }
+
+    /// Bounds each read, or lifts the bound with `None`.
+    ///
+    /// # Errors
+    ///
+    /// The socket refused the timeout.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &self.0 {
+            Stream::Unix(s) | Stream::Command(s, _) => s.set_read_timeout(timeout),
+            Stream::Tcp(s) => s.set_read_timeout(timeout),
+            Stream::Tls(s) => s.socket().set_read_timeout(timeout),
+        }
+    }
+}
+
+impl Read for &Conn {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        match &self.0 {
+            Stream::Unix(s) => Read::read(&mut &*s, output),
+            Stream::Tcp(s) => Read::read(&mut &*s, output),
+            Stream::Tls(s) => Read::read(&mut &*s, output),
+            Stream::Command(s, process) => match Read::read(&mut &*s, output)? {
+                0 if !output.is_empty() => match process.eof_error() {
+                    Some(text) => Err(io::Error::other(text)),
+                    None => Ok(0),
+                },
+                n => Ok(n),
+            },
+        }
+    }
+}
+
+impl Write for &Conn {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        match &self.0 {
+            Stream::Unix(s) | Stream::Command(s, _) => Write::write(&mut &*s, input),
+            Stream::Tcp(s) => Write::write(&mut &*s, input),
+            Stream::Tls(s) => Write::write(&mut &*s, input),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(output)
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        (&*self).write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Bounds the status line and headers, not the body.
@@ -62,8 +316,8 @@ pub enum RequestBody<'a> {
 /// How a request failed before a response head arrived.
 #[derive(Debug)]
 pub enum TransportError {
-    /// The socket could not be connected.
-    Connect(io::Error),
+    /// No connection was made.
+    Connect(ConnectError),
     /// The server's answer was not an HTTP response; the text is Go's
     /// `net/http` wording without the method and URL.
     Malformed(String),
@@ -87,36 +341,35 @@ impl Response {
     }
 }
 
-/// A connected engine socket.
+/// The engine a client sends requests to.
 #[derive(Clone, Debug)]
 pub struct Transport {
-    socket: PathBuf,
+    dialer: Dialer,
 }
 
 impl Transport {
-    pub fn new(socket: &Path) -> Self {
-        Transport { socket: socket.to_owned() }
+    pub fn new(dialer: Dialer) -> Self {
+        Transport { dialer }
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    pub fn dialer(&self) -> &Dialer {
+        &self.dialer
     }
 
     /// Sends `request` on a new connection and reads the response head.
-    /// `deadline` bounds each read of the head and body; `None` waits as
-    /// long as the server takes.
+    /// `deadline` bounds the dial, a TLS handshake and each read of the head
+    /// and body; `None` waits as long as the server takes.
     pub fn send(&self, request: Request<'_, '_>, deadline: Option<Duration>) -> Result<Response, TransportError> {
-        let stream = connect(&self.socket).map_err(TransportError::Connect)?;
+        let stream = self.dialer.connect(deadline).map_err(TransportError::Connect)?;
         stream.set_read_timeout(deadline).map_err(TransportError::Io)?;
-        let mut writer = stream.try_clone().map_err(TransportError::Io)?;
         let head_only = request.method == "HEAD";
-        write_request(&mut writer, request).map_err(TransportError::Io)?;
+        write_request(&stream, self.dialer.host_header(), request).map_err(TransportError::Io)?;
         read_response(BufReader::new(stream), head_only)
     }
 }
 
-fn write_request(out: &mut UnixStream, request: Request<'_, '_>) -> io::Result<()> {
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {DUMMY_HOST}\r\n", request.method, request.target);
+fn write_request(mut out: &Conn, host: &str, request: Request<'_, '_>) -> io::Result<()> {
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {host}\r\n", request.method, request.target);
     for (name, value) in &request.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -159,7 +412,7 @@ fn write_request(out: &mut UnixStream, request: Request<'_, '_>) -> io::Result<(
     }
 }
 
-fn read_response(mut reader: BufReader<UnixStream>, head_only: bool) -> Result<Response, TransportError> {
+fn read_response(mut reader: BufReader<Conn>, head_only: bool) -> Result<Response, TransportError> {
     let broken = |detail: String| TransportError::Malformed(format!("net/http: HTTP/1.x transport connection broken: {detail}"));
     let status_line = match read_line(&mut reader, MAX_HEAD_BYTES) {
         Ok(Some(line)) => line,
@@ -241,7 +494,7 @@ fn go_quote(text: &str) -> String {
 
 /// A response body: `Content-Length`, chunked, or until the server closes.
 pub struct ResponseBody {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<Conn>,
     framing: Framing,
 }
 
@@ -255,13 +508,13 @@ enum Framing {
 impl ResponseBody {
     /// The connection, for a protocol upgrade (`attach`, `exec`): bytes the
     /// server sent after the head stay buffered in the reader.
-    pub fn into_connection(self) -> BufReader<UnixStream> {
+    pub fn into_connection(self) -> BufReader<Conn> {
         self.reader
     }
 
     /// The connection the body arrives on, for shutting it down from
     /// another thread to end a read that would otherwise wait.
-    pub fn socket(&self) -> &UnixStream {
+    pub fn socket(&self) -> &Conn {
         self.reader.get_ref()
     }
 

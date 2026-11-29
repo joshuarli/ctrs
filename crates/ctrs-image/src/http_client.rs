@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::client::ResolvesClientCert;
@@ -28,6 +28,9 @@ pub enum TlsVerification {
     /// Not at all: any chain and any name are accepted. The handshake
     /// signature is still checked against the certificate's key.
     Skip,
+    /// Against the roots added alone, as a Go `tls.Config` whose `RootCAs`
+    /// is a pool of its own: the platform's are not consulted.
+    OwnRoots,
 }
 
 /// What a client trusts and presents in a handshake, as Go's `tls.Config`
@@ -40,14 +43,16 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
-    /// `x509.CertPool.AppendCertsFromPEM` on the platform's pool: trusts
-    /// every `CERTIFICATE` block of `pem` that parses, skipping the rest.
-    pub fn append_roots_pem(&mut self, pem: &[u8]) {
+    /// `x509.CertPool.AppendCertsFromPEM`: trusts every `CERTIFICATE` block
+    /// of `pem` that parses, skipping the rest, and says whether any did.
+    pub fn append_roots_pem(&mut self, pem: &[u8]) -> bool {
+        let before = self.roots.len();
         for cert in CertificateDer::pem_slice_iter(pem).filter_map(Result::ok) {
             if rustls::RootCertStore::empty().add(cert.clone()).is_ok() {
                 self.roots.push(cert);
             }
         }
+        self.roots.len() > before
     }
 
     /// Offers `identity` to servers that ask for a client certificate,
@@ -58,11 +63,19 @@ impl TlsSettings {
 
     fn client_config(&self) -> Result<rustls::ClientConfig, String> {
         let mut builder = h12tiny_client_sync::ClientTlsConfigBuilder::new();
-        if self.verification == TlsVerification::Skip {
-            builder = builder.root_certificates(rustls::RootCertStore::empty());
-        } else {
-            for root in &self.roots {
-                builder = builder.add_root_certificate(root.clone()).map_err(|e| e.to_string())?;
+        match self.verification {
+            TlsVerification::Skip => builder = builder.root_certificates(rustls::RootCertStore::empty()),
+            TlsVerification::OwnRoots => {
+                let mut store = rustls::RootCertStore::empty();
+                for root in &self.roots {
+                    store.add(root.clone()).map_err(|e| e.to_string())?;
+                }
+                builder = builder.root_certificates(store);
+            }
+            TlsVerification::System => {
+                for root in &self.roots {
+                    builder = builder.add_root_certificate(root.clone()).map_err(|e| e.to_string())?;
+                }
             }
         }
         let mut config = builder.build().map_err(|e| e.to_string())?;
@@ -652,6 +665,8 @@ pub enum SendError {
     /// The certificate is not valid at `now`, seconds since the Unix epoch:
     /// it ended at `bound` (`expired`), or begins at it.
     Validity { now: u64, bound: u64, expired: bool },
+    /// The server closed the connection inside the TLS handshake.
+    Eof,
     /// Another TLS failure, in rustls's words.
     Tls(String),
     /// Writing the request or reading the response head took longer than
@@ -874,6 +889,7 @@ impl std::fmt::Display for SendError {
             SendError::NameMismatch { host, dns, ips } => write!(f, "the certificate is for {:?} {:?}, not {host}", dns, ips),
             SendError::Validity { now, bound, expired: true } => write!(f, "the certificate expired at {bound}, before {now}"),
             SendError::Validity { now, bound, expired: false } => write!(f, "the certificate is valid from {bound}, after {now}"),
+            SendError::Eof => f.write_str("the server closed the connection inside the TLS handshake"),
             SendError::Tls(text) => write!(f, "TLS failed: {text}"),
             SendError::Timeout => f.write_str("the request timed out"),
             SendError::ProxyConnect { host, port, cause } => write!(f, "the proxy {host}:{port} could not be reached: {cause}"),
@@ -995,26 +1011,214 @@ impl HttpClient {
 
     /// A TLS handshake over `stream` for `server`, within the connect
     /// timeout.
-    fn handshake(&self, stream: Stream, server: &str) -> Result<Stream, SendError> {
-        let name = ServerName::try_from(server.to_owned()).map_err(|e| SendError::Tls(e.to_string()))?;
-        let mut session = rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| classify_tls(&e))?;
-        let mut stream = stream;
-        let deadline = Instant::now() + self.connect_timeout;
-        let mut first = Vec::new();
-        while session.is_handshaking() {
-            stream.arm(deadline)?;
-            let mut recording = FirstBytes { stream: &mut stream, first: &mut first };
-            session.complete_io(&mut recording).map_err(|e| match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
-                Some(tls) => match classify_tls(tls) {
-                    SendError::NotTls if !first.starts_with(b"HTTP/") => SendError::NotTlsRecord,
-                    other => other,
-                },
-                None if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => SendError::Timeout,
-                None => SendError::Tls(e.to_string()),
-            })?;
-        }
-        stream.disarm()?;
+    fn handshake(&self, mut stream: Stream, server: &str) -> Result<Stream, SendError> {
+        let session = handshake(&self.tls, &mut stream, server, Some(Instant::now() + self.connect_timeout))?;
         Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(session, stream))))
+    }
+}
+
+/// A client handshake with `server` over `stream`, bounded by `deadline`
+/// when one is given. An answer that is not TLS is told apart by its first
+/// five bytes, as Go's `net/http` tells `HTTP/` from other bytes.
+fn handshake(config: &Arc<rustls::ClientConfig>, stream: &mut Stream, server: &str, deadline: Option<Instant>) -> Result<rustls::ClientConnection, SendError> {
+    let name = ServerName::try_from(server.to_owned()).map_err(|e| SendError::Tls(e.to_string()))?;
+    let mut session = rustls::ClientConnection::new(config.clone(), name).map_err(|e| classify_tls(&e))?;
+    let mut first = Vec::new();
+    while session.is_handshaking() {
+        match deadline {
+            Some(deadline) => stream.arm(deadline)?,
+            None => stream.disarm()?,
+        }
+        let mut recording = FirstBytes { stream, first: &mut first };
+        session.complete_io(&mut recording).map_err(|e| match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+            Some(tls) => match classify_tls(tls) {
+                SendError::NotTls if !first.starts_with(b"HTTP/") => SendError::NotTlsRecord,
+                other => other,
+            },
+            None if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => SendError::Timeout,
+            None if e.kind() == io::ErrorKind::UnexpectedEof => SendError::Eof,
+            None => SendError::Tls(e.to_string()),
+        })?;
+    }
+    stream.disarm()?;
+    Ok(session)
+}
+
+/// A TLS client for raw connections, such as an engine's API over TCP: Go's
+/// `tls.Client` with the `tls.Config` [`TlsSettings`] describe, offering no
+/// ALPN protocol, as Go's `net/http` offers none on a transport with its own
+/// `TLSClientConfig`.
+#[derive(Clone)]
+pub struct TlsConnector(Arc<rustls::ClientConfig>);
+
+impl std::fmt::Debug for TlsConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsConnector(rustls)")
+    }
+}
+
+impl TlsConnector {
+    /// # Errors
+    ///
+    /// With [`TlsVerification::System`] the platform's trust store is read
+    /// now, and a store that cannot be read is an error.
+    pub fn new(settings: &TlsSettings) -> Result<TlsConnector, String> {
+        let mut config = settings.client_config()?;
+        config.alpn_protocols.clear();
+        Ok(TlsConnector(Arc::new(config)))
+    }
+
+    /// The handshake with `server`, a name or an IP address, over `tcp`;
+    /// `timeout` bounds it when given.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] says why the handshake failed.
+    pub fn connect(&self, tcp: TcpStream, server: &str, timeout: Option<Duration>) -> Result<TlsStream, SendError> {
+        let mut stream = Stream::Tcp(tcp);
+        let session = handshake(&self.0, &mut stream, server, timeout.map(|t| Instant::now() + t))?;
+        let Stream::Tcp(socket) = stream else { unreachable!("the handshake keeps the stream it was given") };
+        Ok(TlsStream(Arc::new(TlsShared { socket, session: Mutex::new(session), reading: Mutex::new(Vec::new()), writing: Mutex::new(()) })))
+    }
+}
+
+/// A TLS session over a TCP connection that, as Go's `tls.Conn`, one thread
+/// may read while another writes. A clone is another handle to the same
+/// session.
+///
+/// Reading returns the end of the stream at a close_notify and also when
+/// the server closes the connection between records, as Go accepts. A TLS
+/// failure is an [`io::Error`] whose inner error is the [`SendError`].
+#[derive(Clone)]
+pub struct TlsStream(Arc<TlsShared>);
+
+struct TlsShared {
+    socket: TcpStream,
+    session: Mutex<rustls::ClientConnection>,
+    /// Held by the one reader, with the bytes it read from the socket.
+    reading: Mutex<Vec<u8>>,
+    /// Held while records are written, so they reach the socket in order.
+    writing: Mutex<()>,
+}
+
+impl std::fmt::Debug for TlsStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TlsStream").field(&self.0.socket).finish()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn tls_io_error(error: &rustls::Error) -> io::Error {
+    io::Error::other(classify_tls(error))
+}
+
+impl TlsStream {
+    /// The TCP connection the session runs over.
+    pub fn socket(&self) -> &TcpStream {
+        &self.0.socket
+    }
+
+    /// Writes what the session has queued, in order.
+    fn send_queued(&self) -> io::Result<()> {
+        let _writing = lock(&self.0.writing);
+        let mut queued = Vec::new();
+        {
+            let mut session = lock(&self.0.session);
+            while session.wants_write() {
+                session.write_tls(&mut queued)?;
+            }
+        }
+        (&self.0.socket).write_all(&queued)
+    }
+
+    /// Go's `CloseWrite` for [`Shutdown::Write`](std::net::Shutdown):
+    /// a close_notify, with the TCP connection left open. Otherwise the
+    /// TCP connection's own shutdown, which ends a read another thread waits
+    /// in.
+    ///
+    /// # Errors
+    ///
+    /// Writing the close_notify or shutting the socket down failed.
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        if how != std::net::Shutdown::Write {
+            return self.0.socket.shutdown(how);
+        }
+        lock(&self.0.session).send_close_notify();
+        self.send_queued()
+    }
+}
+
+impl Read for &TlsStream {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        let mut raw = lock(&self.0.reading);
+        loop {
+            match lock(&self.0.session).reader().read(output) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(e) => return Err(e),
+            }
+            raw.resize(16 * 1024, 0);
+            let n = (&self.0.socket).read(&mut raw)?;
+            let queued = {
+                let mut session = lock(&self.0.session);
+                let mut input = &raw[..n];
+                if n == 0 {
+                    session.read_tls(&mut input)?;
+                }
+                while !input.is_empty() {
+                    session.read_tls(&mut input)?;
+                    session.process_new_packets().map_err(|e| tls_io_error(&e))?;
+                }
+                session.wants_write()
+            };
+            if queued {
+                self.send_queued()?;
+            }
+        }
+    }
+}
+
+impl Write for &TlsStream {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        let _writing = lock(&self.0.writing);
+        let mut queued = Vec::new();
+        let n = {
+            let mut session = lock(&self.0.session);
+            let n = session.writer().write(input)?;
+            while session.wants_write() {
+                session.write_tls(&mut queued)?;
+            }
+            n
+        };
+        (&self.0.socket).write_all(&queued)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(output)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        (&*self).write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

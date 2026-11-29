@@ -2,14 +2,24 @@
 //! moby client of Docker 29.10 does it, and its error text.
 
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
+use ctrs_image::http_client::SendError;
+
+use super::endpoint::Address;
 use super::endpoint::Endpoint;
+use super::endpoint::Source;
+use super::gourl;
+use super::ssh;
+use super::transport::ConnectError;
+use super::transport::Dialer;
 use super::transport::Request;
 use super::transport::RequestBody;
 use super::transport::Response;
 use super::transport::Transport;
 use super::transport::TransportError;
+use super::Environment;
 use super::Failure;
 
 /// The highest API version this client speaks: that of its pinned oracle,
@@ -146,7 +156,13 @@ pub fn user_agent() -> String {
 #[derive(Clone)]
 pub struct Api {
     transport: Transport,
+    /// moby's `DaemonHost`: the endpoint's host, the helper's dummy URL for
+    /// an `ssh://` host.
     host: String,
+    /// The host part of the URLs errors name, escaped as Go escapes it.
+    url_host: String,
+    /// The path before every request's, from a `tcp://` host's path.
+    base_path: String,
     version: String,
     negotiated: bool,
     pinged: bool,
@@ -156,13 +172,42 @@ pub struct Api {
 }
 
 impl Api {
-    /// `api_version` is `DOCKER_API_VERSION`. A socket path too long to use
-    /// fails first, then a malformed version, each with Docker's text.
-    pub fn new(endpoint: &Endpoint, api_version: Option<&str>) -> Result<Api, Failure> {
-        super::transport::check_socket_path(&endpoint.socket).map_err(|e| Failure::general(format!("Failed to initialize: {e}")))?;
+    /// The engine API for `endpoint`, made as Docker's `initialize` makes its
+    /// client. Each failure is Docker's `Failed to initialize: …`, checked in
+    /// Docker's order: the TLS files the endpoint names, an `ssh://` host's
+    /// URL or a TCP host's TLS configuration, `headers` (the parsed
+    /// `DOCKER_CUSTOM_HEADERS`), the host itself and a socket path too long
+    /// to use, then `api_version` (`DOCKER_API_VERSION`).
+    pub fn new(endpoint: &Endpoint, config_dir: &Path, env: &Environment, headers: Result<Vec<(String, String)>, String>, api_version: Option<&str>) -> Result<Api, Failure> {
+        let fail = |detail: String| Failure::general(format!("Failed to initialize: {detail}"));
+        let material = endpoint.tls_material(config_dir).map_err(|e| fail(format!("unable to resolve docker endpoint: {e}")))?;
+        if endpoint.source != Source::CtrsDefault {
+            gourl::Url::parse(&endpoint.host).map_err(fail)?;
+        }
+        let proto = endpoint.host.split_once("://").map_or("", |(proto, _)| proto);
+        let helper = if proto == "ssh" { Some(ssh::Command::ssh(&ssh::parse(&endpoint.host).map_err(fail)?).map_err(fail)?) } else { None };
+        let tls = if helper.is_none() && !matches!(proto, "unix" | "npipe" | "fd") { material.connector().map_err(fail)? } else { None };
+        let headers = headers.map_err(fail)?;
+        let (dialer, host, url_host, base_path) = match helper {
+            Some(command) => (Dialer::Command { command, env: env.clone() }, format!("http://{}", ssh::HELPER_HOST), ssh::HELPER_HOST.to_owned(), String::new()),
+            None => match endpoint.address().map_err(fail)? {
+                Address::Unix(socket) => {
+                    super::transport::check_socket_path(&socket).map_err(fail)?;
+                    let escaped = host_escape(&socket.to_string_lossy());
+                    (Dialer::Unix(socket), endpoint.host.clone(), escaped, String::new())
+                }
+                Address::Tcp { address, base_path } => {
+                    let escaped = host_escape(&address);
+                    (Dialer::Tcp { address, tls }, endpoint.host.clone(), escaped, base_path)
+                }
+                Address::Ssh(url) => unreachable!("{url} has the ssh scheme, so its helper was made above"),
+            },
+        };
         let mut api = Api {
-            transport: Transport::new(&endpoint.socket),
-            host: endpoint.host.clone(),
+            transport: Transport::new(dialer),
+            host,
+            url_host,
+            base_path: base_path.trim_end_matches('/').to_owned(),
             version: MAX_API_VERSION.to_owned(),
             negotiated: false,
             pinged: false,
@@ -170,6 +215,7 @@ impl Api {
             headers: Vec::new(),
             ping: None,
         };
+        api.set_headers(headers);
         if let Some(raw) = api_version {
             let trimmed = raw.trim();
             let value = trimmed.strip_prefix('v').unwrap_or(trimmed);
@@ -180,6 +226,11 @@ impl Api {
             }
         }
         Ok(api)
+    }
+
+    /// How this client's connections are made, for `system dial-stdio`.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
     }
 
     /// Headers every request carries (`HttpHeaders`, `DOCKER_CUSTOM_HEADERS`),
@@ -194,7 +245,7 @@ impl Api {
         &self.version
     }
 
-    /// The `unix://` host, as errors name it.
+    /// The host, as errors name it.
     #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub fn host(&self) -> &str {
         &self.host
@@ -203,19 +254,22 @@ impl Api {
     /// The first ping's answer, once one succeeded.
     pub fn ping(&mut self) -> Option<&Ping> {
         if !self.pinged {
-            self.negotiate(true);
+            self.negotiate(true, Some(PING_DEADLINE));
         }
         self.ping.as_ref()
     }
 
     /// Pings and lowers the version to the server's. Failures are not
-    /// reported here; the request that follows reports its own.
-    fn negotiate(&mut self, force: bool) {
+    /// reported here; the request that follows reports its own. `deadline`
+    /// bounds the ping: Docker's limit for the first one, which
+    /// `initializeFromClient` makes, and none for the one a request makes
+    /// while the version is still unnegotiated (moby's `checkVersion`).
+    fn negotiate(&mut self, force: bool, deadline: Option<Duration>) {
         if self.negotiated && !force {
             return;
         }
         self.pinged = true;
-        let Ok(ping) = self.send_ping() else { return };
+        let Ok(ping) = self.send_ping(deadline) else { return };
         let server = ping.api_version.clone();
         self.ping = Some(ping);
         let Some(server) = server.filter(|v| !v.is_empty()) else {
@@ -233,14 +287,15 @@ impl Api {
         self.negotiated = true;
     }
 
-    fn send_ping(&self) -> Result<Ping, ApiError> {
-        let head = self.send_raw("HEAD", "/_ping", RequestBody::Empty, Some(PING_DEADLINE));
+    fn send_ping(&self, deadline: Option<Duration>) -> Result<Ping, ApiError> {
+        let target = format!("{}/_ping", self.base_path);
+        let head = self.send_raw("HEAD", &target, RequestBody::Empty, deadline);
         let response = match head {
             Ok(response) if response.status == 200 => response,
             _ => {
-                let response = self.send_raw("GET", "/_ping", RequestBody::Empty, Some(PING_DEADLINE))?;
+                let response = self.send_raw("GET", &target, RequestBody::Empty, deadline)?;
                 let ping = ping_of(&response);
-                self.check(response, "GET", "/_ping")?;
+                self.check(response, "GET", &target)?;
                 return Ok(ping);
             }
         };
@@ -283,7 +338,7 @@ impl Api {
         headers.extend(extra);
         let request = Request { method: "POST", target: &target, headers, body };
         self.transport.send(request, None).map_err(|e| match e {
-            TransportError::Connect(e) => ApiError::Connect(format!("cannot connect to the Docker daemon. Is 'docker daemon' running on this host?: dial unix {}: connect: {}", self.transport.socket().display(), super::errno_text(&e))),
+            TransportError::Connect(e) => ApiError::Connect(format!("cannot connect to the Docker daemon. Is 'docker daemon' running on this host?: {}", e.text())),
             e => self.transport_error(e, "POST", &target),
         })
     }
@@ -291,12 +346,11 @@ impl Api {
     /// The negotiated `/v<version><path>?<query>`, escaped as Go escapes it.
     fn target(&mut self, path: &str, query: &Query) -> String {
         if !self.pinged {
-            self.negotiate(true);
-        } else {
-            self.negotiate(false);
+            self.negotiate(true, Some(PING_DEADLINE));
         }
+        self.negotiate(false, None);
         let encoded = query.encode();
-        let path = escape_path(&format!("/v{}{path}", self.version));
+        let path = escape_path(&format!("{}/v{}{path}", self.base_path, self.version));
         if encoded.is_empty() { path } else { format!("{path}?{encoded}") }
     }
 
@@ -321,33 +375,47 @@ impl Api {
     }
 
     /// The URL Go's client puts in its messages: the socket path escaped as
-    /// a host.
+    /// a host, the TCP address, or the helper's dummy host.
     pub fn url(&self, target: &str) -> String {
-        format!("http://{}{target}", host_escape(&self.transport.socket().to_string_lossy()))
+        format!("{}://{}{target}", self.transport.dialer().scheme(), self.url_host)
     }
 
     fn transport_error(&self, e: TransportError, method: &str, target: &str) -> ApiError {
         let op = format!("{}{}", &method[..1], method[1..].to_ascii_lowercase());
+        let https = self.transport.dialer().scheme() == "https";
+        let failed = |detail: String| {
+            let message = format!("{op} \"{}\": {detail}", self.url(target));
+            if https && (detail.contains("handshake failure") || detail.contains("bad certificate")) {
+                return ApiError::Exchange(format!("the server probably has client authentication (--tlsverify) enabled; check your TLS client certification settings: {message}"));
+            }
+            ApiError::Exchange(format!("error during connect: {message}"))
+        };
         match e {
-            TransportError::Connect(e) => ApiError::Connect(self.connect_message(&e)),
+            TransportError::Connect(e) => self.connect_error(&e, failed),
             TransportError::Malformed(detail) => {
-                let message = format!("{op} \"{}\": {detail}", self.url(target));
-                if detail.contains("malformed HTTP response") {
-                    ApiError::Exchange(format!("{message}.\n* Are you trying to connect to a TLS-enabled daemon without TLS?"))
+                if !https && detail.contains("malformed HTTP response") {
+                    ApiError::Exchange(format!("{op} \"{}\": {detail}.\n* Are you trying to connect to a TLS-enabled daemon without TLS?", self.url(target)))
                 } else {
-                    ApiError::Exchange(format!("error during connect: {message}"))
+                    failed(detail)
                 }
             }
-            TransportError::Io(e) => ApiError::Exchange(format!("error during connect: {op} \"{}\": {}", self.url(target), super::errno_text(&e))),
+            TransportError::Io(e) => failed(io_text(&e)),
         }
     }
 
-    fn connect_message(&self, e: &io::Error) -> String {
-        let socket = self.transport.socket().display();
-        match e.kind() {
-            io::ErrorKind::NotFound => format!("failed to connect to the docker API at {}; check if the path is correct and if the daemon is running: dial unix {socket}: connect: no such file or directory", self.host),
-            io::ErrorKind::PermissionDenied => format!("permission denied while trying to connect to the docker API at {}", self.host),
-            _ => format!("Cannot connect to the Docker daemon at {}. Is the docker daemon running?", self.host),
+    /// moby's `doRequest` for a request that got no connection.
+    fn connect_error(&self, e: &ConnectError, failed: impl Fn(String) -> ApiError) -> ApiError {
+        let refused = || ApiError::Connect(format!("Cannot connect to the Docker daemon at {}. Is the docker daemon running?", self.host));
+        match e {
+            ConnectError::Dial { error, .. } if error.kind() == io::ErrorKind::NotFound => ApiError::Connect(format!("failed to connect to the docker API at {}; check if the path is correct and if the daemon is running: {}", self.host, e.text())),
+            ConnectError::Dial { error, .. } if error.kind() == io::ErrorKind::PermissionDenied => ApiError::Connect(format!("permission denied while trying to connect to the docker API at {}", self.host)),
+            ConnectError::Dial { network: "unix", .. } => refused(),
+            ConnectError::Dial { error, .. } if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused) => refused(),
+            ConnectError::Lookup(text) => ApiError::Connect(format!("failed to connect to the docker API at {}: {text}", self.host)),
+            ConnectError::Dial { .. } | ConnectError::Address(_) | ConnectError::Tls(_) | ConnectError::Command(_) => match failed(e.text()) {
+                ApiError::Exchange(message) => ApiError::Connect(message),
+                other => other,
+            },
         }
     }
 
@@ -439,6 +507,15 @@ pub fn version_less(a: &str, b: &str) -> bool {
         }
     }
     false
+}
+
+/// Go's text for an error on an engine connection: a TLS failure in
+/// `crypto/tls` words, anything else as its errno or own text.
+fn io_text(e: &io::Error) -> String {
+    match e.get_ref().and_then(|inner| inner.downcast_ref::<SendError>()) {
+        Some(tls) => super::registry_client::tls_text(tls).unwrap_or_else(|| tls.to_string()),
+        None => super::errno_text(e),
+    }
 }
 
 /// How Go's `url.URL.String` escapes a host: everything but unreserved

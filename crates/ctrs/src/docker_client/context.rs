@@ -71,7 +71,7 @@ pub fn current(cli: &Cli) -> String {
 /// socket.
 fn default_host(cli: &Cli) -> String {
     match cli.globals.host.as_deref().or_else(|| cli.env.get("DOCKER_HOST")) {
-        Some(host) => endpoint::parse_host(host).unwrap_or_else(|_| host.to_owned()),
+        Some(host) => endpoint::parse_host(false, host).unwrap_or_else(|_| host.to_owned()),
         None => crate::client::socket().map_or_else(|_| format!("unix://{}", endpoint::DOCKER_DEFAULT_SOCKET), |s| format!("unix://{}", s.display())),
     }
 }

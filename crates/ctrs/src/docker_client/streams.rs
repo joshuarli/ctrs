@@ -27,6 +27,7 @@ use super::api::Api;
 use super::api::Query;
 use super::signals::Handlers;
 use super::signals::Notes;
+use super::transport::Conn;
 use super::transport::RequestBody;
 use super::transport::Response;
 use super::Environment;
@@ -651,8 +652,8 @@ pub fn resize_to(api: &mut Api, id: &str, exec: bool, rows: u16, cols: u16) -> R
 /// sending half for stdin.
 #[derive(Debug)]
 pub struct Hijacked {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: BufReader<Conn>,
+    writer: Conn,
 }
 
 impl Hijacked {
@@ -667,7 +668,7 @@ impl Hijacked {
         Ok(Hijacked { reader, writer })
     }
 
-    pub fn socket(&self) -> &UnixStream {
+    pub fn socket(&self) -> &Conn {
         &self.writer
     }
 }
@@ -792,7 +793,7 @@ enum Sent {
 }
 
 /// Copies stdin to the connection until it ends or `stop` closes.
-fn send_stdin(mut conn: &UnixStream, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent {
+fn send_stdin(mut conn: &Conn, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent {
     let mut buf = vec![0u8; 32 * 1024];
     let stopped = std::cell::Cell::new(false);
     let read = |b: &mut [u8]| -> io::Result<usize> {

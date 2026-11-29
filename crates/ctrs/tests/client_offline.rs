@@ -287,9 +287,11 @@ fn missing_and_refused_sockets_fail_with_dockers_words() {
     assert_exit(&out, 1);
     assert_eq!(text(&out.stderr), format!("Cannot connect to the Docker daemon at {host}. Is the docker daemon running?\n"));
     let _ = std::fs::remove_file(&refused);
-    let out = client(&["-H", "tcp://127.0.0.1:2375", "version"], &[]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let host = format!("tcp://{closed}");
+    let out = client(&["-H", &host, "version", "--format", "{{.Server.Version}}"], &[]);
     assert_exit(&out, 1);
-    assert_eq!(text(&out.stderr), "ctrs client: tcp:// endpoints are not supported, only unix:// sockets (tcp://127.0.0.1:2375)\n");
+    assert_eq!((text(&out.stdout), text(&out.stderr)), ("\n".to_owned(), format!("Cannot connect to the Docker daemon at {host}. Is the docker daemon running?\n")), "a refused TCP port reads as Docker's");
     let out = client(&["-H", "unix:///a.sock", "--context", "x", "version"], &[]);
     assert_exit(&out, 1);
     assert_eq!(text(&out.stderr), "conflicting options: cannot specify both --host and --context\n");
