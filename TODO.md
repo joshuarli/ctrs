@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 201
+Next: 202
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -151,6 +151,15 @@ Next: 201
 - **Where:** create mounts, guest mount kinds
 - **Problem:** API 1.48 image mounts are refused; they need a new guest mount kind (D23).
 - **Recommendation:** Add an image mount kind backed by the unpacked layers, read-only, as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-201 · P3 · Engine has no registry-mirrors setting
+
+- **Area:** engine · pull
+- **Where:** daemon configuration, ctrs-image registry transport
+- **Problem:** Docker daemon.json registry-mirrors sends docker.io pulls through a mirror; ctrs has no equivalent, so users behind a mirror or anonymous rate limits cannot configure one, and test lanes keep hitting Docker Hub 429s (found while scoping CTRS-181).
+- **Recommendation:** Add registry-mirrors with Docker semantics (docker.io only, fall back to the upstream on mirror failure, shown in /info RegistryConfig.Mirrors), configurable by env or config file; test against a local pull-through registry and the reference.
 - **Fix with:** reference-parity
 - **Effort:** M
 
