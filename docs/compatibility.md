@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `01e742e` for `tests/compat-semantics.sh` (325/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -42,7 +42,7 @@ The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
 run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
-**Rows:** 130 — verified 114, unqualified 8, refused 8, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 131 — verified 122, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 This summary is not a count of fully compatible behaviors. A verified row
 can still disclose a mismatch or partial refusal in Notes; those exceptions
@@ -72,7 +72,7 @@ not establish native-client support.
 | Bind change notification: Mac edits raise inotify events | verified | e2e `bind-inotify-*`, `bind-mixed-writer`, `bind-root-churn`, `bind-rescan-keeps-mounts` | |
 | Bind sources through symlinks, spaces, non-ASCII | verified | compose `bind-symlinked-project-up`, `bind-through-symlink-cli`, `bind-unicode-space-path` | |
 | Mounts: missing bind source | verified | e2e `bind-mount-missing`; compose `bind-missing-source-refused` | |
-| Mounts: volume driver options (`type=nfs`, `o=bind`) | unqualified | `daemon/volumes.rs` | |
+| Mounts: volume driver options (`type=nfs`, `o=bind`) | verified | compat-semantics `volume-*` | `type=none,o=bind`, `ro`, a missing device, tmpfs size/uid/mode and option errors; NFS and CIFS mounts fail as `no such device` on both engines, since the guest kernel has neither client |
 | Mounts: `npipe`, `cluster`, `image` types | refused | `api.rs` `mounts` | |
 | Mounts: BindOptions (Propagation, NonRecursive, ReadOnlyNonRecursive, ReadOnlyForceRecursive, CreateMountpoint) | verified | compat-semantics `bind-*`, `propagation-*` | read-only binds are recursive, as Docker 25+ |
 | Mounts: VolumeOptions.Subpath | verified | compat-semantics `volume-subpath*` | escapes refused |
@@ -82,11 +82,11 @@ not establish native-client support.
 | MemoryReservation, MemorySwap; MemorySwappiness | verified; warned | compat-semantics `memory-*`, `*-discarded` | swappiness gets Docker's discard warning on cgroup v2 |
 | OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-*`, `cpu-rt-*` | blkio limits fail at start on this guest kernel as on the reference (CTRS-35) |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
-| Ulimits | unqualified | `daemon/hostopts.rs` | no test checks a limit; `nofile` defaults to 1048576 |
+| Ulimits | verified | compat-semantics `ulimit-*` | a refused ulimit fails the start with 125; defaults are the engine host's limits on both (`nofile` 1048576) |
 | Sysctls | verified | e2e `unpriv-sysctl-wins` | |
-| Devices, DeviceCgroupRules, GroupAdd | unqualified | `daemon/hostopts.rs` | |
+| Devices, DeviceCgroupRules, GroupAdd | verified | compat-semantics `device-*`, `group-add-*` | |
 | DeviceRequests (`--gpus`) | refused | `hostopts::check_device_requests` | |
-| Init | unqualified | `engine.rs` | |
+| Init | verified | compat-semantics `init-*` | PID 1 is `/sbin/docker-init -- PROGRAM`, the agent's own binary mounted read-only |
 | Privileged, CapAdd, CapDrop | verified | e2e `priv-*`, `cap-*` | |
 | ReadonlyRootfs | verified | e2e `read-only*` | |
 | SecurityOpt `seccomp=unconfined`, `no-new-privileges` | verified | e2e `seccomp-unconfined`, `no-new-privs` | |
@@ -111,7 +111,7 @@ not establish native-client support.
 | attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code` | `/attach/ws` refused (not routed) |
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex` | |
 | logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
-| logs since/until/tail/timestamps | unqualified | `api.rs` `logs` | |
+| logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps have microsecond resolution (CTRS-61) |
 | stats (stream, one-shot, memory, pids) | verified | e2e `stats*` | CPU throttling and `num_procs` always zero |
 | top | verified | e2e `top*` | `ps_args` ignored: fixed columns |
 | update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*` | |
@@ -134,7 +134,8 @@ not establish native-client support.
 | push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms, as a pull's does, pushes the one present, with Docker's message; after that push RepoDigests name the pushed manifest, where Docker 29 names the index |
 | tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image removes one name (CTRS-53) |
 | save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; a pull keeps no attestation manifest (CTRS-44) |
-| import | unqualified | `api.rs` `import_image` | |
+| import (tar and gzip; file, stdin, URL; `--change`, `--platform`, `--message`) | verified | compat-semantics `import-*` | |
+| import of bzip2, xz and zstd archives | refused | compat-semantics `import-bzip2` (fails) | Docker decodes them; CTRS-57 |
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*` | a `reference` with a registry port matches nothing (CTRS-52) |
@@ -164,7 +165,7 @@ not establish native-client support.
 | Other platforms of a default-driver multi-platform build from a locally pulled base | verified | compat-buildx `multiplatform-image`, `load-multiplatform-oci` `run --platform linux/amd64` | pulls keep the registry's index as their root; a base pulled before `da6606a` must be pulled again |
 | buildx automatic provenance in the local copy | verified | compat-buildx `provenance-default` | |
 | `docker load` of a single-platform OCI layout | verified | compat-buildx `load-oci` | |
-| Classic builder (`/build`) | unqualified | `daemon/builder.rs` | |
+| Classic builder (`/build`) | verified | compat-semantics `classic-build-*` | progress output is BuildKit's, not `Step N/M` |
 
 ## Networks, volumes and system
 
@@ -175,7 +176,7 @@ not establish native-client support.
 | Network driver options: `com.docker.network.driver.mtu`; other bridge options | verified; refused unless default | `network::tests::bridge_driver_options_are_checked_and_unapplied_ones_refused`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | unknown keys kept as Docker keeps them; CTRS-39 |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
 | Network connect, disconnect, aliases | verified | e2e `connect*`, `disconnect*` | |
-| Network prune | unqualified | `api.rs` `network_prune` | `until` refused |
+| Network prune | verified | compat-semantics `network-prune-*` | |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
 | Published UDP port, or a container's own published port, via the gateway | verified | e2e `port-gateway-self`, `port-gateway-udp`, `port-gateway-udp-other-network`, `port-gateway-udp-self`, `port-gateway-udp-not-loopback-binding` | UDP 53 at a container's own gateway stays the embedded DNS; bridge ports are in hairpin mode, so a container gets its own broadcasts back |
 | `host.docker.internal` when the macOS firewall has not allowed the ctrs binary | verified | `ports::tests::the_nat_relay_is_announced_only_after_the_probe_reaches_it`; e2e `host-internal*` | host traffic stays on vsock until a probe reaches the NAT relay; the allowed NAT path is not run end to end |
