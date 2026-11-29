@@ -35,6 +35,15 @@ SECCOMP_DEFAULT_URL=https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3
 ENGINE=$($D version --format '{{.Server.Platform.Name}}') || exit 1
 NCPU=$($D info --format '{{.NCPU}}') || exit 1
 CLI=$($D version --format '{{.Client.Version}}') || exit 1
+# The expectations are the Docker CLI 29's: an older one sends "Ulimits": []
+# for no --ulimit and lists images without their in-use mark, so which
+# docker a shell's PATH finds first would decide those checks.
+case ${CLI%%.*} in
+  2[0-8] | 1[0-9] | [0-9])
+    printf 'compat-semantics: %s is the Docker CLI %s; put the Docker CLI 29 or later first on PATH\n' "$(command -v $D)" "$CLI" >&2
+    exit 1
+    ;;
+esac
 printf 'Engine: %s, %s CPUs, CLI %s\n' "$ENGINE" "$NCPU" "$CLI"
 PASS=0
 FAIL=0
