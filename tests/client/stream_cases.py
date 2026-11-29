@@ -19,7 +19,7 @@ attributes after the client exits equal those before it is an effect.
 
 Declared normalizations, beyond run.py's: container IDs within one engine
 when a case prints them (`ids`), and tar listings in place of raw archive
-bytes when stdout is an archive (`tar_stdout`; the bytes are the engine's,
+bytes when stdout is an archive (`stdout_tar`; the bytes are the engine's,
 which differ between engines).
 """
 
@@ -207,7 +207,7 @@ def cases(Case: "type[Case]") -> "list[Case]":
     add("c3 cp into existing dir", "cp", "c3-cp:/src/sub", "{local}/existing", before=cp_before, after=cp_after, local={"existing/": None})
     add("c3 cp follow link out", "cp", "-L", "c3-cp:/src/link", "{local}/followed", before=cp_before, after=cp_after, local={})
     add("c3 cp link not followed", "cp", "c3-cp:/src/link", "{local}/kept", before=cp_before, after=cp_after, local={})
-    add("c3 cp archive to stdout", "cp", "c3-cp:/src", "-", before=cp_before, after=cp_after, tar_stdout=True)
+    add("c3 cp archive to stdout", "cp", "c3-cp:/src", "-", before=cp_before, after=cp_after, stdout_tar=True, tar_times=True)
     add("c3 cp missing source", "cp", "c3-cp:/nope", "{local}/x", before=cp_before, after=cp_after, local={}, ids=True)
     add("c3 cp file onto dir", "cp", "c3-cp:/src", "{local}/file", before=cp_before, after=cp_after, local={"file": b"x"})
     add("c3 cp between containers", "cp", "c3-cp:/a", "c3-cp:/b")
@@ -300,16 +300,27 @@ def tree(root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def tar_listing(data: bytes) -> str:
+TAR_KINDS = {tarfile.REGTYPE: "file", tarfile.AREGTYPE: "file", tarfile.DIRTYPE: "dir", tarfile.SYMTYPE: "link", tarfile.LNKTYPE: "hardlink",
+             tarfile.CHRTYPE: "char", tarfile.BLKTYPE: "block", tarfile.FIFOTYPE: "fifo"}
+
+
+def tar_listing(data: bytes, times: bool) -> str:
+    """The members of a tar archive, maybe compressed, in order: name,
+    type, mode, owner, size, modification time when `times`, link target
+    and content hash."""
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
-            out = []
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
+            lines = []
             for m in t:
-                kind = {tarfile.DIRTYPE: "dir", tarfile.SYMTYPE: "link", tarfile.LNKTYPE: "hardlink"}.get(m.type, "file")
-                out.append(f"{m.name} {kind} {m.mode:o} {m.size} {m.mtime} {m.linkname}")
-            return "\n".join(out) + "\n"
-    except tarfile.TarError as e:
-        return f"not a tar archive: {e}\n"
+                digest = ""
+                if m.isfile():
+                    f = t.extractfile(m)
+                    digest = hashlib.sha256(f.read() if f else b"").hexdigest()[:16]
+                when = f" {m.mtime}" if times else ""
+                lines.append(f"{m.name} {TAR_KINDS.get(m.type, repr(m.type))} {m.mode:o} {m.uid}:{m.gid} {m.size}{when} {m.linkname} {digest}")
+            return "\n".join(lines) + "\n"
+    except (tarfile.TarError, EOFError) as e:
+        return f"<not a tar archive: {type(e).__name__}> {len(data)} bytes\n"
 
 
 def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: float, signals: list[tuple[float, str]]) -> tuple[int, bytes, bytes, int]:
@@ -462,8 +473,8 @@ def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, ho
     else:
         p = subprocess.Popen(full, env=env, cwd=str(local), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         code, out, err, rss = wait_with_rusage(p, stdin, case.timeout, case.signals)
-        text = tar_listing(out) if case.tar_stdout else out.decode(errors="replace")
-        if not case.tar_stdout and len(out) > 1 << 20:
+        text = tar_listing(out, case.tar_times) if case.stdout_tar else out.decode(errors="replace")
+        if not case.stdout_tar and len(out) > 1 << 20:
             text = f"{len(out)} bytes, sha256 {hashlib.sha256(out).hexdigest()}\n"
         result = Run(code, text, err.decode(errors="replace"), rss=rss)
     for command in case.after:
@@ -472,7 +483,7 @@ def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, ho
     if case.local is not None:
         effects.append(tree(local).replace(str(local), "{local}"))
     result.effects = recent("\n".join(effects))
-    if case.tar_stdout:
+    if case.stdout_tar:
         result.out = recent(result.out)
     result.err = result.err.replace(str(local), "{local}")
     result.out = result.out.replace(str(local), "{local}")

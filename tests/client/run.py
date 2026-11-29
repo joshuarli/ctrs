@@ -67,7 +67,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -105,14 +104,12 @@ class Case:
     # it, whose output counts as the case's effect; signals sent to the
     # client as (seconds after start, name); a PTY script; local files made
     # in the case's working directory, whose tree after the case counts as
-    # an effect; stdout read as a tar listing; the client's peak RSS
-    # recorded.
+    # an effect; the client's peak RSS recorded.
     before: list[list[str]] = field(default_factory=list)
     after: list[list[str]] = field(default_factory=list)
     signals: list[tuple[float, str]] = field(default_factory=list)
     pty: list[tuple] | None = None
     local: dict[str, object] | None = None
-    tar_stdout: bool = False
     timeout: int = 120
     rss_limit_mib: int | None = None
     # Log and event timestamps normalized within one engine: each cell's
@@ -133,7 +130,12 @@ class Case:
     config: str | None = None
     keep_config: bool = False
     tars: list[str] = field(default_factory=list)
+    # stdout is a tar archive, compared as its listing
+    # (stream_cases.tar_listing); member times are compared only with
+    # tar_times, since an archive the engine builds afresh carries the
+    # time it was made.
     stdout_tar: bool = False
+    tar_times: bool = False
     registry: bool = False
     plugin: bool = False
     # Sizes that vary between cells (an imported image's config holds its
@@ -592,25 +594,6 @@ def run(argv: list[str], env: dict[str, str], timeout: int = 120, stdin: bytes |
     return stream_cases.run_signalled(argv, env, timeout, stdin, cwd, signals, Run)
 
 
-def tar_listing(data: bytes) -> str:
-    """Members of a tar archive without their times: name, type, mode,
-    owner, size, link target and content hash."""
-    import io
-
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
-            lines = []
-            for m in t.getmembers():
-                digest = ""
-                if m.isfile():
-                    f = t.extractfile(m)
-                    digest = hashlib.sha256(f.read() if f else b"").hexdigest()[:16]
-                lines.append(f"{m.name} {m.type!r} {m.mode:o} {m.uid}:{m.gid} {m.size} {m.linkname} {digest}")
-            return "\n".join(lines) + "\n"
-    except (tarfile.TarError, EOFError) as e:
-        return f"<not a tar archive: {type(e).__name__}> {len(data)} bytes\n"
-
-
 def config_view(text: str) -> str:
     """A config.json's meaning: its JSON with keys sorted, an empty
     `auths` the same as none."""
@@ -661,8 +644,6 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
             out = program_name(out)
         if case.part == "server":
             out = server_part(out)
-        if case.stdout_tar:
-            out = tar_listing(r.raw)
         ids, times = across_engines or case.ids, across_engines or case.times
         out, err = normalize(out, ids, times), normalize(err, ids, times)
         if case.sizes and not across_engines:
@@ -865,13 +846,15 @@ def main() -> int:
                     r = stream_cases.run_cell(case, full, cell_env, args.docker, host, work, Run, run)
                 else:
                     r = run(full, cell_env, stdin=stdin_bytes(case.stdin, values), timeout=600)
+                    if case.stdout_tar:
+                        r.out = stream_cases.tar_listing(r.raw, case.tar_times)
                 extra = []
                 for probe in case.probes:
                     pr = oracle(args.docker, host, expand(probe, values), dict(cell_env, DOCKER_CONFIG=str(oracle_config)))
                     extra.append(f"probe {' '.join(probe)}: {pr.code}\n{pr.out}{pr.err}")
                 for path in case.tars:
                     target = Path(expand([path], values)[0])
-                    listing = tar_listing(target.read_bytes()) if target.exists() else "<no file>\n"
+                    listing = stream_cases.tar_listing(target.read_bytes(), case.tar_times) if target.exists() else "<no file>\n"
                     mode = oct(target.stat().st_mode & 0o777) if target.exists() else "-"
                     extra.append(f"file {path} {mode}:\n{listing}")
                 if case.keep_config:
@@ -887,7 +870,7 @@ def main() -> int:
                     oracle(args.docker, host, expand(command, values), dict(cell_env, DOCKER_CONFIG=str(oracle_config)))
                 results[f"{who}-{label}"] = r
                 slug = re.sub(r"[^a-z0-9]+", "-", case.name.lower()).strip("-")
-                for stream, text in (("out", r.out if not case.stdout_tar else tar_listing(r.raw)), ("err", r.err), ("effects", r.effects)):
+                for stream, text in (("out", r.out), ("err", r.err), ("effects", r.effects)):
                     (out / f"{slug}.{who}-{label}.{stream}").write_text(text)
                 (out / f"{slug}.{who}-{label}.code").write_text(f"{r.code}\n")
                 if case.rss_limit_mib is not None:
