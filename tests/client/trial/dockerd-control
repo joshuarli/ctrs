@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-case $1 in
+case ${1:-} in
 stop)
     pid=$(cat /var/run/docker.pid)
     kill -TERM "$pid"

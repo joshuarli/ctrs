@@ -344,7 +344,7 @@ PROJECTS = (
             f"docker run --name lc-exited --label {LC_LABEL} {LC_IMAGE} sh -c 'exit 3' || [ $? = 3 ]",
         ]) + f"\ncat > compose.yaml <<'EOF'\n{LC_COMPOSE}EOF\ndocker compose -p lc up -d --wait > compose-up.out 2>&1",
              (stdout, stderr, containers(LC_LABEL))),
-        Step('streams', 'mkdir -p streams || exit; date +%s > streams/t0; '
+        Step('streams', 'mkdir -p streams || exit; date +%s > streams/t0; echo $$ > streams/group; '
                         '( docker logs -f lc-always > streams/logs.out 2> streams/logs.err; echo $? > streams/logs.exit ) & '
                         '( docker wait lc-no > streams/wait.out 2> streams/wait.err; echo $? > streams/wait.exit ) & '
                         "( docker events --filter container=lc-always --format '{{.Action}}' > streams/events.out 2> streams/events.err; echo $? > streams/events.exit ) & "
@@ -359,6 +359,7 @@ PROJECTS = (
         Step('down-buildx', 'docker buildx ls', (stdout, stderr)),
         Step('down-compose', 'docker compose -p lc ps', (stdout, stderr)),
         Step('down-streams', 'i=0; while [ $i -lt 60 ] && ! { [ -f streams/logs.exit ] && [ -f streams/wait.exit ] && [ -f streams/events.exit ]; }; do sleep 1; i=$((i + 1)); done; '
+                             'kill -TERM -- "-$(cat streams/group)" 2>/dev/null || :; '
                              + ' '.join(f'echo "== {s} exit $(cat streams/{s}.exit)"; cat streams/{s}.out; echo "-- stderr"; cat streams/{s}.err;' for s in LC_STREAMS),
              (stdout,)),
         EngineStep('start', 'start', (containers(LC_LABEL),)),

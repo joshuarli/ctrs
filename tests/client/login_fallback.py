@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -163,60 +164,83 @@ def make_certificates(d: Path) -> tuple[Path, Path, Path]:
     return ca, cert, key
 
 
-def serve(registry: Registry, tls: ssl.SSLContext) -> int:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = handler(registry, f"https://127.0.0.1:{port}")
-    server.socket = tls.wrap_socket(server.socket, server_side=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return port
-
-
 GO_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request"
 
 
-def serve_plain() -> int:
-    """A plain HTTP registry, as a TLS client meets one: whatever it is
-    sent, it answers Go's `400 Bad Request` and closes."""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(16)
+class Services:
+    """The run's listeners and the threads that answer them. Closing stops
+    every thread, joins it and closes every socket."""
 
-    def answer() -> None:
-        while True:
-            conn, _ = listener.accept()
-            try:
-                conn.recv(65536)
-                conn.sendall(GO_BAD_REQUEST)
-            finally:
-                conn.close()
+    def __init__(self) -> None:
+        self.stopping = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self.servers: list[ThreadingHTTPServer] = []
+        self.sockets: list[socket.socket] = []
 
-    threading.Thread(target=answer, daemon=True).start()
-    return listener.getsockname()[1]
+    def start(self, target: Callable[[], None]) -> None:
+        thread = threading.Thread(target=target)
+        thread.start()
+        self.threads.append(thread)
+
+    def registry(self, registry: Registry, tls: ssl.SSLContext) -> int:
+        """The fake registry over HTTPS; returns its port."""
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        port = server.server_address[1]
+        server.RequestHandlerClass = handler(registry, f"https://127.0.0.1:{port}")
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        self.servers.append(server)
+        self.start(lambda: server.serve_forever(poll_interval=0.2))
+        return port
+
+    def answering(self, family: socket.AddressFamily, address: str | tuple[str, int], reply: bytes) -> socket.socket:
+        """A listener that answers whatever it is sent with REPLY, then
+        closes the connection."""
+        listener = socket.socket(family)
+        listener.bind(address)
+        listener.listen(16)
+        listener.settimeout(0.2)
+        self.sockets.append(listener)
+
+        def answer() -> None:
+            while not self.stopping.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(10)
+                    try:
+                        conn.recv(65536)
+                        conn.sendall(reply)
+                    except OSError:
+                        pass
+
+        self.start(answer)
+        return listener
+
+    def unheard(self, path: Path) -> None:
+        """A socket bound at PATH that no one listens on."""
+        unheard = socket.socket(socket.AF_UNIX)
+        unheard.bind(str(path))
+        self.sockets.append(unheard)
+
+    def close(self) -> None:
+        self.stopping.set()
+        for server in self.servers:
+            server.shutdown()
+        for thread in self.threads:
+            thread.join(timeout=10)
+        for server in self.servers:
+            server.server_close()
+        for sock in self.sockets:
+            sock.close()
 
 
-class Engines:
-    """Endpoints of engines that give no answer, as DOCKER_HOST values."""
-
-    def __init__(self, d: Path):
-        self.missing = f"unix://{d}/missing.sock"
-        self.unheard = socket.socket(socket.AF_UNIX)
-        self.unheard.bind(str(d / "unheard.sock"))
-        self.refused = f"unix://{d}/unheard.sock"
-        self.babbler = socket.socket(socket.AF_UNIX)
-        self.babbler.bind(str(d / "babbler.sock"))
-        self.babbler.listen(16)
-        self.not_http = f"unix://{d}/babbler.sock"
-        threading.Thread(target=self.babble, daemon=True).start()
-
-    def babble(self) -> None:
-        while True:
-            conn, _ = self.babbler.accept()
-            try:
-                conn.recv(65536)
-                conn.sendall(b"NOT HTTP\r\n\r\n")
-            finally:
-                conn.close()
+def engines(services: Services, d: Path) -> dict[str, str]:
+    """Engines that give no answer, as DOCKER_HOST values, by case engine."""
+    services.unheard(d / "unheard.sock")
+    services.answering(socket.AF_UNIX, str(d / "babbler.sock"), b"NOT HTTP\r\n\r\n")
+    return {"missing": f"unix://{d}/missing.sock", "refused": f"unix://{d}/unheard.sock", "not_http": f"unix://{d}/babbler.sock"}
 
 
 @dataclass
@@ -298,6 +322,7 @@ def main() -> int:
     client = str(Path(args.client).resolve())
     work = scratch.Short("c11login-")
     registry = Registry()
+    services = Services()
     selected = [c for c in cases() if re.search(args.case, c.name)]
     try:
         ca = cert = key = None
@@ -308,13 +333,12 @@ def main() -> int:
             tls.load_cert_chain(str(cert), str(key))
         elif any(c.trusted for c in selected) and GO_TRUSTS_SSL_CERT_FILE:
             raise SystemExit("login_fallback.py: openssl is needed to make the registry's certificate")
-        tls_port = serve(registry, tls) if tls else 0
-        plain_port = serve_plain()
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        closed = probe.getsockname()[1]
-        probe.close()
-        engines = Engines(work.path)
+        tls_port = services.registry(registry, tls) if tls else 0
+        plain_port = services.answering(socket.AF_INET, ("127.0.0.1", 0), GO_BAD_REQUEST).getsockname()[1]
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed = probe.getsockname()[1]
+        endpoints = engines(services, work.path)
         values = {"tls": f"127.0.0.1:{tls_port}", "tls_port": str(tls_port), "plain": f"127.0.0.1:{plain_port}", "closed": str(closed)}
         passed = failed = skipped = 0
         for i, case in enumerate(selected):
@@ -322,7 +346,7 @@ def main() -> int:
                 print(f"{case.name:40} skipped: Go reads SSL_CERT_FILE on Linux alone")
                 skipped += 1
                 continue
-            engine = getattr(engines, case.engine)
+            engine = endpoints[case.engine]
             docker = run_cell([args.docker], case, work.path / f"{i}-docker", registry, values, engine, ca)
             ours = run_cell([client, "client"], case, work.path / f"{i}-client", registry, values, engine, ca)
             problems = [f"{k}: docker {docker[k]!r}\n      ctrs client {ours[k]!r}" for k in docker if docker[k] != ours[k]]
@@ -333,6 +357,7 @@ def main() -> int:
             for p in problems:
                 print(f"    {p}")
     finally:
+        services.close()
         work.close()
     print(f"login_fallback.py: {passed} pass, {failed} fail, {skipped} skipped ({version.strip()}, {sys.platform})")
     return 1 if failed else 0
