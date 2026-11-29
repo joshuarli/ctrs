@@ -114,12 +114,12 @@ impl Job {
     /// as dockerd fails a pull whose reference does not resolve; after
     /// one, the stream ends with the error.
     pub fn fail(&self, status: u16, message: String) {
-        let begun = !self.state.lock().unwrap_or_else(|e| e.into_inner()).seen.is_empty();
-        if begun {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.seen.is_empty() {
+            drop(st);
             self.send(serde_json::json!({"errorDetail": {"message": message}, "error": message}));
             return;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.followers.retain(|(_, tx)| tx.send(Msg::Fail { status, message: message.clone() }).is_ok());
         st.failed = Some((status, message));
     }

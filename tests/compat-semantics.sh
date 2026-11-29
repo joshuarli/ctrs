@@ -1441,9 +1441,12 @@ if want copy; then
     ids=${case#*:}
     for state in running created; do
       named cs-own-u
-      set -- -u "$user"
-      [ "$user" = image ] && set --
-      if [ "$state" = running ]; then $D run -d --name cs-own-u "$@" compat-cp-users:1 sleep 300 >/dev/null; else $D create --name cs-own-u "$@" compat-cp-users:1 sleep 300 >/dev/null; fi
+      if [ "$user" = image ]; then
+        $D create --name cs-own-u compat-cp-users:1 sleep 300 >/dev/null
+      else
+        $D create --name cs-own-u -u "$user" compat-cp-users:1 sleep 300 >/dev/null
+      fi
+      [ "$state" = running ] && $D start cs-own-u >/dev/null
       api_archive cs-own-u "$TMPDIR/cs-own.tar" path=/tmp\&copyUIDGID=1 >/dev/null
       [ "$state" = created ] && $D start cs-own-u >/dev/null
       eq "cp-a-user-$user-$state" "o $ids 755 o/f $ids 755 o/l $ids 777 o/h $ids 755 o/big $ids 2644 " owners cs-own-u /tmp

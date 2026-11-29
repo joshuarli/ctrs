@@ -688,7 +688,8 @@ pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc:
     // A stopped container's veth may still hold this address and MAC.
     delete_retired(&mut host);
     let ifname = format!("eth{n}");
-    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac, isolated)?;
+    let port = if isolated { netlink::Port::Isolated } else { netlink::Port::Open };
+    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac, port)?;
     // By name: a new namespace may have tunl0, gre0 … before it.
     let index = netlink::index_in(&netns, &ifname)?;
     if v6.is_none() {

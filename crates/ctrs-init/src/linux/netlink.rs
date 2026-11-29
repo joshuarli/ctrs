@@ -235,9 +235,8 @@ fn random_bytes() -> [u8; 6] {
 /// peer is created straight inside `netns` as `peer`. The kernel picks the
 /// peer's interface index: a new namespace is not always only lo (with ipip
 /// or gre loaded it has tunl0, gre0 … too), so it is looked up by name.
-/// An `isolated` port forwards nothing to the bridge's other isolated ports.
-#[allow(clippy::too_many_arguments)]
-pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std::fs::File, mtu: u32, peer: &str, peer_mac: Option<[u8; 6]>, isolated: bool) -> io::Result<()> {
+#[expect(clippy::too_many_arguments, reason = "one veth's whole description, each part from a different source")]
+pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std::fs::File, mtu: u32, peer: &str, peer_mac: Option<[u8; 6]>, port: Port) -> io::Result<()> {
     let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
     m.raw(&ifinfo(0, libc::IFF_UP as u32, libc::IFF_UP as u32)).attr_str(IFLA_IFNAME, host).attr_u32(IFLA_MASTER, bridge_index as u32);
     m.attr_u32(IFLA_MTU, mtu);
@@ -249,7 +248,16 @@ pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std:
     }
     m.end().end().end();
     nl.request(&mut [m])?;
-    nl.request(&mut [bridge_port(index_of(host)?, isolated)])
+    nl.request(&mut [bridge_port(index_of(host)?, port)])
+}
+
+/// How a container's bridge port forwards to the bridge's other ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// To every port.
+    Open,
+    /// To no other isolated port: Docker's `enable_icc=false`.
+    Isolated,
 }
 
 /// Hairpin mode on bridge port `index`: the bridge may send a frame back out
@@ -259,12 +267,12 @@ pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std:
 /// port is Docker's `enable_icc=false`: the bridge forwards nothing between
 /// it and another isolated port, as Docker's rule drops what goes from its
 /// bridge to itself.
-fn bridge_port(index: i32, isolated: bool) -> Msg {
+fn bridge_port(index: i32, port: Port) -> Msg {
     let mut info = ifinfo(index, 0, 0);
     info[0] = libc::AF_BRIDGE as u8;
     let mut m = Msg::new(RTM_SETLINK, NLM_F_ACK);
     m.raw(&info).nest(IFLA_PROTINFO).attr(IFLA_BRPORT_MODE, &[1]);
-    if isolated {
+    if port == Port::Isolated {
         m.attr(IFLA_BRPORT_ISOLATED, &[1]);
     }
     m.end();
@@ -1286,7 +1294,7 @@ mod tests {
 
     #[test]
     fn a_container_port_sends_frames_back_out_of_itself() {
-        let m = bridge_port(7, false);
+        let m = bridge_port(7, Port::Open);
         assert_eq!(u16::from_ne_bytes([m.buf[4], m.buf[5]]), RTM_SETLINK);
         // ifinfomsg: AF_BRIDGE, then the port's index
         assert_eq!(m.buf[16], libc::AF_BRIDGE as u8);
@@ -1295,7 +1303,7 @@ mod tests {
         let port = attrs(get(&a, IFLA_PROTINFO));
         assert_eq!(get(&port, IFLA_BRPORT_MODE), &[1], "hairpin on");
         assert!(port.iter().all(|(k, _)| *k != IFLA_BRPORT_ISOLATED), "not isolated unless ICC is off");
-        let m = bridge_port(7, true);
+        let m = bridge_port(7, Port::Isolated);
         let port = attrs(get(&attrs(&m.buf[32..]), IFLA_PROTINFO));
         assert_eq!((get(&port, IFLA_BRPORT_MODE), get(&port, IFLA_BRPORT_ISOLATED)), (&[1u8][..], &[1u8][..]), "hairpin on, isolated");
     }

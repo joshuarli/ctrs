@@ -350,34 +350,33 @@ fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descripto
 /// A blob, read-only as containerd's content store keeps it.
 fn append_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, path: &std::path::Path) -> io::Result<()> {
     let mut f = std::fs::File::open(path)?;
-    let mut h = header(f.metadata()?.len(), 0o444, tar::EntryType::Regular);
+    let mut h = header(f.metadata()?.len(), 0o444, tar::EntryType::Regular)?;
     tar.append_data(&mut h, name, &mut f)
 }
 
 fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let mut h = header(bytes.len() as u64, mode, tar::EntryType::Regular);
+    let mut h = header(bytes.len() as u64, mode, tar::EntryType::Regular)?;
     tar.append_data(&mut h, name, bytes)
 }
 
 fn append_dir<W: Write>(tar: &mut tar::Builder<W>, name: &str) -> io::Result<()> {
-    let mut h = header(0, 0o755, tar::EntryType::Directory);
+    let mut h = header(0, 0o755, tar::EntryType::Directory)?;
     tar.append_data(&mut h, name, io::empty())
 }
 
 /// A USTAR header as Go's archive/tar writes one for Docker: owner and
 /// device fields as octal zeros, time zero.
-fn header(size: u64, mode: u32, kind: tar::EntryType) -> tar::Header {
+fn header(size: u64, mode: u32, kind: tar::EntryType) -> io::Result<tar::Header> {
     let mut h = tar::Header::new_ustar();
     h.set_size(size);
     h.set_mode(mode);
     h.set_mtime(0);
     h.set_uid(0);
     h.set_gid(0);
-    for set in [tar::Header::set_device_major, tar::Header::set_device_minor] {
-        let _ = set(&mut h, 0);
-    }
+    h.set_device_major(0)?;
+    h.set_device_minor(0)?;
     h.set_entry_type(kind);
-    h
+    Ok(h)
 }
 
 /// `alpine` → `alpine:latest`, as RepoTags spell it.
