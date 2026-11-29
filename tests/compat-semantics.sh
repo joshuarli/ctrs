@@ -1546,6 +1546,9 @@ if want import; then
   eq import-gzip "$release" $D run --rm compat-import:gz cat /etc/alpine-release
   $D import "$imp/rootfs.tar.bz2" compat-import:bz2 >/dev/null
   eq import-bzip2 "$release" $D run --rm compat-import:bz2 cat /etc/alpine-release
+  # Docker decodes bzip2 itself, so a cut one is Go's unexpected EOF.
+  head -c "$(($(wc -c <"$imp/rootfs.tar.bz2") / 2))" "$imp/rootfs.tar.bz2" >"$imp/cut.tar.bz2"
+  fails import-bzip2-cut "Error response from daemon: unexpected EOF" $D import "$imp/cut.tar.bz2" compat-import:bad
   # As moby's saveArchive: a gzip or zstd archive is the layer as it came,
   # and the tar of any other is gzipped; the diff ID is the tar's either
   # way. Go's gzip and this engine's differ, so a gzipped layer's bytes do.
@@ -1984,7 +1987,14 @@ if want copy; then
   else
     skip cp-in-xz-cut "no xz here to make the archive"
   fi
-  rm -f "$TMPDIR"/cs-cp.tar* "$TMPDIR/cs-cp-cut.tar.xz"
+  if [ -f "$TMPDIR/cs-cp.tar.bz2" ]; then
+    head -c "$(($(wc -c <"$TMPDIR/cs-cp.tar.bz2") / 2))" "$TMPDIR/cs-cp.tar.bz2" >"$TMPDIR/cs-cp-cut.tar.bz2"
+    $D exec cs-cp mkdir /in-cut-bzip2
+    eq cp-in-bzip2-cut '{"message":"unexpected EOF"}|500' api_archive cs-cp "$TMPDIR/cs-cp-cut.tar.bz2" path=/in-cut-bzip2
+  else
+    skip cp-in-bzip2-cut "no bzip2 here to make the archive"
+  fi
+  rm -f "$TMPDIR"/cs-cp.tar* "$TMPDIR/cs-cp-cut.tar.xz" "$TMPDIR/cs-cp-cut.tar.bz2"
   cleanup
 
   section "copy owners"

@@ -1104,7 +1104,7 @@ fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: im
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let (fed, result) = std::thread::scope(|s| {
         let reader = s.spawn(|| {
-            let result = read(&mut Decoded { stdout, child: &mut child.0, stderr: &mut stderr, failed: &failed });
+            let result = read(&mut Decoded { program, stdout, child: &mut child.0, stderr: &mut stderr, failed: &failed });
             let _ = child.0.kill();
             result
         });
@@ -1136,6 +1136,7 @@ impl Drop for Reaped {
 /// A decoder's output: at its end, the decoder's exit, and what it wrote
 /// to standard error if it failed, as go-archive's `cmdStream` ends it.
 struct Decoded<'a> {
+    program: &'a str,
     stdout: std::process::ChildStdout,
     child: &'a mut std::process::Child,
     stderr: &'a mut std::process::ChildStderr,
@@ -1154,8 +1155,14 @@ impl io::Read for Decoded<'_> {
         if status.success() {
             return Ok(0);
         }
-        let code = status.code().map_or_else(|| "signal: killed".to_owned(), |c| format!("exit status {c}"));
-        let why = format!("{code}: {said}");
+        let why = match status.code() {
+            // bzip2 -q exits 2 without a word only when its stream ends
+            // early; Go's compress/bzip2, which Docker decodes with, says
+            // io.ErrUnexpectedEOF.
+            Some(2) if self.program == "bzip2" && said.is_empty() => "unexpected EOF".to_owned(),
+            Some(c) => format!("exit status {c}: {said}"),
+            None => format!("signal: killed: {said}"),
+        };
         *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
         Err(io::Error::other(why))
     }
@@ -4462,8 +4469,9 @@ mod tests {
 
     /// bzip2, xz and zstd go through the engine host's program, as import's
     /// and cp's archives do, and a decoder that fails says so with its exit
-    /// status and its own words, xz's as Docker's xz says them; with no
-    /// program on the PATH, the archive is refused naming it.
+    /// status and its own words, xz's as Docker's xz says them, but a cut
+    /// bzip2 archive is Go's unexpected EOF, as Docker's decoder says it;
+    /// with no program on the PATH, the archive is refused naming it.
     #[test]
     fn compressed_archives_decode_through_the_hosts_program() {
         use std::io::Write;
@@ -4484,7 +4492,14 @@ mod tests {
             let Ok(Ok(got)) = decompressed(Box::new(&encoded[..]), read_all) else { panic!("{program}'s archive did not read") };
             assert_eq!(got, plain, "{program}");
             match decompressed(Box::new(&encoded[..encoded.len() / 2]), read_all) {
-                Ok(Err(Undecoded::Decoder(why))) => assert!(why.starts_with("exit status ") && (program != "xz" || why == "exit status 1: xz: (stdin): Unexpected end of input\n"), "{program}: {why}"),
+                Ok(Err(Undecoded::Decoder(why))) => {
+                    let docker = match program {
+                        "bzip2" => why == "unexpected EOF",
+                        "xz" => why == "exit status 1: xz: (stdin): Unexpected end of input\n",
+                        _ => why.starts_with("exit status "),
+                    };
+                    assert!(docker, "{program}: {why}");
+                }
                 _ => panic!("a cut {program} archive reads"),
             }
         }
