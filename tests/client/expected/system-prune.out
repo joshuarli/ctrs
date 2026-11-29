@@ -1,0 +1,19 @@
+Deleted Containers:
+8dfafdbc3a40e2a4d1a2e58e0c1b2bdf9c0e3c4f5a6b7c8d9e0f1a2b3c4d5e6f
+
+Deleted Networks:
+c4net
+c4net2
+
+Deleted Volumes:
+c4vol
+
+Deleted Images:
+untagged: c4/x:1
+deleted: sha256:7e5a7b69718cd8861b6a71876cafd4c73aea4cc4122235a9cf9eb8feec2055db
+
+Deleted build cache objects:
+c4cache1
+c4cache2
+
+Total reclaimed space: 1.24MB

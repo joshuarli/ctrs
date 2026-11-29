@@ -1,0 +1,23 @@
+Images space usage:
+
+REPOSITORY   TAG       IMAGE ID       CREATED       SIZE      SHARED SIZE   UNIQUE SIZE   CONTAINERS
+nginx        1.27      49340b346798   3 weeks ago   13.4MB    0B            13.42MB       1
+<none>       <none>    a7dbc319b143   3 weeks ago   6.14MB    100B          6.144MB       0
+
+Containers space usage:
+
+CONTAINER ID   IMAGE         COMMAND                  LOCAL VOLUMES   SIZE      CREATED       STATUS                   NAMES
+8dfafdbc3a40   nginx:1.27    "nginx -g 'daemon of…"   0               1.05MB    3 weeks ago   Up 2 hours               web
+2b1d6e09a7c4   postgres:16   "docker-entrypoint.s…"   0               2.05kB    3 weeks ago   Exited (0) 2 hours ago   db
+
+Local Volumes space usage:
+
+VOLUME NAME                                                        LINKS     SIZE
+c4vol                                                              1         4.096kB
+5538e94a864e88e03acf70826a040ba2f19980a6a475c21fc4be3bfdb5bbcaf7   0         1.235MB
+
+Build cache usage: 4.096kB
+
+CACHE ID        CACHE TYPE     SIZE      CREATED       LAST USED     USAGE     SHARED
+c4cache2abcd*   source.local   512B      6 years ago                 1         true
+c4cache1abcd    regular        4.1kB     6 years ago   5 years ago   2         false

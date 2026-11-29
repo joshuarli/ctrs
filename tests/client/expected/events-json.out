@@ -1,0 +1,3 @@
+{"Type":"container","Action":"create","Actor":{"ID":"8dfafdbc3a40e2a4d1a2e58e0c1b2bdf9c0e3c4f5a6b7c8d9e0f1a2b3c4d5e6f","Attributes":{"c4":"1","image":"nginx:1.27","name":"web"}},"scope":"local","time":1700000010,"timeNano":1700000010123456789}
+{"Type":"container","Action":"start","Actor":{"ID":"8dfafdbc3a40e2a4d1a2e58e0c1b2bdf9c0e3c4f5a6b7c8d9e0f1a2b3c4d5e6f","Attributes":{"image":"nginx:1.27","name":"web"}},"scope":"local","time":1700000011,"timeNano":1700000011123456789}
+{"Type":"network","Action":"connect","Actor":{"ID":"4e1fbd0e2e9c","Attributes":{"container":"8dfafdbc3a40","name":"bridge","type":"bridge"}},"scope":"local","time":1700000012,"timeNano":1700000012000000000}

@@ -810,24 +810,6 @@ Options:
                        for 42 minutes)
 "#;
 
-pub const EVENTS: &str = r#"Get real time events from the server
-
-Aliases:
-  {program} system events, {program} events
-
-Options:
-  -f, --filter filter   Filter output based on conditions provided
-      --format string   Format output using a custom template:
-                        'json':             Print in JSON format
-                        'TEMPLATE':         Print output using the given
-                        Go template.
-                        Refer to https://docs.docker.com/go/formatting/
-                        for more information about formatting output with
-                        templates
-      --since string    Show all events created since timestamp
-      --until string    Stream events until this timestamp
-"#;
-
 pub const STATS: &str = r#"Display a live stream of container(s) resource usage statistics
 
 Aliases:

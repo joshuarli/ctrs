@@ -1,0 +1,14 @@
+[
+    {
+        "CreatedAt": "2026-11-29T05:24:47Z",
+        "Driver": "local",
+        "Labels": {
+            "a": "b",
+            "c4.vol": "1"
+        },
+        "Mountpoint": "/var/lib/docker/volumes/c4vol/_data",
+        "Name": "c4vol",
+        "Options": null,
+        "Scope": "local"
+    }
+]

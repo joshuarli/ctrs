@@ -1,0 +1,7 @@
+1.27: Pulling from library/nginx
+a1b2c3d4e5f6: Pulling fs layer
+a1b2c3d4e5f6: Download complete
+a1b2c3d4e5f6: Pull complete
+Digest: sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+Status: Downloaded newer image for nginx:1.27
+docker.io/library/nginx:1.27

@@ -1,12 +1,11 @@
 //! The container and stream commands of Docker CLI 29.10.0:
 //! `create`, `run`, `start`, `stop`, `restart`, `kill`, `wait`, `rm`, `exec`,
-//! `attach`, `logs`, `events`, `stats` and `cp`, each also under `container`
-//! (`events` under `system`). Each module names the oracle source it follows.
+//! `attach`, `logs`, `stats` and `cp`, each also under `container`. Each
+//! module names the oracle source it follows.
 
 mod attach;
 mod copts;
 mod cp;
-mod events;
 mod exec;
 pub mod help;
 mod lifecycle;
@@ -20,8 +19,6 @@ pub use attach::attach;
 pub use attach::container_attach;
 pub use cp::container_cp;
 pub use cp::cp;
-pub use events::events;
-pub use events::system_events;
 pub use exec::container_exec;
 pub use exec::exec;
 pub use lifecycle::container_kill;

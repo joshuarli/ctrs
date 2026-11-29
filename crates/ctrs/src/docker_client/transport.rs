@@ -28,9 +28,11 @@ pub struct Request<'a, 'b> {
 
 pub enum RequestBody<'a> {
     Empty,
-    /// Sent with `Content-Length`.
+    /// Sent with `Content-Length`; an empty `content_type` sends no
+    /// `Content-Type`.
     Bytes { content_type: &'a str, data: &'a [u8] },
-    /// Sent with `Transfer-Encoding: chunked` as `reader` yields it.
+    /// Sent with `Transfer-Encoding: chunked` as `reader` yields it; an
+    /// empty `content_type` sends no `Content-Type`.
     Stream { content_type: &'a str, reader: &'a mut dyn Read },
 }
 
@@ -104,12 +106,18 @@ fn write_request(out: &mut UnixStream, request: Request<'_, '_>) -> io::Result<(
             out.write_all(head.as_bytes())
         }
         RequestBody::Bytes { content_type, data } => {
-            head.push_str(&format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n", data.len()));
+            if !content_type.is_empty() {
+                head.push_str(&format!("Content-Type: {content_type}\r\n"));
+            }
+            head.push_str(&format!("Content-Length: {}\r\n\r\n", data.len()));
             out.write_all(head.as_bytes())?;
             out.write_all(data)
         }
         RequestBody::Stream { content_type, reader } => {
-            head.push_str(&format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n"));
+            if !content_type.is_empty() {
+                head.push_str(&format!("Content-Type: {content_type}\r\n"));
+            }
+            head.push_str("Transfer-Encoding: chunked\r\n\r\n");
             out.write_all(head.as_bytes())?;
             let mut buf = vec![0; 64 * 1024];
             loop {

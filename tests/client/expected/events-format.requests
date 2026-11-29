@@ -1,0 +1,1 @@
+GET /v1.47/events?filters=%7B%22type%22%3A%7B%22container%22%3Atrue%7D%7D&since=1700000000&until=1700000100

@@ -1,0 +1,3 @@
+container create web local 1700000010
+container start web local 1700000011
+network connect bridge local 1700000012

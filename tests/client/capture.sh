@@ -12,7 +12,7 @@ python3 -I "$here/fake_engine.py" "$sock" & pid=$!
 trap 'kill $pid 2>/dev/null; rm -rf "$work"' EXIT
 while [ ! -S "$sock" ]; do sleep 0.1; done
 mkdir -p "$here/expected" "$work/config"
-grep -v '^#' "$here/cases.txt" | while IFS='	' read -r name args; do
+grep -v '^#' "$here/cases.txt" | while IFS='	' read -r name args part; do
     : > "$sock.log"
     eval "set -- $args"
     code=0

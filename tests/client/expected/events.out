@@ -1,0 +1,3 @@
+2023-11-14T22:13:30.123456789Z container create 8dfafdbc3a40e2a4d1a2e58e0c1b2bdf9c0e3c4f5a6b7c8d9e0f1a2b3c4d5e6f (c4=1, image=nginx:1.27, name=web)
+2023-11-14T22:13:31.123456789Z container start 8dfafdbc3a40e2a4d1a2e58e0c1b2bdf9c0e3c4f5a6b7c8d9e0f1a2b3c4d5e6f (image=nginx:1.27, name=web)
+2023-11-14T22:13:32.000000000Z network connect 4e1fbd0e2e9c (container=8dfafdbc3a40, name=bridge, type=bridge)

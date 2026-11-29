@@ -1,0 +1,5 @@
+POST /v1.47/containers/prune
+POST /v1.47/networks/prune
+POST /v1.47/volumes/prune
+POST /v1.47/images/prune?filters=%7B%22dangling%22%3A%7B%22true%22%3Atrue%7D%7D
+POST /v1.47/build/prune
