@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 202
+Next: 206
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -19,12 +19,21 @@ Next: 202
 - **Fix with:** orchestrate
 - **Effort:** M
 
-### CTRS-187 · P2 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
+### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
 
 - **Area:** engine · streams
 - **Where:** daemon attach/archive over the engine socket bind-mounted into a container
-- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13).
+- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13). The engine-wide stall half is fixed (D25, 2026-11-29: Virtualization.framework stops every vsock connection while a host-initiated connection's host socket is full; guest copy streams are now windowed). Open: stdin EOF over ssh into a devbox using the mounted socket, which did not reproduce without ssh.
 - **Recommendation:** Reproduce without ssh first (docker run -i through the mounted socket with a closing stdin, then a 512 MiB cp), find where half-close and back-pressure stall in the daemon socket relay, and add both as e2e checks.
+- **Fix with:** root-cause
+- **Effort:** M
+
+### CTRS-202 · P2 · Published-port vsock fallback relays may stall the VM under a held reader
+
+- **Area:** engine · vsock
+- **Where:** daemon relays on RELAY_PORT 1025 and RELAY_FRAMED_PORT 1030 (host-initiated)
+- **Problem:** CTRS-187 showed Virtualization.framework stops every vsock connection and holds vCPU 0 while a host-initiated connection host socket is full. The copy streams are now windowed; the published-port vsock fallback relays were not tested with a client that stops reading (the default NAT-leg path did not stall).
+- **Recommendation:** Reproduce with a held client on the vsock fallback path; window or bound those relays as the copy streams are.
 - **Fix with:** root-cause
 - **Effort:** M
 
@@ -153,6 +162,33 @@ Next: 202
 - **Recommendation:** Add registry-mirrors with Docker semantics (docker.io only, fall back to the upstream on mirror failure, shown in /info RegistryConfig.Mirrors), configurable by env or config file; test against a local pull-through registry and the reference.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-203 · P3 · Upstream draft: VZ vsock device stalls all connections on one full host socket
+
+- **Area:** upstream · Apple
+- **Where:** Virtualization.framework VZVirtioSocketDevice connectToPort
+- **Problem:** While a connectToPort connection host socket is full, VZ stops servicing every vsock connection and holds a vCPU (CTRS-187); listener-accepted connections only hold one credit.
+- **Recommendation:** Write an Apple Feedback draft with the minimal reproduction from the CTRS-187 decisions entry; the owner decides whether to send it.
+- **Fix with:** bug-report
+- **Effort:** S
+
+### CTRS-204 · P3 · Agent accept paths dial vsock blocking inside the poll loop
+
+- **Area:** guest · agent
+- **Where:** ctrs-init relay.rs accept_engine, accept_ssh_agent
+- **Problem:** PID 1 uses a blocking transport::dial (2 s default timeout) inside its single poll loop, so a slow dial stalls every other relay and the control link.
+- **Recommendation:** Use dial_within or a non-blocking connect driven by the poll loop.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-205 · P3 · Flaky under host load: remote log unreachable test and data-root lock test
+
+- **Area:** tests · engine
+- **Where:** daemon::logfile::remote::tests::unreachable_destinations_fail_as_docker_words_it; daemon::tests::the_second_lock_is_refused
+- **Problem:** Each failed once in four full runs on a busy host (freed ephemeral port reused; data-root flock inherited by a concurrently forked child) and passed 20 of 20 alone (D25).
+- **Recommendation:** Hold the port while testing refusal; open the lock fd close-on-exec or test it in a child without concurrent forks.
+- **Fix with:** root-cause
+- **Effort:** S
 
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
 
