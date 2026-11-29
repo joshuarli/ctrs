@@ -1542,6 +1542,14 @@ fn bind_init(root: BorrowedFd<'_>) -> io::Result<()> {
     sys::mount(c"none", &mounted.proc_path(), c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None)
 }
 
+fn chdir(dir: &CStr) -> io::Result<()> {
+    // SAFETY: valid NUL-terminated path.
+    if unsafe { libc::chdir(dir.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Where the child reports a failure before it has execed.
 fn report_fd(p: &Prepared) -> RawFd {
     p.report.as_ref().expect("the report pipe is set before the clone").as_raw_fd()
@@ -1713,21 +1721,21 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
     // The user's /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
-    // As root, as runc enters it. Docker makes a container's missing
-    // working directory, mkdir -p, so whichever user runs in it can enter
-    // it; an exec's must be there, and only one root cannot enter waits
-    // for the user.
-    // SAFETY: valid NUL-terminated path.
-    let entered = unsafe { libc::chdir(p.cwd.as_ptr()) } == 0;
-    if !entered {
-        let e = io::Error::last_os_error();
-        if console {
-            // SAFETY: the bytes came from a CString, so they are a valid path.
-            let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
-        } else if e.raw_os_error() != Some(libc::EACCES) {
-            cwd_failed(err, &p.cwd, &e);
-        }
+    // As root, as runc enters it, and again after the user switch only
+    // when root was refused. Docker makes a container's missing working
+    // directory, mkdir -p, before it starts; an exec's must be there.
+    let mut entered = chdir(&p.cwd);
+    if console && entered.is_err() {
+        // SAFETY: the bytes came from a CString, so they are a valid path.
+        let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
+        entered = chdir(&p.cwd);
     }
+    let enter_as_user = match entered {
+        Ok(()) => false,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => true,
+        Err(e) if console => fail("working directory", e),
+        Err(e) => cwd_failed(err, &p.cwd, &e),
+    };
 
     for cap in 0..=LAST_CAP {
         if !p.privileged && p.caps & (1 << cap) == 0 {
@@ -1760,9 +1768,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             fail("switch user", io::Error::last_os_error());
         }
     }
-    // SAFETY: valid NUL-terminated path.
-    if (console || !entered) && unsafe { libc::chdir(p.cwd.as_ptr()) } != 0 {
-        let e = io::Error::last_os_error();
+    if enter_as_user && let Err(e) = chdir(&p.cwd) {
         if console {
             fail("working directory", e);
         }

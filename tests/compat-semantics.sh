@@ -972,6 +972,10 @@ if want programs; then
   eq exec-workdir-not-made "absent" $D exec cs-prog sh -c '[ -e /nope ] && echo made || echo absent'
   eq exec-workdir-only-root-enters "/root|exit 0" exec_out -u 1000 -w /root cs-prog pwd
   eq exec-workdir-under-a-file "$oci: chdir to cwd (\"/etc/hosts\") set in config.json failed: not a directory: $hint|exit 127" exec_out -w /etc/hosts cs-prog pwd
+  # A container's own working directory is entered as root first too,
+  # after Docker has made a missing one as root.
+  eq run-workdir-only-root-enters "/root" $D run --rm -u nobody -w /root "$I" pwd
+  eq run-workdir-made-under-root-only "/root/made|755 root" $D run --rm -u 1000 -w /root/made "$I" sh -c 'pwd; stat -c "%a %U" .'
   # A healthcheck whose program cannot start gets -1 and the reason.
   named cs-prog-health
   api POST "/containers/create?name=cs-prog-health" "{\"Image\":\"$I\",\"Cmd\":[\"sleep\",\"300\"],\"Healthcheck\":{\"Test\":[\"CMD\",\"/nope\"],\"Interval\":500000000,\"Retries\":1}}" >/dev/null
