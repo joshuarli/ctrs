@@ -1193,9 +1193,9 @@ impl Options {
         }
         let mut tags = Vec::new();
         for t in req.queries("t").filter(|t| !t.is_empty()) {
-            let r = Reference::parse(t).map_err(|_| Error::BadRequest(format!("invalid reference format: {t}")))?;
+            let r = Reference::parse(t).map_err(|e| Error::BadRequest(e.to_string()))?;
             if r.is_digest() {
-                return Err(Error::BadRequest(format!("invalid reference format: {t}: a tag, not a digest")));
+                return Err(Error::BadRequest("build tag cannot contain a digest".into()));
             }
             tags.push(r.short());
         }

@@ -580,7 +580,7 @@ fn read_moby(attrs: &[(String, String)]) -> Result<MobyExport, String> {
 /// The tag the store records for an exported name, as moby normalizes
 /// it: `app` is `app:latest`.
 fn local_tag(name: &str) -> Result<String, String> {
-    let r = ctrs_image::Reference::parse(name).map_err(|_| format!("invalid reference format: {name}"))?;
+    let r = ctrs_image::Reference::parse(name).map_err(|e| e.to_string())?;
     if r.is_digest() {
         return Err(format!("invalid reference format: {name}: a tag, not a digest"));
     }

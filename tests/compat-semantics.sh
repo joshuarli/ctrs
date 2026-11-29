@@ -1638,6 +1638,11 @@ EOF
   echo skip.txt >"$ctx/.dockerignore"
   for t in one base other q api quiet; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
   classic() { DOCKER_BUILDKIT=0 $D build "$@"; }
+  # moby's sanitizeRepoAndTags: ParseNormalizedNamed's words, and no digest.
+  build_tag_said() { tar --no-xattrs -C "$ctx" -cf - Dockerfile | curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary @- "http://engine/v1.47/build?q=1&t=$1"; }
+  eq build-tag-uppercase '{"message":"invalid reference format: repository name (library/Bad) must be lowercase"}' build_tag_said Bad:Tag
+  eq build-tag-format '{"message":"invalid reference format"}' build_tag_said a:b:c
+  eq build-tag-digest '{"message":"build tag cannot contain a digest"}' build_tag_said "x@sha256:$(printf '0%.0s' $(seq 64))"
   classic_fails() {
     classic_out=$(DOCKER_BUILDKIT=0 $D build -f "$1" "$ctx" 2>&1)
     printf '%s\n%s\n' "$?" "$(printf '%s\n' "$classic_out" | tail -1)"
