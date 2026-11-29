@@ -1327,7 +1327,7 @@ EOF
   echo content >"$ctx/f.txt"
   echo ignored >"$ctx/skip.txt"
   echo skip.txt >"$ctx/.dockerignore"
-  for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
+  for t in one base other q api quiet; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
   classic() { DOCKER_BUILDKIT=0 $D build "$@"; }
   classic_fails() {
     classic_out=$(DOCKER_BUILDKIT=0 $D build -f "$1" "$ctx" 2>&1)
@@ -1354,8 +1354,12 @@ EOF
   short=$(printf '%s' "$aux" | cut -c8-19)
   has classic-build-api-built "{\"stream\":\"Successfully built $short\\n\"}" printf '%s' "$stream"
   has classic-build-api-tagged '{"stream":"Successfully tagged compat-classic:api\n"}' printf '%s' "$stream"
+  # q=1 answers with the image's ID alone: moby sends the aux record to the
+  # output it holds back for errors.
+  quiet_stream=$(curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?q=1&t=compat-classic:quiet")
+  matches classic-build-api-quiet '^[{]"stream":"sha256:[0-9a-f]{64}\\n"[}]$' printf '%s' "$quiet_stream"
   has classic-build-api-error "{\"error\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\",\"errorDetail\":{\"code\":3,\"message\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\"}}" curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?dockerfile=Dockerfile.fail"
-  for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
+  for t in one base other q api quiet; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
   rm -r "$ctx" "$tarball"
 
   section "build cache prune"

@@ -1439,10 +1439,10 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
         Ok(images) => {
             let id = images[0].config_digest.clone();
             let short: String = id.trim_start_matches("sha256:").chars().take(12).collect();
-            out.line(json!({"aux": {"ID": id}}));
             if o.quiet {
                 out.stream(&format!("{id}\n"));
             } else {
+                out.line(json!({"aux": {"ID": id}}));
                 out.stream(&format!("Successfully built {short}\n"));
             }
             for i in images.iter().filter(|i| !i.is_dangling()) {
