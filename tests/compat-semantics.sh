@@ -1549,7 +1549,13 @@ if want import; then
   # As moby's saveArchive: a gzip or zstd archive is the layer as it came,
   # and the tar of any other is gzipped; the diff ID is the tar's either
   # way. Go's gzip and this engine's differ, so a gzipped layer's bytes do.
-  layer_of() { $D save "$1" | python3 "$H/tar_members.py" layers; }
+  layer_of() {
+    $D save -o "$imp/saved.tar" "$1" || return 1
+    python3 "$H/tar_members.py" layers <"$imp/saved.tar"
+    layer_of_status=$?
+    rm -f "$imp/saved.tar"
+    return "$layer_of_status"
+  }
   sha() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
   kept() { printf '%s %s sha256:%s tar=%s' "$1" "$(wc -c <"$2" | tr -d ' ')" "$(sha "$2")" "$tar_id"; }
   tar_id=sha256:$(sha "$imp/rootfs.tar")
@@ -2553,7 +2559,10 @@ for line in sys.stdin:
   $D commit cs-layers "$R/layers:1" >/dev/null
   $A push -q "$R/layers:1" >/dev/null
   $D rmi "$R/layers:1" >/dev/null
-  pull_lines() { curl -sS --unix-socket "$SOCK" -X POST -H "X-Registry-Auth: $(auth '{"username":"cs","password":"cspass"}')" "http://engine/v1.47/images/create?fromImage=$R/layers&tag=1" | python3 "$H/pull_progress.py"; }
+  pull_lines() {
+    pull_lines_out=$(curl -sS --unix-socket "$SOCK" -X POST -H "X-Registry-Auth: $(auth '{"username":"cs","password":"cspass"}')" "http://engine/v1.47/images/create?fromImage=$R/layers&tag=1") || return 1
+    printf '%s\n' "$pull_lines_out" | python3 "$H/pull_progress.py"
+  }
   eq pull-progress-layer-lines 'L: Pulling fs layer {}>Download complete {"hidecounts": true}>Pull complete {"hidecounts": true}|1: Pulling from cs/layers|Digest: D|Status: Downloaded newer image for '"$R/layers:1" pull_lines
   # Content keeps the repositories it was pulled from and pushed to, by
   # host without the port, as containerd labels it, and a save names them.
