@@ -2258,6 +2258,14 @@ fi
 
 if want events; then
   section "events"
+  # `until` alone replays the kept events up to it, as moby's
+  # loadBufferedEvents does with no `since`.
+  until_name=cs-ev-until-$$
+  $D create --name "$until_name" "$I" >/dev/null
+  $D rm "$until_name" >/dev/null
+  sleep 1.1
+  until_actions() { curl -sS --max-time 10 --unix-socket "$SOCK" "http://engine/v1.47/events?until=$(date +%s)&filters=%7B%22container%22%3A%5B%22$until_name%22%5D%7D" | sed -n 's/.*"Action":"\([a-z]*\)".*/\1/p'; }
+  eq events-until-replays "create|destroy" until_actions
   # Each case's events, in order, for the containers and networks it
   # names: `trace NAME COMMAND...` runs the command, then prints them.
   # Docker logs `stop` and `die` from two goroutines in either order, so

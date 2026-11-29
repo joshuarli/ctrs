@@ -653,8 +653,9 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     http::begin_stream(w, 200, "application/json")?;
     let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> { http::chunk(w, format!("{ev}\n").as_bytes()) };
     let at = |ev: &Value| ev["timeNano"].as_u64().map_or(0.0, |n| n as f64 / 1e9);
-    if let Some(s) = since {
-        for ev in recent.iter().filter(|ev| at(ev) >= s && until.is_none_or(|u| at(ev) <= u) && event_matches(&f, ev)) {
+    // moby replays its buffer for either bound, from its start without since.
+    if since.is_some() || until.is_some() {
+        for ev in recent.iter().filter(|ev| since.is_none_or(|s| at(ev) >= s) && until.is_none_or(|u| at(ev) <= u) && event_matches(&f, ev)) {
             send(w, ev)?;
         }
     }
