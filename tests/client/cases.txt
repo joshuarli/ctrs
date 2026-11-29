@@ -1,0 +1,32 @@
+# NAME<TAB>ARGUMENTS (shell words)[<TAB>server]. Each case runs against
+# fake_engine.py; expected/NAME.{out,err,code,requests} hold the pinned
+# Docker CLI's answer. "server" compares stdout from its "Server:" line on,
+# because the client section is the client's own identity.
+ps	ps -a
+ps-no-trunc	ps -a --no-trunc
+ps-json	ps -a --format json
+ps-size	ps -a -s
+ps-columns	ps -a --format 'table {{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Platform}}\t{{.HealthStatus}}\t{{.Mounts}}\t{{.LocalVolumes}}\t{{.Networks}}'
+ps-raw	ps -a --format raw
+ps-filters	ps -a -n 2 --filter label=a=b --filter status=running -f name=web
+ps-quiet	ps -aq
+images	images
+images-tree	images --tree
+images-all	images -a
+images-digests	images --digests
+images-quiet	images -q
+images-json	images --format json
+images-fields	images --format '{{.Repository}}|{{.Tag}}|{{.Digest}}|{{.ID}}|{{.Size}}|{{.Containers}}|{{.SharedSize}}|{{.UniqueSize}}|{{.CreatedAt}}'
+images-reference	images nginx
+info	info	server
+info-fields	info --format '{{.Name}} {{json .Runtimes}} {{.CPUCfsPeriod}} {{.HTTPProxy}}|{{range .DriverStatus}}{{index . 0}}={{index . 1}}{{end}}'
+version-server	version --format '{{json .Server}}'
+version-fields	version --format '{{.Server.Version}} {{.Client.APIVersion}} {{range .Server.Components}}{{.Name}},{{end}}'
+inspect	inspect web
+inspect-json	inspect --format json web nginx:1.27
+inspect-fields	inspect -f '{{.Name}} {{.State.Pid}} {{json .Config.Labels}} {{.State.Health}} {{index .Config.Env 1}} {{printf "%d|%s" .State.Pid .Name}}' web
+inspect-health	inspect -f '{{.State.Health.Status}}' web
+inspect-missing	inspect missing
+inspect-several	inspect -f '{{.Id}}' web nginx:1.27 missing
+container-inspect	container inspect -s web
+image-inspect	image inspect -f '{{.Os}}/{{.Architecture}} {{.RepoTags}} {{.Comment}} {{.Author}}x' nginx:1.27

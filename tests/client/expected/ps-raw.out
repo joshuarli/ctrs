@@ -1,0 +1,20 @@
+container_id: 8dfafdbc3a40
+image: nginx:1.27
+command: "/docker-entrypoint.…"
+created_at: 2023-11-14 22:13:20 +0000 UTC
+state: running
+status: Up 2 hours (healthy)
+names: web
+labels: com.docker.compose.project=demo,maintainer=NGINX <docker-maint@nginx.com>
+ports: 443-444/tcp, 0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
+
+container_id: 2b1d6e09a7c4
+image: 9c7a54a9a43c
+command: "docker-entrypoint.s…"
+created_at: 2023-07-22 04:26:40 +0000 UTC
+state: exited
+status: Exited (0) 3 days ago
+names: db
+labels:
+ports:
+

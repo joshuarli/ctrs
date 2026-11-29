@@ -1,0 +1,1 @@
+linux/arm64 [nginx:1.27 nginx:latest] buildkit.dockerfile.v0 x

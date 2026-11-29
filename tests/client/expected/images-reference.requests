@@ -1,0 +1,1 @@
+GET /v1.47/images/json?filters=%7B%22reference%22%3A%7B%22nginx%22%3Atrue%7D%7D&manifests=1

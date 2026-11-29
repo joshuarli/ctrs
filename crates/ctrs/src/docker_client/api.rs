@@ -37,7 +37,6 @@ pub struct Ping {
 
 /// An API call that failed. The message is Docker's text.
 #[derive(Debug)]
-#[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
 pub enum ApiError {
     /// The engine could not be reached.
     Connect(String),
@@ -55,7 +54,6 @@ impl ApiError {
         }
     }
 
-    #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub fn is_not_found(&self) -> bool {
         matches!(self, ApiError::Status { status: 404, .. })
     }
@@ -82,7 +80,6 @@ impl Query {
         Query(Vec::new())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "interface for the commands and plugin host that follow"))]
     pub fn push(&mut self, key: &str, value: impl Into<String>) {
         self.0.push((key.to_owned(), value.into()));
     }
@@ -136,6 +133,7 @@ pub struct Api {
     negotiated: bool,
     pinged: bool,
     user_agent: String,
+    headers: Vec<(String, String)>,
     ping: Option<Ping>,
 }
 
@@ -150,6 +148,7 @@ impl Api {
             negotiated: false,
             pinged: false,
             user_agent: format!("ctrs-client/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
+            headers: Vec::new(),
             ping: None,
         };
         if let Some(raw) = api_version {
@@ -162,6 +161,13 @@ impl Api {
             }
         }
         Ok(api)
+    }
+
+    /// Headers every request carries (`HttpHeaders`, `DOCKER_CUSTOM_HEADERS`),
+    /// after Go's canonical capitalization; they never replace `User-Agent`
+    /// or `Host`.
+    pub fn set_headers(&mut self, headers: Vec<(String, String)>) {
+        self.headers = headers.into_iter().map(|(k, v)| (canonical_header(&k), v)).filter(|(k, _)| k != "User-Agent" && k != "Host").collect();
     }
 
     /// The API version requests use now.
@@ -249,7 +255,11 @@ impl Api {
     }
 
     fn send_raw(&self, method: &str, target: &str, body: RequestBody<'_>, deadline: Option<Duration>) -> Result<Response, ApiError> {
-        let request = Request { method, target, headers: vec![("User-Agent".to_owned(), self.user_agent.clone())], body };
+        let mut headers = vec![("User-Agent".to_owned(), self.user_agent.clone())];
+        let mut custom = self.headers.clone();
+        custom.sort();
+        headers.extend(custom);
+        let request = Request { method, target, headers, body };
         self.transport.send(request, deadline).map_err(|e| self.transport_error(e, method, target))
     }
 
@@ -329,6 +339,21 @@ fn ping_of(response: &Response) -> Ping {
         experimental: response.header("Docker-Experimental") == Some("true"),
         builder_version: header("Builder-Version"),
     }
+}
+
+/// Go's `http.CanonicalHeaderKey` for a valid token: each `-`-separated
+/// part capitalized.
+pub fn canonical_header(key: &str) -> String {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+        return key.to_owned();
+    }
+    let mut out = String::with_capacity(key.len());
+    let mut upper = true;
+    for c in key.chars() {
+        out.push(if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() });
+        upper = c == '-';
+    }
+    out
 }
 
 /// moby's `parseAPIVersion`: `MAJOR.MINOR`, normalized.

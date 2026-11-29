@@ -168,8 +168,12 @@ fn ping(api: &str) -> Answer {
 
 /// Runs `ctrs client ARGS` with an empty environment plus `env`.
 fn client(args: &[&str], env: &[(&str, &str)]) -> Output {
+    client_from(Path::new(env!("CARGO_BIN_EXE_ctrs")), args, env)
+}
+
+fn client_from(binary: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let home = scratch("home");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctrs"));
+    let mut cmd = Command::new(binary);
     cmd.arg("client").args(args).env_clear().env("HOME", &home).env("CTRS_SOCKET", "/nonexistent/ctrs-default.sock").env("DOCKER_CONFIG", home.join("docker-config"));
     for (k, v) in env {
         cmd.env(k, v);
@@ -349,4 +353,227 @@ fn contexts_resolve_from_the_selected_config_directory() {
     assert!(text(&out.stderr).starts_with("failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock;"), "currentContext must not select an engine: {}", text(&out.stderr));
     assert_eq!(engine.targets().len(), 4);
     let _ = std::fs::remove_dir_all(Path::new(&config));
+}
+
+/// The fixture engine of `tests/client/`: answers from `routes.txt`, as
+/// `fake_engine.py` does for the oracle capture.
+fn fixture_engine() -> FakeEngine {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client/fixtures");
+    let routes: Vec<(String, String, u16, String)> = std::fs::read_to_string(dir.join("routes.txt"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let mut parts = l.splitn(4, ' ');
+            let (m, p, s, r) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            (m.to_owned(), p.to_owned(), s.parse().unwrap(), r.to_owned())
+        })
+        .collect();
+    FakeEngine::start(move |seen| {
+        let head = "Api-Version: 1.47\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n";
+        let path = seen.target.split('?').next().unwrap_or("");
+        let path = path.strip_prefix("/v1.47").unwrap_or(path);
+        if path == "/_ping" {
+            return Answer::raw(format!("HTTP/1.1 200 OK\r\n{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n").as_bytes());
+        }
+        let found = routes.iter().find(|(m, p, _, _)| *m == seen.method && p == path);
+        let (status, body) = match found {
+            Some((_, _, 200, file)) => (200, std::fs::read_to_string(dir.join(file)).unwrap()),
+            Some((_, _, status, message)) => (*status, format!("{{\"message\":{message:?}}}\n")),
+            None => (404, "{\"message\":\"page not found\"}\n".to_owned()),
+        };
+        let reason = if status == 200 { "OK" } else { "Not Found" };
+        Answer::raw(format!("HTTP/1.1 {status} {reason}\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    })
+}
+
+/// Shell words, for `cases.txt`: single and double quotes, no escapes
+/// inside single quotes.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        q => word.push(q),
+                    }
+                }
+            }
+            ' ' | '\t' => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
+}
+
+/// The normalization `tests/client/run.py` declares: relative times and
+/// the padding their width changes; the client's name in messages.
+fn normalized(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let mut words: Vec<String> = Vec::new();
+        let tokens: Vec<&str> = line.split(' ').collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let unit = tokens.get(i + 1).map(|u| u.trim_end_matches(['\n', ',', ')']));
+            let is_unit = unit.is_some_and(|u| matches!(u, "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"));
+            if is_unit && tokens[i].chars().all(|c| c.is_ascii_digit()) && !tokens[i].is_empty() {
+                let rest = &tokens[i + 1][unit.unwrap().len()..];
+                words.push(format!("<duration>{rest}"));
+                i += 2;
+                continue;
+            }
+            words.push(tokens[i].to_owned());
+            i += 1;
+        }
+        let joined = words.join(" ");
+        let mut collapsed = String::new();
+        let mut spaces = 0;
+        for c in joined.chars() {
+            if c == ' ' {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 0 {
+                collapsed.push_str(if spaces > 1 { "  " } else { " " });
+                spaces = 0;
+            }
+            collapsed.push(c);
+        }
+        if spaces > 0 {
+            collapsed.push_str(if spaces > 1 { "  " } else { " " });
+        }
+        out.push_str(&collapsed);
+    }
+    out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ")
+}
+
+#[test]
+fn fixture_cases_match_the_pinned_docker_cli() {
+    let engine = fixture_engine();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client");
+    let cases = std::fs::read_to_string(root.join("cases.txt")).unwrap();
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for line in cases.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let mut columns = line.split('\t');
+        let (name, args) = (columns.next().unwrap(), columns.next().unwrap());
+        let server_only = columns.next() == Some("server");
+        let part = |s: String| if server_only { s.find("Server:").map_or(s.clone(), |at| s[at..].to_owned()) } else { s };
+        let expected = |ext: &str| std::fs::read_to_string(root.join("expected").join(format!("{name}.{ext}"))).unwrap();
+        let mut argv = vec!["-H".to_owned(), engine.host()];
+        argv.extend(words(args));
+        let before = engine.seen().len();
+        let out = client(&argv.iter().map(String::as_str).collect::<Vec<_>>(), &[("TZ", "UTC")]);
+        let requests: Vec<String> = engine.seen()[before..].iter().filter(|s| !s.target.ends_with("/_ping")).map(|s| format!("{} {}\n", s.method, s.target)).collect();
+        let checks = [
+            ("exit", expected("code").trim().to_owned(), out.status.code().unwrap_or(-1).to_string()),
+            ("stdout", normalized(&part(expected("out"))), normalized(&part(text(&out.stdout)))),
+            ("stderr", normalized(&expected("err")), normalized(&text(&out.stderr))),
+            ("requests", expected("requests"), requests.concat()),
+        ];
+        for (what, want, got) in checks {
+            if want != got {
+                failures.push(format!("{name} {what}:\n--- docker 29.10.0\n{want}\n--- ctrs client\n{got}\n=== end {name}"));
+            }
+        }
+        count += 1;
+    }
+    assert!(count >= 25, "cases.txt lists {count} cases");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn help_names_plugins_and_hides_hidden_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = scratch("help-plugins");
+    let plugins = config.join("cli-plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let stub = plugins.join("docker-hello");
+    std::fs::write(&stub, "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"Test\",\"Version\":\"1\",\"ShortDescription\":\"Say hello\"}'; exit 0; fi\necho \"hello plugin: $*\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let bin = config.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_ctrs"), bin.join("ctrs")).unwrap();
+    std::os::unix::fs::symlink("ctrs", bin.join("ctrs-client")).unwrap();
+    for (args, want) in [(&["help", "hello"][..], "hello plugin: help hello\n"), (&["--help", "hello"][..], "hello plugin: --help hello\n")] {
+        let out = client_from(&bin.join("ctrs"), args, &[("DOCKER_CONFIG", &dir)]);
+        assert_exit(&out, 0);
+        assert_eq!(text(&out.stdout), want, "{args:?} runs the plugin, as the Docker CLI does");
+    }
+    let out = client(&["--help", "c1-nosuch"], &[("DOCKER_CONFIG", &dir)]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).starts_with("Usage:  ctrs client [OPTIONS] COMMAND"), "--help with an unknown topic prints the top-level help");
+    let out = client(&["system", "--help"], &[]);
+    assert_exit(&out, 0);
+    assert!(!text(&out.stdout).contains("dial-stdio"), "a hidden command stays out of group help: {}", text(&out.stdout));
+    let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn custom_headers_come_from_the_environment_or_config_json() {
+    let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));
+    let config = scratch("headers");
+    std::fs::write(config.join("config.json"), r#"{"HttpHeaders":{"x-from-config":"a"}}"#).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let header_of = |seen: &Seen, name: &str| seen.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_exit(&client(&["-H", &engine.host(), "version"], &[("DOCKER_CONFIG", &dir)]), 0);
+    assert_exit(&client(&["-H", &engine.host(), "version"], &[("DOCKER_CONFIG", &dir), ("DOCKER_CUSTOM_HEADERS", "x-test=1,foo-bar=two")]), 0);
+    let seen = engine.seen();
+    assert!(seen[..2].iter().all(|s| header_of(s, "X-From-Config").as_deref() == Some("a")));
+    assert!(seen[2..].iter().all(|s| header_of(s, "X-Test").as_deref() == Some("1") && header_of(s, "Foo-Bar").as_deref() == Some("two") && header_of(s, "X-From-Config").is_none()), "the variable replaces HttpHeaders, as in Docker");
+    let out = client(&["-H", &engine.host(), "version"], &[("DOCKER_CUSTOM_HEADERS", "novalue")]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "Failed to initialize: failed to set custom headers from DOCKER_CUSTOM_HEADERS environment variable: missing \"=\" in key=value pair: 'novalue'\n");
+    let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn config_json_formats_apply_unless_overridden() {
+    let engine = fixture_engine();
+    let config = scratch("formats");
+    std::fs::write(config.join("config.json"), r#"{"psFormat":"{{.Names}}","imagesFormat":"{{.Repository}}:{{.Tag}}"}"#).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let host = engine.host();
+    let run = |args: &[&str]| {
+        let mut argv = vec!["-H", host.as_str()];
+        argv.extend_from_slice(args);
+        let out = client(&argv, &[("DOCKER_CONFIG", &dir)]);
+        assert_exit(&out, 0);
+        text(&out.stdout)
+    };
+    assert_eq!(run(&["ps", "-a"]), "web\ndb\n");
+    assert_eq!(run(&["ps", "-a", "-q"]), "8dfafdbc3a40\n2b1d6e09a7c4\n", "--quiet wins over psFormat");
+    assert_eq!(run(&["ps", "-a", "--format", "{{.State}}"]), "running\nexited\n");
+    assert_eq!(run(&["images"]), "nginx:1.27\nnginx:latest\nlocalhost:5000/pg:16\npostgres:<none>\n", "a repository with only a digest lists as <none>, as in images-fields");
+    assert!(run(&["images", "--tree"]).starts_with("IMAGE "), "--tree wins over imagesFormat");
+    let _ = std::fs::remove_dir_all(&config);
 }

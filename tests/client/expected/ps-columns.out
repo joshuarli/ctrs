@@ -1,0 +1,3 @@
+NAMES     project   PLATFORM         HEALTH STATUS   MOUNTS            LOCAL VOLUMES   NETWORKS
+web       demo      linux/arm64/v8   healthy         0123456789abcd…   1               bridge
+db                  <nil>                                              0               

@@ -1,0 +1,1 @@
+devbox {"io.containerd.runc.v2":{"path":"runc","status":{"org.opencontainers.runtime-spec.features":"{}"}},"runc":{"path":"runc"}} true |driver-type=io.containerd.snapshotter.v1

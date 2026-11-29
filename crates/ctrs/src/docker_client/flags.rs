@@ -63,7 +63,6 @@ impl Parsed {
         self.flags.iter().filter(|(name, _)| *name == long).map(|(_, v)| v.as_str()).collect()
     }
 
-    #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub fn is_set(&self, long: &str) -> bool {
         self.flags.iter().any(|(name, _)| *name == long)
     }
@@ -192,7 +191,6 @@ pub fn parse_bool(v: &str) -> Option<bool> {
 
 /// Go's `strconv.ParseInt(v, 0, 64)` as pflag's `int` flags use it, with
 /// its error text.
-#[cfg_attr(not(test), expect(dead_code, reason = "interface for the commands and plugin host that follow"))]
 pub fn parse_int(spec: &Spec, v: &str) -> Result<i64, String> {
     let invalid = |what: &str| format!("invalid argument \"{v}\" for \"{}\" flag: strconv.ParseInt: parsing \"{v}\": {what}", spec.display());
     let (negative, digits) = match v.strip_prefix('-') {
