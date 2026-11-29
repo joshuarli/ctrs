@@ -333,7 +333,7 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let doomed = engine.each(|c| {
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
         let old_enough = until.is_none_or(|u| time::Timestamp::of(c.created) <= u);
-        (c.status != Status::Running && f.labels(&labels) && old_enough).then(|| c.id.clone())
+        (!c.status.running_for_docker() && f.labels(&labels) && old_enough).then(|| c.id.clone())
     });
     let mut deleted = Vec::new();
     for id in doomed {

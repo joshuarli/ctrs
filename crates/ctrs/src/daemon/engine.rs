@@ -115,6 +115,10 @@ pub enum Status {
     Created,
     Running,
     Exited,
+    /// Exited, with its restart policy about to start it again once its
+    /// backoff is over: Docker's `restarting`, which counts as running for
+    /// `ps` and `rm` but has no process. Recorded on disk as `exited`.
+    Restarting,
 }
 
 impl Status {
@@ -123,8 +127,27 @@ impl Status {
             Status::Created => "created",
             Status::Running => "running",
             Status::Exited => "exited",
+            Status::Restarting => "restarting",
         }
     }
+
+    /// Running as Docker's `State.Running` has it: a restarting container too.
+    pub fn running_for_docker(self) -> bool {
+        matches!(self, Status::Running | Status::Restarting)
+    }
+
+    /// What a record keeps: a restart a daemon restart would lose is not kept.
+    fn on_disk(self) -> Status {
+        match self {
+            Status::Restarting => Status::Exited,
+            s => s,
+        }
+    }
+}
+
+/// Docker's refusal of what needs a restarting container's process.
+fn restarting(id: &str) -> Error {
+    Error::Conflict(format!("Container {id} is restarting, wait until the container is running"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1422,7 +1445,7 @@ impl Engine {
                     spec: c.spec.clone(),
                     layers: c.layers.clone(),
                     created_ns: ns(c.created),
-                    status: c.status,
+                    status: c.status.on_disk(),
                     started_ns: c.started.map(ns),
                     finished_ns: c.finished.map(ns),
                     exit_code: c.exit_code,
@@ -1522,7 +1545,8 @@ impl Engine {
                             let backoff = RESTART_BASE.saturating_mul(1 << c.fail_streak.min(10)).min(RESTART_CAP);
                             c.restart_count += 1;
                             c.fail_streak += 1;
-                            restart_in = Some(backoff);
+                            c.status = Status::Restarting;
+                            restart_in = Some((backoff, c.exits));
                         }
                         // A run that ended cleanly zeroes the failure streak
                         // for the next backoff; Docker's RestartCount is
@@ -1566,13 +1590,13 @@ impl Engine {
                 if persist {
                     self.save();
                 }
-                if let (Some(delay), Some(me)) = (restart_in, self.me.get().and_then(Weak::upgrade)) {
+                if let (Some((delay, exits)), Some(me)) = (restart_in, self.me.get().and_then(Weak::upgrade)) {
                     let id = id.to_owned();
                     let _ = std::thread::Builder::new().name("ctrs-restart".into()).spawn(move || {
                         std::thread::sleep(delay);
-                        // Only if nobody stopped or removed it in the meantime.
-                        let still_wanted =
-                            me.lock().containers.get(&id).is_some_and(|c| c.status == Status::Exited && !c.stopped_by_user);
+                        // Only if nobody stopped, killed, removed or restarted
+                        // it in the meantime: still this exit's restart.
+                        let still_wanted = me.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting && c.exits == exits);
                         if still_wanted
                             && let Err(e) = me.start_inner(&id, false) {
                                 crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
@@ -2144,6 +2168,9 @@ impl Engine {
             let c = st.containers.get_mut(&id).expect("resolved");
             match c.status {
                 Status::Running => return Ok(()),
+                // Docker's start of a restarting container changes nothing;
+                // its restart policy starts it.
+                Status::Restarting if by_user => return Ok(()),
                 Status::Exited if c.spec.auto_remove => return Err(Error::Conflict("container is being removed".into())),
                 _ => {}
             }
@@ -2728,6 +2755,9 @@ impl Engine {
         let id = resolve(&st, key)?;
         let (tx, rx) = mpsc::channel();
         let c = st.containers.get_mut(&id).expect("resolved");
+        if c.status == Status::Restarting {
+            return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
+        }
         if c.status != Status::Exited || !c.spec.auto_remove {
             c.attached.push(tx);
         }
@@ -2746,7 +2776,7 @@ impl Engine {
         if !c.spec.log_config.readable() {
             return Ok(None);
         }
-        let (tty, running) = (c.spec.tty, c.status != Status::Exited);
+        let (tty, running) = (c.spec.tty, matches!(c.status, Status::Created | Status::Running));
         let details = c.spec.log_config.attrs(&c.log_context());
         // Under the engine's lock, so an exit can't end followers between
         // the status check and joining them.
@@ -2773,7 +2803,7 @@ impl Engine {
             let mut st = self.lock();
             if let Some(c) = st.containers.get_mut(id)
                 && !c.live {
-                    if c.status == Status::Exited {
+                    if matches!(c.status, Status::Exited | Status::Restarting) {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
                     }
                     c.early_input.extend_from_slice(data);
@@ -2830,7 +2860,9 @@ impl Engine {
                     "removed" => {}
                     "next-exit" if c.exits > exits_before => return Ok(c.exit_code),
                     "next-exit" => {}
-                    _ if c.status != Status::Running => return Ok(c.exit_code),
+                    // A restarting container is running to Docker, so its
+                    // wait goes on until it stops or exits again.
+                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(c.exit_code),
                     _ => {}
                 },
             }
@@ -2972,6 +3004,9 @@ impl Engine {
         {
             let st = self.lock();
             let c = st.containers.get(&id).expect("resolved");
+            if paused && c.status == Status::Restarting {
+                return Err(restarting(&id));
+            }
             if c.status != Status::Running {
                 return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
             }
@@ -3032,6 +3067,9 @@ impl Engine {
     /// `docker top`.
     pub fn top(&self, key: &str) -> Result<Vec<String>, Error> {
         let id = self.resolve(key)?;
+        if self.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting) {
+            return Err(restarting(&id));
+        }
         if !self.is_running(&id) {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
@@ -3163,7 +3201,10 @@ impl Engine {
     pub fn stop(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
         let id = self.resolve(key)?;
         self.thaw_for_signal(&id);
-        self.mark_stopped(&id);
+        if self.mark_stopped(&id) {
+            self.emit_container("stop", &id, &[]);
+            return Ok(());
+        }
         if !self.is_running(&id) {
             return Ok(());
         }
@@ -3203,6 +3244,12 @@ impl Engine {
     pub fn kill(&self, key: &str, signal: u32) -> Result<(), Error> {
         let id = self.resolve(key)?;
         self.thaw_for_signal(&id);
+        // A restarting container has no process: the signal only ends its
+        // restart, as Docker's does.
+        if self.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting) {
+            self.mark_stopped(&id);
+            return Ok(());
+        }
         if !self.is_running(&id) {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
@@ -3229,6 +3276,15 @@ impl Engine {
 
     pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<(), Error> {
         let id = self.resolve(key)?;
+        let name = self.lock().containers.get(&id).filter(|c| c.status == Status::Restarting).map(|c| c.name.clone());
+        if let Some(name) = name {
+            if !force {
+                return Err(Error::Conflict(format!(
+                    "cannot remove container \"{name}\": container is restarting: stop the container before removing or force remove"
+                )));
+            }
+            self.mark_stopped(&id);
+        }
         if self.is_running(&id) {
             if !force {
                 return Err(Error::Conflict(format!(
@@ -3339,6 +3395,9 @@ impl Engine {
     pub fn exec_create(&self, key: &str, config: ExecConfig) -> Result<String, Error> {
         let mut st = self.lock();
         let container_id = resolve(&st, key)?;
+        if st.containers.get(&container_id).is_some_and(|c| c.status == Status::Restarting) {
+            return Err(restarting(&container_id));
+        }
         if st.containers.get(&container_id).is_none_or(|c| c.status != Status::Running) {
             return Err(Error::Conflict(format!("container {} is not running", &container_id[..12])));
         }
@@ -3474,20 +3533,30 @@ impl Engine {
         self.lock().containers.get(id).is_some_and(|c| c.status == Status::Running)
     }
 
-    fn mark_stopped(&self, id: &str) {
-        let persist = {
+    /// No automatic restart until it is started again; a restart its
+    /// policy was waiting to make is called off. Returns whether one was.
+    fn mark_stopped(&self, id: &str) -> bool {
+        let (persist, called_off) = {
             let mut st = self.lock();
             match st.containers.get_mut(id) {
                 Some(c) => {
                     c.stopped_by_user = true;
-                    !c.spec.auto_remove
+                    let called_off = c.status == Status::Restarting;
+                    if called_off {
+                        c.status = Status::Exited;
+                    }
+                    (!c.spec.auto_remove, called_off)
                 }
-                None => false,
+                None => (false, false),
             }
         };
+        if called_off {
+            self.changed.notify_all();
+        }
         if persist {
             self.save();
         }
+        called_off
     }
 
     /// Runs `f` over every container, under the lock.

@@ -907,6 +907,37 @@ if want state; then
     sleep 0.1
   done
   eq exit-code-reset-by-restart-policy "running 0 1" $D inspect -f "$shown" cs-state-policy
+  # While its restart policy waits to start it again, a container is
+  # restarting: running as far as ps and rm are concerned, without a
+  # process for exec, and stopped or killed at once, for good.
+  restarting() {
+    for _ in $(seq 200); do
+      [ "$($D inspect -f '{{.State.Status}} {{ge .RestartCount '"$2"'}}' "$1")" = "restarting true" ] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
+  named cs-state-backoff
+  $D run -d --name cs-state-backoff --restart always "$I" sh -c 'exit 3' >/dev/null
+  restarting cs-state-backoff 6
+  eq restarting-state "restarting true true 0 3" $D inspect -f '{{.State.Status}} {{.State.Running}} {{.State.Restarting}} {{.State.Pid}} {{.State.ExitCode}}' cs-state-backoff
+  matches restarting-listed '^restarting Restarting \(3\) ' $D ps --filter name=cs-state-backoff --format '{{.State}} {{.Status}}'
+  eq restarting-status-filter "cs-state-backoff" $D ps -a --filter status=restarting --filter name=cs-state-backoff --format '{{.Names}}'
+  eq restarting-not-exited "" $D ps -a --filter status=exited --filter name=cs-state-backoff --format '{{.Names}}'
+  fails restarting-exec-refused "is restarting, wait until the container is running" $D exec cs-state-backoff true
+  fails restarting-pause-refused "is restarting, wait until the container is running" $D pause cs-state-backoff
+  fails restarting-rm-refused 'cannot remove container "cs-state-backoff": container is restarting: stop the container before removing or force remove' $D rm cs-state-backoff
+  eq restarting-start-changes-nothing "cs-state-backoff|restarting" sh -c "$D start cs-state-backoff && $D inspect -f '{{.State.Status}}' cs-state-backoff"
+  eq restarting-rm-forced "" sh -c "$D rm -f cs-state-backoff >/dev/null && $D ps -aq --filter name=cs-state-backoff"
+  for how in stop kill; do
+    named "cs-state-$how"
+    $D run -d --name "cs-state-$how" --restart always "$I" sh -c 'exit 3' >/dev/null
+    restarting "cs-state-$how" 3
+    count=$($D inspect -f '{{.RestartCount}}' "cs-state-$how")
+    eq "restarting-$how" "restarting|exited 3 false false" sh -c "$D inspect -f '{{.State.Status}}' cs-state-$how && $D $how cs-state-$how >/dev/null && $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.Running}} {{.State.Restarting}}' cs-state-$how"
+    sleep 2
+    eq "restarting-$how-for-good" "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' "cs-state-$how"
+  done
   cleanup
 fi
 

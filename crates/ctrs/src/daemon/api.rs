@@ -675,7 +675,7 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     // With another tag on the same image, removing this one only untags it.
     let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status == Status::Running))) };
+    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
     if let Some((c, running)) = in_use.first() {
         let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
         let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
@@ -2473,6 +2473,7 @@ fn status_text(c: &Container) -> String {
         Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started)),
         Status::Running => format!("Up {}", ago(c.started)),
         Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished)),
+        Status::Restarting => format!("Restarting ({}) {} ago", c.exit_code, ago(c.finished)),
     }
 }
 
@@ -2632,7 +2633,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let sizes = if req.flag("size") { engine.container_sizes() } else { None };
     let mut rows = engine.each(|c| {
-        if !all && c.status != Status::Running {
+        if !all && !c.status.running_for_docker() {
             return None;
         }
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
@@ -2705,9 +2706,9 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
         "Args": argv.iter().skip(1).collect::<Vec<_>>(),
         "State": {
             "Status": state_word(c),
-            "Running": c.status == Status::Running,
+            "Running": c.status.running_for_docker(),
             "Paused": c.paused,
-            "Restarting": false,
+            "Restarting": c.status == Status::Restarting,
             "OOMKilled": c.oom_killed,
             "Dead": false,
             "Pid": c.pid,
