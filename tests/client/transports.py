@@ -41,6 +41,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -339,14 +340,20 @@ def main() -> int:
         subprocess.run(["go", "build", "-o", str(relay), "."], cwd=HERE / "tlsrelay", check=True)
         engine = work / "e.sock"
         procs.append(subprocess.Popen([sys.executable, "-I", str(HERE / "fake_engine.py"), str(engine), "routes.txt", "1.47"], env=dict(os.environ, FAKE_ENGINE_LOG_HOST="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        deadline = time.monotonic() + 10
         while not engine.exists():
-            threading.Event().wait(0.05)
+            if procs[-1].poll() is not None or time.monotonic() > deadline:
+                raise SystemExit("transports.py: fake_engine.py did not start")
+            time.sleep(0.05)
         requests = Path(str(engine) + ".log")
 
         def tls_listener(cert: str, *extra: str) -> str:
             p = subprocess.Popen([str(relay), "-cert", str(certs / f"{cert}.crt"), "-key", str(certs / f"{cert}.key"), *extra, "-target", f"unix:{engine}"], stdout=subprocess.PIPE, text=True)
             procs.append(p)
-            return p.stdout.readline().strip()
+            address = p.stdout.readline().strip()
+            if not address:
+                raise SystemExit(f"transports.py: tlsrelay for {cert} printed no address")
+            return address
 
         values = {
             "engine": str(engine),
