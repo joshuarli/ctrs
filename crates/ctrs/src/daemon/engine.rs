@@ -2011,6 +2011,7 @@ impl Engine {
             c.status = Status::Running;
             c.started = Some(SystemTime::now());
             c.finished = None;
+            c.exit_code = 0;
             c.oom_killed = false;
             c.vm_stopped = false;
             if by_user {

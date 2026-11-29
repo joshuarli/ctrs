@@ -7,8 +7,8 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# commit images limits devices init stop programs volumes logs import build
-# networks names order sizes rootfs info.
+# commit images limits devices init stop state programs volumes logs import
+# build networks names order sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -886,6 +886,28 @@ if want stop; then
   fails kill-signal-invalid "invalid signal: BOGUS" $D kill -s BOGUS cs-stop-flag
   cleanup
   $D rmi compat-stopsig:1 >/dev/null 2>&1
+fi
+
+if want state; then
+  section "container state"
+  # A container that starts again, by `docker start` or by its restart
+  # policy, has ExitCode 0 until it exits again, as on Docker.
+  once='[ -e /ran ] && exec sleep 300; touch /ran; exit 3'
+  shown='{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}'
+  named cs-state-start
+  $D run --name cs-state-start "$I" sh -c "$once" >/dev/null
+  eq exit-code-after-exit "exited 3 0" $D inspect -f "$shown" cs-state-start
+  $D start cs-state-start >/dev/null
+  eq exit-code-reset-by-start "running 0 0" $D inspect -f "$shown" cs-state-start
+  named cs-state-policy
+  $D run -d --name cs-state-policy --restart on-failure "$I" sh -c "$once" >/dev/null
+  for _ in $(seq 100); do
+    [ "$($D inspect -f "$shown" cs-state-policy)" = "running 0 1" ] && break
+    [ "$($D inspect -f '{{.State.Status}} {{.RestartCount}}' cs-state-policy)" = "running 1" ] && break
+    sleep 0.1
+  done
+  eq exit-code-reset-by-restart-policy "running 0 1" $D inspect -f "$shown" cs-state-policy
+  cleanup
 fi
 
 if want programs; then
