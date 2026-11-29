@@ -3529,8 +3529,9 @@ impl Engine {
         Ok((id, name, Some(sample)))
     }
 
-    /// `docker top`.
-    pub fn top(&self, key: &str) -> Result<Vec<String>, Error> {
+    /// `docker top`: the titles, then one process each, from `ps` run with
+    /// `ps_args` in the guest, and moby's `top` event.
+    pub fn top(&self, key: &str, ps_args: &[String]) -> Result<Vec<String>, Error> {
         let id = self.resolve(key)?;
         if self.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting) {
             return Err(restarting(&id));
@@ -3538,7 +3539,9 @@ impl Engine {
         if !self.is_running(&id) {
             return Err(not_running(&id));
         }
-        Ok(self.vm()?.top(&id)?)
+        let lines = self.vm()?.top(&id, ps_args)?;
+        self.emit_container("top", &id, &[]);
+        Ok(lines)
     }
 
     /// ctrs's own: the TCP ports a running container listens on, split into

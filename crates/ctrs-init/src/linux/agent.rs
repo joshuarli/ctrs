@@ -1021,10 +1021,13 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::TopQuery { id }) => match running_cgroup(&procs, id) {
+                Ok(Msg::TopQuery { id, ps_args }) => match running_cgroup(&procs, id) {
                     Some(cg) => {
-                        let lines = super::cgroup::top(&cg);
-                        ctrs_proto::encode_top(&mut out, &lines);
+                        let args: Vec<&str> = ps_args.map_or_else(|| vec!["-ef"], |a| a.iter().collect());
+                        match super::ps::docker_top(&super::cgroup::processes(&cg), &args) {
+                            Ok(lines) => ctrs_proto::encode_top(&mut out, &lines[usize::from(ps_args.is_none())..]),
+                            Err(e) => Msg::Error(&e).encode(&mut out),
+                        }
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },

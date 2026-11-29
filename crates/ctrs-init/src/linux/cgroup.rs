@@ -168,52 +168,12 @@ fn pids(dir: &Path, out: &mut Vec<libc::pid_t>) {
     }
 }
 
-/// `docker top`: one tab-separated line per process, ps -ef style.
-pub fn top(dir: &Path) -> Vec<String> {
+/// Every process in the cgroup and the ones below it, by PID.
+pub fn processes(dir: &Path) -> Vec<libc::pid_t> {
     let mut list = Vec::new();
     pids(dir, &mut list);
     list.sort_unstable();
-    // SAFETY: sysconf has no preconditions.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-    let uptime_secs: f64 = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
-    let boot_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) - uptime_secs;
-    let mut out = Vec::with_capacity(list.len());
-    for pid in list {
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        // The command name is in parentheses and may hold spaces.
-        let Some(close) = stat.rfind(')') else { continue };
-        let f: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-        if f.len() < 20 {
-            continue;
-        }
-        let ppid = f[1];
-        let tty_nr: u32 = f[4].parse().unwrap_or(0);
-        let ticks = f[11].parse::<u64>().unwrap_or(0) + f[12].parse::<u64>().unwrap_or(0);
-        let start_ticks: u64 = f[19].parse().unwrap_or(0);
-        let started = boot_unix + start_ticks as f64 / hz as f64;
-        let elapsed = (uptime_secs - start_ticks as f64 / hz as f64).max(0.01);
-        let c = ((ticks as f64 / hz as f64) / elapsed * 100.0) as u64;
-        let uid = fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()
-            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Uid:").and_then(|v| v.split_whitespace().next().map(str::to_owned))))
-            .unwrap_or_default();
-        let user = if uid == "0" { "root".to_owned() } else { uid };
-        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let mut cmd = String::from_utf8_lossy(&cmd).replace('\0', " ").trim().to_owned();
-        if cmd.is_empty() {
-            cmd = format!("[{}]", &stat[stat.find('(').map_or(0, |i| i + 1)..close]);
-        }
-        let secs = ticks / hz;
-        let time = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-        let stime = {
-            let t = started as i64;
-            let day = t.rem_euclid(86_400);
-            format!("{:02}:{:02}", day / 3600, day / 60 % 60)
-        };
-        let tty = if tty_nr == 0 { "?".to_owned() } else { format!("pts/{}", tty_nr & 0xff) };
-        out.push(format!("{user}\t{pid}\t{ppid}\t{c}\t{stime}\t{tty}\t{time}\t{cmd}"));
-    }
-    out
+    list
 }
 
 #[cfg(test)]

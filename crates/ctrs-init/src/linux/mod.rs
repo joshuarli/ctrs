@@ -15,6 +15,7 @@ mod memory;
 mod net;
 mod netlink;
 mod pid1;
+mod ps;
 mod relay;
 mod seccomp;
 mod sys;

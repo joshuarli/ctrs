@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks events names order sizes rootfs terminal copy info transfer.
+# build networks top events names order sizes rootfs terminal copy info transfer.
 # The engine section runs only when named, with ENGINE_RESTART set to a
 # command that stops the engine, starts it and returns once it answers.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
@@ -2473,6 +2473,40 @@ for line in sys.stdin:
   $D rmi compat-hist:1 >/dev/null
   eq save-layout "d 755 octal blobs/|d 755 octal blobs/sha256/|f 444 octal blobs/sha256/*|f 644 octal index.json|f 644 octal manifest.json|f 444 octal oci-layout|index.json schemaVersion,mediaType,manifests mediaType,digest,size,annotations|manifest.json Config,RepoTags,Layers" sh -c "$D save $I | python3 '$tm' layout"
   cleanup
+fi
+
+if want top; then
+  section "top and its ps arguments"
+  # dockerd runs the engine host's procps ps with ps_args split on spaces
+  # and -q with the container's PIDs (again without -q when ps refuses
+  # that), then keeps the container's rows; a thread row ("-" for its PID)
+  # stays with the process before it. A shim between the engine host and
+  # the container's first process, or none, changes no row checked here.
+  named cs-top
+  $D run -d --name cs-top "$PY" sh -c 'python3 -c "import threading,time;[threading.Thread(target=time.sleep,args=(3600,)).start() for _ in (1,2)];time.sleep(3600)" & su -s /bin/sh nobody -c "sleep 3600" & exec sleep 3600' >/dev/null
+  top_of() { top_of_args=$1; shift; api GET "/containers/cs-top/top?ps_args=$top_of_args" | python3 "$H/top_columns.py" "$@"; }
+  for _ in $(seq 50); do [ "$(top_of -eLf LWP | wc -l)" -ge 5 ] && break; sleep 0.2; done
+  eq top-aux-titles "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND" top_of aux titles
+  eq top-o-columns "sleep 0|python3 0|sleep 65534" top_of -o%20pid,comm,uid COMMAND UID
+  top_count() { top_of "$1" "$2" | grep -c -- "$3"; }
+  top_thread_rows() { top_of m PID STAT | grep '^- '; }
+  eq top-threads-listed 3 top_count -eLf CMD '^python3 '
+  eq top-thread-rows-follow "- Ss|- Sl|- Sl|- Sl|- S" top_thread_rows
+  has top-forest-marks-children '\_ python3 -c' top_of axf COMMAND
+  has top-forest-marks-su '\_ sleep 3600' top_of axf COMMAND
+  top_cli_commands() { $D top cs-top -o pid,comm | awk '{ print $NF }'; }
+  eq top-cli-ps-args "COMMAND|sleep|python3|sleep" top_cli_commands
+  fails top-cli-needs-a-pid "Error response from daemon: Couldn't find PID field in ps output" $D top cs-top -o comm
+  eq top-unknown-option '500 {"message":"ps: error: unknown gnu long option"}' said GET '/containers/cs-top/top?ps_args=--bogus'
+  eq top-split-on-each-space '500 {"message":"ps: error: garbage option"}' said GET '/containers/cs-top/top?ps_args=aux%20%20'
+  eq top-nothing-listed '500 {"message":"ps: exit status 1"}' said GET '/containers/cs-top/top?ps_args=-u%2099999'
+  eq top-no-pid-title '500 {"message":"Couldn'"'"'t find PID field in ps output"}' said GET '/containers/cs-top/top?ps_args=h'
+  eq top-pid-heading-refused '500 {"message":"specifying \"ppid=PID\" is not allowed"}' said GET '/containers/cs-top/top?ps_args=-o%20ppid%3DPID'
+  eq top-fields-past-the-pid '500 {"message":"Unexpected pid '"'"'-c'"'"': strconv.Atoi: parsing \"-c\": invalid syntax"}' said GET '/containers/cs-top/top?ps_args=-o%20args,pid'
+  sleep 1
+  top_since=$(date +%s)
+  $D top cs-top >/dev/null
+  eq top-event "top" $D events --since "$top_since" --until "$(($(date +%s) + 1))" --filter container=cs-top --filter event=top --format '{{.Action}}'
 fi
 
 if want events; then

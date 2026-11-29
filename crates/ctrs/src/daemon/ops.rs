@@ -35,7 +35,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                 let (id, action) = rest.split_once('/')?;
                 return Some(match (m, action) {
                     ("GET", "stats") => stats(req, engine, id, w),
-                    ("GET", "top") => reply(w, top(engine, id), 200),
+                    ("GET", "top") => reply(w, top(req, engine, id), 200),
                     ("POST", "pause") => reply(w, engine.pause(id, true).map(|()| Value::Null), 204),
                     ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
                     ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
@@ -170,10 +170,46 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     Ok(Next::KeepAlive)
 }
 
-fn top(engine: &Engine, key: &str) -> Result<Value, Error> {
-    let lines = engine.top(key)?;
-    let procs: Vec<Vec<&str>> = lines.iter().map(|l| l.splitn(8, '\t').collect()).collect();
-    Ok(json!({"Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"], "Processes": procs}))
+/// `docker top`, as moby's `ContainerTop` answers it: `ps_args` (`-ef`
+/// when there are none) checked, then split on each space and run by the
+/// engine host's `ps`.
+fn top(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
+    let ps_args = req.query("ps_args").filter(|a| !a.is_empty()).unwrap_or("-ef");
+    check_ps_args(ps_args)?;
+    let lines = engine.top(key, &ps_args.split(' ').map(str::to_owned).collect::<Vec<_>>())?;
+    let mut rows = lines.iter().map(|l| l.split('\t').collect::<Vec<_>>());
+    let titles = rows.next().unwrap_or_default();
+    let processes: Vec<Vec<&str>> = rows.collect();
+    Ok(json!({"Processes": if processes.is_empty() { Value::Null } else { json!(processes) }, "Titles": titles}))
+}
+
+/// moby's `validatePSArgs`, the regular expression `\s+(\S*)=\s*(PID\S*)`:
+/// no column but `pid` may be headed `PID`, which would hide which rows
+/// are the container's.
+fn check_ps_args(args: &str) -> Result<(), Error> {
+    let space = |b: u8| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+    let b = args.as_bytes();
+    let next = |from: usize, want_space: bool| (from..b.len()).find(|&j| space(b[j]) == want_space).unwrap_or(b.len());
+    let mut i = next(0, true);
+    while i < b.len() {
+        let token = next(i, false);
+        let token_end = next(token, true);
+        let found = (token..token_end).rev().filter(|&eq| b[eq] == b'=').find_map(|eq| {
+            let value = next(eq + 1, false);
+            b[value..].starts_with(b"PID").then(|| (eq, value, next(value, true)))
+        });
+        match found {
+            Some((eq, value, end)) => {
+                let key = &args[token..eq];
+                if key != "pid" {
+                    return Err(Error::Io(io::Error::other(format!("specifying \"{key}={}\" is not allowed", &args[value..end]))));
+                }
+                i = next(end, true);
+            }
+            None => i = next(token_end, true),
+        }
+    }
+    Ok(())
 }
 
 /// `docker update`: settings checked first, then what the container
@@ -706,5 +742,25 @@ mod disk_usage_tests {
         assert_eq!(du.containers.get("c1"), Some(&8192));
         assert_eq!(du.volumes.get("data"), Some(&12288));
         assert_eq!((du.layers.len(), du.containers.len(), du.volumes.len()), (1, 1, 1));
+    }
+}
+
+#[cfg(test)]
+mod top_tests {
+    use super::check_ps_args;
+    use crate::daemon::engine::Error;
+
+    #[test]
+    fn ps_args_may_head_only_pid_as_pid_as_moby_checks() {
+        let refused = ["ae -o uid=PID", "ae -o \"uid= PID\"", "ae o uid=PID", "aeo uid=PID", "ae -O uid=PID", "ae -o pid=PID2 -o uid=PID"];
+        let allowed = ["ae -o \"uid=\u{2003}PID\"", "ae -o pid=PID", "ae -o pid=PID -o comm", "ae -o pid= PID", "ae", "", "uid=PID"];
+        for args in refused {
+            assert!(check_ps_args(args).is_err(), "{args:?} let through");
+        }
+        for args in allowed {
+            assert!(check_ps_args(args).is_ok(), "{args:?} refused");
+        }
+        let Err(Error::Io(e)) = check_ps_args("-o ppid=PID") else { panic!("ppid=PID let through") };
+        assert_eq!(e.to_string(), "specifying \"ppid=PID\" is not allowed");
     }
 }

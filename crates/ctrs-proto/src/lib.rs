@@ -150,8 +150,11 @@ pub enum Msg<'a> {
     StatsQuery { id: &'a str },
     ContainerStats(ContainerStats),
     /// Host → guest: the container's processes. Answered by `Top` or `Error`.
-    TopQuery { id: &'a str },
-    /// Tab-separated `uid pid ppid c stime tty time cmd`, one process each.
+    /// `ps_args` is the `ps` command line `docker top` runs, already split;
+    /// a query without it is answered as `-ef` was, with no titles line.
+    TopQuery { id: &'a str, ps_args: Option<StrList<'a>> },
+    /// With `ps_args`: the titles, then one process each, tab-separated.
+    /// Without: tab-separated `uid pid ppid c stime tty time cmd`.
     Top(StrList<'a>),
     /// Host → guest: plug a running container into another bridge network
     /// as `ifname`. Answered by `Ack` or `Error`.
@@ -1033,6 +1036,14 @@ pub fn encode_usage<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::USAGE, |out| StrList::put(out, lines));
 }
 
+/// Encodes a `TopQuery` that asks for `ps` run with `ps_args`.
+pub fn encode_top_query<S: AsRef<str>>(out: &mut Vec<u8>, id: &str, ps_args: &[S]) {
+    frame(out, kind::TOP_QUERY, |out| {
+        put_str(out, id);
+        StrList::put(out, ps_args);
+    });
+}
+
 /// Encodes a `Top` reply from the sender's lines.
 pub fn encode_top<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::TOP, |out| StrList::put(out, lines));
@@ -1262,7 +1273,13 @@ impl Msg<'_> {
             }),
             Msg::StatsQuery { id } => frame(out, kind::STATS_QUERY, |o| put_str(o, id)),
             Msg::ContainerStats(st) => frame(out, kind::CONTAINER_STATS, |o| put_container_stats(o, &st)),
-            Msg::TopQuery { id } => frame(out, kind::TOP_QUERY, |o| put_str(o, id)),
+            Msg::TopQuery { id, ps_args } => frame(out, kind::TOP_QUERY, |o| {
+                put_str(o, id);
+                if let Some(args) = ps_args {
+                    put_u32(o, args.count);
+                    o.extend_from_slice(args.raw);
+                }
+            }),
             Msg::Top(lines) => frame(out, kind::TOP, |o| {
                 put_u32(o, lines.count);
                 o.extend_from_slice(lines.raw);
@@ -1520,7 +1537,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::FREEZE => Msg::Freeze { id: r.str()?, frozen: r.u8()? != 0 },
         kind::STATS_QUERY => Msg::StatsQuery { id: r.str()? },
         kind::CONTAINER_STATS => Msg::ContainerStats(read_container_stats(&mut r)?),
-        kind::TOP_QUERY => Msg::TopQuery { id: r.str()? },
+        kind::TOP_QUERY => Msg::TopQuery { id: r.str()?, ps_args: if r.remaining() >= 4 { Some(r.list()?) } else { None } },
         kind::TOP => Msg::Top(r.list()?),
         kind::LISTEN_QUERY => Msg::ListenQuery { id: r.str()? },
         kind::LISTENING => Msg::Listening(r.list()?),
@@ -1698,7 +1715,12 @@ mod tests {
         round(Msg::Freeze { id: "c1", frozen: true });
         round(Msg::StatsQuery { id: "c1" });
         round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, ..Default::default() }));
-        round(Msg::TopQuery { id: "c1" });
+        round(Msg::TopQuery { id: "c1", ps_args: None });
+        let mut buf = Vec::new();
+        encode_top_query(&mut buf, "c1", &["aux", "", "-q7,9"]);
+        let Msg::TopQuery { id: "c1", ps_args: Some(args) } = decode(&buf).unwrap() else { panic!("a TopQuery with its ps arguments") };
+        assert_eq!(args.iter().collect::<Vec<_>>(), ["aux", "", "-q7,9"]);
+        round(Msg::TopQuery { id: "c1", ps_args: Some(args) });
         round(Msg::UsageQuery);
         let mut buf = Vec::new();
         encode_usage(&mut buf, &["l 0a1b 4096", "c c1 0", "v data 12288"]);

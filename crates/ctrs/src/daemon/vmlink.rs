@@ -418,8 +418,9 @@ impl VmLink {
         }
     }
 
-    pub fn top(&self, id: &str) -> io::Result<Vec<String>> {
-        match self.call(|o| Msg::TopQuery { id }.encode(o), None)? {
+    /// `ps_args` run by the guest's `ps`: the titles, then a process each.
+    pub fn top(&self, id: &str, ps_args: &[String]) -> io::Result<Vec<String>> {
+        match self.call(|o| ctrs_proto::encode_top_query(o, id, ps_args), None)? {
             Reply::Top(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected Top, got {other:?}"))),
         }
