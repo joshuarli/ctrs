@@ -1896,6 +1896,13 @@ fi
 
 if want copy; then
   section "copy"
+  # moby's TarResourceRebase names members under the path's base, as
+  # given: "/" for the root, "." for dir/., the name for anything else.
+  named cs-cp-names
+  $D create --name cs-cp-names "$I" true >/dev/null
+  cp_names() { $D cp "cs-cp-names:$1" - | tar -tf - | head -3; }
+  eq cp-root-member-names "/|/.dockerenv|/bin/" cp_names /
+  eq cp-dot-member-names "./|./alpine-release|./apk/" cp_names /etc/.
   # docker cp and export archive a hard link as a link to the name its
   # inode went under first; cp unpacks each member's times, a directory's
   # once everything in it is there, and keeps a zero time, as Docker does.

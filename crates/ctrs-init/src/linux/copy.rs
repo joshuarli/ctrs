@@ -359,13 +359,13 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     {
         let mut b = tar::Builder::new(&mut w);
         b.follow_symlinks(false);
-        // The root itself archives as its contents under ".".
-        let top = if name == "/" { "." } else { name.as_str() };
+        // moby's TarResourceRebase: members are named under the path's
+        // base, `/` for the root and `.` for `dir/.`, as given.
         let mut links = Links::default();
         if meta.is_dir() {
-            append_tree(&mut b, path, std::path::Path::new(top), &mut links)?;
+            append_tree(&mut b, path, std::path::Path::new(&name), &mut links)?;
         } else {
-            append_one(&mut b, path, std::path::Path::new(top), &meta, &mut links)?;
+            append_one(&mut b, path, std::path::Path::new(&name), &meta, &mut links)?;
         }
         b.finish()?;
     }
@@ -415,7 +415,7 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
                 let mut h = header(meta);
                 h.set_entry_type(tar::EntryType::Link);
                 h.set_size(0);
-                return b.append_link(&mut h, name, first.get());
+                return append_raw(b, &mut h, name, Some(first.get()), io::empty());
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(name.to_path_buf());
@@ -425,25 +425,62 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
     if ft.is_file() {
         let mut h = header(meta);
         let mut f = fs::File::open(src)?;
-        return b.append_data(&mut h, name, &mut f);
+        return append_raw(b, &mut h, name, None, &mut f);
     }
     if ft.is_dir() || ft.is_symlink() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
         let mut h = header(meta);
         h.set_size(0);
         if ft.is_symlink() {
-            return b.append_link(&mut h, name, fs::read_link(src)?);
+            return append_raw(b, &mut h, name, Some(&fs::read_link(src)?), io::empty());
         }
         if ft.is_dir() {
-            return b.append_data(&mut h, dir_name(name), io::empty());
+            return append_raw(b, &mut h, &dir_name(name), None, io::empty());
         }
         if ft.is_char_device() || ft.is_block_device() {
             let rdev = meta.rdev();
             h.set_device_major(libc::major(rdev))?;
             h.set_device_minor(libc::minor(rdev))?;
         }
-        return b.append_data(&mut h, name, io::empty());
+        return append_raw(b, &mut h, name, None, io::empty());
     }
     Ok(())
+}
+
+/// Appends `h` named `name`, and linked to `link`, byte for byte as Go's
+/// archive/tar writes them, where the tar crate drops `.` components and
+/// refuses a leading `/`. A name or link too long for its field goes first
+/// as a GNU long-name or long-link entry.
+fn append_raw(b: &mut tar::Builder<impl Write>, h: &mut tar::Header, name: &std::path::Path, link: Option<&std::path::Path>, data: impl io::Read) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut long = |kind: tar::EntryType, bytes: &[u8]| -> io::Result<()> {
+        let mut ext = tar::Header::new_gnu();
+        ext.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+        ext.set_mode(0o644);
+        ext.set_size(bytes.len() as u64 + 1);
+        ext.set_entry_type(kind);
+        ext.set_cksum();
+        let mut body = bytes.to_vec();
+        body.push(0);
+        b.append(&ext, body.as_slice())
+    };
+    let put = |field: &mut [u8], bytes: &[u8]| {
+        field.fill(0);
+        let n = bytes.len().min(field.len());
+        field[..n].copy_from_slice(&bytes[..n]);
+    };
+    let name = name.as_os_str().as_bytes();
+    if let Some(link) = link.map(|l| l.as_os_str().as_bytes()) {
+        if link.len() > h.as_old().linkname.len() {
+            long(tar::EntryType::GNULongLink, link)?;
+        }
+        put(&mut h.as_old_mut().linkname, link);
+    }
+    if name.len() > h.as_old().name.len() {
+        long(tar::EntryType::GNULongName, name)?;
+    }
+    put(&mut h.as_old_mut().name, name);
+    h.set_cksum();
+    b.append(h, data)
 }
 
 /// A directory's member name as moby's `canonicalTarName` writes it, with
@@ -634,6 +671,27 @@ fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_out_members_are_named_as_mobys_rebase_names_them() {
+        let dir = std::env::temp_dir().join(format!("ctrs-copy-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/f"), b"x").unwrap();
+        let long = "n".repeat(120);
+        fs::write(dir.join(&long), b"y").unwrap();
+        let names = |top: &str| {
+            let mut b = tar::Builder::new(Vec::new());
+            append_tree(&mut b, &dir, std::path::Path::new(top), &mut Links::default()).unwrap();
+            let data = b.into_inner().unwrap();
+            let mut a = tar::Archive::new(&data[..]);
+            a.entries().unwrap().map(|e| String::from_utf8_lossy(&e.unwrap().path_bytes()).into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names("/"), ["/".to_owned(), format!("/{long}"), "/sub/".into(), "/sub/f".into()]);
+        assert_eq!(names("."), ["./".to_owned(), format!("./{long}"), "./sub/".into(), "./sub/f".into()]);
+        assert_eq!(names("d"), ["d/".to_owned(), format!("d/{long}"), "d/sub/".into(), "d/sub/f".into()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn members_land_where_unpack_in_puts_them() {
