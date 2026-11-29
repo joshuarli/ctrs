@@ -762,8 +762,10 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         "Created": i.created,
         "Size": engine.store.inspect_size(&i),
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
-        "Variant": cfg["variant"].as_str().unwrap_or_default(),
         "Os": "linux",
+        "Parent": "",
+        "DockerVersion": "",
+        "GraphDriver": {"Data": null, "Name": "overlayfs"},
         "Author": cfg["author"].as_str().unwrap_or_default(),
         // Docker's containerd store shows the last history entry's comment.
         "Comment": cfg["history"].as_array().and_then(|h| h.last()).and_then(|h| h["comment"].as_str()).unwrap_or_default(),
@@ -782,7 +784,12 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
             "Labels": c["Labels"],
         },
         "RootFS": rootfs,
-    }))
+    })).map(|mut v| {
+        if let Some(variant) = cfg["variant"].as_str().filter(|v| !v.is_empty()) {
+            v["Variant"] = variant.into();
+        }
+        v
+    })
 }
 
 fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
@@ -2648,6 +2655,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         tty: body["Tty"].as_bool().unwrap_or(false),
         open_stdin: body["OpenStdin"].as_bool().unwrap_or(false),
         console_size: console_size(&host["ConsoleSize"]),
+        attach: super::engine::Attach {
+            stdin: body["AttachStdin"].as_bool().unwrap_or(false),
+            stdout: body["AttachStdout"].as_bool().unwrap_or(false),
+            stderr: body["AttachStderr"].as_bool().unwrap_or(false),
+            stdin_once: body["StdinOnce"].as_bool().unwrap_or(false),
+        },
         aliases,
         extra_hosts,
         ports,
@@ -3178,6 +3191,10 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
         "LogPath": Engine::log_path(c),
         "Driver": "overlayfs",
         "Platform": "linux",
+        "AppArmorProfile": "",
+        "MountLabel": "",
+        "ProcessLabel": "",
+        "GraphDriver": {"Data": null, "Name": "overlayfs"},
         "Config": {
             "Hostname": if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() },
             "Domainname": c.spec.domainname,
@@ -3189,8 +3206,10 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
             "User": c.spec.user,
             "Tty": c.spec.tty,
             "OpenStdin": c.spec.open_stdin,
-            "AttachStdout": true,
-            "AttachStderr": true,
+            "AttachStdin": c.spec.attach.stdin,
+            "AttachStdout": c.spec.attach.stdout,
+            "AttachStderr": c.spec.attach.stderr,
+            "StdinOnce": c.spec.attach.stdin_once,
             "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
         },
         "HostConfig": host_config(c),
@@ -3214,8 +3233,8 @@ fn host_config(c: &Container) -> Value {
     let mut v = json!({
         "AutoRemove": c.spec.auto_remove,
         "Privileged": c.spec.privileged,
-        "CapAdd": c.spec.cap_add,
-        "CapDrop": c.spec.cap_drop,
+        "CapAdd": if c.spec.cap_add.is_empty() { Value::Null } else { json!(c.spec.cap_add) },
+        "CapDrop": if c.spec.cap_drop.is_empty() { Value::Null } else { json!(c.spec.cap_drop) },
         "SecurityOpt": if c.spec.security_opt.is_empty() { Value::Null } else { json!(c.spec.security_opt) },
         "MaskedPaths": c.spec.masked_paths,
         "ReadonlyPaths": c.spec.readonly_paths,
@@ -3226,7 +3245,7 @@ fn host_config(c: &Container) -> Value {
         "UTSMode": c.spec.uts_mode,
         "CgroupnsMode": if c.spec.cgroupns_mode.is_empty() { "private" } else { c.spec.cgroupns_mode.as_str() },
         "UsernsMode": c.spec.userns_mode,
-        "Dns": c.spec.dns,
+        "Dns": if c.spec.dns.is_empty() { Value::Null } else { json!(c.spec.dns) },
         "DnsSearch": c.spec.dns_search,
         "DnsOptions": c.spec.dns_options,
         "Links": if c.spec.links.is_empty() { Value::Null } else { json!(c.spec.links.iter().map(|l| format!("/{}:/{}/{}", l.name, c.name, l.alias)).collect::<Vec<_>>()) },
@@ -3243,6 +3262,14 @@ fn host_config(c: &Container) -> Value {
         }).collect::<serde_json::Map<_, _>>(),
         "PublishAllPorts": c.spec.declared.publish_all_ports,
     });
+    if let (Some(all), Value::Object(rest)) = (v.as_object_mut(), host_config_rest(c)) {
+        all.extend(rest);
+    }
+    if v["Sysctls"].is_null()
+        && let Some(all) = v.as_object_mut()
+    {
+        all.remove("Sysctls");
+    }
     if !c.spec.declared.tmpfs.is_empty() {
         v["Tmpfs"] = json!(c.spec.declared.tmpfs);
     }
@@ -3250,6 +3277,30 @@ fn host_config(c: &Container) -> Value {
         all.extend(resources);
     }
     v
+}
+
+/// Inspect's `HostConfig` fields ctrs keeps no setting of its own for, as
+/// Docker shows them unset, with the console size and the extra hosts.
+fn host_config_rest(c: &Container) -> Value {
+    let extra_hosts: Vec<String> = c.spec.extra_hosts.iter().map(|h| h.split_once(char::is_whitespace).map_or_else(|| h.clone(), |(ip, name)| format!("{name}:{}", ip.trim()))).collect();
+    json!({
+        "ConsoleSize": c.spec.console_size.map_or([0, 0], |(rows, cols)| [rows, cols]),
+        "ExtraHosts": if extra_hosts.is_empty() { Value::Null } else { json!(extra_hosts) },
+        "Runtime": "runc",
+        "Isolation": "",
+        "Cgroup": "",
+        "ContainerIDFile": "",
+        "VolumeDriver": "",
+        "CpuCount": 0,
+        "CpuPercent": 0,
+        "CpuRealtimePeriod": 0,
+        "CpuRealtimeRuntime": 0,
+        "IOMaximumBandwidth": 0,
+        "IOMaximumIOps": 0,
+        "DeviceRequests": null,
+        "MemorySwappiness": null,
+        "OomKillDisable": null,
+    })
 }
 
 /// Inspect's `HostConfig` resource fields.

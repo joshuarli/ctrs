@@ -186,6 +186,16 @@ pub struct RestartPolicy {
     pub max_retries: u32,
 }
 
+/// A create request's `AttachStdin`, `AttachStdout`, `AttachStderr` and
+/// `StdinOnce`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attach {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub stdin_once: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Spec {
     pub image: String,
@@ -207,6 +217,10 @@ pub struct Spec {
     /// Initial terminal size (rows, cols), from `HostConfig.ConsoleSize`.
     #[serde(default)]
     pub console_size: Option<(u16, u16)>,
+    /// Which streams the create request said a client attaches, as inspect
+    /// shows them back.
+    #[serde(default)]
+    pub attach: Attach,
     /// Extra names on its network (`--network-alias`, Compose service names).
     #[serde(default)]
     pub aliases: Vec<String>,

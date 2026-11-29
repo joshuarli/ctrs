@@ -758,6 +758,22 @@ fi
 
 if want fields; then
   section "other fields"
+  # Inspect at API 1.47 has the keys Docker's has, unset ones as Docker
+  # shows them unset, and the attach flags the create request gave.
+  keys_present() { keys_present_path=$1; shift; api GET "$keys_present_path" | python3 "$H/keys_present.py" "$@"; }
+  named cs-fields-keys
+  $D run -d --name cs-fields-keys --add-host cs-a:10.1.2.3 "$I" sleep 60 >/dev/null
+  eq inspect-keys-labels-driver "AppArmorProfile|GraphDriver|MountLabel|ProcessLabel" keys_present /containers/cs-fields-keys/json . AppArmorProfile GraphDriver MountLabel ProcessLabel
+  eq inspect-keys-host-unset "Cgroup|ConsoleSize|ContainerIDFile|CpuCount|CpuPercent|CpuRealtimePeriod|CpuRealtimeRuntime|DeviceRequests|IOMaximumBandwidth|IOMaximumIOps|Isolation|MemorySwappiness|OomKillDisable|Runtime|VolumeDriver" keys_present /containers/cs-fields-keys/json HostConfig Cgroup ConsoleSize ContainerIDFile CpuCount CpuPercent CpuRealtimePeriod CpuRealtimeRuntime DeviceRequests IOMaximumBandwidth IOMaximumIOps Isolation MemorySwappiness OomKillDisable Runtime VolumeDriver
+  eq inspect-keys-no-empty-sysctls "" keys_present /containers/cs-fields-keys/json HostConfig Sysctls
+  has inspect-graph-driver '"GraphDriver":{"Data":null,"Name":"overlayfs"}' api GET /containers/cs-fields-keys/json
+  eq inspect-host-unset-values 'null null null [0,0] runc' $D inspect -f '{{json .HostConfig.CapAdd}} {{json .HostConfig.CapDrop}} {{json .HostConfig.Dns}} {{json .HostConfig.ConsoleSize}} {{.HostConfig.Runtime}}' cs-fields-keys
+  eq inspect-extra-hosts '["cs-a:10.1.2.3"]' $D inspect -f '{{json .HostConfig.ExtraHosts}}' cs-fields-keys
+  attach_of() { $D inspect -f '{{.Config.AttachStdin}} {{.Config.AttachStdout}} {{.Config.AttachStderr}} {{.Config.StdinOnce}}' "$1"; }
+  eq inspect-attach-detached "false false false false" attach_of cs-fields-keys
+  named cs-fields-attach-it
+  $D create --name cs-fields-attach-it -it "$I" sh >/dev/null
+  eq inspect-attach-interactive "true true true true" attach_of cs-fields-attach-it
   named cs-vsrc
   $D run -d --name cs-vsrc -v cs-vf:/data "$I" sh -c 'echo from-src > /data/f; sleep 300' >/dev/null
   sleep 1
@@ -1579,6 +1595,8 @@ EOF
   fails import-change-invalid "RUN is not a valid change command" $D import -c 'RUN echo' "$imp/rootfs.tar" compat-import:bad
   $D import --platform linux/amd64 "$imp/rootfs.tar" compat-import:amd64 >/dev/null
   eq import-platform "amd64 linux " $D image inspect -f '{{.Architecture}} {{.Os}} {{.Variant}}' compat-import:amd64
+  image_keys() { api GET "/images/$1/json" | python3 "$H/keys_present.py" . "$2"; }
+  eq import-no-variant "" image_keys compat-import:amd64 Variant
   $D import --platform linux/arm/v7 "$imp/rootfs.tar" compat-import:armv7 >/dev/null
   eq import-platform-variant "arm linux v7" $D image inspect -f '{{.Architecture}} {{.Os}} {{.Variant}}' compat-import:armv7
   port=$(awk 'BEGIN { srand(); print 20000 + int(rand() * 20000) }')
