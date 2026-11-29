@@ -649,7 +649,7 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     let since = epoch(req.query("since"));
     let until = epoch(req.query("until"));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    let (recent, rx) = engine.subscribe();
+    let (recent, subscription) = engine.subscribe();
     http::begin_stream(w, 200, "application/json")?;
     let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> { http::chunk(w, format!("{ev}\n").as_bytes()) };
     let at = |ev: &Value| ev["timeNano"].as_u64().map_or(0.0, |n| n as f64 / 1e9);
@@ -662,7 +662,7 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
         if until.is_some_and(|u| now() >= u) {
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        match subscription.events.recv_timeout(Duration::from_millis(500)) {
             Ok(ev) => {
                 if until.is_some_and(|u| at(&ev) > u) {
                     break;

@@ -9,6 +9,8 @@
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
 # build networks events names order sizes rootfs terminal copy info transfer.
+# The engine section runs only when named, with ENGINE_RESTART set to a
+# command that stops the engine, starts it and returns once it answers.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -113,6 +115,14 @@ skip() {
 want() {
   case $SECTIONS in
     "  " | *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A section that runs only when named.
+named_section() {
+  case $SECTIONS in
+    *" $1 "*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -2389,6 +2399,54 @@ if want events; then
   cleanup
   $D volume rm -f cs-ev-vol >/dev/null 2>&1
   for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
+fi
+
+if named_section engine; then
+  section "engine restart"
+  # moby's restore restarts, at daemon start, each container that has run
+  # and whose restart manager says so: always, unless-stopped unless a user
+  # stopped it, on-failure after a failed exit within its retries, a user's
+  # stop or not. Its shutdown stops each container as `docker stop` does,
+  # and every events stream ends cleanly after the last of them.
+  if [ -z "${ENGINE_RESTART:-}" ]; then
+    fail engine-restart "ENGINE_RESTART set" "unset"
+  else
+    for n in cs-er-fail cs-er-clean cs-er-stopped cs-er-never cs-er-spent cs-er-always cs-er-usr1; do named "$n"; done
+    trap_exit() { printf 'trap "exit %s" TERM; while :; do sleep 1; done' "$1"; }
+    $D run -d --name cs-er-fail --restart on-failure:3 "$I" sh -c "$(trap_exit 7)" >/dev/null
+    $D run -d --name cs-er-clean --restart on-failure:3 "$I" sh -c "$(trap_exit 0)" >/dev/null
+    $D run -d --name cs-er-stopped --restart on-failure:3 "$I" sh -c "$(trap_exit 7)" >/dev/null
+    $D stop cs-er-stopped >/dev/null
+    $D create --name cs-er-never --restart always "$I" sleep 300 >/dev/null
+    $D run -d --name cs-er-spent --restart on-failure:1 "$I" sh -c 'exit 3' >/dev/null
+    $D run -d --name cs-er-always --restart always "$I" sleep 300 >/dev/null
+    $D stop cs-er-always >/dev/null
+    $D run -d --name cs-er-usr1 --stop-signal SIGUSR1 --stop-timeout 2 "$I" sleep 300 >/dev/null
+    for _ in $(seq 50); do
+      [ "$($D inspect -f '{{.RestartCount}} {{.State.Status}}' cs-er-spent)" = "1 exited" ] && break
+      sleep 0.2
+    done
+    $D events --filter container=cs-er-fail --filter container=cs-er-usr1 --format '{{.Actor.Attributes.name}} {{.Action}} {{index .Actor.Attributes "signal"}}{{index .Actor.Attributes "exitCode"}}' >"$TMPDIR/cs-er-events" 2>&1 &
+    events_pid=$!
+    sleep 1
+    restarted=$(sh -c "$ENGINE_RESTART" 2>&1) || fail engine-restart "the engine restarted" "$restarted"
+    wait "$events_pid"
+    events_status=$?
+    for _ in $(seq 100); do
+      [ "$($D inspect -f '{{.State.Status}}' cs-er-fail 2>/dev/null)" = running ] && [ "$($D inspect -f '{{.State.Status}}' cs-er-stopped 2>/dev/null)" = running ] && break
+      sleep 0.3
+    done
+    states() { for n in "$@"; do $D inspect -f "$n {{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}" "$n"; done; }
+    eq engine-restart-policies "cs-er-fail running 0 0|cs-er-clean exited 0 0|cs-er-stopped running 0 0|cs-er-never created 0 0|cs-er-spent exited 3 1|cs-er-always running 0 0" states cs-er-fail cs-er-clean cs-er-stopped cs-er-never cs-er-spent cs-er-always
+    eq engine-stop-events-end-cleanly 0 echo "$events_status"
+    # Its kills in order, then stop and die, which Docker logs from two
+    # goroutines in either order.
+    stopped_events() { grep "^$1 kill" "$TMPDIR/cs-er-events"; grep -e "^$1 stop" -e "^$1 die" "$TMPDIR/cs-er-events" | sort; }
+    eq engine-stop-events-trapped "cs-er-fail kill 15|cs-er-fail die 7|cs-er-fail stop " stopped_events cs-er-fail
+    eq engine-stop-events-killed "cs-er-usr1 kill 10|cs-er-usr1 kill 9|cs-er-usr1 die 137|cs-er-usr1 stop " stopped_events cs-er-usr1
+    rm -f "$TMPDIR/cs-er-events"
+    cleanup
+  fi
 fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"

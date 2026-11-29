@@ -146,6 +146,22 @@ impl Status {
 }
 
 /// Docker's refusal of what needs a restarting container's process.
+/// Whether the engine coming back restarts `c`, as moby's restore asks its
+/// restart manager (`ShouldRestart`) of each container that has started
+/// before: `always` whatever stopped it, `unless-stopped` unless a user
+/// did, `on-failure` after a failed exit within its retry count, a user's
+/// stop or not.
+fn restarts_with_engine(c: &Container) -> bool {
+    let p = &c.spec.restart;
+    let wanted = match p.name.as_str() {
+        "always" => true,
+        "unless-stopped" => !c.stopped_by_user,
+        "on-failure" => c.exit_code != 0 && (p.max_retries == 0 || c.restart_count < p.max_retries),
+        _ => false,
+    };
+    wanted && c.started.is_some() && !c.spec.auto_remove
+}
+
 fn restarting(id: &str) -> Error {
     Error::Conflict(format!("Container {id} is restarting, wait until the container is running"))
 }
@@ -1014,6 +1030,22 @@ const RECENT_EVENTS: usize = 512;
 /// Events queued for a slow listener before it starts missing some.
 const EVENT_QUEUE: usize = 256;
 
+/// Events streams whose handler has not finished, which the engine's
+/// shutdown waits for.
+static OPEN_EVENT_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A listener's events to come; it is an open stream until dropped, which
+/// its handler does once it has ended its response.
+pub struct Subscription {
+    pub events: Receiver<serde_json::Value>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        OPEN_EVENT_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 struct Events {
     recent: VecDeque<serde_json::Value>,
@@ -1637,8 +1669,7 @@ impl Engine {
                     }
                     st.health.insert(c.id.clone(), HealthRun { health, epoch: 0, monitoring: false });
                 }
-                let policy = c.spec.restart.name.as_str();
-                if (policy == "always" || (policy == "unless-stopped" && !c.stopped_by_user)) && !c.spec.auto_remove {
+                if restarts_with_engine(&c) {
                     restart.push(c.id.clone());
                 }
                 st.containers.insert(s.id, c);
@@ -1827,6 +1858,11 @@ impl Engine {
                 if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
                     events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
+                    // moby's shutdown stops each container through
+                    // containerStop, whose stop comes ahead of the exit's die.
+                    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                        events.push(PendingEvent::container("stop", id, &image, attrs.clone(), &[]));
+                    }
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
                     events.extend(destroyed.iter().map(|v| PendingEvent::volume_destroy(v)));
                     if remove {
@@ -1912,14 +1948,7 @@ impl Engine {
                         let st = self.lock();
                         st.containers
                             .values()
-                            .filter(|c| {
-                                let p = &c.spec.restart;
-                                (p.name == "always" || (p.name == "unless-stopped" && !c.stopped_by_user))
-                                    && !c.spec.auto_remove
-                                    && c.status == Status::Exited
-                                    && c.vm_stopped
-                                    && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
-                            })
+                            .filter(|c| restarts_with_engine(c) && c.status == Status::Exited && c.vm_stopped && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst))
                             .map(|c| c.id.clone())
                             .collect()
                     };
@@ -2785,12 +2814,13 @@ impl Engine {
         self.lock_events().send_after_start(id, events);
     }
 
-    /// Kept events, and a receiver for the ones to come.
-    pub fn subscribe(&self) -> (Vec<serde_json::Value>, Receiver<serde_json::Value>) {
+    /// Kept events, and a subscription to the ones to come.
+    pub fn subscribe(&self) -> (Vec<serde_json::Value>, Subscription) {
         let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE);
         let mut e = self.lock_events();
         e.listeners.push(tx);
-        (e.recent.iter().cloned().collect(), rx)
+        OPEN_EVENT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (e.recent.iter().cloned().collect(), Subscription { events: rx })
     }
 
     /// A container event, with its name, image and labels as attributes.
@@ -4009,6 +4039,17 @@ impl Engine {
                 crate::diag::warn!("the VM did not power off in 10 s; stopped it");
             }
         }
+        self.end_event_streams();
+    }
+
+    /// Ends every events stream after the events it has, as dockerd's end
+    /// when it stops, and waits a moment for them to say so.
+    fn end_event_streams(&self) {
+        self.lock_events().listeners.clear();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while OPEN_EVENT_STREAMS.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -4358,6 +4399,7 @@ impl Engine {
                 continue;
             };
             self.thaw_for_signal(id);
+            self.emit_container("kill", id, &[("signal", sig.to_string())]);
             let _ = vm.kill(id, sig);
             pending.push((id.clone(), t0 + stop_wait(secs).min(SHUTDOWN_WAIT_CAP), None));
         }
@@ -4365,11 +4407,20 @@ impl Engine {
         loop {
             let now = std::time::Instant::now();
             pending.retain(|(id, _, _)| st.containers.get(id).is_some_and(|c| c.status == Status::Running));
+            let mut escalated = Vec::new();
             for (id, deadline, killed) in &mut pending {
                 if *deadline <= now && killed.is_none() {
                     let _ = vm.kill(id, libc::SIGKILL as u32);
                     *killed = Some(now);
+                    escalated.push(id.clone());
                 }
+            }
+            if !escalated.is_empty() {
+                drop(st);
+                for id in &escalated {
+                    self.emit_container("kill", id, &[("signal", libc::SIGKILL.to_string())]);
+                }
+                st = self.lock();
             }
             // A SIGKILLed container's exit is quick; don't hang on one that isn't.
             if pending.iter().all(|(_, _, k)| k.is_some_and(|k| now.duration_since(k) > Duration::from_secs(2))) {
