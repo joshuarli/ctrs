@@ -915,23 +915,56 @@ impl Client {
         // The list comes a page at a time, in name order: all of it is read
         // (up to `TAG_PAGES` pages) before the newest can be picked out.
         const TAG_PAGES: usize = 20;
-        let base = r.api_base();
-        let mut url = format!("{base}/v2/{}/tags/list?n=1000", r.repository);
-        let mut tags: Vec<String> = Vec::new();
-        for _ in 0..TAG_PAGES {
-            let resp = self.get(r, &url, None)?;
-            let next = resp.header("link").and_then(next_link).map(str::to_owned);
-            let body: serde_json::Value = serde_json::from_slice(&resp.bytes(4 << 20)?).map_err(|e| Error::Http(e.to_string()))?;
-            tags.extend(body["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).filter(|t| !t.starts_with("sha256-")).map(str::to_owned));
-            // Only a next page on the same registry is followed.
-            match next {
-                Some(n) if n.starts_with("/v2/") => url = format!("{base}{n}"),
-                _ => break,
-            }
-        }
+        let (mut tags, _) = self.tag_pages(r, TAG_PAGES)?;
+        tags.retain(|t| !t.starts_with("sha256-"));
         tags.sort_by(|a, b| version_order(b, a));
         tags.truncate(limit);
         Ok(tags)
+    }
+
+    /// Every tag of `r`'s repository, in the order the registry lists
+    /// them, for `docker pull --all-tags`. A repository the registry does
+    /// not know is [`Error::NotFound`], in Docker's words.
+    pub fn all_tags(&self, r: &Reference) -> Result<Vec<String>, Error> {
+        // A registry that never ends its list is refused, not followed.
+        const ALL_TAG_PAGES: usize = 1000;
+        let name = r.short().rsplit_once(':').map(|(n, _)| n.to_owned()).unwrap_or_else(|| r.short());
+        let (tags, more) = self.tag_pages(r, ALL_TAG_PAGES).map_err(|e| match e {
+            Error::Status { status: 404, body, .. } => {
+                let said = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["errors"][0]["message"].as_str().map(str::to_owned));
+                Error::NotFound(match said {
+                    Some(m) => format!("repository {name} not found: name unknown: {m}"),
+                    None => format!("repository {name} not found"),
+                })
+            }
+            Error::Status { status: 401 | 403, ref body, .. } if !body.contains("incorrect username or password") => {
+                Error::NotFound(format!("pull access denied for {name}, repository does not exist or may require 'docker login'"))
+            }
+            e => e,
+        })?;
+        if more {
+            return Err(Error::Manifest(format!("{name} lists more than {ALL_TAG_PAGES} pages of tags")));
+        }
+        Ok(tags)
+    }
+
+    /// Up to `pages` pages of `r`'s tag list, and whether the registry has
+    /// more. Only a next page on the same registry is followed.
+    fn tag_pages(&self, r: &Reference, pages: usize) -> Result<(Vec<String>, bool), Error> {
+        let base = r.api_base();
+        let mut url = format!("{base}/v2/{}/tags/list?n=1000", r.repository);
+        let mut tags: Vec<String> = Vec::new();
+        for _ in 0..pages {
+            let resp = self.get(r, &url, None)?;
+            let next = resp.header("link").and_then(next_link).map(str::to_owned);
+            let body: serde_json::Value = serde_json::from_slice(&resp.bytes(4 << 20)?).map_err(|e| Error::Http(e.to_string()))?;
+            tags.extend(body["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(str::to_owned));
+            match next {
+                Some(n) if n.starts_with("/v2/") => url = format!("{base}{n}"),
+                _ => return Ok((tags, false)),
+            }
+        }
+        Ok((tags, true))
     }
 
     /// `docker login`: checks the credentials against the registry at
@@ -1657,6 +1690,19 @@ mod tests {
 
     fn digest_of(body: &[u8]) -> String {
         sha256_digest(body)
+    }
+
+    #[test]
+    fn every_tag_comes_in_the_registrys_order() {
+        let list = br#"{"name":"test/repo","tags":["latest","v1","sha256-abc.sig","1.0"]}"#.to_vec();
+        let (host, server) = registry_stub(vec![("/v2/test/repo/tags/list?n=1000".to_owned(), "application/json", list)]);
+        let client = test_client();
+        let tags = client.all_tags(&Reference::parse(&format!("{host}/test/repo")).unwrap());
+        let missing = client.all_tags(&Reference::parse(&format!("{host}/test/missing")).unwrap());
+        quit(&host);
+        let _ = server.join();
+        assert_eq!(tags.unwrap(), ["latest", "v1", "sha256-abc.sig", "1.0"]);
+        assert_eq!(missing.unwrap_err().to_string(), format!("repository {host}/test/missing not found"));
     }
 
     fn pull_case(platform: &str, routes: Vec<(String, &'static str, Vec<u8>)>, expect_err: Option<&str>) {

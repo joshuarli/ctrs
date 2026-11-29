@@ -39,22 +39,21 @@ impl Reference {
             }
             // `name:tag@digest` names the digest; the tag is only a label, as
             // in Docker, but it must still be a valid one.
-            let name = match name.rfind(':') {
-                Some(i) if !name[i..].contains('/') => {
+            let name = match tag_colon(name) {
+                Some(i) => {
                     let tag = &name[i + 1..];
                     if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
                         return Err(bad());
                     }
                     &name[..i]
                 }
-                _ => name,
+                None => name,
             };
             (name, digest.to_owned())
         } else {
-            // A colon after the last slash is a tag; one before it is a port.
-            match input.rfind(':') {
-                Some(i) if !input[i..].contains('/') => (&input[..i], input[i + 1..].to_owned()),
-                _ => (input, "latest".to_owned()),
+            match tag_colon(input) {
+                Some(i) => (&input[..i], input[i + 1..].to_owned()),
+                None => (input, "latest".to_owned()),
             }
         };
         // Repository names are lowercase; tags may use any case.
@@ -107,6 +106,18 @@ impl Reference {
     }
 }
 
+/// True if `input` names a repository with neither a tag nor a digest:
+/// `alpine`, `localhost:5000/app`. Docker pulls every tag of such a name.
+pub fn is_repository(input: &str) -> bool {
+    !input.contains('@') && tag_colon(input).is_none()
+}
+
+/// Where the tag of `name` starts: a colon after the last slash is a tag,
+/// and one before it is a port.
+fn tag_colon(name: &str) -> Option<usize> {
+    name.rfind(':').filter(|&i| !name[i..].contains('/'))
+}
+
 /// `localhost:5000`, `127.0.0.1:5000`, `[::1]:5000`, `registry.localhost`.
 pub fn is_local(host: &str) -> bool {
     let name = if host.starts_with('[') { host.split(']').next().unwrap_or(host).trim_start_matches('[') } else { host.split(':').next().unwrap_or(host) };
@@ -154,6 +165,17 @@ mod tests {
         assert_eq!((r.registry.as_str(), r.repository.as_str()), ("localhost:5000", "app"));
         for s in [format!("alpine:@{d}"), format!("alpine:b@d@{d}")] {
             assert!(Reference::parse(&s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_tag_or_digest_is_a_repository() {
+        for s in ["alpine", "localhost:5000/app", "ghcr.io/o/r", "[::1]:5000/app"] {
+            assert!(is_repository(s), "{s}");
+        }
+        let d = format!("sha256:{}", "a".repeat(64));
+        for s in ["alpine:3", "localhost:5000/app:v1", &format!("alpine@{d}")] {
+            assert!(!is_repository(s), "{s}");
         }
     }
 

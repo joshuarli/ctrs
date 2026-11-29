@@ -1001,16 +1001,25 @@ else
 fi
 $D rmi localhost:5055/team/alp:2 >/dev/null 2>&1; $D rm -f reg >/dev/null; scratch_remove "$REG"
 
-section "registry: a tag that moved"
+section "registry: every tag, and a tag that moved"
 $D run -d --name reg-tags -p 5056:5000 registry:2 >/dev/null
 ready http://localhost:5056/v2/
 RT=localhost:5056/ctrs-test
-# A commit of its own, to push.
+# A commit of its own for each tag, pushed, then removed here.
 tag_commit() {
   $D run --name tags-src alpine sh -c "echo tagged-$2 > /tag" >/dev/null 2>&1
   $D commit tags-src "$1" >/dev/null
   $D rm tags-src >/dev/null
 }
+for tag in a b latest; do
+  tag_commit "$RT/multi:$tag" "$tag"
+  $D push -q "$RT/multi:$tag" >/dev/null 2>&1
+  $D rmi "$RT/multi:$tag" >/dev/null 2>&1
+done
+t pull-all-tags "Downloaded newer image for $RT/multi:a" $D pull --all-tags "$RT/multi"
+t pull-all-tags-each "a b latest" bash -c "$D images --format '{{.Repository}} {{.Tag}}' | awk -v r=$RT/multi '\$1 == r {print \$2}' | sort | paste -sd ' ' -"
+t pull-all-tags-content "tagged-b" $D run --rm --pull never "$RT/multi:b" cat /tag
+code pull-all-tags-missing 1 $D pull --all-tags "$RT/nothing-here"
 # The registry's tag moves from X to Y; the pull that follows leaves X,
 # whose last name it was, untagged.
 tag_commit "$RT/moved:v1" x
@@ -1024,7 +1033,7 @@ $D tag ctrs-test/moved-x "$RT/moved:v1"
 $D rmi ctrs-test/moved-x >/dev/null
 t pull-moved-tag "tagged-y" bash -c "$D pull -q $RT/moved:v1 >/dev/null && $D run --rm $RT/moved:v1 cat /tag"
 t pull-moved-tag-dangling "$MOVED_X" $D images -a -q --no-trunc --filter dangling=true
-$D rmi "$MOVED_X" "$RT/moved:v1" ctrs-test/moved-y >/dev/null 2>&1
+$D rmi "$MOVED_X" "$RT/moved:v1" ctrs-test/moved-y "$RT/multi:a" "$RT/multi:b" "$RT/multi:latest" >/dev/null 2>&1
 $D rm -f reg-tags >/dev/null
 
 section "limits, stats, top, pause, update"

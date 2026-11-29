@@ -881,10 +881,12 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
 /// `docker pull`, streamed as JSON progress lines like dockerd sends. A
 /// pull of the same image already under way is followed rather than
 /// started again, and one whose every client hangs up stops
-/// (super::pulls).
+/// (super::pulls). A repository named with neither a tag nor a digest
+/// pulls every tag the registry lists, as `docker pull --all-tags` asks.
 fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
     let from = req.query("fromImage").unwrap_or_default();
     let tag = req.query("tag").unwrap_or_default();
+    let all_tags = tag.is_empty() && ctrs_image::reference::is_repository(from);
     let name = match tag {
         "" => from.to_owned(),
         t if t.starts_with("sha256:") => format!("{from}@{t}"),
@@ -903,19 +905,44 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
         http::error(w, 400, &format!("invalid platform {p:?}: want os/arch (e.g. linux/arm64, linux/amd64)"))?;
         return Ok(Next::KeepAlive);
     }
+    // Every tag is listed first, so a repository the registry lacks fails
+    // the request itself, as dockerd's does.
+    let tags = if all_tags {
+        match client_for(req).all_tags(&reference) {
+            Ok(tags) => tags,
+            Err(e) => {
+                let status = if matches!(e, ctrs_image::registry::Error::NotFound(_)) { 404 } else { 500 };
+                http::error(w, status, &e.to_string())?;
+                return Ok(Next::KeepAlive);
+            }
+        }
+    } else {
+        vec![reference.reference.clone()]
+    };
     http::begin_stream(w, 200, "application/json")?;
-    let key = super::pulls::key(&reference.short(), req.query("platform").unwrap_or_default(), req.header("x-registry-auth").unwrap_or_default());
+    let shown = if all_tags { from.to_owned() } else { reference.short() };
+    let key = super::pulls::key(&shown, req.query("platform").unwrap_or_default(), req.header("x-registry-auth").unwrap_or_default());
     let (follower, lead) = super::pulls::join(&key);
     if !lead {
-        crate::diag::info!("image pull joined one under way", image = reference.short());
+        crate::diag::info!("image pull joined one under way", image = shown);
         return Ok(if follower.stream(w)? { Next::KeepAlive } else { Next::Close });
     }
     let job = follower.job.clone();
+    let failed = |message: String| job.send(json!({"errorDetail": {"message": message}, "error": message}));
     // This client follows on a thread of its own, as any other would, so
     // the pull carries on for the rest when it hangs up.
     std::thread::scope(|s| {
         let following = s.spawn(move || follower.stream(w));
-        run_pull(req, engine, &reference, &job);
+        for tag in tags {
+            let each = Reference { reference: tag, ..reference.clone() };
+            if let Err(message) = run_pull(req, engine, &each, &job) {
+                failed(if all_tags { format!("error pulling {}/{}:{}: {message}", each.registry, each.repository, each.reference) } else { message });
+                break;
+            }
+            if job.cancel.is_cancelled() {
+                break;
+            }
+        }
         job.finish();
         match following.join() {
             Ok(Ok(true)) => Ok(Next::KeepAlive),
@@ -927,8 +954,8 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
 }
 
 /// The pull itself, its lines going to `job`'s followers; stops early when
-/// they have all gone.
-fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::pulls::Job) {
+/// they have all gone. Err is the failure, in the words to send.
+fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::pulls::Job) -> Result<(), String> {
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference}));
@@ -965,10 +992,12 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             line(json!({"status": format!("Status: Downloaded newer image for {}", image.name)}));
             engine.emit_image("pull", &image.config_digest, &image.name);
             crate::diag::info!("image pulled", image = reference.short(), ms = began.elapsed().as_millis());
+            Ok(())
         }
         // Nobody is left to tell.
         Err(ctrs_image::registry::Error::Cancelled) => {
             crate::diag::info!("image pull stopped", image = reference.short(), ms = began.elapsed().as_millis());
+            Ok(())
         }
         Err(e) => {
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
@@ -980,7 +1009,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown().as_deref()) {
                 message = format!("{why} ({message})");
             }
-            line(json!({"errorDetail": {"message": message}, "error": message}))
+            Err(message)
         }
     }
 }
