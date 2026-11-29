@@ -467,14 +467,7 @@ if want logging; then
   # Docker's json-file keeps one file until max-size is set, local keeps
   # 20 MiB x 5, and a remote driver's local copy is bounded as local is,
   # whatever its cache- options say.
-  logs_count_hash() {
-    $D logs "$1" 2>/dev/null | python3 -c 'import hashlib, sys
-h, n = hashlib.sha256(), 0
-for b in iter(lambda: sys.stdin.buffer.read(1 << 20), b""):
-    n += len(b)
-    h.update(b)
-print(n, h.hexdigest())'
-  }
+  logs_count_hash() { $D logs "$1" 2>/dev/null | python3 "$H/count_hash.py"; }
   big="head -c 268435456 /dev/zero | tr '\\0' y | fold -w 1000"
   named cs-big
   $D run --name cs-big "$I" sh -c "$big" >/dev/null
@@ -784,8 +777,10 @@ if want stop; then
   # ended it.
   traps='trap "echo usr1; exit 42" USR1; trap "echo term; exit 43" TERM; echo ready; while :; do sleep 0.1; done'
   ready() {
-    for _ in $(seq 100); do
+    ready_tries=0
+    while [ "$ready_tries" -lt 100 ]; do
       [ "$($D logs "$1" 2>&1 | grep -c ready)" -ge "${2:-1}" ] && return 0
+      ready_tries=$((ready_tries + 1))
       sleep 0.1
     done
     return 1
@@ -848,7 +843,7 @@ if want programs; then
   # found but not executable fails after the start, in its own output.
   status() { "$@" >/dev/null 2>&1; echo "exit $?"; }
   exec_out() { $D exec "$@" 2>/dev/null; echo "exit $?"; }
-  exec_err() { $D exec "$@" 2>&1 >/dev/null; echo "exit $?"; }
+  exec_err() { $D exec "$@" 3>&1 >/dev/null 2>&3; echo "exit $?"; }
   oci='OCI runtime exec failed: exec failed: unable to start container process'
   hint='Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type'
   fails run-not-executable 'exec: "/etc/hosts": permission denied' $D run --rm "$I" /etc/hosts
@@ -857,7 +852,7 @@ if want programs; then
   eq run-directory-status "exit 126" status $D run --rm "$I" /etc
   fails run-missing-file 'exec: "/nope": stat /nope: no such file or directory' $D run --rm "$I" /nope
   eq run-missing-file-status "exit 127" status $D run --rm "$I" /nope
-  fails run-not-on-path 'exec: "nope": executable file not found in $PATH' $D run --rm "$I" nope
+  fails run-not-on-path "exec: \"nope\": executable file not found in \$PATH" $D run --rm "$I" nope
   eq run-not-on-path-status "exit 127" status $D run --rm "$I" nope
   fails run-under-a-file "exec: \"/etc/hosts/x\": stat /etc/hosts/x: not a directory: $hint" $D run --rm "$I" /etc/hosts/x
   eq run-under-a-file-status "exit 125" status $D run --rm "$I" /etc/hosts/x
