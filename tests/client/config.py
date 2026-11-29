@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Credentials and contexts: `ctrs client` against the pinned Docker CLI,
-with no engine (lane C4).
+"""Credentials, contexts and configuration: `ctrs client` against the
+pinned Docker CLI, with no engine (lanes C4 and C7).
 
     tests/client/config.py [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs]
 
@@ -18,7 +18,11 @@ run refuses to start if a real helper is on that PATH.
 
 Compared per case: exit status, stdout, stderr (the client's name and the
 cell's directory normalized), the resulting config.json as JSON, the
-helper calls and stores, and what the engine received. Cases marked
+helper calls and stores, what the engine received, every file of the
+context store (type, mode and contents) and every file the command left
+in its working directory. A case may first run Docker CLI commands as
+setup, run on a pseudo-terminal of a given width, and read the import
+archives the run makes with Python's tarfile and zipfile. Cases marked
 `intentional` are declared differences of `ctrs client`; for them the
 runner checks the declared property instead of equality and says so.
 Every case also checks that no secret reached stdout, stderr or the
