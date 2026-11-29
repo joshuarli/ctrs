@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 175
+Next: 182
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -64,24 +64,6 @@ Next: 175
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-23 · P3 · Some daemon state ignores CTRS_DATA_DIR and CTRS_STATE_DIR
-
-- **Area:** daemon · config
-- **Where:** crates/ctrs/src/daemon/mod.rs state_dir
-- **Problem:** build-mirror-token, proxy.json, builder.json and the stopped marker always live in ~/.local/share/ctrs, so engines with private data roots share them.
-- **Recommendation:** Derive them from the engine's own state directory and add a test running two engines with distinct roots.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-58 · P3 · A failed start leaves the container exited 126/127 without State.Error
-
-- **Area:** ctrs · runtime
-- **Where:** crates/ctrs/src/daemon/engine.rs start; ctrs-init container start
-- **Problem:** Docker leaves a container whose start failed in created with ExitCode 127/128 and State.Error set; ctrs marks it exited 126/127 with no error.
-- **Recommendation:** Record start failures as Docker does, with a compat-semantics case.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-74 · P3 · Engine API 1.47 hides 1.48-1.54 features from clients
 
 - **Area:** ctrs · api
@@ -91,30 +73,12 @@ Next: 175
 - **Fix with:** architect
 - **Effort:** L
 
-### CTRS-75 · P3 · Inspect JSON key order and field set differ from Docker types; image ID is the config digest
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs inspect rendering
-- **Problem:** ctrs emits alphabetical keys and a different field set; Docker 29 containerd store reports the index digest as image ID (C1 E8, E9). The C5b trial (2026-11-29) also saw image inspect return `"Variant": ""` where Docker omits the key (`crates/ctrs/src/daemon/api.rs:644`).
-- **Recommendation:** Render inspect through Docker struct field order and set; decide the image ID policy with the root design.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
 
 - **Area:** tests · reference
 - **Where:** docs/roadmap.md replacement compatibility reference; josh@threadripper
 - **Problem:** The devbox reference shares the ctrs guest kernel, so kernel effects (blkio, iocost vs BFQ) are unqualified on ordinary Docker hosts. threadripper answers SSH but its dockerd is stopped and starting it needs root.
 - **Recommendation:** Owner: start dockerd on threadripper (or grant a rootless Docker there), then rerun the resources and update sections against it.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-127 · P3 · /info reports Swarm.LocalNodeState empty instead of inactive
-
-- **Area:** engine · info
-- **Where:** daemon /info handler
-- **Problem:** Docker reports Swarm.LocalNodeState "inactive"; ctrs returns an empty string, so docker info prints "Swarm:" with nothing after it (C8).
-- **Recommendation:** Report "inactive" like Docker when no swarm is configured.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -126,15 +90,6 @@ Next: 175
 - **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
 - **Fix with:** root-cause
 - **Effort:** S
-
-### CTRS-161 · P3 · top silently ignores ps_args
-
-- **Area:** engine · top
-- **Where:** daemon top handler, guest process listing
-- **Problem:** docker top C aux passes ps arguments; Docker runs the engine host ps with them, ctrs ignores them and prints its default columns, a silent mismatch (D19). The reference devbox ps is BusyBox, so the oracle is procps on a Linux host.
-- **Recommendation:** Carry ps_args on the wire as an additive field and run procps-compatible ps in the guest, or refuse non-default ps_args with an error until then.
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-166 · P3 · Pull progress lacks Download complete/Extracting and unpack is not overlapped
 
@@ -152,24 +107,6 @@ Next: 175
 - **Problem:** Docker decodes compressed uploads; ctrs refuses them. Import now decodes them with host programs (D20), and the client has its own decoder for cp out.
 - **Recommendation:** Share one decoder between import and cp, and merge the client tar.rs decoder with it.
 - **Fix with:** deduplicate
-- **Effort:** S
-
-### CTRS-48 · P4 · e2e registry wrapper breaks on a PATH entry containing a space
-
-- **Area:** tests · e2e
-- **Where:** tests/e2e.sh registry section (R="env ... PATH=$REG/cfg:$PATH $D")
-- **Problem:** Word splitting of the R command string splits a PATH entry with a space, causing 9 false failures.
-- **Recommendation:** Invoke env with quoted arguments (a function or array) instead of a command string.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-61 · P4 · Log timestamps have microsecond resolution
-
-- **Area:** ctrs · logs
-- **Where:** crates/ctrs/src/daemon/logfile.rs
-- **Problem:** The Mac clock stamps log lines at microsecond resolution; Docker shows nanoseconds.
-- **Recommendation:** Stamp in the guest with a nanosecond clock, or document the limit.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-67 · P4 · Plugins over non-unix endpoints
@@ -190,51 +127,6 @@ Next: 175
 - **Fix with:** bug-report
 - **Effort:** S
 
-### CTRS-78 · P4 · fluentd option set differs: async-connect accepted, read-timeout refused
-
-- **Area:** ctrs · logging
-- **Where:** crates/ctrs/src/daemon/logfile/remote.rs fluentd options
-- **Problem:** Docker 29 rejects fluentd-async-connect and accepts fluentd-read-timeout; ctrs does the reverse.
-- **Recommendation:** Match Docker 29 option validation.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-79 · P4 · fluentd reconnect backoff doubles instead of fluent-logger schedule
-
-- **Area:** ctrs · logging
-- **Where:** crates/ctrs/src/daemon/logfile/remote.rs
-- **Problem:** fluent-logger waits retry_wait*floor(1.5^(i-1)), capped at 60 s; ctrs doubles each wait.
-- **Recommendation:** Use fluent-logger schedule.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-102 · P4 · Lanes collide on fixed test ports and share Docker Hub anonymous pull limits
-
-- **Area:** tests
-- **Where:** tests/client/run.py (18080), tests/e2e.sh (5055/5056)
-- **Problem:** Parallel lanes failed on port conflicts and Docker Hub 429s. D20: lanes now also hit public.ecr.aws 429s.
-- **Recommendation:** Pick free ports per run and pull fixtures from the ECR Public mirror.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-115 · P4 · compat-semantics ulimit-inspect-none and image-in-use-mark depend on the invoking shell
-
-- **Area:** tests · compat
-- **Where:** tests/compat-semantics.sh
-- **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
-- **Recommendation:** Make the cases independent of the invoking shell environment.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-138 · P4 · tests/e2e.sh registry env breaks when PATH contains a space
-
-- **Area:** tests · e2e
-- **Where:** tests/e2e.sh R="env … PATH=$REG/cfg:$PATH $D"
-- **Problem:** The unquoted expansion splits PATH on spaces (D17).
-- **Recommendation:** Build the command as an array.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
@@ -250,33 +142,6 @@ Next: 175
 - **Where:** ctrs-image http_client errors
 - **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake. C12 matched Go for webpki-verified failures (all of Linux; macOS with certs.d or SSL_CERT_FILE) and proxied non-TLS answers. Remaining: macOS platform-verifier wording and the direct-connection non-TLS answer, both waiting on smolith's verifier hook and first-record access (laputa-systems/smolith TODO, filed 2026-11-29); the lead decided against a direct h12tiny-tls-system dependency.
 - **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-160 · P4 · ctrs engine stop waits 150 s when the daemon is a zombie
-
-- **Area:** engine · service
-- **Where:** ctrs engine stop
-- **Problem:** In a container whose PID 1 does not reap children, the exited daemon stays a zombie and ctrs engine stop waits its full 150 s timeout (C11).
-- **Recommendation:** Treat a zombie daemon process as stopped.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-162 · P4 · Endpoint IDs, MAC addresses and pull network-failure wording
-
-- **Area:** engine · networks
-- **Where:** inspect NetworkSettings; pull errors
-- **Problem:** Docker gives a fresh EndpointID per endpoint and MacAddress per start; ctrs differs. Pull network-failure wording differs (rest of CTRS-125, D19).
-- **Recommendation:** Match moby endpoint ID and MAC lifetime and its pull error chain.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-164 · P4 · cp of / and build tag error wording differ
-
-- **Area:** engine · api
-- **Where:** archive handler; builder.rs, buildgrpc.rs
-- **Problem:** docker cp C:/ names members / and /.dockerenv where ctrs names ./; build tag errors do not use moby sanitizeRepoAndTags wording (D19).
-- **Recommendation:** Match both.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -351,4 +216,67 @@ Next: 175
 - **Recommendation:** Root-cause the CLI setup failure and run the harness on Linux.
 - **Fix with:** root-cause
 - **Effort:** S
+
+### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
+
+- **Area:** engine · logs
+- **Where:** log capture
+- **Problem:** macOS wall clock resolves 1 µs, so ctrs log timestamps have microsecond resolution where Docker has nanoseconds (CTRS-61, D21).
+- **Recommendation:** Stamp container output in the guest and carry the stamp on the wire (additive).
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-176 · P4 · Random MACs need unsolicited ARP/NA as Docker 28 sends
+
+- **Area:** engine · networks
+- **Where:** ctrs-init endpoint setup
+- **Problem:** Docker gives each endpoint a random MAC per start and announces it with unsolicited ARP and NA; ctrs derives the MAC from the IP because random MACs broke e2e port-gateway-udp without the announcements (D21).
+- **Recommendation:** Send gratuitous ARP and unsolicited NA at endpoint up, then switch to random MACs.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-177 · P4 · Pull network-failure wording
+
+- **Area:** engine · pull
+- **Where:** pull error chain
+- **Problem:** Pull network-failure wording differs from moby (rest of CTRS-162, D21).
+- **Recommendation:** Match moby wording.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-178 · P4 · Remaining inspect fields and image ID policy
+
+- **Area:** engine · api
+- **Where:** container and image inspect
+- **Problem:** ExecIDs, Binds, VolumesFrom, the three *Path fields, SandboxID/SandboxKey, image Metadata and the image ID policy still differ (rest of CTRS-75, D21).
+- **Recommendation:** Fill each field as moby does; decide whether image IDs follow Docker containerd store (manifest or index digest).
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-179 · P4 · Start refusals Docker makes earlier: exec -u unknown user, workdir that is a file
+
+- **Area:** engine · lifecycle
+- **Where:** exec create, container create
+- **Problem:** Docker refuses exec -u with an unknown user before attaching (ctrs fails in-stream) and a working directory that is a file at create (ctrs fails at start) (D21).
+- **Recommendation:** Move both checks to Docker points.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-180 · P4 · Engine accepts API 1.24 to 1.39, which Docker 29 refuses
+
+- **Area:** engine · api
+- **Where:** API version negotiation
+- **Problem:** Docker 29 refuses API versions below 1.40; ctrs accepts 1.24 to 1.39 (D21).
+- **Recommendation:** Refuse them with Docker wording.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-181 · P4 · Test pulls through a local Docker Hub mirror; run.py fixed port
+
+- **Area:** tests
+- **Where:** tests harnesses, tests/client/run.py
+- **Problem:** Lanes share Docker Hub and public.ecr.aws anonymous limits; run.py still uses a fixed port (rest of CTRS-102, D21).
+- **Recommendation:** Route harness pulls through a local pull-through mirror and pick run.py ports dynamically.
+- **Fix with:** root-cause
+- **Effort:** M
 
