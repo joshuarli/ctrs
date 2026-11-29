@@ -191,8 +191,9 @@ pub struct ConfigFile {
     pub plugins: plugins::Config,
     /// `HttpHeaders`, sent with every request.
     pub http_headers: Vec<(String, String)>,
-    /// `currentContext`: the context selected when no option or variable
-    /// selects one.
+    /// `currentContext`: the context the Docker CLI uses when no option or
+    /// variable selects one. The context commands report it; endpoint
+    /// selection does not read it.
     pub current_context: Option<String>,
     /// The whole document, for the settings other commands read
     /// (`networksFormat`, `pruneFilters`, credentials); `Null` when there
@@ -219,7 +220,7 @@ impl Cli {
     /// The selected endpoint; resolving it reads no socket.
     pub fn endpoint(&mut self) -> Result<&Endpoint, Failure> {
         if self.endpoint.is_none() {
-            let endpoint = endpoint::resolve(&self.globals, &self.env, &self.config_dir, self.config.current_context.as_deref(), crate::client::socket)?;
+            let endpoint = endpoint::resolve(&self.globals, &self.env, &self.config_dir, crate::client::socket)?;
             self.endpoint = Some(endpoint);
         }
         Ok(self.endpoint.as_ref().expect("resolved above"))

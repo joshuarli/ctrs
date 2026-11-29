@@ -129,10 +129,13 @@ Lane C6 gave each shared client helper one owner (decisions.md,
 
 ### Lane C7 run
 
-Lane C7 added the context commands, `currentContext`, `container prune`,
-`search`, the device options, compressed `cp` archives, terminal colors and
-Go 1.27's JSON wording (decisions.md, 2026-11-29, lane C7), and ran every
-client suite again.
+Lane C7 added the context commands, `container prune`, `search`, the device
+options, compressed `cp` archives, terminal colors and Go 1.27's JSON
+wording (decisions.md, 2026-11-29, lane C7), and ran every client suite
+again. The four-cell client followed `currentContext`, which C7 reverted
+before integration; no four-cell case sets `currentContext` (each cell's
+configuration is made afresh), so the change does not touch these results,
+and `config.py` was run again after the revert.
 
 | Identity | Value |
 | --- | --- |
@@ -150,7 +153,7 @@ client suite again.
 | `tests/client/run.py --group all`, 512 cases | Client 509 / 3: `c3 logs follow interrupted` (Docker exited 1 in its cancellation race, as C6 recorded), `c3 pty raw mode restored after hangup` (the Docker defect) and `save several`, where the reference engine orders `manifest.json` entries differently from save to save (the Docker CLI got two orders in ten saves of the same images; the rerun passed). Per lane: C1 80 / 0, C3 129 / 2, C4 277 / 1, C7 23 / 0. Engine 375 pass, 125 differ, 12 identity or state. Integrated 386 pass, 122 engine gap, 4 fail: `info format json plugins` (the template gap below), the two Docker races above, and `c3 pty run resize`, where a TTY container's `stty` saw no terminal (E41) in the Docker CLI's ctrs cell, and in the rerun in the client's. The C4 cases reproduce lane C4's record exactly (engine 205 / 69 / 4, integrated 209 / 69 / 0). |
 | The same at `cdfc848`, the images cases and the flaky ones (20) | Client 19 / 1 (`c3 logs follow interrupted` again); `save several` passed |
 | `cargo test -p ctrs` | 376 / 0: unit 347, `client_offline` 13, `client_streams` 11, `engine_stop` 1, `help` 4 |
-| `tests/client/config.py` | 244 / 0 (142 new), 14 of them declared differences, each checked |
+| `tests/client/config.py` | 244 / 0 (142 new), 19 of them declared differences, each checked (after the `currentContext` revert) |
 | `cargo test -p ctrs --test client_offline` `fixture_cases_match_the_pinned_docker_cli` | 90 recorded cases (18 new: `search`, `container prune`) |
 | `tests/client/plugins.py` | 21 / 0, with `TMPDIR` in the worktree's `.work/tmp` |
 | `tests/client/create_bodies.py` | 73 / 73 (19 new) |
@@ -172,7 +175,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `--context` together with `-H` | verified | verified | verified | case `host and context` |
 | A context that does not exist | verified | verified | verified | case `context missing` |
 | No selector: the ctrs socket | — | intentional | intentional | offline; Docker uses `/var/run/docker.sock` |
-| `currentContext` in `config.json` | — | verified | — | selects after `DOCKER_CONTEXT`, as in Docker (lane C7); `config.py` `currentContext *`, offline `contexts_resolve_from_the_selected_config_directory` |
+| `currentContext` in `config.json` | — | intentional | intentional | ignored for endpoint selection, so a context another tool chose (OrbStack's installer writes `"currentContext": "orbstack"`) cannot redirect `ctrs client`; following it waits on an owner decision (decisions.md, 2026-11-29). The context commands report it as Docker does. `config.py` `currentContext selects the engine`, `currentContext missing` (declared differences), offline `contexts_resolve_from_the_selected_config_directory` |
 | `--config`, `DOCKER_CONFIG` | — | verified | verified | offline, and every cell uses `DOCKER_CONFIG` |
 | API negotiation (`HEAD /_ping`, then the lower version) | identity | verified | verified | case `version negotiated api`; offline negotiation tests |
 | `DOCKER_API_VERSION` at or below the server | verified | verified | verified | case `version DOCKER_API_VERSION` (1.44) |
@@ -380,8 +383,8 @@ the E7 gap.
 | --- | --- | --- | --- | --- |
 | `context ls`, `list`: `--format`, `-q` | — | verified | — | `config.py`; the default context's endpoint is `-H`, else `DOCKER_HOST`, else the ctrs socket (intentional) |
 | `context inspect`: `-f`, several and missing contexts | — | verified | — | templates see Docker's typed shape (`.Metadata.Metadata`) |
-| `context show` | — | verified | — | `currentContext` included (lane C7) |
-| `context use` | — | verified | — | writes `currentContext` as Docker does, changing only that key |
+| `context show` | — | verified | — | names Docker's current context, `currentContext` included (lane C7), although endpoint selection ignores `currentContext` |
+| `context use` | — | intentional | — | writes `currentContext` as Docker does, changing only that key, and adds one line saying `ctrs client` does not follow it |
 | `context create`: `--description`, `--docker` (`host`, `ca`, `cert`, `key`, `skip-tls-verify`, `from`), `--from`, from the current context | — | verified, intentional | — | `config.py` `context create *`: the store's files and modes compared byte for byte; a non-`unix://` endpoint is refused and nothing written (intentional) |
 | `context export`: file, `-`, the default context, TLS files | — | verified, intentional | — | archives byte for byte as Docker's; no empty file is left when the context is missing (intentional) |
 | `context import`: tar, zip, `-`, TLS files, Docker's errors | — | verified, intentional | — | a failed import writes nothing, where Docker leaves the metadata it read; a non-`unix://` endpoint is refused (intentional) |
@@ -408,7 +411,7 @@ the E7 gap.
 
 | Item | Docker CLI | `ctrs client` |
 | --- | --- | --- |
-| Default endpoint, when no option, variable or `currentContext` selects one | `/var/run/docker.sock` | the ctrs socket |
+| Default endpoint | `currentContext`, else `/var/run/docker.sock` | the ctrs socket; `currentContext` is not read for endpoint selection |
 | Client identity in `version`, `info`, `--version` | `Docker Engine - Community`, 29.10.0 | `ctrs` and its version |
 | Program name in usage and help | `docker` | `ctrs client` |
 | Top-level help | every command | native commands, then those not implemented |
@@ -417,6 +420,7 @@ the E7 gap.
 | A malformed `config.json` | warned about, then overwritten by the next write | warned about, never overwritten |
 | Docker Hub logout with a web-login token | revokes the refresh token with Docker's identity provider | erases the tokens and says they were not revoked |
 | An archive that breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT while `save -o` or `export -o` has its temporary file | the partial file is renamed into place | no file is left, and the client dies by the signal; `client_offline` `a_signal_while_saving_to_a_file_leaves_no_file_and_ends_the_client` |
+| `context use` | sets the CLI's current context | the same, and a line saying `ctrs client` selects engines only by `--context`, `-H`, `DOCKER_HOST` or `DOCKER_CONTEXT` |
 | A context whose Docker endpoint is not `unix://` (`context create`, `update`, `import`) | written | refused; nothing written |
 | A failed `context import` or `context export` | leaves the metadata read so far, or an empty archive file | leaves nothing |
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |

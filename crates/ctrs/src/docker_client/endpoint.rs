@@ -27,8 +27,7 @@ pub enum Source {
     HostFlag,
     /// `DOCKER_HOST`.
     DockerHost,
-    /// A stored context, by `--context`, `DOCKER_CONTEXT` or
-    /// `currentContext`.
+    /// A stored context, by `--context` or `DOCKER_CONTEXT`.
     Context(String),
 }
 
@@ -46,11 +45,12 @@ pub struct Endpoint {
     pub context: String,
 }
 
-/// Resolves the endpoint for `globals`. `current_context` is
-/// `config.json`'s `currentContext`. `ctrs_socket` supplies the ctrs
+/// Resolves the endpoint for `globals`. `ctrs_socket` supplies the ctrs
 /// default and is called only when nothing else is selected. Errors carry
 /// Docker's text (`Failed to initialize: ...` included) and status 1.
-pub fn resolve(globals: &GlobalOptions, env: &Environment, config_dir: &Path, current_context: Option<&str>, ctrs_socket: impl FnOnce() -> io::Result<PathBuf>) -> Result<Endpoint, Failure> {
+/// `currentContext` in `config.json` is not read: it would let a context
+/// another tool chose redirect `ctrs client` (`docs/decisions.md`).
+pub fn resolve(globals: &GlobalOptions, env: &Environment, config_dir: &Path, ctrs_socket: impl FnOnce() -> io::Result<PathBuf>) -> Result<Endpoint, Failure> {
     if globals.context.is_some() && globals.host.is_some() {
         return Err(Failure::general("conflicting options: cannot specify both --host and --context"));
     }
@@ -58,7 +58,7 @@ pub fn resolve(globals: &GlobalOptions, env: &Environment, config_dir: &Path, cu
         (Some(name), _, _, _) => Some(name.clone()),
         (None, Some(_), _, _) | (None, None, Some(_), _) => None,
         (None, None, None, Some(name)) => Some(name.to_owned()),
-        (None, None, None, None) => current_context.filter(|name| !name.is_empty()).map(str::to_owned),
+        (None, None, None, None) => None,
     };
     match context {
         Some(name) if name != DEFAULT_CONTEXT => from_context(&name, config_dir),
@@ -156,7 +156,7 @@ mod tests {
         let none = GlobalOptions::default();
         let host = GlobalOptions { host: Some("unix:///flag.sock".into()), ..Default::default() };
         let context = GlobalOptions { context: Some("local".into()), ..Default::default() };
-        let resolved = |g: &GlobalOptions, e: &Environment| resolve(g, e, &config, None, ctrs).map(|e| (e.host, e.source));
+        let resolved = |g: &GlobalOptions, e: &Environment| resolve(g, e, &config, ctrs).map(|e| (e.host, e.source));
         assert_eq!(resolved(&none, &env(&[])).unwrap(), ("unix:///ctrs/run/docker.sock".into(), Source::CtrsDefault));
         assert_eq!(resolved(&host, &env(&[("DOCKER_HOST", "unix:///env.sock")])).unwrap(), ("unix:///flag.sock".into(), Source::HostFlag));
         assert_eq!(resolved(&none, &env(&[("DOCKER_HOST", "unix:///env.sock"), ("DOCKER_CONTEXT", "local")])).unwrap(), ("unix:///env.sock".into(), Source::DockerHost));
@@ -167,21 +167,14 @@ mod tests {
         assert_eq!(resolved(&default, &env(&[("DOCKER_HOST", "unix:///env.sock")])).unwrap().1, Source::DockerHost);
         assert_eq!(resolved(&none, &env(&[("DOCKER_HOST", ""), ("DOCKER_CONTEXT", "")])).unwrap().1, Source::CtrsDefault);
         let both = GlobalOptions { host: Some("unix:///a".into()), context: Some("local".into()), ..Default::default() };
-        assert_eq!(resolve(&both, &env(&[]), &config, None, ctrs).unwrap_err().message, "conflicting options: cannot specify both --host and --context");
-        let current = |g: &GlobalOptions, e: &Environment, name: &str| resolve(g, e, &config, Some(name), ctrs).map(|e| (e.host, e.source));
-        assert_eq!(current(&none, &env(&[]), "local").unwrap(), ("unix:///ctx.sock".into(), Source::Context("local".into())), "currentContext selects when nothing else does");
-        assert_eq!(current(&none, &env(&[("DOCKER_CONTEXT", "default")]), "local").unwrap().1, Source::CtrsDefault, "DOCKER_CONTEXT comes first");
-        assert_eq!(current(&none, &env(&[("DOCKER_HOST", "unix:///env.sock")]), "local").unwrap().1, Source::DockerHost);
-        assert_eq!(current(&host, &env(&[]), "local").unwrap().1, Source::HostFlag);
-        assert_eq!(current(&none, &env(&[]), "default").unwrap().1, Source::CtrsDefault);
-        assert!(current(&none, &env(&[]), "c7-nosuch").unwrap_err().message.contains("context \"c7-nosuch\": context not found"), "an unknown currentContext fails as in Docker");
+        assert_eq!(resolve(&both, &env(&[]), &config, ctrs).unwrap_err().message, "conflicting options: cannot specify both --host and --context");
         let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]
     fn docker_host_parsing_and_unsupported_schemes() {
         let config = scratch("parse");
-        let with_host = |h: &str| resolve(&GlobalOptions { host: Some(h.into()), ..Default::default() }, &env(&[]), &config, None, ctrs);
+        let with_host = |h: &str| resolve(&GlobalOptions { host: Some(h.into()), ..Default::default() }, &env(&[]), &config, ctrs);
         assert_eq!(with_host("").unwrap().host, "unix:///var/run/docker.sock");
         assert_eq!(with_host("unix://").unwrap().host, "unix:///var/run/docker.sock");
         assert_eq!(with_host("foo://bar").unwrap_err().message, "Failed to initialize: unable to resolve docker endpoint: invalid bind address format: foo://bar");
@@ -193,7 +186,7 @@ mod tests {
     #[test]
     fn context_errors_use_docker_text() {
         let config = scratch("context-errors");
-        let named = |n: &str| resolve(&GlobalOptions { context: Some(n.into()), ..Default::default() }, &env(&[]), &config, None, ctrs);
+        let named = |n: &str| resolve(&GlobalOptions { context: Some(n.into()), ..Default::default() }, &env(&[]), &config, ctrs);
         let missing = named("nonexist").unwrap_err().message;
         assert!(missing.starts_with("Failed to initialize: unable to resolve docker endpoint: context \"nonexist\": context not found: open "), "{missing}");
         assert!(missing.ends_with("/contexts/meta/806fa28dc2ea0084c31fdd36efe5853804e8b573bae351792af8775cfd2af744/meta.json: no such file or directory"), "{missing}");

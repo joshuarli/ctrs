@@ -2,11 +2,13 @@
 //! `update` and `use`: Docker's `cli/command/context`, over the context
 //! store in the selected config directory (`context_store.rs`).
 //!
-//! The current context follows `ctrs client`'s endpoint precedence
-//! (`docs/decisions.md`, 2026-11-28): `--context`, then `-H` or
-//! `DOCKER_HOST` (the default context), then `DOCKER_CONTEXT`, then
-//! `currentContext` in `config.json`, else the default context, whose
-//! endpoint is the ctrs socket.
+//! The context these commands call current is Docker's
+//! (`resolveContextName`): `--context`, then `-H` or `DOCKER_HOST` (the
+//! default context), then `DOCKER_CONTEXT`, then `currentContext` in
+//! `config.json`, else the default context, whose endpoint is the ctrs
+//! socket. Endpoint selection does not read `currentContext`
+//! (`endpoint::resolve`), so `context use` writes it for the Docker CLI and
+//! other clients and says that `ctrs client` does not follow it.
 //!
 //! `ctrs client` reaches engines only over Unix sockets, so it never
 //! writes a context whose Docker endpoint is anything else: `create`,
@@ -52,7 +54,8 @@ const SHOW: CommandSpec = CommandSpec { path: "context show", usage: "context sh
 const UPDATE: CommandSpec = CommandSpec { path: "context update", usage: "context update [OPTIONS] CONTEXT", help: CONTEXT_UPDATE_HELP, flags: UPDATE_FLAGS, arity: Arity::Exactly(1), interspersed: true, older_help: None };
 const USE: CommandSpec = CommandSpec { path: "context use", usage: "context use CONTEXT", help: CONTEXT_USE_HELP, flags: &[], arity: Arity::CobraExactly(1), interspersed: true, older_help: None };
 
-/// The context `ctrs client` uses now: `resolveContextName`.
+/// The current context as the Docker CLI resolves it
+/// (`resolveContextName`), `currentContext` included.
 pub fn current(cli: &Cli) -> String {
     if let Some(name) = &cli.globals.context {
         return name.clone();
@@ -546,7 +549,7 @@ pub fn use_context(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     if name != endpoint::DEFAULT_CONTEXT && cli.env.get("DOCKER_HOST").is_some() {
         cli.err(&format!("Warning: DOCKER_HOST environment variable overrides the active context. To use {}, either set the global --context flag, or unset DOCKER_HOST environment variable.\n", opts::go_quote(&name)))?;
     }
-    Ok(())
+    cli.err(&format!("{}: this sets the Docker CLI's current context; {} itself selects an engine only with --context, -H, DOCKER_HOST or DOCKER_CONTEXT\n", cli.program, cli.program))
 }
 
 const CONTEXT_CREATE_HELP: &str = "Create a context
