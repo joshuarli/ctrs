@@ -263,7 +263,10 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             }
             ("POST", "stop") => {
                 let t = stop_timeout(req, engine, id);
-                return reply(w, engine.stop(id, t).map(|()| Value::Null), 204);
+                let stopped = stop_signal(req, engine, id)
+                    .map_err(|e| Error::Io(io::Error::other(format!("cannot stop container: {id}: {e}"))))
+                    .and_then(|sig| engine.stop(id, t, sig));
+                return reply(w, stopped.map(|()| Value::Null), 204);
             }
             ("POST", "restart") => {
                 use super::builder::BuilderBoot;
@@ -273,7 +276,11 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 match super::builder::before_start(engine, id) {
                     BuilderBoot::Clean => {
                         let t = stop_timeout(req, engine, id);
-                        let stopped = engine.stop(id, t).and_then(|()| {
+                        let sig = match stop_signal(req, engine, id) {
+                            Ok(sig) => sig,
+                            Err(e) => return reply(w, Err(Error::Io(io::Error::other(format!("Cannot restart container {id}: {e}")))), 204),
+                        };
+                        let stopped = engine.stop(id, t, sig).and_then(|()| {
                             // Wait for the exit to be recorded before starting again.
                             engine.wait(id, "not-running")?;
                             Ok(())
@@ -290,7 +297,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 }
             }
             ("POST", "kill") => {
-                let r = parse_signal(req.query("signal").filter(|s| !s.is_empty()).unwrap_or("KILL")).and_then(|sig| engine.kill(id, sig));
+                let r = parse_signal(req.query("signal").filter(|s| !s.is_empty()).unwrap_or("KILL")).map_err(Error::BadRequest).and_then(|sig| engine.kill(id, sig));
                 return reply(w, r.map(|()| Value::Null), 204);
             }
             ("POST", "wait") => return wait(req, engine, id, w),
@@ -1007,7 +1014,7 @@ fn set_env(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
         return Err(Error::BadRequest(format!("{bad:?} is not NAME=value")));
     }
     if engine.set_env(id, env)? {
-        engine.stop(id, engine.stop_timeout(id))?;
+        engine.stop(id, engine.stop_timeout(id), None)?;
         engine.wait(id, "not-running")?;
         engine.start(id)?;
     }
@@ -2165,7 +2172,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
-        parse_signal(s)?;
+        parse_signal(s).map_err(Error::BadRequest)?;
     }
 
     let mut image = engine.image(image_name)?.ok_or_else(|| no_such_image(image_name))?;
@@ -2451,6 +2458,18 @@ fn status_text(c: &Container) -> String {
         Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started)),
         Status::Running => format!("Up {}", ago(c.started)),
         Status::Exited => format!("Exited ({}) {} ago", c.exit_code, ago(c.finished)),
+    }
+}
+
+/// `signal` on stop and restart, sent in place of the container's stop
+/// signal. Docker parses it only for a running container, so only then
+/// does one it cannot parse fail.
+fn stop_signal(req: &Request, engine: &Engine, key: &str) -> Result<Option<u32>, String> {
+    let Some(raw) = req.query("signal").filter(|s| !s.is_empty()) else { return Ok(None) };
+    match parse_signal(raw) {
+        Ok(sig) => Ok(Some(sig)),
+        Err(e) if engine.with(key, |c| c.status == Status::Running).unwrap_or(false) => Err(e),
+        Err(_) => Ok(None),
     }
 }
 
@@ -3460,14 +3479,14 @@ const SIGNALS: [(&str, u32); 34] = [
 
 /// Docker's `signal.ParseSignal` plus its platform check: a number, or a
 /// name with or without `SIG` in any case (`term`, `SIGPWR`, `RTMIN+3`,
-/// `RTMAX-2`). Anything else is Docker's 400, never a guess.
-pub(super) fn parse_signal(raw: &str) -> Result<u32, Error> {
-    let invalid = || Error::BadRequest(format!("Invalid signal: {raw}"));
+/// `RTMAX-2`). Anything else is Docker's refusal, never a guess.
+pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
+    let invalid = || format!("invalid signal: {raw}");
     if let Ok(n) = raw.parse::<i64>() {
         return match n {
             0 => Err(invalid()),
             1..=31 | 34..=64 => Ok(n as u32),
-            _ => Err(Error::BadRequest(format!("the linux daemon does not support signal {n}"))),
+            _ => Err(format!("the linux daemon does not support signal {n}")),
         };
     }
     let upper = raw.to_ascii_uppercase();
@@ -3777,12 +3796,11 @@ mod tests {
         ] {
             assert_eq!(parse_signal(raw).ok(), Some(n), "{raw}");
         }
-        for raw in ["FOO", "SIG", "", "RTMIN+16", "RTMAX-15", "RTMIN-1", "SIGSIGKILL"] {
-            assert!(matches!(parse_signal(raw), Err(Error::BadRequest(m)) if m == format!("Invalid signal: {raw}")), "{raw}");
+        for raw in ["FOO", "SIG", "", "RTMIN+16", "RTMAX-15", "RTMIN-1", "SIGSIGKILL", "0"] {
+            assert_eq!(parse_signal(raw), Err(format!("invalid signal: {raw}")), "{raw}");
         }
-        assert!(matches!(parse_signal("0"), Err(Error::BadRequest(m)) if m == "Invalid signal: 0"));
         for raw in ["32", "65", "-9"] {
-            assert!(matches!(parse_signal(raw), Err(Error::BadRequest(m)) if m.starts_with("the linux daemon does not support signal")), "{raw}");
+            assert!(parse_signal(raw).is_err_and(|m| m.starts_with("the linux daemon does not support signal")), "{raw}");
         }
         // A stop signal Docker would not parse stops with SIGTERM.
         assert_eq!(signal("BOGUS"), 15);

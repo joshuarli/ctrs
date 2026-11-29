@@ -7,8 +7,8 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init volumes logs import build networks names order
-# sizes rootfs info.
+# images limits devices init stop volumes logs import build networks names
+# order sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -756,6 +756,69 @@ if want init; then
   eq init-forwards-signal "got-usr1 0" sh -c "echo \$($D logs cs-init-usr1) \$($D inspect -f '{{.State.ExitCode}}' cs-init-usr1)"
   eq init-inspect "true" $D inspect -f '{{.HostConfig.Init}}' cs-init-usr1
   eq init-mountpoint-in-diff "C /sbin|A /sbin/docker-init" sh -c "$D diff cs-init-usr1 | grep sbin"
+  cleanup
+fi
+
+if want stop; then
+  section "stop"
+  # Each container says ready once its traps are set, and which signal
+  # ended it.
+  traps='trap "echo usr1; exit 42" USR1; trap "echo term; exit 43" TERM; echo ready; while :; do sleep 0.1; done'
+  ready() {
+    for _ in $(seq 100); do
+      [ "$($D logs "$1" 2>&1 | grep -c ready)" -ge "${2:-1}" ] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
+  ended() { echo "$($D logs "$1" 2>&1 | grep -v ready | tr '\n' ' ')$($D inspect -f '{{.State.ExitCode}}' "$1")"; }
+  kills() { $D events --since "$2" --until "$(($(date +%s) + 1))" --filter "container=$1" --filter event=kill --format '{{.Actor.Attributes.signal}}'; }
+  named cs-stop-flag
+  $D run -d --name cs-stop-flag "$I" sh -c "$traps" >/dev/null
+  ready cs-stop-flag
+  since=$(($(date +%s) - 1))
+  $D stop -s SIGUSR1 -t 5 cs-stop-flag >/dev/null
+  eq stop-signal-flag "usr1 42" ended cs-stop-flag
+  eq stop-signal-flag-event "10" kills cs-stop-flag "$since"
+  named cs-stop-own
+  $D run -d --name cs-stop-own --stop-signal USR1 "$I" sh -c "$traps" >/dev/null
+  ready cs-stop-own
+  $D stop -t 5 cs-stop-own >/dev/null
+  eq stop-signal-create "usr1 42" ended cs-stop-own
+  $D start cs-stop-own >/dev/null
+  ready cs-stop-own 2
+  $D stop -s TERM -t 5 cs-stop-own >/dev/null
+  eq stop-signal-flag-over-create "usr1 term 43" ended cs-stop-own
+  named cs-stop-img
+  $D run --name cs-stop-img "$I" true >/dev/null
+  $D commit --change 'STOPSIGNAL SIGUSR1' cs-stop-img compat-stopsig:1 >/dev/null
+  named cs-stop-image
+  $D run -d --name cs-stop-image compat-stopsig:1 sh -c "$traps" >/dev/null
+  ready cs-stop-image
+  $D stop -t 5 cs-stop-image >/dev/null
+  eq stop-signal-image "usr1 42" ended cs-stop-image
+  named cs-restart-flag
+  $D run -d --name cs-restart-flag --stop-signal USR1 "$I" sh -c "$traps" >/dev/null
+  ready cs-restart-flag
+  $D restart -s TERM -t 5 cs-restart-flag >/dev/null
+  ready cs-restart-flag 2
+  eq restart-signal-flag "term true" sh -c "echo \$($D logs cs-restart-flag 2>&1 | grep -v ready) \$($D inspect -f '{{.State.Running}}' cs-restart-flag)"
+  named cs-stop-timeout
+  $D run -d --name cs-stop-timeout "$I" sh -c 'trap "" TERM; echo ready; while :; do sleep 0.1; done' >/dev/null
+  ready cs-stop-timeout
+  since=$(($(date +%s) - 1))
+  $D stop -t 1 cs-stop-timeout >/dev/null
+  eq stop-timeout-events "15|9" kills cs-stop-timeout "$since"
+  named cs-stop-bad
+  $D run -d --name cs-stop-bad "$I" sleep 300 >/dev/null
+  fails stop-signal-invalid "Error response from daemon: cannot stop container: cs-stop-bad: invalid signal: SIGBOGUS" $D stop -s SIGBOGUS cs-stop-bad
+  fails restart-signal-invalid "Error response from daemon: Cannot restart container cs-stop-bad: invalid signal: SIGBOGUS" $D restart -s SIGBOGUS cs-stop-bad
+  eq stop-signal-invalid-keeps-running "true" $D inspect -f '{{.State.Running}}' cs-stop-bad
+  $D stop -t 1 cs-stop-bad >/dev/null
+  eq stop-signal-invalid-when-stopped "cs-stop-bad" $D stop -s SIGBOGUS cs-stop-bad
+  fails stop-signal-create-invalid "Error response from daemon: invalid signal: BOGUS" $D create --stop-signal BOGUS "$I" true
+  fails kill-signal-invalid "invalid signal: BOGUS" $D kill -s BOGUS cs-stop-flag
+  $D rmi compat-stopsig:1 >/dev/null 2>&1
   cleanup
 fi
 

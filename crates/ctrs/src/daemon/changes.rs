@@ -91,7 +91,7 @@ pub(super) fn apply<'a>(cfg: &mut Value, changes: impl IntoIterator<Item = &'a s
             }
             "STOPSIGNAL" => {
                 let sig = expand(rest, &env)?;
-                super::api::parse_signal(&sig)?;
+                super::api::parse_signal(&sig).map_err(bad)?;
                 c["StopSignal"] = sig.into();
             }
             "HEALTHCHECK" => c["Healthcheck"] = healthcheck(rest)?,
@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(c["ExposedPorts"], json!({"8080/tcp": {}, "53/udp": {}, "9000/tcp": {}, "9001/tcp": {}}));
         assert_eq!(c["Volumes"], json!({"/data": {}, "/a": {}, "/b": {}}));
         assert_eq!(c["StopSignal"], "SIGINT");
-        assert_eq!(refused("STOPSIGNAL SIGNOPE"), "Invalid signal: SIGNOPE");
+        assert_eq!(refused("STOPSIGNAL SIGNOPE"), "invalid signal: SIGNOPE");
         assert_eq!(refused("EXPOSE http"), "invalid containerPort: http");
     }
 

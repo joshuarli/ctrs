@@ -1009,7 +1009,7 @@ impl Engine {
             // Paused, they would keep the VM up for good: stopped before it
             // sleeps, as they were before pausing; the next build starts them.
             for id in &parked {
-                if let Err(e) = engine.stop(id, Duration::from_secs(10)) {
+                if let Err(e) = engine.stop(id, Duration::from_secs(10), None) {
                     crate::diag::warn!("paused BuildKit container did not stop", id = &id[..12], error = format!("{e:?}"));
                 }
             }
@@ -1115,7 +1115,7 @@ impl Engine {
     pub fn sleep_now(&self) -> Result<(), Error> {
         let running = self.each(|c| (c.status == Status::Running).then(|| c.id.clone()));
         for id in running {
-            self.stop(&id, self.stop_timeout(&id))?;
+            self.stop(&id, self.stop_timeout(&id), None)?;
         }
         // Passed-through USB devices go back to the Mac, as containers stop.
         if self.sleep_if_idle() {
@@ -2959,15 +2959,17 @@ impl Engine {
         self.lock().containers.get(id).is_some_and(|c| c.paused)
     }
 
-    pub fn stop(&self, key: &str, timeout: Duration) -> Result<(), Error> {
+    /// Sends `signal`, else the container's stop signal, then SIGKILL once
+    /// `timeout` passes without an exit.
+    pub fn stop(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
         let id = self.resolve(key)?;
         self.thaw_for_signal(&id);
         self.mark_stopped(&id);
         if !self.is_running(&id) {
             return Ok(());
         }
-        self.emit_container("kill", &id, &[("signal", (libc::SIGTERM).to_string())]);
-        let sig = self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal).unwrap_or(libc::SIGTERM as u32);
+        let sig = signal.or_else(|| self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
+        self.emit_container("kill", &id, &[("signal", sig.to_string())]);
         self.vm()?.kill(&id, sig)?;
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
@@ -2975,6 +2977,7 @@ impl Engine {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 drop(st);
+                self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
                 self.vm()?.kill(&id, libc::SIGKILL as u32)?;
                 self.emit_container("stop", &id, &[]);
                 return Ok(());
