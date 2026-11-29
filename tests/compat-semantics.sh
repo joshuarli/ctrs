@@ -464,6 +464,31 @@ if want logging; then
   named cs-details
   $D run --name cs-details --label a=1 --log-opt labels=a --log-opt tag=tg "$I" echo detail-line >/dev/null
   eq log-details "a=1,tag=tg detail-line" $D logs --details cs-details
+  # Docker's json-file keeps one file until max-size is set, local keeps
+  # 20 MiB x 5, and a remote driver's local copy is bounded as local is,
+  # whatever its cache- options say.
+  logs_count_hash() {
+    $D logs "$1" 2>/dev/null | python3 -c 'import hashlib, sys
+h, n = hashlib.sha256(), 0
+for b in iter(lambda: sys.stdin.buffer.read(1 << 20), b""):
+    n += len(b)
+    h.update(b)
+print(n, h.hexdigest())'
+  }
+  big="head -c 268435456 /dev/zero | tr '\\0' y | fold -w 1000"
+  named cs-big
+  $D run --name cs-big "$I" sh -c "$big" >/dev/null
+  eq log-json-file-keeps-everything "268703891 d622161784f63b5c70500abb144bf554698c75b3a920cc2fd975979a570c69ac" logs_count_hash cs-big
+  $D rm -f cs-big >/dev/null
+  named cs-big-local
+  $D run --name cs-big-local --log-driver local "$I" sh -c "$big" >/dev/null
+  kept=$($D logs cs-big-local 2>/dev/null | wc -c | tr -d ' ')
+  eq log-local-keeps-20m-by-5 "between 64 and 128 MiB" sh -c "[ '$kept' -gt 67108864 ] && [ '$kept' -lt 134217728 ] && echo 'between 64 and 128 MiB' || echo 'kept $kept bytes'"
+  $D rm -f cs-big-local >/dev/null
+  named cs-cache
+  $D run --name cs-cache --log-driver syslog --log-opt syslog-address=udp://127.0.0.1:9 --log-opt cache-max-size=10k --log-opt cache-max-file=2 "$I" seq 1 100000 >/dev/null 2>&1
+  eq log-cache-bounds-change-nothing "100000 1" sh -c "$D logs cs-cache 2>&1 | awk 'NR == 1 { first = \$0 } END { print NR, first }'"
+  fails log-max-size-negative "invalid size: '-1'" $D run --rm --log-opt max-size=-1 "$I" true
   # A destination that reads nothing: in Docker's default mode=blocking it
   # holds back that container's writes and loses no line, while other
   # containers and its own local copy carry on, and removing it waits until

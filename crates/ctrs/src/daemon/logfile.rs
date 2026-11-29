@@ -1,7 +1,7 @@
 //! `docker logs` on disk, the way Docker's `json-file` and `local` drivers
 //! keep them: each container's output in `containers/<id>/container.log`
 //! beside `containers.json`, one record per line with its stream and the
-//! time it arrived, rotated by size, removed with the container.
+//! time it arrived, removed with the container.
 //!
 //! A record is `[len u32][stream u8][time ns u64][line][len u32]` (big
 //! endian, `len` = 9 + the line's length), the shape of Docker's `local`
@@ -13,10 +13,10 @@
 //! with an fsync: a crash of the Mac loses at most that much. Readers flush
 //! it first, so `docker logs` always sees everything.
 //!
-//! The default is 10 MB × 3 files a container. Docker's `local` driver
-//! keeps 20 MB × 5, but these files sit on the Mac's own disk beside
-//! everything else, and a dozen chatty dev containers at 100 MB each add up;
-//! 30 MB of 17-byte-overhead records is still hundreds of thousands of lines.
+//! Files rotate as Docker's drivers rotate theirs (see [`Rotation`]):
+//! `json-file` keeps one file that grows for as long as the container
+//! lives unless `max-size` is set, and `local` keeps 20 MiB × 5. Rotated
+//! files are not compressed.
 //!
 //! A `--rm` container started with a client attached (`docker run --rm`
 //! without `-d`) keeps its newest 1 MiB in memory instead: its client sees
@@ -47,8 +47,9 @@ use ctrs_proto::Stream;
 
 use super::vmlink::Carrier;
 
-pub const DEFAULT_MAX_SIZE: u64 = 10 << 20;
-pub const DEFAULT_MAX_FILE: u32 = 3;
+/// The `local` driver's defaults, which also bound a remote driver's local copy.
+const LOCAL_MAX_SIZE: u64 = 20 << 20;
+const LOCAL_MAX_FILE: u32 = 5;
 /// Docker splits lines longer than this into several messages.
 const MAX_LINE: usize = 16 << 10;
 /// Anything claiming to be longer is a torn or foreign record.
@@ -346,7 +347,7 @@ impl LogConfig {
             }
             _ => {}
         }
-        self.limits()?;
+        self.rotation()?;
         Ok(())
     }
 
@@ -373,37 +374,67 @@ impl LogConfig {
         attrs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
     }
 
-    /// (max-size in bytes, max-file) of the local copy, from the options or
-    /// the defaults; a remote driver's local copy takes its `cache-` ones.
-    pub fn limits(&self) -> Result<(u64, u32), String> {
-        let (size_key, file_key) = if self.remote() { ("cache-max-size", "cache-max-file") } else { ("max-size", "max-file") };
-        let size = match self.config.get(size_key).map(String::as_str) {
-            None | Some("") | Some("-1") => DEFAULT_MAX_SIZE,
+    /// How the local copy's files are bounded, from the options or the
+    /// driver's defaults.
+    pub fn rotation(&self) -> Result<Rotation, String> {
+        // Docker's local copy reads only the `local` driver's own option
+        // names, which a remote driver's options never hold, so the
+        // `cache-` bounds it accepts change nothing.
+        if self.remote() {
+            return Ok(Rotation::BySize { size: LOCAL_MAX_SIZE, files: LOCAL_MAX_FILE });
+        }
+        let size = match self.config.get("max-size").map(String::as_str) {
+            None | Some("") => None,
             Some(s) => {
-                let n = parse_size(s).ok_or_else(|| format!("invalid size: '{s}'"))?;
+                let n = parse_human_size(s).ok_or_else(|| format!("invalid size: '{s}'"))?;
                 if n == 0 {
                     return Err("max-size must be a positive number".into());
                 }
-                n
+                Some(n)
             }
         };
-        let files = match self.config.get(file_key).map(String::as_str) {
-            None | Some("") => DEFAULT_MAX_FILE,
+        let files = match self.config.get("max-file").map(String::as_str) {
+            None | Some("") => None,
             Some(s) => {
                 let n: i64 = s.parse().map_err(|_| format!("strconv.Atoi: parsing \"{s}\": invalid syntax"))?;
                 if n < 1 {
                     return Err("max-file cannot be less than 1".into());
                 }
-                n.min(1000) as u32
+                Some(n.min(1000) as u32)
             }
         };
-        Ok((size, files))
+        Ok(match (self.kind.as_str(), size) {
+            ("local", size) => Rotation::BySize { size: size.unwrap_or(LOCAL_MAX_SIZE), files: files.unwrap_or(LOCAL_MAX_FILE) },
+            (_, None) => Rotation::Never,
+            (_, Some(size)) => Rotation::BySize { size, files: files.unwrap_or(1) },
+        })
     }
+}
+
+/// How a log's files are bounded, as Docker's drivers bound theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// `json-file` without `max-size`: one file, for as long as the
+    /// container lives.
+    Never,
+    /// A new file before one would pass `size` bytes, keeping the newest
+    /// `files`; with one file, it starts over.
+    BySize { size: u64, files: u32 },
 }
 
 /// `10m`, `1.5g`, `500k`, `2048`, `20MB`: binary units, as Docker's
 /// `units.RAMInBytes` reads them.
 pub fn parse_size(s: &str) -> Option<u64> {
+    parse_units(s, 1 << 10)
+}
+
+/// The same in decimal units, as Docker's `units.FromHumanSize` reads a
+/// log's `max-size`: `10m` is 10,000,000 bytes.
+fn parse_human_size(s: &str) -> Option<u64> {
+    parse_units(s, 1000)
+}
+
+fn parse_units(s: &str, base: u64) -> Option<u64> {
     let s = s.trim();
     let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(end);
@@ -411,15 +442,16 @@ pub fn parse_size(s: &str) -> Option<u64> {
     let unit = unit.trim_start().to_ascii_lowercase();
     let unit = unit.strip_suffix('b').unwrap_or(&unit);
     let unit = unit.strip_suffix('i').unwrap_or(unit);
-    let mult: u64 = match unit {
-        "" => 1,
-        "k" => 1 << 10,
-        "m" => 1 << 20,
-        "g" => 1 << 30,
-        "t" => 1 << 40,
-        "p" => 1 << 50,
+    let power = match unit {
+        "" => 0,
+        "k" => 1,
+        "m" => 2,
+        "g" => 3,
+        "t" => 4,
+        "p" => 5,
         _ => return None,
     };
+    let mult = base.pow(power);
     Some((n * mult as f64) as u64)
 }
 
@@ -458,8 +490,7 @@ fn stream_of(b: u8) -> Option<Stream> {
 #[derive(Debug)]
 pub struct Log {
     dir: PathBuf,
-    max_size: u64,
-    max_file: u32,
+    rotation: Rotation,
     /// `--log-driver none`: nothing is kept.
     off: bool,
     /// Removed with its container: nothing more is written.
@@ -512,11 +543,9 @@ impl Ring {
 
 impl Log {
     pub fn new(dir: PathBuf, config: &LogConfig) -> Log {
-        let (max_size, max_file) = config.limits().unwrap_or((DEFAULT_MAX_SIZE, DEFAULT_MAX_FILE));
         Log {
             dir,
-            max_size,
-            max_file,
+            rotation: config.rotation().unwrap_or(Rotation::Never),
             off: !config.readable(),
             gone: false,
             file: None,
@@ -618,8 +647,11 @@ impl Log {
                 continue;
             }
             let len = 17 + line.len() as u64;
-            if self.size > 0 && self.size + len > self.max_size {
-                self.rotate();
+            if let Rotation::BySize { size, files } = self.rotation
+                && self.size > 0
+                && self.size + len > size
+            {
+                self.rotate(files);
                 if self.file.is_none() && self.open().is_err() {
                     continue;
                 }
@@ -707,7 +739,8 @@ impl Log {
             }
             return Snapshot { files };
         }
-        for i in (0..self.max_file).rev() {
+        let rotated = (1..).take_while(|&i| self.file_path(i).exists()).count() as u32;
+        for i in (0..=rotated).rev() {
             let p = self.file_path(i);
             if let Ok(f) = File::open(&p)
                 && let Ok(m) = f.metadata() {
@@ -760,16 +793,16 @@ impl Log {
     }
 
     /// `container.log` → `.1` → `.2` …, dropping the oldest; with one file, it starts over.
-    fn rotate(&mut self) {
+    fn rotate(&mut self, files: u32) {
         self.flush();
         self.file = None;
         self.size = 0;
-        if self.max_file <= 1 {
+        if files <= 1 {
             let _ = fs::remove_file(self.file_path(0));
             return;
         }
-        let _ = fs::remove_file(self.file_path(self.max_file - 1));
-        for i in (0..self.max_file - 1).rev() {
+        let _ = fs::remove_file(self.file_path(files - 1));
+        for i in (0..files - 1).rev() {
             let _ = fs::rename(self.file_path(i), self.file_path(i + 1));
         }
     }
@@ -1020,12 +1053,63 @@ mod tests {
         assert_eq!(parse_size("2048"), Some(2048));
         assert_eq!(parse_size("1g"), Some(1 << 30));
         assert_eq!(parse_size("10x"), None);
-        assert_eq!(LogConfig::default().limits(), Ok((DEFAULT_MAX_SIZE, DEFAULT_MAX_FILE)));
-        assert_eq!(config("1m", "5").limits(), Ok((1 << 20, 5)));
-        assert!(config("1m", "0").limits().is_err());
-        assert!(config("big", "2").limits().is_err());
+        assert_eq!(parse_human_size("10m"), Some(10_000_000));
+        assert_eq!(parse_human_size("1.5k"), Some(1500));
+        assert!(config("1m", "0").rotation().is_err());
+        assert!(config("big", "2").rotation().is_err());
         assert_eq!(LogConfig::from_host(&serde_json::Value::Null).unwrap(), LogConfig::default());
         assert!(!LogConfig::from_host(&serde_json::json!({"Type": "none"})).unwrap().readable());
+    }
+
+    #[test]
+    fn files_rotate_as_dockers_drivers_rotate_them() {
+        let rotation = |kind: &str, opts: serde_json::Value| host(kind, opts).and_then(|c| c.rotation());
+        assert_eq!(rotation("json-file", serde_json::json!({})), Ok(Rotation::Never));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-file": "3"})), Ok(Rotation::Never), "max-file alone changes nothing");
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "10m"})), Ok(Rotation::BySize { size: 10_000_000, files: 1 }));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "1k", "max-file": "3"})), Ok(Rotation::BySize { size: 1000, files: 3 }));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "-1"})), Err("invalid size: '-1'".into()));
+        assert_eq!(rotation("local", serde_json::json!({})), Ok(Rotation::BySize { size: 20 << 20, files: 5 }));
+        assert_eq!(rotation("local", serde_json::json!({"max-size": "1m"})), Ok(Rotation::BySize { size: 1_000_000, files: 5 }));
+        let cache = serde_json::json!({"syslog-address": "udp://x:514", "cache-max-size": "10k", "cache-max-file": "2"});
+        assert_eq!(rotation("syslog", cache), Ok(Rotation::BySize { size: 20 << 20, files: 5 }), "Docker's local copy ignores its cache- bounds");
+    }
+
+    #[test]
+    fn json_file_without_max_size_keeps_everything() {
+        let d = tmp("unbounded");
+        let mut log = Log::new(d.clone(), &LogConfig::default());
+        let line = [vec![b'y'; MAX_LINE - 1], vec![b'\n']].concat();
+        let n = 3000;
+        for i in 0..n {
+            append(&mut log, Stream::Stdout, i, &line);
+        }
+        log.flush();
+        assert!(n as usize * line.len() > 40 << 20);
+        assert!(!d.join("container.log.1").exists());
+        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
+        assert_eq!(all.len(), n as usize);
+        assert!(all.iter().enumerate().all(|(i, r)| r.time == i as u64 && r.data == line));
+        log.remove();
+    }
+
+    #[test]
+    fn files_rotated_before_are_read_with_the_rest() {
+        let d = tmp("rotated-before");
+        let mut log = Log::new(d.clone(), &config("1k", "3"));
+        for i in 0..100 {
+            append(&mut log, Stream::Stdout, i, format!("line {i}\n").as_bytes());
+        }
+        log.flush();
+        let before: Vec<Record> = log.snapshot(None).tail(None).collect();
+        assert!(d.join("container.log.2").exists());
+        drop(log);
+        let mut log = Log::new(d.clone(), &LogConfig::default());
+        append(&mut log, Stream::Stdout, 100, b"after\n");
+        let after: Vec<Record> = log.snapshot(None).tail(None).collect();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[..before.len()], before[..]);
+        log.remove();
     }
 
     fn host(kind: &str, opts: serde_json::Value) -> Result<LogConfig, String> {
