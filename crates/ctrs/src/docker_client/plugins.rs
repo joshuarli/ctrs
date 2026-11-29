@@ -353,6 +353,7 @@ pub fn dial_stdio_command(cli: &mut Cli, args: &[String]) -> Result<(), Failure>
         let path = format!("{} system dial-stdio", cli.program);
         return Err(Failure::general(format!("{}: '{path}' accepts no arguments\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));
     }
+    cli.api()?;
     let socket = cli.endpoint()?.socket.clone();
     dial_stdio(&socket).map_err(|e| Failure::general(e.to_string()))
 }
@@ -553,7 +554,7 @@ fn names_builder(command: &[String], env: Option<&str>) -> bool {
 /// plugin that reaches the engine through the client (and over SSH). Ends
 /// when the engine closes; stdin's end only closes the sending half.
 pub fn dial_stdio(socket: &Path) -> io::Result<()> {
-    let conn = UnixStream::connect(socket).map_err(|e| io::Error::new(e.kind(), format!("failed to open the raw stream connection: dial unix {}: connect: {}", socket.display(), errno_text(&e))))?;
+    let conn = super::transport::connect(socket).map_err(|e| io::Error::new(e.kind(), format!("failed to open the raw stream connection: dial unix {}: connect: {}", socket.display(), errno_text(&e))))?;
     let (stop, stopped) = UnixStream::pair()?;
     std::thread::scope(|s| {
         let upload = s.spawn(|| copy_stdin(&conn, &stopped));

@@ -15,6 +15,29 @@ use std::time::Duration;
 /// The `Host` header Docker's client sends over a local socket.
 pub const DUMMY_HOST: &str = "api.moby.localhost";
 
+/// The bytes of a Unix socket path the platform's `sockaddr_un` holds: 104
+/// on macOS, 108 on Linux.
+pub const SUN_PATH_LEN: usize = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+
+/// The check go-connections' `ConfigureTransport` makes when the moby
+/// client is created, before anything is dialled: a path longer than
+/// `sun_path` cannot be used.
+pub fn check_socket_path(socket: &Path) -> Result<(), String> {
+    if socket.as_os_str().len() > SUN_PATH_LEN {
+        return Err(format!("unix socket path {} is too long", super::template::go_quote(&socket.to_string_lossy())));
+    }
+    Ok(())
+}
+
+/// Connects as Go's `net.Dial("unix", …)` does: a path that fills
+/// `sun_path` fails with `EINVAL`, as Go's `sockaddr` refuses it.
+pub fn connect(socket: &Path) -> io::Result<UnixStream> {
+    if socket.as_os_str().len() >= SUN_PATH_LEN {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    UnixStream::connect(socket)
+}
+
 /// Bounds the status line and headers, not the body.
 const MAX_HEAD_BYTES: usize = 1 << 20;
 
@@ -83,7 +106,7 @@ impl Transport {
     /// `deadline` bounds each read of the head and body; `None` waits as
     /// long as the server takes.
     pub fn send(&self, request: Request<'_, '_>, deadline: Option<Duration>) -> Result<Response, TransportError> {
-        let stream = UnixStream::connect(&self.socket).map_err(TransportError::Connect)?;
+        let stream = connect(&self.socket).map_err(TransportError::Connect)?;
         stream.set_read_timeout(deadline).map_err(TransportError::Io)?;
         let mut writer = stream.try_clone().map_err(TransportError::Io)?;
         let head_only = request.method == "HEAD";

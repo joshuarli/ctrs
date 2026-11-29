@@ -72,6 +72,7 @@ fn info(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
     let mut server_errors = Vec::new();
     let mut connection_error = None;
     if needs_server {
+        cli.api()?;
         match fetch(cli) {
             Ok(info) => server = info,
             Err(InfoError::Connection(message)) => connection_error = Some(message),
@@ -169,6 +170,7 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 
 /// `prettyPrintInfo`.
 fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
+    cli.api()?;
     let username = cli.config.index_username.clone();
     let mut out = format!("Client: {PLATFORM}\n Version:    {}\n Context:    {context}\n Debug Mode: {debug}\n\nServer:\n", env!("CARGO_PKG_VERSION"));
     let info = match fetch(cli) {

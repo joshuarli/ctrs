@@ -142,9 +142,10 @@ pub struct Api {
 }
 
 impl Api {
-    /// `api_version` is `DOCKER_API_VERSION`; a malformed value fails with
-    /// Docker's text.
+    /// `api_version` is `DOCKER_API_VERSION`. A socket path too long to use
+    /// fails first, then a malformed version, each with Docker's text.
     pub fn new(endpoint: &Endpoint, api_version: Option<&str>) -> Result<Api, Failure> {
+        super::transport::check_socket_path(&endpoint.socket).map_err(|e| Failure::general(format!("Failed to initialize: {e}")))?;
         let mut api = Api {
             transport: Transport::new(&endpoint.socket),
             host: endpoint.host.clone(),

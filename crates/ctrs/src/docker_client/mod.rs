@@ -230,15 +230,17 @@ impl Cli {
         Ok(self.endpoint.as_ref().expect("resolved above"))
     }
 
-    /// The engine API, negotiated on its first request.
+    /// The engine API, negotiated on its first request. Creating it fails
+    /// as the Docker CLI's `Client()` does: `DOCKER_CUSTOM_HEADERS`, then
+    /// the socket path, then `DOCKER_API_VERSION`.
     pub fn api(&mut self) -> Result<&mut Api, Failure> {
         if self.api.is_none() {
             let endpoint = self.endpoint()?.clone();
-            let mut api = Api::new(&endpoint, self.env.get("DOCKER_API_VERSION"))?;
             let headers = match self.env.get("DOCKER_CUSTOM_HEADERS") {
                 Some(value) => custom_headers(value).map_err(|e| Failure::general(format!("Failed to initialize: {e}")))?,
                 None => self.config.http_headers.clone(),
             };
+            let mut api = Api::new(&endpoint, self.env.get("DOCKER_API_VERSION"))?;
             api.set_headers(headers);
             self.api = Some(api);
         }

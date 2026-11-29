@@ -295,6 +295,37 @@ fn missing_and_refused_sockets_fail_with_dockers_words() {
     assert_eq!(text(&out.stderr), "conflicting options: cannot specify both --host and --context\n");
 }
 
+/// What Docker CLI 29.10.0 printed for socket paths at and past the
+/// platform's `sun_path` (104 bytes on macOS, 108 on Linux).
+#[test]
+fn socket_paths_too_long_fail_with_dockers_words() {
+    let limit = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let path = |len: usize| format!("/nonexistent/{}.sock", "b".repeat(len - "/nonexistent/.sock".len()));
+    let (full, over) = (path(limit), path(limit + 1));
+    let too_long = format!("Failed to initialize: unix socket path {over:?} is too long\n");
+    for args in [&["ps"][..], &["info"], &["info", "--format", "{{.ServerVersion}}"], &["version"], &["system", "dial-stdio"]] {
+        let host = format!("unix://{over}");
+        for (argv, env) in [([&["-H", host.as_str()][..], args].concat(), vec![]), (args.to_vec(), vec![("DOCKER_HOST", host.as_str())])] {
+            let out = client(&argv, &env);
+            assert_exit(&out, 1);
+            assert_eq!((text(&out.stdout), text(&out.stderr)), (String::new(), too_long.clone()), "{argv:?} {env:?}: the client is refused before anything is printed");
+        }
+    }
+    let out = client(&["-H", &format!("unix://{over}"), "info", "--format", "{{.ClientInfo.Version}}"], &[]);
+    assert_exit(&out, 0);
+    let out = client(&["-H", &format!("unix://{full}"), "system", "dial-stdio"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), format!("failed to open the raw stream connection: dial unix {full}: connect: invalid argument\n"), "Go's dial refuses a path that fills sun_path");
+    let out = client(&["-H", &format!("unix://{full}"), "ps"], &[]);
+    assert_eq!(text(&out.stderr), format!("Cannot connect to the Docker daemon at unix://{full}. Is the docker daemon running?\n"));
+    let out = client(&["-H", &format!("unix://{over}"), "ps"], &[("DOCKER_CUSTOM_HEADERS", "bad"), ("DOCKER_API_VERSION", "x")]);
+    assert_eq!(text(&out.stderr), "Failed to initialize: failed to set custom headers from DOCKER_CUSTOM_HEADERS environment variable: missing \"=\" in key=value pair: 'bad'\n");
+    let out = client(&["-H", &format!("unix://{over}"), "ps"], &[("DOCKER_API_VERSION", "x")]);
+    assert_eq!(text(&out.stderr), too_long, "the socket path is checked before the API version");
+    let out = client(&["-H", "unix:///nonexistent/x.sock", "ps"], &[("DOCKER_API_VERSION", "x"), ("DOCKER_CUSTOM_HEADERS", "bad")]);
+    assert!(text(&out.stderr).contains("DOCKER_CUSTOM_HEADERS"), "custom headers are read before the API version: {}", text(&out.stderr));
+}
+
 #[test]
 fn api_version_negotiates_down_and_honors_the_override() {
     let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));

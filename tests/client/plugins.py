@@ -603,7 +603,7 @@ def relay(c: Case, args: list[str], env: dict[str, str], payload: bytes) -> dict
 
 
 def case_dial_stdio(c: Case) -> None:
-    engine = FakeEngine(c.dir / 'e.sock')
+    engine = FakeEngine(c.world.short_tmp / 'dial-e.sock')
     try:
         payload = b'raw bytes\n' + os.urandom(200000)
         for args in (['-H', f'unix://{engine.path}', 'system', 'dial-stdio'], ['--config', str(c.cfg), '--host', f'unix://{engine.path}', 'system', 'dial-stdio']):
@@ -613,9 +613,24 @@ def case_dial_stdio(c: Case) -> None:
         same('DOCKER_HOST', (0, b'echo:x'), (r['code'], r['stdout']))
     finally:
         engine.close()
-    r = both(c, ['-H', f'unix://{c.dir}/absent.sock', 'system', 'dial-stdio'])
+    r = both(c, ['-H', f'unix://{c.world.short_tmp}/dial-absent.sock', 'system', 'dial-stdio'])
     same('no engine', 1, r['code'])
     same('arguments refused', 1, both(c, ['system', 'dial-stdio', 'extra'])['code'])
+
+
+def case_socket_path_limits(c: Case) -> None:
+    """A path that fills sun_path fails to dial (Go's EINVAL); a longer one
+    fails when the client is made, before anything is printed."""
+    limit = 104 if sys.platform == 'darwin' else 108
+    prefix = f'{c.world.short_tmp}/'
+    for length in (limit, limit + 1):
+        path = prefix + 'p' * (length - len(prefix) - len('.sock')) + '.sock'
+        for args, env in (
+            (['-H', f'unix://{path}', 'system', 'dial-stdio'], c.env()),
+            (['system', 'dial-stdio'], c.env(DOCKER_HOST=f'unix://{path}')),
+            (['-H', f'unix://{path}', 'ps'], c.env()),
+        ):
+            same(f'{length}-byte path {args}', 1, both(c, args, env)['code'])
 
 
 def case_entrypoint(c: Case) -> None:

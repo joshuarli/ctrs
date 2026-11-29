@@ -318,6 +318,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `-H`, `--host` with `unix://` | verified | verified | verified | every case; a second `-H` fails with 125 (unit test) |
 | `-H` with `tcp://`, `ssh://`, `fd://`, `npipe://`, or no scheme | — | refused | refused | `client_offline` `missing_and_refused_sockets_fail_with_dockers_words`; unsupported transports are explicit gaps |
 | `-H` with an unknown scheme | verified | verified | verified | case `bad host` |
+| A Unix socket path at or past the platform's `sun_path` (104 bytes on macOS, 108 on Linux) | — | verified | — | past it, every command that makes the API client fails with `Failed to initialize: unix socket path "…" is too long` before printing anything (go-connections' check, after `DOCKER_CUSTOM_HEADERS` and before `DOCKER_API_VERSION`); at it, the dial fails as Go's does: `connect: invalid argument` for `system dial-stdio`, `Cannot connect to the Docker daemon` for the others (lane C9, CTRS-129); `client_offline` `socket_paths_too_long_fail_with_dockers_words`, `plugins.py` `socket_path_limits` |
 | `-c`, `--context` naming a local Unix context | engine gap | verified | engine gap | case `context flag`; the gap is ctrs's container order |
 | `DOCKER_CONTEXT` | engine gap | verified | engine gap | case `context env` |
 | `DOCKER_HOST` | — | verified | — | offline; it wins over `DOCKER_CONTEXT`, as in Docker |
