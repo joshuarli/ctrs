@@ -142,6 +142,8 @@ struct Prepared {
     user: String,
     net_none: bool,
     tty: bool,
+    /// The terminal's size (rows, columns) from the start, when known.
+    console_size: Option<(u16, u16)>,
     stdin: bool,
     privileged: bool,
     /// Capabilities kept, one bit each.
@@ -360,6 +362,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         prepared.system_paths = Some(host.system_paths.clone().unwrap_or_default());
     }
     prepared.writable_cgroups = host.writable_cgroups;
+    prepared.console_size = host.console;
     prepared.domainname = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()).map(|d| d.as_bytes().to_vec());
     let mut netns = 0;
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
@@ -700,6 +703,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
     // The container's ulimits and groups apply to its execs too, as with runc.
     let host = super::hostopts::parse(spec.opts)?;
     prepared.profile = custom_filter(&host)?;
+    prepared.console_size = host.console;
     prepared.host = HostApplied { rlimits: host.rlimits, groups: host.groups, nodes: Vec::new(), oom_score_adj: host.oom_score_adj };
     let (parent_io, child_io) = stdio(&prepared)?;
     let (report, report_w) = sys::pipe()?;
@@ -976,6 +980,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         user: user.to_owned(),
         net_none: flags & run_flags::NET_NONE != 0,
         tty,
+        console_size: None,
         stdin: flags & run_flags::STDIN != 0,
         privileged: flags & run_flags::PRIVILEGED != 0,
         caps: if caps == 0 { default_caps() } else { caps },
@@ -1651,6 +1656,11 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             // The pty comes from the container's own /dev/pts, so `tty` and
             // job control see a terminal that exists inside the container.
             let (master, slave) = sys::open_pty().unwrap_or_else(|e| fail("terminal", e));
+            // Before the agent has the terminal, so a resize it is sent
+            // later comes after this.
+            if let Some((rows, cols)) = p.console_size {
+                sys::resize_pty(slave.as_raw_fd(), rows, cols);
+            }
             sys::send_fd(sock.as_raw_fd(), master.as_raw_fd()).unwrap_or_else(|e| fail("terminal", e));
             drop(master);
             // As runc does: /dev/console is this terminal, not the VM's

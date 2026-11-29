@@ -2304,13 +2304,16 @@ impl Engine {
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));
-        let host_opts = match spec.guest_opts(flags & run_flags::NET_HOST != 0 || joined_host) {
+        let mut host_opts = match spec.guest_opts(flags & run_flags::NET_HOST != 0 || joined_host) {
             Ok(o) => o,
             Err(e) => {
                 self.fail_start(&id, &spec, &e);
                 return Err(e);
             }
         };
+        if let (true, Some(size)) = (spec.tty, size) {
+            host_opts.push(super::hostopts::console_line(size));
+        }
         let vm = match self.vm() {
             Ok(vm) => vm,
             Err(e) => {
@@ -3384,7 +3387,10 @@ impl Engine {
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
             let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
-            let opts = st.containers.get(&container_id).map(|c| c.spec.guest_opts(false).unwrap_or_default()).unwrap_or_default();
+            let mut opts = st.containers.get(&container_id).map(|c| c.spec.guest_opts(false).unwrap_or_default()).unwrap_or_default();
+            if let (true, Some(size)) = (config.tty, config.console_size) {
+                opts.push(super::hostopts::console_line(size));
+            }
             exec_security = (security, caps, opts);
             let mut env = st.containers.get(&container_id).map(|c| c.spec.env.clone()).unwrap_or_default();
             for e in &config.env {

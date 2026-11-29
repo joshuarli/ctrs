@@ -73,6 +73,11 @@ pub fn check_device_requests(host: &Value) -> Result<(), String> {
 /// The guest's lines for `opts` (from [`from_host`]), or Docker's error for
 /// the first bad setting. `net_host`: the container shares the host's (the
 /// VM's) network namespace, so `net.*` sysctls are not its own.
+/// The guest's line for a terminal's size (rows, columns) at its start.
+pub fn console_line((rows, cols): (u16, u16)) -> String {
+    format!("console\t{rows}\t{cols}")
+}
+
 pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut nofile = false;

@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks events names order sizes rootfs copy info.
+# build networks events names order sizes rootfs terminal copy info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -1344,6 +1344,19 @@ if want rootfs; then
   eq diff-own-changes-to-the-init-layer "A /data|A /etc/added|C /.dockerenv|C /etc|D /etc/mtab" sh -c "$D diff cs-root-own | sort"
   cleanup
   $D rmi compat-bare:1 >/dev/null 2>&1
+fi
+
+if want terminal; then
+  section "terminal"
+  # A container's or exec's terminal has the client's size before its
+  # program starts, as runc sets the console size Docker passes it.
+  eq tty-run-initial-size "20/20" python3 "$H/tty_size.py" 20 $D run --rm -t "$I" stty size
+  eq tty-run-interactive-initial-size "10/10" python3 "$H/tty_size.py" 10 $D run --rm -it "$I" stty size
+  named cs-tty
+  $D run -d --name cs-tty "$I" sleep 300 >/dev/null
+  eq tty-exec-initial-size "20/20" python3 "$H/tty_size.py" 20 $D exec -t cs-tty stty size
+  eq tty-exec-interactive-initial-size "10/10" python3 "$H/tty_size.py" 10 $D exec -it cs-tty stty size
+  cleanup
 fi
 
 if want copy; then

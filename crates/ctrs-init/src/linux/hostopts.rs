@@ -146,6 +146,9 @@ pub struct HostOpts {
     pub system_paths: Option<SystemPaths>,
     /// `--security-opt writable-cgroups=true`.
     pub writable_cgroups: bool,
+    /// The terminal's size (rows, columns) before the program starts, as
+    /// runc sets a process's `consoleSize`; a terminal without it is 0x0.
+    pub console: Option<(u16, u16)>,
 }
 
 /// Paths in the container hidden (`masked`) or made read-only, after
@@ -254,6 +257,10 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 }
             }
             ["cgroups", "writable"] => o.writable_cgroups = true,
+            ["console", rows, cols] => {
+                let n = |s: &str| s.parse::<u16>().ok().filter(|n| *n > 0).ok_or_else(|| bad(line));
+                o.console = Some((n(rows)?, n(cols)?));
+            }
             ["cgroup_parent", parent] if !parent.is_empty() && !parent.starts_with('/') && !parent.split('/').any(|c| c.is_empty() || c == "." || c == "..") => {
                 o.cgroup_parent = Some((*parent).to_owned());
             }
@@ -523,6 +530,7 @@ mod tests {
             "paths\tset",
             "paths\tmasked\t/proc/version",
             "cgroups\twritable",
+            "console\t31\t97",
         ]);
         let ctrs_proto::Msg::Retain(l) = ctrs_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
@@ -536,6 +544,7 @@ mod tests {
         assert_eq!((o.pid, o.ipc, o.uts_host, o.cgroupns_host), (PidMode::Join("abc123".into()), IpcMode::Shareable, true, true));
         assert_eq!(o.system_paths, Some(SystemPaths { masked: vec!["/proc/version".into()], readonly: Vec::new() }));
         assert!(o.writable_cgroups);
+        assert_eq!(o.console, Some((31, 97)));
         let profile = o.seccomp.unwrap();
         assert_eq!((profile.default, profile.rules.len(), profile.rules[0].names.len(), profile.rules[0].min_kernel), (super::super::seccomp::Action::Errno(1), 1, 2, Some((4, 8))));
         assert_eq!(o.device_io.iter().map(|d| (d.path.as_str(), d.limit)).collect::<Vec<_>>(), [("/dev/vda", DeviceIoLimit::Max(IoMaxKey::Rbps, 1 << 20)), ("/dev/vda", DeviceIoLimit::Weight(300))]);
@@ -556,6 +565,8 @@ mod tests {
             "ns\tnet\thost",
             "seccomp\trule\tallow\t-\t-\tuname",
             "paths\tmasked\t/proc/kcore",
+            "console\t0\t80",
+            "console\t24\t70000",
             "nope",
         ] {
             let buf = list(&[bad]);
