@@ -2503,8 +2503,10 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
     }
     let health = engine.health_statuses();
+    // `-n`/`-l`: the newest that pass the filters, stopped ones too.
+    let limit = req.query("limit").and_then(|l| l.parse::<i64>().ok()).filter(|l| *l > 0);
     // A status filter lists stopped containers without --all, as Docker does.
-    let all = req.flag("all") || f.values("status").is_some() || f.values("exited").is_some();
+    let all = req.flag("all") || limit.is_some() || f.values("status").is_some() || f.values("exited").is_some();
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let mut rows = engine.each(|c| {
         if !all && c.status != Status::Running {
@@ -2525,7 +2527,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             return None;
         }
         Some((
-            time::unix(c.created),
+            c.created,
             json!({
                 "Id": c.id,
                 "Names": [format!("/{}", c.name)],
@@ -2550,7 +2552,11 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }),
         ))
     });
+    // Newest first by the full creation time, as Docker sorts.
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    if let Some(n) = limit {
+        rows.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+    }
     Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
 }
 

@@ -7,7 +7,7 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init volumes logs import build networks names.
+# images limits devices init volumes logs import build networks names order.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -957,6 +957,25 @@ if want names; then
   eq names-list-filter-each-name "\"RepoDigests\":[\"cs-names/a@$digest\"]|\"RepoTags\":[\"cs-names/a:1\"]" rows cs-names/a
   eq names-info-counts-images "$images_before" $D info --format '{{.Images}}'
   for n in $names; do $D rmi "$n" >/dev/null 2>&1; done
+fi
+
+if want order; then
+  section "container order"
+  # Newest first by the full creation time, so containers made within one
+  # second list in the reverse of the order they were made in. A limit
+  # (-n, -l) takes the newest, stopped ones too, after the filters.
+  for n in cs-ord-1 cs-ord-2 cs-ord-3 cs-ord-4 cs-ord-5 cs-ord-6; do named "$n"; done
+  $D run -d --name cs-ord-1 "$I" sleep 300 >/dev/null
+  for n in cs-ord-2 cs-ord-3 cs-ord-4 cs-ord-5; do $D create --name "$n" "$I" true >/dev/null; done
+  $D run -d --name cs-ord-6 "$I" sleep 300 >/dev/null
+  eq ps-newest-first "cs-ord-6|cs-ord-5|cs-ord-4|cs-ord-3|cs-ord-2|cs-ord-1" $D ps -a --filter name=cs-ord- --format '{{.Names}}'
+  eq ps-running-newest-first "cs-ord-6|cs-ord-1" $D ps --filter name=cs-ord- --format '{{.Names}}'
+  eq ps-last-takes-stopped "cs-ord-6|cs-ord-5|cs-ord-4" $D ps -n 3 --filter name=cs-ord- --format '{{.Names}}'
+  $D stop -t 0 cs-ord-6 >/dev/null
+  eq ps-latest "cs-ord-6" $D ps -l --filter name=cs-ord- --format '{{.Names}}'
+  newest() { api GET "/containers/json?limit=$1&filters=%7B%22name%22%3A%5B%22cs-ord-%22%5D%7D" | grep -oE '"Names":\["/cs-ord-[0-9]"' | tr -d '"[/' | cut -d: -f2; }
+  eq ps-limit-api "cs-ord-6|cs-ord-5" newest 2
+  cleanup
 fi
 
 if want networks; then
