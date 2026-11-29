@@ -362,6 +362,7 @@ fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descripto
         annotations.insert("io.containerd.image.name".into(), format!("{}/{}:{}", r.registry, r.repository, r.reference));
         annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
     }
+    annotations.extend(store.source_labels(root)?);
     Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations })
 }
 

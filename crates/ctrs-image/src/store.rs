@@ -6,13 +6,14 @@
 //! blobs/sha256/<hex>     compressed layers, configs, and the manifests and indexes of
 //!                        image roots, exactly as the registry or BuildKit served them
 //! images.json            the image index
+//! sources.json           the repositories each manifest here came from or went to
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
 //!
 //! A blob stays while an image record reaches it or a [`Lease`] holds it;
 //! [`Store::collect`] frees the rest.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -259,6 +260,19 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// case is the data root's flock (see the daemon).
 static INDEX_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
+/// Each manifest's sources: digest → registry host → repositories.
+type Sources = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+/// A registry's host as containerd keys its source labels, the host of
+/// `dummy://REGISTRY`: without the port, and an IPv6 address without its
+/// brackets.
+fn source_host(registry: &str) -> String {
+    match registry.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed).to_owned(),
+        None => registry.split(':').next().unwrap_or(registry).to_owned(),
+    }
+}
+
 /// The filesystem-safe hexadecimal part of a SHA-256 digest.
 pub fn digest_hex(digest: &str) -> io::Result<&str> {
     let h = digest.strip_prefix("sha256:").unwrap_or_default();
@@ -319,6 +333,7 @@ impl Store {
             keep.extend(self.reachable(&image)?);
         }
         let mut freed = 0;
+        let mut freed_any = false;
         for entry in fs::read_dir(self.root().join("blobs/sha256"))? {
             let entry = entry?;
             let Some(digest) = entry.file_name().to_str().map(|hex| format!("sha256:{hex}")) else { continue };
@@ -331,8 +346,65 @@ impl Store {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
+            freed_any = true;
+        }
+        if freed_any {
+            let mut sources = self.read_sources()?;
+            let labelled = sources.len();
+            sources.retain(|digest, _| self.blob_path(digest).is_ok_and(|p| p.is_file()));
+            if sources.len() != labelled {
+                self.write_sources(&sources)?;
+            }
         }
         Ok(freed)
+    }
+
+    /// Labels `root`, and every manifest it reaches that is here, with the
+    /// repository `r` names, as containerd labels what a pull fetches and
+    /// what a push sends (`containerd.io/distribution.source.HOST`), by the
+    /// registry's host without its port. A repository is listed once.
+    pub fn add_source(&self, root: &str, r: &Reference) -> io::Result<()> {
+        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifests = self.root_manifests(root);
+        if manifests.is_empty() {
+            return Ok(());
+        }
+        let host = source_host(&r.registry);
+        let mut sources = self.read_sources()?;
+        for (digest, _) in manifests {
+            sources.entry(digest).or_default().entry(host.clone()).or_default().insert(r.repository.clone());
+        }
+        self.write_sources(&sources)
+    }
+
+    /// `digest`'s source labels as containerd keeps them: each host's key,
+    /// and its repositories in order, joined by commas.
+    pub fn source_labels(&self, digest: &str) -> io::Result<BTreeMap<String, String>> {
+        let mut sources = self.read_sources()?;
+        Ok(sources
+            .remove(digest)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(host, repos)| (format!("containerd.io/distribution.source.{host}"), repos.into_iter().collect::<Vec<_>>().join(",")))
+            .collect())
+    }
+
+    fn read_sources(&self) -> io::Result<Sources> {
+        match fs::read(self.root().join("sources.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("sources.json: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Sources::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_sources(&self, sources: &Sources) -> io::Result<()> {
+        let tmp = self.root().join("tmp/sources.json");
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(sources).map_err(io::Error::other)?)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, self.root().join("sources.json"))?;
+        fs::File::open(self.root())?.sync_all()
     }
 
     /// The blobs `image` keeps, as [`Store::blobs_of`] finds them, but an
@@ -1094,6 +1166,42 @@ mod tests {
         assert_eq!(repo_digest("localhost:5000/other:1"), None);
         // And a pull by the pushed digest finds the image here.
         assert!(store.find(&format!("localhost:5000/built@{}", d("a"))).unwrap().is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_keeps_the_repositories_it_came_from_until_it_goes() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-sources-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (config, config_size) = put(br#"{"os":"linux","architecture":"arm64","config":{},"rootfs":{"type":"layers","diff_ids":[]}}"#);
+        let manifest = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": {"mediaType": IMAGE_CONFIGS[0], "digest": config, "size": config_size}, "layers": []});
+        let (manifest, manifest_size) = put(&serde_json::to_vec(&manifest).unwrap());
+        let absent = format!("sha256:{}", "a".repeat(64));
+        let index = json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": manifest, "size": manifest_size, "platform": {"os": "linux", "architecture": "arm64"}},
+            {"mediaType": OCI_MANIFEST, "digest": absent, "size": 9, "platform": {"os": "linux", "architecture": "amd64"}}]});
+        let (index, _) = put(&serde_json::to_vec(&index).unwrap());
+        store.put_image(Image { root: Some(index.clone()), ..store.root_image("alpine:3.23".into(), &index).unwrap() }).unwrap();
+        drop(fixture);
+
+        store.add_source(&index, &Reference::parse("alpine:3.23").unwrap()).unwrap();
+        store.add_source(&manifest, &Reference::parse("localhost:5000/team/b:1").unwrap()).unwrap();
+        store.add_source(&manifest, &Reference::parse("localhost:5001/team/a:1").unwrap()).unwrap();
+        let labels = |d: &str| store.source_labels(d).unwrap().into_iter().collect::<Vec<_>>();
+        let hub = ("containerd.io/distribution.source.docker.io".to_owned(), "library/alpine".to_owned());
+        assert_eq!(labels(&index), std::slice::from_ref(&hub), "a pull labels its root");
+        assert_eq!(labels(&manifest), [hub, ("containerd.io/distribution.source.localhost".to_owned(), "team/a,team/b".to_owned())], "and the manifest it fetched, which pushes label by host without the port");
+        assert!(labels(&absent).is_empty(), "a manifest that is not here has none");
+
+        store.remove_image("alpine:3.23").unwrap();
+        assert!(labels(&index).is_empty() && labels(&manifest).is_empty(), "the labels go with the content");
+        assert_eq!(source_host("[::1]:5000"), "::1");
         fs::remove_dir_all(&root).unwrap();
     }
 

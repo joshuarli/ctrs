@@ -725,6 +725,7 @@ impl Client {
         let host = Platform::host_linux();
         let record = if *platform == host { image.clone() } else { store.platform_image(&image, &host)?.unwrap_or_else(|| image.clone()) };
         store.put_image(record)?;
+        store.add_source(&root, reference)?;
         Ok(image)
     }
 

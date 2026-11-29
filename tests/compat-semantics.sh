@@ -2385,8 +2385,28 @@ for line in sys.stdin:
   # first pull moves the name, the second finds it where it is.
   eq pull-moved-target "1: Pulling from cs/app|Digest: D|Status: Downloaded newer image for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
   eq pull-unchanged-is-up-to-date "1: Pulling from cs/app|Digest: D|Status: Image is up to date for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
+  # Content keeps the repositories it was pulled from and pushed to, by
+  # host without the port, as containerd labels it, and a save names them.
+  named cs-src
+  $D run --name cs-src "$I" sh -c 'echo source > /source'
+  $D commit cs-src "$R/source:1" >/dev/null
+  $A push -q "$R/source:1" >/dev/null
+  $D rmi "$R/source:1" >/dev/null
+  $A pull -q "$R/source:1" >/dev/null
+  $D tag "$R/source:1" compat-source:1
+  sources() {
+    $D save -o "$TMPDIR/cs-source.tar" "$1" || return 1
+    sources_index=$(tar -xOf "$TMPDIR/cs-source.tar" index.json) || return 1
+    rm -f "$TMPDIR/cs-source.tar"
+    printf '%s' "$sources_index" | grep -oE '"containerd\.io/distribution\.source\.[^"]*":"[^"]*"'
+  }
+  eq save-pulled-source '"containerd.io/distribution.source.localhost":"cs/source"' sources "$R/source:1"
+  eq save-tag-keeps-source '"containerd.io/distribution.source.localhost":"cs/source"' sources compat-source:1
+  $D tag "$R/source:1" "$R/copy:1"
+  $A push -q "$R/copy:1" >/dev/null
+  eq save-pushed-source '"containerd.io/distribution.source.localhost":"cs/copy,cs/source"' sources "$R/source:1"
   cleanup
-  $D rmi "$R/app:1" "$R/app:2" >/dev/null 2>&1
+  $D rmi "$R/app:1" "$R/app:2" "$R/source:1" "$R/copy:1" compat-source:1 >/dev/null 2>&1
   rm -r "$reg"
 
   section "history and save"

@@ -1291,6 +1291,9 @@ fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &
             if let Err(e) = engine.store.set_pushed(&image.name, &image.config_digest, &digest) {
                 crate::diag::warn!("pushed digest not recorded", image = image.name, error = e);
             }
+            if let Err(e) = engine.store.add_source(&digest, target) {
+                crate::diag::warn!("pushed repository not recorded", image = image.name, error = e);
+            }
             line(json!({"status": format!("{}: digest: {digest} size: {size}", target.reference)}));
             Ok(())
         }
