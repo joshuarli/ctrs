@@ -185,8 +185,19 @@ pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
     child_refuse(fd, &format!("{what}: {err}"))
 }
 
+/// A child's report of why runc would not start its program.
+pub const RUNC_REFUSES: &str = "ctrs: cannot start container: ";
+/// A child's report of what moby itself refuses before runc runs.
+pub const DAEMON_REFUSES: &str = "ctrs: the daemon refuses the container: ";
+
 pub fn child_refuse(fd: RawFd, why: &str) -> ! {
-    child_exit(fd, &format!("ctrs: cannot start container: {why}\n"), 127)
+    child_exit(fd, &format!("{RUNC_REFUSES}{why}\n"), 127)
+}
+
+/// Writes the agent's start-failure line for something moby checks before
+/// runc runs, which Docker gives without runc's words, and exits 127.
+pub fn child_refuse_as_daemon(fd: RawFd, why: &str) -> ! {
+    child_exit(fd, &format!("{DAEMON_REFUSES}{why}\n"), 127)
 }
 
 /// Writes `msg` straight to `fd` and exits with `status` without unwinding

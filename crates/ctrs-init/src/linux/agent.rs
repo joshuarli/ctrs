@@ -868,6 +868,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             Err(container::ExecFailure::Program(why)) => {
                                 Msg::Error(&format!("OCI runtime exec failed: exec failed: unable to start container process: {why}")).encode(&mut out)
                             }
+                            Err(container::ExecFailure::Daemon(why)) => Msg::Error(&why).encode(&mut out),
                             Err(container::ExecFailure::Agent(e)) => Msg::Error(&format!("exec in {}: {e}", spec.container_id)).encode(&mut out),
                         },
                     }

@@ -202,7 +202,7 @@ enum ParentStdio {
 
 /// What the child said before it ended, if it could not start (see
 /// `sys::child_fail`): read from where it reports, without waiting.
-fn child_report(fd: RawFd) -> Option<String> {
+fn child_report(fd: RawFd) -> Option<Refusal> {
     let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd, no wait.
     if unsafe { libc::poll(&mut ready, 1, 0) } != 1 || ready.revents & libc::POLLIN == 0 {
@@ -214,13 +214,13 @@ fn child_report(fd: RawFd) -> Option<String> {
     if n <= 0 {
         return None;
     }
-    start_failure(&String::from_utf8_lossy(&buf[..n as usize])).map(str::to_owned)
+    start_failure(&String::from_utf8_lossy(&buf[..n as usize]))
 }
 
 /// Waits until the child has execed its program, when its end of the
 /// report pipe closes, or has said why it could not. A child still busy
 /// after 10 s is let go: the agent serves every container from one thread.
-fn started(report: RawFd) -> Result<(), String> {
+fn started(report: RawFd) -> Result<(), Refusal> {
     let mut said = Vec::new();
     loop {
         let mut ready = libc::pollfd { fd: report, events: libc::POLLIN, revents: 0 };
@@ -231,7 +231,7 @@ fn started(report: RawFd) -> Result<(), String> {
                 return Ok(());
             }
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
-            n if n < 0 => return Err(format!("waiting for the container to start: {}", io::Error::last_os_error())),
+            n if n < 0 => return Err(Refusal::Runc(format!("waiting for the container to start: {}", io::Error::last_os_error()))),
             _ => {}
         }
         let mut buf = [0u8; 2048];
@@ -240,13 +240,32 @@ fn started(report: RawFd) -> Result<(), String> {
         match n {
             0 => break,
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
-            n if n < 0 => return Err(format!("waiting for the container to start: {}", io::Error::last_os_error())),
+            n if n < 0 => return Err(Refusal::Runc(format!("waiting for the container to start: {}", io::Error::last_os_error()))),
             n => said.extend_from_slice(&buf[..n as usize]),
         }
     }
     match start_failure(&String::from_utf8_lossy(&said)) {
-        Some(why) => Err(why.to_owned()),
+        Some(refusal) => Err(refusal),
         None => Ok(()),
+    }
+}
+
+/// Why a child could not start its program, as it reported it.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// runc's reason, which Docker gives after its own words and runc's.
+    Runc(String),
+    /// What moby checks before runc runs, which Docker gives alone.
+    Daemon(String),
+}
+
+impl Refusal {
+    /// Docker's error for a container start the child refused.
+    fn start_error(self) -> String {
+        match self {
+            Refusal::Runc(why) => format!("{INIT_FAILED}{why}"),
+            Refusal::Daemon(why) => why,
+        }
     }
 }
 
@@ -254,9 +273,16 @@ fn started(report: RawFd) -> Result<(), String> {
 /// refuses to start it.
 pub(super) const INIT_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ";
 
-/// The reason in a child's "ctrs: cannot start container: <reason>" line.
-fn start_failure(said: &str) -> Option<&str> {
-    said.lines().find_map(|l| l.strip_prefix("ctrs: cannot start container: ")).map(str::trim).filter(|why| !why.is_empty())
+/// The refusal in a child's report line (see `sys::child_refuse`).
+fn start_failure(said: &str) -> Option<Refusal> {
+    said.lines().find_map(|l| {
+        let (why, refusal): (&str, fn(String) -> Refusal) = if let Some(why) = l.strip_prefix(sys::RUNC_REFUSES) {
+            (why, Refusal::Runc)
+        } else {
+            (l.strip_prefix(sys::DAEMON_REFUSES)?, Refusal::Daemon)
+        };
+        Some(why.trim()).filter(|why| !why.is_empty()).map(|why| refusal(why.to_owned()))
+    })
 }
 
 fn stdio(p: &Prepared) -> io::Result<(ParentStdio, ChildStdio)> {
@@ -493,7 +519,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         // SAFETY: killing the child we just cloned.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         match own {
-            Some(why) => io::Error::new(e.kind(), format!("{INIT_FAILED}{why}")),
+            Some(refusal) => io::Error::new(e.kind(), refusal.start_error()),
             None => e,
         }
     };
@@ -573,10 +599,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
     }
     let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(kill_child)?;
-    if let Err(why) = started(report) {
+    if let Err(refusal) = started(report) {
         // SAFETY: killing the child we just cloned, which has said it failed.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        return Err(io::Error::other(format!("{INIT_FAILED}{why}")));
+        return Err(io::Error::other(refusal.start_error()));
     }
     Ok(Process {
         id: spec.id.to_owned(),
@@ -718,7 +744,18 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
 pub enum ExecFailure {
     /// Its program could not start, in the words runc gives the reason.
     Program(String),
+    /// moby refuses it before runc runs, in moby's words.
+    Daemon(String),
     Agent(io::Error),
+}
+
+impl From<Refusal> for ExecFailure {
+    fn from(r: Refusal) -> Self {
+        match r {
+            Refusal::Runc(why) => ExecFailure::Program(why),
+            Refusal::Daemon(why) => ExecFailure::Daemon(why),
+        }
+    }
 }
 
 impl From<io::Error> for ExecFailure {
@@ -800,12 +837,12 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         let own = child_report(report);
         // SAFETY: killing the child we just cloned.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        own.map_or(ExecFailure::Agent(e), ExecFailure::Program)
+        own.map_or(ExecFailure::Agent(e), ExecFailure::from)
     })?;
-    if let Err(why) = started(report) {
+    if let Err(refusal) = started(report) {
         // SAFETY: killing the child we just cloned, which has said it failed.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        return Err(ExecFailure::Program(why));
+        return Err(refusal.into());
     }
     Ok(Process {
         id: spec.exec_id.to_owned(),
@@ -1799,7 +1836,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     }
     // Before the filter, as runc does, so a profile need not allow reading
     // /etc/passwd and /etc/group.
-    let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
+    let (uid, gid) = user_ids(&p.user).unwrap_or_else(|e| sys::child_refuse_as_daemon(err, &e.moby()));
     // The user's /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
     // As root, as runc enters it, and again after the user switch only
@@ -2116,9 +2153,6 @@ fn chown_refused(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM | libc::EROFS))
 }
 
-fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
-    user_ids(user).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("unknown {} {user}", e.kind.word())))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IdKind {
@@ -2153,6 +2187,17 @@ pub(super) struct UnknownId {
 }
 
 impl UnknownId {
+    /// moby's start and exec refusal: `unable to find user NAME: no
+    /// matching entries in passwd file`, as moby/sys/user takes a file it
+    /// cannot open for one that names no one.
+    pub(super) fn moby(&self) -> String {
+        let reason = match &self.unreadable {
+            Some(e) if e.kind() != io::ErrorKind::NotFound => self.reason(),
+            _ => format!("no matching entries in {} file", self.kind.file().trim_start_matches("/etc/")),
+        };
+        format!("unable to find {} {}: {reason}", self.kind.word(), self.name)
+    }
+
     /// Why, in the words of Go's moby/sys/user: `no matching entries in
     /// passwd file`, or `open /etc/passwd: no such file or directory`.
     pub(super) fn reason(&self) -> String {
@@ -2405,8 +2450,11 @@ mod tests {
     /// said, not the later step that noticed.
     #[test]
     fn a_start_failure_is_the_childs_own_reason() {
-        assert_eq!(super::start_failure("ctrs: cannot start container: mount etc/hosts: mount /proc/self/fd/24: Not a directory (os error 20)\n"), Some("mount etc/hosts: mount /proc/self/fd/24: Not a directory (os error 20)"));
-        assert_eq!(super::start_failure("noise\nctrs: cannot start container: mount: boom\nmore"), Some("mount: boom"));
+        use super::Refusal;
+        assert_eq!(super::start_failure("ctrs: cannot start container: mount etc/hosts: mount /proc/self/fd/24: Not a directory (os error 20)\n"), Some(Refusal::Runc("mount etc/hosts: mount /proc/self/fd/24: Not a directory (os error 20)".into())));
+        assert_eq!(super::start_failure("noise\nctrs: cannot start container: mount: boom\nmore"), Some(Refusal::Runc("mount: boom".into())));
+        let unknown = super::start_failure("ctrs: the daemon refuses the container: unable to find user x: no matching entries in passwd file\n").unwrap();
+        assert_eq!(unknown.start_error(), "unable to find user x: no matching entries in passwd file", "moby's own words, without runc's");
         assert_eq!(super::start_failure("hello from the program\n"), None);
         assert_eq!(super::start_failure("ctrs: cannot start container: \n"), None);
         assert_eq!(super::start_failure(""), None);

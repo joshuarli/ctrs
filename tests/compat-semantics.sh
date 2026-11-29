@@ -1252,6 +1252,19 @@ if want state; then
   gone="${init_failed}exec: \"sh\": executable file not found in \$PATH"
   fails start-failure-after-run-says-why "Error response from daemon: $gone" $D start cs-state-gone
   eq start-failure-after-run-keeps-times "exited 127 $ran $gone" $D inspect -f "$failed_state" cs-state-gone
+  # moby looks the user and group up itself, before runc runs, and says so
+  # in its own words, at a start and at an exec alike.
+  named cs-state-nouser
+  $D create --name cs-state-nouser -u cs-nosuchuser "$I" sleep 60 >/dev/null
+  nouser="unable to find user cs-nosuchuser: no matching entries in passwd file"
+  fails start-failure-unknown-user "Error response from daemon: $nouser" $D start cs-state-nouser
+  eq start-failure-unknown-user-state "created 128 $nouser" $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' cs-state-nouser
+  named cs-state-nogroup
+  $D create --name cs-state-nogroup -u 0:cs-nosuchgroup "$I" true >/dev/null
+  fails start-failure-unknown-group "Error response from daemon: unable to find group cs-nosuchgroup: no matching entries in group file" $D start cs-state-nogroup
+  named cs-state-exec-user
+  $D run -d --name cs-state-exec-user "$I" sleep 60 >/dev/null
+  fails exec-unknown-user "$nouser" $D exec -u cs-nosuchuser cs-state-exec-user true
   # A start keeps the last run's FinishedAt until the container stops again.
   named cs-state-again
   $D run -d --name cs-state-again "$I" sleep 300 >/dev/null
