@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: `dc8d8e1` (D17 lane head, rebased as `ffda686`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/0, buildx default 180/180, container 138/138, compat-semantics 662/1 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D15 head `85a81b2`, was 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); D16's and D17's new sections passed on the reference. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D18 lane head (rebased as `fa9e1af`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 553/560 (six Compose cases had no lane-usable Compose plugin, and `rebuild-store-bounded` fails at base too, CTRS-157), buildx default 180/180, container 138/138, compat-semantics 697/698 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D15 head `85a81b2`, was 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); D16's and D17's new sections passed on the reference. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -61,7 +61,7 @@ not establish native-client support.
 | Field | Status | Evidence | Notes |
 | --- | --- | --- | --- |
 | Image, Cmd, Entrypoint (moby merge, empty Cmd) | verified | e2e `entrypoint`, `entrypoint-image`, `create-empty-cmd` | |
-| Env, WorkingDir, User, Hostname, Domainname | verified | e2e `env`, `env-image`, `workdir*`, `user-*`, `hostname-*`, `domainname*` | |
+| Env, WorkingDir, User, Hostname, Domainname | verified | e2e `env`, `env-image`, `workdir*`, `user-*`, `hostname-*`, `domainname*`; compat-semantics `env-*` | the container's own variables come before the image's in `Config.Env`, and the process environment follows Docker's order |
 | Labels | verified | e2e `filter-label*`; compose label scoping | |
 | Tty, OpenStdin, ConsoleSize | verified | e2e `tty-*`, `stdin-*` | `StdinOnce` is not read |
 | Healthcheck (image and request, start period) | verified | compose `build-wait-healthy-on-return`, `wait-unhealthy-status`, `deps-*` | |
@@ -83,7 +83,7 @@ not establish native-client support.
 | OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; not yet qualified on a native Linux Docker host (CTRS-81) |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
 | Ulimits | verified | compat-semantics `ulimit-*` | a refused ulimit fails the start with 125; defaults are the engine host's limits on both (`nofile` 1048576) |
-| Sysctls | verified | e2e `unpriv-sysctl-wins` | |
+| Sysctls | verified | e2e `unpriv-sysctl-wins`; compat-semantics `host-network-sysctl-fails-start` | with `--network host` a `net.*` sysctl fails the start in runc's words and leaves the container `created` |
 | Devices, DeviceCgroupRules, GroupAdd | verified | compat-semantics `device-*`, `group-add-*` | |
 | DeviceRequests (`--gpus`) | refused | `hostopts::check_device_requests` | |
 | Init | verified | compat-semantics `init-*` | PID 1 is `/sbin/docker-init -- PROGRAM`, the agent's own binary mounted read-only |
@@ -97,7 +97,7 @@ not establish native-client support.
 | NetworkingConfig: several networks, aliases, IPv4/IPv6 address, MAC | verified | e2e `static-*`, `ipv6-static*`, `dns-alias`; compose `scale-dns-every-replica` | |
 | PortBindings, PublishAllPorts, ExposedPorts | verified | e2e `port-*`, `udp-*` | |
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
-| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*`, `log-json-file-keeps-everything`, `log-local-keeps-20m-by-5`, `log-max-size-negative` | rotation defaults match Docker (json-file unbounded unless `max-size`; `local` 20 MiB × 5); lines up to 16 KiB stay whole; option checks differ in timing and edge cases (CTRS-107) |
+| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*`, `log-json-file-keeps-everything`, `log-local-keeps-20m-by-5`, `log-max-size-negative` | rotation defaults match Docker (json-file unbounded unless `max-size`; `local` 20 MiB × 5); lines up to 16 KiB stay whole; option values are checked when the logger starts, in Docker's words; rotated files are gzipped when `compress=true`; `LogPath` shows only for json-file after its first start |
 | LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown`, `log-blocking-*`, `log-non-blocking-*` | in blocking mode a slow destination holds back only its own container, as on Docker; after a kill ctrs delivers every held line where Docker drops them; TLS transports refused |
 | `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last; with only amd64 present ctrs prints no platform-mismatch warning (CTRS-47) |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
@@ -106,24 +106,24 @@ not establish native-client support.
 
 | Operation | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| start, stop, restart, kill | verified | e2e lifecycle section; compat-semantics `start-*`, `kill-*`, `start-failure-*` | a failed first start stays `created` with zero times, a later one stays `exited` with its last run's times, both with `State.Error`; start of a running or restarting container answers 304, paused 409; only SIGKILL or the stop signal calls off a restart |
+| start, stop, restart, kill | verified | e2e lifecycle section; compat-semantics `start-*`, `kill-*`, `start-failure-*`, `finishedat-*` | a start keeps `FinishedAt`; a failed first start stays `created` with zero times, a later one stays `exited` with its last run's times, both with `State.Error`; start of a running or restarting container answers 304, paused 409; only SIGKILL or the stop signal calls off a restart |
 | wait (`not-running`) | verified | e2e `wait`; compose `exit-code-from` | `next-exit`, `removed` unqualified |
 | attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code` | `/attach/ws` refused (not routed) |
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex` | |
 | logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
 | logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps have microsecond resolution (CTRS-61) |
-| stats (stream, one-shot, memory, pids) | verified | e2e `stats*` | CPU throttling and `num_procs` always zero |
+| stats (stream, one-shot, memory, pids) | verified | e2e `stats*`; compat-semantics `stats-not-running-*` | a stopped container's stats are Docker's empty sample with its name; CPU throttling and `num_procs` always zero |
 | top | verified | e2e `top*` | `ps_args` ignored: fixed columns |
 | update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*` | |
 | update: every resource field | verified | compat-semantics `update-*` | real-time CPU fields refused on update (the reference accepts them with no effect) |
 | rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*` | |
-| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*` | |
+| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*`; compat-semantics `commit-history-*` | commit history records the container's command |
 | archive GET/HEAD, PUT relative members | verified | e2e `cp-*` | |
 | archive PUT absolute member names with `noOverwriteDirNonDir` | verified | compat-semantics `archive-absolute-member*`; compose `secrets-injected-up` | |
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
-| prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
+| prune (label filter) | verified | e2e `container-prune`, `pruned-gone`; compat-semantics `container-prune-*` | reclaimed space matches Docker for containers that ran; a never-started container has no writable layer yet and frees 0 where Docker frees 4,096 bytes (accepted difference) |
 | list filters | verified | e2e `filter-*` | |
-| run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs` | start errors use runc's wording as Docker does; guest `/mnt/mac` paths and the classic `q=1` aux line differ (CTRS-62) |
+| run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs`, `start-error-*`, `classic-build-api-quiet` | start errors use runc's wording as Docker does; a bind's source is named as the client gave it; classic `q=1` sends only the image ID |
 | `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
 | `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*`, `rootfs-adds-the-init-layer` | |
@@ -184,7 +184,7 @@ not establish native-client support.
 | Network driver options (bridge) | verified; refused | compat-semantics `bridge-*`, `bridge-host-ipv*`, `bridge-refused-host_ipv*`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | `gateway_mode_*` `routed`/`nat-unprotected` and non-empty `trusted_host_interfaces` are refused: nothing outside the VM can route to container addresses; in the VM a non-bridge `bridge.name` is refused at the network's first start, not at create; an existing bridge ctrs did not make is refused, not adopted; bridges appear with the network's first container; `host_ipv4`/`host_ipv6` get Docker's parse error and are otherwise refused: the VM masquerades every network to its one address |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
 | Network connect, disconnect, aliases, endpoint `ifname`/`sysctls` | verified | e2e `connect*`, `disconnect*`; compat-semantics `endpoint-*`, `sysctl-*` | a top-level `eth0` sysctl moves to the first endpoint as moby's `handleSysctlBC` does; interfaces numbered as the lowest free `ethN`; create-time endpoint `DriverOpts` kept; Docker's stray veth on a taken connect name is not copied |
-| Missing network at create and start; extra networks at start | verified | compat-semantics `network-missing-*`, `network-extra-*` | create succeeds and start fails with `failed to set up container networking: network X not found`; extra networks connect before the program runs and a failed attach fails the start; on a second start Docker words it `could not find a network matching network mode X…` |
+| Missing network at create and start; extra networks at start | verified | compat-semantics `network-missing-*`, `network-extra-*`, `failed-start-names-gone` | create succeeds and start fails with `failed to set up container networking: network X not found`; extra networks connect before the program runs and a failed attach fails the start; a failed start takes the container's names back from the network's DNS; with a missing main network and an extra one, Docker answers either wording depending on Go map order, and ctrs always gives the first |
 | Network prune | verified | compat-semantics `network-prune-*` | |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
 | Published UDP port, or a container's own published port, via the gateway | verified | e2e `port-gateway-self`, `port-gateway-udp`, `port-gateway-udp-other-network`, `port-gateway-udp-self`, `port-gateway-udp-not-loopback-binding` | UDP 53 at a container's own gateway stays the embedded DNS; bridge ports are in hairpin mode, so a container gets its own broadcasts back |

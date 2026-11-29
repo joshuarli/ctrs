@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 152
+Next: 158
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -163,15 +163,6 @@ Next: 152
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-137 · P3 · aarch64 musl clippy fails on deprecated libc::time_t in the ctrs crate
-
-- **Area:** build · lint
-- **Where:** daemon/time.rs, daemon/logfile/remote.rs, docker_client/{commands/tar,format,units}.rs
-- **Problem:** clippy -D warnings for the aarch64 musl target fails on 6 deprecated libc::time_t uses in the ctrs crate (D17, pre-existing at 28c2a4e); AGENTS.md says that target lints clean.
-- **Recommendation:** Replace the time_t uses with the types libc now recommends, then keep the aarch64 clippy run in lane proof.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-148 · P3 · manifest ignores /etc/docker/certs.d registry CA and client certificates
 
 - **Area:** client · registry
@@ -189,6 +180,15 @@ Next: 152
 - **Recommendation:** Add CONNECT proxy support to the shared HTTPS client, honoring NO_PROXY as Go does.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-157 · P3 · Default-driver rebuilds leak one blob each (rebuild-store-bounded)
+
+- **Area:** engine · images
+- **Where:** e2e rebuild-store-bounded; blob GC
+- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps.
+- **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
+- **Fix with:** root-cause
+- **Effort:** S
 
 ### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
 
@@ -250,15 +250,6 @@ Next: 152
 - **Where:** crates/ctrs/src/daemon/logfile.rs
 - **Problem:** The Mac clock stamps log lines at microsecond resolution; Docker shows nanoseconds.
 - **Recommendation:** Stamp in the guest with a nanosecond clock, or document the limit.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-62 · P4 · Start errors show guest paths; classic q=1 emits an extra aux line
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/engine.rs start errors; builder.rs
-- **Problem:** Error text shows guest paths (/mnt/mac) where Docker shows host paths; classic build with q=1 sends an extra aux message. D17 removed the run <id>: prefix.
-- **Recommendation:** Match Docker text and drop the aux line.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -352,24 +343,6 @@ Next: 152
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-107 · P4 · Log option validation differs; rotated files not gzipped; local LogPath set
-
-- **Area:** ctrs · logging
-- **Where:** crates/ctrs/src/daemon/logfile.rs
-- **Problem:** compress is not checked against max-size/max-file, local max-file=1 with compression is not refused, local max-size=0 or max-file=0 is refused where Docker accepts, errors come at create not start, rotated files are not gzipped, and inspect LogPath is set for local (D12).
-- **Recommendation:** Match Docker validation timing and rules; gzip rotated files.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-114 · P4 · State and commit details: FinishedAt cleared on restart, commit history text, Env order, prune reclaimed 0
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/
-- **Problem:** FinishedAt is cleared when a container starts again (Docker keeps it); commit history reads docker commit ID (Docker records the joined Cmd); Config.Env lists image variables first (Docker lists the container own first); container prune SpaceReclaimed is always 0 (D13).
-- **Recommendation:** Match each.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-115 · P4 · compat-semantics ulimit-inspect-none and image-in-use-mark depend on the invoking shell
 
 - **Area:** tests · compat
@@ -377,15 +350,6 @@ Next: 152
 - **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
 - **Recommendation:** Make the cases independent of the invoking shell environment.
 - **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-120 · P4 · container prune reports 0B; stats -a shows -- for stopped container names
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs
-- **Problem:** C7 E43 and E44 differ from Docker 29.
-- **Recommendation:** Report reclaimed space and names as Docker does.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-125 · P4 · D15 small gaps: cp out dir names, error body newline, s390x platform, history rows, empty import, network inspect fields, pull network wording
@@ -424,15 +388,6 @@ Next: 152
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-139 · P4 · Start edge wording: host-network net.* sysctl and second-start missing network
-
-- **Area:** engine · lifecycle
-- **Where:** create validation, start network setup
-- **Problem:** With --network host a net.* sysctl is refused at create; Docker creates it and fails the start in runc words, leaving created. On a second start of a container whose network is gone Docker says could not find a network matching network mode X (D17).
-- **Recommendation:** Defer the sysctl refusal to start; match the second-start wording.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
@@ -441,15 +396,6 @@ Next: 152
 - **Recommendation:** A guest relay from vsock to the container unix socket would restore the speed; it needs a wire change, so do it with the next protocol bump.
 - **Fix with:** make-it-fast
 - **Effort:** M
-
-### CTRS-141 · P4 · Failed start after DNS registration leaves the main network registration
-
-- **Area:** engine · networks
-- **Where:** start failure cleanup
-- **Problem:** A start that fails after the main network DNS entry was registered leaves it registered (pre-existing; found by D17).
-- **Recommendation:** Unregister on every start failure path; add a check that a failed start leaves no name resolving.
-- **Fix with:** root-cause
-- **Effort:** S
 
 ### CTRS-142 · P4 · Template len, printf verbs, %T and eq differ from Go on Docker typed values
 
@@ -512,5 +458,50 @@ Next: 152
 - **Problem:** Failed once in the integrated cell while the engine also hosted the devbox and registries; three reruns agreed (C10).
 - **Recommendation:** Root-cause the timing dependency before deciding between a harness fix and an engine fix.
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-152 · P4 · Lost network after a run: Docker names it by ID and keeps its ID
+
+- **Area:** engine · networks
+- **Where:** start network setup, inspect NetworkSettings
+- **Problem:** When a container that ran on a network loses that network, Docker names it by ID in the start error (network <ID> not found) and keeps the ID in inspect; ctrs names it and empties the fields (D18).
+- **Recommendation:** Keep the endpoint network ID and use it in the error as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-153 · P4 · Missing-kernel sysctl wording differs from runc init
+
+- **Area:** engine · lifecycle
+- **Where:** ctrs-init sysctl apply
+- **Problem:** For a sysctl the kernel lacks Docker reports runc init wording (open sysctl … unsafe procfs detected …); ctrs says write sysctl key … (D18).
+- **Recommendation:** Match runc wording for the missing-file case.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-154 · P4 · GET /events with until and no since returns nothing
+
+- **Area:** engine · events
+- **Where:** daemon events handler
+- **Problem:** Docker replays its buffered events for until without since; ctrs returns none (D18).
+- **Recommendation:** Replay the buffered events up to until.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-155 · P4 · Running-container stats lack os_type
+
+- **Area:** engine · stats
+- **Where:** daemon stats
+- **Problem:** Docker includes os_type: linux in running-container stats; ctrs omits it (D18).
+- **Recommendation:** Add the field.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-156 · P4 · Linux host: a removed --mount source fails inside the agent with 500
+
+- **Area:** engine · mounts
+- **Where:** start-time bind source check
+- **Problem:** On a Linux host a --mount source removed since create fails inside the agent (500, exit 128) instead of Docker 400; the start-time check is macOS-only (D18).
+- **Recommendation:** Run the source check on Linux hosts too.
+- **Fix with:** reference-parity
 - **Effort:** S
 
