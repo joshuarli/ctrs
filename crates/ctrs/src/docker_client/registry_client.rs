@@ -1069,7 +1069,7 @@ struct Authorizer {
 }
 
 impl Authorizer {
-    fn authorize(&mut self, http: &HttpClient, user_agent: &str, url: &Url, headers: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn authorize(&mut self, transport: &Transport, url: &Url, headers: &mut Vec<(String, String)>) -> Result<(), String> {
         let ping_path = match (url.path.find("/v2/"), url.path.find("/v1/")) {
             (Some(i), _) => url.path[..i + 4].to_owned(),
             (None, Some(i)) => format!("{}/v2/", &url.path[..i]),
@@ -1085,7 +1085,7 @@ impl Authorizer {
             }
             Handlers::Credentials { auth, scopes, cached } => {
                 for c in challenges.iter().filter(|c| c.scheme == "bearer") {
-                    let token = bearer_token(http, user_agent, auth, scopes, cached, c, url)?;
+                    let token = bearer_token(transport, auth, scopes, cached, c, url)?;
                     set_header(headers, "Authorization", format!("Bearer {token}"));
                 }
                 for _ in challenges.iter().filter(|c| c.scheme == "basic") {
@@ -1107,7 +1107,7 @@ fn basic_header(user: &str, password: &str) -> String {
 /// `tokenHandler.AuthorizeRequest`'s token: the cached one while it
 /// lasts, else a fresh one; a blob mount's `from` repository adds a pull
 /// scope and is never cached.
-fn bearer_token(http: &HttpClient, user_agent: &str, auth: &AuthConfig, scopes: &[String], cached: &mut Option<(String, SystemTime)>, challenge: &Challenge, url: &Url) -> Result<String, String> {
+fn bearer_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], cached: &mut Option<(String, SystemTime)>, challenge: &Challenge, url: &Url) -> Result<String, String> {
     let mut wanted = scopes.to_vec();
     let mut added = false;
     if let Some(from) = url.query_value("from").filter(|f| !f.is_empty()) {
@@ -1123,7 +1123,7 @@ fn bearer_token(http: &HttpClient, user_agent: &str, auth: &AuthConfig, scopes: 
     {
         return Ok(token.clone());
     }
-    let (token, expires) = fetch_token(http, user_agent, auth, &wanted, challenge)?;
+    let (token, expires) = fetch_token(transport, auth, &wanted, challenge)?;
     if !added {
         *cached = Some((token.clone(), expires));
     }
@@ -1131,7 +1131,7 @@ fn bearer_token(http: &HttpClient, user_agent: &str, auth: &AuthConfig, scopes: 
 }
 
 /// `tokenHandler.fetchToken`.
-fn fetch_token(http: &HttpClient, user_agent: &str, auth: &AuthConfig, scopes: &[String], challenge: &Challenge) -> Result<(String, SystemTime), String> {
+fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], challenge: &Challenge) -> Result<(String, SystemTime), String> {
     let Some(realm) = challenge.param("realm") else { return Err("no realm specified for token auth challenge".to_owned()) };
     let realm = Url::parse(realm).unwrap_or(Url { scheme: String::new(), authority: String::new(), path: realm.to_owned(), query: String::new() });
     let service = challenge.param("service").unwrap_or("").to_owned();
@@ -1149,11 +1149,11 @@ fn fetch_token(http: &HttpClient, user_agent: &str, auth: &AuthConfig, scopes: &
             headers.push(("Authorization".to_owned(), basic_header(&auth.username, &auth.password)));
         }
         let url = Url { query: encode_query(&pairs), ..realm };
-        (exchange(http, user_agent, None, Outgoing { method: "GET", url, headers, body: Vec::new() }, Some(CLIENT_TIMEOUT))?, false)
+        (exchange(transport, None, Outgoing { method: "GET", url, headers, body: Vec::new() }, Some(CLIENT_TIMEOUT))?, false)
     } else {
         let form = vec![("scope".to_owned(), scopes.join(" ")), ("service".to_owned(), service), ("client_id".to_owned(), "registry-client".to_owned()), ("grant_type".to_owned(), "refresh_token".to_owned()), ("refresh_token".to_owned(), auth.identity_token.clone())];
         let headers = vec![("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
-        (exchange(http, user_agent, None, Outgoing { method: "POST", url: realm, headers, body: encode_query(&form).into_bytes() }, Some(CLIENT_TIMEOUT))?, true)
+        (exchange(transport, None, Outgoing { method: "POST", url: realm, headers, body: encode_query(&form).into_bytes() }, Some(CLIENT_TIMEOUT))?, true)
     };
     if !(200..=399).contains(&response.status) {
         return Err(handle_error_response(response).to_string());
@@ -1237,6 +1237,84 @@ fn rfc3339(text: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::new(secs, nanos))
 }
 
+/// Docker's registry transport: the HTTP client for one certificate
+/// setting, the `User-Agent` and the proxy settings.
+#[derive(Debug)]
+struct Transport {
+    http: Rc<HttpClient>,
+    user_agent: String,
+    proxies: Rc<Proxies>,
+}
+
+/// `httpproxy.FromEnvironment`: the proxies Go's `ProxyFromEnvironment`
+/// would use, by the variable that names each.
+#[derive(Debug, Default)]
+pub struct Proxies {
+    http: Option<&'static str>,
+    https: Option<&'static str>,
+    no_proxy: Vec<String>,
+}
+
+impl Proxies {
+    fn from_env(env: &super::Environment) -> Proxies {
+        let first = |names: [&'static str; 2]| names.into_iter().find(|n| env.get(n).is_some());
+        let no_proxy = ["NO_PROXY", "no_proxy"].into_iter().find_map(|n| env.get(n)).unwrap_or("");
+        Proxies { http: first(["HTTP_PROXY", "http_proxy"]), https: first(["HTTPS_PROXY", "https_proxy"]), no_proxy: no_proxy.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect() }
+    }
+
+    /// The variable naming the proxy Go would send `url` through, if any:
+    /// none for `localhost`, a loopback address or a `NO_PROXY` match.
+    fn proxy_for(&self, url: &Url) -> Option<&'static str> {
+        let variable = match url.scheme.as_str() {
+            "https" => self.https?,
+            "http" => self.http?,
+            _ => return None,
+        };
+        let addr = url.canonical_host();
+        let (host, port) = match addr.rfind(':') {
+            Some(i) => (addr[..i].trim_start_matches('[').trim_end_matches(']'), &addr[i + 1..]),
+            None => (addr.as_str(), ""),
+        };
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        if host == "localhost" || ip.is_some_and(|ip| ip.is_loopback()) {
+            return None;
+        }
+        let exempt = self.no_proxy.iter().any(|entry| {
+            if entry == "*" {
+                return true;
+            }
+            let (entry_host, entry_port) = match entry.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h.trim_start_matches('[').trim_end_matches(']'), p),
+                _ => (entry.as_str(), ""),
+            };
+            if let Some((net, bits)) = entry.split_once('/') {
+                let (Ok(net), Ok(bits), Some(ip)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u32>(), ip) else { return false };
+                return in_network(ip, net, bits);
+            }
+            if let (Ok(entry_ip), Some(ip)) = (entry_host.parse::<std::net::IpAddr>(), ip) {
+                return entry_ip == ip && (entry_port.is_empty() || entry_port == port);
+            }
+            let domain = entry_host.strip_prefix('*').unwrap_or(entry_host);
+            let matched = if let Some(suffix) = domain.strip_prefix('.') { host.ends_with(&format!(".{suffix}")) } else { host == domain || host.ends_with(&format!(".{domain}")) };
+            matched && (entry_port.is_empty() || entry_port == port)
+        });
+        if exempt { None } else { Some(variable) }
+    }
+}
+
+fn in_network(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
+    let (ip, net, width) = match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => (u128::from(u32::from(a)), u128::from(u32::from(b)), 32),
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    if bits > width {
+        return false;
+    }
+    let mask = if bits == 0 { 0 } else { (u128::MAX << (width - bits)) & (u128::MAX >> (128 - width)) };
+    ip & mask == net & mask
+}
+
 /// A request as its caller makes it, before the transport's modifiers.
 struct Outgoing {
     method: &'static str,
@@ -1248,19 +1326,22 @@ struct Outgoing {
 /// One request through Docker's registry transport: the `User-Agent`, the
 /// authorizer when there is one, on each hop; Go's redirect rules.
 /// Returns the response and the URL of the request that got it.
-fn exchange(http: &HttpClient, user_agent: &str, mut authorizer: Option<&mut Authorizer>, request: Outgoing, timeout: Option<Duration>) -> Result<(HttpResponse, Url), String> {
+fn exchange(transport: &Transport, mut authorizer: Option<&mut Authorizer>, request: Outgoing, timeout: Option<Duration>) -> Result<(HttpResponse, Url), String> {
     let Outgoing { method: first_method, mut url, headers: mut base, mut body } = request;
     let mut method = first_method;
     let origin = url.canonical_host();
     let mut redirects = 0;
     loop {
         let mut hop = base.clone();
-        set_header(&mut hop, "User-Agent", user_agent.to_owned());
+        set_header(&mut hop, "User-Agent", transport.user_agent.clone());
         if let Some(a) = authorizer.as_deref_mut() {
-            a.authorize(http, user_agent, &url, &mut hop).map_err(|e| url_error(first_method, &url.text(), &e))?;
+            a.authorize(transport, &url, &mut hop).map_err(|e| url_error(first_method, &url.text(), &e))?;
+        }
+        if let Some(variable) = transport.proxies.proxy_for(&url) {
+            return Err(format!("ctrs client: {variable} names an HTTP proxy for {}, and ctrs client sends registry requests through no proxy; it does not fall back to Docker", url.text()));
         }
         let text = url.text();
-        let response = http.send(HttpRequest { method, url: &text, headers: &hop, body: &body }, timeout).map_err(|e| url_error(first_method, &text, &send_error_text(&e, &url)))?;
+        let response = transport.http.send(HttpRequest { method, url: &text, headers: &hop, body: &body }, timeout).map_err(|e| url_error(first_method, &text, &send_error_text(&e, &url)))?;
         let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
         let Some(location) = response.header("Location").filter(|_| redirect).map(str::to_owned) else { return Ok((response, url)) };
         let next = url.resolve(&location);
@@ -1318,8 +1399,7 @@ fn push_endpoint(domain: &str, insecure: bool) -> Endpoint {
 /// A repository on one endpoint, with its authorized transport.
 #[derive(Debug)]
 struct Repository {
-    http: Rc<HttpClient>,
-    user_agent: String,
+    transport: Transport,
     base: Url,
     name: String,
     authorizer: Authorizer,
@@ -1339,7 +1419,7 @@ impl Repository {
     }
 
     fn send(&mut self, method: &'static str, url: &Url, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<HttpResponse, RegistryError> {
-        exchange(&self.http, &self.user_agent, Some(&mut self.authorizer), Outgoing { method, url: url.clone(), headers, body }, None).map(|(r, _)| r).map_err(RegistryError::Other)
+        exchange(&self.transport, Some(&mut self.authorizer), Outgoing { method, url: url.clone(), headers, body }, None).map(|(r, _)| r).map_err(RegistryError::Other)
     }
 
     /// `manifests.Get` by tag or digest.
@@ -1431,13 +1511,14 @@ pub enum Mounted {
 pub struct RegistryClient {
     insecure: bool,
     user_agent: String,
+    proxies: Rc<Proxies>,
     verified: Option<Rc<HttpClient>>,
     unverified: Option<Rc<HttpClient>>,
 }
 
 impl RegistryClient {
-    pub fn new(insecure: bool, user_agent: String) -> RegistryClient {
-        RegistryClient { insecure, user_agent, verified: None, unverified: None }
+    pub fn new(insecure: bool, user_agent: String, env: &super::Environment) -> RegistryClient {
+        RegistryClient { insecure, user_agent, proxies: Rc::new(Proxies::from_env(env)), verified: None, unverified: None }
     }
 
     fn http(&mut self, skip_verify: bool) -> Result<Rc<HttpClient>, String> {
@@ -1455,10 +1536,10 @@ impl RegistryClient {
     /// registry's challenges, and the authorizer they choose.
     fn transport(&mut self, cli: &mut Cli, endpoint: &Endpoint, domain: &str, repo: &str, actions: &[&str]) -> Result<Repository, String> {
         let auth = auth::get(cli, domain).unwrap_or_default();
-        let http = self.http(endpoint.skip_verify)?;
+        let transport = Transport { http: self.http(endpoint.skip_verify)?, user_agent: self.user_agent.clone(), proxies: self.proxies.clone() };
         let base = Url::parse(&endpoint.base()).expect("an endpoint is an absolute URL");
         let ping = Url { path: "/v2/".to_owned(), ..base.clone() };
-        let pinged = exchange(&http, &self.user_agent, None, Outgoing { method: "GET", url: ping, headers: Vec::new(), body: Vec::new() }, Some(CLIENT_TIMEOUT));
+        let pinged = exchange(&transport, None, Outgoing { method: "GET", url: ping, headers: Vec::new(), body: Vec::new() }, Some(CLIENT_TIMEOUT));
         let (response, at) = pinged.map_err(|e| format!("failed to configure transport: error pinging v2 registry: {e}"))?;
         let challenges = response_challenges(&response);
         drop(response);
@@ -1469,7 +1550,7 @@ impl RegistryClient {
         } else {
             Handlers::RegistryToken(auth.registry_token)
         };
-        Ok(Repository { http, user_agent: self.user_agent.clone(), base, name: repo.to_owned(), authorizer: Authorizer { challenges: vec![(key, challenges)], handlers } })
+        Ok(Repository { transport, base, name: repo.to_owned(), authorizer: Authorizer { challenges: vec![(key, challenges)], handlers } })
     }
 
     /// `getRepositoryForReference`: a plain HTTP answer to an endpoint
@@ -1647,6 +1728,22 @@ mod tests {
         assert!(!bare.continues(), "a bare errcode.ErrorCode does not continue, as in Docker");
         let two = RegistryError::Errors(decode_errors(br#"{"errors":[{"code":"FOO","message":"x"},{"code":"DENIED"}]}"#).unwrap());
         assert_eq!(two.to_string(), "errors:\nunknown: x\ndenied\n");
+    }
+
+    #[test]
+    fn proxies_apply_as_gos_proxy_from_environment_does() {
+        let env = |pairs: &[(&str, &str)]| Proxies::from_env(&super::super::Environment::from_pairs(pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))));
+        let url = |u: &str| Url::parse(u).unwrap();
+        let p = env(&[("HTTPS_PROXY", "http://proxy:3128"), ("NO_PROXY", "internal.example,10.0.0.0/8,.corp")]);
+        assert_eq!(p.proxy_for(&url("https://registry.example/v2/")), Some("HTTPS_PROXY"));
+        assert_eq!(p.proxy_for(&url("http://registry.example/v2/")), None, "HTTP_PROXY is not set");
+        assert_eq!(p.proxy_for(&url("https://localhost:5000/v2/")), None);
+        assert_eq!(p.proxy_for(&url("https://127.0.0.1:5000/v2/")), None);
+        assert_eq!(p.proxy_for(&url("https://a.internal.example/v2/")), None);
+        assert_eq!(p.proxy_for(&url("https://10.1.2.3:5000/v2/")), None);
+        assert_eq!(p.proxy_for(&url("https://r.corp/v2/")), None);
+        assert_eq!(env(&[("https_proxy", "http://p"), ("no_proxy", "*")]).proxy_for(&url("https://r.example/")), None);
+        assert_eq!(env(&[("https_proxy", "http://p")]).proxy_for(&url("https://r.example/")), Some("https_proxy"));
     }
 
     #[test]

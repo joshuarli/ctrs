@@ -472,8 +472,8 @@ fn oci_platform(p: &PlatformSpec) -> Platform {
     Platform { architecture: p.architecture.clone(), os: p.os.clone(), os_version: p.os_version.clone(), os_features: p.os_features.clone(), variant: p.variant.clone() }
 }
 
-fn registry(insecure: bool) -> RegistryClient {
-    RegistryClient::new(insecure, api::user_agent())
+fn registry(cli: &Cli, insecure: bool) -> RegistryClient {
+    RegistryClient::new(insecure, api::user_agent(), &cli.env)
 }
 
 /// `getManifest`: the list's local copy when it has the registry's bytes,
@@ -541,7 +541,7 @@ fn inspect(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     if let Ok(local) = store.get_list(&named) {
         return print_manifest_list(cli, &named, &local, verbose);
     }
-    let mut client = registry(parsed.bool("insecure"));
+    let mut client = registry(cli, parsed.bool("insecure"));
     if let Ok(image) = client.get_manifest(cli, &named) {
         return print_manifest(cli, &image, verbose);
     }
@@ -560,7 +560,7 @@ fn create(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         Ok(_) if !parsed.bool("amend") => return Err(Failure::general("refusing to amend an existing manifest list with no --amend flag")),
         Ok(_) => {}
     }
-    let mut client = registry(parsed.bool("insecure"));
+    let mut client = registry(cli, parsed.bool("insecure"));
     for reference in &parsed.args[1..] {
         let named = normalize(reference).map_err(Failure::general)?;
         let image = manifest_for_list(cli, &store, &mut client, &target, &named)?;
@@ -733,7 +733,7 @@ fn push(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         return Err(Failure::general(format!("{} not found", target.full())));
     }
     let (list, blobs, mounts) = push_request(&manifests, &target).map_err(Failure::general)?;
-    let mut client = registry(parsed.bool("insecure"));
+    let mut client = registry(cli, parsed.bool("insecure"));
     for blob in &blobs {
         match client.mount_blob(cli, &blob.from, &blob.digest, &target).map_err(Failure::general)? {
             Mounted::Mounted => {}
