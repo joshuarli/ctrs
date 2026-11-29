@@ -34,6 +34,9 @@ I=alpine:3.23
 PY=python:3.13-alpine
 SECCOMP_DEFAULT_URL=https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
 ENGINE=$($D version --format '{{.Server.Platform.Name}}') || exit 1
+PULL_HOST=${CTRS_TEST_MIRROR:-}
+PULL_HOST=${PULL_HOST%:*}
+PULL_HOST=${PULL_HOST:-docker.io}
 NCPU=$($D info --format '{{.NCPU}}') || exit 1
 CLI=$($D version --format '{{.Client.Version}}') || exit 1
 # The expectations are the Docker CLI 29's: an older one sends "Ulimits": []
@@ -158,13 +161,21 @@ said() { said_at 1.47 "$@"; }
 
 # The same at API version V: said_at V METHOD PATH [JSON].
 said_at() {
+  said_file=$(mktemp "$TMPDIR/cs-said.XXXXXXXX") || return 1
   if [ -n "${4:-}" ]; then
-    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$2" -H 'Content-Type: application/json' -d "$4" "http://engine/v$1$3")
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$said_file" -w '%{http_code}' -X "$2" -H 'Content-Type: application/json' -d "$4" "http://engine/v$1$3")
   else
-    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$2" "http://engine/v$1$3")
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$said_file" -w '%{http_code}' -X "$2" "http://engine/v$1$3")
   fi
-  printf '%s %s' "$said_code" "$(tr -d '\n' <"$TMPDIR/cs-said")"
-  rm -f "$TMPDIR/cs-said"
+  said_status=$?
+  if [ "$said_status" = 0 ]; then
+    said_body=$(tr -d '\n' <"$said_file") || said_status=$?
+    if [ "$said_status" = 0 ]; then
+      printf '%s %s' "$said_code" "$said_body"
+    fi
+  fi
+  rm -f "$said_file"
+  return "$said_status"
 }
 
 # A response's status line and the named headers, sorted: heard V PATH HEADER...
@@ -231,8 +242,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+setup_pull() {
+  setup_image=$1
+  shift
+  if [ -n "${CTRS_TEST_MIRROR:-}" ]; then
+    case $setup_image in
+      public.ecr.aws/docker/library/*) setup_name=library/${setup_image#public.ecr.aws/docker/library/} ;;
+      */*) setup_name=$setup_image ;;
+      *) setup_name=library/$setup_image ;;
+    esac
+    setup_ref=$CTRS_TEST_MIRROR/$setup_name
+    $D pull -q "$@" "$setup_ref" >/dev/null || return 1
+    $D tag "$setup_ref" "$setup_image" || return 1
+    $D rmi "$setup_ref" >/dev/null || return 1
+  else
+    $D pull -q "$@" "$setup_image" >/dev/null || return 1
+  fi
+}
+
 for image in "$I" "$PY"; do
-  $D image inspect "$image" >/dev/null 2>&1 || $D pull -q "$image" >/dev/null || exit 1
+  if [ -n "${CTRS_TEST_MIRROR:-}" ]; then
+    setup_pull "$image" || exit 1
+  else
+    $D image inspect "$image" >/dev/null 2>&1 || setup_pull "$image" || exit 1
+  fi
 done
 
 if want resources; then
@@ -972,8 +1005,9 @@ if want images; then
   # not the host's.
   if [ "$($D version --format '{{.Server.Arch}}')" = arm64 ]; then
     amd=public.ecr.aws/docker/library/busybox:1.37
+    [ -z "${CTRS_TEST_MIRROR:-}" ] || amd=amd64/busybox:1.37
     $D rmi -f compat-plat:amd "$amd" >/dev/null 2>&1
-    $D pull -q --platform linux/amd64 "$amd" >/dev/null
+    setup_pull "$amd" --platform linux/amd64 || exit 1
     $D tag "$amd" compat-plat:amd
     created_warnings() {
       created=$(api POST /containers/create "{\"Image\":\"$1\"}") || return 1
@@ -1895,7 +1929,7 @@ if want sizes; then
   # show which containers use them (the CLI's in-use mark), and Containers
   # is -1 before API 1.51.
   # A pull fetches the host platform's attestation with it.
-  $D pull -q "public.ecr.aws/docker/library/$I" >/dev/null
+  setup_pull "public.ecr.aws/docker/library/$I" || exit 1
   named cs-size
   $D run -d --name cs-size "$I" sleep 300 >/dev/null
   sizes=$(python3 "$H/image_sizes.py" "$SOCK" "$I" "$($D inspect -f '{{.Id}}' cs-size)")
@@ -1907,7 +1941,7 @@ if want sizes; then
   # counts its layers unpacked. No other check runs this one.
   fresh=public.ecr.aws/docker/library/hello-world:latest
   $D rmi -f "$fresh" >/dev/null 2>&1
-  $D pull -q "$fresh" >/dev/null
+  setup_pull "$fresh" || exit 1
   unpacked_now() {
     unpacked_rows=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$fresh%22%5D%7D") || return 1
     case $unpacked_rows in
@@ -2558,6 +2592,8 @@ if want transfer; then
   reg=$(mktemp -d "$TMPDIR/compat-reg.XXXXXX") || exit 1
   port=$(awk 'BEGIN { srand(); print 20000 + int(rand() * 20000) }')
   R=localhost:$port/cs
+  setup_pull public.ecr.aws/docker/library/httpd:2.4-alpine || exit 1
+  setup_pull public.ecr.aws/docker/library/registry:2 || exit 1
   $D run --rm public.ecr.aws/docker/library/httpd:2.4-alpine htpasswd -Bbn cs cspass >"$reg/htpasswd"
   named cs-reg
   $D run -d --name cs-reg -p "127.0.0.1:$port:5000" -v "$reg:/auth:ro" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=cs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd public.ecr.aws/docker/library/registry:2 >/dev/null
@@ -3063,7 +3099,7 @@ if want api; then
   # pull the same image from a mirror.
   manifest_identity() {
     manifest_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$1$ALPINE&manifests=1&identity=1") || return 1
-    printf '%s' "$manifest_identity_body" | python3 "$H/pull_identity.py" docker.io/library/alpine
+    printf '%s' "$manifest_identity_body" | python3 "$H/pull_identity.py" "$PULL_HOST/library/alpine"
   }
   eq api-images-manifest-identity-1.54 '[true]' manifest_identity 1.54
   eq api-images-manifest-identity-1.53 '[null]' manifest_identity 1.53
@@ -3086,7 +3122,7 @@ if want api; then
   eq api-image-manifests-ignored-1.47 no got 1.47 "$IMG?manifests=1" has Manifests
   inspected_identity() {
     inspected_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v1.53$IMG") || return 1
-    printf '%s' "$inspected_identity_body" | python3 "$H/pull_identity.py" docker.io/library/alpine
+    printf '%s' "$inspected_identity_body" | python3 "$H/pull_identity.py" "$PULL_HOST/library/alpine"
   }
   eq api-image-identity-1.53 '[true]' inspected_identity
   eq api-image-no-identity-1.52 no got 1.52 "$IMG" has Identity

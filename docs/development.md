@@ -167,6 +167,24 @@ docker run --rm --cap-add SYS_NICE alpine numactl --hardware   # after apk add n
 container. `tests/sched-fifo-progress.sh` checks `SCHED_FIFO` progress.
 Both scripts' headers show how to run them.
 
+### Cache compatibility-test setup pulls
+
+Run `tests/lib/pull-mirror.sh start` against a private engine to start a
+Docker Hub pull-through cache. Set `CTRS_TEST_MIRROR_PORT` to a free host
+port and `CTRS_TEST_MIRROR_CACHE` to an absolute directory under `.work/`.
+The engine needs `public.ecr.aws/docker/library/registry:2` locally first.
+Set `CTRS_TEST_MIRROR=localhost:PORT` when running
+`tests/compat-semantics.sh`. Its setup pulls use the mirror and keep the
+image names the checks use. Keep the cache directory between runs. Run
+`tests/lib/pull-mirror.sh stop` against the same engine afterward.
+Check that `python3 --version` resolves to Python 3.10 or newer before
+running the suite. The compatibility helpers use modern type annotations.
+
+For a Docker reference inside a devbox, relay the mirror port to its
+loopback address so the same reference reaches the mirror from both engines.
+The architecture pull, network probes and public seccomp profile still use
+their public endpoints.
+
 ## Running beside OrbStack
 
 ctrs and OrbStack can run at the same time on one Mac. Each has its own VM,
