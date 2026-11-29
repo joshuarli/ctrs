@@ -133,6 +133,17 @@ api_archive() {
   curl -sS --unix-socket "$SOCK" -X PUT -H 'Content-Type: application/x-tar' --data-binary "@$2" -w '%{http_code}' "http://engine/v1.47/containers/$1/archive?$3"
 }
 
+# The status of a request and its body, newlines dropped: said METHOD PATH [JSON].
+said() {
+  if [ -n "${3:-}" ]; then
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$1" -H 'Content-Type: application/json' -d "$3" "http://engine/v1.47$2")
+  else
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$1" "http://engine/v1.47$2")
+  fi
+  printf '%s %s' "$said_code" "$(tr -d '\n' <"$TMPDIR/cs-said")"
+  rm -f "$TMPDIR/cs-said"
+}
+
 start_said() {
   start_said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-start-said" -w '%{http_code}' -X POST "http://engine/v1.47/containers/$1/start")
   printf '%s %s' "$start_said_code" "$(tr -d '\n' <"$TMPDIR/cs-start-said")"
@@ -843,6 +854,36 @@ if want images; then
   $D image prune -a -f --filter label=compat.mark=1 >/dev/null
   eq image-prune-label "compat-img:plain " kept
   $D rmi compat-img:plain >/dev/null 2>&1
+
+  section "image names in requests"
+  # A path's escapes are decoded as Go's router decodes them, and a name
+  # that is no reference is refused in distribution/reference's words
+  # before anything is looked up.
+  image_id=$($D image inspect -f '{{.Id}}' "$I")
+  inspected_id() { curl -sS --unix-socket "$SOCK" -w ' %{http_code}' "http://engine/v1.47/images/$1/json" | tr -d '\n' | sed -n 's/^{.*"Id":"\([^"]*\)".* \([0-9]*\)$/\2 \1/p'; }
+  lowercase='{"message":"invalid reference format: repository name (library/Alpine) must be lowercase"}'
+  eq image-path-escaped "200 $image_id" inspected_id alpine%3A3.23
+  eq image-path-escaped-slash "200 $image_id" inspected_id docker.io%2Flibrary%2Falpine%3A3.23
+  eq image-path-bad-escape "400 Bad Request" curl -sS --unix-socket "$SOCK" "http://engine/v1.47/images/al%2xpine/json"
+  eq image-name-uppercase "400 $lowercase" said GET /images/Alpine/json
+  eq image-name-invalid '400 {"message":"invalid reference format"}' said GET /images/bad%21name/json
+  eq image-name-digest-length '400 {"message":"invalid checksum digest length"}' said GET "/images/alpine@sha256:$(printf 'a%.0s' $(seq 40))/json"
+  eq image-rm-name-invalid "400 $lowercase" said DELETE /images/Alpine
+  eq image-history-name-invalid "400 $lowercase" said GET /images/Alpine/history
+  eq image-save-name-invalid "400 $lowercase" said GET "/images/get?names=$I&names=Alpine"
+  eq image-create-name-invalid '400 {"message":"invalid reference format"}' said POST /containers/create '{"Image":"bad!name"}'
+  eq image-tag-created "201 " said POST "/images/$I/tag?repo=compat-tagged&tag=v1"
+  eq image-tag-replaces-repo-tag "201 compat-tagged:v2" sh -c "curl -sS --unix-socket '$SOCK' -o /dev/null -w '%{http_code} ' -X POST 'http://engine/v1.47/images/$I/tag?repo=compat-tagged:v1&tag=v2' && $D image inspect compat-tagged:v2 >/dev/null && echo compat-tagged:v2"
+  eq image-tag-without-repo "200 " said POST "/images/$I/tag"
+  eq image-tag-invalid-tag '400 {"message":"invalid tag format"}' said POST "/images/$I/tag?repo=compat-tagged&tag=b%21"
+  eq image-tag-digest-repo '400 {"message":"cannot import digest reference"}' said POST "/images/$I/tag?repo=compat-tagged@sha256:$(printf 'a%.0s' $(seq 64))"
+  eq image-tag-ambiguous '400 {"message":"refusing to create an ambiguous tag using digest algorithm as name"}' said POST "/images/$I/tag?repo=sha256&tag=x"
+  eq image-tag-target-first "400 $(printf '%s' "$lowercase" | sed 's/Alpine/Bad/')" said POST "/images/compat-absent/tag?repo=Bad"
+  eq image-tag-source-invalid "404 $lowercase" said POST "/images/Alpine/tag?repo=compat-tagged"
+  eq image-pull-invalid-tag '400 {"message":"invalid tag format"}' said POST "/images/create?fromImage=$I&tag=b%21"
+  eq image-pull-name-invalid "400 $lowercase" said POST "/images/create?fromImage=Alpine"
+  eq image-push-invalid-tag '400 {"message":"invalid tag format"}' said POST "/images/$I/push?tag=b%21"
+  $D rmi compat-tagged:v1 compat-tagged:v2 >/dev/null 2>&1
 fi
 
 if want limits; then

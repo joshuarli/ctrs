@@ -373,7 +373,12 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
         let framing = parse_framing(&headers)?;
         PERSISTENCE.set(Persistence::of(&version, &headers));
         let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
-        let (api_version, path) = split_version(raw_path);
+        let Some(decoded) = decode_path(raw_path) else {
+            w.write_all(MALFORMED_TARGET)?;
+            w.flush()?;
+            return Ok(None);
+        };
+        let (api_version, path) = split_version(&decoded);
         let query: Vec<(String, String)> = raw_query
             .split('&')
             .filter(|kv| !kv.is_empty())
@@ -489,6 +494,30 @@ fn newer_than(v: &str, max: &str) -> bool {
             },
         }
     }
+}
+
+/// Go's net/http answer to a request target it cannot parse, after which
+/// it closes the connection.
+const MALFORMED_TARGET: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
+
+/// A request path with its escapes decoded, as Go's `URL.Path` has it,
+/// which Docker's router matches: `+` stays itself, and a `%` without two
+/// hex digits makes the target malformed.
+fn decode_path(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(hex(*b.get(i + 1)?)? << 4 | hex(*b.get(i + 2)?)?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -895,6 +924,24 @@ mod version_tests {
         let mut answered = String::new();
         client.read_to_string(&mut answered).unwrap();
         (got, answered)
+    }
+
+    #[test]
+    fn paths_are_decoded_as_docker_routes_them() {
+        let (got, _) = exchange(b"GET /v1.47/images/docker.io%2Flibrary%2Falpine%3A3.23/json?x=a+b HTTP/1.1\r\n\r\n", false);
+        let req = got.unwrap().expect("a request");
+        assert_eq!((req.api_version.as_deref(), req.path.as_str(), req.query("x")), (Some("1.47"), "/images/docker.io/library/alpine:3.23/json", Some("a b")));
+        let (got, _) = exchange(b"GET /images/a+b/json HTTP/1.1\r\n\r\n", false);
+        assert_eq!(got.unwrap().expect("a request").path, "/images/a+b/json");
+    }
+
+    #[test]
+    fn a_path_with_a_bad_escape_gets_gos_400_and_the_connection_ends() {
+        for target in ["/images/al%2xpine/json", "/images/alpine%/json", "/images/alpine%4"] {
+            let (got, answered) = exchange(format!("GET {target} HTTP/1.1\r\n\r\nGET /_ping HTTP/1.1\r\n\r\n").as_bytes(), false);
+            assert!(got.unwrap().is_none(), "{target}");
+            assert_eq!(answered, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request", "{target}");
+        }
     }
 
     const TOO_NEW: &str = "{\"message\":\"client version 1.99 is too new. Maximum supported API version is 1.47\"}";

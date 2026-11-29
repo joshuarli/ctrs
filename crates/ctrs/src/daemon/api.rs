@@ -243,7 +243,11 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             }
         } else if let Some(name) = rest.strip_suffix("/tag") {
             if m == "POST" {
-                return reply(w, image_tag(req, engine, name).map(|()| Value::Null), 201);
+                match image_tag(req, engine, name) {
+                    Ok(tagged) => http::head_only(w, if tagged.is_some() { 201 } else { 200 }, "")?,
+                    Err(e) => error(w, e)?,
+                }
+                return Ok(Next::KeepAlive);
             }
         } else if m == "DELETE" {
             return reply(w, image_remove(req, engine, rest), 200);
@@ -582,6 +586,48 @@ pub(super) fn no_such_image(name: &str) -> Error {
     Error::NotFound(format!("No such image: {}", familiar(name)))
 }
 
+/// The image `name` names, looked up as moby's image service looks it up:
+/// a name that is no reference is a 400 in distribution/reference's words,
+/// and one that names nothing here is [`no_such_image`].
+pub(super) fn find_image(engine: &Engine, name: &str) -> Result<ctrs_image::Image, Error> {
+    Reference::check_any(name).map_err(|e| Error::BadRequest(e.to_string()))?;
+    engine.image(name)?.ok_or_else(|| no_such_image(name))
+}
+
+/// What a pull of `from` with `tag` fetches, as moby's image create
+/// handler names it: `tag` is a digest if it parses as one, else a tag,
+/// and replaces whatever `from` names.
+fn pull_reference(from: &str, tag: &str) -> Result<Reference, Error> {
+    let named = parse_reference(from)?;
+    if tag.is_empty() {
+        return Ok(named);
+    }
+    if !ctrs_image::reference::is_digest(tag) && !ctrs_image::reference::is_tag(tag) {
+        return Err(Error::BadRequest("invalid tag format".into()));
+    }
+    Ok(Reference { reference: tag.to_owned(), ..named })
+}
+
+/// `repo` parsed as a client gave it, the 400 a name that does not parse is.
+fn parse_reference(repo: &str) -> Result<Reference, Error> {
+    Reference::parse(repo).map_err(|e| Error::BadRequest(e.to_string()))
+}
+
+/// The name `repo` and `tag` give, as moby's `RepoTagReference` makes it
+/// for a named `repo`: `tag` replaces a tag `repo` has, a digest is
+/// refused, and the tag defaults to `latest`.
+pub(super) fn repo_tag_reference(repo: &str, tag: &str) -> Result<Reference, Error> {
+    let named = parse_reference(repo)?;
+    if named.is_digest() {
+        return Err(Error::BadRequest("cannot import digest reference".into()));
+    }
+    if !tag.is_empty() && !ctrs_image::reference::is_tag(tag) {
+        return Err(Error::BadRequest("invalid tag format".into()));
+    }
+    let reference = if tag.is_empty() { named.reference } else { tag.to_owned() };
+    Ok(Reference { reference, ..named })
+}
+
 /// A reference as Docker's errors name it: without `docker.io/library/`,
 /// with the default tag (`alpine:latest`), a tag beside a digest kept, and
 /// a bare 64-hex ID as a digest. A name that does not parse stays as it is.
@@ -622,7 +668,7 @@ pub(super) fn image_labels(engine: &Engine, image: &ctrs_image::Image) -> Value 
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let i = engine.image(name)?.ok_or_else(|| no_such_image(name))?;
+    let i = find_image(engine, name)?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let rootfs = image_rootfs(&cfg, i.layers.len())?;
     let c = &cfg["config"];
@@ -683,7 +729,7 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
 /// commits a container from its image.
 fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
     let force = req.flag("force");
-    let i = engine.image(name)?.ok_or_else(|| no_such_image(name))?;
+    let i = find_image(engine, name)?;
     // With another tag on the same image, removing this one only untags it.
     let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
     let held = engine.store.blobs_of(&i);
@@ -718,19 +764,27 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     Ok(Value::Array(out))
 }
 
-/// `docker tag SOURCE TARGET`: another name for the same image.
-fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<(), Error> {
-    let i = engine.image(source)?.ok_or_else(|| no_such_image(source))?;
+/// `docker tag SOURCE TARGET`: another name for the same image, which it
+/// returns. As moby does, the target is checked before the source, a
+/// source that does not resolve is a 404 whatever the reason, and a
+/// request without a target tags nothing.
+fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<String>, Error> {
     let repo = req.query("repo").unwrap_or_default();
     if repo.is_empty() {
-        return Err(Error::BadRequest("repository name must have at least one component".into()));
+        return Ok(None);
     }
-    let tag = req.query("tag").filter(|t| !t.is_empty()).unwrap_or("latest");
-    let full = format!("{repo}:{tag}");
-    let name = Reference::parse(&full).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?;
+    let target = repo_tag_reference(repo, req.query("tag").unwrap_or_default())?;
+    if target.registry == "docker.io" && target.repository == "library/sha256" {
+        return Err(Error::BadRequest("refusing to create an ambiguous tag using digest algorithm as name".into()));
+    }
+    let i = find_image(engine, source).map_err(|e| match e {
+        Error::BadRequest(m) => Error::NotFound(m),
+        e => e,
+    })?;
+    let name = target.short();
     engine.store.put_image(i.tagged(name.clone()))?;
     engine.emit_image("tag", &i.config_digest, &name);
-    Ok(())
+    Ok(Some(name))
 }
 
 /// `docker load`: an image archive, streamed into the store.
@@ -766,18 +820,7 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
             Some(u) => Box::new(Client::new().fetch_url(u).map_err(fetch_url_error)?),
         };
         let repo = req.query("repo").unwrap_or_default();
-        let named = if repo.is_empty() {
-            None
-        } else {
-            // The CLI folds `name:tag` into `repo`; a separate `tag`
-            // only joins a bare repository name.
-            let tag = req.query("tag").filter(|t| !t.is_empty());
-            let full = match tag {
-                Some(t) if !repo.contains(':') => format!("{repo}:{t}"),
-                _ => repo.to_owned(),
-            };
-            Some(Reference::parse(&full).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?)
-        };
+        let named = if repo.is_empty() { None } else { Some(repo_tag_reference(repo, req.query("tag").unwrap_or_default())?) };
         let now = time::rfc3339(std::time::SystemTime::now());
         let message = req.query("message").filter(|m| !m.is_empty()).map_or_else(|| format!("Imported from {src}"), str::to_owned);
         let config = |digest: &str| -> Result<(Value, Vec<u8>), Error> {
@@ -920,10 +963,9 @@ fn import_platform(p: &str) -> Result<(String, Option<String>), Error> {
 fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
     let mut images = Vec::new();
     for n in names {
-        match engine.image(n) {
-            Ok(Some(i)) => images.push(i),
-            Ok(None) => return reply(w, Err(no_such_image(n)), 200),
-            Err(e) => return reply(w, Err(Error::Io(e)), 200),
+        match find_image(engine, n) {
+            Ok(i) => images.push(i),
+            Err(e) => return reply(w, Err(e), 200),
         }
     }
     http::begin_stream(w, 200, "application/x-tar")?;
@@ -1076,11 +1118,12 @@ fn auth(req: &Request) -> Result<Value, Error> {
 /// tag of the repository here, in name order (`docker push -a`).
 fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::Result<Next> {
     let tag = req.query("tag").unwrap_or_default();
-    let full = if tag.is_empty() { name.to_owned() } else { format!("{name}:{tag}") };
-    let repository = match Reference::parse(&full) {
+    let named = if tag.is_empty() { parse_reference(name) } else { repo_tag_reference(name, tag) };
+    let repository = match named {
         Ok(r) => r,
-        Err(e) => return reply(w, Err(Error::BadRequest(e.to_string())), 200),
+        Err(e) => return reply(w, Err(e), 200),
     };
+    let full = repository.short();
     let images = match engine.store.images() {
         Ok(i) => i,
         Err(e) => return reply(w, Err(Error::Io(e)), 200),
@@ -1178,17 +1221,13 @@ fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &
 /// pulls every tag the registry lists, as `docker pull --all-tags` asks.
 fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
     let from = req.query("fromImage").unwrap_or_default();
+    let from = from.strip_suffix(':').unwrap_or(from);
     let tag = req.query("tag").unwrap_or_default();
     let all_tags = tag.is_empty() && ctrs_image::reference::is_repository(from);
-    let name = match tag {
-        "" => from.to_owned(),
-        t if t.starts_with("sha256:") => format!("{from}@{t}"),
-        t => format!("{from}:{t}"),
-    };
-    let reference = match Reference::parse(&name) {
+    let reference = match pull_reference(from, tag) {
         Ok(r) => r,
         Err(e) => {
-            http::error(w, 400, &e.to_string())?;
+            error(w, e)?;
             return Ok(Next::KeepAlive);
         }
     };
@@ -2310,7 +2349,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         parse_signal(s).map_err(Error::BadRequest)?;
     }
 
-    let mut image = engine.image(image_name)?.ok_or_else(|| no_such_image(image_name))?;
+    let mut image = find_image(engine, image_name)?;
     // The CLI pulls the image for its platform when told there is none here.
     if let Some(raw) = req.query("platform").filter(|p| !p.is_empty()) {
         let p = Platform::parse(raw).ok_or_else(|| Error::BadRequest(format!("invalid platform {raw:?}: want os/arch (e.g. linux/arm64, linux/amd64)")))?;

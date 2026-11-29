@@ -245,6 +245,8 @@ const EMPTY_TAR_DIGEST: &str = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea
 
 /// `docker commit`: the container's writable layer on top of its image.
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    let repo = req.query("repo").unwrap_or_default();
+    let target = if repo.is_empty() { None } else { Some(super::api::repo_tag_reference(repo, req.query("tag").unwrap_or_default())?.short()) };
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running))?;
     let gone = || Error::NotFound(format!("the image of container {} is gone", &id[..12]));
@@ -328,13 +330,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if !unchanged {
         layers.push(ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() });
     }
-    let repo = req.query("repo").unwrap_or_default();
-    let name = if repo.is_empty() {
-        config_digest.clone()
-    } else {
-        let tag = req.query("tag").filter(|t| !t.is_empty()).unwrap_or("latest");
-        ctrs_image::Reference::parse(&format!("{repo}:{tag}")).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?
-    };
+    let name = target.unwrap_or_else(|| config_digest.clone());
     let image = ctrs_image::archive::from_config(name, &config_digest, &cfg, layers).map_err(Error::Io)?;
     engine.store.put_image(image)?;
     engine.emit_container("commit", &id, &[]);
@@ -526,7 +522,7 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
 /// `docker history`: the config's history, newest first, with what each
 /// layer-making step's layer takes unpacked.
 fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let i = engine.image(name)?.ok_or_else(|| super::api::no_such_image(name))?;
+    let i = super::api::find_image(engine, name)?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let sizes = engine.layer_sizes(&i)?;
     let mut layers = sizes.iter();

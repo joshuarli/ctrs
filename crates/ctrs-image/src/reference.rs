@@ -5,6 +5,10 @@ use std::fmt;
 /// Docker Hub's name for itself in references, and the host its API lives on.
 const DOCKER_HUB: &str = "docker.io";
 const DOCKER_HUB_API: &str = "registry-1.docker.io";
+/// The name Docker Hub had in references before `docker.io`.
+const LEGACY_DOCKER_HUB: &str = "index.docker.io";
+/// The longest repository path distribution/reference accepts.
+const MAX_PATH: usize = 255;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Reference {
@@ -16,65 +20,64 @@ pub struct Reference {
     pub reference: String,
 }
 
+/// Why a reference does not parse, in distribution/reference's words, which
+/// the engine answers with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError(pub String);
+pub struct ParseError(String);
+
+impl ParseError {
+    fn invalid() -> ParseError {
+        ParseError("invalid reference format".to_owned())
+    }
+}
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid image reference: {}", self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for ParseError {}
 
 impl Reference {
+    /// Parses `input` as distribution/reference's `ParseNormalizedNamed`
+    /// does, Docker Hub and its `library/` filled in. A name whose first
+    /// component is a host that is not a valid domain is refused, where
+    /// that package keeps it as a domainless path.
     pub fn parse(input: &str) -> Result<Reference, ParseError> {
-        let bad = || ParseError(input.to_owned());
-        if input.is_empty() || input.chars().any(char::is_whitespace) {
-            return Err(bad());
+        if is_identifier(input) {
+            return Err(ParseError(format!("invalid repository name ({input}), cannot specify 64-byte hexadecimal strings")));
         }
-        let (name, reference) = if let Some((name, digest)) = input.split_once('@') {
-            if crate::store::digest_hex(digest).is_err() {
-                return Err(bad());
-            }
-            // `name:tag@digest` names the digest; the tag is only a label, as
-            // in Docker, but it must still be a valid one.
-            let name = match tag_colon(name) {
-                Some(i) => {
-                    if !is_tag(&name[i + 1..]) {
-                        return Err(bad());
-                    }
-                    &name[..i]
-                }
-                None => name,
-            };
-            (name, digest.to_owned())
-        } else {
-            match tag_colon(input) {
-                Some(i) => (&input[..i], input[i + 1..].to_owned()),
-                None => (input, "latest".to_owned()),
-            }
-        };
-        // Repository names are lowercase; tags may use any case.
-        if name.is_empty() || reference.is_empty() || name.chars().any(|c| c.is_ascii_uppercase()) {
-            return Err(bad());
+        let (registry, remainder) = split_docker_domain(input);
+        let remote = remainder.split(':').next().unwrap_or_default();
+        if remote.to_lowercase() != remote {
+            return Err(ParseError(format!("invalid reference format: repository name ({remote}) must be lowercase")));
         }
-        // The first component is a registry only if it looks like a host.
-        let (registry, repository) = match name.split_once('/') {
-            Some((first, rest)) if first.contains('.') || first.contains(':') || first == "localhost" => {
-                (first.to_owned(), rest.to_owned())
-            }
-            _ => (DOCKER_HUB.to_owned(), name.to_owned()),
+        let full = format!("{registry}/{remainder}");
+        let Some(parts) = Parts::of(&full) else {
+            return Err(if Parts::of(&full.to_lowercase()).is_some() { ParseError("repository name must be lowercase".to_owned()) } else { ParseError::invalid() });
         };
-        let repository = if registry == DOCKER_HUB && !repository.contains('/') {
-            format!("library/{repository}")
-        } else {
-            repository
-        };
-        if repository.split('/').any(str::is_empty) {
-            return Err(bad());
+        if parts.path.len() > MAX_PATH {
+            return Err(ParseError(format!("repository name must not be more than {MAX_PATH} characters")));
         }
-        Ok(Reference { registry, repository, reference })
+        if let Some(digest) = parts.digest {
+            check_digest(digest)?;
+        }
+        if parts.domain != Some(registry.as_str()) {
+            return Err(ParseError::invalid());
+        }
+        let reference = parts.digest.or(parts.tag).unwrap_or("latest").to_owned();
+        Ok(Reference { registry, repository: parts.path.to_owned(), reference })
+    }
+
+    /// Checks `input` as distribution/reference's `ParseAnyReference` does
+    /// before Docker looks an image up: an image ID or a digest, or else a
+    /// name [`Reference::parse`] takes.
+    pub fn check_any(input: &str) -> Result<(), ParseError> {
+        if is_identifier(input) || is_digest(input) {
+            return Ok(());
+        }
+        Reference::parse(input).map(drop)
     }
 
     /// Host that serves the registry API.
@@ -89,7 +92,7 @@ impl Reference {
     }
 
     pub fn is_digest(&self) -> bool {
-        self.reference.starts_with("sha256:")
+        self.reference.contains(':')
     }
 
     /// The short form people type and `docker images` shows: `alpine:latest`,
@@ -129,6 +132,139 @@ pub fn is_tag(tag: &str) -> bool {
 /// and one before it is a port.
 fn tag_colon(name: &str) -> Option<usize> {
     name.rfind(':').filter(|&i| !name[i..].contains('/'))
+}
+
+/// True if `input` is a digest as go-digest's `Parse` takes one:
+/// `sha256:` and 64 lowercase hex digits, or another SHA-2 of its length.
+pub fn is_digest(input: &str) -> bool {
+    input.split_once(':').is_some_and(|(algorithm, encoded)| check_encoded(algorithm, encoded).is_ok())
+}
+
+/// A 64-hex image ID, which no repository may be named.
+fn is_identifier(input: &str) -> bool {
+    input.len() == 64 && input.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// distribution/reference's `splitDockerDomain`: the first component is a
+/// registry if it has a dot or a colon, is `localhost`, or has an
+/// uppercase letter; Docker Hub's repositories without one get `library/`.
+fn split_docker_domain(name: &str) -> (String, String) {
+    let (domain, remainder) = match name.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" || first.to_lowercase() != first => (first, rest),
+        _ => (DOCKER_HUB, name),
+    };
+    let domain = if domain == LEGACY_DOCKER_HUB { DOCKER_HUB } else { domain };
+    let remainder = if domain == DOCKER_HUB && !remainder.contains('/') { format!("library/{remainder}") } else { remainder.to_owned() };
+    (domain.to_owned(), remainder)
+}
+
+/// A reference split as distribution/reference's `ReferenceRegexp`
+/// matches it: `[domain/]path[:tag][@digest]`.
+struct Parts<'a> {
+    domain: Option<&'a str>,
+    path: &'a str,
+    tag: Option<&'a str>,
+    digest: Option<&'a str>,
+}
+
+impl<'a> Parts<'a> {
+    fn of(input: &'a str) -> Option<Parts<'a>> {
+        let (named, digest) = match input.split_once('@') {
+            Some((named, digest)) if is_digest_pattern(digest) => (named, Some(digest)),
+            Some(_) => return None,
+            None => (input, None),
+        };
+        let (name, tag) = match tag_colon(named) {
+            Some(i) if is_tag(&named[i + 1..]) => (&named[..i], Some(&named[i + 1..])),
+            Some(_) => return None,
+            None => (named, None),
+        };
+        let (domain, path) = match name.split_once('/') {
+            Some((domain, path)) if is_domain_and_port(domain) && is_path(path) => (Some(domain), path),
+            _ if is_path(name) => (None, name),
+            _ => return None,
+        };
+        Some(Parts { domain, path, tag, digest })
+    }
+}
+
+/// `pathComponent(/pathComponent)*`, each component lowercase letters and
+/// digits joined by one `.` or `_`, two `_`, or any run of `-`.
+fn is_path(path: &str) -> bool {
+    path.split('/').all(is_path_component)
+}
+
+fn is_path_component(component: &str) -> bool {
+    let b = component.as_bytes();
+    let alphanumeric = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut i = 0;
+    loop {
+        let start = i;
+        while i < b.len() && alphanumeric(b[i]) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+        if i == b.len() {
+            return true;
+        }
+        i += match (b[i], b.get(i + 1)) {
+            (b'_', Some(b'_')) => 2,
+            (b'.' | b'_', _) => 1,
+            (b'-', _) => b[i..].iter().take_while(|&&c| c == b'-').count(),
+            _ => return false,
+        };
+    }
+}
+
+/// `host[:port]`, the host a domain name of letters, digits and inner
+/// dashes in dotted labels, or a bracketed IPv6 address.
+fn is_domain_and_port(domain: &str) -> bool {
+    let (host, port) = match domain.rfind(':').filter(|&i| !domain[i..].contains(']')) {
+        Some(i) => (&domain[..i], Some(&domain[i + 1..])),
+        None => (domain, None),
+    };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let label = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(ipv6) => !ipv6.is_empty() && ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'),
+        None => host.split('.').all(label),
+    }
+}
+
+/// The digest part of `ReferenceRegexp`: an algorithm of letter-led words
+/// joined by `-_+.`, a colon, and at least 32 hex digits.
+fn is_digest_pattern(digest: &str) -> bool {
+    let Some((algorithm, encoded)) = digest.split_once(':') else { return false };
+    let word = |w: &str| w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && w.bytes().all(|b| b.is_ascii_alphanumeric());
+    algorithm.split(['-', '_', '+', '.']).all(word) && encoded.len() >= 32 && encoded.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// go-digest's `Parse` of a digest the pattern took.
+fn check_digest(digest: &str) -> Result<(), ParseError> {
+    let (algorithm, encoded) = digest.split_once(':').ok_or_else(|| ParseError("invalid checksum digest format".to_owned()))?;
+    check_encoded(algorithm, encoded)
+}
+
+/// go-digest's checks of an algorithm and its encoded hash: one of the
+/// SHA-2 algorithms Docker links, as many lowercase hex digits as it has.
+fn check_encoded(algorithm: &str, encoded: &str) -> Result<(), ParseError> {
+    let len = match algorithm {
+        "sha256" => 64,
+        "sha384" => 96,
+        "sha512" => 128,
+        _ => return Err(ParseError("unsupported digest algorithm".to_owned())),
+    };
+    if encoded.len() != len {
+        return Err(ParseError("invalid checksum digest length".to_owned()));
+    }
+    if !encoded.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ParseError("invalid checksum digest format".to_owned()));
+    }
+    Ok(())
 }
 
 /// `localhost:5000`, `127.0.0.1:5000`, `[::1]:5000`, `registry.localhost`.
@@ -225,6 +361,60 @@ mod tests {
         for s in ["", "a b", "alpine:", "alpine@sha256:short", "/x", "Alpine", &non_hex, &traversal] {
             assert!(Reference::parse(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn names_parse_and_fail_as_docker_29_parses_them() {
+        let hex = |c: &str, n: usize| c.repeat(n);
+        let sha = format!("sha256:{}", hex("a", 64));
+        for (input, full) in [
+            ("Foo/bar", "Foo/bar:latest".to_owned()),
+            ("Docker.io/x", "Docker.io/x:latest".to_owned()),
+            ("index.docker.io/library/alpine:3.23", "docker.io/library/alpine:3.23".to_owned()),
+            ("a__b", "docker.io/library/a__b:latest".to_owned()),
+            ("a--b", "docker.io/library/a--b:latest".to_owned()),
+            ("localhost:5000", "docker.io/library/localhost:5000".to_owned()),
+            ("[::1]:5000/x", "[::1]:5000/x:latest".to_owned()),
+            ("ab:12/3", "ab:12/3:latest".to_owned()),
+            ("alpine:ABC", "docker.io/library/alpine:ABC".to_owned()),
+            (&format!("alpine:v1@{sha}"), format!("docker.io/library/alpine@{sha}")),
+            (&format!("alpine@sha512:{}", hex("a", 128)), format!("docker.io/library/alpine@sha512:{}", hex("a", 128))),
+            (&format!("x/{}", hex("b", 250)), format!("docker.io/x/{}:latest", hex("b", 250))),
+        ] {
+            assert_eq!(Reference::parse(input).map(|r| r.full()), Ok(full), "{input}");
+        }
+        let invalid = "invalid reference format";
+        for (input, error) in [
+            ("Alpine".to_owned(), "invalid reference format: repository name (library/Alpine) must be lowercase".to_owned()),
+            ("docker.io/Alpine".to_owned(), "invalid reference format: repository name (library/Alpine) must be lowercase".to_owned()),
+            (format!("Alpine@{sha}"), "invalid reference format: repository name (library/Alpine@sha256) must be lowercase".to_owned()),
+            ("a:b:c".to_owned(), invalid.to_owned()),
+            ("bad!name".to_owned(), invalid.to_owned()),
+            ("alpine+x".to_owned(), invalid.to_owned()),
+            ("al pine".to_owned(), invalid.to_owned()),
+            (":".to_owned(), invalid.to_owned()),
+            ("a___b".to_owned(), invalid.to_owned()),
+            ("a..b".to_owned(), invalid.to_owned()),
+            ("a._b".to_owned(), invalid.to_owned()),
+            ("a/_b".to_owned(), invalid.to_owned()),
+            ("-x".to_owned(), invalid.to_owned()),
+            ("x-".to_owned(), invalid.to_owned()),
+            ("alpine:".to_owned(), invalid.to_owned()),
+            ("alpine:b!".to_owned(), invalid.to_owned()),
+            (format!("alpine:b!@{sha}"), invalid.to_owned()),
+            ("alpine@sha256:abc".to_owned(), invalid.to_owned()),
+            (format!("alpine@sha256:{}", hex("A", 64)), "invalid checksum digest format".to_owned()),
+            (format!("alpine@sha256:{}", hex("a", 40)), "invalid checksum digest length".to_owned()),
+            (format!("alpine@md5:{}", hex("a", 32)), "unsupported digest algorithm".to_owned()),
+            (hex("b", 255), "repository name must not be more than 255 characters".to_owned()),
+            (hex("a", 64), format!("invalid repository name ({}), cannot specify 64-byte hexadecimal strings", hex("a", 64))),
+        ] {
+            assert_eq!(Reference::parse(&input).map_err(|e| e.to_string()), Err(error), "{input}");
+        }
+        for input in [hex("a", 64), sha.clone(), "sha256:abc".to_owned(), "alpine".to_owned()] {
+            assert_eq!(Reference::check_any(&input), Ok(()), "{input}");
+        }
+        assert_eq!(Reference::check_any("Alpine").map_err(|e| e.to_string()), Err("invalid reference format: repository name (library/Alpine) must be lowercase".to_owned()));
     }
 
     #[test]
