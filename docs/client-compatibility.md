@@ -34,7 +34,9 @@ across engines only, object IDs and absolute timestamps. Rows of one image's
 repositories, which Docker orders by Go map iteration, compare as a multiset.
 Lane C3 and C4 cases may declare more, per case: IDs or times within one
 engine, image sizes, a redrawn table's distinct frames, and tar listings in
-place of archive bytes. `tests/client/run.py` and
+place of archive bytes. Since lane C8 the addresses Go's `fmt` prints for
+pointers inside structs read as `0xADDRESS` everywhere, and C8's log-line
+cases read logrus's clock as `<time>`. `tests/client/run.py` and
 `tests/client/stream_cases.py` document each rule.
 
 ## Recorded run
@@ -158,6 +160,35 @@ and `config.py` was run again after the revert.
 | `tests/client/plugins.py` | 21 / 0, with `TMPDIR` in the worktree's `.work/tmp` |
 | `tests/client/create_bodies.py` | 73 / 73 (19 new) |
 | `cargo xtask linux` | printed `target/linux/release/ctrs-client -> ctrs`; the link enters the native client in an `alpine:3.22` container |
+
+### Lane C8 run
+
+Lane C8 ran templates over Docker's Go types, added `image inspect
+--platform`, logrus's lines, Go's gzip reader and `config.json` type
+warnings, and named ctrs's plugin install steps (decisions.md, 2026-11-29,
+lane C8), then ran every client suite again.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c8-client-polish` at `5edca73` (`target/debug/ctrs` rebuilt at that head is the same file) |
+| `ctrs client` | `target/debug/ctrs` with a `ctrs-client` link beside it, sha256 `2aa0f5bf859843a3c9ba5e3b2ca5c1ea41e9b25ee5961eca6fdd2ea8fbda8ca2` |
+| Docker CLI | 29.10.0, as above; Homebrew's buildx 0.39.0 (`/opt/homebrew/lib/docker/cli-plugins`) as the plugin for the plugin credential cases |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c8ref` (`examples/devbox` image on an ECR Public `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`) on the lane's private ctrs engine, reached at `unix:///tmp/c8ref.sock` through `tests/client/relay.py` |
+| ctrs engine | that private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR` and `HOME` under the worktree's `.work/`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, `cargo xtask host` and `cargo xtask guest` from the lane base (wire protocol 11), guest `Image` `97fbf7cea0fa869b…`, initramfs `e9c1d50f5aaebc7e…`; it also hosts the devbox |
+| Registry | `registry:2` with htpasswd authentication on the ctrs engine, published on the Mac's `127.0.0.1:63746` and relayed to the same `localhost:63746` inside the devbox, emptied before every registry cell |
+| Fixtures | `alpine:3.22`, `busybox:1.37` and `registry:2` pulled from ECR Public and tagged on both engines |
+| Isolation | every client run under a `sandbox-exec` profile that denies `/var/run/docker.sock`, OrbStack's directory and sockets, `~/.docker`, `~/.local/share/ctrs` and keychain writes; isolated `DOCKER_CONFIG` everywhere |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 526 cases (481 without a registry, then the 45 registry cases) | Client 523 / 3: `info`, where the Docker CLI printed `Runtimes:` in Go's map order (`runc io.containerd.runc.v2`; three reruns printed the other order and passed, CTRS-98), and the two Docker oracle defects C7 recorded (`c3 logs follow interrupted`, `c3 pty raw mode restored after hangup`). Per lane: C1 79 / 1, C3 129 / 2, C4 278 / 0, C7 23 / 0, C8 14 / 0. Integrated 434 pass, 90 engine gap, 2 fail, the two Docker defects (C7: 386, 122, 4); `info format json plugins` is now an engine gap (ctrs's driver lists, E45), where both clients agree, not a failure |
+| `tests/client/run.py --group c8`, 14 cases | Client 14 / 0; integrated 10 pass, 4 engine gap: `image inspect platform*` (API 1.47, E7) and `info structs` (E45) |
+| `cargo test -p ctrs` | 385 / 0: unit 355, `client_offline` 14, `client_streams` 11, `engine_stop` 1, `help` 4 |
+| `cargo test -p ctrs --test client_offline` `fixture_cases_match_the_pinned_docker_cli` | 131 recorded cases (41 new, on fake engines with ctrs's shape of the same objects, an error, bodies that break off, and API 1.54); `capture.sh` recorded the 90 old ones byte for byte again. The client at `cf217a6` matched 12 of the 41 |
+| `tests/client/config.py` | 255 / 0 (11 new `config type *`, which the client at `cf217a6` failed all of), 19 of them declared differences, each checked |
+| `tests/client/plugins.py` | 22 / 0 (1 new; the new and the changed case fail at `cf217a6`), with `TMPDIR` in a short `/tmp` directory: under this worktree's `.work/tmp` the `dial_stdio` socket path is 107 bytes, and `ctrs client` words the too-long path as Rust's `path must be shorter than SUN_LEN` where Docker says `connect: invalid argument` |
+| `tests/client/create_bodies.py` | 73 / 73 |
+| Corrupt gzip from `cp` | 42 gzip bodies (whole, cut, and corrupted at 30 places across compression levels) and 9 others against a fake engine: the Docker CLI's status, words and extracted bytes for all gzip and plain ones; bzip2 and zstd differ only in their decoders' words (intentional) |
 
 ## Clean install
 
@@ -302,12 +333,13 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | A server below API 1.40 | — | verified | — | offline; not negotiated, requests go to `/v1.57`, as in Docker |
 | `HttpHeaders` in `config.json`, `DOCKER_CUSTOM_HEADERS` | — | partial | — | offline, request headers matched against Docker on a fake engine; quoted CSV fields in the variable are refused |
 | `psFormat`, `imagesFormat` in `config.json` | — | unqualified | — | offline test of the precedence only |
-| A malformed `config.json` | — | verified | — | warned and ignored with Go 1.27's `json/v2` wording, read as a decoder reads it (data after the value ignored, only space is no error, a byte-order mark is an error); `config.py` `config syntax *`. Field type errors inside the file are not warned about |
+| A malformed `config.json` | — | verified | — | warned and ignored with Go 1.27's `json/v2` wording, read as a decoder reads it (data after the value ignored, only space is no error, a byte-order mark is an error); `config.py` `config syntax *` |
+| A `config.json` value of the wrong JSON kind | — | verified | — | warned with Go's `cannot unmarshal … into Go struct field ConfigFile.PATH of type T` for the first one, keys matched ignoring case, that field left empty and the rest used, every `auth` then undecoded (lane C8); `config.py` `config type *` (11 cases). A `config.json` that is a directory warns `read PATH: is a directory` |
 | An `auths` entry whose `auth` Go's base64 or `decodeAuth` refuses | — | verified | — | warned with `decodeAuth`'s error and sent raw, as Docker sends it; `config.py` `config auth *`. With several bad entries Docker's map order picks the one reported; `ctrs client` reports the first by key |
-| `-D`, `--debug` | — | partial | — | shown in `info` and passed to plugins; no debug log |
-| `-l`, `--log-level` | — | partial | — | validated with Docker's error; no log output |
+| `-D`, `--debug`, `DEBUG` | verified | verified | verified | logrus's debug lines (`[hijack] End of stdout`, `End of stdin`, `collecting stats for container`), in its plain form, also on a terminal; a `DEBUG` in the environment is debug mode for `info` (lane C8); four-cell `debug run`, `debug run stdin`, `debug stats missing`, offline `debug_mode_comes_from_the_flag_or_the_environment` |
+| `-l`, `--log-level` | verified | verified | verified | Docker's levels and error; `-D` raises the level after it (lane C8); four-cell `log level debug run`, `log level fatal stats missing`, `cases.txt` `log-level-*` |
 | `--tls`, `--tlsverify`, `--tlscacert`, `--tlscert`, `--tlskey`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY` | — | unqualified | — | accepted and ignored for Unix sockets, as Docker ignores them |
-| `-v`, `--version` | — | intentional | intentional | prints `ctrs client version VERSION` |
+| `-v`, `--version` | — | intentional | intentional | prints `ctrs client version VERSION`, with no source revision (Docker prints its commit); embedding one needs a build script (CTRS-77) |
 | Unknown global option | verified | verified | verified | case `unknown global flag` (125) |
 | `--` before the command | identity | verified | verified | case `double dash` |
 | A closed stdout | — | unqualified | — | dies by SIGPIPE, as a Go program does |
@@ -324,7 +356,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `version` | identity | verified | verified | client section: intentional, it describes `ctrs client` (platform `ctrs`, its version, no Go version, commit or build time); server section compared |
 | `version -f`, `--format` (templates, `json`) | identity | verified | verified | cases `version format server`, `version format json server`; a bad template exits 64 |
 | `info` | identity | verified | verified | server section compared; client section intentional (identity) and lists no plugins (CTRS-64) |
-| `info -f`, `--format` | identity, engine gap | verified | verified, engine gap | `{{json .Plugins}}`: ctrs reports no plugins (E5) |
+| `info -f`, `--format` | identity, engine gap | verified | verified, engine gap | over Docker's `system.Info` (lane C8): `{{json .Plugins}}` in Docker's key order on ctrs's alphabetical answer (the integrated `info format json plugins` case passes since C8; the engine cell differs by ctrs's driver lists, E45); an engine error or an answer that breaks off is printed and the template runs over an empty `system.Info`, exit 0, as in Docker (`cases.txt` `info-format-engine-error`, `info-format-cut`) |
 | `system info` | — | verified | — | alias; help case |
 | `ps` | verified | verified | verified | |
 | `ps -a`, `--no-trunc`, `-n`, `--format table`, `--format json`, `--format raw` | engine gap | verified | engine gap | E1, container order |
@@ -345,7 +377,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `container inspect` | verified | verified | verified | |
 | `image inspect` | verified | verified | verified | |
 | `image inspect` of a missing image | engine gap | verified | engine gap | E6 |
-| `image inspect --platform` | — | refused | refused | not implemented yet |
+| `image inspect --platform` | engine gap | verified | engine gap | sent as the OCI platform's JSON from API 1.49 (lane C8); on ctrs's API 1.47 both clients refuse with `"--platform" requires API version 1.49`, an empty value included (E7); four-cell `image inspect platform*`, `cases.txt` `image-inspect-platform*` at API 1.47 and 1.54 |
 | Unknown command | verified | verified | verified | plugin lookup first (C2) |
 | The commands of lane C3 | | | | the next section |
 | `container prune`: `--filter`, `-f`, the prompt, `pruneFilters` | engine gap | verified | engine gap | ctrs reports `Total reclaimed space: 0B` where Docker counts the container's layer (E43); `cases.txt` `container-prune*` (Docker's answers on the fake engine), four-cell `container prune *` with label-restricted effect probes |
@@ -392,7 +424,7 @@ The behavior is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `cp`: both directions, `-a`, `-L`, archives on stdin and stdout, links and modes, errors | verified | E38, E42 | `c3 cp *`; progress and the summary go to stderr only on a terminal (`c3 pty cp progress summary`) |
 | `cp` of a local file that grows while it is sent | partial | | sent at its first size; Docker fails the copy |
 | `cp` with an engine path-stat header that is not base64 | verified | | decoded as Docker streams it (lane C7): 15 headers in `client_streams` `path_stat_headers_decode_as_docker_streams_them`, Docker's answers, unpadded, trailing data and long headers included |
-| `cp` of a compressed archive from the engine | partial | | gzip and xz as Docker (xz through `xz` on `PATH`), only without renaming, as in Docker (`client_streams` `compressed_archives_from_the_engine_decompress_as_go_archive_does`); bzip2 and zstd refused; a corrupt deflate stream is worded by flate2, not Go |
+| `cp` of a compressed archive from the engine | verified, intentional | | gzip through a port of Go's `compress/gzip` and `compress/flate`, with Go's words and offsets for a corrupt or cut stream and its header leniency, xz, bzip2 and zstd through `xz`, `bzip2` and `zstd` on `PATH` (lane C8), only without renaming, as in Docker (`client_streams` `compressed_archives_from_the_engine_decompress_as_go_archive_does`, with the Docker CLI's answers to three gzip bodies; 42 gzip bodies compared by hand). Intentional: Docker decodes bzip2 and zstd itself, so a corrupt one fails here with the program's own words, and without the program the copy is refused |
 | Output streams: `stdcopy` frames, TTY bytes, stdin half-close, binary and large output | verified | | `c3 run stdin *`, `c3 run large stdout integrity`, `client_streams` |
 | Signals: `--sig-proxy` forwarding, a third interrupt forcing the exit, interrupted requests (128 plus the signal) | verified | | `c3 run sig-proxy *`, `c3 run three interrupts force exit`, `c3 wait interrupted`, `c3 events interrupted`, `c3 stats stream interrupted` (0); offline `client_streams` `an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out` |
 | Terminals: raw mode, resize and SIGWINCH, detach keys and `--detach-keys`, ^C reaching the container, restore after a forced exit | verified | E41 | `c3 pty *` |
@@ -516,9 +548,11 @@ the E7 gap.
 
 | Expression | Docker CLI | `ctrs client` |
 | --- | --- | --- |
-| A whole struct, such as `{{.State}}`, `{{.Mounts}}`, `{{.NetworkSettings.Ports}}` | Go's struct form, `{running true …}` | Go's map form, `map[Dead:false …]` |
-| `{{json X}}` of engine data | re-encoded through Docker's types: struct order, zero values for missing fields, unknown fields dropped | the engine's JSON in its own order. Same output on the reference engine; differs on ctrs (E8) |
-| A field Docker's type has but the engine left out | the type's zero value | the zero value only for the `omitempty` fields of container, image, network and volume inspect, and for `system.Info`; otherwise `map has no entry for key` |
+| A whole struct of `inspect`, `container`, `image`, `network` and `volume inspect` and `info` | Go's struct form, `{running true …}` | the same since lane C8 (`gotype.rs` over the moby types `tests/client/gotypes` reads); a pointer inside a struct prints `0xc000010000` where Go prints its address. Whole formatter contexts (`ps`, `images`, … `--format '{{.}}'`) still print their fields, not Go's private ones |
+| `{{json X}}` of engine data | re-encoded through Docker's types: struct order, zero values for missing fields, unknown fields dropped | the same since lane C8 for the types above |
+| A field Docker's type has but the engine left out | the type's zero value | the same since lane C8 for the types above |
+| A method of Docker's types, such as `.Created.Unix` or `.HostIP.Is4` | called | `can't evaluate field` |
+| The truth of a zero `time.Duration` or empty `HardwareAddr` | false | true |
 | `index` of a missing key | the map element's zero value | `""` in maps of strings, `<nil>` in other maps |
 | `define`, `template`, `block`, `call` | supported | refused when parsed |
 | `printf` verbs | all of `fmt` | `%v %s %d %q %x %X %t %f %e %g %c %%` with flags, width and precision; others print `%!verb(…)` |
@@ -544,6 +578,8 @@ the E7 gap.
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
 | An interrupted `logs -f` | exits 130, or 1 with `use of closed network connection`, as its cancellation races | exits 130; `c3 logs follow interrupted` |
+| buildx or Compose missing | `build` and `bake` point at docs.docker.com; `compose` and `buildx` are unknown commands | Docker's words, then one line naming the plugin steps of ctrs's `docs/install.md` (lane C8, CTRS-123); `plugins.py` `missing_plugins_name_the_install_steps` |
+| A corrupt bzip2 or zstd archive from `cp` | Go's decoders' words | the words of `bzip2` or `zstd` on `PATH` |
 | A stream that ends inside a `stdcopy` frame over 1 MiB | drops the partial frame | writes the part that arrived |
 
 ## Engine gaps found
@@ -597,6 +633,7 @@ Engine 29.5.2. They belong to the engine lanes.
 | E42 | Name-conflict, `kill`, `rm` and `cp` errors name the container's ID or differ in wording from Docker. |
 | E43 | `container prune` reports `Total reclaimed space: 0B` for a removed container; Docker counts its writable layer (4.096kB for a never-started `alpine` container). |
 | E44 | `stats -a` shows `--` for a stopped container's name; Docker shows the name. |
+| E45 | `/info`'s `Swarm.LocalNodeState` is empty where Docker's is `inactive`, so `info` prints `Swarm:` with nothing after it; its `Plugins` list ctrs's own network and log drivers (lane C8's `info structs`). |
 
 ## Plugin host (lane C2)
 
@@ -612,7 +649,7 @@ Engine 29.5.2. They belong to the engine lanes.
 | First builds, `buildx build`, `compose build`, `compose up --build --wait` | verified in all four cells | `tests/client/plugins_build.py` |
 | Managed builder without a Docker executable | verified, ctrs only | `tests/client/plugins_build.py` |
 | Long macOS `TMPDIR` | intentional | ctrs falls back to the per-user temp directory; the Docker CLI hangs (CTRS-41) |
-| Legacy builder (`DOCKER_BUILDKIT=0`, or no buildx) | refused | |
+| Legacy builder (`DOCKER_BUILDKIT=0`, or no buildx) | refused | without buildx, after Docker's warning and the line naming ctrs's plugin install steps (intentional, lane C8) |
 | `aliases` and `DOCKER_BUILDKIT` checks before every command | unqualified | run before every top-level command since `134f698`; `plugins.py` covers build commands and plugins |
 | `ctrs-client` reentry; the default endpoint passed to plugins as `DOCKER_HOST` | ctrs only | `tests/client/plugins.py` |
 | `help PLUGIN`, `--help PLUGIN` | verified | `client_offline`; matched by hand against Docker CLI 29.10.0 |
