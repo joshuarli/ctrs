@@ -2317,6 +2317,28 @@ if want events; then
     sleep 1
     $D events --since "$trace_since" --until "$(($(date +%s) + 1))" --format '{{json .}}' | python3 "$H/event_sequence.py" "$@"
   }
+  # Docker connects a container's networks, and disconnects them, in no set
+  # order: `trace_end_endpoint_sets` puts each run of connects, and of
+  # disconnects, in name order, so the set of them is what is compared.
+  trace_end_endpoint_sets() {
+    trace_end "$@" | awk '
+      function flush(i, j, t) {
+        for (i = 2; i <= n; i++) {
+          t = run[i]
+          for (j = i - 1; j >= 1 && run[j] > t; j--) run[j + 1] = run[j]
+          run[j + 1] = t
+        }
+        for (i = 1; i <= n; i++) print run[i]
+        n = 0
+        key = ""
+      }
+      {
+        k = ($1 == "network" && ($2 == "[connect]" || $2 == "[disconnect]")) ? $2 : ""
+        if (k == "" || k != key) flush()
+        if (k != "") { key = k; run[++n] = $0 } else print
+      }
+      END { flush() }'
+  }
   for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
   named cs-ev-rm
   trace_begin
@@ -2362,7 +2384,7 @@ if want events; then
   $D network disconnect cs-ev-n2 cs-ev-stopped
   $D rm cs-ev-stopped >/dev/null
   $D network rm cs-ev-n1 cs-ev-n2 >/dev/null
-  eq events-network-stopped "network [create] cs-ev-n1 type=bridge|network [create] cs-ev-n2 type=bridge|container [create] cs-ev-stopped|network [connect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [connect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [start] cs-ev-stopped|network [disconnect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [disconnect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [die] cs-ev-stopped exitCode=0 execDuration|container [destroy] cs-ev-stopped|network [destroy] cs-ev-n1 type=bridge|network [destroy] cs-ev-n2 type=bridge" trace_end cs-ev-
+  eq events-network-stopped "network [create] cs-ev-n1 type=bridge|network [create] cs-ev-n2 type=bridge|container [create] cs-ev-stopped|network [connect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [connect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [start] cs-ev-stopped|network [disconnect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [disconnect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [die] cs-ev-stopped exitCode=0 execDuration|container [destroy] cs-ev-stopped|network [destroy] cs-ev-n1 type=bridge|network [destroy] cs-ev-n2 type=bridge" trace_end_endpoint_sets cs-ev-
   named cs-ev-none
   named cs-ev-host
   named cs-ev-donor
