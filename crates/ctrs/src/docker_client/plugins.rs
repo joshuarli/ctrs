@@ -17,11 +17,11 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 
 use serde_json::Value;
 
 use super::endpoint::Source;
+use super::signals;
 use super::{Cli, Environment, Failure, errno_text};
 
 /// The file-name prefix of every plugin executable.
@@ -633,84 +633,8 @@ fn absolute_command(name: &Path) -> Option<PathBuf> {
     Some(found.parent()?.canonicalize().ok()?.join(found.file_name()?))
 }
 
-/// Termination signals and child exits, as bytes on a socket pair: a
-/// signal handler may only write.
-static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn note_signal(sig: libc::c_int) {
-    let fd = SIGNAL_FD.load(AtomicOrdering::Relaxed);
-    if fd < 0 {
-        return;
-    }
-    let byte = sig as u8;
-    let errno = errno_location();
-    // SAFETY: errno_location points at this thread's errno, valid for the thread's life.
-    let saved = unsafe { errno.read() };
-    // SAFETY: write(2) is async-signal-safe; the descriptor stays open while the handler is installed.
-    unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
-    // SAFETY: as for the read above.
-    unsafe { errno.write(saved) };
-}
-
-#[cfg(target_os = "macos")]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: __error takes no arguments and returns this thread's errno; async-signal-safe.
-    unsafe { libc::__error() }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: __errno_location takes no arguments and returns this thread's errno; async-signal-safe.
-    unsafe { libc::__errno_location() }
-}
-
+/// Termination signals and child exits, noted while a plugin runs.
 const NOTED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGCHLD];
-
-/// The handlers for [`NOTED_SIGNALS`] while a plugin runs; dropping puts
-/// back what was there.
-struct SignalNotes {
-    previous: Vec<(libc::c_int, libc::sigaction)>,
-}
-
-impl std::fmt::Debug for SignalNotes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SignalNotes").field("signals", &self.previous.iter().map(|(s, _)| s).collect::<Vec<_>>()).finish()
-    }
-}
-
-impl SignalNotes {
-    /// Fails, putting back whatever it changed, if any handler cannot be installed.
-    fn install(fd: libc::c_int) -> io::Result<SignalNotes> {
-        SIGNAL_FD.store(fd, AtomicOrdering::Relaxed);
-        let mut notes = SignalNotes { previous: Vec::new() };
-        for sig in NOTED_SIGNALS {
-            // SAFETY: sigaction is a plain C struct; all zeroes is a valid value.
-            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-            action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            action.sa_flags = libc::SA_RESTART;
-            // SAFETY: sigemptyset initializes the mask it is handed.
-            unsafe { libc::sigemptyset(&mut action.sa_mask) };
-            // SAFETY: as above.
-            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-            // SAFETY: both pointers are to live sigaction values; the handler only writes a byte.
-            if unsafe { libc::sigaction(sig, &action, &mut old) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            notes.previous.push((sig, old));
-        }
-        Ok(notes)
-    }
-}
-
-impl Drop for SignalNotes {
-    fn drop(&mut self) {
-        for (sig, old) in &self.previous {
-            // SAFETY: restores the action sigaction returned for this signal.
-            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
-        }
-        SIGNAL_FD.store(-1, AtomicOrdering::Relaxed);
-    }
-}
 
 /// The socket whose closing tells a plugin to cancel
 /// (`DOCKER_CLI_PLUGIN_SOCKET`). Abstract on Linux. On macOS a path must fit
@@ -853,16 +777,13 @@ fn resource_attributes(command_path: &str, theirs: Option<&str>) -> String {
 /// it, and 1 if the client killed it.
 pub fn run(plugin: &Plugin, args: &[String], env: &[(String, String)], command_path: &str, client_env: &Environment) -> io::Result<u8> {
     let reentry = reentry_executable()?;
-    let (signals, signal_writer) = UnixStream::pair()?;
-    signals.set_nonblocking(true)?;
-    signal_writer.set_nonblocking(true)?;
-    let _notes = SignalNotes::install(signal_writer.as_raw_fd())?;
+    let (_handlers, mut notes) = signals::Handlers::install(&NOTED_SIGNALS)?;
     let mut socket = CancelSocket::open()?;
     let mut cmd = Command::new(&plugin.path);
     cmd.args(args).env(REEXEC_ENV, &reentry).env(RESOURCE_ATTRIBUTES_ENV, resource_attributes(command_path, client_env.get(RESOURCE_ATTRIBUTES_ENV))).env(SOCKET_ENV, &socket.address).envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("fork/exec {}: {}", plugin.path.display(), errno_text(&e))))?;
     let mut watch = Watch { terminal: io::stdout().is_terminal(), terminations: 0, killed: false };
-    let status = match watch.until_exit(&mut child, &signals, &mut socket) {
+    let status = match watch.until_exit(&mut child, &mut notes, &mut socket) {
         Ok(status) => status,
         Err(e) => {
             let _ = child.kill();
@@ -888,13 +809,13 @@ struct Watch {
 }
 
 impl Watch {
-    fn until_exit(&mut self, child: &mut std::process::Child, signals: &UnixStream, socket: &mut CancelSocket) -> io::Result<ExitStatus> {
+    fn until_exit(&mut self, child: &mut std::process::Child, notes: &mut signals::Notes, socket: &mut CancelSocket) -> io::Result<ExitStatus> {
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
             let listener = socket.listener.as_ref().map_or(-1, |l| l.as_raw_fd());
-            let mut fds = [libc::pollfd { fd: signals.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: listener, events: libc::POLLIN, revents: 0 }];
+            let mut fds = [libc::pollfd { fd: notes.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: listener, events: libc::POLLIN, revents: 0 }];
             // SAFETY: poll on two pollfd entries owned by this frame; a negative fd is skipped.
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
                 let e = io::Error::last_os_error();
@@ -903,12 +824,9 @@ impl Watch {
                 }
             }
             socket.accept();
-            let mut noted = [0u8; 16];
-            while let Ok(n @ 1..) = (&mut &*signals).read(&mut noted) {
-                for &sig in &noted[..n] {
-                    if sig as libc::c_int != libc::SIGCHLD {
-                        self.terminated(child, socket);
-                    }
+            while let Some(sig) = notes.try_next() {
+                if sig != libc::SIGCHLD {
+                    self.terminated(child, socket);
                 }
             }
         }

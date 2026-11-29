@@ -25,6 +25,8 @@ use std::sync::Once;
 
 use super::api::Api;
 use super::api::Query;
+use super::signals::Handlers;
+use super::signals::Notes;
 use super::transport::RequestBody;
 use super::transport::Response;
 use super::Environment;
@@ -445,38 +447,6 @@ const FORWARDED: &[(libc::c_int, &str)] = &[
 /// still end it, by the same signal, after the terminal is restored.
 const ENDING: &[libc::c_int] = &[libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2, libc::SIGALRM, libc::SIGVTALRM, libc::SIGXCPU, libc::SIGXFSZ];
 
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-
-/// The byte that ends the router; no signal is numbered 0.
-const STOP_ROUTER: u8 = 0;
-
-extern "C" fn note_signal(sig: libc::c_int) {
-    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
-    if fd < 0 {
-        return;
-    }
-    let byte = sig as u8;
-    let errno = errno_location();
-    // SAFETY: errno_location points at this thread's errno, valid for the thread's life.
-    let saved = unsafe { errno.read() };
-    // SAFETY: write(2) is async-signal-safe; the descriptor stays open while the handler is installed.
-    unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
-    // SAFETY: as for the read above.
-    unsafe { errno.write(saved) };
-}
-
-#[cfg(target_os = "macos")]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: __error takes no arguments and returns this thread's errno; async-signal-safe.
-    unsafe { libc::__error() }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: __errno_location takes no arguments and returns this thread's errno; async-signal-safe.
-    unsafe { libc::__errno_location() }
-}
-
 /// A container a forwarding client sends its signals to.
 struct Forward {
     api: Api,
@@ -501,12 +471,11 @@ struct Shared {
 /// The process's signal handling while a command runs: termination as
 /// [`OnTerminate`] says, Docker's forced exit on the third SIGINT or
 /// SIGTERM, forwarding to a container, and resizes. Handlers only write the
-/// signal to a socket; a router thread acts on it. Dropping puts back the
-/// previous handlers.
+/// signal to a socket ([`signals::Handlers`]); a router thread acts on it.
+/// Dropping puts back the previous handlers.
 pub struct Signals {
     shared: Arc<Shared>,
-    previous: Vec<(libc::c_int, libc::sigaction)>,
-    writer: Option<UnixStream>,
+    handlers: Option<Handlers>,
     router: Option<std::thread::JoinHandle<()>>,
     /// The bounded retries of a first resize that failed.
     resize_retry: Option<std::thread::JoinHandle<()>>,
@@ -514,7 +483,7 @@ pub struct Signals {
 
 impl std::fmt::Debug for Signals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Signals").field("on_terminate", &*lock(&self.shared.on_terminate)).field("signals", &self.previous.iter().map(|(s, _)| s).collect::<Vec<_>>()).finish()
+        f.debug_struct("Signals").field("on_terminate", &*lock(&self.shared.on_terminate)).field("handlers", &self.handlers).finish()
     }
 }
 
@@ -522,7 +491,8 @@ impl Signals {
     /// Catches SIGINT, SIGTERM and the signals whose default ends the
     /// process; [`Signals::forward_to`] catches the rest it forwards.
     pub fn install(on_terminate: OnTerminate) -> Result<Signals, Failure> {
-        let (reader, writer) = UnixStream::pair().map_err(|e| Failure::general(super::errno_text(&e)))?;
+        let caught: Vec<libc::c_int> = [libc::SIGINT, libc::SIGTERM].iter().chain(ENDING).copied().collect();
+        let (handlers, notes) = Handlers::install(&caught).map_err(|e| Failure::general(super::errno_text(&e)))?;
         let shared = Arc::new(Shared {
             on_terminate: Mutex::new(on_terminate),
             terminations: AtomicUsize::new(0),
@@ -530,33 +500,16 @@ impl Signals {
             forward: Mutex::new(None),
             resize: Mutex::new(None),
         });
-        SIGNAL_PIPE.store(writer.as_raw_fd(), Ordering::Relaxed);
-        let mut signals = Signals { shared: Arc::clone(&shared), previous: Vec::new(), writer: Some(writer), router: None, resize_retry: None };
-        for &sig in [libc::SIGINT, libc::SIGTERM].iter().chain(ENDING) {
-            signals.catch(sig)?;
-        }
-        signals.router = Some(std::thread::spawn(move || route(reader, &shared)));
-        Ok(signals)
+        let router = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || route(notes, &shared)
+        });
+        Ok(Signals { shared, handlers: Some(handlers), router: Some(router), resize_retry: None })
     }
 
     fn catch(&mut self, sig: libc::c_int) -> Result<(), Failure> {
-        if self.previous.iter().any(|(s, _)| *s == sig) {
-            return Ok(());
-        }
-        // SAFETY: sigaction is a plain C struct; all zeroes is a valid value.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        // SAFETY: sigemptyset initializes the mask it is handed.
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        // SAFETY: as above.
-        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-        // SAFETY: both pointers are to live sigaction values; the handler only writes a byte.
-        if unsafe { libc::sigaction(sig, &action, &mut old) } != 0 {
-            return Err(Failure::general(super::errno_text(&io::Error::last_os_error())));
-        }
-        self.previous.push((sig, old));
-        Ok(())
+        let handlers = self.handlers.as_mut().expect("installed until drop");
+        handlers.catch(sig).map_err(|e| Failure::general(super::errno_text(&e)))
     }
 
     /// Forwards every caught signal but SIGCHLD, SIGPIPE and SIGURG to the
@@ -607,18 +560,7 @@ impl Signals {
 
 impl Drop for Signals {
     fn drop(&mut self) {
-        for (sig, old) in &self.previous {
-            // SAFETY: restores the action sigaction returned for this signal.
-            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
-        }
-        SIGNAL_PIPE.store(-1, Ordering::Relaxed);
-        if let Some(writer) = self.writer.take() {
-            let _ = (&writer).write_all(&[STOP_ROUTER]);
-            // The descriptor stays open for the rest of the process: a
-            // handler that loaded it before the store above may still write
-            // to it, and must not reach a file that reused its number.
-            std::mem::forget(writer);
-        }
+        drop(self.handlers.take());
         if let Some(retry) = self.resize_retry.take() {
             let _ = retry.join();
         }
@@ -637,19 +579,8 @@ fn exit_now(code: i32) -> ! {
     std::process::exit(code)
 }
 
-fn route(mut reader: UnixStream, shared: &Shared) {
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(1) => {}
-            Ok(_) => return,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-        if byte[0] == STOP_ROUTER {
-            return;
-        }
-        let sig = libc::c_int::from(byte[0]);
+fn route(mut notes: Notes, shared: &Shared) {
+    while let Some(sig) = notes.next() {
         let forwarding = {
             let mut forward = lock(&shared.forward);
             match forward.as_mut() {

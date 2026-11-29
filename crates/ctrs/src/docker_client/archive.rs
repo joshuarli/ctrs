@@ -6,9 +6,9 @@
 //! `-o FILE` writes as Docker's `atomicwriter` does: a temporary file
 //! beside the target, mode 0600, renamed over the target only when the
 //! whole archive arrived. Two deliberate differences: an archive that
-//! breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT, leaves no file
-//! (Docker renames what it has), and the temporary file is removed before
-//! the process dies by that signal.
+//! breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT while the temporary
+//! file exists, leaves no file (Docker renames what it has), and the
+//! temporary file is removed before the process dies by that signal.
 
 use std::fs::File;
 use std::io;
@@ -16,8 +16,6 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI32;
-use std::sync::atomic::Ordering;
 
 use super::api::Query;
 use super::flags::Spec;
@@ -26,11 +24,11 @@ use super::opts::Out;
 use super::opts::Platform;
 use super::progress;
 use super::reference::Named;
+use super::signals;
 use super::transport::RequestBody;
 use super::Arity;
 use super::Cli;
 use super::CommandSpec;
-use super::Exit;
 use super::Failure;
 
 const SAVE_FLAGS: &[Spec] = &[Spec::value("output", Some('o'), "string"), Spec::value("platform", None, "strings")];
@@ -117,10 +115,11 @@ fn run_export(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), 
     copy_out(cli, response.body, target)
 }
 
-/// Where an archive goes: stdout, unless it is a terminal, or a file.
+/// Where an archive goes: stdout, unless it is a terminal, or a file,
+/// whose temporary file a signal removes from the moment it exists.
 enum Target {
     Stdout,
-    File(AtomicFile),
+    File(AtomicFile, RemovedOnSignal),
 }
 
 fn open_output(output: &str, context: &str) -> Result<Target, Failure> {
@@ -130,11 +129,53 @@ fn open_output(output: &str, context: &str) -> Result<Target, Failure> {
         }
         return Ok(Target::Stdout);
     }
-    AtomicFile::create(Path::new(output)).map(Target::File).map_err(|e| Failure::general(format!("{context}: {e}")))
+    let (handlers, notes) = signals::Handlers::install(&COPY_ENDING).map_err(|e| Failure::general(super::errno_text(&e)))?;
+    let file = AtomicFile::create(Path::new(output)).map_err(|e| Failure::general(format!("{context}: {e}")))?;
+    let guard = RemovedOnSignal::watch(handlers, notes, file.temp.clone());
+    Ok(Target::File(file, guard))
+}
+
+/// The signals that remove a file target's temporary file and then end
+/// the process by the same signal.
+const COPY_ENDING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// A thread that waits for one of [`COPY_ENDING`] wherever the command
+/// is, even blocked on the engine, removes the temporary file and lets
+/// the signal end the process. Dropping puts back the previous handlers.
+struct RemovedOnSignal {
+    handlers: Option<signals::Handlers>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RemovedOnSignal {
+    fn watch(handlers: signals::Handlers, mut notes: signals::Notes, temp: PathBuf) -> RemovedOnSignal {
+        let watcher = std::thread::spawn(move || {
+            let Some(signal) = notes.next() else { return };
+            if let Err(e) = std::fs::remove_file(&temp)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                let _ = writeln!(io::stderr(), "WARNING: could not remove {}: {}", temp.display(), super::errno_text(&e));
+            }
+            // SAFETY: SIG_DFL installs no handler, so no code runs asynchronously.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            // SAFETY: kill sends this process the signal it just caught, now with its default action.
+            unsafe { libc::kill(libc::getpid(), signal) };
+        });
+        RemovedOnSignal { handlers: Some(handlers), watcher: Some(watcher) }
+    }
+}
+
+impl Drop for RemovedOnSignal {
+    fn drop(&mut self) {
+        drop(self.handlers.take());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
 }
 
 /// Copies the archive to its target. A file target is committed only
-/// when the archive arrived whole, and removed on a signal.
+/// when the archive arrived whole.
 fn copy_out(cli: &mut Cli, mut body: impl Read, target: Target) -> Result<(), Failure> {
     match target {
         Target::Stdout => {
@@ -149,13 +190,9 @@ fn copy_out(cli: &mut Cli, mut body: impl Read, target: Target) -> Result<(), Fa
                 cli.out_bytes(&buf[..n])?;
             }
         }
-        Target::File(mut file) => {
-            let guard = SignalGuard::install();
+        Target::File(mut file, _guard) => {
             let mut buf = vec![0; CHUNK];
             let result = loop {
-                if let Some(signal) = guard.signal() {
-                    break Err(Failure { exit: Exit::Signal(signal), message: String::new() });
-                }
                 let n = match body.read(&mut buf) {
                     Ok(0) => break Ok(()),
                     Ok(n) => n,
@@ -297,57 +334,6 @@ fn validate_destination(path: &Path) -> Result<(), String> {
         return Err("cannot write to a sticky bit file".to_owned());
     }
     Ok(())
-}
-
-static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn note_signal(signal: libc::c_int) {
-    INTERRUPTED.store(signal, Ordering::Relaxed);
-}
-
-/// SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers, without `SA_RESTART`,
-/// so that a blocked read returns and the copy can clean up; the previous
-/// handlers come back on drop, and the process then dies by the signal.
-struct SignalGuard {
-    previous: Vec<(libc::c_int, libc::sigaction)>,
-}
-
-impl SignalGuard {
-    fn install() -> SignalGuard {
-        INTERRUPTED.store(0, Ordering::Relaxed);
-        let mut previous = Vec::new();
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-            // SAFETY: `sigaction` is a plain C struct; all-zero bits are a
-            // valid value with an empty mask and no flags.
-            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-            action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            // SAFETY: as above.
-            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-            // SAFETY: both pointers are to live locals; the handler only
-            // stores to an atomic, which is async-signal-safe.
-            if unsafe { libc::sigaction(signal, &raw const action, &raw mut old) } == 0 {
-                previous.push((signal, old));
-            }
-        }
-        SignalGuard { previous }
-    }
-
-    fn signal(&self) -> Option<i32> {
-        match INTERRUPTED.load(Ordering::Relaxed) {
-            0 => None,
-            s => Some(s),
-        }
-    }
-}
-
-impl Drop for SignalGuard {
-    fn drop(&mut self) {
-        for (signal, old) in &self.previous {
-            // SAFETY: restores the action sigaction returned for this
-            // signal; the pointer is to a live value.
-            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
-        }
-    }
 }
 
 pub fn load(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {

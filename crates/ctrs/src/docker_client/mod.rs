@@ -28,6 +28,7 @@ mod progress;
 mod prune;
 mod ps;
 mod reference;
+mod signals;
 pub mod streams;
 mod system;
 pub mod tabwriter;

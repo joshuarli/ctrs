@@ -367,3 +367,78 @@ fn a_truncated_frame_is_dropped_and_the_command_succeeds() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "whole\n");
 }
+
+/// Starts `ctrs client ARGS` with nothing on stdin, for a test that
+/// signals it.
+fn spawn_client(args: &[&str]) -> (std::process::Child, PathBuf) {
+    let home = std::env::temp_dir().join(format!("ctrs-cs-home-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&home).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+        .arg("client")
+        .args(args)
+        .env_clear()
+        .env("HOME", &home)
+        .env("DOCKER_CONFIG", home.join("cfg"))
+        .env("CTRS_SOCKET", "/nonexistent/ctrs-default.sock")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    (child, home)
+}
+
+fn interrupt(child: &std::process::Child) {
+    // SAFETY: kill only sends a signal to the child this test started.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
+}
+
+#[test]
+fn an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out() {
+    let (began, requests) = std::sync::mpsc::sync_channel::<String>(16);
+    let began = Mutex::new(began);
+    let until_the_client_goes = |conn: &mut BufReader<UnixStream>| {
+        let _ = conn.read(&mut [0u8; 1]);
+    };
+    let engine = Engine::start(move |seen, out, conn| match (seen.method.as_str(), path(seen).as_str()) {
+        ("GET", "/containers/web/json") => json(out, "200 OK", INSPECT),
+        ("POST", "/containers/web/kill") => {
+            let _ = out.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+            let _ = began.lock().unwrap().send("kill".to_owned());
+        }
+        ("POST", "/containers/web/wait") => {
+            let _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let _ = began.lock().unwrap().send("wait".to_owned());
+            until_the_client_goes(conn);
+        }
+        ("POST", "/containers/web/attach") => {
+            let _ = out.write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+            let _ = began.lock().unwrap().send("attach".to_owned());
+            until_the_client_goes(conn);
+        }
+        _ => json(out, "404 Not Found", r#"{"message":"page not found"}"#),
+    });
+    let next = || requests.recv_timeout(Duration::from_secs(20)).expect("the engine hears from the client");
+
+    let (child, home) = spawn_client(&["-H", &engine.host(), "wait", "web"]);
+    assert_eq!(next(), "wait");
+    interrupt(&child);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), text(&out.stdout), text(&out.stderr)), (Some(130), String::new(), String::new()), "an interrupted request exits 128 plus the signal, silently");
+    let _ = std::fs::remove_dir_all(&home);
+
+    let (child, home) = spawn_client(&["-H", &engine.host(), "attach", "--no-stdin", "web"]);
+    let mut started = vec![next(), next()];
+    started.sort();
+    assert_eq!(started, ["attach", "wait"]);
+    for _ in 0..2 {
+        interrupt(&child);
+        assert_eq!(next(), "kill", "an interrupt goes to the container and the client streams on");
+    }
+    interrupt(&child);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), text(&out.stderr)), (Some(1), "\ngot 3 SIGTERM/SIGINTs, forcefully exiting\n".to_owned()));
+    let kills: Vec<String> = engine.seen().into_iter().filter(|s| s.target.contains("/kill")).map(|s| s.target).collect();
+    assert!(kills.len() >= 2 && kills.iter().all(|k| k == "/v1.47/containers/web/kill?signal=INT"), "{kills:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}

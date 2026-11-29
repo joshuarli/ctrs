@@ -28,14 +28,21 @@ struct Seen {
 }
 
 /// An answer: raw bytes written in pieces, with a pause between pieces so
-/// the client sees fragmented reads.
+/// the client sees fragmented reads, and the connection then held open
+/// for `hold`.
 struct Answer {
     pieces: Vec<Vec<u8>>,
+    hold: Duration,
 }
 
 impl Answer {
     fn raw(bytes: &[u8]) -> Self {
-        Answer { pieces: vec![bytes.to_vec()] }
+        Answer { pieces: vec![bytes.to_vec()], hold: Duration::ZERO }
+    }
+
+    /// `bytes`, then nothing more while the client waits for the rest.
+    fn stalled(bytes: &[u8]) -> Self {
+        Answer { pieces: vec![bytes.to_vec()], hold: Duration::from_secs(30) }
     }
 
     fn json(status: &str, body: &str) -> Self {
@@ -51,7 +58,7 @@ impl Answer {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"0\r\nTrailer: x\r\n\r\n");
-        Answer { pieces: wire.chunks(5).map(<[u8]>::to_vec).collect() }
+        Answer { pieces: wire.chunks(5).map(<[u8]>::to_vec).collect(), hold: Duration::ZERO }
     }
 }
 
@@ -153,6 +160,7 @@ fn serve(stream: UnixStream, log: &Mutex<Vec<Seen>>, respond: &Respond) {
             let _ = writer.flush();
             std::thread::sleep(Duration::from_millis(2));
         }
+        std::thread::sleep(answer.hold);
         if seen.target.ends_with("/_ping") {
             continue;
         }
@@ -580,4 +588,51 @@ fn config_json_formats_apply_unless_overridden() {
     assert_eq!(run(&["images"]), "nginx:1.27\nnginx:latest\nlocalhost:5000/pg:16\npostgres:<none>\n", "a repository with only a digest lists as <none>, as in images-fields");
     assert!(run(&["images", "--tree"]).starts_with("IMAGE "), "--tree wins over imagesFormat");
     let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn a_signal_while_saving_to_a_file_leaves_no_file_and_ends_the_client() {
+    use std::os::unix::process::ExitStatusExt;
+    let (arrived, requests) = std::sync::mpsc::sync_channel::<()>(8);
+    let arrived = Mutex::new(arrived);
+    let engine = FakeEngine::start(move |seen| {
+        if seen.target.ends_with("/_ping") {
+            return ping("1.47");
+        }
+        let _ = arrived.lock().unwrap().send(());
+        let head = b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nContent-Type: application/x-tar\r\nContent-Length: 1048576\r\n\r\n";
+        if seen.target.contains("names=c6-before") { Answer::stalled(head) } else { Answer::stalled(&[&head[..], &[7u8; 70_000][..]].concat()) }
+    });
+    let dir = scratch("save-signal");
+    let target = dir.join("out.tar");
+    for (image, signal) in [("c6-before", libc::SIGINT), ("c6-during", libc::SIGINT), ("c6-during", libc::SIGTERM), ("c6-during", libc::SIGHUP), ("c6-during", libc::SIGQUIT)] {
+        let home = scratch("home");
+        let child = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+            .args(["client", "-H", &engine.host(), "save", "-o"])
+            .arg(&target)
+            .arg(image)
+            .env_clear()
+            .env("HOME", &home)
+            .env("DOCKER_CONFIG", home.join("docker-config"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        requests.recv_timeout(Duration::from_secs(20)).expect("the client asks for the archive");
+        if image == "c6-during" {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.metadata().is_ok_and(|m| m.len() > 0)) {
+                assert!(std::time::Instant::now() < deadline, "the archive's first bytes never reached the temporary file");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // SAFETY: kill only sends a signal to the child this test started.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.signal(), Some(signal), "{image}: ends by the signal; stderr: {}", text(&out.stderr));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{image} {signal}: no file is left, found {left:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
