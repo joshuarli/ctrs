@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 103
+Next: 108
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -19,23 +19,14 @@ Next: 103
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-82 · P2 · stop -s SIG is not honored
-
-- **Area:** ctrs · runtime
-- **Where:** crates/ctrs/src/daemon/ops.rs stop
-- **Problem:** docker stop -s SIGUSR1 on ctrs exits 137 where Docker sends the signal (reference exit 42 with a handler) (C3).
-- **Recommendation:** Send the requested stop signal before the timeout kill, with a compat-semantics case.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-86 · P2 · logs of a large output return a fraction of what the container wrote
+### CTRS-103 · P2 · Attached docker run --rm keeps only its newest 1 MiB of logs
 
 - **Area:** ctrs · logging
-- **Where:** crates/ctrs/src/daemon/logfile.rs
-- **Problem:** A container writing 268 MB had only 21 MB returned by docker logs; Docker returned all of it (C3 bounded-memory case). May be rotation defaults or a drop.
-- **Recommendation:** Root-cause against json-file defaults (no rotation by default in Docker) and fix.
-- **Fix with:** root-cause
-- **Effort:** M
+- **Where:** crates/ctrs/src/daemon/logfile.rs keep_in_memory
+- **Problem:** A concurrent docker logs of an attached run --rm container returns only the newest 1 MiB; Docker returns everything (D12).
+- **Recommendation:** Keep the full log on disk for --rm containers until removal, as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -181,24 +172,6 @@ Next: 103
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-83 · P3 · Exec permission errors are worded so the CLI exits 125 instead of 126
-
-- **Area:** ctrs · runtime
-- **Where:** ctrs-init exec failure reporting
-- **Problem:** ctrs reports EACCES as Permission denied (os error 13); the Docker CLI maps Docker's permission denied wording to 126 (C3).
-- **Recommendation:** Report exec failures in runc wording.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-84 · P3 · Container inspect returns null PortBindings, ExposedPorts, Volumes and Tmpfs
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs container inspect
-- **Problem:** Docker returns {} or the set values; ctrs returns null (C3, with CTRS-59).
-- **Recommendation:** Return the stored values with Docker zero values.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-85 · P3 · cp archives drop hard links and extraction does not set directory times
 
 - **Area:** ctrs · archive
@@ -298,6 +271,33 @@ Next: 103
 - **Fix with:** reference-parity
 - **Effort:** M
 
+### CTRS-104 · P3 · commit drops the container --expose, -v and --stop-signal
+
+- **Area:** ctrs · commit
+- **Where:** crates/ctrs/src/daemon/ops.rs commit
+- **Problem:** Docker gives the new image the container exposed ports, volumes and stop signal; ctrs drops them (D12).
+- **Recommendation:** Carry the declared fields into the committed config.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-105 · P3 · A restarted container keeps its previous ExitCode while running
+
+- **Area:** ctrs · runtime
+- **Where:** crates/ctrs/src/daemon/engine.rs state
+- **Problem:** Docker resets State.ExitCode to 0 on start; ctrs keeps the old code (D12).
+- **Recommendation:** Reset on start.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-106 · P3 · exec -d of an unstartable program succeeds; exec -w creates a missing directory
+
+- **Area:** ctrs · exec
+- **Where:** crates/ctrs/src/daemon/api.rs exec start; ctrs-init exec
+- **Problem:** Docker fails exec -d of a missing program (CLI exits 1) and fails -w /nope with 127 and a chdir error; ctrs succeeds and creates the directory (D12).
+- **Recommendation:** Match both against the reference.
+- **Fix with:** reference-parity
+- **Effort:** S
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -376,15 +376,6 @@ Next: 103
 - **Where:** crates/ctrs/src/daemon/api.rs image prune
 - **Problem:** SpaceReclaimed includes layers other images still use.
 - **Recommendation:** Count only blobs actually freed.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-59 · P4 · Container inspect Config lacks the image ExposedPorts, StopSignal and Volumes
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs container inspect
-- **Problem:** Docker merges the image config into Config; ctrs omits these three though the runtime effects match.
-- **Recommendation:** Merge them into the inspect Config.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -522,4 +513,13 @@ Next: 103
 - **Recommendation:** Pick free ports per run and pull fixtures from the ECR Public mirror.
 - **Fix with:** root-cause
 - **Effort:** S
+
+### CTRS-107 · P4 · Log option validation differs; rotated files not gzipped; local LogPath set
+
+- **Area:** ctrs · logging
+- **Where:** crates/ctrs/src/daemon/logfile.rs
+- **Problem:** compress is not checked against max-size/max-file, local max-file=1 with compression is not refused, local max-size=0 or max-file=0 is refused where Docker accepts, errors come at create not start, rotated files are not gzipped, and inspect LogPath is set for local (D12).
+- **Recommendation:** Match Docker validation timing and rules; gzip rotated files.
+- **Fix with:** reference-parity
+- **Effort:** M
 

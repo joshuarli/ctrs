@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `bb7fe29` (D11 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (379/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `1b6b8bf` (D12 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (421/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -42,7 +42,7 @@ The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
 run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
-**Rows:** 135 — verified 126, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 137 — verified 128, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 This summary is not a count of fully compatible behaviors. A verified row
 can still disclose a mismatch or partial refusal in Notes; those exceptions
@@ -97,7 +97,7 @@ not establish native-client support.
 | NetworkingConfig: several networks, aliases, IPv4/IPv6 address, MAC | verified | e2e `static-*`, `ipv6-static*`, `dns-alias`; compose `scale-dns-every-replica` | |
 | PortBindings, PublishAllPorts, ExposedPorts | verified | e2e `port-*`, `udp-*` | |
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
-| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*` | lines up to 16 KiB stay whole |
+| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*`, `log-json-file-keeps-everything`, `log-local-keeps-20m-by-5`, `log-max-size-negative` | rotation defaults match Docker (json-file unbounded unless `max-size`; `local` 20 MiB × 5); lines up to 16 KiB stay whole; an attached `run --rm` keeps only its newest 1 MiB (CTRS-103); option checks differ in timing and edge cases (CTRS-107) |
 | LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown`, `log-blocking-*`, `log-non-blocking-*` | in blocking mode a slow destination holds back only its own container, as on Docker; after a kill ctrs delivers every held line where Docker drops them; TLS transports refused |
 | `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last; with only amd64 present ctrs prints no platform-mismatch warning (CTRS-47) |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
@@ -123,6 +123,8 @@ not establish native-client support.
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
 | prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
 | list filters | verified | e2e `filter-*` | |
+| run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs` | start errors carry a `run ID:` prefix instead of Docker's containerd chain (CTRS-62) |
+| `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
 | `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*` | a fresh container counts its mount points in the writable layer, so bytes differ (CTRS-100) |
 | checkpoint | refused | not routed | |
