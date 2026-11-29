@@ -990,6 +990,7 @@ def main() -> int:
             raise SystemExit(f"run.py: {host}: only unix:// endpoints are qualified")
     if args.plugins:
         refuse_without_entrypoint(Path(args.client).resolve())
+        args.plugins = str(Path(args.plugins).resolve())
     out = Path(args.out)
     if out.exists():
         shutil.rmtree(out)
