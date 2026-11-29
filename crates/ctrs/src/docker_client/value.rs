@@ -517,6 +517,25 @@ impl Value {
     }
 }
 
+/// Whether `encoding/json` decodes the object member `key` into a struct
+/// field whose JSON name is `name`, when no field's name is `key` itself:
+/// the names are equal under Unicode simple case folding. Docker's field
+/// names are ASCII, and the only other runes that fold to ASCII letters
+/// are U+017F (to `s`) and the Kelvin sign U+212A (to `k`).
+pub fn json_name_folds(key: &str, name: &str) -> bool {
+    let mut key = key.chars();
+    for n in name.chars() {
+        let matched = match key.next() {
+            Some(k) => k.eq_ignore_ascii_case(&n) || (k == '\u{17f}' && n.eq_ignore_ascii_case(&'s')) || (k == '\u{212a}' && n.eq_ignore_ascii_case(&'k')),
+            None => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    key.next().is_none()
+}
+
 /// A JSON parse error with `encoding/json`'s wording.
 #[derive(Debug, PartialEq, Eq)]
 pub struct JsonError(pub String);
@@ -526,7 +545,7 @@ pub struct JsonError(pub String);
 /// the value, and input that ends inside it is `unexpected end of JSON
 /// input`.
 pub fn parse_json(input: &[u8]) -> Result<Value, JsonError> {
-    let mut p = Parser { s: input, i: 0, depth: 0 };
+    let mut p = Parser { s: input, i: 0, depth: 0, members: Members::Merged };
     p.ws();
     let v = p.value().map_err(|e| e.unmarshal())?;
     p.ws();
@@ -558,7 +577,19 @@ impl DecodeError {
 /// and where it ends. Whatever follows it is not read, so it cannot fail
 /// the decode.
 pub fn decode(input: &[u8]) -> Result<(Value, usize), DecodeError> {
-    match prefix(input) {
+    decode_with(input, Members::Merged)
+}
+
+/// [`decode`], keeping every member of every object in document order, a
+/// repeated name included, for decoding into a Go struct as
+/// `encoding/json` does: it sets a field once for each member that
+/// names it.
+pub fn decode_members(input: &[u8]) -> Result<(Value, usize), DecodeError> {
+    decode_with(input, Members::All)
+}
+
+fn decode_with(input: &[u8], members: Members) -> Result<(Value, usize), DecodeError> {
+    match prefix(input, members) {
         Prefix::Value(v, end) => Ok((v, end)),
         Prefix::Space => Err(DecodeError::Eof),
         Prefix::Cut => Err(DecodeError::Invalid(JsonError("unexpected EOF".to_owned()))),
@@ -593,7 +624,7 @@ pub fn decode_stream(mut read: impl FnMut(usize) -> (Vec<u8>, Option<ReadEnd>)) 
         let (data, end) = read(capacity - buf.len());
         buf.extend_from_slice(&data);
         let at_eof = end == Some(ReadEnd::Eof);
-        match prefix(&buf) {
+        match prefix(&buf, Members::Merged) {
             Prefix::Value(Value::Number(_), n) if n == buf.len() && !at_eof => {}
             Prefix::Value(v, _) => return Ok(v),
             Prefix::Invalid(e) => return Err(DecodeError::Invalid(e)),
@@ -618,8 +649,8 @@ enum Prefix {
     Invalid(JsonError),
 }
 
-fn prefix(input: &[u8]) -> Prefix {
-    let mut p = Parser { s: input, i: 0, depth: 0 };
+fn prefix(input: &[u8], members: Members) -> Prefix {
+    let mut p = Parser { s: input, i: 0, depth: 0, members };
     p.ws();
     if p.i == input.len() {
         return Prefix::Space;
@@ -738,10 +769,20 @@ impl Fail {
     }
 }
 
+/// How an object's repeated member names parse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Members {
+    /// One entry per name, at its first place, holding its last value.
+    Merged,
+    /// Every member, in order.
+    All,
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     depth: usize,
+    members: Members,
 }
 
 impl Parser<'_> {
@@ -930,7 +971,7 @@ impl Parser<'_> {
             }
             self.ws();
             let v = self.value()?;
-            match entries.iter_mut().find(|(k, _): &&mut (String, Value)| *k == key) {
+            match entries.iter_mut().find(|(k, _): &&mut (String, Value)| *k == key).filter(|_| self.members == Members::Merged) {
                 Some(entry) => entry.1 = v,
                 None => entries.push((key, v)),
             }

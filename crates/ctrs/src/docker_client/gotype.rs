@@ -353,7 +353,7 @@ fn structure(ty: u16, fields: &'static [Field], raw: Option<&Value>) -> Value {
 fn lookup<'a>(entries: &'a [(String, Value)], name: &str, ty: u16) -> Option<&'a Value> {
     let mut found = None;
     for (k, v) in entries {
-        if k == name || (k.eq_ignore_ascii_case(name) && !json_names(ty).any(|n| n == k)) {
+        if k == name || (super::value::json_name_folds(k, name) && !json_names(ty).any(|n| n == k)) {
             found = Some(v);
         }
     }

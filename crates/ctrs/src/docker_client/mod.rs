@@ -199,9 +199,9 @@ pub struct ConfigFile {
     /// variable selects one. The context commands report it; endpoint
     /// selection does not read it.
     pub current_context: Option<String>,
-    /// The whole document, for the settings other commands read
-    /// (`networksFormat`, `pruneFilters`, credentials); `Null` when there
-    /// is no readable file.
+    /// The `ConfigFile` fields as Go decodes them, by their JSON names, for
+    /// the settings other commands read (`networksFormat`, `pruneFilters`,
+    /// `detachKeys`, `proxies`); `Null` when there is no readable file.
     pub document: serde_json::Value,
 }
 
@@ -813,20 +813,21 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
         return Ok(empty);
     }
     let mut mistyped = false;
-    let value = match value::decode(&bytes) {
-        Ok((value::Value::Map(entries), end)) => {
+    let value = match value::decode_members(&bytes) {
+        Ok((value::Value::Map(entries), _)) => {
+            let decoded = configfile::decode(&entries);
             match configfile::type_error(&entries) {
                 Some(error) => {
                     mistyped = true;
                     warn(cli, &error)?;
                 }
                 None => {
-                    if let Some(error) = auth::undecodable(&entries) {
+                    if let Some(error) = auth::undecodable(&decoded) {
                         warn(cli, &error)?;
                     }
                 }
             }
-            serde_json::from_slice::<serde_json::Value>(&bytes[..end]).unwrap_or(serde_json::Value::Null)
+            serde_json::from_str::<serde_json::Value>(&value::Value::Map(decoded).to_json()).expect("a decoded config.json is JSON")
         }
         Ok((value::Value::Nil, _)) | Err(value::DecodeError::Eof) => return Ok(empty),
         Ok((other, _)) => {

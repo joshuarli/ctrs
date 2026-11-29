@@ -89,7 +89,7 @@ impl Config {
     pub fn load(dir: PathBuf) -> io::Result<Config> {
         let path = dir.join("config.json");
         let value = match std::fs::read(&path) {
-            Ok(b) => super::value::decode_serde(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
+            Ok(b) => super::configfile::decode_serde(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Object(Default::default()),
             Err(e) => return Err(e),
         };
@@ -106,18 +106,17 @@ impl Config {
         Config::load(dir)
     }
 
-    /// The plugin settings of a parsed `config.json`. Keys match as the
-    /// Docker CLI's JSON decoding matches them: exactly, else ignoring case.
-    /// A value of the wrong kind decodes as nothing, as Go leaves it after
-    /// the warning `config.json`'s loader prints for it; a list item that
-    /// is not a path is skipped.
+    /// The plugin settings of a `config.json` decoded as Go decodes it
+    /// ([`super::configfile::decode_serde`]). A value of the wrong kind
+    /// decodes as nothing, as Go leaves it after the warning `config.json`'s
+    /// loader prints for it.
     pub fn from_value(dir: PathBuf, value: &Value) -> Result<Config, String> {
         let Value::Object(top) = value else { return Err("the configuration is not a JSON object".into()) };
-        let extra_dirs = match field(top, "cliPluginsExtraDirs") {
+        let extra_dirs = match top.get("cliPluginsExtraDirs") {
             Some(Value::Array(dirs)) => dirs.iter().filter_map(|d| d.as_str().map(PathBuf::from)).collect(),
             _ => Vec::new(),
         };
-        let aliases = match field(top, "aliases") {
+        let aliases = match top.get("aliases") {
             Some(Value::Object(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned()))).collect(),
             _ => BTreeMap::new(),
         };
@@ -132,10 +131,6 @@ impl Config {
         dirs.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
         dirs
     }
-}
-
-fn field<'a>(object: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
-    object.get(name).or_else(|| object.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
 }
 
 /// What a plugin says about itself (`docker-cli-plugin-metadata`).
@@ -245,6 +240,12 @@ fn exit_text(status: ExitStatus) -> String {
         (None, Some(sig)) => format!("signal: {sig}"),
         (None, None) => "exit status unknown".into(),
     }
+}
+
+/// A `Metadata` field's member, matched as `encoding/json` matches it:
+/// exactly, else ignoring case.
+fn field<'a>(object: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
+    object.get(name).or_else(|| object.iter().find(|(k, _)| super::value::json_name_folds(k, name)).map(|(_, v)| v))
 }
 
 fn parse_metadata(raw: &[u8]) -> Result<Metadata, String> {
@@ -978,18 +979,18 @@ mod tests {
     }
 
     #[test]
-    fn config_reads_extra_dirs_and_aliases_and_skips_wrong_types() {
-        let v = serde_json::json!({"cliPluginsExtraDirs": ["/a", "/b"], "aliases": {"builder": "buildx"}, "auths": {}});
-        let c = Config::from_value(PathBuf::from("/c"), &v).unwrap();
+    fn config_reads_extra_dirs_and_aliases_as_go_decodes_them() {
+        let config = |text: &str| Config::from_value(PathBuf::from("/c"), &super::super::configfile::decode_serde(text.as_bytes()).unwrap()).unwrap();
+        let c = config(r#"{"cliPluginsExtraDirs": ["/a", "/b"], "aliases": {"builder": "buildx"}, "auths": {}}"#);
         assert_eq!(c.extra_dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(c.aliases.get("builder").map(String::as_str), Some("buildx"));
-        let lower = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"clipluginsextradirs": ["/x"]})).unwrap();
-        assert_eq!(lower.extra_dirs, [PathBuf::from("/x")]);
-        let wrong = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"cliPluginsExtraDirs": "/a", "aliases": {"builder": 1, "x": "y"}})).unwrap();
+        assert_eq!(config(r#"{"clipluginsextradirs": ["/x"]}"#).extra_dirs, [PathBuf::from("/x")]);
+        let wrong = config(r#"{"cliPluginsExtraDirs": "/a", "aliases": {"builder": 1, "x": "y"}}"#);
         assert!(wrong.extra_dirs.is_empty(), "Go leaves a field of the wrong JSON kind empty");
-        assert_eq!(wrong.aliases.into_iter().collect::<Vec<_>>(), [("x".to_owned(), "y".to_owned())]);
-        let items = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"cliPluginsExtraDirs": [1, "/b"]})).unwrap();
-        assert_eq!(items.extra_dirs, [PathBuf::from("/b")]);
+        assert_eq!(wrong.aliases.into_iter().collect::<Vec<_>>(), [("builder".to_owned(), String::new()), ("x".to_owned(), "y".to_owned())], "a map element of the wrong kind is its zero value");
+        assert_eq!(config(r#"{"cliPluginsExtraDirs": [1, "/b"]}"#).extra_dirs, [PathBuf::new(), PathBuf::from("/b")], "a list item of the wrong kind is its zero value");
+        let merged = config(r#"{"ALIASES": {"builder": "buildx"}, "aliases": {"x": "y"}}"#);
+        assert_eq!(merged.aliases.len(), 2, "members of one map field add to its map");
     }
 
     #[test]

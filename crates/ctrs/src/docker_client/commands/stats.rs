@@ -354,10 +354,9 @@ fn run_stats(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -
             return super::joined(errors);
         }
     }
-    let config: Json = std::fs::read(cli.config_dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Json::Null);
     let mut format_text = parsed.last("format").unwrap_or("").to_owned();
     if format_text.is_empty() {
-        format_text = config.get("statsFormat").and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or("table").to_owned();
+        format_text = cli.config.document.get("statsFormat").and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or("table").to_owned();
     }
     if format_text == "table" {
         format_text = DEFAULT_TABLE.to_owned();

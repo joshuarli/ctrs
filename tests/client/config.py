@@ -343,6 +343,23 @@ def cases() -> list[Case]:
         ("the first of two", b'{"credsStore": 1.5, "psFormat": []}'),
     ]:
         c.append(Case(f"config type {label}", ["pull", "-q", ref], config=text))
+    pull, reg, stub = ["pull", "-q", f"{REGISTRY}/c4/app:1"], REGISTRY.encode(), {"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}
+    c += [
+        Case("config keys auths in another case", pull, config={"AUTHS": {REGISTRY: {"AUTH": good}}}),
+        Case("config keys auths members merge", pull, config=b'{"auths": {"other.test": {"auth": "eDp5"}}, "Auths": {"' + reg + b'": {"auth": "' + good.encode() + b'"}}}'),
+        Case("config keys credsStore in another case", pull, config={"CredsStore": "c4stub"}, stores=stub),
+        Case("config keys credHelpers in another case", pull, config={"CREDHELPERS": {REGISTRY: "c4stub"}}, stores=stub),
+        Case("config keys DOCKER_AUTH_CONFIG in another case", pull, config={}, env={"DOCKER_AUTH_CONFIG": json.dumps({"AUTHS": {REGISTRY: {"AUTH": good}}})}),
+        Case("config keys imagesFormat in another case", ["images"], config={"IMAGESFORMAT": "{{.Repository}}"}),
+        Case("config keys the last member wins", ["images"], config=b'{"imagesFormat": "A{{.ID}}", "IMAGESFORMAT": "B{{.ID}}", "imagesFormat": "C{{.ID}}"}'),
+        Case("config keys null keeps a string", ["images"], config=b'{"imagesFormat": "A{{.ID}}", "ImagesFormat": null}'),
+        Case("config keys Unicode case folding", ["images"], config='{"image\u017fFormat": "S{{.ID}}"}'.encode()),
+        Case("config keys delimiters count", ["images"], config={"images_format": "{{.ID}}"}),
+        Case("config keys a mistyped repeated member", ["images"], config=b'{"imagesFormat": 1, "imagesFormat": "B{{.ID}}"}'),
+        Case("config keys logout from auths in another case", ["logout", REGISTRY], config={"AUTHS": {REGISTRY: {"auth": good}}}),
+        Case("config keys logout from merged auths", ["logout", REGISTRY], config=b'{"auths": {"other.test": {"auth": "eDp5"}}, "Auths": {"' + reg + b'": {"AUTH": "' + good.encode() + b'"}}}'),
+        Case("config keys login into auths in another case", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={"AUTHS": {"other.test": other}}, stdin="good\n"),
+    ]
     for label, value in [("cut", '{"auths":'), ("array", "[1]"), ("second object", '{"auths": {}} {}'), ("closing brace after", '{"auths": {}} }'), ("base64", '{"auths": {"x": {"auth": "!!"}}}'), ("escape", '{"auths": {"\\q": {}}}')]:
         c.append(Case(f"DOCKER_AUTH_CONFIG {label}", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": good}}}, env={"DOCKER_AUTH_CONFIG": value}))
     ctx_env = {"DOCKER_HOST": "unix:///tmp/c4-config-host.sock"}

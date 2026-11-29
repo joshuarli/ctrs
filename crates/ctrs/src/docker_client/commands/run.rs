@@ -112,18 +112,11 @@ fn pull_option(cli: &Cli, command: &str, value: &str) -> Result<Pull, Failure> {
     }
 }
 
-/// The parts of `config.json` these commands read that the client's
-/// configuration does not keep: `detachKeys` and `proxies`.
-fn client_config(cli: &Cli) -> Value {
-    std::fs::read(cli.config_dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
-}
-
 /// `ParseProxyConfig`: the configured proxies, for the engine's host or
 /// `default`, as environment variables the `-e` values do not set.
 fn proxy_env(cli: &mut Cli, env: Vec<String>) -> Result<Vec<String>, Failure> {
-    let config = client_config(cli);
     let host = cli.endpoint()?.host.clone();
-    let proxies = config.get("proxies").cloned().unwrap_or(Value::Null);
+    let proxies = cli.config.document.get("proxies").cloned().unwrap_or(Value::Null);
     let chosen = proxies.get(&host).or_else(|| proxies.get("default")).cloned().unwrap_or(Value::Null);
     let mut keys: Vec<(String, Option<String>)> = Vec::new();
     for e in env {
@@ -255,7 +248,7 @@ fn run_run(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> 
         }
     }
     let flag_keys = parsed.last("detach-keys").unwrap_or("").to_owned();
-    let detach_keys = if flag_keys.is_empty() { client_config(cli).get("detachKeys").and_then(Value::as_str).unwrap_or("").to_owned() } else { flag_keys.clone() };
+    let detach_keys = if flag_keys.is_empty() { cli.config.document.get("detachKeys").and_then(Value::as_str).unwrap_or("").to_owned() } else { flag_keys.clone() };
     streams::validate_detach_keys(&flag_keys)?;
     let id = create_container(cli, &parsed, &container, pull).map_err(|f| if f.message.is_empty() { f } else { super::status_error(cli, "run", &f.message) })?;
     signals.set_on_terminate(OnTerminate::Note);

@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 
 use super::base64;
 use super::base64::Alphabet;
+use super::configfile;
 use super::value::Value;
 use super::Cli;
 use super::Failure;
@@ -68,8 +69,10 @@ impl AuthConfig {
     }
 }
 
-/// `config.json`, read keeping its key order so that a write changes only
-/// what it means to.
+/// `config.json`, read keeping its members and their order so that a write
+/// changes only what it means to. Reads see the fields as Go decodes them
+/// ([`configfile::decode`]); a write replaces every member that decodes into
+/// the field it changes with one member of the field's JSON name.
 pub struct ConfigDoc {
     path: PathBuf,
     root: Vec<(String, Value)>,
@@ -120,9 +123,9 @@ impl ConfigDoc {
                 return doc;
             }
         };
-        match super::value::decode(&bytes) {
+        match super::value::decode_members(&bytes) {
             Ok((Value::Map(entries), end)) => {
-                doc.mistyped = super::configfile::type_error(&entries).is_some();
+                doc.mistyped = configfile::type_error(&entries).is_some();
                 doc.root = entries;
                 if bytes[end..].iter().any(|b| !b" \t\r\n".contains(b)) {
                     doc.unreadable = Some("data follows the JSON object".to_owned());
@@ -139,12 +142,13 @@ impl ConfigDoc {
         &self.path
     }
 
-    fn get(&self, key: &str) -> Option<&Value> {
-        self.root.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    /// The field of JSON name `name`, as Go decodes the file.
+    fn get(&self, name: &str) -> Option<Value> {
+        configfile::decode(&self.root).into_iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
-    fn text(&self, key: &str) -> Option<String> {
-        self.get(key).and_then(go_string).filter(|s| !s.is_empty())
+    fn text(&self, name: &str) -> Option<String> {
+        self.get(name).as_ref().and_then(go_string).filter(|s| !s.is_empty())
     }
 
     /// The `auths` entries, decoded as `LoadFromReader` decodes them. An
@@ -156,7 +160,7 @@ impl ConfigDoc {
     fn auths(&self) -> Vec<(String, AuthConfig)> {
         let Some(Value::Map(entries)) = self.get("auths") else { return Vec::new() };
         entries
-            .iter()
+            .into_iter()
             .map(|(key, entry)| {
                 let field = |name: &str| entry.get(name).and_then(go_string).unwrap_or_default();
                 let mut auth = AuthConfig { username: field("username"), password: field("password"), server_address: key.clone(), identity_token: field("identitytoken"), registry_token: field("registrytoken"), auth: String::new() };
@@ -176,7 +180,7 @@ impl ConfigDoc {
                         }
                     }
                 }
-                (key.clone(), auth)
+                (key, auth)
             })
             .collect()
     }
@@ -191,17 +195,23 @@ impl ConfigDoc {
         self.text("credsStore").is_some() || matches!(self.get("credHelpers"), Some(Value::Map(m)) if !m.is_empty()) || !self.auths().is_empty()
     }
 
-    fn set(&mut self, key: &str, value: Value) {
-        match self.root.iter_mut().find(|(k, _)| k == key) {
-            Some(entry) => entry.1 = value,
-            None => self.root.push((key.to_owned(), value)),
+    /// Sets the field `name` to `value`, in the place of the first member
+    /// that decodes into it, which it replaces with all the others.
+    fn set(&mut self, name: &str, value: Value) {
+        match self.root.iter().position(|(k, _)| configfile::names_field(k, name)) {
+            Some(first) => {
+                self.root.retain(|(k, _)| !configfile::names_field(k, name));
+                self.root.insert(first, (name.to_owned(), value));
+            }
+            None => self.root.push((name.to_owned(), value)),
         }
     }
 
+    /// The `auths` entries as the file holds them, every member that decodes
+    /// into `auths` merged into one.
     fn auths_mut(&mut self) -> &mut Vec<(String, Value)> {
-        if !matches!(self.get("auths"), Some(Value::Map(_))) {
-            self.set("auths", Value::Map(Vec::new()));
-        }
+        let merged = configfile::raw_map(&self.root, "auths");
+        self.set("auths", Value::Map(merged));
         match self.root.iter_mut().find(|(k, _)| k == "auths") {
             Some((_, Value::Map(entries))) => entries,
             _ => unreachable!("auths was made a map above"),
@@ -211,7 +221,7 @@ impl ConfigDoc {
     /// Writes `currentContext`, or removes it for the default context.
     pub fn set_current_context(&mut self, name: &str) {
         if name.is_empty() {
-            self.root.retain(|(k, _)| k != "currentContext");
+            self.root.retain(|(k, _)| !configfile::names_field(k, "currentContext"));
         } else {
             self.set("currentContext", Value::str(name));
         }
@@ -537,10 +547,12 @@ fn signal_name(signal: i32) -> String {
     }
 }
 
-/// `parseEnvConfig`: `{"auths": {HOST: {"auth": BASE64}}}`, nothing else.
+/// `parseEnvConfig`: `{"auths": {HOST: {"auth": BASE64}}}`, nothing else,
+/// with names matched as `encoding/json` matches them and every `auths`
+/// member added to one map.
 fn parse_env_config(text: &str) -> Result<Vec<(String, AuthConfig)>, String> {
     let bytes = text.as_bytes();
-    let (value, end) = match super::value::decode(bytes) {
+    let (value, end) = match super::value::decode_members(bytes) {
         Ok(decoded) => decoded,
         Err(super::value::DecodeError::Eof) => return Ok(Vec::new()),
         Err(e) => return Err(e.text()),
@@ -553,26 +565,35 @@ fn parse_env_config(text: &str) -> Result<Vec<(String, AuthConfig)>, String> {
         Value::Nil => Vec::new(),
         other => return Err(format!("json: cannot unmarshal {} into Go value of type configfile.configEnv", other.json_kind())),
     };
-    let mut out = Vec::new();
+    let names = |key: &str, name: &str| key == name || super::value::json_name_folds(key, name);
+    let mut merged: Vec<(String, String)> = Vec::new();
     for (key, v) in &root {
-        if key != "auths" {
+        if !names(key, "auths") {
             return Err(format!("json: unknown field {}", super::template::go_quote(key)));
         }
         let Value::Map(auths) = v else { continue };
         for (addr, entry) in auths {
             let Value::Map(fields) = entry else { continue };
-            for (name, _) in fields {
-                if name != "auth" {
+            let mut auth = String::new();
+            for (name, value) in fields {
+                if !names(name, "auth") {
                     return Err(format!("json: unknown field {}", super::template::go_quote(name)));
                 }
+                auth = value.text().to_owned();
             }
-            let auth = entry.get("auth").map(|a| a.text().to_owned()).unwrap_or_default();
-            if auth.is_empty() {
-                return Err(format!("DOCKER_AUTH_CONFIG environment variable is missing key `auth` for {addr}"));
+            match merged.iter_mut().find(|(a, _)| a == addr) {
+                Some(slot) => slot.1 = auth,
+                None => merged.push((addr.clone(), auth)),
             }
-            let (username, password) = decode_auth_checked(&auth)?;
-            out.push((addr.clone(), AuthConfig { username, password, server_address: addr.clone(), ..AuthConfig::default() }));
         }
+    }
+    let mut out = Vec::new();
+    for (addr, auth) in merged {
+        if auth.is_empty() {
+            return Err(format!("DOCKER_AUTH_CONFIG environment variable is missing key `auth` for {addr}"));
+        }
+        let (username, password) = decode_auth_checked(&auth)?;
+        out.push((addr.clone(), AuthConfig { username, password, server_address: addr, ..AuthConfig::default() }));
     }
     Ok(out)
 }
