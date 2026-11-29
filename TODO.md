@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 111
+Next: 116
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -9,15 +9,6 @@ Next: 111
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
-
-### CTRS-103 · P2 · Attached docker run --rm keeps only its newest 1 MiB of logs
-
-- **Area:** ctrs · logging
-- **Where:** crates/ctrs/src/daemon/logfile.rs keep_in_memory
-- **Problem:** A concurrent docker logs of an attached run --rm container returns only the newest 1 MiB; Docker returns everything (D12).
-- **Recommendation:** Keep the full log on disk for --rm containers until removal, as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -109,15 +100,6 @@ Next: 111
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-60 · P3 · commit of a never-started container fails with chroot: No such file or directory
-
-- **Area:** ctrs · commit
-- **Where:** crates/ctrs/src/daemon/ops.rs commit; ctrs-init layer job
-- **Problem:** Docker commits a created container; ctrs fails because its rootfs was never prepared.
-- **Recommendation:** Prepare the rootfs (or diff against the image directly) for created containers, with an e2e case.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-64 · P3 · ctrs client info and --help do not list plugins
 
 - **Area:** ctrs client · plugins
@@ -169,15 +151,6 @@ Next: 111
 - **Where:** ctrs-init archive and extract
 - **Problem:** docker cp from ctrs loses hard links and leaves extracted directory mtimes at now; Docker keeps both (C3).
 - **Recommendation:** Emit hard links in tar and set directory times after extraction.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-87 · P3 · events lack attach and order die before start
-
-- **Area:** ctrs · events
-- **Where:** crates/ctrs/src/daemon/events
-- **Problem:** Docker emits attach events and orders start before die; ctrs does not (C3); network events are absent entirely (C4 E28).
-- **Recommendation:** Emit Docker event set and order, including network events.
 - **Fix with:** reference-parity
 - **Effort:** M
 
@@ -253,33 +226,6 @@ Next: 111
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-104 · P3 · commit drops the container --expose, -v and --stop-signal
-
-- **Area:** ctrs · commit
-- **Where:** crates/ctrs/src/daemon/ops.rs commit
-- **Problem:** Docker gives the new image the container exposed ports, volumes and stop signal; ctrs drops them (D12).
-- **Recommendation:** Carry the declared fields into the committed config.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-105 · P3 · A restarted container keeps its previous ExitCode while running
-
-- **Area:** ctrs · runtime
-- **Where:** crates/ctrs/src/daemon/engine.rs state
-- **Problem:** Docker resets State.ExitCode to 0 on start; ctrs keeps the old code (D12).
-- **Recommendation:** Reset on start.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-106 · P3 · exec -d of an unstartable program succeeds; exec -w creates a missing directory
-
-- **Area:** ctrs · exec
-- **Where:** crates/ctrs/src/daemon/api.rs exec start; ctrs-init exec
-- **Problem:** Docker fails exec -d of a missing program (CLI exits 1) and fails -w /nope with 127 and a chdir error; ctrs succeeds and creates the directory (D12).
-- **Recommendation:** Match both against the reference.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-108 · P3 · ctrs-client link missing from xtask linux output and install paths
 
 - **Area:** ctrs · packaging
@@ -287,6 +233,33 @@ Next: 111
 - **Problem:** C6 made cargo xtask host create target/release/ctrs-client -> ctrs; xtask linux output and installers do not, so plugin commands fail there (rest of CTRS-66).
 - **Recommendation:** Create the link in every build and install path (C5).
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-111 · P3 · run -u USER -w DIR fails when only root can enter DIR
+
+- **Area:** ctrs · runtime
+- **Where:** ctrs-init container start
+- **Problem:** Docker runs it because runc enters the directory as root first; ctrs fails with working directory: Permission denied (D13).
+- **Recommendation:** chdir as root before dropping privileges, as runc does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-112 · P3 · Restart-policy backoff shows exited instead of restarting
+
+- **Area:** ctrs · runtime
+- **Where:** crates/ctrs/src/daemon/engine.rs restart policy
+- **Problem:** Docker shows restarting with State.Restarting true during backoff (D13).
+- **Recommendation:** Track and report the restarting state.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-113 · P3 · No volume mount/unmount events
+
+- **Area:** ctrs · events
+- **Where:** crates/ctrs/src/daemon/events
+- **Problem:** Docker emits volume mount and unmount events around container start and stop; ctrs does not (D13).
+- **Recommendation:** Emit them.
+- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
@@ -529,6 +502,24 @@ Next: 111
 - **Where:** tests/client/plugins.py, tests/client/run.py
 - **Problem:** Socket paths under a worktree .work exceed 104 bytes; run.py writes scratch to /tmp instead of the checkout .work.
 - **Recommendation:** Use a short per-run socket dir and TMPDIR-respecting scratch.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-114 · P4 · State and commit details: FinishedAt cleared on restart, commit history text, Env order, prune reclaimed 0
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/
+- **Problem:** FinishedAt is cleared when a container starts again (Docker keeps it); commit history reads docker commit ID (Docker records the joined Cmd); Config.Env lists image variables first (Docker lists the container own first); container prune SpaceReclaimed is always 0 (D13).
+- **Recommendation:** Match each.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-115 · P4 · compat-semantics ulimit-inspect-none and image-in-use-mark depend on the invoking shell
+
+- **Area:** tests · compat
+- **Where:** tests/compat-semantics.sh
+- **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
+- **Recommendation:** Make the cases independent of the invoking shell environment.
 - **Fix with:** root-cause
 - **Effort:** S
 
