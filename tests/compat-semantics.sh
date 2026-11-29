@@ -3209,6 +3209,7 @@ fi
 if named_section socket-streams; then
   section "socket streams"
   eq socket-copy-out-keeps-exec-responsive "exec answered and copy completed" python3 "$here/lib/socket_archive.py" "$ENGINE"
+  has socket-relay-keeps-exec-responsive "relay held; exec answered in" python3 "$here/lib/socket_relay.py" "$ENGINE"
 fi
 
 if want mirrors && [ -z "${CTRS_TEST_MIRROR_SOCKET:-}" ]; then
