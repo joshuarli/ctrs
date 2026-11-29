@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 42
+Next: 47
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -8,24 +8,6 @@ Next: 42
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
-- **Effort:** M
-
-### CTRS-40 · P2 · Multi-platform default-driver builds get the local single-platform pull for every platform
-
-- **Area:** ctrs · build mirror
-- **Where:** crates/ctrs/src/daemon/mirror.rs (manifest GET answers a local pull); ctrs-image pull keeps one platform
-- **Problem:** A FROM of an image pulled locally for one platform is served by the build mirror as a single manifest, which BuildKit accepts for every platform: the amd64 child of a two-platform build gets arm64 alpine (same layer in both children). Docker resolves each platform from the registry index.
-- **Recommendation:** Keep the registry index as the root on pull, serve that index from the mirror, and let absent children fall through to the registry; test with compat-buildx multiplatform-image run --platform linux/amd64.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-41 · P2 · buildx cancel: the interrupted client never exits after SIGINT
-
-- **Area:** ctrs · buildkit session
-- **Where:** crates/ctrs/src/daemon/buildgrpc.rs and the /session hijack; tests/compat-buildx.sh cancel
-- **Problem:** compat-buildx cancel fails on both the default and container drivers at d61f610 and later: after SIGINT the buildx client keeps running instead of exiting, where Docker cancels the solve and the client exits. It passed at d670da8.
-- **Recommendation:** Bisect d670da8..d61f610, find which side holds the session or solve stream open after the client cancels, and fix it with the cancel case as the regression.
-- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -109,6 +91,24 @@ Next: 42
 - **Fix with:** reference-parity
 - **Effort:** M
 
+### CTRS-42 · P3 · compose cancel cases hang on macOS when TMPDIR is longer than 59 bytes
+
+- **Area:** tests · compose
+- **Where:** tests/compose.py cancel-build-*, cancelup-*
+- **Problem:** The docker CLI passes SIGINT to plugins through $TMPDIR/docker_cli_<32 hex>; past the 104-byte macOS socket path limit it never forwards the first SIGINT, so the compose cancel cases wait instead of failing clearly (found in CTRS-41).
+- **Recommendation:** Apply the compat-buildx TMPDIR guard to the compose cancel cases.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-43 · P3 · docker run without --platform runs the platform pulled last, not the host platform
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs-image/src/store.rs image lookup; daemon create
+- **Problem:** With an image root holding several platforms, ctrs picks the last-pulled record; Docker 29 containerd store runs the host platform when the index has it.
+- **Recommendation:** Resolve an unqualified name to the host platform of its root when present, with a differential against the reference.
+- **Fix with:** reference-parity
+- **Effort:** S
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -126,4 +126,31 @@ Next: 42
 - **Recommendation:** Apply each through the network attach options and the guest firewall, with differential tests.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-44 · P4 · Pull does not fetch the platform attestation manifest
+
+- **Area:** ctrs-image · pull
+- **Where:** crates/ctrs-image/src/registry.rs pull
+- **Problem:** Docker 29 pulls the attestation manifest for the pulled platform, visible in docker save; ctrs keeps only the platform manifest.
+- **Recommendation:** Fetch the attestation manifest that references the pulled platform and keep it under the root.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
+
+- **Area:** tests · buildx
+- **Where:** tests/compat-buildx.sh inline and authbase cases
+- **Problem:** localhost:PORT/compat/inline:v1 and localhost:PORT/compat/authbase:v1 stay after the suite.
+- **Recommendation:** Remove them in the cases cleanup.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-46 · P4 · Broken rustdoc link in ctrs-image tags.rs
+
+- **Area:** ctrs-image · docs
+- **Where:** crates/ctrs-image/src/tags.rs:3
+- **Problem:** The [path] intra-doc link does not resolve.
+- **Recommendation:** Point it at the item it names or drop the brackets.
+- **Fix with:** root-cause
+- **Effort:** S
 

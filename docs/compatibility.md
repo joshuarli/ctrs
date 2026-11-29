@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | `8354088` for the Compose, ecosystem and e2e results; `95d9865` for `tests/compat-buildx.sh` (default 164/168, container 126/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
+| ctrs | `8354088` for the Compose, ecosystem and e2e results; `4a83e63` for `tests/compat-buildx.sh` (default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -36,15 +36,13 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | `tests/ecosystem/testcontainers.py` | 0 / 6 (defaults); 10 / 1 with `TESTCONTAINERS_HOST_OVERRIDE` | 11 / 0 |
 | `tests/ecosystem/devcontainer.py` | 1 / 1 | 12 / 0 |
 | `conformance/http/connection-close.py` | pass (D4 lane) | pass |
-| `tests/e2e.sh` (ctrs only, unchanged since `8354088`) | 498 / 11 | — |
+| `tests/e2e.sh` (ctrs only, at `da6606a` with the 2026-11-28 `Image`) | 525 / 0 | — |
 
 The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
-run. The 11 `tests/e2e.sh` failures are the bind-event checks, which need
-guest kernel patches this run's `Image` predates; that row rests on the last
-green full run at `b5ec34b`.
+run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `da6606a` run.
 
-**Rows:** 130 — verified 107 (one of them at `b5ec34b`), unqualified 8, refused 8, wrong 7. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 130 — verified 109, unqualified 8, refused 8, wrong 5. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -59,7 +57,7 @@ green full run at `b5ec34b`.
 | RestartPolicy | verified | e2e `on-failure`, `always`, `stop-ends-always`; compose `recovery-restart-policy-honored` | |
 | AutoRemove | verified | e2e `rm-with-restart-refused` and every `--rm` run | |
 | Binds and Mounts: bind, volume (copy-up, nocopy), tmpfs | verified | e2e `bind-read`, `bind-write`, `bind-ro`, `bind-file`, `vol-*`, `tmpfs*`, `anon-from-image`; compose `bind-*` | |
-| Bind change notification: Mac edits raise inotify events | verified at `b5ec34b` | e2e `bind-inotify-*`, `bind-mixed-writer`, `bind-root-churn`, `bind-rescan-keeps-mounts` | failed in this run: the guest kernel asset predates the patches |
+| Bind change notification: Mac edits raise inotify events | verified | e2e `bind-inotify-*`, `bind-mixed-writer`, `bind-root-churn`, `bind-rescan-keeps-mounts` | |
 | Bind sources through symlinks, spaces, non-ASCII | verified | compose `bind-symlinked-project-up`, `bind-through-symlink-cli`, `bind-unicode-space-path` | |
 | Mounts: missing bind source | verified | e2e `bind-mount-missing`; compose `bind-missing-source-refused` | |
 | Mounts: volume driver options (`type=nfs`, `o=bind`) | unqualified | `daemon/volumes.rs` | |
@@ -121,9 +119,9 @@ green full run at `b5ec34b`.
 | --- | --- | --- | --- |
 | pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth` | |
 | pull `--all-tags` | wrong | `api.rs` `pull` | an absent tag pulls `latest` only |
-| push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms pushes the one present, with Docker's message |
+| push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms, as a pull's does, pushes the one present, with Docker's message; after that push RepoDigests name the pushed manifest, where Docker 29 names the index |
 | tag, remove | verified | e2e `tag*`, `rmi*` | |
-| save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`) |
+| save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; a pull keeps no attestation manifest (CTRS-44) |
 | import | unqualified | `api.rs` `import_image` | |
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
@@ -147,11 +145,11 @@ green full run at `b5ec34b`.
 | docker-container builder, every case above | verified | compat-buildx `container` | |
 | Secrets, SSH, registry auth, named contexts (directory and `docker-image://`), cache local/registry/inline, Bake | verified | compat-buildx `secret`, `ssh`, `auth`, `contexts`, `context-local-image`, `cache-*`, `bake` | both drivers |
 | Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart`; compat-buildx `engine-restart` | |
-| Build cancellation by the buildx client | wrong | compat-buildx `cancel` fails on both drivers from `d61f610`; passed at `d670da8`; compose `cancel-build-*` passed at `8354088` | the client never exits after SIGINT; CTRS-41 |
+| Build cancellation by the buildx client | verified | compat-buildx `cancel` on both drivers; compose `cancel-build-*` | on macOS the docker CLI forwards SIGINT to buildx only with a TMPDIR of at most 59 bytes, on any engine (CTRS-41; compose guard CTRS-42) |
 | Builder restart | verified | compat-buildx `builder-restart` | |
 | Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
 | Local multi-platform index, explicit SBOM and provenance, `docker load` of a multi-platform archive | verified | compat-buildx `multiplatform-image`, `attest-image`, `load-multiplatform-oci`, `load-sbom-oci` | `--load` of these is still refused by buildx, since ctrs reports no containerd store |
-| Other platforms of a default-driver multi-platform build from a locally pulled base | wrong | compat-buildx `multiplatform-image` `run --platform linux/amd64` | the build mirror serves the local single-platform pull for every platform; CTRS-40 |
+| Other platforms of a default-driver multi-platform build from a locally pulled base | verified | compat-buildx `multiplatform-image`, `load-multiplatform-oci` `run --platform linux/amd64` | pulls keep the registry's index as their root; a base pulled before `da6606a` must be pulled again |
 | buildx automatic provenance in the local copy | verified | compat-buildx `provenance-default` | |
 | `docker load` of a single-platform OCI layout | verified | compat-buildx `load-oci` | |
 | Classic builder (`/build`) | unqualified | `daemon/builder.rs` | |
