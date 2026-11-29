@@ -308,8 +308,10 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
         io::copy(&mut f, &mut w)?;
         Ok(w.finish()?)
     })();
-    if pause {
-        let _ = engine.resume(&id);
+    if pause
+        && let Err(e) = engine.resume(&id)
+    {
+        crate::diag::warn!("container not resumed after its commit", id = &id[..12], error = format!("{e:?}"));
     }
     // An uncompressed layer: its digest is its diff id.
     let (digest, size) = layer?;
