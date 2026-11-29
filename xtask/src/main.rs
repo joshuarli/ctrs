@@ -204,6 +204,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// The revision `crates/ctrs/build.rs` embeds, read here because the Linux
+/// build container cannot read the checkout's Git directory.
+fn source_revision(root: &Path) -> String {
+    match Command::new("git").arg("-C").arg(root).args(["rev-parse", "--short", "HEAD"]).output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        _ => String::new(),
+    }
+}
+
 fn run(cmd: &mut Command) -> io::Result<()> {
     let status = cmd.status()?;
     if !status.success() {
@@ -347,6 +356,7 @@ fn linux(root: &Path, arch: Arch) -> io::Result<()> {
 fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
     let out = arch.linux_out();
     let cache = arch.linux_cache();
+    let commit = format!("CTRS_GIT_COMMIT={}", source_revision(root));
     /// The platform the Linux builds run on: the host's own architecture.
     /// The arm64 cross path runs the matching variant of the pinned
     /// toolchain, natively, wherever it runs.
@@ -373,6 +383,8 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                     // messense ships aarch64-unknown-linux-musl-gcc; the repo's
                     // guest config wants rust-lld, which cannot drive crt paths
                     // for the full release build.
+                    "-e",
+                    &commit,
                     "-e",
                     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-unknown-linux-musl-gcc",
                     // The user's global config injects a mold -B path; override it.
@@ -405,6 +417,8 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                     "-e",
                     &format!("CARGO_TARGET_DIR=/src/target/{out}"),
                     // The repo's cross-linking setting is for the guest build from macOS.
+                    "-e",
+                    &commit,
                     "-e",
                     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc",
                     // The user's global config injects a mold -B path; override it.

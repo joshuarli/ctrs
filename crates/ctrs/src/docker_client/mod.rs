@@ -588,7 +588,7 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
     }
     let Some((name, args)) = rest.split_first() else {
         if cli.globals.version {
-            let text = format!("{} version {}\n", cli.program, env!("CARGO_PKG_VERSION"));
+            let text = format!("{} version {}, build {}\n", cli.program, env!("CARGO_PKG_VERSION"), version::GIT_COMMIT);
             return cli.out(&text);
         }
         let text = top_help(&cli.program);

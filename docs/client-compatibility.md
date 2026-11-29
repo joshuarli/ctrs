@@ -339,7 +339,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `-D`, `--debug`, `DEBUG` | verified | verified | verified | logrus's debug lines (`[hijack] End of stdout`, `End of stdin`, `collecting stats for container`), in its plain form, also on a terminal; a `DEBUG` in the environment is debug mode for `info` (lane C8); four-cell `debug run`, `debug run stdin`, `debug stats missing`, offline `debug_mode_comes_from_the_flag_or_the_environment` |
 | `-l`, `--log-level` | verified | verified | verified | Docker's levels and error; `-D` raises the level after it (lane C8); four-cell `log level debug run`, `log level fatal stats missing`, `cases.txt` `log-level-*` |
 | `--tls`, `--tlsverify`, `--tlscacert`, `--tlscert`, `--tlskey`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY` | — | unqualified | — | accepted and ignored for Unix sockets, as Docker ignores them |
-| `-v`, `--version` | — | intentional | intentional | prints `ctrs client version VERSION`, with no source revision (Docker prints its commit); embedding one needs a build script (CTRS-77) |
+| `-v`, `--version` | — | intentional | intentional | prints `ctrs client version VERSION, build REVISION`, Docker's form with ctrs's name and version; REVISION is `git rev-parse --short HEAD` at build time (`crates/ctrs/build.rs`), as Docker's `GITCOMMIT`, and also fills `{{.Client.GitCommit}}` and `version`'s `Git commit:` |
 | Unknown global option | verified | verified | verified | case `unknown global flag` (125) |
 | `--` before the command | identity | verified | verified | case `double dash` |
 | A closed stdout | — | unqualified | — | dies by SIGPIPE, as a Go program does |

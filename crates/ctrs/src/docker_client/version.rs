@@ -57,6 +57,7 @@ pub fn go_os_arch() -> (&'static str, &'static str) {
 /// The client half of `docker version` and `docker info`.
 pub struct ClientVersion {
     pub version: String,
+    pub git_commit: String,
     pub api_version: String,
     pub default_api_version: String,
     pub os: String,
@@ -67,7 +68,7 @@ pub struct ClientVersion {
 impl ClientVersion {
     pub fn new(context: &str, api_version: &str) -> Self {
         let (os, arch) = go_os_arch();
-        ClientVersion { version: env!("CARGO_PKG_VERSION").to_owned(), api_version: api_version.to_owned(), default_api_version: MAX_API_VERSION.to_owned(), os: os.to_owned(), arch: arch.to_owned(), context: context.to_owned() }
+        ClientVersion { version: env!("CARGO_PKG_VERSION").to_owned(), git_commit: GIT_COMMIT.to_owned(), api_version: api_version.to_owned(), default_api_version: MAX_API_VERSION.to_owned(), os: os.to_owned(), arch: arch.to_owned(), context: context.to_owned() }
     }
 
     /// The Go `clientVersion` fields, for templates.
@@ -77,7 +78,7 @@ impl ClientVersion {
             ("Version".to_owned(), Value::str(&self.version)),
             ("APIVersion".to_owned(), Value::str(&self.api_version)),
             ("DefaultAPIVersion".to_owned(), Value::str(&self.default_api_version)),
-            ("GitCommit".to_owned(), Value::str("")),
+            ("GitCommit".to_owned(), Value::str(&self.git_commit)),
             ("GoVersion".to_owned(), Value::str("")),
             ("Os".to_owned(), Value::str(&self.os)),
             ("Arch".to_owned(), Value::str(&self.arch)),
@@ -93,6 +94,9 @@ impl ClientVersion {
             out.push(("ApiVersion".to_owned(), Value::str(&self.api_version)));
         }
         out.push(("DefaultAPIVersion".to_owned(), Value::str(&self.default_api_version)));
+        if !self.git_commit.is_empty() {
+            out.push(("GitCommit".to_owned(), Value::str(&self.git_commit)));
+        }
         out.push(("Os".to_owned(), Value::str(&self.os)));
         out.push(("Arch".to_owned(), Value::str(&self.arch)));
         out.push(("Context".to_owned(), Value::str(&self.context)));
@@ -102,6 +106,10 @@ impl ClientVersion {
 
 /// The client's platform name, where Docker prints its edition.
 pub const PLATFORM: &str = "ctrs";
+
+/// The source revision the client was built from, where Docker prints its
+/// `GITCOMMIT`; empty for a build outside a Git checkout.
+pub const GIT_COMMIT: &str = env!("CTRS_GIT_COMMIT");
 
 /// A Go struct value for templates, with an optional JSON view.
 pub fn object(type_name: &str, fields: Vec<(&str, Value)>, json: Option<Value>) -> Value {
@@ -159,7 +167,7 @@ fn default_text(client: &ClientVersion, server: Option<&Value>) -> String {
     if client.api_version != client.default_api_version {
         text.push_str(&format!(" (downgraded from {})", client.default_api_version));
     }
-    text.push_str(&format!("\n OS/Arch:\t{}/{}\n Context:\t{}", client.os, client.arch, client.context));
+    text.push_str(&format!("\n Git commit:\t{}\n OS/Arch:\t{}/{}\n Context:\t{}", client.git_commit, client.os, client.arch, client.context));
     if let Some(server) = server {
         let (platform, list) = components(server);
         text.push_str(&server_section(&platform, &list));

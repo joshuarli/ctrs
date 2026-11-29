@@ -229,6 +229,23 @@ fn help_is_offline_and_reaches_the_right_stream() {
 }
 
 #[test]
+fn version_names_the_source_revision_as_dockers_git_commit() {
+    let git = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    let revision = if git.status.success() { text(&git.stdout).trim().to_owned() } else { String::new() };
+    for flag in ["--version", "-v"] {
+        let out = client(&[flag], &[]);
+        assert_exit(&out, 0);
+        assert_eq!(text(&out.stdout), format!("ctrs client version {}, build {revision}\n", env!("CARGO_PKG_VERSION")), "Docker prints `Docker version VERSION, build GITCOMMIT`");
+    }
+    let out = client(&["-H", "unix:///nonexistent/x.sock", "version", "--format", "{{.Client.GitCommit}}|{{json .Client}}"], &[]);
+    assert_exit(&out, 1);
+    let json = format!(r#""DefaultAPIVersion":"1.57","GitCommit":"{revision}","Os":"#);
+    assert!(text(&out.stdout).starts_with(&format!("{revision}|")) && text(&out.stdout).contains(&json), "{}", text(&out.stdout));
+    let out = client(&["-H", "unix:///nonexistent/x.sock", "version"], &[]);
+    assert!(text(&out.stdout).contains(&format!("\n Git commit:        {revision}\n OS/Arch:")), "{}", text(&out.stdout));
+}
+
+#[test]
 fn flag_boundaries_keep_command_arguments() {
     let out = client(&["run", "alpine", "--help"], &[]);
     assert_exit(&out, 1);
