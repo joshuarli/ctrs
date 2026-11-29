@@ -18,6 +18,6 @@ c4vol                                                              1         4.0
 
 Build cache usage: 4.096kB
 
-CACHE ID        CACHE TYPE     SIZE      CREATED       LAST USED           USAGE     SHARED
-c4cache2abcd*   source.local   512B      2 hours ago                       1         true
-c4cache1abcd    regular        4.1kB     2 hours ago   About an hour ago   2         false
+CACHE ID        CACHE TYPE     SIZE      CREATED       LAST USED     USAGE     SHARED
+c4cache2abcd*   source.local   512B      6 years ago                 1         true
+c4cache1abcd    regular        4.1kB     6 years ago   5 years ago   2         false

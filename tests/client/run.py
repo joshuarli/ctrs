@@ -414,7 +414,7 @@ def c4_cases() -> list[Case]:
     add("system prune filter declined", "system", "prune", "--filter", "label=c4.prune=yes", "--filter", "until=24h", stdin="n\n")
     add("system prune volumes until", "system", "prune", "-f", "--volumes", "--filter", "until=1h")
     add("system prune label", "system", "prune", "-f", "--filter", "label=c4.prune=yes", ids=True,
-        setup=[rm("c4-prune"), ["-", "network", "rm", "c4net-p"], ["create", "--name", "c4-prune", "--label", "c4.prune=yes", "{image}"], prune_net, import_labelled],
+        setup=[["-", "@sh", "curl -s -o /dev/null --unix-socket ${DOCKER_HOST#unix://} -X POST 'http://x/build/prune?all=1'"], rm("c4-prune"), ["-", "network", "rm", "c4net-p"], ["create", "--name", "c4-prune", "--label", "c4.prune=yes", "{image}"], prune_net, import_labelled],
         probes=[["ps", "-a", "-q", "-f", "label=c4.prune=yes"], ["network", "ls", "-q", "-f", "label=c4.prune=yes"], ["images", "-a", "-q", "-f", "label=c4.prune=yes"]],
         cleanup=[rm("c4-prune"), ["-", "network", "rm", "c4net-p"], prune_images])
 

@@ -62,7 +62,8 @@ top	top web
 port	port web
 port-private	port web 80/tcp
 diff	diff web
-pause	pause web missing
+pause	pause web
+pause-missing	pause missing
 update	update --memory 64m --restart always web
 rename	rename web web2
 commit	commit -m c4 -c 'ENV A=1' web c4/com:1
