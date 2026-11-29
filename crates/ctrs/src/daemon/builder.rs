@@ -1430,6 +1430,7 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
         }
     }
     let _busy = Busy::new();
+    let _reading = super::mirror::reading(&engine.store);
     http::begin_stream(w, 200, "application/json")?;
     let probe = w.try_clone()?;
     let began = Instant::now();

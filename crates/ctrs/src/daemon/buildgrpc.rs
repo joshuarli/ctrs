@@ -876,6 +876,7 @@ fn parse_exporter(msg: &[u8]) -> Option<(String, Vec<(String, String)>)> {
 type Pending = Arc<Mutex<HashMap<u32, Vec<Load>>>>;
 
 fn grpc(engine: &Arc<Engine>, early: Vec<u8>, sock: UnixStream, backend: UnixStream) -> io::Result<()> {
+    let _reading = super::mirror::reading(&engine.store);
     let cli_rd_sock = sock.try_clone()?;
     let be_rd_sock = backend.try_clone()?;
     let cli_ep = Arc::new(Endpoint::new(sock));

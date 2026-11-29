@@ -765,7 +765,9 @@ pub struct Lease {
 }
 
 impl Lease {
-    fn hold(&self, digest: &str) {
+    /// Holds `digest`, whether or not the store has it yet: what a
+    /// caller has been shown stays until the lease ends.
+    pub fn hold(&self, digest: &str) {
         if let Some(held) = self.store.leases().held.get_mut(&self.id) {
             held.insert(digest.to_owned());
         }

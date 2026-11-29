@@ -426,6 +426,7 @@ fn parse_push(path: &str, token: &str) -> Option<Push> {
 
 const MAX_MANIFEST: u64 = 8 << 20;
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 /// The media type of an attestation manifest's layers.
 const IN_TOTO: &str = "application/vnd.in-toto+json";
 
@@ -803,24 +804,106 @@ fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
     (!repo.is_empty() && !reference.is_empty() && !reference.contains('/')).then(|| (registry.to_owned(), repo.to_owned(), kind, reference.to_owned()))
 }
 
+/// What the mirror path names, found among the images here or among what
+/// the mirror has shown a build that still runs, and from then on held for
+/// every build that runs now.
 fn lookup(store: &ctrs_image::Store, path: &str, token: &str) -> Option<Found> {
     let (registry, repo, is_manifest, reference) = parse(path, token)?;
+    let shown_in = format!("{registry}/{repo}");
+    let found = find(store, &registry, &repo, is_manifest, &reference).or_else(|| shown_before(store, &shown_in, is_manifest, &reference))?;
+    show(&shown_in, &found);
+    Some(found)
+}
+
+fn find(store: &ctrs_image::Store, registry: &str, repo: &str, is_manifest: bool, reference: &str) -> Option<Found> {
     let images = store.images().ok()?;
     let in_repo = |i: &&Image| Reference::parse(&i.name).is_ok_and(|n| n.registry == registry && n.repository == repo);
     let made = |i: &Image| manifest(store, i).map(|(bytes, digest)| Found::Manifest { bytes, digest, media_type: OCI_MANIFEST.to_owned() });
     let kept = |i: &Image, digest: &str| i.root.as_deref().and_then(|root| store.root_manifest(root, digest)).map(|(bytes, media_type)| Found::Manifest { bytes, digest: digest.to_owned(), media_type });
     if is_manifest {
         if reference.starts_with("sha256:") {
-            return images.iter().filter(in_repo).find_map(|i| kept(i, &reference).or_else(|| made(i).filter(|f| matches!(f, Found::Manifest { digest, .. } if *digest == reference))));
+            return images.iter().filter(in_repo).find_map(|i| kept(i, reference).or_else(|| made(i).filter(|f| matches!(f, Found::Manifest { digest, .. } if digest == reference))));
         }
         let wanted = Reference::parse(&format!("{registry}/{repo}:{reference}")).ok()?.short();
         let i = images.iter().find(|i| i.name == wanted)?;
         return i.root.as_deref().and_then(|root| kept(i, root)).or_else(|| made(i));
     }
     // Only blobs of that repository's images.
-    let owned = images.iter().filter(in_repo).any(|i| store.blobs_of(i).contains(&reference));
-    let path = store.blob_path(&reference).ok()?;
-    (owned && path.is_file()).then_some(Found::Blob(path, reference))
+    let owned = images.iter().filter(in_repo).any(|i| store.blobs_of(i).contains(reference));
+    let path = store.blob_path(reference).ok()?;
+    (owned && path.is_file()).then(|| Found::Blob(path, reference.to_owned()))
+}
+
+/// A digest the mirror showed a running build under `shown_in`, which it
+/// still has though no image here names it any more.
+fn shown_before(store: &ctrs_image::Store, shown_in: &str, is_manifest: bool, reference: &str) -> Option<Found> {
+    if !readers().values().any(|r| r.shown.contains(&(shown_in.to_owned(), reference.to_owned()))) {
+        return None;
+    }
+    let path = store.blob_path(reference).ok()?;
+    if !is_manifest {
+        return path.is_file().then(|| Found::Blob(path, reference.to_owned()));
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let m: Value = serde_json::from_slice(&bytes).ok()?;
+    let media_type = m["mediaType"].as_str().unwrap_or(if m["manifests"].is_array() { OCI_INDEX } else { OCI_MANIFEST }).to_owned();
+    Some(Found::Manifest { bytes, digest: reference.to_owned(), media_type })
+}
+
+/// One build that may fetch from the mirror, and what the mirror has
+/// shown while it runs: BuildKit resolves a FROM's manifest and config
+/// when a build starts and fetches its layers when a step needs them, so
+/// each blob a build was shown stays, held by its lease, and is still
+/// served under the repository it was shown in, while another build
+/// replaces the image.
+struct Reader {
+    lease: ctrs_image::Lease,
+    shown: std::collections::HashSet<(String, String)>,
+}
+
+static READERS: OnceLock<Mutex<HashMap<u64, Reader>>> = OnceLock::new();
+static NEXT_READER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn readers() -> std::sync::MutexGuard<'static, HashMap<u64, Reader>> {
+    READERS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A build in progress, for what the mirror shows it: dropped when the
+/// build ends, which frees what no other build was shown.
+#[must_use]
+pub struct Reading(u64);
+
+/// Starts holding what the mirror shows from now on for a build.
+pub fn reading(store: &ctrs_image::Store) -> Reading {
+    let id = NEXT_READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    readers().insert(id, Reader { lease: store.lease(), shown: std::collections::HashSet::new() });
+    Reading(id)
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let ended = readers().remove(&self.0);
+        drop(ended);
+    }
+}
+
+/// Holds what `found` names for every build that runs now: a blob, or a
+/// manifest with the config, layers and manifests it lists.
+fn show(shown_in: &str, found: &Found) {
+    let digests: Vec<String> = match found {
+        Found::Blob(_, digest) => vec![digest.clone()],
+        Found::Manifest { bytes, digest, .. } => {
+            let m: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+            let named = std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).chain(m["manifests"].as_array().into_iter().flatten());
+            std::iter::once(digest.clone()).chain(named.filter_map(|d| d["digest"].as_str().map(str::to_owned))).collect()
+        }
+    };
+    for reader in readers().values_mut() {
+        for d in &digests {
+            reader.lease.hold(d);
+            reader.shown.insert((shown_in.to_owned(), d.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -954,6 +1037,49 @@ mod tests {
         assert!(present(&shared) && present(&new_config), "the built image keeps them");
         assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "the temporary record is gone");
         assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_the_mirror_showed_a_build_stays_until_the_build_ends() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-shown-{}", super::super::engine::random_hex(8)));
+        let store = ctrs_image::Store::open(&dir).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (config, _) = put(br#"{"os":"linux","architecture":"arm64","config":{},"comment":"v1"}"#);
+        let (layer, layer_size) = put(b"the layer of v1");
+        let (other, _) = put(br#"{"os":"linux","architecture":"arm64","config":{},"comment":"v2"}"#);
+        let image = |config: &str, layers: Vec<ctrs_image::Layer>| Image {
+            name: "app:dev".into(),
+            digest: config.into(),
+            index_digest: None,
+            config_digest: config.into(),
+            size: layers.iter().map(|l| l.size).sum(),
+            layers,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: None,
+        };
+        store.put_image(image(&config, vec![ctrs_image::Layer { digest: layer.clone(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }])).unwrap();
+        drop(fixture);
+        let get = |repo: &str, what: &str| lookup(&store, &format!("/v2/tok/docker.io/library/{repo}/{what}"), "tok");
+        let present = |d: &str| store.blob_path(d).unwrap().is_file();
+
+        let build = reading(&store);
+        assert!(matches!(get("app", "manifests/dev"), Some(Found::Manifest { .. })), "the build resolves its FROM");
+        store.name_image(image(&other, Vec::new()), ctrs_image::store::Previous::Forgotten).unwrap();
+        assert!(present(&layer) && present(&config), "another build replaced the image, and the first still holds what it was shown");
+        assert!(matches!(get("app", &format!("blobs/{layer}")), Some(Found::Blob(_, d)) if d == layer), "and fetches the layer when a step needs it");
+        assert!(get("other", &format!("blobs/{layer}")).is_none(), "only under the repository it was shown in");
+        drop(build);
+        assert!(!present(&layer) && !present(&config), "the build ended, and nothing keeps them");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
