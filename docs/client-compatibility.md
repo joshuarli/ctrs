@@ -338,6 +338,117 @@ Docker CLI beside them, since that image holds none.
 | `images` | 10.8 / 13.7 ms | 5.0 ms | 8.4 MiB | 17.9 ms / 15.5 ms / 28.8 MiB | 3.6 / 4.6 ms | 1.6 ms | 3.2 MiB |
 | `inspect web` | 10.9 / 13.2 ms | 5.1 ms | 8.2 MiB | 17.9 ms / 15.0 ms / 28.7 MiB | 3.3 / 4.0 ms | 1.5 ms | 2.8 MiB |
 
+## Owner-project trial
+
+`tests/client/trial/trial.py` (lane C5b, [README](../tests/client/trial/README.md))
+runs the Docker commands two of the owner's projects use themselves, behind
+a `docker` shim on a private `PATH`. It runs them once through `ctrs client`
+on a private ctrs engine (the ctrs cell) and once through the Docker CLI on
+the reference engine (the reference cell). It compares each step's exit
+status and its facts: image config, tags and layer count through the Engine
+API, saved archives, built binaries and output. The owner limited the trial
+to kache and bctl. The runner's docstring gives the whole contract.
+
+| Identity | Value |
+| --- | --- |
+| Source | `5d65999` (lane `lane/c5b-project-trial`, base `f666757`), run 2026-11-29 13:24 UTC on fresh build caches |
+| `ctrs client` | `target/release/ctrs` from `cargo xtask host` at the base, with its `ctrs-client` link, sha256 `11f3c217ea166bc8b5848a448bb52e23495f53602cc4839d226e941f4bccbfd5` |
+| Docker CLI | 29.10.0 (Homebrew), sha256 `cd9e0b149e447af504421ac7117044d8e17d695d66846a5c4df1312c417c22a3` |
+| Plugins, both cells | Compose v5.5.0 and buildx v0.39.0 darwin-arm64 release binaries at the pinned digests, in each cell's own `DOCKER_CONFIG/cli-plugins` |
+| ctrs engine | a private engine (own data root, state, socket and home under the worktree's `.work/`), `CTRS_CPUS=6`, `CTRS_MEMORY_MIB=8192`, API 1.47, guest `Image` `97fbf7cea0fa869b…` and initramfs `8fd09932bf5a4596…` (`cargo xtask guest` at the base) |
+| Reference engine | Docker Engine 29.5.2, API 1.54, containerd snapshotter, in the devbox `c5bref` on that ctrs engine, which mounts the trial directory at its own path; reached at `~/.s/c5bref.sock` through `tests/client/relay.py` |
+| Projects | kache `29d42b811f94`, bctl `1f441d185903`, each cloned with `git clone --local` once per cell |
+| Isolation | every step under a `sandbox-exec` profile that refuses every executable named `docker` except the cell's own, every `docker-credential-*` helper, `/var/run/docker.sock` and OrbStack's sockets, the user's `~/.docker`, `~/.orbstack` and `~/.local/share/ctrs`, and keychain writes. Checked before the run: from the ctrs cell, `/opt/homebrew/bin/docker` exits 126 and reading `~/.docker/config.json` fails with `Operation not permitted`. No step's output holds a refusal. |
+
+### kache
+
+kache's CI (`ci.yml`, job `linux-musl`) builds its builder image with buildx
+and `load: true`, then runs make targets in it with the checkout bound at
+`/kache`. The trial runs that path with a smaller in-image target.
+
+| Step | Command | ctrs cell | Reference cell | Comparison |
+| --- | --- | --- | --- | --- |
+| image | `buildx build --platform linux/arm64 --load --iidfile … --metadata-file … --tag kache-builder:aarch64-unknown-linux-musl --file Dockerfile .` | exit 0 in 68.4 s; 15 layers, `Cmd ["/bin/sh"]`, `WorkingDir /`, the Dockerfile's 8 `Env`; the iidfile names the tagged image; metadata keys `buildx.build.provenance`, `buildx.build.ref`, `containerimage.descriptor`, `containerimage.digest`, `image.name` | exit 0 in 88.5 s; the same | `Variant` is `""` on ctrs and absent on Docker |
+| init | `run --rm --init IMAGE sh -c 'cat /proc/1/comm; …'` | `docker-init`, and the shell is not PID 1; 8.2 s | the same; 0.5 s | same |
+| make-build | `run --rm --init -e CI -v "$PWD:/kache" -w /kache IMAGE sh -ec 'make build'` | exit 2: `musl-cargo: unknown build mode: dev` | the same | same |
+| smoke | the same `run` with `musl-cargo build -p kache --bin kache --bin kache-engine` in `test` mode, then `target/debug/kache --version` | exit 0 in 42.1 s: `kache 2.0.0-rc.2`; both binaries aarch64 ELF in the clone | exit 0 in 39.1 s; the same | same |
+
+Verdict: kache's image build and in-image Rust build work end to end through
+`ctrs client`, with the result Docker gives. The one differing fact does not
+change the workflow. The 8.2 s `init` is the first container of the
+freshly built image: the engine logged `container create` 8 s after the
+build ended. That is most likely ctrs preparing the image's root filesystem
+on first use, which Docker's containerd store does during `--load`. The
+build and first run took 76.6 s together on ctrs and 89.0 s on Docker. Wall
+time is recorded, not compared.
+
+`make build` fails in kache's own image on both engines. The Makefile passes
+`MUSL_BUILD_MODE=dev`, and the image's `musl-cargo` accepts `static`, `test`,
+`driver` and `release-static`. That is a kache defect. Not run, because of
+their size: CI's in-image `make test`, `make cc-oracle` and `make e2e`
+(kache's AGENTS.md estimates about 12 minutes for `make check` and 8 more
+for the oracle cohort). `smoke` builds the same crate through the same
+`musl-cargo` path.
+
+### bctl
+
+bctl builds its images with `images/build.sh IMAGE`: `docker build -q
+--platform linux/arm64` with three named build contexts (`guest` and
+`guest-control` directories, and `tinyland` as the remote git repository
+`https://github.com/laputa-systems/tinyland.git#4796621b…`), then `docker
+save` into `.work/images`.
+
+| Step | Command | ctrs cell | Reference cell | Comparison |
+| --- | --- | --- | --- | --- |
+| build-tinyland | `sh images/build.sh ref-alpine-tinyland` | exit 1: the Dockerfile's `cargo build` exits 101 | the same | same |
+| build-chromium | `sh images/build.sh ref-alpine-chromium` | exit 1: its `git clone` exits 128 | the same | same |
+| run, check, contents | `run --rm bctl/ref-alpine-chromium:latest`, with `check`, and with `--entrypoint /bin/sh` | exit 125: `Unable to find image …`, then `pull access denied for bctl/ref-alpine-chromium` | the same | same |
+| load | `rmi`, `load -i .work/images/ref-alpine-chromium.tar`, `run … check` | exit 1: `No such image: bctl/ref-alpine-chromium:latest` | the same | same |
+
+Verdict: at this revision bctl's image workflow stops at the project's own
+build steps on both engines, so `run`, `save` and `load` of a bctl image are
+not exercised. Both builds failed in the same step on both engines, and
+everything before it ran on both. That covers the three named contexts with
+Tinyland's git checkout copied into the build, the owner's
+`oci.17166969.xyz/owned-tools` image, the parallel stages and the apk and
+rustup installs. Neither failure is Docker's. The first is bctl's, and the
+second is in the `owned-tools` image bctl copies from:
+
+- `ref-alpine-tinyland` (and `ref-scratch-chromium`, whose Dockerfile has
+  the same `cargo build` line, not built here): the
+  pinned Tinyland declares a dependency from the `mycrates` registry, and
+  the Dockerfile runs `cargo build --manifest-path /tinyland/Cargo.toml` from
+  `/src`, so cargo reads bctl's `guest/.cargo/config.toml`, which names no
+  such registry (`registry index was not found in any configuration:
+  mycrates`). The last three Tinyland pins, back to `bfca11ce`
+  (2026-11-18), all need it. `hydrogen` builds Tinyland from `/tinyland`
+  instead.
+- `ref-alpine-chromium`: the `git` that `owned-tools` installs in
+  `/opt/laputa/bin` has no `git-remote-https` helper (`git: 'remote-https'
+  is not a git command`), so its clone of `libudev-zero` fails.
+
+`ref-alpine-chromium` stands in for the run, check, contents and load steps
+because `ref-alpine-tinyland` cannot build. `hydrogen` is not runnable here:
+`images/build.sh` refuses it without `BCTL_BROWSER_ARCHIVE`, a chromium-build
+Chromium archive with its `.sha256` and `.acceptance.json`.
+
+### Differences
+
+| Difference | Class | Ticket |
+| --- | --- | --- |
+| `GET /images/NAME/json` has `"Variant": ""` for an image without a variant, where Docker omits the key; `crates/ctrs/src/daemon/api.rs` writes it unconditionally. Both clients' `image inspect` print it against ctrs; `--format '{{.Variant}}'` prints the same empty line on both engines. | ctrs engine gap (E8) | CTRS-75 |
+| Errors begin `ctrs client:` and name `ctrs client run --help` where Docker writes `docker`. | intentional (`run.py`'s declared name normalization, which the trial applies) | none |
+
+The trial found no client gap and no Docker reference defect. One
+environment difference: the reference engine runs inside the ctrs VM, so
+its bind mount of the kache clone goes through the same virtiofs share as
+the ctrs cell's. The reference cell checks Docker's engine behavior, not
+Docker Desktop's file sharing. Neither project uses Compose, so the trial
+did not exercise the hosted Compose plugin. The
+[clean install](#clean-install) and lane C2 runs cover it. Every build went
+through the hosted buildx: kache's `buildx build`, and bctl's `docker
+build`, which buildx serves.
+
 ## Global options, endpoint and configuration
 
 The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
