@@ -635,7 +635,12 @@ impl Store {
 
     /// The record for one manifest of `root`, or None if the manifest, its
     /// config or a layer is not in the store.
-    fn manifest_image(&self, name: String, root: &str, manifest: &str) -> io::Result<Option<Image>> {
+    ///
+    /// # Errors
+    ///
+    /// Reading the manifest or its config from the store fails, or one of
+    /// them is not what it should be.
+    pub fn manifest_image(&self, name: String, root: &str, manifest: &str) -> io::Result<Option<Image>> {
         if !self.blob_path(manifest)?.is_file() {
             return Ok(None);
         }
@@ -671,6 +676,15 @@ impl Store {
             out.push(self.manifest_summary(json!({"mediaType": media_type(&m, None), "digest": root, "size": self.blob_len(root).unwrap_or(0)}), root));
         }
         out
+    }
+
+    /// The descriptor of `image`'s root, as containerd's image target is:
+    /// its index or manifest; for an image recorded without one, the
+    /// manifest a push of it sends. None if neither is here.
+    pub fn root_descriptor(&self, image: &Image) -> Option<Value> {
+        let Some(root) = image.root.as_deref() else { return self.record_summary(image).map(|s| s.descriptor) };
+        let m = self.read_manifest(root).ok()?;
+        Some(json!({"mediaType": media_type(&m, None), "digest": root, "size": self.blob_len(root)?}))
     }
 
     fn index_summaries(&self, index: &Value, seen: &mut BTreeSet<String>, out: &mut Vec<ManifestSummary>) {
@@ -1696,6 +1710,8 @@ mod tests {
         assert_eq!((record.digest.as_str(), record.descriptor["size"].as_u64()), (sha256_digest(&pushed).as_str(), Some(pushed.len() as u64)), "the manifest a push of it sends");
         assert_eq!((record.available, record.content), (true, pushed.len() as u64 + config_size + layer_size));
         assert_eq!(store.inspect_size(&committed), record.content);
+        assert_eq!(store.root_descriptor(&image), Some(json!({"mediaType": OCI_INDEX, "digest": index, "size": index_size})), "the root, as containerd's image target");
+        assert_eq!(store.root_descriptor(&committed), Some(record.descriptor.clone()), "without a root, the manifest a push sends");
         drop(fixture);
         fs::remove_dir_all(&root).unwrap();
     }

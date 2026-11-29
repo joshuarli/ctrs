@@ -1749,7 +1749,8 @@ fn failure(tail: &[String], code: i32) -> String {
 /// for it if stopped). `{CachesDeleted, SpaceReclaimed}`, with Docker's
 /// `null` when nothing was deleted.
 pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let (ids, space) = prune_cache(req, engine).map_err(|e| match e {
+    let keep = PruneSpace::from_request(req)?;
+    let (ids, space) = prune_cache(req, engine, &keep).map_err(|e| match e {
         Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
         Error::Io(e) => Error::Io(io::Error::new(e.kind(), format!("failed to prune build cache: {e}"))),
         other => other,
@@ -1761,9 +1762,44 @@ pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 /// and change nothing, as there.
 const PRUNE_FILTERS: [&str; 11] = ["until", "unused-for", "label", "label!", "id", "parent", "type", "description", "inuse", "shared", "private"];
 
-fn prune_cache(req: &Request, engine: &Engine) -> Result<(Vec<String>, u64), Error> {
+/// A build-cache prune's space options, in bytes, as moby's handler reads
+/// them: from API 1.48 `reserved-space` (`keep-storage` when that is 0),
+/// `max-used-space` and `min-free-space`; before, `keep-storage` alone, as
+/// the reserved space. buildctl's `--keep-storage-min`, `--keep-storage`
+/// and `--free-storage` set the same three.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PruneSpace {
+    reserved: i64,
+    max_used: i64,
+    min_free: i64,
+}
+
+impl PruneSpace {
+    fn from_request(req: &Request) -> Result<PruneSpace, Error> {
+        let bytes = |name: &str| -> Result<i64, Error> {
+            let Some(v) = req.query(name).filter(|v| !v.is_empty()) else { return Ok(0) };
+            v.parse::<i64>().map_err(|e| {
+                let why = match e.kind() {
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => "value out of range",
+                    _ => "invalid syntax",
+                };
+                Error::BadRequest(format!("{name} is in bytes and expects an integer, got {v}: strconv.Atoi: parsing {}: {why}", Value::from(v)))
+            })
+        };
+        if !req.api_at_least("1.48") {
+            return Ok(PruneSpace { reserved: bytes("keep-storage")?, ..PruneSpace::default() });
+        }
+        let mut reserved = bytes("reserved-space")?;
+        if reserved == 0 {
+            reserved = bytes("keep-storage")?;
+        }
+        Ok(PruneSpace { reserved, max_used: bytes("max-used-space")?, min_free: bytes("min-free-space")? })
+    }
+}
+
+fn prune_cache(req: &Request, engine: &Engine, keep: &PruneSpace) -> Result<(Vec<String>, u64), Error> {
     let f = api::filters(req, &PRUNE_FILTERS)?;
-    let argv = prune_argv(req, &f, SystemTime::now())?;
+    let argv = prune_argv(req, &f, keep, SystemTime::now())?;
     if find(engine).is_none() {
         return Ok((Vec::new(), 0));
     }
@@ -1778,18 +1814,15 @@ fn prune_cache(req: &Request, engine: &Engine) -> Result<(Vec<String>, u64), Err
     Ok(parse_prune(&text))
 }
 
-fn prune_argv(req: &Request, f: &super::filters::Filters, now: SystemTime) -> Result<Vec<String>, Error> {
+fn prune_argv(req: &Request, f: &super::filters::Filters, keep: &PruneSpace, now: SystemTime) -> Result<Vec<String>, Error> {
     let mut a: Vec<String> = ["buildctl", "prune", "--format", "{{json .}}"].map(str::to_owned).to_vec();
     if req.flag("all") {
         a.push("--all".into());
     }
     // Docker's sizes are bytes; buildctl's are MB (10^6).
-    let mb = |key: &str| req.query(key).and_then(|v| v.parse::<u64>().ok()).filter(|v| *v > 0).map(|v| format!("{}", v as f64 / 1e6));
-    for (key, flag) in [("keep-storage", "--keep-storage"), ("max-used-space", "--keep-storage"), ("reserved-space", "--keep-storage-min"), ("min-free-space", "--free-storage")] {
-        if let Some(v) = mb(key)
-            && !a.iter().any(|x| x == flag)
-        {
-            a.extend([flag.to_owned(), v]);
+    for (bytes, flag) in [(keep.reserved, "--keep-storage-min"), (keep.max_used, "--keep-storage"), (keep.min_free, "--free-storage")] {
+        if bytes > 0 {
+            a.extend([flag.to_owned(), format!("{}", bytes as f64 / 1e6)]);
         }
     }
     let one = |key: &str| match f.values(key) {
@@ -2105,12 +2138,22 @@ mod tests {
         let argv = |filters: &str| {
             let r = Request::internal("POST", "/build/prune", &[("all", "1"), ("keep-storage", "5000000000"), ("filters", filters)], Vec::new());
             let f = api::filters(&r, &PRUNE_FILTERS)?;
-            prune_argv(&r, &f, now)
+            prune_argv(&r, &f, &PruneSpace::from_request(&r)?, now)
         };
         let a = argv(r#"{"until":["24h"],"type":["regular"],"label":["keep"],"label!":["a=b"]}"#).unwrap();
         let has = |pair: &[&str]| a.windows(pair.len()).any(|w| w == pair);
-        assert!(has(&["--all"]) && has(&["--keep-storage", "5000"]) && has(&["--keep-duration", "86400s"]) && has(&["--filter", "type==regular"]));
-        assert!(!a.iter().any(|x| x.contains("keep") && x != "--keep-storage" && x != "--keep-duration"), "{a:?}");
+        assert!(has(&["--all"]) && has(&["--keep-storage-min", "5000"]) && has(&["--keep-duration", "86400s"]) && has(&["--filter", "type==regular"]), "keep-storage is moby's reserved space: {a:?}");
+        assert!(!a.iter().any(|x| x.contains("keep") && x != "--keep-storage-min" && x != "--keep-duration"), "{a:?}");
+        let space = |api: &str, q: &[(&str, &str)]| PruneSpace::from_request(&Request::internal("POST", "/build/prune", q, Vec::new()).at_api(api));
+        let all = [("keep-storage", "1"), ("reserved-space", "2"), ("max-used-space", "3"), ("min-free-space", "4")];
+        assert_eq!(space("1.47", &all).unwrap(), PruneSpace { reserved: 1, max_used: 0, min_free: 0 }, "before API 1.48 only keep-storage");
+        assert_eq!(space("1.48", &all).unwrap(), PruneSpace { reserved: 2, max_used: 3, min_free: 4 }, "reserved-space over keep-storage");
+        assert_eq!(space("1.48", &[("keep-storage", "1"), ("reserved-space", "0")]).unwrap().reserved, 1, "keep-storage when reserved-space is 0");
+        assert!(matches!(space("1.47", &[("reserved-space", "x")]), Ok(PruneSpace { reserved: 0, .. })), "a later option is not read before 1.48");
+        match space("1.48", &[("max-used-space", "5MB")]) {
+            Err(Error::BadRequest(m)) => assert_eq!(m, r#"max-used-space is in bytes and expects an integer, got 5MB: strconv.Atoi: parsing "5MB": invalid syntax"#),
+            other => panic!("{other:?}"),
+        }
         let a = argv(r#"{"until":["2026-01-15T08:00:00Z"]}"#).unwrap();
         assert!(a.windows(2).any(|w| w == ["--keep-duration", "31536000s"]), "{a:?}");
         let refused = |filters: &str| match argv(filters) {

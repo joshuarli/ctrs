@@ -20,6 +20,9 @@ use super::http::{self, Request};
 use super::time;
 
 pub(super) mod security;
+pub(super) mod shape;
+
+use shape::Shape;
 
 /// Serves one client connection until it closes.
 pub fn serve(mut stream: UnixStream, engine: Arc<Engine>) -> io::Result<()> {
@@ -113,6 +116,20 @@ pub(super) fn reply(w: &mut UnixStream, result: Result<Value, Error>, ok: u16) -
     Ok(Next::KeepAlive)
 }
 
+/// A response body and the layout moby writes it in.
+pub(super) struct Shaped {
+    pub value: Value,
+    pub shape: &'static Shape,
+}
+
+pub(super) fn reply_shaped(w: &mut UnixStream, result: Result<Shaped, Error>, ok: u16) -> io::Result<Next> {
+    match result {
+        Ok(body) => http::json(w, ok, &shape::to_string(&body.value, body.shape))?,
+        Err(e) => error(w, e)?,
+    }
+    Ok(Next::KeepAlive)
+}
+
 pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
     match e {
         Error::NotFound(m) => http::error(w, 404, &m),
@@ -191,13 +208,13 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             let id = p.strip_prefix("/ctrs/containers/").and_then(|r| r.strip_suffix("/env")).unwrap_or_default();
             return reply(w, set_env(req, engine, id), 204);
         }
-        ("GET", "/info") => return reply(w, Ok(info(engine)), 200),
+        ("GET", "/info") => return reply(w, Ok(info(req, engine)), 200),
         ("POST", "/build") => return super::builder::build(req, engine, w, r),
         ("POST", "/build/cancel") => return reply(w, super::builder::cancel(req, engine), 200),
         ("POST", "/build/prune") => return reply(w, super::builder::prune(req, engine), 200),
         ("GET", "/ctrs/builder") => return reply(w, Ok(super::builder::settings_report(engine)), 200),
         ("POST", "/ctrs/builder") => return reply(w, super::builder::set_settings(req).map(|()| super::builder::settings_report(engine)), 200),
-        ("GET", "/images/json") => return reply(w, images(req, engine), 200),
+        ("GET", "/images/json") => return reply_shaped(w, images(req, engine), 200),
         ("POST", "/images/create") => {
             // `docker import` posts the rootfs tar here with `fromSrc`;
             // everything else is a registry pull.
@@ -206,8 +223,18 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             }
             return pull(req, engine, w);
         }
-        ("POST", "/images/load") => return image_load(req, engine, w, r),
+        ("POST", "/images/load") => {
+            if let Err(e) = platform_archive_refusal(req, "load") {
+                http::close_after_answer();
+                error(w, e)?;
+                return Ok(Next::Close);
+            }
+            return image_load(req, engine, w, r);
+        }
         ("GET", "/images/get") => {
+            if let Err(e) = platform_archive_refusal(req, "save") {
+                return reply(w, Err(e), 200);
+            }
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
             return image_save(engine, &names, w);
         }
@@ -220,8 +247,8 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             }
             return reply(w, create(req, engine), 201);
         }
-        ("GET", "/containers/json") => return reply(w, list(req, engine), 200),
-        ("GET", "/networks") => return reply(w, networks(req, engine), 200),
+        ("GET", "/containers/json") => return reply_shaped(w, list(req, engine), 200),
+        ("GET", "/networks") => return reply_shaped(w, networks(req, engine), 200),
         ("POST", "/networks/create") => return reply(w, network_create(req, engine), 201),
         ("POST", "/networks/prune") => return reply(w, network_prune(req, engine), 200),
         ("GET", "/volumes") => return reply(w, volumes(req, engine), 200),
@@ -232,10 +259,13 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
     if let Some(rest) = p.strip_prefix("/images/") {
         if let Some(name) = rest.strip_suffix("/json") {
             if m == "GET" {
-                return reply(w, image_inspect(engine, name), 200);
+                return reply_shaped(w, image_inspect(req, engine, name), 200);
             }
         } else if let Some(name) = rest.strip_suffix("/get") {
             if m == "GET" {
+                if let Err(e) = platform_archive_refusal(req, "save") {
+                    return reply(w, Err(e), 200);
+                }
                 return image_save(engine, &[name.to_owned()], w);
             }
         } else if let Some(name) = rest.strip_suffix("/push") {
@@ -257,7 +287,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
     if let Some(rest) = p.strip_prefix("/containers/") {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
-            ("GET", "json") => return reply(w, container_inspect(req, engine, id), 200),
+            ("GET", "json") => return reply_shaped(w, container_inspect(req, engine, id), 200),
             ("POST", "start") => {
                 use super::builder::BuilderBoot;
                 // moby's validateState: a paused container is refused, and
@@ -339,7 +369,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
     if let Some(rest) = p.strip_prefix("/networks/") {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
-            ("GET", "") => return reply(w, network_inspect(engine, id), 200),
+            ("GET", "") => return reply_shaped(w, network_inspect(req, engine, id), 200),
             ("DELETE", "") => return reply(w, engine.network_remove(id).map(|()| Value::Null).map_err(net_error), 204),
             _ => {}
         }
@@ -478,7 +508,23 @@ fn version() -> Value {
     })
 }
 
-fn info(engine: &Engine) -> Value {
+/// `GET /info`, at the request's API version as moby's handler writes it:
+/// the firewall backend from 1.49, the always-false bridge netfilter
+/// fields only before 1.50. The guest's firewall is nftables, and
+/// published ports are its NAT, not a userland proxy.
+fn info(req: &Request, engine: &Engine) -> Value {
+    let mut v = info_fields(engine);
+    if req.api_at_least("1.49") {
+        v["FirewallBackend"] = json!({"Driver": "nftables"});
+    }
+    if !req.api_at_least("1.50") {
+        v["BridgeNfIptables"] = false.into();
+        v["BridgeNfIp6tables"] = false.into();
+    }
+    v
+}
+
+fn info_fields(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
@@ -583,9 +629,17 @@ fn reference_filter(patterns: &[String], image: &ctrs_image::Image) -> bool {
 
 /// `GET /images/json`, as Docker's containerd store lists: each name is
 /// filtered on its own, then the names that pass make one row per image.
-/// API 1.47 has `Containers` -1, and `Manifests` only when asked for.
-fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
+/// At the request's API version as moby's handler writes it: `Manifests`
+/// when asked for from 1.47, the `Descriptor` from 1.48, `Containers`
+/// counted from 1.51 (-1 before), each manifest's `Identity` when asked
+/// for from 1.54, and before 1.44 the `VirtualSize` merged in.
+fn images(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let f = filters(req, &["reference", "dangling", "label"])?;
+    let manifests = req.api_at_least("1.47") && req.flag("manifests");
+    let identity = req.api_at_least("1.54") && req.flag("identity");
+    if identity && !manifests {
+        return Err(Error::BadRequest("conflicting options: identity requires manifests=1".into()));
+    }
     let list = engine.store.images()?;
     let passed = list.iter().filter(|i| f.values("reference").is_none_or(|p| reference_filter(p, i)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
     let named = ctrs_image::store::by_identity(passed);
@@ -596,38 +650,80 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .map(|names| {
             let i = row_image(names);
             let created = time::parse_unix(&i.created);
-            let (manifests, size) = manifest_rows(&engine.store.manifest_summaries(i), &unpacked, &users);
+            let mut m = manifest_rows(&engine.store.manifest_summaries(i), &unpacked, &users);
             let mut row = json!({
                 "Id": i.config_digest,
                 "ParentId": "",
                 "RepoTags": repo_tags(names),
                 "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
                 "Created": created,
-                "Size": size,
+                "Size": m.size,
                 "SharedSize": -1,
-                "VirtualSize": size,
                 "Labels": image_labels(engine, i),
-                "Containers": -1,
+                "Containers": if req.api_at_least("1.51") { i64::try_from(m.containers).unwrap_or(i64::MAX) } else { -1 },
                 // Not Docker's: when this image arrived here, for the window.
                 "Pulled": i.pulled_at,
             });
-            if req.flag("manifests") {
-                row["Manifests"] = Value::Array(manifests);
+            if req.api_at_least("1.48")
+                && let Some(d) = engine.store.root_descriptor(i)
+            {
+                row["Descriptor"] = d;
+            }
+            if !req.api_at_least("1.44") {
+                row["VirtualSize"] = m.size.into();
+            }
+            if manifests {
+                if identity && let Some(id) = image_identity(engine, i) {
+                    for r in m.rows.iter_mut().filter(|r| r["Kind"] == "image" && r["Available"] == true) {
+                        r["ImageData"]["Identity"] = id.clone();
+                    }
+                }
+                row["Manifests"] = Value::Array(m.rows);
             }
             (created, row)
         })
         .collect();
     rows.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
-    Ok(Value::Array(rows.into_iter().map(|(_, row)| row).collect()))
+    let shape = if req.api_at_least("1.44") { &shape::IMAGE_LIST } else { &shape::SORTED };
+    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, row)| row).collect()), shape })
+}
+
+/// moby's `Identity` of an image: the repositories its root was pulled
+/// from or pushed to, by containerd's `distribution.source` labels, each
+/// named as `ParseNormalizedNamed` names it. ctrs verifies no signatures
+/// and records no build references, so those parts are never there.
+fn image_identity(engine: &Engine, image: &ctrs_image::Image) -> Option<Value> {
+    let labels = engine.store.source_labels(image.root.as_deref()?).ok()?;
+    let mut pulled: Vec<String> = Vec::new();
+    for (key, repos) in &labels {
+        let Some(host) = key.strip_prefix("containerd.io/distribution.source.") else { continue };
+        for repo in repos.split(',') {
+            let Ok(r) = Reference::parse(&format!("{host}/{repo}")) else { continue };
+            let name = format!("{}/{}", r.registry, r.repository);
+            if !pulled.contains(&name) {
+                pulled.push(name);
+            }
+        }
+    }
+    (!pulled.is_empty()).then(|| json!({"Pull": pulled.iter().map(|r| json!({"Repository": r})).collect::<Vec<_>>()}))
+}
+
+/// An image's `Manifests` rows, its size and how many containers its
+/// manifests' configs were made from.
+struct ManifestRows {
+    rows: Vec<Value>,
+    size: u64,
+    containers: usize,
 }
 
 /// An image's `Manifests` in the list, and its size: each manifest's
 /// content that is here, plus, for an image manifest whose layers the
 /// guest has all unpacked, their unpacked size. `users` are the
 /// containers, by the config of the image each was made from.
-fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &HashMap<String, u64>, users: &[(String, String)]) -> (Vec<Value>, u64) {
+fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &HashMap<String, u64>, users: &[(String, String)]) -> ManifestRows {
     use ctrs_image::store::ManifestKind;
     let mut size = 0;
+    let mut used = std::collections::BTreeSet::new();
     let rows = summaries
         .iter()
         .map(|m| {
@@ -639,6 +735,7 @@ fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &Ha
                     let unpacked_size = if m.available { layers_size.unwrap_or(0) } else { 0 };
                     let containers: Vec<&str> = if m.available { users.iter().filter(|(image, _)| image == config).map(|(_, id)| id.as_str()).collect() } else { Vec::new() };
                     total += unpacked_size;
+                    used.extend(containers.iter().copied());
                     row["Kind"] = json!("image");
                     row["ImageData"] = json!({"Platform": platform, "Size": {"Unpacked": unpacked_size}, "Containers": if containers.is_empty() { Value::Null } else { json!(containers) }});
                 }
@@ -653,7 +750,8 @@ fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &Ha
             row
         })
         .collect();
-    (rows, size)
+    let containers = used.len();
+    ManifestRows { rows, size, containers }
 }
 
 /// Docker's error for an image that is not here, naming it as [`familiar`] does.
@@ -706,7 +804,7 @@ pub(super) fn repo_tag_reference(repo: &str, tag: &str) -> Result<Reference, Err
 /// A reference as Docker's errors name it: without `docker.io/library/`,
 /// with the default tag (`alpine:latest`), a tag beside a digest kept, and
 /// a bare 64-hex ID as a digest. A name that does not parse stays as it is.
-fn familiar(name: &str) -> String {
+pub(super) fn familiar(name: &str) -> String {
     if name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return format!("sha256:{name}");
     }
@@ -742,11 +840,61 @@ pub(super) fn image_labels(engine: &Engine, image: &ctrs_image::Image) -> Value 
     }
 }
 
-fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
+/// `GET /images/{name}/json`, at the request's API version as moby's
+/// handler writes it: the `manifests` option and the `Descriptor` from
+/// 1.48, a `platform` from 1.49 and `Identity` from 1.53. A platform
+/// inspects that platform's manifest, even one whose content is not here.
+/// Before 1.52 the fields its type now leaves out when empty are merged in
+/// through a map, the older the API the more of them, keys sorted.
+fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, Error> {
+    use ctrs_image::store::ManifestKind;
+    let manifests = req.api_at_least("1.48") && req.query("manifests").is_some_and(|m| !m.is_empty()) && req.flag("manifests");
+    let platform = match req.query("platform").filter(|p| !p.is_empty() && req.api_at_least("1.49")) {
+        Some(p) => Some(OciPlatform::decode(p)?),
+        None => None,
+    };
+    if manifests && platform.is_some() {
+        return Err(Error::BadRequest("conflicting options: manifests and platform options cannot both be set".into()));
+    }
     let i = find_image(engine, name)?;
-    let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let rootfs = image_rootfs(&cfg, i.layers.len())?;
-    let c = &cfg["config"];
+    let summaries = engine.store.manifest_summaries(&i);
+    let root = engine.store.root_descriptor(&i);
+    let (id, config, descriptor, size) = match &platform {
+        None => (i.config_digest.clone(), i.config_digest.clone(), root.clone(), engine.store.inspect_size(&i)),
+        Some(p) => {
+            let found = summaries.iter().find_map(|m| match &m.kind {
+                ManifestKind::Image { platform, config, .. } if p.matches(platform) => Some((m, config.clone())),
+                _ => None,
+            });
+            let Some((m, config)) = found else {
+                return Err(Error::NotFound(format!("image with reference {name} was found but does not provide the specified platform ({})", p.format_all())));
+            };
+            let size = if config == i.config_digest {
+                engine.store.inspect_size(&i)
+            } else {
+                let index = root.as_ref().filter(|d| d["mediaType"] != m.descriptor["mediaType"]).and_then(|d| d["size"].as_u64()).unwrap_or(0);
+                index + m.content
+            };
+            (if config.is_empty() { m.digest.clone() } else { config.clone() }, config, Some(m.descriptor.clone()), size)
+        }
+    };
+    let cfg: Value = match engine.store.read_config(&config) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        Err(_) if config != i.config_digest => Value::Null,
+        Err(e) => return Err(e.into()),
+    };
+    let rootfs = if config == i.config_digest {
+        image_rootfs(&cfg, i.layers.len())?
+    } else {
+        let mut r = serde_json::Map::new();
+        if let Some(t) = cfg["rootfs"]["type"].as_str().filter(|t| !t.is_empty()) {
+            r.insert("Type".into(), t.into());
+        }
+        if let Some(ids) = cfg["rootfs"]["diff_ids"].as_array().filter(|ids| !ids.is_empty()) {
+            r.insert("Layers".into(), Value::Array(ids.clone()));
+        }
+        Value::Object(r)
+    };
     let all = engine.store.images()?;
     let names = ctrs_image::store::names_of(&all, &i);
     let mut digests: Vec<String> = Vec::new();
@@ -755,41 +903,210 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
             digests.push(d);
         }
     }
-    Ok(json!({
-        "Id": i.config_digest,
+    let text = |k: &str| cfg[k].as_str().unwrap_or_default().to_owned();
+    let mut v = json!({
+        "Id": id,
         "RepoTags": repo_tags(&names),
         "RepoDigests": digests,
-        "Created": i.created,
-        "Size": engine.store.inspect_size(&i),
-        "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
-        "Os": "linux",
-        "Parent": "",
-        "DockerVersion": "",
-        "GraphDriver": {"Data": null, "Name": "overlayfs"},
-        "Author": cfg["author"].as_str().unwrap_or_default(),
-        // Docker's containerd store shows the last history entry's comment.
-        "Comment": cfg["history"].as_array().and_then(|h| h.last()).and_then(|h| h["comment"].as_str()).unwrap_or_default(),
-        "Config": {
-            "Env": if c["Env"].is_array() { c["Env"].clone() } else { Value::Null },
-            "Cmd": c["Cmd"],
-            "Entrypoint": if i.config.entrypoint.is_empty() { Value::Null } else { json!(i.config.entrypoint) },
-            "WorkingDir": i.config.working_dir,
-            "User": i.config.user,
-            "ExposedPorts": c["ExposedPorts"],
-            "Volumes": c["Volumes"],
-            "StopSignal": c["StopSignal"],
-            "OnBuild": c["OnBuild"],
-            "Shell": c["Shell"],
-            "Healthcheck": c["Healthcheck"],
-            "Labels": c["Labels"],
-        },
+        "Config": image_config(&cfg["config"], req),
+        "Architecture": text("architecture"),
+        "Os": text("os"),
+        "Size": size,
         "RootFS": rootfs,
-    })).map(|mut v| {
-        if let Some(variant) = cfg["variant"].as_str().filter(|v| !v.is_empty()) {
-            v["Variant"] = variant.into();
+    });
+    // Docker's containerd store shows the last history entry's comment.
+    let comment = cfg["history"].as_array().and_then(|h| h.last()).and_then(|h| h["comment"].as_str()).unwrap_or_default();
+    for (key, value) in [("Comment", comment.to_owned()), ("Created", text("created")), ("Author", text("author")), ("Variant", text("variant")), ("OsVersion", text("os.version"))] {
+        if !value.is_empty() {
+            v[key] = value.into();
         }
-        v
+    }
+    if !req.api_at_least("1.52") {
+        for key in ["Parent", "Comment", "DockerVersion", "Author"] {
+            if v.get(key).is_none() {
+                v[key] = "".into();
+            }
+        }
+        v["GraphDriver"] = json!({"Data": null, "Name": "overlayfs"});
+    }
+    if req.api_at_least("1.48")
+        && let Some(d) = descriptor
+    {
+        v["Descriptor"] = d;
+    }
+    if manifests {
+        let users = engine.each(|c| Some((c.spec.image_id.clone(), c.id.clone())));
+        v["Manifests"] = Value::Array(manifest_rows(&summaries, &engine.unpacked_sizes(), &users).rows);
+    }
+    if req.api_at_least("1.53")
+        && let Some(identity) = image_identity(engine, &i)
+    {
+        v["Identity"] = identity;
+    }
+    let shape = if req.api_at_least("1.52") { &shape::IMAGE } else { &shape::SORTED };
+    Ok(Shaped { value: v, shape })
+}
+
+/// An image config's `config` as image inspect shows it: the fields of
+/// `DockerOCIImageConfig` that are set. Before API 1.52 moby adds back
+/// the ones its older type always wrote, those of a container's config
+/// too before 1.50.
+fn image_config(c: &Value, req: &Request) -> Value {
+    const FIELDS: [&str; 13] = ["User", "ExposedPorts", "Env", "Entrypoint", "Cmd", "Volumes", "WorkingDir", "Labels", "StopSignal", "ArgsEscaped", "Healthcheck", "OnBuild", "Shell"];
+    let set = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    let mut out: serde_json::Map<String, Value> = FIELDS.iter().filter(|k| set(&c[**k]) || (**k == "Healthcheck" && c[**k].is_object())).map(|k| ((*k).to_owned(), c[*k].clone())).collect();
+    if !req.api_at_least("1.52") {
+        let mut legacy = vec![("Cmd", Value::Null), ("Entrypoint", Value::Null), ("Env", Value::Null), ("Labels", Value::Null), ("OnBuild", Value::Null), ("User", json!("")), ("Volumes", Value::Null), ("WorkingDir", json!(""))];
+        if !req.api_at_least("1.50") {
+            legacy.extend([("AttachStderr", json!(false)), ("AttachStdin", json!(false)), ("AttachStdout", json!(false)), ("Domainname", json!("")), ("Hostname", json!("")), ("Image", json!("")), ("OpenStdin", json!(false)), ("StdinOnce", json!(false)), ("Tty", json!(false))]);
+        }
+        for (k, v) in legacy {
+            if out.get(k).is_none_or(Value::is_null) {
+                out.insert(k.to_owned(), v);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// An OCI platform a request names as JSON (`platform=`), checked as
+/// moby's `httputils.DecodePlatform` checks it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OciPlatform {
+    os: String,
+    architecture: String,
+    variant: String,
+}
+
+impl OciPlatform {
+    pub(super) fn decode(text: &str) -> Result<OciPlatform, Error> {
+        let v: Value = serde_json::from_str(text).map_err(|e| Error::BadRequest(format!("failed to parse platform: {}", go_json_error(text, &e))))?;
+        if !v.is_object() && !v.is_null() {
+            return Err(Error::BadRequest(format!("failed to parse platform: json: cannot unmarshal {} into Go value of type v1.Platform", go_json_kind(&v))));
+        }
+        let field = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        let p = OciPlatform { os: field("os"), architecture: field("architecture"), variant: field("variant") };
+        let optional = !p.variant.is_empty() || !field("os.version").is_empty() || v["os.features"].as_array().is_some_and(|f| !f.is_empty());
+        if p.os.is_empty() && p.architecture.is_empty() && optional {
+            return Err(Error::BadRequest("optional platform fields provided, but OS and Architecture are missing".into()));
+        }
+        if p.os.is_empty() || p.architecture.is_empty() {
+            return Err(Error::BadRequest("both OS and Architecture must be provided".into()));
+        }
+        Ok(p)
+    }
+
+    /// containerd's `platforms.OnlyStrict(self).Match`: the same OS,
+    /// architecture and variant once both are normalized.
+    pub(super) fn matches(&self, platform: &Value) -> bool {
+        let field = |k: &str| platform[k].as_str().unwrap_or_default();
+        normalized(&self.os, &self.architecture, &self.variant) == normalized(field("os"), field("architecture"), field("variant"))
+    }
+
+    /// containerd's `platforms.FormatAll`, as moby's not-found error names it.
+    pub(super) fn format_all(&self) -> String {
+        [self.os.as_str(), self.architecture.as_str(), self.variant.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("/")
+    }
+}
+
+/// The platforms a request names as JSON in `key`, read as moby's handler
+/// reads them from API `since`, several of them from API `several_since`.
+fn requested_platforms(req: &Request, key: &str, since: &str, several_since: &str) -> Result<Vec<OciPlatform>, Error> {
+    if !req.api_at_least(since) {
+        return Ok(Vec::new());
+    }
+    let given: Vec<&str> = req.queries(key).collect();
+    if given.len() > 1 && !req.api_at_least(several_since) {
+        return Err(Error::BadRequest("multiple platform parameters are not supported in this API version; use API version 1.52 or later".into()));
+    }
+    given.into_iter().map(OciPlatform::decode).collect()
+}
+
+/// The record of `image`'s manifest for `p` whose content is here, as
+/// moby's `getBestPresentImageManifest` finds it.
+pub(super) fn platform_image(engine: &Engine, image: &ctrs_image::Image, p: &OciPlatform) -> Option<ctrs_image::Image> {
+    use ctrs_image::store::ManifestKind;
+    engine.store.manifest_summaries(image).into_iter().find_map(|m| match &m.kind {
+        ManifestKind::Image { platform, config, .. } if m.available && p.matches(platform) => {
+            if *config == image.config_digest {
+                Some(image.clone())
+            } else {
+                engine.store.manifest_image(image.name.clone(), image.root.as_deref()?, &m.digest).ok().flatten()
+            }
+        }
+        _ => None,
     })
+}
+
+/// Saving or loading one platform of an image, from API 1.48, writes or
+/// reads only that platform's manifest; ctrs's archives hold the whole
+/// image, so a platform it is asked for is refused, never ignored.
+fn platform_archive_refusal(req: &Request, what: &str) -> Result<(), Error> {
+    match requested_platforms(req, "platform", "1.48", "1.52")?.as_slice() {
+        [] => Ok(()),
+        platforms => Err(Error::BadRequest(format!(
+            "ctrs cannot {what} one platform of an image yet ({}): {what} it whole, without --platform",
+            platforms.iter().map(OciPlatform::format_all).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+/// containerd's `platforms.Normalize` for the architectures it renames.
+fn normalized(os: &str, arch: &str, variant: &str) -> (String, String, String) {
+    let os = os.to_lowercase();
+    let (arch, variant) = match (arch.to_lowercase().as_str(), variant.to_lowercase().as_str()) {
+        ("i386", _) => ("386".to_owned(), String::new()),
+        ("x86_64" | "x86-64" | "amd64", "v1") | ("x86_64" | "x86-64" | "amd64", "") => ("amd64".to_owned(), String::new()),
+        ("x86_64" | "x86-64" | "amd64", v) => ("amd64".to_owned(), v.to_owned()),
+        ("aarch64" | "arm64", "8" | "v8" | "") => ("arm64".to_owned(), "v8".to_owned()),
+        ("aarch64" | "arm64", v) => ("arm64".to_owned(), v.to_owned()),
+        ("armhf", _) => ("arm".to_owned(), "v7".to_owned()),
+        ("armel", _) => ("arm".to_owned(), "v6".to_owned()),
+        ("arm", "" | "7") => ("arm".to_owned(), "v7".to_owned()),
+        ("arm", "5" | "6" | "8") => ("arm".to_owned(), format!("v{}", variant)),
+        (a, v) => (a.to_owned(), v.to_owned()),
+    };
+    (os, arch, variant)
+}
+
+/// The kind word Go's `encoding/json` names a value by in a type error.
+fn go_json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) | Value::Null => "object",
+    }
+}
+
+/// A JSON syntax error in Go's `encoding/json` words where its scanner
+/// names the character, else serde's.
+fn go_json_error(text: &str, e: &serde_json::Error) -> String {
+    if e.is_eof() {
+        return "unexpected end of JSON input".to_owned();
+    }
+    let Some(first) = text.trim_start_matches([' ', '\t', '\n', '\r']).chars().next() else { return "unexpected end of JSON input".to_owned() };
+    if !matches!(first, '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n') {
+        return format!("invalid character {} looking for beginning of value", go_quoted_char(first));
+    }
+    e.to_string()
+}
+
+/// A character as Go's scanner quotes it in errors (`'g'`, `'\''`).
+fn go_quoted_char(c: char) -> String {
+    match c {
+        '\'' => "'\\''".to_owned(),
+        '"' => "'\"'".to_owned(),
+        c if c.is_control() => format!("{:?}", c),
+        c => format!("'{c}'"),
+    }
 }
 
 fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
@@ -812,7 +1129,14 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
 /// under a stopped container: ctrs commits a container from its image.
 fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
     let force = req.flag("force");
+    let platforms = requested_platforms(req, "platforms", "1.50", "1.50")?;
     let i = find_image(engine, name)?;
+    if !platforms.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "ctrs cannot remove one platform's content of an image yet ({}): remove the image whole",
+            platforms.iter().map(OciPlatform::format_all).collect::<Vec<_>>().join(", ")
+        )));
+    }
     let all = engine.store.images()?;
     let names: Vec<ctrs_image::Image> = ctrs_image::store::names_of(&all, &i).into_iter().cloned().collect();
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
@@ -2623,7 +2947,12 @@ fn check_platform_fields(h: &Value) -> Result<(), Error> {
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let migrated = migrate_interface_sysctls(&mut body, req.api_at_least("1.44"))?;
+    if !req.api_at_least("1.48") && body["HostConfig"]["Mounts"].as_array().into_iter().flatten().any(|m| m["Type"] == "image") {
+        return Err(Error::BadRequest(r#"Mount type "Image" needs API v1.48 or newer"#.into()));
+    }
+    let volume_driver_warning = volume_driver_warning(req, &body);
+    let migrated = migrate_interface_sysctls(&mut body, req)?;
+    let unbound_ports_warning = backfill_port_bindings(&mut body, req);
     let body = body;
     let image_name = body["Image"].as_str().unwrap_or_default();
     if image_name.is_empty() {
@@ -2650,7 +2979,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // `--ip`, `--mac-address` (Config.MacAddress before API 1.44).
     let mut ipv4_address = String::new();
     let mut ipv6_address = String::new();
-    let mut mac_address = body["MacAddress"].as_str().unwrap_or_default().to_owned();
+    let mut mac_address = String::new();
     let mut endpoint_driver_opts = None;
     if let Some(eps) = body["NetworkingConfig"]["EndpointsConfig"].as_object() {
         for (net, ep) in eps {
@@ -2662,6 +2991,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
             let found = engine.lock_net().find(net).cloned();
             let canonical = found.as_ref().map_or_else(|| net.clone(), |n| n.name.clone());
+            check_gw_priority(req, ep, net)?;
             let requested = endpoint(ep, canonical.clone())?;
             if let Some(e) = super::engine::endpoint_settings_error(requested.driver_opts.as_ref()) {
                 return Err(Error::BadRequest(format!("invalid config for network {net}: {e}")));
@@ -2686,6 +3016,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
     }
+    let (mac_address, mac_warning) = container_wide_mac(req, &body, &network_mode, mac_address, &mut extra_networks)?;
     if !mac_address.is_empty() && super::network::parse_mac(&mac_address).is_none() {
         return Err(Error::BadRequest(format!("invalid MAC address: {mac_address}")));
     }
@@ -2703,7 +3034,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let ip = if ip == "host-gateway" { super::ports::HOST_ADDR } else { ip };
         extra_hosts.push(format!("{ip}\t{name}"));
     }
-    let mut warnings: Vec<String> = migrated.into_iter().collect();
+    let mut warnings: Vec<String> = Vec::new();
     check_platform_fields(host)?;
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
     let privileged = host["Privileged"].as_bool().unwrap_or(false);
@@ -2848,6 +3179,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         return Err(Error::BadRequest("can't create 'AutoRemove' container with restart policy".into()));
     }
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
+    warnings.extend([volume_driver_warning, mac_warning, migrated, unbound_ports_warning].into_iter().flatten());
     Ok(json!({"Id": id, "Warnings": warnings}))
 }
 
@@ -2855,8 +3187,9 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 /// the container's first interface, which exists only once its network is
 /// connected, so it moves to that endpoint's sysctls as
 /// `net.X.Y.IFNAME.Z=V`, ahead of the endpoint's own, with Docker's warning.
-/// Another interface's is refused.
-fn migrate_interface_sysctls(body: &mut Value, several_endpoints: bool) -> Result<Option<String>, Error> {
+/// Another interface's is refused, and from API 1.48 every one is.
+fn migrate_interface_sysctls(body: &mut Value, req: &Request) -> Result<Option<String>, Error> {
+    let several_endpoints = req.api_at_least("1.44");
     let mode = match body["HostConfig"]["NetworkMode"].as_str().unwrap_or("") {
         "" => "default".to_owned(),
         m => m.to_owned(),
@@ -2871,6 +3204,9 @@ fn migrate_interface_sysctls(body: &mut Value, several_endpoints: bool) -> Resul
         let parts: Vec<&str> = k.splitn(5, '.').collect();
         let Some(v) = v.as_str().filter(|_| parts.len() == 5 && parts[0] == "net" && parts[3].starts_with("eth")) else { continue };
         if endpoint.is_none() {
+            if req.api_at_least("1.48") {
+                return Err(Error::Io(io::Error::other(format!("interface specific sysctl setting {} must be supplied using driver option '{}'", Value::from(k.as_str()), super::engine::ENDPOINT_SYSCTLS))));
+            }
             let eps = body["NetworkingConfig"]["EndpointsConfig"].as_object().filter(|e| !e.is_empty());
             endpoint = Some(match eps {
                 None => mode.clone(),
@@ -2880,7 +3216,7 @@ fn migrate_interface_sysctls(body: &mut Value, several_endpoints: bool) -> Resul
             });
         }
         if parts[3] != "eth0" {
-            return Err(Error::BadRequest(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS)));
+            return Err(Error::Io(io::Error::other(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS))));
         }
         moved.push(k.clone());
         lines.push(format!("net.{}.{}.IFNAME.{}={v}", parts[1], parts[2], parts[4]));
@@ -2908,6 +3244,79 @@ fn migrate_interface_sysctls(body: &mut Value, several_endpoints: bool) -> Resul
         }
     }
     Ok(Some(warning))
+}
+
+/// moby's `handleVolumeDriverBC`: from API 1.48 a create warns that a
+/// container-wide `VolumeDriver` leaves a `--mount` volume that names no
+/// driver of its own on the default one.
+fn volume_driver_warning(req: &Request, body: &Value) -> Option<String> {
+    let host = &body["HostConfig"];
+    if host["VolumeDriver"].as_str().unwrap_or_default().is_empty() || !req.api_at_least("1.48") {
+        return None;
+    }
+    let unnamed = |m: &&Value| m["Type"] == "volume" && m["VolumeOptions"]["DriverConfig"]["Name"].as_str().unwrap_or_default().is_empty();
+    host["Mounts"].as_array().into_iter().flatten().find(unnamed).map(|_| "WARNING: the container-wide volume-driver configuration is ignored for volumes specified via 'mount'. Use '--mount type=volume,volume-driver=...' instead".to_owned())
+}
+
+/// moby's `handlePortBindingsBC`: a published port with no bindings gets
+/// one on any address and port, and from API 1.52 a warning naming them.
+fn backfill_port_bindings(body: &mut Value, req: &Request) -> Option<String> {
+    let map = body["HostConfig"]["PortBindings"].as_object_mut()?;
+    let mut unbound = Vec::new();
+    for (port, bindings) in map.iter_mut() {
+        if bindings.as_array().is_some_and(|b| !b.is_empty()) {
+            continue;
+        }
+        unbound.push(port.clone());
+        *bindings = json!([{"HostIp": "", "HostPort": ""}]);
+    }
+    (req.api_at_least("1.52") && !unbound.is_empty()).then(|| format!("Following container port(s) have an empty list of port-bindings: {}. Such bindings will be discarded in a future version.", unbound.join(", ")))
+}
+
+/// An endpoint's `GwPriority`: before API 1.48 every endpoint has the
+/// same, as moby resets it; ctrs routes a container through its first
+/// network and refuses a priority it would not honour.
+pub(super) fn check_gw_priority(req: &Request, ep: &Value, network: &str) -> Result<(), Error> {
+    match ep["GwPriority"].as_i64().unwrap_or(0) {
+        0 => Ok(()),
+        _ if !req.api_at_least("1.48") => Ok(()),
+        p => Err(Error::BadRequest(format!("GwPriority {p} for network {network}: ctrs does not choose a container's default gateway by priority; its first network's gateway is the default route"))),
+    }
+}
+
+/// moby's `handleMACAddressBC`: a create's container-wide `MacAddress`,
+/// which API 1.44 deprecated for the main endpoint's and 1.52 ignores.
+/// Before 1.44 it is the main endpoint's, and without it no endpoint keeps
+/// one; then it fills in the main endpoint's, must match it, and warns.
+/// `endpoint_mac` is the main endpoint's; the result is the address it gets.
+fn container_wide_mac(req: &Request, body: &Value, network_mode: &str, endpoint_mac: String, extra: &mut [super::engine::ExtraNetwork]) -> Result<(String, Option<String>), Error> {
+    if req.api_at_least("1.52") {
+        return Ok((endpoint_mac, None));
+    }
+    let wide = body["MacAddress"].as_str().unwrap_or_default();
+    let routed = !matches!(network_mode, "host" | "none") && !network_mode.starts_with("container:");
+    if !req.api_at_least("1.44") {
+        if wide.is_empty() {
+            for x in extra {
+                x.mac_address.clear();
+            }
+            return Ok((String::new(), None));
+        }
+        if !routed {
+            return Err(Error::BadRequest("conflicting options: mac-address and the network mode".into()));
+        }
+        return Ok((wide.to_owned(), None));
+    }
+    if wide.is_empty() {
+        return Ok((endpoint_mac, None));
+    }
+    let mac = match endpoint_mac {
+        _ if !routed => String::new(),
+        m if m.is_empty() => wide.to_owned(),
+        m if super::network::parse_mac(&m).is_some_and(|a| Some(a) == super::network::parse_mac(wide)) => m,
+        _ => return Err(Error::BadRequest("the container-wide MAC address must match the endpoint-specific MAC address for the main network, or be left empty".into())),
+    };
+    Ok((mac, Some("The container-wide MacAddress field is now deprecated. It should be specified in EndpointsConfig instead.".into())))
 }
 
 /// A container a create body names that is not there: a bad request, as
@@ -3179,6 +3588,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "IPAMConfig": ipam_config(want4, want6),
                 "Links": null,
                 "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
+                "GwPriority": 0,
                 "MacAddress": endpoint.map_or("", |e| e.mac.as_str()),
                 "DriverOpts": driver_opts.map_or(Value::Null, |o| json!(o)),
                 "NetworkID": c.endpoint_networks.get(name).cloned().unwrap_or_default(),
@@ -3216,26 +3626,25 @@ fn ipam_config(want4: &str, want6: &str) -> Value {
 
 /// `GET /containers/{id}/json`: [`inspect`] plus what needs the engine's
 /// networks and healthcheck state, and with `size` the guest's measure of
-/// its writable layer and root filesystem.
-fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
+/// its writable layer and root filesystem, at the request's API version as
+/// moby's handler writes it. Before 1.52 a container on the default bridge
+/// shows that endpoint again as top-level `NetworkSettings` fields and one
+/// given a MAC address shows it as `Config.MacAddress`, both merged in
+/// through a map, so its keys come out sorted; 1.52 drops both and names
+/// the snapshotter as `Storage` instead of `GraphDriver`.
+fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, Error> {
     let id = engine.resolve(key)?;
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let health = engine.health(&id);
     let size = if req.flag("size") { engine.container_sizes().and_then(|s| s.get(&id).copied()) } else { None };
+    let manifest = if req.api_at_least("1.48") { engine.with(&id, |c| c.spec.image_id.clone()).ok().and_then(|config| manifest_descriptor(engine, &engine.store.images().ok()?, &config)) } else { None };
     engine.with(&id, |c| {
-        let mut v = inspect(c, &networks);
+        let mut v = inspect(c);
         if let Some((rw, root)) = size {
             v["SizeRw"] = rw.into();
             v["SizeRootFs"] = root.into();
         }
         v["NetworkSettings"]["Networks"] = endpoints(c, &networks);
-        // The old top-level fields describe the default bridge only.
-        if c.spec.network_mode == "bridge" {
-            let ep = v["NetworkSettings"]["Networks"]["bridge"].clone();
-            for k in ["EndpointID", "Gateway", "IPPrefixLen", "MacAddress"] {
-                v["NetworkSettings"][k] = ep[k].clone();
-            }
-        }
         if let Some(h) = &health {
             v["State"]["Health"] = json!(h);
         }
@@ -3251,11 +3660,45 @@ fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Value,
         if let Some(init) = c.spec.init {
             v["HostConfig"]["Init"] = init.into();
         }
-        v
+        if let Some(d) = manifest {
+            v["ImageManifestDescriptor"] = d;
+        }
+        let mut merged = false;
+        if req.api_at_least("1.52") {
+            v["Storage"] = json!({"RootFS": {"Snapshot": {"Name": "overlayfs"}}});
+        } else {
+            v["GraphDriver"] = json!({"Data": null, "Name": "overlayfs"});
+            let bridge = v["NetworkSettings"]["Networks"]["bridge"].clone();
+            if bridge.is_object() {
+                for k in ["EndpointID", "Gateway", "GlobalIPv6Address", "GlobalIPv6PrefixLen", "IPAddress", "IPPrefixLen", "IPv6Gateway", "MacAddress"] {
+                    v["NetworkSettings"][k] = bridge[k].clone();
+                }
+                merged = true;
+            }
+            if !c.spec.mac_address.is_empty() && !c.spec.network_mode.starts_with("container:") && !matches!(c.spec.network_mode.as_str(), "host" | "none") {
+                v["Config"]["MacAddress"] = c.spec.mac_address.clone().into();
+                merged = true;
+            }
+        }
+        Shaped { value: v, shape: if merged { &shape::SORTED } else { &shape::CONTAINER } }
     })
 }
 
-fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
+/// moby's `ImageManifestDescriptor`: the descriptor of the platform
+/// manifest whose config is `config`, as its image's index lists it.
+fn manifest_descriptor(engine: &Engine, images: &[ctrs_image::Image], config: &str) -> Option<Value> {
+    use ctrs_image::store::ManifestKind;
+    images.iter().filter(|i| i.config_digest == config).find_map(|i| {
+        engine.store.manifest_summaries(i).into_iter().find_map(|m| match m.kind {
+            ManifestKind::Image { config: c, .. } if c == config => Some(m.descriptor),
+            _ => None,
+        })
+    })
+}
+
+/// `GET /containers/json`, at the request's API version as moby's handler
+/// writes it: `ImageManifestDescriptor` from 1.48 and `Health` from 1.52.
+fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
@@ -3285,32 +3728,44 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if !keep {
             return None;
         }
-        Some((
-            c.created,
-            json!({
-                "Id": c.id,
-                "Names": [format!("/{}", c.name)],
-                "Image": c.spec.image,
-                "ImageID": c.spec.image_id,
-                "Command": c.argv().join(" "),
-                "Created": time::unix(c.created),
-                "State": state_word(c),
-                "Status": ps_status(c, health.get(&c.id)),
-                // Ctrs's own: the window counts "Up 3 s" from these every second.
-                // Docker clients ignore fields they don't know.
-                "CtrsStartedAt": c.started.map(time::unix),
-                "CtrsFinishedAt": c.finished.map(time::unix),
-                "CtrsExitCode": c.exit_code,
-                "CtrsOOMKilled": c.oom_killed,
-                "CtrsVmStopped": c.vm_stopped,
-                "Ports": ports_list(c),
-                "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
-                "HostConfig": {"NetworkMode": c.spec.network_mode},
-                "NetworkSettings": {"Networks": endpoints(c, &networks)},
-                "Mounts": c.spec.mount_info,
-            }),
-        ))
+        let mut row = json!({
+            "Id": c.id,
+            "Names": [format!("/{}", c.name)],
+            "Image": c.spec.image,
+            "ImageID": c.spec.image_id,
+            "Command": c.argv().join(" "),
+            "Created": time::unix(c.created),
+            "State": state_word(c),
+            "Status": ps_status(c, health.get(&c.id)),
+            // Ctrs's own: the window counts "Up 3 s" from these every second.
+            // Docker clients ignore fields they don't know.
+            "CtrsStartedAt": c.started.map(time::unix),
+            "CtrsFinishedAt": c.finished.map(time::unix),
+            "CtrsExitCode": c.exit_code,
+            "CtrsOOMKilled": c.oom_killed,
+            "CtrsVmStopped": c.vm_stopped,
+            "Ports": ports_list(c),
+            "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
+            "HostConfig": {"NetworkMode": c.spec.network_mode},
+            "NetworkSettings": {"Networks": endpoints(c, &networks)},
+            "Mounts": c.spec.mount_info,
+        });
+        if req.api_at_least("1.52") {
+            let h = health.get(&c.id);
+            row["Health"] = json!({"Status": h.map_or("none", |h| h.status.as_str()), "FailingStreak": h.map_or(0, |h| h.failing_streak)});
+        }
+        Some((c.created, row))
     });
+    if req.api_at_least("1.48") && !rows.is_empty() {
+        let images = engine.store.images().unwrap_or_default();
+        let mut descriptors: HashMap<String, Option<Value>> = HashMap::new();
+        for (_, row) in &mut rows {
+            let config = row["ImageID"].as_str().unwrap_or_default().to_owned();
+            if let Some(d) = descriptors.entry(config.clone()).or_insert_with(|| manifest_descriptor(engine, &images, &config)) {
+                row["ImageManifestDescriptor"] = d.clone();
+            }
+        }
+    }
     // Docker leaves out a size of 0.
     if let Some(sizes) = &sizes {
         for (_, row) in &mut rows {
@@ -3328,10 +3783,10 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if let Some(n) = limit {
         rows.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
-    Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
+    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, v)| v).collect()), shape: &shape::CONTAINER_LIST })
 }
 
-fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
+fn inspect(c: &Container) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
     let mut v = json!({
@@ -3361,7 +3816,6 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
         "AppArmorProfile": "",
         "MountLabel": "",
         "ProcessLabel": "",
-        "GraphDriver": {"Data": null, "Name": "overlayfs"},
         "Config": {
             "Hostname": if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() },
             "Domainname": c.spec.domainname,
@@ -3380,7 +3834,7 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
             "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
         },
         "HostConfig": host_config(c),
-        "NetworkSettings": network_settings(c, nets),
+        "NetworkSettings": network_settings(c),
         "Mounts": c.spec.mount_info,
     });
     let declared = &c.spec.declared;
@@ -3503,32 +3957,12 @@ fn device_io_json(io: &[super::engine::DeviceIo], field: &str, value_key: &str) 
     Value::Array(io.iter().filter(|d| d.field == field).map(|d| json!({"Path": d.path, value_key: d.value})).collect())
 }
 
-fn network_settings(c: &Container, nets: &[super::network::Network]) -> Value {
+fn network_settings(c: &Container) -> Value {
     // Another container's namespace: nothing of its own, as Docker shows it.
     if c.spec.network_mode.starts_with("container:") {
-        return json!({"IPAddress": "", "IPPrefixLen": 0, "MacAddress": "", "Ports": {}, "Networks": {}});
+        return json!({"Ports": {}, "Networks": {}});
     }
-    let prefix_of = |name: &str, has_ip: bool| if has_ip { nets.iter().find(|n| n.name == name).map_or(16, |n| n.prefix) } else { 0 };
-    // An IPv6-only network's IPv4 addresses are Ctrs's own, not shown.
-    let v4_on = |name: &str| !nets.iter().any(|n| n.name == name && n.no_ipv4);
-    let ip = c.ip.filter(|_| v4_on(&c.spec.network_mode)).map(super::network::ip_str).unwrap_or_default();
-    let v6 = |name: &str, ip6: Option<[u8; 16]>| {
-        let n = nets.iter().find(|n| n.name == name).and_then(|n| n.v6.as_ref()).filter(|_| ip6.is_some());
-        (ip6.map(super::network::ip6_str).unwrap_or_default(), n.map_or(0, |v| v.prefix), n.filter(|v| v.gateway != [0; 16]).map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default())
-    };
-    let mut networks = serde_json::Map::new();
-    let (ip6, prefix6, gateway6) = v6(&c.spec.network_mode, c.ip6);
-    networks.insert(
-        c.spec.network_mode.clone(),
-        json!({"IPAddress": ip, "IPPrefixLen": prefix_of(&c.spec.network_mode, !ip.is_empty()), "IPAMConfig": ipam_config(&c.spec.ipv4_address, &c.spec.ipv6_address), "Aliases": c.spec.aliases, "NetworkID": "", "MacAddress": c.spec.mac_address, "GlobalIPv6Address": ip6, "GlobalIPv6PrefixLen": prefix6, "IPv6Gateway": gateway6}),
-    );
-    for x in &c.spec.extra_networks {
-        let ip = c.extra_ips.iter().find(|(n, _)| *n == x.name).filter(|_| v4_on(&x.name)).map(|(_, ip)| super::network::ip_str(*ip)).unwrap_or_default();
-        let prefix = prefix_of(&x.name, !ip.is_empty());
-        let (xip6, xprefix6, xgateway6) = v6(&x.name, c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, a)| *a));
-        networks.insert(x.name.clone(), json!({"IPAddress": ip, "IPPrefixLen": prefix, "IPAMConfig": ipam_config(&x.ipv4_address, &x.ipv6_address), "Aliases": x.aliases, "NetworkID": "", "MacAddress": x.mac_address, "GlobalIPv6Address": xip6, "GlobalIPv6PrefixLen": xprefix6, "IPv6Gateway": xgateway6}));
-    }
-    json!({"IPAddress": ip, "IPPrefixLen": prefix_of(&c.spec.network_mode, !ip.is_empty()), "MacAddress": c.spec.mac_address, "GlobalIPv6Address": ip6, "GlobalIPv6PrefixLen": prefix6, "IPv6Gateway": gateway6, "Ports": ports_map(c), "Networks": networks})
+    json!({"Ports": ports_map(c), "Networks": {}})
 }
 
 /// Docker's state word: `paused` is a running container that is frozen.
@@ -3568,7 +4002,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
         }
     }
     let ipam = if n.bridge.is_empty() {
-        json!([])
+        Value::Null
     } else {
         let mut c = json!({"Subnet": n.subnet_str()});
         if n.gateway != [0; 4] {
@@ -3597,7 +4031,7 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
         }
         Value::Array(configs)
     };
-    json!({
+    let mut v = json!({
         "Name": n.name,
         "Id": n.id,
         "Created": time::rfc3339(std::time::UNIX_EPOCH + Duration::from_nanos(n.created_ns)),
@@ -3609,11 +4043,56 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
         "Internal": n.internal,
         "Attachable": n.attachable,
         "Ingress": false,
+        "ConfigFrom": {"Network": ""},
         "ConfigOnly": false,
-        "Containers": containers,
         "Options": if n.options.is_object() { n.options.clone() } else { json!({}) },
         "Labels": if n.labels.is_object() { n.labels.clone() } else { json!({}) },
-    })
+    });
+    if with_members {
+        v["Containers"] = Value::Object(containers);
+    }
+    v
+}
+
+/// moby's IPAM `Status` of a network (API 1.52): for each subnet, the
+/// addresses its pool holds and how many of its range are still free. A
+/// pool holds its first address (an IPv4 /31's or /32's excepted), an
+/// IPv4 subnet's broadcast address likewise, then the gateway, the
+/// auxiliary addresses and each connected endpoint's address.
+fn ipam_status(n: &super::network::Network, members: &[super::engine::Member]) -> Value {
+    fn subnet(bits: u32, base: u128, prefix: u8, range: Option<(u128, u8)>, mut held: std::collections::BTreeSet<u128>) -> Value {
+        let size = |prefix: u8| 1u128.checked_shl(bits - u32::from(prefix.min(bits as u8))).unwrap_or(u128::MAX);
+        let host = size(prefix);
+        if bits == 128 || host > 2 {
+            held.insert(base);
+        }
+        if bits == 32 && host > 2 {
+            held.insert(base + host - 1);
+        }
+        let (range_base, range_prefix) = range.unwrap_or((base, prefix));
+        let span = size(range_prefix);
+        let in_range = held.iter().filter(|a| **a >= range_base && **a - range_base < span).count() as u128;
+        json!({"IPsInUse": held.len() as u64, "DynamicIPsAvailable": u64::try_from(span.saturating_sub(in_range)).unwrap_or(u64::MAX)})
+    }
+    let mut subnets = serde_json::Map::new();
+    if !n.bridge.is_empty() && !n.no_ipv4 {
+        let v4 = |a: [u8; 4]| u128::from(u32::from_be_bytes(a));
+        let mut held: std::collections::BTreeSet<u128> = members.iter().filter(|m| m.4.is_some()).filter_map(|m| m.2).map(v4).collect();
+        held.extend(n.aux.values().copied().map(v4));
+        if n.gateway != [0; 4] {
+            held.insert(v4(n.gateway));
+        }
+        subnets.insert(n.subnet_str(), subnet(32, v4(n.subnet), n.prefix, n.ip_range.map(|(a, p)| (v4(a), p)), held));
+    }
+    if let Some(v6) = n.v6.as_ref().filter(|_| !n.bridge.is_empty()) {
+        let mut held: std::collections::BTreeSet<u128> = members.iter().filter(|m| m.4.is_some()).filter_map(|m| m.3).map(u128::from_be_bytes).collect();
+        held.extend(v6.aux.values().copied().map(u128::from_be_bytes));
+        if v6.gateway != [0; 16] {
+            held.insert(u128::from_be_bytes(v6.gateway));
+        }
+        subnets.insert(v6.subnet_str(), subnet(128, u128::from_be_bytes(v6.subnet), v6.prefix, v6.ip_range.map(|(a, p)| (u128::from_be_bytes(a), p)), held));
+    }
+    if subnets.is_empty() { json!({"IPAM": {}}) } else { json!({"IPAM": {"Subnets": subnets}}) }
 }
 
 fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) -> bool {
@@ -3629,15 +4108,20 @@ fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) ->
 
 const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "scope", "type", "dangling"];
 
-fn networks(req: &Request, engine: &Engine) -> Result<Value, Error> {
+fn networks(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    Ok(Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()))
+    Ok(Shaped { value: Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()), shape: &shape::NETWORK_LIST })
 }
 
-fn network_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
+/// `GET /networks/{id}`, with the IPAM `Status` from API 1.52.
+fn network_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, Error> {
     let n = engine.lock_net().find(key).cloned().ok_or_else(|| Error::NotFound(format!("network {key} not found")))?;
-    Ok(network_json(engine, &n, true))
+    let mut v = network_json(engine, &n, true);
+    if req.api_at_least("1.52") {
+        v["Status"] = ipam_status(&n, &engine.network_members(&n.name));
+    }
+    Ok(Shaped { value: v, shape: &shape::NETWORK })
 }
 
 fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -3657,7 +4141,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         ipam_options: body["IPAM"]["Options"].clone(),
         ipam,
         ipv6: body["EnableIPv6"].as_bool() == Some(true),
-        no_ipv4: body["EnableIPv4"].as_bool() == Some(false),
+        no_ipv4: req.api_at_least("1.48") && body["EnableIPv4"].as_bool() == Some(false),
         ipam6,
     };
     let n = engine.lock_net().create(name, settings).map_err(net_error)?;
@@ -3902,6 +4386,15 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
             return Ok(Next::KeepAlive);
         }
     };
+    let json_lines = match req.query("format").unwrap_or_default() {
+        _ if !req.api_at_least("1.54") => false,
+        "" => http::accept_strict(req, &http::JSON_STREAMS).is_some(),
+        "json" => true,
+        _ => {
+            error(w, Error::BadRequest("unsupported log format".into()))?;
+            return Ok(Next::KeepAlive);
+        }
+    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     // An `until` already past ends the answer with what is stored.
     let follow = req.flag("follow") && until.is_none_or(|u| u > now);
@@ -3918,8 +4411,14 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     };
     let tty = logs.tty;
     let attrs = if details && !logs.details.is_empty() { format!("{} ", logs.details) } else { String::new() };
-    let content_type = if tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" };
+    let content_type = match () {
+        _ if json_lines => http::negotiate(req, &http::JSON_STREAMS, "application/x-ndjson"),
+        _ if tty => "application/vnd.docker.raw-stream",
+        _ => "application/vnd.docker.multiplexed-stream",
+    };
     http::begin_stream(w, 200, content_type)?;
+    let separator = if content_type == "application/json-seq" { "\u{1e}" } else { "" };
+    let pairs: Vec<Value> = logs.details.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| json!({"Key": k, "Value": v})).collect();
     // Frames are gathered into chunks of up to 32 KiB: one write per line
     // would make a long log slow to read.
     let mut out = Vec::with_capacity(40 << 10);
@@ -3930,6 +4429,21 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
             Stream::Stderr => want_err,
         };
         if !wanted || since.is_some_and(|s| r.time < s) {
+            return Ok(());
+        }
+        if json_lines {
+            let mut m = json!({
+                "Line": String::from_utf8_lossy(&r.data),
+                "Source": match r.stream {
+                    Stream::Stdout => "stdout",
+                    Stream::Stderr => "stderr",
+                },
+                "Timestamp": time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(r.time)),
+            });
+            if details && !pairs.is_empty() {
+                m["Attrs"] = Value::Array(pairs.clone());
+            }
+            out.extend_from_slice(format!("{separator}{}\n", shape::to_string(&m, &shape::LOG_MESSAGE)).as_bytes());
             return Ok(());
         }
         let data = if stamps || !attrs.is_empty() {
@@ -4361,8 +4875,9 @@ mod tests {
         ];
         let unpacked = HashMap::from([("sha256:l1".to_owned(), 1000), ("sha256:l2".to_owned(), 2000)]);
         let users = [("sha256:cfg".to_owned(), "c1".to_owned()), ("sha256:other".to_owned(), "c2".to_owned())];
-        let (rows, size) = manifest_rows(&summaries, &unpacked, &users);
+        let ManifestRows { rows, size, containers } = manifest_rows(&summaries, &unpacked, &users);
         assert_eq!(size, 100 + 3000 + 50 + 7, "a manifest whose layers are not all unpacked counts its content only");
+        assert_eq!(containers, 1, "c1 uses the arm64 manifest's config; c2 another image");
         assert_eq!(rows[0]["Size"], json!({"Content": 100, "Total": 3100}));
         assert_eq!(rows[0]["ImageData"], json!({"Platform": {"os": "linux", "architecture": "arm64"}, "Size": {"Unpacked": 3000}, "Containers": ["c1"]}));
         assert_eq!(rows[1]["ImageData"]["Size"]["Unpacked"], 0);
@@ -4723,28 +5238,35 @@ mod network_option_tests {
 
     #[test]
     fn interface_sysctls_move_to_the_first_endpoint_as_moby_moves_them() {
-        let migrate = |body: Value, several: bool| {
+        let migrate = |body: Value, api: &str| {
             let mut body = body;
-            migrate_interface_sysctls(&mut body, several).map(|w| (w, body["HostConfig"]["Sysctls"].clone(), body["NetworkingConfig"]["EndpointsConfig"].clone()))
+            let req = Request::internal("POST", "/containers/create", &[], Vec::new()).at_api(api);
+            migrate_interface_sysctls(&mut body, &req).map(|w| (w, body["HostConfig"]["Sysctls"].clone(), body["NetworkingConfig"]["EndpointsConfig"].clone()))
         };
-        let (warning, left, eps) = migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1", "net.ipv4.ip_unprivileged_port_start": "80"}}}), true).unwrap();
+        let (warning, left, eps) = migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1", "net.ipv4.ip_unprivileged_port_start": "80"}}}), "1.47").unwrap();
         assert_eq!(warning.as_deref(), Some(r#"Migrated sysctl "net.ipv4.conf.eth0.log_martians" to DriverOpts{"com.docker.network.endpoint.sysctls":"net.ipv4.conf.IFNAME.log_martians=1"}."#));
         assert_eq!((left, eps), (json!({"net.ipv4.ip_unprivileged_port_start": "80"}), json!({"default": {"DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.log_martians=1"}}})));
-        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "default", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"default": {"Aliases": ["a"]}}}}), true).unwrap();
+        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "default", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"default": {"Aliases": ["a"]}}}}), "1.47").unwrap();
         assert_eq!(eps, json!({"default": {"Aliases": ["a"], "DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.log_martians=1"}}}), "the CLI names the default network's endpoint as its NetworkMode does");
         let own = json!({"bridge": {"DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.forwarding=0"}}});
-        let (_, left, eps) = migrate(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": own}}), true).unwrap();
+        let (_, left, eps) = migrate(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": own}}), "1.47").unwrap();
         assert_eq!((left, &eps["bridge"]["DriverOpts"]["com.docker.network.endpoint.sysctls"]), (Value::Null, &json!("net.ipv4.conf.IFNAME.log_martians=1,net.ipv4.conf.IFNAME.forwarding=0")));
-        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "web", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}}), false).unwrap();
+        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "web", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}}), "1.43").unwrap();
         assert_eq!(eps["other"]["DriverOpts"]["com.docker.network.endpoint.sysctls"], "net.ipv4.conf.IFNAME.log_martians=1", "before API 1.44 the one endpoint is the container's");
-        let refused = |body: Value| match migrate(body, true) {
+        let refused = |body: Value| match migrate(body, "1.47") {
             Err(Error::BadRequest(m)) => m,
+            Err(Error::Io(e)) => format!("500 {e}"),
             other => panic!("{other:?}"),
         };
-        assert_eq!(refused(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth1.log_martians": "1"}}})), "unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls");
+        assert_eq!(refused(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth1.log_martians": "1"}}})), "500 unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls");
         assert_eq!(refused(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}})), "unable to find a network for sysctl net.ipv4.conf.eth0.log_martians: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks");
+        let refused_from_1_48 = match migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}}), "1.48") {
+            Err(Error::Io(e)) => e.to_string(),
+            other => panic!("moby refuses with a plain error, a 500: {other:?}"),
+        };
+        assert_eq!(refused_from_1_48, r#"interface specific sysctl setting "net.ipv4.conf.eth0.log_martians" must be supplied using driver option 'com.docker.network.endpoint.sysctls'"#);
         let host = json!({"HostConfig": {"NetworkMode": "host", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}});
-        assert_eq!(migrate(host.clone(), true).unwrap(), (None, host["HostConfig"]["Sysctls"].clone(), Value::Null));
+        assert_eq!(migrate(host.clone(), "1.54").unwrap(), (None, host["HostConfig"]["Sysctls"].clone(), Value::Null));
     }
 
     #[test]

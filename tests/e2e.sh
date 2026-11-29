@@ -150,7 +150,7 @@ read -r PORT_PUB PORT_V6ONLY PORT_LO PORT_SHARED_ANY PORT_SHARED_LO PORT_UDP POR
 section "engine"
 if $CTRS_ENGINE; then
   t version-server "Ctrs" $D version --format '{{.Server.Platform.Name}}'
-  t version-api "1.47" $D version --format '{{.Server.APIVersion}}'
+  t version-api "1.54" $D version --format '{{.Server.APIVersion}}'
   t info-os "Ctrs" $D info --format '{{.OperatingSystem}}'
 else
   t version-server "Docker Engine" $D version --format '{{.Server.Platform.Name}}'

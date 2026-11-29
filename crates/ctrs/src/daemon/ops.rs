@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, copy_error, error, filters, guest_frame, reply};
+use super::api::{Next, Shaped, copy_error, error, filters, guest_frame, reply, reply_shaped};
 use super::engine::{CopyOwner, Engine, Error, Status};
 use super::http::{self, Request};
 use super::time;
@@ -25,7 +25,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
     let m = req.method.as_str();
     Some(match (m, p) {
         ("GET", "/events") => events(req, engine, w),
-        ("GET", "/system/df") => reply(w, system_df(engine), 200),
+        ("GET", "/system/df") => reply_shaped(w, system_df(req, engine), 200),
         ("POST", "/containers/prune") => reply(w, container_prune(req, engine), 200),
         ("POST", "/images/prune") => reply(w, image_prune(req, engine), 200),
         ("GET", "/images/search") => reply(w, search(req), 200),
@@ -50,7 +50,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
             }
             if let Some(rest) = p.strip_prefix("/images/") {
                 if let (Some(name), "GET") = (rest.strip_suffix("/history"), m) {
-                    return Some(reply(w, history(engine, name), 200));
+                    return Some(reply(w, history(req, engine, name), 200));
                 }
                 return None;
             }
@@ -500,8 +500,98 @@ impl DiskUsage {
 /// `docker system df`: sizes as they are on the engine's disk, measured by
 /// the guest. A layer not unpacked yet counts at its download size; if the
 /// guest doesn't answer, so does every layer, and containers and volumes go
-/// unmeasured, as before.
-fn system_df(engine: &Engine) -> Result<Value, Error> {
+/// unmeasured, as before. At the request's API version as moby's handler
+/// writes it: `type` picks the kinds from 1.42; 1.52 adds each kind's
+/// usage, and with `verbose` gives only that, without the older fields.
+fn system_df(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
+    const KINDS: [&str; 4] = ["container", "image", "volume", "build-cache"];
+    let typed = req.api_at_least("1.42") && req.query("type").is_some();
+    if let Some(bad) = req.queries("type").find(|t| typed && !KINDS.contains(t)) {
+        return Err(Error::BadRequest(format!("unknown object type: {bad}")));
+    }
+    let want = |kind: &str| !typed || req.queries("type").any(|t| t == kind);
+    let verbose = req.api_at_least("1.52") && req.flag("verbose");
+    let legacy = !verbose;
+    let usage = disk_usage(engine)?;
+    let mut v = json!({});
+    let images_total = i64::try_from(usage.layers_size).unwrap_or(i64::MAX);
+    let image_reclaimable: i64 = usage.images.iter().filter(|i| i["Containers"] == 0).map(|i| i["Size"].as_i64().unwrap_or(0) - i["SharedSize"].as_i64().unwrap_or(0)).sum();
+    let mut images = usage.images;
+    if !req.api_at_least("1.44") {
+        for i in &mut images {
+            i["VirtualSize"] = i["Size"].clone();
+        }
+    }
+    let active = |c: &Value| matches!(c["State"].as_str(), Some("running" | "paused" | "restarting"));
+    let rw = |c: &Value| c["SizeRw"].as_i64().unwrap_or(0);
+    let counted_volumes = || usage.volumes.iter().filter(|v| v["UsageData"]["Size"] != -1);
+    let cache_size = |r: &Value| r["Size"].as_i64().unwrap_or(0);
+    let kinds: [(&str, &str, &str, Value, Value); 4] = [
+        ("image", "Images", "ImageUsage", Value::Array(images.clone()), json!({
+            "ActiveCount": images.iter().filter(|i| i["Containers"].as_i64().unwrap_or(0) > 0).count(),
+            "Items": images,
+            "Reclaimable": image_reclaimable,
+            "TotalCount": images.len(),
+            "TotalSize": images_total,
+        })),
+        ("container", "Containers", "ContainerUsage", Value::Array(usage.containers.clone()), json!({
+            "ActiveCount": usage.containers.iter().filter(|c| active(c)).count(),
+            "Items": usage.containers,
+            "Reclaimable": usage.containers.iter().filter(|c| !active(c)).map(rw).sum::<i64>(),
+            "TotalCount": usage.containers.len(),
+            "TotalSize": usage.containers.iter().map(rw).sum::<i64>(),
+        })),
+        ("volume", "Volumes", "VolumeUsage", Value::Array(usage.volumes.clone()), json!({
+            "ActiveCount": usage.volumes.len() - counted_volumes().filter(|v| v["UsageData"]["RefCount"] == 0).count(),
+            "Items": usage.volumes,
+            "Reclaimable": counted_volumes().filter(|v| v["UsageData"]["RefCount"] == 0).map(|v| v["UsageData"]["Size"].as_i64().unwrap_or(0)).sum::<i64>(),
+            "TotalCount": usage.volumes.len(),
+            "TotalSize": counted_volumes().map(|v| v["UsageData"]["Size"].as_i64().unwrap_or(0)).sum::<i64>(),
+        })),
+        ("build-cache", "BuildCache", "BuildCacheUsage", usage.build_cache.clone(), json!({
+            "ActiveCount": usage.build_cache.as_array().into_iter().flatten().filter(|r| r["InUse"] == true).count(),
+            "Items": usage.build_cache,
+            "Reclaimable": usage.build_cache.as_array().into_iter().flatten().filter(|r| r["InUse"] != true && r["Shared"] != true).map(cache_size).sum::<i64>(),
+            "TotalCount": usage.build_cache.as_array().map_or(0, Vec::len),
+            "TotalSize": usage.build_cache.as_array().into_iter().flatten().map(cache_size).sum::<i64>(),
+        })),
+    ];
+    for (kind, field, usage_field, rows, summary) in kinds {
+        if !want(kind) {
+            continue;
+        }
+        if legacy {
+            if kind == "image" && images_total != 0 {
+                v["LayersSize"] = images_total.into();
+            }
+            v[field] = rows;
+        }
+        if req.api_at_least("1.52") {
+            v[usage_field] = omit_zero(summary);
+        }
+    }
+    Ok(Shaped { value: v, shape: &super::api::shape::DISK_USAGE })
+}
+
+/// A disk usage summary as moby's `omitempty` fields write it: no zero
+/// counts or sizes, and no empty item list.
+fn omit_zero(mut summary: Value) -> Value {
+    if let Some(m) = summary.as_object_mut() {
+        m.retain(|_, v| !(v == &json!(0) || v.as_array().is_some_and(Vec::is_empty) || v.is_null()));
+    }
+    summary
+}
+
+/// What `system df` counts, each kind as moby lists it.
+struct DiskUsageRows {
+    layers_size: u64,
+    images: Vec<Value>,
+    containers: Vec<Value>,
+    volumes: Vec<Value>,
+    build_cache: Value,
+}
+
+fn disk_usage(engine: &Engine) -> Result<DiskUsageRows, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let measured = engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
@@ -541,7 +631,6 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
                 "Created": time::parse_unix(&i.created),
                 "Size": size,
                 "SharedSize": shared,
-                "VirtualSize": size,
                 "Labels": null,
                 "Containers": used.iter().filter(|u| **u == i.config_digest).count(),
             })
@@ -580,13 +669,22 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
             })
         })
         .collect();
-    Ok(json!({"LayersSize": layers_size, "Images": image_rows, "Containers": containers, "Volumes": volumes, "BuildCache": super::builder::cache(engine)}))
+    Ok(DiskUsageRows { layers_size, images: image_rows, containers, volumes, build_cache: super::builder::cache(engine) })
 }
 
 /// `docker history`: the config's history, newest first, with what each
-/// layer-making step's layer takes unpacked.
-fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let i = super::api::find_image(engine, name)?;
+/// layer-making step's layer takes unpacked; from API 1.48 that of the
+/// `platform` given, whose content must be here.
+fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let platform = match req.query("platform").filter(|p| !p.is_empty() && req.api_at_least("1.48")) {
+        Some(p) => Some(super::api::OciPlatform::decode(p)?),
+        None => None,
+    };
+    let mut i = super::api::find_image(engine, name)?;
+    if let Some(p) = platform {
+        i = super::api::platform_image(engine, &i, &p)
+            .ok_or_else(|| Error::NotFound(format!("image with reference {} was found but does not provide the specified platform ({})", super::api::familiar(name), p.format_all())))?;
+    }
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let sizes = engine.layer_sizes(&i)?;
     let mut layers = sizes.iter();
@@ -639,10 +737,16 @@ fn search(req: &Request) -> Result<Value, Error> {
     Ok(Value::Array(rows))
 }
 
+/// `POST /networks/{id}/connect`. Before API 1.54 moby drops the
+/// endpoint's `MacAddress`, which it took but never applied.
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
     let b = body(req)?;
     let container = b["Container"].as_str().unwrap_or_default();
-    let endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
+    super::api::check_gw_priority(req, &b["EndpointConfig"], network)?;
+    let mut endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
+    if !req.api_at_least("1.54") {
+        endpoint.mac_address.clear();
+    }
     if let Some(e) = super::engine::endpoint_settings_error(endpoint.driver_opts.as_ref()) {
         return Err(Error::BadRequest(e));
     }
@@ -691,6 +795,26 @@ pub(super) fn gone(w: &UnixStream) -> bool {
     r == 0 || pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
+/// An event as moby's handler writes it: before API 1.52 a container's and
+/// an image's carry the long-deprecated `id` and `status`, a container's
+/// `from` (its `image` attribute) too, merged in through a map.
+fn event_at_version(ev: &Value, legacy: bool) -> Value {
+    let mut ev = ev.clone();
+    if let Some(m) = ev.as_object_mut() {
+        for k in ["id", "status", "from"] {
+            m.remove(k);
+        }
+    }
+    if legacy && matches!(ev["Type"].as_str(), Some("container" | "image")) {
+        ev["id"] = ev["Actor"]["ID"].clone();
+        ev["status"] = ev["Action"].clone();
+        if ev["Type"] == "container" {
+            ev["from"] = ev["Actor"]["Attributes"]["image"].as_str().unwrap_or_default().into();
+        }
+    }
+    ev
+}
+
 /// `docker events`: kept events since `since`, then live ones until `until`.
 fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
     let f = match filters(req, &["type", "event", "container", "image", "network", "volume", "label", "label!", "daemon", "scope"]) {
@@ -704,8 +828,15 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     let until = epoch(req.query("until"));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let (recent, subscription) = engine.subscribe();
-    http::begin_stream(w, 200, "application/json")?;
-    let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> { http::chunk(w, format!("{ev}\n").as_bytes()) };
+    let content_type = http::accept_strict(req, &http::JSON_STREAMS).unwrap_or(if req.api_at_least("1.52") { "application/jsonl" } else { "application/json" });
+    http::begin_stream(w, 200, content_type)?;
+    let separator = if content_type == "application/json-seq" { "\u{1e}" } else { "" };
+    let legacy = !req.api_at_least("1.52");
+    let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> {
+        let ev = event_at_version(ev, legacy);
+        let text = if legacy { ev.to_string() } else { super::api::shape::to_string(&ev, &super::api::shape::EVENT) };
+        http::chunk(w, format!("{separator}{text}\n").as_bytes())
+    };
     let at = |ev: &Value| ev["timeNano"].as_u64().map_or(0.0, |n| n as f64 / 1e9);
     // moby replays its buffer for either bound, from its start without since.
     if since.is_some() || until.is_some() {

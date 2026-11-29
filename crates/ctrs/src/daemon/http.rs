@@ -33,7 +33,7 @@ fn drain_input(stream: &mut UnixStream, mut remaining: usize, window: Duration) 
 }
 
 /// API version this daemon speaks. The Docker CLI negotiates down to it.
-pub const API_VERSION: &str = "1.47";
+pub const API_VERSION: &str = "1.54";
 /// The oldest API version served, Docker 29's default minimum.
 pub const MIN_API_VERSION: &str = "1.40";
 
@@ -135,6 +135,78 @@ impl Request {
         let query = query.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         Request { method: method.to_owned(), path: path.to_owned(), api_version: None, query, headers: Vec::new(), body, framing: Framing::Empty }
     }
+
+    /// The same request at API version `v`, as a client's `/v{v}` path asks.
+    #[cfg(test)]
+    pub fn at_api(self, v: &str) -> Request {
+        Request { api_version: Some(v.to_owned()), ..self }
+    }
+}
+
+/// The JSON stream types moby offers for events and logs, in its order.
+pub const JSON_STREAMS: [&str; 3] = ["application/jsonl", "application/x-ndjson", "application/json-seq"];
+
+fn accept_ranges(req: &Request) -> Vec<(String, f64)> {
+    req.header("Accept")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|r| !r.trim().is_empty())
+        .map(|range| {
+            let mut parts = range.split(';');
+            let value = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+            let q = parts.filter_map(|p| p.trim().strip_prefix("q=")).find_map(|q| q.trim().parse::<f64>().ok()).unwrap_or(1.0);
+            (value, q)
+        })
+        .collect()
+}
+
+/// gddo's `httputil.NegotiateContentType`, which moby's
+/// `contenttype.Negotiate` is: of `offers`, the best the `Accept` header
+/// takes, a more specific range winning a tie, else `default`.
+pub fn negotiate(req: &Request, offers: &[&'static str], default: &'static str) -> &'static str {
+    let (mut best, mut best_q, mut best_wild) = (default, -1.0, 3);
+    for offer in offers {
+        for (value, q) in accept_ranges(req) {
+            if q == 0.0 || q < best_q {
+                continue;
+            }
+            let wild = if value == "*/*" {
+                2
+            } else if let Some(kind) = value.strip_suffix("/*") {
+                if !offer.starts_with(&format!("{kind}/")) {
+                    continue;
+                }
+                1
+            } else if value == *offer {
+                0
+            } else {
+                continue;
+            };
+            if q > best_q || best_wild > wild {
+                (best, best_q, best_wild) = (offer, q, wild);
+            }
+        }
+    }
+    best
+}
+
+/// moby's `contenttype.MatchAcceptStrict`: of `offers`, the one the
+/// request's `Accept` header names outright with the highest q-value,
+/// the earlier offer on a tie; wildcards and q=0 name nothing.
+pub fn accept_strict(req: &Request, offers: &[&'static str]) -> Option<&'static str> {
+    let specs = accept_ranges(req);
+    let mut best: Option<(&'static str, f64)> = None;
+    for offer in offers {
+        for (value, q) in &specs {
+            if *q == 0.0 || value != offer {
+                continue;
+            }
+            if best.is_none_or(|(_, b)| *q > b) {
+                best = Some((offer, *q));
+            }
+        }
+    }
+    best.map(|(offer, _)| offer)
 }
 
 /// Reads a line of at most `max` bytes. A line that hits the cap without a
@@ -412,6 +484,12 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
         }
         return Ok(Some(req));
     }
+}
+
+/// Says `Connection: close` on the answer to come and reads no request
+/// after it: for an answer that leaves the request's body unread.
+pub fn close_after_answer() {
+    PERSISTENCE.set(Persistence::Closing);
 }
 
 /// Sets the connection's read deadline; false if the peer has closed it.

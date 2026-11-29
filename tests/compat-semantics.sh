@@ -2890,6 +2890,231 @@ if want api; then
   eq api-version-too-old-plain "400|Content-Type: text/plain; charset=utf-8|X-Content-Type-Options: nosniff" heard 1.23 /version Content-Type X-Content-Type-Options
   eq api-version-too-old-plain-body "400 client version 1.23 is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version" said_at 1.23 GET /version
   eq api-version-oldest-served "200 OK" said_at 1.40 GET /_ping
+  # Each API version's own request and response, as Docker 29.5.2 serves
+  # it at that version and the ones before (moby's api/docs/CHANGELOG.md).
+  # A successful answer's part, through json_get.py: got V PATH MODE [KEY...],
+  # posted V PATH JSON MODE [KEY...]; an answer that is not 2xx fails.
+  got() {
+    got_v=$1 got_path=$2
+    shift 2
+    got_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$got_v$got_path") || return 1
+    printf '%s' "$got_body" | python3 "$H/json_get.py" "$@"
+  }
+  posted() {
+    posted_v=$1 posted_path=$2 posted_body=$3
+    shift 3
+    posted_body=$(curl -fsS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/json' -d "$posted_body" "http://engine/v$posted_v$posted_path") || return 1
+    printf '%s' "$posted_body" | python3 "$H/json_get.py" "$@"
+  }
+  status_at() { said_at "$@" | cut -d' ' -f1; }
+  first_keys() {
+    first_keys_got=$(got "$2" "$3" keys) || return 1
+    printf '%s\n' "$first_keys_got" | cut -d, -f"1-$1"
+  }
+  urlq() { python3 "$H/url_quote.py" "$1"; }
+  ARCH=$($D version --format '{{.Server.Arch}}')
+  HERE=$(urlq "{\"os\":\"linux\",\"architecture\":\"$ARCH\"}")
+  NOWHERE=$(urlq '{"os":"linux","architecture":"mips64"}')
+  for n in cs-api-bridge cs-api-user cs-api-mac47 cs-api-mac52 cs-api-pb cs-api-pb51 cs-api-vd47 cs-api-vd48 cs-api-gw cs-api-cm-1.53 cs-api-cm-1.54 cs-api-ev cs-api-log; do named "$n"; done
+  $D network rm cs-api-net cs-api-v4-1.47 cs-api-v4-1.48 >/dev/null 2>&1
+  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D network create --subnet 10.249.7.0/24 cs-api-net >/dev/null
+  $D run -d --name cs-api-bridge "$I" sleep 300 >/dev/null
+  $D run -d --name cs-api-user --network cs-api-net "$I" sleep 300 >/dev/null
+
+  # Container inspect: written from moby's struct, in its field order,
+  # except before 1.52 for one on the default bridge (or given a MAC),
+  # whose old top-level fields moby merges in through a map, keys sorted.
+  eq api-inspect-field-order-1.52 "Id,Created,Path,Args" first_keys 4 1.52 /containers/cs-api-bridge/json
+  eq api-inspect-sorted-on-bridge-1.51 "AppArmorProfile,Args,Config,Created" first_keys 4 1.51 /containers/cs-api-bridge/json
+  eq api-inspect-field-order-off-bridge-1.51 "Id,Created,Path,Args" first_keys 4 1.51 /containers/cs-api-user/json
+  eq api-inspect-bridge-fields-1.51 yes got 1.51 /containers/cs-api-bridge/json has NetworkSettings IPAddress
+  eq api-inspect-bridge-fields-gone-1.52 no got 1.52 /containers/cs-api-bridge/json has NetworkSettings IPAddress
+  eq api-inspect-bridge-fields-off-bridge-1.51 no got 1.51 /containers/cs-api-user/json has NetworkSettings IPAddress
+  storage() { got "$1" /containers/cs-api-bridge/json value Storage; got "$1" /containers/cs-api-bridge/json value GraphDriver; }
+  eq api-inspect-storage-1.52 '{"RootFS":{"Snapshot":{"Name":"overlayfs"}}}|<absent>' storage 1.52
+  eq api-inspect-graph-driver-1.51 '<absent>|{"Data":null,"Name":"overlayfs"}' storage 1.51
+  eq api-inspect-no-manifest-descriptor-1.47 no got 1.47 /containers/cs-api-bridge/json has ImageManifestDescriptor
+  eq api-inspect-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 /containers/cs-api-bridge/json value ImageManifestDescriptor mediaType
+  eq api-inspect-gw-priority 0 got 1.47 /containers/cs-api-bridge/json value NetworkSettings Networks bridge GwPriority
+  BRIDGE_ROW="/containers/json?filters=$(urlq '{"name":["cs-api-bridge"]}')"
+  eq api-list-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 "$BRIDGE_ROW" value 0 ImageManifestDescriptor mediaType
+  eq api-list-no-health-1.51 no got 1.51 "$BRIDGE_ROW" has 0 Health
+  eq api-list-health-1.52 '{"Status":"none","FailingStreak":0}' got 1.52 "$BRIDGE_ROW" value 0 Health
+  row_keys() {
+    row_keys_got=$(got 1.47 "$BRIDGE_ROW" keys 0) || return 1
+    printf '%s\n' "$row_keys_got" | cut -d, -f1-4
+  }
+  eq api-list-field-order "Id,Names,Image,ImageID" row_keys
+  # Container create: the container-wide MAC address is migrated with a
+  # warning before 1.52 and ignored from it; an interface's sysctl at the
+  # top level is refused from 1.48; a port without bindings gets one, with
+  # a warning from 1.52; a container-wide volume driver warns from 1.48;
+  # an image mount needs 1.48; GwPriority is not read before 1.48.
+  mac="02:42:ac:11:00:99"
+  eq api-create-mac-warning-1.47 '["The container-wide MacAddress field is now deprecated. It should be specified in EndpointsConfig instead."]' posted 1.47 '/containers/create?name=cs-api-mac47' "{\"Image\":\"$I\",\"Cmd\":[\"sleep\",\"300\"],\"MacAddress\":\"$mac\"}" value Warnings
+  eq api-inspect-desired-mac-1.47 "\"$mac\"" got 1.47 /containers/cs-api-mac47/json value Config MacAddress
+  started_mac() {
+    $D start "$1" >/dev/null || return 1
+    $D inspect -f '{{.NetworkSettings.Networks.bridge.MacAddress}}' "$1"
+  }
+  eq api-create-mac-applied-1.47 "$mac" started_mac cs-api-mac47
+  eq api-create-mac-quiet-1.52 '[]' posted 1.52 '/containers/create?name=cs-api-mac52' "{\"Image\":\"$I\",\"Cmd\":[\"sleep\",\"300\"],\"MacAddress\":\"$mac\"}" value Warnings
+  mac_given() {
+    mac_given_got=$(started_mac "$1") || return 1
+    if [ "$mac_given_got" = "$mac" ]; then echo given; else echo other; fi
+  }
+  eq api-create-mac-ignored-1.52 other mac_given cs-api-mac52
+  eq api-create-mac-mismatch-1.47 '400 {"message":"the container-wide MAC address must match the endpoint-specific MAC address for the main network, or be left empty"}' said_at 1.47 POST /containers/create "{\"Image\":\"$I\",\"MacAddress\":\"$mac\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"bridge\":{\"MacAddress\":\"02:42:ac:11:00:98\"}}}}"
+  sysctl_body="{\"Image\":\"$I\",\"HostConfig\":{\"Sysctls\":{\"net.ipv4.conf.eth0.log_martians\":\"1\"}}}"
+  has api-create-eth0-sysctl-refused-1.48 '500 {"message":"interface specific sysctl setting \"net.ipv4.conf.eth0.log_martians\" must be supplied using driver option' said_at 1.48 POST /containers/create "$sysctl_body"
+  eq api-create-unbound-ports-warning-1.52 '["Following container port(s) have an empty list of port-bindings: 80/tcp. Such bindings will be discarded in a future version."]' posted 1.52 '/containers/create?name=cs-api-pb' "{\"Image\":\"$I\",\"ExposedPorts\":{\"80/tcp\":{}},\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[]}}}" value Warnings
+  eq api-create-unbound-ports-quiet-1.51 '[]' posted 1.51 '/containers/create?name=cs-api-pb51' "{\"Image\":\"$I\",\"ExposedPorts\":{\"80/tcp\":{}},\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[]}}}" value Warnings
+  eq api-create-unbound-ports-bound '{"80/tcp":[{"HostIp":"","HostPort":""}]}' got 1.47 /containers/cs-api-pb51/json value HostConfig PortBindings
+  vd_body="{\"Image\":\"$I\",\"HostConfig\":{\"VolumeDriver\":\"local\",\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"cs-api-vd\",\"Target\":\"/x\"}]}}"
+  has api-create-volume-driver-warning-1.48 "the container-wide volume-driver configuration is ignored for volumes specified via 'mount'" posted 1.48 '/containers/create?name=cs-api-vd48' "$vd_body" value Warnings
+  eq api-create-volume-driver-quiet-1.47 '[]' posted 1.47 '/containers/create?name=cs-api-vd47' "$vd_body" value Warnings
+  eq api-create-image-mount-1.47 '400 {"message":"Mount type \"Image\" needs API v1.48 or newer"}' said_at 1.47 POST /containers/create "{\"Image\":\"$I\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"image\",\"Source\":\"$I\",\"Target\":\"/img\"}]}}"
+  posted 1.47 '/containers/create?name=cs-api-gw' "{\"Image\":\"$I\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"bridge\":{\"GwPriority\":5}}}}" has Id >/dev/null
+  eq api-create-gw-priority-ignored-1.47 0 got 1.54 /containers/cs-api-gw/json value NetworkSettings Networks bridge GwPriority
+
+  # Networks: their IPAM status from 1.52, every allocated address counted
+  # (the first, the broadcast, the gateway, each endpoint's); EnableIPv4
+  # read from 1.48; an endpoint's MAC applied at connect from 1.54.
+  eq api-network-status-1.52 '{"IPAM":{"Subnets":{"10.249.7.0/24":{"IPsInUse":4,"DynamicIPsAvailable":252}}}}' got 1.52 /networks/cs-api-net value Status
+  eq api-network-no-status-1.51 no got 1.51 /networks/cs-api-net has Status
+  eq api-network-field-order "Name,Id,Created,Scope,Driver" first_keys 5 1.47 /networks/cs-api-net
+  NET_ROW="/networks?filters=$(urlq '{"name":["cs-api-net"]}')"
+  net_row() { got 1.47 "$NET_ROW" has 0 Containers; got 1.47 "$NET_ROW" has 0 ConfigFrom; }
+  eq api-network-list-row "no|yes" net_row
+  enable_ipv4() { posted "$1" /networks/create "{\"Name\":\"cs-api-v4-$1\",\"EnableIPv4\":false,\"EnableIPv6\":true}" has Id >/dev/null; got 1.54 "/networks/cs-api-v4-$1" value EnableIPv4; $D network rm "cs-api-v4-$1" >/dev/null 2>&1; }
+  eq api-network-enable-ipv4-ignored-1.47 true enable_ipv4 1.47
+  eq api-network-enable-ipv4-1.48 false enable_ipv4 1.48
+  connected_mac() {
+    $D create --name "cs-api-cm-$1" "$I" sleep 300 >/dev/null
+    said_at "$1" POST /networks/cs-api-net/connect "{\"Container\":\"cs-api-cm-$1\",\"EndpointConfig\":{\"MacAddress\":\"02:42:ac:11:00:55\"}}" >/dev/null
+    $D start "cs-api-cm-$1" >/dev/null || return 1
+    connected_mac_got=$($D inspect -f '{{(index .NetworkSettings.Networks "cs-api-net").MacAddress}}' "cs-api-cm-$1") || return 1
+    if [ "$connected_mac_got" = 02:42:ac:11:00:55 ]; then echo given; else echo other; fi
+  }
+  eq api-connect-mac-1.54 given connected_mac 1.54
+  eq api-connect-mac-ignored-1.53 other connected_mac 1.53
+
+  # Image list: the Descriptor from 1.48, the containers using it from
+  # 1.51 (-1 before), each manifest's Identity when asked from 1.54, and
+  # no VirtualSize after 1.43.
+  ALPINE="/images/json?filters=$(urlq "{\"reference\":[\"$I\"]}")"
+  old_row() { got 1.47 "$ALPINE" has 0 Descriptor; got 1.47 "$ALPINE" has 0 VirtualSize; }
+  eq api-images-no-descriptor-1.47 "no|no" old_row
+  eq api-images-descriptor-1.48 '"application/vnd.oci.image.index.v1+json"' got 1.48 "$ALPINE" value 0 Descriptor mediaType
+  eq api-images-containers-unset-1.50 -1 got 1.50 "$ALPINE" value 0 Containers
+  matches api-images-containers-1.51 '^[1-9][0-9]*$' got 1.51 "$ALPINE" value 0 Containers
+  eq api-images-identity-needs-manifests-1.54 '400 {"message":"conflicting options: identity requires manifests=1"}' said_at 1.54 GET '/images/json?identity=1'
+  eq api-images-identity-ignored-1.53 200 status_at 1.53 GET '/images/json?identity=1'
+  # The repositories content was pulled from add up (containerd's
+  # distribution.source labels), in Go's map order: another section may
+  # pull the same image from a mirror.
+  manifest_identity() {
+    manifest_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$1$ALPINE&manifests=1&identity=1") || return 1
+    printf '%s' "$manifest_identity_body" | python3 "$H/pull_identity.py" docker.io/library/alpine
+  }
+  eq api-images-manifest-identity-1.54 '[true]' manifest_identity 1.54
+  eq api-images-manifest-identity-1.53 '[null]' manifest_identity 1.53
+
+  # Image inspect: the fields its type leaves out when empty, merged in
+  # before 1.52 (more of them before 1.50); the Descriptor and manifests
+  # from 1.48, a platform from 1.49, the Identity from 1.53.
+  IMG="/images/$I/json"
+  eq api-image-config-legacy-1.49 false got 1.49 "$IMG" value Config AttachStdin
+  eq api-image-config-no-legacy-1.50 no got 1.50 "$IMG" has Config AttachStdin
+  eq api-image-config-unset-shown-1.51 null got 1.51 "$IMG" value Config Entrypoint
+  eq api-image-config-unset-omitted-1.52 no got 1.52 "$IMG" has Config Entrypoint
+  legacy_fields() { for k in Parent Author GraphDriver; do got "$1" "$IMG" has "$k"; done; }
+  eq api-image-legacy-fields-1.51 "yes|yes|yes" legacy_fields 1.51
+  eq api-image-legacy-fields-gone-1.52 "no|no|no" legacy_fields 1.52
+  eq api-image-field-order-1.52 "Id,RepoTags,RepoDigests" first_keys 3 1.52 "$IMG"
+  eq api-image-sorted-1.51 "Architecture,Author,Comment" first_keys 3 1.51 "$IMG"
+  eq api-image-descriptor-1.48 '"application/vnd.oci.image.index.v1+json"' got 1.48 "$IMG" value Descriptor mediaType
+  eq api-image-manifests-1.48 yes got 1.48 "$IMG?manifests=1" has Manifests
+  eq api-image-manifests-ignored-1.47 no got 1.47 "$IMG?manifests=1" has Manifests
+  inspected_identity() {
+    inspected_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v1.53$IMG") || return 1
+    printf '%s' "$inspected_identity_body" | python3 "$H/pull_identity.py" docker.io/library/alpine
+  }
+  eq api-image-identity-1.53 '[true]' inspected_identity
+  eq api-image-no-identity-1.52 no got 1.52 "$IMG" has Identity
+  eq api-image-platform-1.49 "\"$ARCH\"" got 1.49 "$IMG?platform=$HERE" value Architecture
+  eq api-image-platform-not-provided-1.49 "404 {\"message\":\"image with reference $I was found but does not provide the specified platform (linux/mips64)\"}" said_at 1.49 GET "$IMG?platform=$NOWHERE"
+  eq api-image-platform-and-manifests '400 {"message":"conflicting options: manifests and platform options cannot both be set"}' said_at 1.49 GET "$IMG?manifests=1&platform=$HERE"
+  eq api-image-platform-unreadable "400 {\"message\":\"failed to parse platform: invalid character 'x' looking for beginning of value\"}" said_at 1.49 GET "$IMG?platform=x"
+  eq api-image-platform-ignored-1.48 200 status_at 1.48 GET "$IMG?platform=x"
+  eq api-image-inspect-platform-cli "linux/$ARCH" $D image inspect --platform "linux/$ARCH" -f '{{.Os}}/{{.Architecture}}' "$I"
+  # History of one platform from 1.48, whose content must be here.
+  eq api-history-platform-1.48 200 status_at 1.48 GET "/images/$I/history?platform=$HERE"
+  eq api-history-platform-not-provided-1.48 "404 {\"message\":\"image with reference $I was found but does not provide the specified platform (linux/mips64)\"}" said_at 1.48 GET "/images/$I/history?platform=$NOWHERE"
+  eq api-history-platform-ignored-1.47 200 status_at 1.47 GET "/images/$I/history?platform=$NOWHERE"
+  # Saving several platforms needs 1.52; a remove's platforms are read
+  # from 1.50.
+  eq api-save-platforms-1.51 '400 {"message":"multiple platform parameters are not supported in this API version; use API version 1.52 or later"}' said_at 1.51 GET "/images/get?names=$I&platform=$HERE&platform=$HERE"
+  $D tag "$I" cs-api-rm:1 >/dev/null
+  eq api-rmi-platforms-unreadable-1.50 "400 {\"message\":\"failed to parse platform: invalid character 'x' looking for beginning of value\"}" said_at 1.50 DELETE '/images/cs-api-rm:1?platforms=x'
+  eq api-rmi-platforms-ignored-1.49 '200 [{"Untagged":"cs-api-rm:1"}]' said_at 1.49 DELETE '/images/cs-api-rm:1?platforms=x'
+
+  # Info: the firewall backend from 1.49, the bridge netfilter fields
+  # before 1.50.
+  eq api-info-no-firewall-1.48 no got 1.48 /info has FirewallBackend
+  eq api-info-firewall-1.49 yes got 1.49 /info has FirewallBackend Driver
+  bridge_nf() { got 1.49 /info value BridgeNfIptables; got 1.49 /info value BridgeNfIp6tables; }
+  eq api-info-bridge-nf-1.49 "false|false" bridge_nf
+  eq api-info-no-bridge-nf-1.50 no got 1.50 /info has BridgeNfIptables
+  # Disk usage: each kind's usage beside the old fields from 1.52, only
+  # it with verbose; the kinds a request names.
+  eq api-df-legacy-1.51 "LayersSize,Images,Containers,Volumes,BuildCache" got 1.51 /system/df keys
+  eq api-df-usage-1.52 "LayersSize,Images,Containers,Volumes,BuildCache,ImageUsage,ContainerUsage,VolumeUsage,BuildCacheUsage" got 1.52 /system/df keys
+  eq api-df-verbose-1.52 "ImageUsage,ContainerUsage,VolumeUsage,BuildCacheUsage" got 1.52 '/system/df?verbose=1' keys
+  eq api-df-type-1.52 "LayersSize,Images,ImageUsage" got 1.52 '/system/df?type=image' keys
+  eq api-df-type-unknown '400 {"message":"unknown object type: x"}' said_at 1.52 GET '/system/df?type=x'
+  matches api-df-container-usage-1.52 '^[1-9][0-9]*$' got 1.52 /system/df value ContainerUsage TotalCount
+
+  # Events: before 1.52 a container's carry the deprecated status, id and
+  # from, as application/json; then application/jsonl in moby's field
+  # order, and the JSON stream types a client accepts.
+  ev_since=$(date +%s)
+  $D create --name cs-api-ev "$I" true >/dev/null
+  ev_until=$(($(date +%s) + 1))
+  EV="/events?since=$ev_since&until=$ev_until&filters=$(urlq '{"container":["cs-api-ev"],"event":["create"]}')"
+  first_event() {
+    first_event_v=$1
+    shift
+    first_event_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$first_event_v$EV") || return 1
+    printf '%s\n' "$first_event_body" | head -n 1 | python3 "$H/json_get.py" "$@"
+  }
+  legacy_event() { first_event 1.51 value status; first_event 1.51 value from; }
+  eq api-events-legacy-1.51 "\"create\"|\"$I\"" legacy_event
+  eq api-events-no-legacy-1.52 no first_event 1.52 has status
+  eq api-events-field-order-1.52 "Type,Action,Actor,scope,time,timeNano" first_event 1.52 keys
+  eq api-events-type-1.51 "200|Content-Type: application/json" heard 1.51 "$EV" Content-Type
+  eq api-events-type-1.52 "200|Content-Type: application/jsonl" heard 1.52 "$EV" Content-Type
+  first_byte() {
+    first_byte_body=$(curl -fsS --unix-socket "$SOCK" -H "Accept: $1" "http://engine/v1.52$EV") || return 1
+    printf '%s' "$first_byte_body" | head -c 1 | od -An -tx1 | tr -d ' '
+  }
+  eq api-events-json-seq 1e first_byte application/json-seq
+  # Build-cache prune reads its space options from 1.48, as integers.
+  eq api-build-prune-bytes-1.48 '400 {"message":"reserved-space is in bytes and expects an integer, got x: strconv.Atoi: parsing \"x\": invalid syntax"}' said_at 1.48 POST '/build/prune?reserved-space=x'
+  eq api-build-prune-bytes-ignored-1.47 200 status_at 1.47 POST '/build/prune?reserved-space=x'
+  # Logs as JSON from 1.54 (moby's experimental format=json).
+  $D run --name cs-api-log "$I" echo hi >/dev/null
+  LOG='/containers/cs-api-log/logs?stdout=1&format=json'
+  log_line() { got 1.54 "$LOG" value Line; got 1.54 "$LOG" value Source; got 1.54 "$LOG" keys; }
+  eq api-logs-json-1.54 '"hi\n"|"stdout"|Line,Source,Timestamp' log_line
+  eq api-logs-json-type-1.54 "200|Content-Type: application/jsonl" heard 1.54 "$LOG" Content-Type
+  eq api-logs-json-ignored-1.53 "200|Content-Type: application/vnd.docker.multiplexed-stream" heard 1.53 "$LOG" Content-Type
+  eq api-logs-format-unsupported-1.54 '400 {"message":"unsupported log format"}' said_at 1.54 GET '/containers/cs-api-log/logs?stdout=1&format=text'
+  cleanup
+  $D network rm cs-api-net >/dev/null 2>&1
+  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D rmi cs-api-rm:1 >/dev/null 2>&1
 fi
 
 if named_section engine; then
