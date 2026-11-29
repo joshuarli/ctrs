@@ -1494,6 +1494,29 @@ if want import; then
   eq import-gzip "$release" $D run --rm compat-import:gz cat /etc/alpine-release
   $D import "$imp/rootfs.tar.bz2" compat-import:bz2 >/dev/null
   eq import-bzip2 "$release" $D run --rm compat-import:bz2 cat /etc/alpine-release
+  # Docker runs xz from the engine host's PATH and says what it said; the
+  # archives are made with this host's xz and zstd.
+  if command -v xz >/dev/null 2>&1; then
+    xz -c "$imp/rootfs.tar" >"$imp/rootfs.tar.xz"
+    head -c 20000 "$imp/rootfs.tar.xz" >"$imp/cut.tar.xz"
+    $D rmi -f compat-import:xz >/dev/null 2>&1
+    $D import "$imp/rootfs.tar.xz" compat-import:xz >/dev/null
+    eq import-xz "$release" $D run --rm compat-import:xz cat /etc/alpine-release
+    fails import-xz-cut "Error response from daemon: exit status 1: xz: (stdin): Unexpected end of input" $D import "$imp/cut.tar.xz" compat-import:bad
+    $D rmi -f compat-import:xz >/dev/null 2>&1
+  else
+    skip import-xz "no xz here to make the archive"
+    skip import-xz-cut "no xz here to make the archive"
+  fi
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -q -c "$imp/rootfs.tar" >"$imp/rootfs.tar.zst"
+    $D rmi -f compat-import:zst >/dev/null 2>&1
+    $D import "$imp/rootfs.tar.zst" compat-import:zst >/dev/null
+    eq import-zstd "$release" $D run --rm compat-import:zst cat /etc/alpine-release
+    $D rmi -f compat-import:zst >/dev/null 2>&1
+  else
+    skip import-zstd "no zstd here to make the archive"
+  fi
   fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
   bad_layer=sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$imp/bad.tar")
   fails import-not-a-tar-layer "Error response from daemon: failed to unpack image: apply layer error for \"docker.io/library/compat-import:bad\": failed to extract layer $bad_layer: " $D import "$imp/bad.tar" compat-import:bad

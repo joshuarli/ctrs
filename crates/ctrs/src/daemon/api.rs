@@ -935,13 +935,14 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
             Ok((cfg, bytes))
         };
         let lease = engine.store.lease();
-        let (digest, size) = match ctrs_image::archive::ingest_tar(&lease, decompressed(body)?) {
+        let (digest, size) = match decompressed(body, |tar| ctrs_image::archive::ingest_tar(&lease, tar))? {
             Ok(layer) => layer,
-            Err(ctrs_image::archive::IngestError::Io(e)) => return Err(Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")))),
+            Err(Undecoded::Decoder(why)) => return Err(Error::Io(io::Error::other(why))),
+            Err(Undecoded::Read(ctrs_image::archive::IngestError::Io(e))) => return Err(Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")))),
             // As Docker's containerd store says it, without the path of
             // the mount it unpacks in; an image with no name is named by
             // its config, as Docker names one that would be dangling.
-            Err(ctrs_image::archive::IngestError::NotATar { digest, why }) => {
+            Err(Undecoded::Read(ctrs_image::archive::IngestError::NotATar { digest, why })) => {
                 let image = match &named {
                     Some(r) => r.full(),
                     None => format!("moby-dangling@{}", ctrs_image::store::sha256_digest(&config(&digest)?.1)),
@@ -978,24 +979,105 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
     Ok(Next::Close)
 }
 
-/// The tar inside an import's body: gzip is unpacked, as Docker unpacks
-/// it; bzip2, xz and zstd are refused, for ctrs has no decoder for them.
-fn decompressed<'a>(mut body: Box<dyn io::Read + 'a>) -> Result<Box<dyn io::Read + 'a>, Error> {
+/// Why an import's tar could not be read: the decoder that ran over it
+/// failed, in the words it said it with, or reading the tar did.
+enum Undecoded<E> {
+    Decoder(String),
+    Read(E),
+}
+
+/// What `read` makes of the tar inside an import's body, as go-archive's
+/// `DecompressStream` hands it over: tar as it is, gzip unpacked in this
+/// process, and bzip2, xz and zstd through `PROGRAM -d -c -q` on the
+/// engine's `PATH`, as Docker runs xz. Docker decodes bzip2 and zstd
+/// itself; ctrs has no decoder of its own for them, so it runs theirs and
+/// says so when there is none. A decoder that fails fails the import with
+/// its exit status and what it wrote to standard error.
+fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: impl FnOnce(&mut dyn io::Read) -> Result<T, E> + Send) -> Result<Result<T, Undecoded<E>>, Error> {
     use std::io::Read;
     let mut head = Vec::with_capacity(6);
     (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
-    let compression = match head.as_slice() {
-        [0x1f, 0x8b, 0x08, ..] => Some("gzip"),
-        [b'B', b'Z', b'h', ..] => Some("bzip2"),
-        [0xfd, b'7', b'z', b'X', b'Z', 0x00] => Some("xz"),
-        [0x28, 0xb5, 0x2f, 0xfd, ..] => Some("zstd"),
-        _ => None,
+    let program = match head.as_slice() {
+        [0x1f, 0x8b, 0x08, ..] => return Ok(read(&mut flate2::read::MultiGzDecoder::new(io::Cursor::new(head).chain(body))).map_err(Undecoded::Read)),
+        [b'B', b'Z', b'h', ..] => "bzip2",
+        [0xfd, b'7', b'z', b'X', b'Z', 0x00] => "xz",
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => "zstd",
+        _ => return Ok(read(&mut io::Cursor::new(head).chain(body)).map_err(Undecoded::Read)),
     };
-    let whole = io::Cursor::new(head).chain(body);
-    match compression {
-        None => Ok(Box::new(whole)),
-        Some("gzip") => Ok(Box::new(flate2::read::MultiGzDecoder::new(whole))),
-        Some(other) => Err(Error::BadRequest(format!("cannot import a {other}-compressed archive: ctrs reads tar and gzip-compressed tar"))),
+    let spawned = std::process::Command::new(program)
+        .args(["-d", "-c", "-q"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => Reaped(child),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let exec = format!("exec: \"{program}\": executable file not found in $PATH");
+            return Err(Error::BadRequest(if program == "xz" { exec } else { format!("ctrs imports a {program}-compressed archive with {program} on the engine's PATH, and there is none ({exec})") }));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.0.stdin.take(), child.0.stdout.take(), child.0.stderr.take()) else {
+        return Err(Error::Io(io::Error::other(format!("{program}: no pipes"))));
+    };
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let (fed, result) = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let result = read(&mut Decoded { stdout, child: &mut child.0, stderr: &mut stderr, failed: &failed });
+            let _ = child.0.kill();
+            result
+        });
+        let fed = io::copy(&mut io::Cursor::new(head).chain(body), &mut stdin);
+        drop(stdin);
+        (fed, reader.join())
+    });
+    let result = result.map_err(|_| Error::Io(io::Error::other(format!("the {program} reader panicked"))))?;
+    match fed {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(Error::Io(e)),
+        _ => {}
+    }
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(why) => Ok(Err(Undecoded::Decoder(why))),
+        None => Ok(result.map_err(Undecoded::Read)),
+    }
+}
+
+/// A decoder process, killed and waited for however its import ends.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A decoder's output: at its end, the decoder's exit, and what it wrote
+/// to standard error if it failed, as go-archive's `cmdStream` ends it.
+struct Decoded<'a> {
+    stdout: std::process::ChildStdout,
+    child: &'a mut std::process::Child,
+    stderr: &'a mut std::process::ChildStderr,
+    failed: &'a Mutex<Option<String>>,
+}
+
+impl io::Read for Decoded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stdout.read(buf)?;
+        if n > 0 || buf.is_empty() {
+            return Ok(n);
+        }
+        let mut said = String::new();
+        let _ = self.stderr.read_to_string(&mut said);
+        let status = self.child.wait()?;
+        if status.success() {
+            return Ok(0);
+        }
+        let code = status.code().map_or_else(|| "signal: killed".to_owned(), |c| format!("exit status {c}"));
+        let why = format!("{code}: {said}");
+        *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+        Err(io::Error::other(why))
     }
 }
 
