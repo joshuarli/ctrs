@@ -53,8 +53,9 @@ fn run_exec(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) ->
     let tty = parsed.bool("tty");
     let env = copts::read_kv_env(&parsed.all("env-file"), &parsed.all("env"), &cli.env).map_err(Failure::general)?;
     let attach_stdin = !detach && parsed.bool("interactive");
-    let detach_keys = parsed.last("detach-keys").unwrap_or("").to_owned();
-    streams::validate_detach_keys(&detach_keys)?;
+    let flag_keys = parsed.last("detach-keys").unwrap_or("");
+    let detach_keys = super::detach_keys(cli, flag_keys);
+    streams::validate_detach_keys(flag_keys)?;
     super::inspect(cli.api()?, &container)?;
     if !detach {
         check_tty(attach_stdin, tty)?;

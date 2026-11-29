@@ -157,7 +157,7 @@ fn run_start(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -
     let Some(parsed) = super::super::parse_command(cli, spec, args)? else { return Ok(()) };
     let mut signals = Signals::install(OnTerminate::ExitWithSignal)?;
     super::check_supported(cli, &parsed, &[("checkpoint", Needs::Experimental), ("checkpoint-dir", Needs::Experimental)])?;
-    let detach_keys = parsed.last("detach-keys").unwrap_or("").to_owned();
+    let detach_keys = super::detach_keys(cli, parsed.last("detach-keys").unwrap_or(""));
     streams::validate_detach_keys(&detach_keys)?;
     let checkpoint = parsed.last("checkpoint").unwrap_or("");
     let checkpoint_dir = parsed.last("checkpoint-dir").unwrap_or("");

@@ -4,7 +4,7 @@
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
         [--registry HOST:PORT --registry-reset CMD [--tls-registry HOST:PORT]] \
-        [--group c1|c3|c4|c7|c8|c9|c10|all] [--select REGEX]
+        [--group c1|c3|c4|c7|c8|c9|c10|c12|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
 against the reference engine and the ctrs engine. Both engines get the same
@@ -70,6 +70,8 @@ through Docker's Go types, `image inspect --platform`, and `-D` and `-l`
 log lines, whose clock reads as <time> (`times`).
 Lane C9 cases (c9_cases) call methods of Docker's Go types, name the
 types errors report, and read config.json keys as Go matches them.
+Lane C12 cases (c12_cases) read config.json's detachKeys on a terminal
+in attach, start, exec and run.
 """
 
 import argparse
@@ -661,6 +663,34 @@ def c9_cases() -> list[Case]:
     return c
 
 
+def c12_cases() -> list[Case]:
+    """Lane C12: config.json's detachKeys for attach, start, exec and run on
+    a terminal, the flag before it, and an invalid one refused where Docker
+    checks it."""
+    c: list[Case] = []
+
+    def add(name: str, *args: str, **kw) -> None:
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c12", **kw))
+
+    def rm(*names: str) -> list[str]:
+        return ["rm", "-f", *names]
+
+    keys = '{"detachKeys": "ctrl-x"}'
+    bogus = '{"detachKeys": "bogus"}'
+    running = lambda name: ["run", "-dit", "--name", name, IMAGE, "cat"]
+    state = lambda name: [["inspect", "-f", "{{.State.Running}}", name], rm(name)]
+    echo = [("sleep", 1.0), ("send", b"inside\r"), ("expect", "inside\r\ninside")]
+    add("c12 pty attach config detach keys", "attach", "c12-attach", config=keys, before=[rm("c12-attach"), running("c12-attach")], after=state("c12-attach"), pty=[*echo, ("send", b"\x18")])
+    add("c12 pty attach flag before config", "attach", "--detach-keys", "ctrl-y", "c12-attachy", config=keys, before=[rm("c12-attachy"), running("c12-attachy")], after=state("c12-attachy"), pty=[*echo, ("send", b"\x18\x19")])
+    add("c12 pty start config detach keys", "start", "-ai", "c12-start", config=keys, before=[rm("c12-start"), ["create", "-it", "--name", "c12-start", IMAGE, "cat"]], after=state("c12-start"), pty=[*echo, ("send", b"\x18")])
+    add("c12 pty exec config detach keys", "exec", "-it", "c12-exec", "cat", config=keys, before=[rm("c12-exec"), running("c12-exec")], after=[["exec", "c12-exec", "true"], rm("c12-exec")], pty=[("sleep", 1.0), ("send", b"ab\r"), ("expect", "ab\r\nab"), ("send", b"\x18")])
+    add("c12 pty run config detach keys", "run", "-it", "--name", "c12-run", IMAGE, "sh", config=keys, before=[rm("c12-run")], after=state("c12-run"), pty=[("expect", "# "), ("send", b"\x18")])
+    add("c12 attach invalid config detach keys", "attach", "c12-bad", config=bogus, before=[rm("c12-bad"), running("c12-bad")], after=[rm("c12-bad")])
+    add("c12 start invalid config detach keys", "start", "c12-bad", config=bogus, before=[rm("c12-bad"), ["create", "--name", "c12-bad", IMAGE, "true"]], after=state("c12-bad"))
+    add("c12 exec invalid config detach keys", "exec", "c12-bad", "echo", "ran", config=bogus, before=[rm("c12-bad"), running("c12-bad")], after=[rm("c12-bad")])
+    return c
+
+
 def c10_cases() -> list[Case]:
     """Lane C10: manifest inspect, create, annotate, push and rm against
     the htpasswd registry over plain HTTP ({registry}) and a second one
@@ -975,7 +1005,7 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
-    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9, c10 or all")
+    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9, c10, c12 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
     parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
@@ -1041,7 +1071,7 @@ def main() -> int:
     oracle_config = work / "oracle-config"
     oracle_config.mkdir()
     (oracle_config / "config.json").write_text(json.dumps({"auths": {args.registry or "c4-oracle.invalid": {"auth": registry_auth}}}))
-    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() + c9_cases() + c10_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
+    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() + c9_cases() + c10_cases() + c12_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
     for case in selected:

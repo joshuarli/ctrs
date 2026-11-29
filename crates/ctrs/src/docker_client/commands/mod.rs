@@ -152,6 +152,15 @@ pub fn parallel(cli: &mut Cli, ids: &[String], op: impl Fn(&mut Api, &str) -> Re
 }
 
 /// moby's `trimID`: the ID or name without surrounding space.
+/// The detach keys a command uses: its `--detach-keys`, else
+/// `config.json`'s `detachKeys`.
+pub fn detach_keys(cli: &Cli, flag: &str) -> String {
+    if !flag.is_empty() {
+        return flag.to_owned();
+    }
+    cli.config.document.get("detachKeys").and_then(serde_json::Value::as_str).unwrap_or("").to_owned()
+}
+
 pub fn trim_id(kind: &str, id: &str) -> Result<String, ApiError> {
     let id = id.trim();
     if id.is_empty() {

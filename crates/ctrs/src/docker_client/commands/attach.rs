@@ -53,7 +53,7 @@ pub fn check_tty(attach_stdin: bool, tty: bool) -> Result<(), Failure> {
 fn run_attach(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::super::parse_command(cli, spec, args)? else { return Ok(()) };
     let mut signals = Signals::install(OnTerminate::Note)?;
-    let detach_keys = parsed.last("detach-keys").unwrap_or("").to_owned();
+    let detach_keys = super::detach_keys(cli, parsed.last("detach-keys").unwrap_or(""));
     streams::validate_detach_keys(&detach_keys)?;
     let no_stdin = parsed.bool("no-stdin");
     let proxy = parsed.last("sig-proxy").is_none_or(|v| v == "true");

@@ -489,11 +489,41 @@ fn check_aliases(aliases: &BTreeMap<String, String>) -> io::Result<()> {
         if key != "builder" {
             return Err(io::Error::other(format!("not allowed to alias {key:?} (allowed: map[string]struct {{}}{{\"builder\":struct {{}}{{}}}})")));
         }
-        if target.split(' ').next().is_some_and(is_builtin) {
-            return Err(io::Error::other(format!("not allowed to alias with builtin {target:?} as target")));
+        if root_words(target).first().is_none_or(|word| is_builtin(word)) {
+            return Err(io::Error::other(format!("not allowed to alias with builtin {} as target", super::opts::go_quote(target))));
         }
     }
     Ok(())
+}
+
+/// The command words cobra's `stripFlags` leaves of an alias target split
+/// on spaces, against the root command's flags: no empty word, no flag,
+/// no value of a flag that takes one, nothing after `--`. With none left,
+/// `Find` lands on the root command itself, a builtin.
+fn root_words(target: &str) -> Vec<&str> {
+    const VALUE_LONG: [&str; 7] = ["config", "context", "host", "log-level", "tlscacert", "tlscert", "tlskey"];
+    const BOOL_LONG: [&str; 5] = ["debug", "help", "tls", "tlsverify", "version"];
+    const BOOL_SHORT: [&str; 3] = ["D", "h", "v"];
+    let mut words = Vec::new();
+    let mut args = target.split(' ');
+    while let Some(word) = args.next() {
+        let takes_value = if word == "--" {
+            break;
+        } else if let Some(long) = word.strip_prefix("--").filter(|_| !word.contains('=')) {
+            VALUE_LONG.contains(&long) || !BOOL_LONG.contains(&long)
+        } else if let Some(short) = word.strip_prefix('-').filter(|s| s.len() == 1 && !word.contains('=')) {
+            !BOOL_SHORT.contains(&short)
+        } else {
+            if !word.is_empty() && !word.starts_with('-') {
+                words.push(word);
+            }
+            continue;
+        };
+        if takes_value && args.next().is_none() {
+            break;
+        }
+    }
+    words
 }
 
 /// `DOCKER_BUILDKIT`, read as Go's `strconv.ParseBool` reads it.

@@ -247,9 +247,9 @@ fn run_run(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> 
             container.config.insert(key.to_owned(), json!(false));
         }
     }
-    let flag_keys = parsed.last("detach-keys").unwrap_or("").to_owned();
-    let detach_keys = if flag_keys.is_empty() { cli.config.document.get("detachKeys").and_then(Value::as_str).unwrap_or("").to_owned() } else { flag_keys.clone() };
-    streams::validate_detach_keys(&flag_keys)?;
+    let flag_keys = parsed.last("detach-keys").unwrap_or("");
+    let detach_keys = super::detach_keys(cli, flag_keys);
+    streams::validate_detach_keys(flag_keys)?;
     let id = create_container(cli, &parsed, &container, pull).map_err(|f| if f.message.is_empty() { f } else { super::status_error(cli, "run", &f.message) })?;
     signals.set_on_terminate(OnTerminate::Note);
     if sig_proxy {

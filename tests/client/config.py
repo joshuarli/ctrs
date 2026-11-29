@@ -342,6 +342,10 @@ def cases() -> list[Case]:
         ("the first of two", b'{"credsStore": 1.5, "psFormat": []}'),
     ]:
         c.append(Case(f"config type {label}", ["pull", "-q", ref], config=text))
+    for label, target in [("empty", ""), ("a space", " "), ("a leading space", " ps"), ("a help flag", "--help"), ("a flag and its value", "-H x ps"),
+                          ("a flag missing its value", "--host"), ("a debug flag", "-D ps"), ("after --", "-- ps"), ("after an unknown flag", "--bogus ps"),
+                          ("a plugin after an unknown flag", "--bogus ps foo"), ("a flag with =", "--log-level=x ps"), ("a plugin", "foo")]:
+        c.append(Case(f"config alias target {label}", ["pull", "-q", ref], config={"aliases": {"builder": target}}))
     pull, reg, stub = ["pull", "-q", f"{REGISTRY}/c4/app:1"], REGISTRY.encode(), {"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}
     c += [
         Case("config keys auths in another case", pull, config={"AUTHS": {REGISTRY: {"AUTH": good}}}),

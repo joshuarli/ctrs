@@ -804,6 +804,8 @@ the E7 gap.
 | No secret in stdout or stderr | — | verified | — | `config.py` checks every case |
 | Writes keep the rest of `config.json` | — | intentional | intentional | Docker drops keys it does not know |
 | Web-based Docker Hub login | — | refused | refused | `--username` with `--password-stdin` works. Docker's flow is OAuth's device-code grant against `https://login.docker.com/oauth/device/code`, approved in a browser at Docker's identity provider; no local oracle can play that part, so it stays refused (lane C10) |
+| `aliases` in `config.json` (only `builder`) | — | verified | — | a target is refused, as `processAliases` refuses one through cobra's `Find`, when the words its `stripFlags` leaves (no empty word, flag or flag value, nothing after `--`) are none or begin with a builtin: `""`, `" "`, `--help`, `" ps"`, `-H x ps` and `--bogus ps` are refused, `--bogus ps foo` and a plugin's name are not (lane C12, CTRS-144); `config.py` `config alias target *` (12 cases) |
+| `detachKeys` in `config.json` | verified, E48 | verified | verified, E48 | used when no `--detach-keys` is given by `attach`, `start`, `exec` and `run`; `attach` and `start` refuse an invalid one as Docker does, `run` and `exec` check only the flag, as Docker's do (lane C12, CTRS-144); four-cell `c12 *` (8 cases) |
 | `pruneFilters`, `psFormat`, `imagesFormat`, `networksFormat`, `volumesFormat` | verified, E43 | verified | verified, E43 | four-cell `* pruneFilters *` (container, network and volume prune, `label!` and `until`, a flag's `label!` over the file's `label`) and `* *Format` cases (lane C7) |
 
 ### Manifest lists (lane C10)
@@ -945,6 +947,7 @@ Engine 29.5.2. They belong to the engine lanes.
 | E45 | `/info`'s `Swarm.LocalNodeState` is empty where Docker's is `inactive`, so `info` prints `Swarm:` with nothing after it; its `Plugins` list ctrs's own network and log drivers (lane C8's `info structs`). |
 | E46 | At engine start, an `on-failure:3` container that exited 7 on the engine's own SIGTERM stays exited; Docker restarts it, as `ShouldRestart` allows a non-zero exit (lane C11's lifecycle trial; the Docker CLI on the macOS ctrs engine saw the same). |
 | E47 | At engine stop, an `events` stream gets only `die` for a container the stop ends, then breaks off, so both clients print `unexpected EOF` and exit 1; Docker sends `kill`, `stop`, `die` and ends the stream, exit 0 (lane C11). |
+| E48 | An exec created with `DetachKeys` the engine cannot read (`bogus`) runs; Docker Engine refuses it with 400 `Invalid escape keys (bogus) provided`, which both clients print (lane C12's `c12 exec invalid config detach keys`). |
 
 ## Plugin host (lane C2)
 
