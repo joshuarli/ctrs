@@ -623,16 +623,19 @@ pub fn reentry_executable() -> io::Result<PathBuf> {
 const ENTRY_TARGET: &str = "ctrs";
 
 /// A command name as a shell would find it: a path relative to the working
-/// directory, or the first executable of that name on `PATH`.
+/// directory, or the first executable of that name on `PATH`. Its directory
+/// is resolved, so the path reads plainly; the name stays the link's.
 fn absolute_command(name: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let cwd = std::env::current_dir().ok()?;
-    if name.components().count() > 1 {
-        return Some(cwd.join(name));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| cwd.join(d).join(name))
-        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    let found = if name.components().count() > 1 {
+        cwd.join(name)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|d| cwd.join(d).join(name))
+            .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))?
+    };
+    Some(found.parent()?.canonicalize().ok()?.join(found.file_name()?))
 }
 
 /// Termination signals and child exits, as bytes on a socket pair: a
