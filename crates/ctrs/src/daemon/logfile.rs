@@ -787,8 +787,10 @@ impl Log {
     }
 
     fn wait_for_compression(&mut self) {
-        if let Some(job) = self.compressing.take() {
-            let _ = job.join();
+        if let Some(job) = self.compressing.take()
+            && job.join().is_err()
+        {
+            crate::diag::warn!("compressing a rotated container log panicked", dir = self.dir.display());
         }
     }
 
@@ -831,6 +833,9 @@ impl Log {
             let _ = fs::remove_file(self.file_path(0));
             return;
         }
+        if compress && self.file_path(1).exists() {
+            compress_rotated(&self.file_path(1), &self.gzipped_path(1));
+        }
         let _ = fs::remove_file(self.rotated_path(files - 1, compress));
         for i in (1..files - 1).rev() {
             let _ = fs::rename(self.rotated_path(i, compress), self.rotated_path(i + 1, compress));
@@ -840,12 +845,7 @@ impl Log {
             return;
         }
         let gzipped = self.gzipped_path(1);
-        self.compressing = Some(std::thread::spawn(move || {
-            if let Err(e) = gzip_file(&rotated, &gzipped) {
-                crate::diag::warn!("compressing a rotated container log failed", file = rotated.display(), error = e);
-                let _ = fs::remove_file(&gzipped);
-            }
-        }));
+        self.compressing = Some(std::thread::spawn(move || compress_rotated(&rotated, &gzipped)));
     }
 }
 
@@ -890,6 +890,13 @@ fn valid_end(f: &File, len: u64) -> u64 {
     let mut r = Reader { files: vec![(f, len, 0)], cur: None, pos: 0 };
     while r.next().is_some() {}
     r.pos
+}
+
+fn compress_rotated(from: &Path, to: &Path) {
+    if let Err(e) = gzip_file(from, to) {
+        crate::diag::warn!("compressing a rotated container log failed", file = from.display(), error = e);
+        let _ = fs::remove_file(to);
+    }
 }
 
 fn gzip_file(from: &Path, to: &Path) -> io::Result<()> {
@@ -1216,6 +1223,30 @@ mod tests {
         assert!(after.ends_with("/container.log") && Path::new(&after).exists(), "{after}");
         assert_eq!(started("local"), (String::new(), String::new()));
         assert_eq!(started("none"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_compression_cut_short_is_finished_before_the_next_rotation() {
+        let d = tmp("gzip-cut-short");
+        let config = host("json-file", serde_json::json!({"max-size": "1k", "max-file": "3", "compress": "true"})).unwrap();
+        let mut old = Log::new(d.clone(), &config);
+        old.connect(&config, &ctx()).unwrap();
+        append(&mut old, Stream::Stdout, 1, b"kept-through-a-restart\n");
+        old.flush();
+        drop(old);
+        fs::rename(d.join("container.log"), d.join("container.log.1")).unwrap();
+        fs::write(d.join("container.log.1.gz"), b"\x1f\x8b half").unwrap();
+        let mut log = Log::new(d.clone(), &config);
+        log.connect(&config, &ctx()).unwrap();
+        for i in 0..80u64 {
+            append(&mut log, Stream::Stdout, i, format!("line-{i}\n").as_bytes());
+        }
+        log.flush();
+        log.wait_for_compression();
+        assert!(!d.join("container.log.1").exists());
+        let kept: Vec<Vec<u8>> = log.snapshot(None).tail(None).map(|r| r.data).collect();
+        assert_eq!(kept.first().map(Vec::as_slice), Some(&b"kept-through-a-restart\n"[..]));
+        assert_eq!(kept.last().map(Vec::as_slice), Some(&b"line-79\n"[..]));
     }
 
     #[test]
