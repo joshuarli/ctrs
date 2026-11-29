@@ -15,6 +15,7 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -348,14 +349,29 @@ impl Shared {
     }
 }
 
-/// A container's open log destination. Closing it, or dropping it, lets
-/// its thread send what is queued for at most [`CLOSE_TIMEOUT`] and end,
-/// with nobody waiting for it.
+/// A container's open log destination. Closing it lets its thread send
+/// what is queued for at most [`CLOSE_TIMEOUT`] and end; [`Draining`]
+/// joins it. Dropping it closes it without waiting.
 pub struct Sink {
     shared: Arc<Shared>,
     admission: Admission,
     id: String,
     warned: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// A closed sink's thread while it sends what it held.
+#[derive(Debug)]
+pub struct Draining(Option<JoinHandle<()>>);
+
+impl Draining {
+    /// Waits for the thread, which ends within [`CLOSE_TIMEOUT`] and one
+    /// connection attempt.
+    pub fn wait(mut self) {
+        if let Some(t) = self.0.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for Sink {
@@ -366,7 +382,7 @@ impl std::fmt::Debug for Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        self.close();
+        drop(self.close());
     }
 }
 
@@ -452,8 +468,8 @@ impl Sink {
         let id = ctx.id[..ctx.id.len().min(12)].to_owned();
         let link = Link { address, write_timeout, retry };
         let theirs = shared.clone();
-        std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(&theirs, link, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
-        Ok(Sink { shared, admission, id, warned: AtomicBool::new(false) })
+        let thread = std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(&theirs, link, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
+        Ok(Sink { shared, admission, id, warned: AtomicBool::new(false), thread: Mutex::new(Some(thread)) })
     }
 
     /// Queues a record. In `mode=blocking` it waits for room when its
@@ -504,12 +520,13 @@ impl Sink {
 
     /// The container stopped. Someone still delivering its output keeps a
     /// closed sink alive, but waits for room only until the close timeout.
-    pub fn close(&self) {
-        self.close_within(CLOSE_TIMEOUT);
+    pub fn close(&self) -> Draining {
+        self.close_within(CLOSE_TIMEOUT)
     }
 
-    fn close_within(&self, wait: Duration) {
+    fn close_within(&self, wait: Duration) -> Draining {
         self.shared.close_by(Instant::now() + wait);
+        Draining(self.thread.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 }
 
@@ -1074,13 +1091,14 @@ pub(super) mod tests {
         let (sent, sending) = sender(&sink, n, Carrier::Own);
         std::thread::sleep(Duration::from_millis(500));
         assert!(sent.load(Ordering::Relaxed) < n, "held back first");
-        sink.close_within(Duration::from_millis(100));
+        let draining = sink.close_within(Duration::from_millis(100));
         let started = Instant::now();
         while sent.load(Ordering::Relaxed) < n && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(sent.load(Ordering::Relaxed), n, "the rest is dropped once the timeout passes");
         sending.join().unwrap();
+        draining.wait();
         release.send(()).unwrap();
         drop(sink);
         assert!(numbered(&h.join().unwrap()).len() < n);

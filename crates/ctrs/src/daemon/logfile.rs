@@ -466,6 +466,9 @@ pub struct Log {
     remote: Option<Arc<remote::Sink>>,
     /// The line each stream began and has not ended yet, by [`slot`].
     partial: [Vec<u8>; 2],
+    /// The last destination's thread, sending what it held when the
+    /// container stopped; joined before the next one opens or the log goes.
+    draining: Option<remote::Draining>,
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -512,6 +515,7 @@ impl Log {
             ring: None,
             remote: None,
             partial: [Vec::new(), Vec::new()],
+            draining: None,
         }
     }
 
@@ -519,6 +523,7 @@ impl Log {
     /// error is why it cannot. Nothing for local drivers.
     pub fn connect(&mut self, config: &LogConfig, ctx: &LogContext) -> Result<(), String> {
         self.close_remote();
+        self.wait_for_drain();
         if config.remote() {
             self.remote = Some(Arc::new(remote::Sink::open(config, ctx)?));
         }
@@ -530,7 +535,13 @@ impl Log {
     /// dropped after that.
     fn close_remote(&mut self) {
         if let Some(sink) = self.remote.take() {
-            sink.close();
+            self.draining = Some(sink.close());
+        }
+    }
+
+    fn wait_for_drain(&mut self) {
+        if let Some(d) = self.draining.take() {
+            d.wait();
         }
     }
 
@@ -652,6 +663,7 @@ impl Log {
         self.gone = true;
         self.partial = [Vec::new(), Vec::new()];
         self.close_remote();
+        self.wait_for_drain();
         self.followers.clear();
         self.buf.clear();
         self.ring = None;
