@@ -382,6 +382,12 @@ on first use, which Docker's containerd store does during `--load`. The
 build and first run took 76.6 s together on ctrs and 89.0 s on Docker. Wall
 time is recorded, not compared.
 
+Interrupting `smoke` (at `c19218e`: SIGINT to the step's process group 8 s
+into the build, SIGKILL 15 s later) behaved the same in both cells. Neither
+client had exited when SIGKILL came, because `docker-init` passes the
+interrupt only to `sh`, which waits for cargo. Each engine's container ran
+to the end and was removed by `--rm`.
+
 `make build` fails in kache's own image on both engines. The Makefile passes
 `MUSL_BUILD_MODE=dev`, and the image's `musl-cargo` accepts `static`, `test`,
 `driver` and `release-static`. That is a kache defect. Not run, because of
