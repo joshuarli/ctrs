@@ -75,7 +75,9 @@ fn body(req: &Request) -> Result<Value, Error> {
 }
 
 /// One sample as Docker's stats JSON; `pre` is the previous one.
-fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<&ctrs_proto::ContainerStats>, ceiling: u64) -> Value {
+/// `pids_limit` is the container's `pids.max`, `max` being u64::MAX as
+/// moby reads it.
+fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<&ctrs_proto::ContainerStats>, ceiling: u64, pids_limit: u64) -> Value {
     let cpu = |s: &ctrs_proto::ContainerStats| {
         json!({
             "cpu_usage": {"total_usage": s.cpu_usage_usec * 1000, "usage_in_kernelmode": s.cpu_system_usec * 1000, "usage_in_usermode": s.cpu_user_usec * 1000},
@@ -91,7 +93,7 @@ fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<
         "os_type": "linux",
         "read": read,
         "preread": if pre.is_some() { read.clone() } else { time::ZERO.to_owned() },
-        "pids_stats": {"current": s.pids},
+        "pids_stats": {"current": s.pids, "limit": pids_limit},
         "cpu_stats": cpu(s),
         "precpu_stats": pre.map_or_else(|| json!({"cpu_usage": {"total_usage": 0}, "throttling_data": {}}), cpu),
         "memory_stats": {
@@ -139,14 +141,15 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
         Ok(v) => v,
         Err(e) => return reply(w, Err(e), 200),
     };
+    let pids_limit = || engine.with(&id, |c| c.spec.limits.pids_max).ok().filter(|p| *p > 0).map_or(u64::MAX, u64::from);
     if !stream {
         let sample = match first {
             None => idle_stats_json(&id, &name),
-            Some(a) if one_shot => stats_json(&id, &name, &a, None, ceiling),
+            Some(a) if one_shot => stats_json(&id, &name, &a, None, ceiling, pids_limit()),
             Some(a) => {
                 std::thread::sleep(Duration::from_millis(500));
                 let b = engine.stats(&id).ok().and_then(|(_, _, s)| s).unwrap_or(a);
-                stats_json(&id, &name, &b, Some(&a), ceiling)
+                stats_json(&id, &name, &b, Some(&a), ceiling, pids_limit())
             }
         };
         return reply(w, Ok(sample), 200);
@@ -156,7 +159,7 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     let mut now = first;
     loop {
         let sample = match &now {
-            Some(s) => stats_json(&id, &name, s, prev.as_ref(), ceiling),
+            Some(s) => stats_json(&id, &name, s, prev.as_ref(), ceiling, pids_limit()),
             None => idle_stats_json(&id, &name),
         };
         http::chunk(w, format!("{sample}\n").as_bytes())?;

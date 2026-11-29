@@ -1321,6 +1321,15 @@ if want state; then
   $D run -d --name cs-state-busy "$I" sleep 300 >/dev/null
   os_type() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-busy/stats?stream=0" | sed -n 's/.*"os_type":"\([a-z]*\)".*/\1/p'; }
   eq stats-running-os-type linux os_type
+  # Its pids figures name the cgroup's pids.max, "max" read as the largest
+  # uint64, and follow an update.
+  pids_stats() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47/containers/$1/stats?stream=0&one-shot=1" | python3 "$H/json_get.py" value pids_stats limit; }
+  eq stats-pids-limit-unlimited 18446744073709551615 pids_stats cs-state-busy
+  named cs-state-pids
+  $D run -d --name cs-state-pids --pids-limit 77 "$I" sleep 300 >/dev/null
+  eq stats-pids-limit 77 pids_stats cs-state-pids
+  $D update --pids-limit 88 cs-state-pids >/dev/null
+  eq stats-pids-limit-updated 88 pids_stats cs-state-pids
   cleanup
 fi
 
