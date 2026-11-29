@@ -159,6 +159,124 @@ and `config.py` was run again after the revert.
 | `tests/client/create_bodies.py` | 73 / 73 (19 new) |
 | `cargo xtask linux` | printed `target/linux/release/ctrs-client -> ctrs`; the link enters the native client in an `alpine:3.22` container |
 
+## Clean install
+
+`tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
+`ctrs-client` link and the pinned Compose and buildx into a fresh, empty
+home with the steps of [docs/install.md](install.md#installing-the-client-plugins),
+then drives a workflow through the installed `ctrs client` alone and checks
+every effect through the Engine API. Candidates get only `HOME`, `PATH`,
+`TMPDIR` and `LANG`, and find the engine at the default
+`~/.local/share/ctrs/run/docker.sock`. A failing `docker` sentinel is first
+on `PATH` and beside the installed `ctrs`. The harness's docstring gives
+the whole contract.
+
+| Identity | macOS | Linux |
+| --- | --- | --- |
+| Source | `e6ad2dd` (the harness as of `51889f0`), run 2026-11-29 09:59 UTC | the same, run 10:02 UTC |
+| Platform | macOS 27.2 (Darwin 27.2.0), Apple silicon | Linux 6.18.58 aarch64 (the ctrs guest kernel), native arm64, no Rosetta |
+| `ctrs` | `cargo xtask host`, sha256 `3c5cf16a58ad55617bbb88efb15e72698433ed07152cf5346958258755fc0164` | `cargo xtask linux` (arm64), sha256 `3b32d49f834f5568e16d7301a51d06d168d700a6826a3a7a20f095d37f498b3e`; `ctrs-init` `661da8cff188c4bd334c2ca96f71215782591ac4bfb42b7f25b6cb76fa389096` |
+| `docker-compose` v5.5.0 | `docker-compose-darwin-aarch64`, `6777710e5a5db5709e5f4b5985844e74b73cc1a6123e3a6690b6ababf2deaf51` | `docker-compose-linux-aarch64`, `ff42489f5a9b879d5d117c5ffea6defc27390b3286da8ad52cbc9c6ab5df590e` |
+| `docker-buildx` v0.39.0 | `buildx-v0.39.0.darwin-arm64`, `0190e4b9c85510974290f9a597e86c4d8200be782aeaa3df7d756ab4423d6b2d` | `buildx-v0.39.0.linux-arm64`, `722cdcdfdd6f3fb943fa1ba75102d057feb18ba72aab93b1b0a8cf2b2b48a25f` |
+| Engine | a private ctrs engine on a fresh data root, started from a copy installed as docs/install.md says (`CTRS_GUEST_DIR` holding `Image` `97fbf7cea0fa869b…`, `initramfs.cpio` `5db0e0c9e77a2c1d…` and `data.img`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47 | the Linux `ctrs daemon` as root, on a fresh data root, in a privileged `alpine:3.22` container on the macOS engine, with only `python3`, `curl` and `strace` added; the harness found no file named `docker`, `dockerd`, `containerd`, `docker-init` or `docker-proxy` and no `/var/run/docker.sock`. Client, plugins and engine are all Linux there. |
+| Fixtures | `alpine:3.22` and `registry:2` from ECR Public; `registry:2` with htpasswd authentication, published on `127.0.0.1` and named `localhost:PORT`; the stub credential helper `docker-credential-cistub`, named by `credsStore` | the same |
+| Docker absent | every candidate under a `sandbox-exec` profile, below | every candidate under `strace -f`, below |
+
+| Step | What the harness checks | macOS | Linux |
+| --- | --- | --- | --- |
+| engine | `version` as `ctrs client` and as `ctrs-client` from `PATH`, and `info`, agree with the Engine API's `/version` | pass | pass |
+| pull | `pull` of both fixtures; each is in the engine with its tag | pass | pass |
+| run-and-ps | `run --rm` exits 3 with its stdout and stderr apart; `run -d` prints the ID of a running container; `ps --filter --format` lists it | pass | pass |
+| exec | output; exit 5; 256 KiB through `exec -i`, read back through the archive API | pass | pass |
+| lifecycle | `stop -t 1` (exit 137), `start`, `restart`, `kill -s KILL` then `wait` printing 137, `start`; `exec -w -e` | pass | pass |
+| bind-mount | `run -v HOSTDIR:/mnt` reads a host file and writes one back | pass | pass |
+| logs | `logs` equals the API's logs after four starts; `logs --tail 1 -t` | pass | pass |
+| cp | a 1 MiB file and a nested directory in, a file and a directory out; digests equal | pass | pass |
+| build | the first `ctrs client build` on the fresh engine and configuration: the `default` builder and `docker` driver, the image runs, and no builder instance is made | pass | pass |
+| buildx-build | `buildx build --load`; the image runs | pass | pass |
+| compose-up | `compose up --build --wait` of two services: a built `web` with a healthcheck and a named volume, a `worker` that waits for it to be healthy, both on a project network; the API shows both running, `web` healthy, the volume, the network, the file in the volume, the built image and the worker's logs | pass | pass |
+| compose-ps-logs | `compose ps --format`, `logs worker`, `logs`, `exec -T` and `run --rm -T --no-deps` | pass | pass |
+| compose-down | `compose down -v` leaves no container, volume or network of the project | pass | pass |
+| registry | `create`, `cp` of the htpasswd file and `start` of the registry; `login --password-stdin` stores through the helper and nowhere else (not `config.json`, not the output); `tag`, `push` (the registry lists the tag), `rmi`, `pull`, and the image runs | pass | pass |
+| buildx-push | `buildx build --push` with the stored credentials: buildx asks the helper, the registry lists the tag, and the pulled image runs | pass | **engine gap**: the push fails inside the Linux engine's builder (`dial tcp [::1]:PORT: connection refused`), ticket 2 below |
+| logout | the helper's entry is erased, and the helper was asked to store, get and erase | pass | pass |
+| save-load | `save -o`, `rmi`, `load -i` (`Loaded image: …`), the image runs; `save` to stdout | pass | pass |
+| network | `create` prints the ID, `connect`, `inspect --format`, `ls --filter`, `disconnect`, `rm` | pass | pass |
+| volume | `create`, a write and a read through two containers, `ls`, `inspect`, `rm` | pass | pass |
+| interrupt-build | SIGINT to the client during a `RUN`: exit 130, no process of the build left, no image tagged | pass | pass |
+| interrupt-logs | SIGINT during `logs -f`: exit 130, the container still running | pass | pass |
+| remove | `rm -f` prints both names, `rmi`; all gone | pass | pass |
+| | | **22 / 22** | **21 / 22** |
+
+Each platform's run is the first on a fresh engine. An earlier Linux run,
+right after the macOS one, failed `pull` once more: ECR Public answered
+`registry:2`'s manifest with 429 (`Rate exceeded`), which the client
+reported with the registry's words; the run above, a minute later, did not.
+
+Provenance. On macOS the profile refuses every exec except the installed
+`ctrs`, the two installed plugins, the helper and the sentinels (with
+`/bin/bash` allowed only as their interpreter), every other executable named
+`docker`, connections to `/var/run/docker.sock` and OrbStack's sockets, and
+reads and writes of the user's `~/.docker`, `~/.orbstack`,
+`~/.local/share/ctrs` and keychains. The kernel enforces it on every exec,
+which is the proof; its reports, read with `log stream`, are the record,
+and the kernel drops some of them. In the recorded run it reported all 65
+launches but 6 of the 9 helper runs the helper logged itself, and fewer
+plugin runs than the Linux trace shows for the same workflow. A control
+program allowed in a copy of the profile got the sentinel for `docker` on
+`PATH`, exit 126 for `/usr/local/bin/docker` (OrbStack's),
+`/opt/homebrew/bin/docker` and `/usr/bin/true`, and `EPERM` connecting to
+both Docker sockets and reading `~/.docker/config.json`; the audit failed
+on each kind, though the kernel reported one of the four refused execs. On
+Linux the trace is complete, and it must hold every launch and as many
+helper runs as the helper logged.
+
+| Recorded exec | macOS (kernel reports) | Linux (strace) |
+| --- | --- | --- |
+| installed `ctrs`, started by the harness | 65 | 64 (one fewer: buildx-push stopped at its failed push) |
+| `docker-compose`, run by `ctrs` | 5 | 14 |
+| `docker-buildx`, run by `ctrs` | 2 | 10 |
+| `docker-buildx`, run by `docker-compose` | 3 | 3 |
+| `docker-credential-cistub`, run by `ctrs` / by `docker-buildx` | 5 / 1 (the helper logged 9) | 7 / 0 (the helper logged 7) |
+| refused or absent | `/usr/bin/git`, refused 3 times: buildx records the build context's commit when the context is in a git repository, as the scratch directory is, and warns when it cannot | the helper's name looked up in the two `PATH` directories before its own (`ENOENT`, 14) |
+| anything else, any `docker`, a sentinel call | none | none |
+
+Engine tickets (both found by this harness; not client defects):
+
+1. macOS engine: a default-driver build's `--push` to a registry published
+   on `127.0.0.1:PORT` dials the builder's own loopback and fails
+   (`dial tcp 127.0.0.1:PORT: connect: connection refused`); the same push to
+   `localhost:PORT` works, because the managed builder maps `localhost` to the
+   host gateway. Docker Engine pushes from the host, where `127.0.0.1` reaches
+   the published port. Docker CLI 29.10.0 with buildx v0.39.0 fails the same
+   way on ctrs. The harness names the registry `localhost:PORT`, as
+   `tests/compat-buildx.sh` does.
+2. Linux engine: the same push to `localhost:PORT` fails. The builder
+   container's `/etc/hosts` lists `127.0.0.1 localhost` and `::1 localhost`
+   before the `172.18.0.1 localhost` the engine adds, and BuildKit dials its
+   own loopback.
+
+Client startup and peak memory, without an engine: `clean_install.py
+measure` runs each command 30 times, interleaved, against
+`tests/client/fake_engine.py`, which answers from fixtures at once, so the
+figures are the client process's own and say nothing about an engine. Wall
+time is from spawn to exit; CPU is user plus system time from `wait4`; peak
+RSS is `wait4`'s on macOS and `time -f %M`'s on Linux, where a child of the
+measuring Python is charged Python's own peak. The macOS host was busy with
+other engines (`perf-gate-ready` refused, load average about 5), so its
+wall times are an upper bound; a second run at load average 6 agreed within
+1.4 ms. The Linux figures come from the guest VM under the macOS engine
+(load average 0.0 inside it), not from a bare Linux host, and have no
+Docker CLI beside them, since that image holds none.
+
+| Command | macOS wall median / p90 | macOS CPU | macOS peak RSS | Docker CLI 29.10.0, macOS wall / CPU / RSS | Linux wall median / p90 | Linux CPU | Linux peak RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `--version` | 11.4 / 13.1 ms | 5.1 ms | 7.5 MiB | 16.4 ms / 14.4 ms / 27.9 MiB | 1.6 / 2.2 ms | 0.7 ms | 1.8 MiB |
+| `version` | 11.4 / 13.7 ms | 5.0 ms | 8.3 MiB | 18.5 ms / 15.4 ms / 28.6 MiB | 3.0 / 4.3 ms | 1.2 ms | 2.8 MiB |
+| `ps -a` | 11.4 / 13.9 ms | 5.4 ms | 8.8 MiB | 18.6 ms / 15.8 ms / 31.0 MiB | 3.7 / 4.5 ms | 1.6 ms | 3.3 MiB |
+| `images` | 10.8 / 13.7 ms | 5.0 ms | 8.4 MiB | 17.9 ms / 15.5 ms / 28.8 MiB | 3.6 / 4.6 ms | 1.6 ms | 3.2 MiB |
+| `inspect web` | 10.9 / 13.2 ms | 5.1 ms | 8.2 MiB | 17.9 ms / 15.0 ms / 28.7 MiB | 3.3 / 4.0 ms | 1.5 ms | 2.8 MiB |
+
 ## Global options, endpoint and configuration
 
 The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
