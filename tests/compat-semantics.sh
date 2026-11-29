@@ -8,7 +8,8 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks top events names order sizes rootfs terminal copy info transfer.
+# build networks top events names order sizes rootfs terminal copy info transfer
+# api.
 # The engine section runs only when named, with ENGINE_RESTART set to a
 # command that stops the engine, starts it and returns once it answers.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
@@ -153,14 +154,27 @@ api_archive() {
 }
 
 # The status of a request and its body, newlines dropped: said METHOD PATH [JSON].
-said() {
-  if [ -n "${3:-}" ]; then
-    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$1" -H 'Content-Type: application/json' -d "$3" "http://engine/v1.47$2")
+said() { said_at 1.47 "$@"; }
+
+# The same at API version V: said_at V METHOD PATH [JSON].
+said_at() {
+  if [ -n "${4:-}" ]; then
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$2" -H 'Content-Type: application/json' -d "$4" "http://engine/v$1$3")
   else
-    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$1" "http://engine/v1.47$2")
+    said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-said" -w '%{http_code}' -X "$2" "http://engine/v$1$3")
   fi
   printf '%s %s' "$said_code" "$(tr -d '\n' <"$TMPDIR/cs-said")"
   rm -f "$TMPDIR/cs-said"
+}
+
+# A response's status line and the named headers, sorted: heard V PATH HEADER...
+heard() {
+  heard_v=$1 heard_path=$2
+  shift 2
+  heard_head=$(curl -sS --unix-socket "$SOCK" -D - -o /dev/null "http://engine/v$heard_v$heard_path") || return 1
+  heard_head=$(printf '%s\n' "$heard_head" | tr -d '\r')
+  printf '%s\n' "$heard_head" | head -1 | cut -d' ' -f2
+  for h in "$@"; do printf '%s\n' "$heard_head" | grep -i "^$h:"; done
 }
 
 start_said() {
@@ -2862,6 +2876,20 @@ if want events; then
   cleanup
   $D volume rm -f cs-ev-vol >/dev/null 2>&1
   for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
+fi
+
+if want api; then
+  section "API versions"
+  # Docker 29 serves API 1.40 to 1.54, refusing others in its version
+  # middleware's words, and below 1.24 in plain text, as Go's http.Error
+  # writes it.
+  eq api-version-maximum "1.54 1.40" $D version --format '{{.Server.APIVersion}} {{.Server.MinAPIVersion}}'
+  eq api-version-too-new '400 {"message":"client version 1.55 is too new. Maximum supported API version is 1.54"}' said_at 1.55 GET /version
+  eq api-version-too-old '400 {"message":"client version 1.39 is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version"}' said_at 1.39 GET /version
+  eq api-version-too-old-ping '400 {"message":"client version 1.24 is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version"}' said_at 1.24 GET /_ping
+  eq api-version-too-old-plain "400|Content-Type: text/plain; charset=utf-8|X-Content-Type-Options: nosniff" heard 1.23 /version Content-Type X-Content-Type-Options
+  eq api-version-too-old-plain-body "400 client version 1.23 is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version" said_at 1.23 GET /version
+  eq api-version-oldest-served "200 OK" said_at 1.40 GET /_ping
 fi
 
 if named_section engine; then

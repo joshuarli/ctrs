@@ -34,6 +34,8 @@ fn drain_input(stream: &mut UnixStream, mut remaining: usize, window: Duration) 
 
 /// API version this daemon speaks. The Docker CLI negotiates down to it.
 pub const API_VERSION: &str = "1.47";
+/// The oldest API version served, Docker 29's default minimum.
+pub const MIN_API_VERSION: &str = "1.40";
 
 /// Largest request body read into memory (container create, etc.). Archives
 /// and image loads are streamed with [`Body`] instead, at any size.
@@ -391,14 +393,14 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
             .collect();
         let streamed = stream(&method, path);
         let mut req = Request { method, path: path.to_owned(), api_version: api_version.map(str::to_owned), query, headers, body: Vec::new(), framing };
-        if let Some(v) = api_version.filter(|v| newer_than(v, API_VERSION)) {
+        if let Some(refusal) = api_version.and_then(unsupported_version) {
             serving(&req.method, &req.path, &req.query_string());
             if streamed || expects_continue(&req.headers) {
                 PERSISTENCE.set(Persistence::Closing);
             } else {
                 read_buffered_body(r, framing)?;
             }
-            error(w, 400, &format!("client version {v} is too new. Maximum supported API version is {API_VERSION}"))?;
+            refusal.write(w)?;
             continue;
         }
         if expects_continue(&req.headers) {
@@ -487,6 +489,44 @@ fn split_version(path: &str) -> (Option<&str>, &str) {
         return (Some(&rest[..i]), &rest[i..]);
     }
     (None, path)
+}
+
+/// A requested API version this daemon does not serve, refused as moby's
+/// version middleware refuses it.
+#[derive(Debug, PartialEq, Eq)]
+enum VersionRefusal {
+    TooNew(String),
+    TooOld(String),
+}
+
+fn unsupported_version(v: &str) -> Option<VersionRefusal> {
+    if newer_than(v, API_VERSION) {
+        Some(VersionRefusal::TooNew(v.to_owned()))
+    } else if newer_than(MIN_API_VERSION, v) {
+        Some(VersionRefusal::TooOld(v.to_owned()))
+    } else {
+        None
+    }
+}
+
+impl VersionRefusal {
+    fn message(&self) -> String {
+        match self {
+            VersionRefusal::TooNew(v) => format!("client version {v} is too new. Maximum supported API version is {API_VERSION}"),
+            VersionRefusal::TooOld(v) => format!("client version {v} is too old. Minimum supported API version is {MIN_API_VERSION}, please upgrade your client to a newer version"),
+        }
+    }
+
+    /// moby answers a client below API 1.24 in plain text, as Go's
+    /// `http.Error` writes it, since such a client expects no JSON error.
+    fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        match self {
+            VersionRefusal::TooOld(v) if newer_than("1.24", v) => {
+                respond_with(w, 400, "text/plain; charset=utf-8", "X-Content-Type-Options: nosniff\r\n", format!("{}\n", self.message()).as_bytes())
+            }
+            _ => error(w, 400, &self.message()),
+        }
+    }
 }
 
 /// Whether dotted version `v` is above `max`, field by field as numbers,
@@ -968,13 +1008,15 @@ mod version_tests {
         }
     }
 
-    const TOO_NEW: &str = "{\"message\":\"client version 1.99 is too new. Maximum supported API version is 1.47\"}\n";
+    fn too_new(v: &str) -> String {
+        format!("{{\"message\":\"client version {v} is too new. Maximum supported API version is {API_VERSION}\"}}\n")
+    }
 
     #[test]
     fn a_newer_version_than_the_maximum_is_refused_and_the_connection_kept() {
         let (got, answered) = exchange(b"GET /v1.99/version HTTP/1.1\r\n\r\nGET /v1.47/version HTTP/1.1\r\n\r\n", false);
         assert!(answered.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{answered}");
-        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert!(answered.ends_with(&too_new("1.99")), "{answered}");
         assert!(!answered.contains("Connection: close"), "{answered}");
         assert_eq!(got.unwrap().expect("the next request").path, "/version");
     }
@@ -982,7 +1024,7 @@ mod version_tests {
     #[test]
     fn a_refused_request_body_is_consumed_before_the_next_request() {
         let (got, answered) = exchange(b"POST /v1.99/containers/create HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}GET /_ping HTTP/1.1\r\n\r\n", false);
-        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert!(answered.ends_with(&too_new("1.99")), "{answered}");
         assert_eq!(got.unwrap().expect("the next request").path, "/_ping");
     }
 
@@ -990,22 +1032,45 @@ mod version_tests {
     fn a_refused_streamed_body_ends_the_connection() {
         let (got, answered) = exchange(b"POST /v1.99/images/load HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcdGET /_ping HTTP/1.1\r\n\r\n", true);
         assert!(answered.contains("\r\nConnection: close\r\n"), "{answered}");
-        assert!(answered.ends_with(TOO_NEW), "{answered}");
+        assert!(answered.ends_with(&too_new("1.99")), "{answered}");
         assert!(got.unwrap().is_none());
     }
 
     #[test]
     fn a_major_version_above_the_maximum_is_refused() {
         let (_, answered) = exchange(b"GET /v2/_ping HTTP/1.1\r\n\r\n", false);
-        assert!(answered.ends_with("{\"message\":\"client version 2 is too new. Maximum supported API version is 1.47\"}\n"), "{answered}");
+        assert!(answered.ends_with(&too_new("2")), "{answered}");
     }
 
     #[test]
-    fn the_maximum_lower_versions_and_no_version_are_served() {
-        for path in ["/v1.47/_ping", "/v1.47.0/_ping", "/v1.24/_ping", "/v1.5/_ping", "/_ping"] {
+    fn the_maximum_the_minimum_and_no_version_are_served() {
+        for path in [format!("/v{API_VERSION}/_ping"), format!("/v{API_VERSION}.0/_ping"), "/v1.40/_ping".to_owned(), "/v1.47/_ping".to_owned(), "/_ping".to_owned()] {
             let (got, answered) = exchange(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes(), false);
-            assert_eq!(got.unwrap().expect(path).path, "/_ping", "{path}");
+            assert_eq!(got.unwrap().expect(&path).path, "/_ping", "{path}");
             assert!(answered.is_empty(), "{path}: {answered}");
+        }
+    }
+
+    #[test]
+    fn a_version_below_the_minimum_is_refused_in_mobys_words() {
+        for v in ["1.39", "1.24"] {
+            let (got, answered) = exchange(format!("GET /v{v}/version HTTP/1.1\r\n\r\nGET /_ping HTTP/1.1\r\n\r\n").as_bytes(), false);
+            assert!(answered.starts_with("HTTP/1.1 400 Bad Request\r\n") && answered.contains("\r\nContent-Type: application/json\r\n"), "{v}: {answered}");
+            let want = format!("{{\"message\":\"client version {v} is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version\"}}\n");
+            assert!(answered.ends_with(&want), "{v}: {answered}");
+            assert_eq!(got.unwrap().expect("the next request").path, "/_ping", "{v}");
+        }
+    }
+
+    #[test]
+    fn a_version_below_1_24_is_refused_in_plain_text() {
+        for v in ["1.23", "1.5"] {
+            let (got, answered) = exchange(format!("GET /v{v}/version HTTP/1.1\r\n\r\nGET /_ping HTTP/1.1\r\n\r\n").as_bytes(), false);
+            assert!(answered.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{v}: {answered}");
+            assert!(answered.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n") && answered.contains("\r\nX-Content-Type-Options: nosniff\r\n"), "{v}: {answered}");
+            let want = format!("\r\n\r\nclient version {v} is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version\n");
+            assert!(answered.ends_with(&want), "{v}: {answered}");
+            assert_eq!(got.unwrap().expect("the next request").path, "/_ping", "{v}");
         }
     }
 }

@@ -465,10 +465,10 @@ fn version() -> Value {
     let v = env!("CARGO_PKG_VERSION");
     json!({
         "Platform": {"Name": "Ctrs"},
-        "Components": [{"Name": "Engine", "Version": v, "Details": {"ApiVersion": http::API_VERSION, "MinAPIVersion": "1.24", "Arch": go_arch(), "Os": "linux"}}],
+        "Components": [{"Name": "Engine", "Version": v, "Details": {"ApiVersion": http::API_VERSION, "MinAPIVersion": http::MIN_API_VERSION, "Arch": go_arch(), "Os": "linux"}}],
         "Version": v,
         "ApiVersion": http::API_VERSION,
-        "MinAPIVersion": "1.24",
+        "MinAPIVersion": http::MIN_API_VERSION,
         "Os": "linux",
         "Arch": go_arch(),
         "KernelVersion": kernel_version(),
