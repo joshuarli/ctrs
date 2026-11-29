@@ -1418,8 +1418,12 @@ fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut dyn http::DynBuf
         }
         // Push through the mirror when it listens: unchanged base
         // layers are already in the store, so only new blobs cross.
-        let push = super::mirror::push_repo().and_then(|repo| super::mirror::push_ref(engine, &repo).map(|r| (repo, r)));
-        buildctl(engine, &id, &dir, o, env, out, probe, push.as_ref())
+        let push = super::mirror::push_target(engine);
+        let built = buildctl(engine, &id, &dir, o, env, out, probe, push.as_ref());
+        if let (Err(_), Some(target)) = (&built, &push) {
+            discard_pushed(engine, &target.repo);
+        }
+        built
     })();
     let _ = engine.exec_capture(&id, &["rm", "-rf", &dir]);
     built
@@ -1456,12 +1460,12 @@ fn send_context(engine: &Engine, id: &str, dir: &str, req: &Request, r: &mut dyn
 /// Runs the build: its progress (stderr) to the client as it comes, the
 /// image archive (stdout) into ctrs's store as it comes.
 #[allow(clippy::too_many_arguments)] // each argument is a distinct per-build input shared by callers
-fn buildctl(engine: &Engine, id: &str, dir: &str, o: &Options, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push: Option<&(String, String)>) -> Result<Vec<ctrs_image::Image>, String> {
-    let argv = o.argv(dir, push.map(|(_, r)| r.as_str()));
+fn buildctl(engine: &Engine, id: &str, dir: &str, o: &Options, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push: Option<&super::mirror::PushTarget>) -> Result<Vec<ctrs_image::Image>, String> {
+    let argv = o.argv(dir, push.map(|t| t.push_ref.as_str()));
     if !o.build_id.is_empty() {
         CANCELLABLE.lock().unwrap_or_else(|e| e.into_inner()).push((o.build_id.clone(), id.to_owned(), dir.to_owned()));
     }
-    let built = buildctl_run(engine, id, dir, o, argv, env, out, probe, push.map(|(repo, _)| repo.as_str()));
+    let built = buildctl_run(engine, id, dir, o, argv, env, out, probe, push.map(|t| t.repo.as_str()));
     CANCELLABLE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, _, d)| d != dir);
     built
 }
@@ -1574,18 +1578,17 @@ fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_ima
 /// go only once the kept ones name the root, which keeps their blobs.
 /// `previous` says what becomes of an image a tag held.
 pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, previous: Previous) -> Result<Vec<ctrs_image::Image>, String> {
-    let pushed = super::mirror::take_pushed(repo);
-    let root = pushed.root.clone().filter(|r| engine.store.blob_path(r).is_ok_and(|p| p.is_file()));
+    let super::mirror::Pushed { keep, root: pushed_root, drop: mut temporary, lease: _held } = super::mirror::take_pushed(repo);
+    let root = pushed_root.clone().filter(|r| engine.store.blob_path(r).is_ok_and(|p| p.is_file()));
     let mut out = Vec::new();
-    let mut temporary = pushed.drop;
-    for super::mirror::PushedImage { name, manifest } in pushed.keep {
+    for super::mirror::PushedImage { name, manifest } in keep {
         let Some(image) = engine.store.find(&name).map_err(|e| e.to_string())? else { continue };
         let tags: Vec<String> = if tags.is_empty() { vec![image.config_digest.clone()] } else { tags.to_vec() };
         for tag in tags {
             let mut tagged = image.tagged(tag);
             if !manifest.is_empty() {
                 tagged.digest = manifest.clone();
-                tagged.index_digest = pushed.root.clone().filter(|r| *r != manifest);
+                tagged.index_digest = pushed_root.clone().filter(|r| *r != manifest);
                 tagged.root = root.clone();
             }
             engine.store.name_image(tagged.clone(), previous).map_err(|e| e.to_string())?;
@@ -1607,10 +1610,10 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, p
 
 /// A solve that never reached its trailers pushed nothing usable:
 /// drop the mirror's records and any partial images so the repo can
-/// be reused cleanly.
+/// be reused cleanly, then the lease that held their blobs.
 pub(crate) fn discard_pushed(engine: &Engine, repo: &str) {
-    let pushed = super::mirror::take_pushed(repo);
-    for name in pushed.keep.into_iter().map(|k| k.name).chain(pushed.drop) {
+    let super::mirror::Pushed { keep, drop, lease: _held, .. } = super::mirror::take_pushed(repo);
+    for name in keep.into_iter().map(|k| k.name).chain(drop) {
         let _ = engine.store.remove_image(&name);
     }
 }

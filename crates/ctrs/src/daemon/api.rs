@@ -646,7 +646,8 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
             Some(u) => Box::new(Client::new().fetch_url(u).map_err(fetch_url_error)?),
         };
         let unpack = |e: io::Error| Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")));
-        let (digest, size) = ctrs_image::archive::ingest_tar(&engine.store, decompressed(body)?).map_err(unpack)?;
+        let lease = engine.store.lease();
+        let (digest, size) = ctrs_image::archive::ingest_tar(&lease, decompressed(body)?).map_err(unpack)?;
         if size == 0 {
             return Err(Error::BadRequest("import requires a tar archive on stdin".into()));
         }
@@ -665,7 +666,7 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         }
         super::changes::apply(&mut cfg, req.queries("changes"))?;
         let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-        let mut cw = engine.store.ingest()?;
+        let mut cw = lease.ingest()?;
         io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
         let (config_digest, _) = cw.finish().map_err(Error::Io)?;
         let layers = vec![ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];

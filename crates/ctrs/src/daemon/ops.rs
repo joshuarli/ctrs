@@ -212,7 +212,12 @@ fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running))?;
-    let base = engine.store.config_image(&spec.image_id)?.ok_or_else(|| Error::NotFound(format!("the image of container {} is gone", &id[..12])))?;
+    let gone = || Error::NotFound(format!("the image of container {} is gone", &id[..12]));
+    let base = engine.store.config_image(&spec.image_id)?.ok_or_else(gone)?;
+    let lease = engine.store.lease();
+    if !lease.has(&base.config_digest) || !base.layers.iter().all(|l| lease.has_blob(&l.digest, l.size)) {
+        return Err(gone());
+    }
     let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
     // What the container ran with becomes the image's config.
     cfg["config"]["Cmd"] = json!(spec.cmd);
@@ -238,7 +243,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let layer = (|| -> Result<(String, u64), Error> {
         let (_stream, mut f) = layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?;
-        let mut w = engine.store.ingest()?;
+        let mut w = lease.ingest()?;
         io::copy(&mut f, &mut w)?;
         Ok(w.finish()?)
     })();
@@ -261,7 +266,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
         cfg["author"] = a.into();
     }
     let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-    let mut w = engine.store.ingest()?;
+    let mut w = lease.ingest()?;
     io::Write::write_all(&mut w, &bytes)?;
     let (config_digest, _) = w.finish()?;
     let mut layers = base.layers.clone();

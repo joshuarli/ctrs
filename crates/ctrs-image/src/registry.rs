@@ -563,6 +563,7 @@ impl Client {
             .into_iter()
             .map(|l| Layer { digest: l.digest, size: l.size, media_type: l.media_type })
             .collect();
+        let lease = store.lease();
         let cached = layers.iter().filter(|l| store.has_blob(&l.digest, l.size)).count();
         progress(Progress::Resolved { layers: layers.len(), bytes: layers.iter().map(|l| l.size).sum(), cached });
         for l in &layers {
@@ -586,9 +587,9 @@ impl Client {
             s.spawn(|| {
                 let _on = cancel.enter();
                 let done = (|| -> Result<(), Error> {
-                    if !store.has_blob(&config.digest, config.size) {
+                    if !lease.has_blob(&config.digest, config.size) {
                         // Bounded: the manifest declares the size, and a config is small.
-                        let result = self.download_with(store, reference, &config.digest, crate::store::MAX_CONFIG, &|_| {}, cancel)?;
+                        let result = self.download_with(&lease, reference, &config.digest, crate::store::MAX_CONFIG, &|_| {}, cancel)?;
                         if result != config.size {
                             return Err(Error::Manifest(format!("config {} is {result} bytes, the manifest says {}", config.digest, config.size)));
                         }
@@ -609,12 +610,12 @@ impl Client {
                         if cancel.is_cancelled() || first_error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                             return;
                         }
-                        let cached = store.has_blob(&layer.digest, layer.size);
+                        let cached = lease.has_blob(&layer.digest, layer.size);
                         let result = if cached {
                             Ok(layer.size)
                         } else {
                             let on_bytes = |got| progress(Progress::Downloading { digest: layer.digest.clone(), got, size: layer.size });
-                            self.download_with(store, reference, &layer.digest, u64::MAX, &on_bytes, cancel)
+                            self.download_with(&lease, reference, &layer.digest, u64::MAX, &on_bytes, cancel)
                         };
                         match result {
                             Ok(bytes) => progress(Progress::LayerDone { digest: layer.digest.clone(), bytes, cached }),
@@ -664,9 +665,9 @@ impl Client {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        keep_manifest(store, &root, &bytes)?;
+        keep_manifest(&lease, &root, &bytes)?;
         if let Some(child) = &platform_bytes {
-            keep_manifest(store, &image.digest, child)?;
+            keep_manifest(&lease, &image.digest, child)?;
         }
         // Docker's containerd store runs a name as the host platform of its
         // index whenever that platform's content is here.
@@ -692,10 +693,10 @@ impl Client {
         Ok((bytes, media_type))
     }
 
-    /// Streams one blob into the store, verifying its digest. Returns its size.
+    /// Streams one blob into the store under `lease`, verifying its digest. Returns its size.
     #[cfg(test)]
-    fn download(&self, store: &Store, r: &Reference, digest: &str, on_bytes: &dyn Fn(u64)) -> Result<u64, Error> {
-        self.download_with(store, r, digest, u64::MAX, on_bytes, &Cancel::new())
+    fn download(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, on_bytes: &dyn Fn(u64)) -> Result<u64, Error> {
+        self.download_with(lease, r, digest, u64::MAX, on_bytes, &Cancel::new())
     }
 
     /// Downloads a blob, telling `on_bytes` how much has arrived every
@@ -705,9 +706,9 @@ impl Client {
     /// Docker retries a layer, up to [`BLOB_TRIES`] times in a row without
     /// progress. Refuses bodies over `max` bytes, and stops (removing what
     /// it wrote) once `cancel` is.
-    fn download_with(&self, store: &Store, r: &Reference, digest: &str, max: u64, on_bytes: &dyn Fn(u64), cancel: &Cancel) -> Result<u64, Error> {
+    fn download_with(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, max: u64, on_bytes: &dyn Fn(u64), cancel: &Cancel) -> Result<u64, Error> {
         let url = format!("{}/v2/{}/blobs/{digest}", r.api_base(), r.repository);
-        let mut out = store.blob_writer(digest)?;
+        let mut out = lease.blob_writer(digest)?;
         let mut buf = vec![0u8; 256 * 1024];
         let (mut got, mut told) = (0u64, 0u64);
         let mut failed = 0;
@@ -720,7 +721,7 @@ impl Client {
                 let resp = self.get_from(r, &url, got)?;
                 if got > 0 && resp.status != 206 {
                     // The whole blob again: start over.
-                    out = store.blob_writer(digest)?;
+                    out = lease.blob_writer(digest)?;
                     (got, told) = (0, 0);
                 }
                 let remaining = max.saturating_sub(got);
@@ -1091,11 +1092,11 @@ impl Client {
     }
 }
 
-fn keep_manifest(store: &Store, digest: &str, bytes: &[u8]) -> io::Result<()> {
-    if store.blob_path(digest)?.is_file() {
+fn keep_manifest(lease: &crate::store::Lease, digest: &str, bytes: &[u8]) -> io::Result<()> {
+    if lease.has(digest) {
         return Ok(());
     }
-    let mut blob = store.blob_writer(digest)?;
+    let mut blob = lease.blob_writer(digest)?;
     blob.write_all(bytes)?;
     blob.finish().map(drop)
 }
@@ -1531,9 +1532,10 @@ mod tests {
         });
         let root = tmp_root("stall");
         let store = Store::open(&root).unwrap();
+        let lease = store.lease();
         let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
         let started = Instant::now();
-        let got = client.download(&store, &r, &digest, &|_| {}).unwrap();
+        let got = client.download(&lease, &r, &digest, &|_| {}).unwrap();
         assert_eq!(got, data.len() as u64);
         assert!(store.has_blob(&digest, data.len() as u64));
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
@@ -1563,8 +1565,9 @@ mod tests {
         });
         let root = tmp_root("norange");
         let store = Store::open(&root).unwrap();
+        let lease = store.lease();
         let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
-        assert_eq!(client.download(&store, &r, &digest, &|_| {}).unwrap(), data.len() as u64);
+        assert_eq!(client.download(&lease, &r, &digest, &|_| {}).unwrap(), data.len() as u64);
         assert!(store.has_blob(&digest, data.len() as u64));
         quit(&host);
         let seen = served.join().unwrap();
@@ -1586,8 +1589,9 @@ mod tests {
         });
         let root = tmp_root("dead");
         let store = Store::open(&root).unwrap();
+        let lease = store.lease();
         let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
-        assert!(client.download(&store, &r, &digest, &|_| {}).is_err());
+        assert!(client.download(&lease, &r, &digest, &|_| {}).is_err());
         quit(&host);
         assert_eq!(served.join().unwrap().len(), BLOB_TRIES as usize);
         let _ = std::fs::remove_dir_all(&root);
@@ -1613,11 +1617,12 @@ mod tests {
         });
         let root = tmp_root("cancel");
         let store = Store::open(&root).unwrap();
+        let lease = store.lease();
         let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
         let cancel = Cancel::new();
         let result = {
             let _on = cancel.enter();
-            client.download_with(&store, &r, &digest, u64::MAX, &|_| cancel.cancel(), &cancel)
+            client.download_with(&lease, &r, &digest, u64::MAX, &|_| cancel.cancel(), &cancel)
         };
         let peer_closed = closed_rx.recv_timeout(Duration::from_secs(1));
         quit(&host);
@@ -2013,8 +2018,9 @@ mod tests {
     fn a_push_replays_the_root_with_every_manifest_it_lists() {
         let root_dir = tmp_root("push-root");
         let store = Store::open(&root_dir).unwrap();
+        let fixture = store.lease();
         let put = |bytes: &[u8]| {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };

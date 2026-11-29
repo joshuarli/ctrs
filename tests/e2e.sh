@@ -894,6 +894,25 @@ code dangling-pruned-after-container 0 bash -c '$1 >/dev/null && out=$($2) && ! 
 $D rmi ctrs-test/dang:v1 ctrs-test/dang:v2 ctrs-test/dang:v3 ctrs-test/dang:keep >/dev/null 2>&1
 $DANG_PRUNE >/dev/null 2>&1; scratch_remove "$DSD"
 
+section "images: a rebuild frees what it drops"
+# A default-driver rebuild forgets the image its tag held, as dockerd's
+# BuildKit exporter does, and the store frees that image's blobs, as
+# containerd's garbage collector does. Counted in the engine's data root.
+if [[ $CTRS_ENGINE == true && -d ${CTRS_DATA_DIR:-}/blobs/sha256 ]]; then
+  RBD=$(scratch_dir)
+  printf 'FROM alpine\nARG N\nRUN head -c 262144 /dev/urandom > /noise && echo "$N" > /n\n' > "$RBD/Dockerfile"
+  rebuild() { BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D build -q --build-arg "N=$1" -t ctrs-test/rebuilt "$RBD" >/dev/null 2>&1; }
+  rebuilt_blobs() { find "$CTRS_DATA_DIR/blobs/sha256" -type f | wc -l | tr -d ' '; }
+  rebuild 1 && rebuild 2
+  RB_STEADY=$(rebuilt_blobs)
+  rebuild 3 && rebuild 4 && rebuild 5
+  code rebuild-store-bounded 0 bash -c '[[ $1 == "$2" ]] || { echo "$2 blobs after two builds, $1 after five"; exit 1; }' _ "$(rebuilt_blobs)" "$RB_STEADY"
+  t rebuild-runs-the-last "5" $D run --rm ctrs-test/rebuilt cat /n
+  $D rmi ctrs-test/rebuilt >/dev/null 2>&1; scratch_remove "$RBD"
+else
+  skip_cases 'counts the blobs in the data root of a ctrs engine: set CTRS_DATA_DIR' rebuild-store-bounded rebuild-runs-the-last
+fi
+
 section "docker build (BuildKit)"
 BD=$(scratch_dir)
 # BuildKit builder for the engine under test, addressed by its endpoint,

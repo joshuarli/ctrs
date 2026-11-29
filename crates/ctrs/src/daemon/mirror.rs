@@ -70,6 +70,41 @@ fn repo_manifests() -> &'static Mutex<HashMap<String, std::collections::HashSet<
     PUSH_REPO_MANIFESTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The lease of each build pushing to the mirror, by its push repo: the
+/// blobs its BuildKit finds here or uploads stay until the build has named
+/// its result or dropped its records ([`take_pushed`] hands the lease over).
+static PUSH_LEASES: OnceLock<Mutex<HashMap<String, ctrs_image::Lease>>> = OnceLock::new();
+
+fn push_leases() -> &'static Mutex<HashMap<String, ctrs_image::Lease>> {
+    PUSH_LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Starts the lease of a build that pushes to `repo`.
+fn lease_push(store: &ctrs_image::Store, repo: &str) {
+    push_leases().lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_owned(), store.lease());
+}
+
+/// `f` with the lease of the build pushing to `repo`; None when no build is.
+fn under_lease<T>(repo: &str, f: impl FnOnce(&ctrs_image::Lease) -> T) -> Option<T> {
+    push_leases().lock().unwrap_or_else(|e| e.into_inner()).get(repo).map(f)
+}
+
+/// Whether a build pushing to `repo` will find `digest` here, as a blob
+/// HEAD answers it: held for that build if one is.
+fn pushed_blob_present(store: &ctrs_image::Store, repo: &str, digest: &str) -> bool {
+    under_lease(repo, |l| l.has(digest)).unwrap_or_else(|| store.blob_path(digest).is_ok_and(|p| p.is_file()))
+}
+
+/// [`pushed_blob_present`] with the size the manifest gives.
+fn pushed_blob_has(store: &ctrs_image::Store, repo: &str, digest: &str, size: u64) -> bool {
+    under_lease(repo, |l| l.has_blob(digest, size)).unwrap_or_else(|| store.has_blob(digest, size))
+}
+
+/// A writer for a blob a build uploads to `repo`, held for it.
+fn pushed_blob_writer(repo: &str, digest: &str) -> io::Result<ctrs_image::BlobWriter> {
+    under_lease(repo, |l| l.blob_writer(digest)).unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::NotFound, format!("no build is pushing to {repo}"))))
+}
+
 /// The mirror's secret path segment, kept in the state directory so it
 /// survives restarts (the builder's config keeps naming it).
 fn token() -> String {
@@ -215,7 +250,7 @@ pub fn port() -> Option<u16> {
 /// `/v2/<token>/push/<repo>/…` and are retagged when the build ends.
 /// `None` when the mirror isn't listening (the caller falls back to
 /// streaming the image archive).
-pub fn push_repo() -> Option<String> {
+fn push_repo() -> Option<String> {
     port().map(|_| format!("b{}", super::engine::random_hex(4)))
 }
 
@@ -227,13 +262,14 @@ pub fn push_ref(engine: &Engine, repo: &str) -> Option<String> {
 
 /// What a build's pushes to one mirror repo left: the image records to
 /// keep, the digest of the root the tag named (an index, or the kept
-/// image's manifest), and the records of platforms or attestations not
-/// selected, to remove.
+/// image's manifest), the records of platforms or attestations not
+/// selected, to remove, and the lease that holds their blobs meanwhile.
 #[derive(Debug)]
 pub struct Pushed {
     pub keep: Vec<PushedImage>,
     pub root: Option<String>,
     pub drop: Vec<String>,
+    pub lease: Option<ctrs_image::Lease>,
 }
 
 /// An image record a push made, and the manifest it was pushed as.
@@ -251,16 +287,19 @@ pub struct PushTarget {
     pub push_ref: String,
 }
 
-/// A fresh push target for one stored export; `None` when the mirror
-/// isn't listening.
+/// A fresh push target for one stored export, with its lease; `None` when
+/// the mirror isn't listening. [`take_pushed`] ends the lease.
 pub fn push_target(engine: &Engine) -> Option<PushTarget> {
     let repo = push_repo()?;
     let push_ref = push_ref(engine, &repo)?;
+    lease_push(&engine.store, &repo);
     Some(PushTarget { repo, push_ref })
 }
 
-/// Forgets everything pushes to `repo` recorded.
+/// Forgets everything pushes to `repo` recorded, and hands over the lease
+    /// that holds their blobs, to drop once the records are settled.
 pub fn take_pushed(repo: &str) -> Pushed {
+    let lease = push_leases().lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
     let names = push_images().lock().unwrap_or_else(|e| e.into_inner()).remove(repo).unwrap_or_default();
     let tag = format!("{repo}:latest");
     let pick = index_picks().lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
@@ -268,7 +307,7 @@ pub fn take_pushed(repo: &str) -> Pushed {
     repo_manifests().lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
     crate::diag::debug!("take_pushed", repo = repo, names = format!("{names:?}"), pick = format!("{pick:?}"), root = format!("{root:?}"));
     let mut manifests = image_manifests().lock().unwrap_or_else(|e| e.into_inner());
-    let mut pushed = Pushed { keep: Vec::new(), root, drop: Vec::new() };
+    let mut pushed = Pushed { keep: Vec::new(), root, drop: Vec::new(), lease };
     for n in names {
         let manifest = manifests.remove(&n).unwrap_or_default();
         if pick.is_none() || pick.as_ref() == Some(&manifest) {
@@ -512,11 +551,12 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, push: Push, query: &str, len: Option<u64>, chunked: bool, w: &mut &TcpStream) -> io::Result<()> {
     let head = |w: &mut &TcpStream, status: &str, extra: &str, len: u64| write!(w, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n");
     match push {
-        Push::Blob(_repo, digest) => {
+        Push::Blob(repo, digest) => {
             if method == "HEAD" || method == "GET" {
                 // Content-addressed: presence is the whole answer, whoever
                 // pushed it first. Only size is unknown, so any file counts.
-                let exists = engine.store.blob_path(&digest).is_ok_and(|p| p.is_file());
+                // A 200 makes BuildKit skip the upload, so the build holds it.
+                let exists = pushed_blob_present(&engine.store, &repo, &digest);
                 if exists {
                     let size = engine.store.blob_path(&digest).ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
                     head(w, "200 OK", &format!("Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"), size)?;
@@ -539,7 +579,11 @@ fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, pus
             // mount request (?mount=, which we never satisfy: 202 starts
             // a normal upload either way).
             if let Some(digest) = query_param(query, "digest") {
-                let mut ingest = engine.store.blob_writer(&digest)?;
+                let mut ingest = match pushed_blob_writer(&repo, &digest) {
+                    Ok(w) => w,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return head(w, "404 Not Found", "", 0),
+                    Err(e) => return Err(e),
+                };
                 io::copy(&mut body(r, len, chunked), &mut ingest)?;
                 let written = ingest.finish()?;
                 head(w, "201 Created", &format!("Location: /v2/x/blobs/{digest}\r\nDocker-Content-Digest: {digest}\r\n"), 0)?;
@@ -577,7 +621,11 @@ fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, pus
                         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
                         io::copy(&mut body(r, len, chunked), &mut f)?;
                     }
-                    let mut ingest = engine.store.blob_writer(&digest)?;
+                    let mut ingest = match pushed_blob_writer(&repo, &digest) {
+                        Ok(w) => w,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return head(w, "404 Not Found", "", 0),
+                        Err(e) => return Err(e),
+                    };
                     io::copy(&mut std::fs::File::open(&path)?, &mut ingest)?;
                     ingest.finish()?;
                     uploads().lock().unwrap_or_else(|e| e.into_inner()).remove(&uuid);
@@ -662,8 +710,8 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
     let v: Value = serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {e}")))?;
     let digest = ctrs_image::store::sha256_digest(bytes);
     crate::diag::debug!("mirror manifest PUT", repo = repo, reference = reference, digest = digest.clone(), index = v["manifests"].is_array());
-    if !engine.store.blob_path(&digest)?.is_file() {
-        let mut blob = engine.store.blob_writer(&digest)?;
+    if !pushed_blob_present(&engine.store, repo, &digest) {
+        let mut blob = pushed_blob_writer(repo, &digest)?;
         blob.write_all(bytes)?;
         blob.finish()?;
     }
@@ -710,8 +758,8 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
     // before refusing.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let config_ready = engine.store.blob_path(&config_digest).is_ok_and(|p| p.is_file());
-        let missing = layers.iter().find(|l| !engine.store.has_blob(&l.digest, l.size));
+        let config_ready = pushed_blob_present(&engine.store, repo, &config_digest);
+        let missing = layers.iter().find(|l| !pushed_blob_has(&engine.store, repo, &l.digest, l.size));
         if config_ready && missing.is_none() {
             break;
         }
@@ -830,8 +878,9 @@ mod tests {
         use std::io::Write as _;
         let dir = std::env::temp_dir().join(format!("ctrs-mirror-root-{}", std::process::id()));
         let store = ctrs_image::Store::open(&dir).unwrap();
+        let fixture = store.lease();
         let put = |bytes: &[u8]| {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
@@ -863,6 +912,66 @@ mod tests {
         assert!(get("alpine", &format!("manifests/{amd_digest}")).is_none(), "a platform never pulled comes from the registry");
         assert!(matches!(get("alpine", &format!("blobs/{layer}")), Some(Found::Blob(_, d)) if d == layer));
         assert!(get("other", &format!("manifests/{arm_digest}")).is_none(), "only the repository's own images");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blob_a_build_found_here_survives_the_image_it_came_from_being_dropped() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-lease-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let store = &engine.store;
+        let image = |name: &str, config: &str, layers: Vec<ctrs_image::Layer>| Image {
+            name: name.into(),
+            digest: config.into(),
+            index_digest: None,
+            config_digest: config.into(),
+            size: layers.iter().map(|l| l.size).sum(),
+            layers,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: None,
+        };
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let layer_type = "application/vnd.oci.image.layer.v1.tar+gzip";
+        let (shared, shared_size) = put(b"the base layer");
+        let base = ctrs_image::Layer { digest: shared.clone(), size: shared_size, media_type: layer_type.into() };
+        let (old_config, _) = put(br#"{"os":"linux","architecture":"arm64","config":{},"comment":"old"}"#);
+        store.put_image(image("app:v1", &old_config, vec![base.clone()])).unwrap();
+        let (other_config, _) = put(br#"{"os":"linux","architecture":"arm64","config":{},"comment":"other"}"#);
+        let other = image("app:v1", &other_config, Vec::new());
+        drop(fixture);
+        let present = |d: &str| store.blob_path(d).unwrap().is_file();
+
+        let repo = format!("b{}", super::super::engine::random_hex(4));
+        lease_push(store, &repo);
+        assert!(pushed_blob_present(store, &repo, &shared), "HEAD answers 200, so BuildKit does not upload it");
+        let config = br#"{"os":"linux","architecture":"arm64","config":{},"comment":"new"}"#;
+        let new_config = ctrs_image::store::sha256_digest(config);
+        let mut w = pushed_blob_writer(&repo, &new_config).unwrap();
+        w.write_all(config).unwrap();
+        w.finish().unwrap();
+
+        store.name_image(other, ctrs_image::store::Previous::Forgotten).unwrap();
+        assert!(!present(&old_config), "a rebuild elsewhere dropped the image the build found the layer in");
+        assert!(present(&shared), "and the build still holds that layer");
+
+        let manifest = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": new_config, "size": config.len()},
+            "layers": [{"mediaType": layer_type, "digest": shared, "size": shared_size}]})).unwrap();
+        record_manifest(&engine, &repo, "latest", &manifest).unwrap();
+        let built = super::super::builder::retag_pushed_names(&engine, &["app:v2".to_owned()], &repo, ctrs_image::store::Previous::Forgotten).unwrap();
+        assert_eq!(built[0].layers, vec![base]);
+        assert!(present(&shared) && present(&new_config), "the built image keeps them");
+        assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "the temporary record is gone");
+        assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease with it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1046,8 +1046,13 @@ fn relay_c2b_run<R: Read>(
                         let take = (5 + mlen).min(buf.len());
                         let msg = &buf[..take];
                         let rest = &buf[take..];
+                        let mut targets = Vec::new();
                         let plan = if msg.len() >= 5 && msg[0] == 0 {
-                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut || super::mirror::push_target(&engine))
+                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut || {
+                                let target = super::mirror::push_target(&engine);
+                                targets.extend(target.as_ref().map(|t| t.repo.clone()));
+                                target
+                            })
                         } else {
                             SolvePlan::Forward
                         };
@@ -1062,6 +1067,9 @@ fn relay_c2b_run<R: Read>(
                                 pending.lock().unwrap_or_else(|e| e.into_inner()).insert(b, loads);
                             }
                             SolvePlan::Refuse(why) => {
+                                for repo in &targets {
+                                    super::builder::discard_pushed(&engine, repo);
+                                }
                                 crate::diag::warn!("build refused", error = why.clone());
                                 cli_ep.frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, f.sid, &grpc_error_block(&why))?;
                                 be_ep.frame(F_RST, 0, b, &RST_CANCEL.to_be_bytes())?;

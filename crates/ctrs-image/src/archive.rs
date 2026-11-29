@@ -6,14 +6,14 @@
 //! and attestation, and saved again as it came. Archives are streamed:
 //! each file goes straight into the blob store as it is read.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::reference::Reference;
-use crate::store::{Image, Layer, OCI_INDEX, RunConfig, Store};
+use crate::store::{Image, Layer, Lease, OCI_INDEX, RunConfig, Store};
 
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
@@ -42,11 +42,11 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
-/// Streams a layer tar into the store, reading it as a tar on the way, as
-/// `docker import` unpacks it: an archive that is not one, or that ends
-/// early, is refused and nothing is kept. Returns the blob's digest (the
-/// layer's diff ID) and size.
-pub fn ingest_tar(store: &Store, src: impl Read) -> io::Result<(String, u64)> {
+/// Streams a layer tar into the store under `lease`, reading it as a tar
+/// on the way, as `docker import` unpacks it: an archive that is not one,
+/// or that ends early, is refused and nothing is kept. Returns the blob's
+/// digest (the layer's diff ID) and size.
+pub fn ingest_tar(lease: &Lease, src: impl Read) -> io::Result<(String, u64)> {
     struct Tee<R, W> {
         src: R,
         out: W,
@@ -61,7 +61,7 @@ pub fn ingest_tar(store: &Store, src: impl Read) -> io::Result<(String, u64)> {
             Ok(n)
         }
     }
-    let mut tee = Tee { src: Capped { inner: src, left: MAX_BLOB }, out: store.ingest()?, ended: false, broken: false };
+    let mut tee = Tee { src: Capped { inner: src, left: MAX_BLOB }, out: lease.ingest()?, ended: false, broken: false };
     let checked = (|| -> io::Result<()> {
         let mut archive = tar::Archive::new(&mut tee);
         for entry in archive.entries()? {
@@ -86,39 +86,21 @@ pub fn ingest_tar(store: &Store, src: impl Read) -> io::Result<(String, u64)> {
 
 /// Reads an archive into the store. Returns the images it named.
 ///
-/// Any failure undoes what this load ingested (blobs no image recorded
-/// references), so a crafted archive cannot park up to MAX_TOTAL bytes in
-/// the store by failing late. Blobs an image record already points at are
-/// kept.
+/// What the load wrote is held until its images are recorded; whatever no
+/// image record names then, after a failure too, is collected, so a
+/// crafted archive cannot park up to MAX_TOTAL bytes in the store by
+/// failing late.
 pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
-    let before: BTreeSet<String> = store.images()?.iter().flat_map(|i| store.blobs_of(i)).collect();
-    let existed = |d: &str| before.contains(d);
-    let mut ingested: Vec<String> = Vec::new();
-    let mut total: u64 = 0;
+    let lease = store.lease();
     let mut loaded: Vec<Image> = Vec::new();
-    let result = load_inner(store, archive, &existed, &mut ingested, &mut total, &mut loaded);
-    // Files no recorded image uses do not stay. On a failure, blobs no
-    // recorded image points at are removed instead: the index is the source
-    // of truth, so an image whose put_image wrote images.json but failed
-    // later keeps its blobs. If the index cannot be read, nothing is
-    // removed.
-    // An unreadable index prunes nothing: orphaned blobs are harmless; a blob
-    // an image still needs is not.
-    if let Ok(images) = store.images() {
-        let used: BTreeSet<String> = images.iter().flat_map(|i| store.blobs_of(i)).collect();
-        for d in ingested.iter().filter(|d| !used.contains(*d)) {
-            if let Ok(path) = store.blob_path(d) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    result.map(|()| loaded)
+    load_inner(&lease, archive, &mut loaded).map(|()| loaded)
 }
 
 /// The load itself: read every regular file into the store, then verify the
-/// manifest and record its images. The caller prunes `ingested` afterwards,
-/// on both the success and the failure path.
-fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool, ingested: &mut Vec<String>, total: &mut u64, loaded: &mut Vec<Image>) -> io::Result<()> {
+/// manifest and record its images.
+fn load_inner(lease: &Lease, archive: impl Read, loaded: &mut Vec<Image>) -> io::Result<()> {
+    let store = lease.store();
+    let mut total: u64 = 0;
     let mut tar = tar::Archive::new(archive);
     // Archive path → blob digest and size, for every regular file.
     let mut files: HashMap<String, (String, u64)> = HashMap::new();
@@ -142,17 +124,14 @@ fn load_inner(store: &Store, archive: impl Read, existed: &dyn Fn(&str) -> bool,
         }
         // Every other file is kept, `.json` ones too: in the classic layout
         // (podman save, older docker save) the image config is a top-level
-        // `<hex>.json`. Files no image names are removed after the manifest.
-        if *total >= MAX_TOTAL {
+        // `<hex>.json`. Files no image names are collected after the load.
+        if total >= MAX_TOTAL {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "archive exceeds the total size limit"));
         }
-        let mut w = store.ingest()?;
-        io::copy(&mut Capped { inner: &mut entry, left: MAX_BLOB.min(MAX_TOTAL - *total) }, &mut w)?;
+        let mut w = lease.ingest()?;
+        io::copy(&mut Capped { inner: &mut entry, left: MAX_BLOB.min(MAX_TOTAL - total) }, &mut w)?;
         let (digest, size) = w.finish()?;
-        *total += size;
-        if !existed(&digest) {
-            ingested.push(digest.clone());
-        }
+        total += size;
         files.insert(path, (digest, size));
     }
     // Docker's containerd store names every platform and attestation in
@@ -415,13 +394,14 @@ mod tests {
         h.set_cksum();
         tar.append_data(&mut h, "etc/hello", &b"hello"[..]).unwrap();
         let whole = tar.into_inner().unwrap();
-        let (digest, size) = ingest_tar(&store, &whole[..]).unwrap();
+        let lease = store.lease();
+        let (digest, size) = ingest_tar(&lease, &whole[..]).unwrap();
         assert_eq!((digest, size), (crate::store::sha256_digest(&whole), whole.len() as u64));
         for bad in [&b"not a tar archive\n"[..], &whole[..600]] {
-            let e = ingest_tar(&store, bad).unwrap_err();
+            let e = ingest_tar(&lease, bad).unwrap_err();
             assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned()));
         }
-        let e = ingest_tar(&store, &[7u8; 1024][..]).unwrap_err();
+        let e = ingest_tar(&lease, &[7u8; 1024][..]).unwrap_err();
         assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::InvalidData, "invalid tar header".to_owned()));
         let blobs = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
         assert_eq!(blobs, 1, "a refused layer leaves no blob");
@@ -432,8 +412,9 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = scratch();
         let store = Store::open(&dir).unwrap();
+        let fixture = store.lease();
         let put = |bytes: &[u8]| {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
@@ -515,15 +496,16 @@ mod tests {
     /// Builds a docker-save-layout archive carrying `config` and one
     /// trivial layer; `tag` names the image (or none for an untagged id).
     fn archive_of(store: &Store, config: &Value, tag: Option<&str>) -> Vec<u8> {
+        let fixture = store.lease();
         let config_bytes = serde_json::to_vec(config).unwrap();
         let (config_digest, _) = {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             std::io::Write::write_all(&mut w, &config_bytes).unwrap();
             w.finish().unwrap()
         };
         let layer = b"layer-bytes".to_vec();
         let (layer_digest, _) = {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             std::io::Write::write_all(&mut w, &layer).unwrap();
             w.finish().unwrap()
         };
@@ -632,8 +614,9 @@ mod tests {
         let producer = scratch();
         let bytes = {
             let store = Store::open(&producer).unwrap();
+            let fixture = store.lease();
             let put = |bytes: &[u8]| {
-                let mut w = store.ingest().unwrap();
+                let mut w = fixture.ingest().unwrap();
                 std::io::Write::write_all(&mut w, bytes).unwrap();
                 w.finish().unwrap()
             };

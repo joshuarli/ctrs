@@ -8,15 +8,17 @@
 //! images.json            the image index
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
+//!
+//! A blob stays while an image record reaches it or a [`Lease`] holds it;
+//! [`Store::collect`] frees the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most an image config may be: real ones are a few KB.
@@ -170,7 +172,20 @@ pub enum Previous {
 
 #[derive(Debug)]
 pub struct Store {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
     root: PathBuf,
+    leases: Mutex<Leases>,
+}
+
+/// The digests each live [`Lease`] holds, by lease.
+#[derive(Debug, Default)]
+struct Leases {
+    next: u64,
+    held: HashMap<u64, BTreeSet<String>>,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -209,11 +224,78 @@ impl Store {
         fs::create_dir_all(root.join("tmp"))?;
         #[cfg(unix)]
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Store { root })
+        Ok(Store { inner: Arc::new(Inner { root, leases: Mutex::default() }) })
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.inner.root
+    }
+
+    fn leases(&self) -> MutexGuard<'_, Leases> {
+        self.inner.leases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A lease for one operation that writes blobs, or relies on ones it
+    /// found, before an image record names them.
+    pub fn lease(&self) -> Lease {
+        let mut leases = self.leases();
+        let id = leases.next;
+        leases.next += 1;
+        leases.held.insert(id, BTreeSet::new());
+        Lease { store: Store { inner: self.inner.clone() }, id }
+    }
+
+    /// Frees every blob no image record reaches and no live lease holds,
+    /// and returns how many bytes that was. Records cannot change and
+    /// leases cannot hold anything new meanwhile. A manifest a record
+    /// reaches that is here but unreadable stops it before it frees
+    /// anything; files whose names are not blob digests stay.
+    pub fn collect(&self) -> io::Result<u64> {
+        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let leases = self.leases();
+        let mut keep: BTreeSet<String> = leases.held.values().flatten().cloned().collect();
+        for image in self.images()? {
+            keep.extend(self.reachable(&image)?);
+        }
+        let mut freed = 0;
+        for entry in fs::read_dir(self.root().join("blobs/sha256"))? {
+            let entry = entry?;
+            let Some(digest) = entry.file_name().to_str().map(|hex| format!("sha256:{hex}")) else { continue };
+            if digest_hex(&digest).is_err() || keep.contains(&digest) {
+                continue;
+            }
+            let size = entry.metadata()?.len();
+            match fs::remove_file(entry.path()) {
+                Ok(()) => freed += size,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(freed)
+    }
+
+    /// The blobs `image` keeps, as [`Store::blobs_of`] finds them, but an
+    /// error for a manifest that is here and cannot be read, where
+    /// `blobs_of` ends that branch.
+    fn reachable(&self, image: &Image) -> io::Result<BTreeSet<String>> {
+        let mut out = BTreeSet::from([image.config_digest.clone()]);
+        out.extend(image.layers.iter().map(|l| l.digest.clone()));
+        let mut todo: Vec<String> = image.root.iter().cloned().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(digest) = todo.pop() {
+            out.insert(digest.clone());
+            if digest_hex(&digest).is_err() || !seen.insert(digest.clone()) {
+                continue;
+            }
+            let m = match self.read_manifest(&digest) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            todo.extend(m["manifests"].as_array().into_iter().flatten().filter_map(|c| c["digest"].as_str()).map(str::to_owned));
+            out.extend(std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter_map(|b| b["digest"].as_str()).map(str::to_owned));
+        }
+        Ok(out)
     }
 
     /// An image config, read whole for parsing. Configs are small JSON; a
@@ -367,7 +449,7 @@ impl Store {
     }
 
     pub fn blob_path(&self, digest: &str) -> io::Result<PathBuf> {
-        Ok(self.root.join("blobs/sha256").join(digest_hex(digest)?))
+        Ok(self.root().join("blobs/sha256").join(digest_hex(digest)?))
     }
 
     /// True if the blob is present with the expected size. Blobs are only
@@ -376,27 +458,8 @@ impl Store {
         self.blob_path(digest).is_ok_and(|p| fs::metadata(p).is_ok_and(|m| m.len() == size))
     }
 
-    pub fn blob_writer(&self, digest: &str) -> io::Result<BlobWriter> {
-        let tmp = self.root.join("tmp").join(format!("{}.{}.{}", digest_hex(digest)?, std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-        Ok(BlobWriter {
-            file: File::create(&tmp)?,
-            hasher: Sha256::new(),
-            tmp,
-            dest: self.blob_path(digest)?,
-            expected: digest.to_owned(),
-            written: 0,
-        })
-    }
-
-    /// A writer for a blob whose digest is not known yet (`docker load`):
-    /// it is named after what was written once `finish` is called.
-    pub fn ingest(&self) -> io::Result<Ingest> {
-        let tmp = self.root.join("tmp").join(format!("ingest.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-        Ok(Ingest { file: File::create(&tmp)?, hasher: Sha256::new(), tmp, root: self.root.clone(), written: 0 })
-    }
-
     pub fn images(&self) -> io::Result<Vec<Image>> {
-        match fs::read(self.root.join("images.json")) {
+        match fs::read(self.root().join("images.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -418,28 +481,45 @@ impl Store {
     /// `previous` says what becomes of that image if no other name holds
     /// it. A dangling record of `image` goes, as the name now holds it.
     pub fn name_image(&self, image: Image, previous: Previous) -> io::Result<()> {
-        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut images = self.images()?;
-        let held = images.iter().position(|i| i.name == image.name).map(|p| images.remove(p));
-        if !image.is_dangling() {
-            images.retain(|i| !(i.is_dangling() && i.same_image(&image)));
+        let dropped = {
+            let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut images = self.images()?;
+            let before = images.len();
+            let held = images.iter().position(|i| i.name == image.name).map(|p| images.remove(p));
+            if !image.is_dangling() {
+                images.retain(|i| !(i.is_dangling() && i.same_image(&image)));
+            }
+            if let Some(old) = held.filter(|old| previous == Previous::Dangles && !old.is_dangling() && !old.same_image(&image)) {
+                keep_unnamed(&mut images, &old);
+            }
+            images.push(image);
+            self.write_index(&images)?;
+            images.len() <= before
+        };
+        if dropped {
+            let _ = self.collect();
         }
-        if let Some(old) = held.filter(|old| previous == Previous::Dangles && !old.is_dangling() && !old.same_image(&image)) {
-            keep_unnamed(&mut images, &old);
-        }
-        images.push(image);
-        self.write_index(&images)
+        Ok(())
     }
 
     /// Adds `image`, replacing the record with its name and no other: for
     /// records that name nothing a client asked for, the build mirror's,
     /// which hold a build's blobs until the build names its result.
     pub fn put_record(&self, image: Image) -> io::Result<()> {
-        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut images = self.images()?;
-        images.retain(|i| i.name != image.name);
-        images.push(image);
-        self.write_index(&images)
+        let replaced = {
+            let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut images = self.images()?;
+            let before = images.len();
+            images.retain(|i| i.name != image.name);
+            let replaced = images.len() < before;
+            images.push(image);
+            self.write_index(&images)?;
+            replaced
+        };
+        if replaced {
+            let _ = self.collect();
+        }
+        Ok(())
     }
 
     /// Removes the name `name` and keeps its image dangling if no other name
@@ -472,31 +552,86 @@ impl Store {
         self.write_index(&images)
     }
 
-    /// Removes the image and deletes blobs no remaining image uses.
+    /// Removes the image and frees the blobs nothing else keeps.
     pub fn remove_image(&self, name: &str) -> io::Result<Option<Image>> {
-        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut images = self.images()?;
-        let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
-        let removed = images.remove(pos);
-        self.write_index(&images)?;
-        let in_use: BTreeSet<String> = images.iter().flat_map(|i| self.blobs_of(i)).collect();
-        for d in self.blobs_of(&removed).difference(&in_use) {
-            if let Ok(path) = self.blob_path(d) {
-                let _ = fs::remove_file(path);
-            }
-        }
+        let removed = {
+            let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut images = self.images()?;
+            let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
+            let removed = images.remove(pos);
+            self.write_index(&images)?;
+            removed
+        };
+        let _ = self.collect();
         Ok(Some(removed))
     }
 
     fn write_index(&self, images: &[Image]) -> io::Result<()> {
-        let tmp = self.root.join("tmp/images.json");
+        let tmp = self.root().join("tmp/images.json");
         let bytes = serde_json::to_vec_pretty(images).map_err(io::Error::other)?;
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, self.root.join("images.json"))?;
-        fs::File::open(&self.root)?.sync_all()
+        fs::rename(&tmp, self.root().join("images.json"))?;
+        fs::File::open(self.root())?.sync_all()
+    }
+}
+
+/// The blobs one operation in flight relies on: ones it writes, and ones
+/// it found present and will name in a record. The collector keeps every
+/// blob a live lease holds. A digest is held before it is looked for or
+/// written, so nothing found present can be freed before the record that
+/// names it is written. Dropping the lease lets its blobs go and collects.
+#[derive(Debug)]
+pub struct Lease {
+    store: Store,
+    id: u64,
+}
+
+impl Lease {
+    fn hold(&self, digest: &str) {
+        if let Some(held) = self.store.leases().held.get_mut(&self.id) {
+            held.insert(digest.to_owned());
+        }
+    }
+
+    /// Holds `digest`, then says whether the store has it with `size` bytes.
+    pub fn has_blob(&self, digest: &str, size: u64) -> bool {
+        self.hold(digest);
+        self.store.has_blob(digest, size)
+    }
+
+    /// Holds `digest`, then says whether the store has it at any size.
+    pub fn has(&self, digest: &str) -> bool {
+        self.hold(digest);
+        self.store.blob_path(digest).is_ok_and(|p| p.is_file())
+    }
+
+    /// Holds `digest` and starts writing it.
+    pub fn blob_writer(&self, digest: &str) -> io::Result<BlobWriter> {
+        let root = self.store.root();
+        let tmp = root.join("tmp").join(format!("{}.{}.{}", digest_hex(digest)?, std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        self.hold(digest);
+        Ok(BlobWriter { file: File::create(&tmp)?, hasher: Sha256::new(), tmp, dest: self.store.blob_path(digest)?, expected: digest.to_owned(), written: 0 })
+    }
+
+    /// A writer for a blob whose digest is not known yet (`docker load`):
+    /// it is named after what was written, and held, once `finish` is called.
+    pub fn ingest(&self) -> io::Result<Ingest<'_>> {
+        let tmp = self.store.root().join("tmp").join(format!("ingest.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        Ok(Ingest { file: File::create(&tmp)?, hasher: Sha256::new(), tmp, lease: self, written: 0 })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.store.leases().held.remove(&self.id);
+        let _ = self.store.collect();
     }
 }
 
@@ -586,17 +721,17 @@ impl Drop for BlobWriter {
     }
 }
 
-/// See [`Store::ingest`].
+/// See [`Lease::ingest`].
 #[derive(Debug)]
-pub struct Ingest {
+pub struct Ingest<'a> {
     file: File,
     hasher: Sha256,
     tmp: PathBuf,
-    root: PathBuf,
+    lease: &'a Lease,
     written: u64,
 }
 
-impl Write for Ingest {
+impl Write for Ingest<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.file.write(buf)?;
         self.hasher.update(&buf[..n]);
@@ -609,17 +744,18 @@ impl Write for Ingest {
     }
 }
 
-impl Ingest {
-    /// Publishes the blob under its digest. Returns (digest, size).
+impl Ingest<'_> {
+    /// Holds the blob and publishes it under its digest. Returns (digest, size).
     pub fn finish(mut self) -> io::Result<(String, u64)> {
-        let hex = hex(&std::mem::take(&mut self.hasher).finalize());
+        let digest = format!("sha256:{}", hex(&std::mem::take(&mut self.hasher).finalize()));
         self.file.sync_all()?;
-        fs::rename(&self.tmp, self.root.join("blobs/sha256").join(&hex))?;
-        Ok((format!("sha256:{hex}"), self.written))
+        self.lease.hold(&digest);
+        fs::rename(&self.tmp, self.lease.store.blob_path(&digest)?)?;
+        Ok((digest, self.written))
     }
 }
 
-impl Drop for Ingest {
+impl Drop for Ingest<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.tmp);
     }
@@ -653,7 +789,7 @@ mod tests {
         assert!(store.blob_path(&path).is_err());
         assert!(store.blob_path("sha256:../outside").is_err());
         assert!(!store.has_blob(&path, 12));
-        assert!(store.blob_writer(&path).is_err());
+        assert!(store.lease().blob_writer(&path).is_err());
         assert!(store.read_config(&path).is_err());
 
         let image = Image {
@@ -797,8 +933,9 @@ mod tests {
     fn a_root_keeps_its_blobs_through_tags_until_the_last_name_goes() {
         let root = std::env::temp_dir().join(format!("ctrs-store-root-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
         let put = |bytes: &[u8]| {
-            let mut w = store.ingest().unwrap();
+            let mut w = fixture.ingest().unwrap();
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
@@ -818,6 +955,7 @@ mod tests {
         store.put_image(built.tagged("localhost:5000/app:v1".into())).unwrap();
         let (config, _) = put(b"{\"os\":\"linux\",\"architecture\":\"arm64\",\"config\":{}}");
         store.put_image(Image { name: "other:latest".into(), digest: config.clone(), index_digest: None, config_digest: config, layers: vec![layers[0].clone()], size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: RunConfig::default(), root: None }).unwrap();
+        drop(fixture);
         let present = |d: &str| store.blob_path(d).unwrap().is_file();
 
         store.remove_image("app:latest").unwrap();
@@ -836,9 +974,9 @@ mod tests {
 
     /// A record whose config and one layer are blobs in `store`, made from
     /// `content`: an image of its own, as a commit makes one.
-    fn image_of(store: &Store, name: &str, content: &str) -> Image {
+    fn image_of(lease: &Lease, name: &str, content: &str) -> Image {
         let put = |bytes: &[u8]| {
-            let mut w = store.ingest().unwrap();
+            let mut w = lease.ingest().unwrap();
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
@@ -858,7 +996,8 @@ mod tests {
     fn a_name_moved_to_another_image_leaves_the_old_one_dangling() {
         let root = std::env::temp_dir().join(format!("ctrs-store-dangling-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
-        let (old, new) = (image_of(&store, "app:v1", "old"), image_of(&store, "app:v1", "new"));
+        let fixture = store.lease();
+        let (old, new) = (image_of(&fixture, "app:v1", "old"), image_of(&fixture, "app:v1", "new"));
         store.put_image(old.clone()).unwrap();
         store.put_image(new.clone()).unwrap();
         let dangling = store.find(&old.config_digest).unwrap().expect("the old image stays, by its id");
@@ -869,6 +1008,7 @@ mod tests {
         assert_eq!(names(&store), ["app:v1".to_owned(), old.config_digest.clone()]);
         assert!(store.blobs_of(&old).iter().all(|d| store.blob_path(d).unwrap().is_file()), "its blobs stay with it");
 
+        drop(fixture);
         store.remove_image(&dangling.name).unwrap();
         assert!(!store.blob_path(&old.config_digest).unwrap().is_file(), "removing it frees its blobs");
         assert!(store.blobs_of(&new).iter().all(|d| store.blob_path(d).unwrap().is_file()));
@@ -879,14 +1019,15 @@ mod tests {
     fn an_image_that_keeps_a_name_or_its_root_does_not_dangle() {
         let root = std::env::temp_dir().join(format!("ctrs-store-named-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
-        let (old, new) = (image_of(&store, "app:v1", "old"), image_of(&store, "app:v1", "new"));
+        let fixture = store.lease();
+        let (old, new) = (image_of(&fixture, "app:v1", "old"), image_of(&fixture, "app:v1", "new"));
         store.put_image(old.clone()).unwrap();
         store.put_image(old.tagged("app:keep".into())).unwrap();
         store.put_image(new.clone()).unwrap();
         assert_eq!(names(&store), ["app:keep", "app:v1"], "another name keeps the old image");
 
         let index = format!("sha256:{}", "1".repeat(64));
-        let (amd64, arm64) = (image_of(&store, "alpine:3.21", "amd64"), image_of(&store, "alpine:3.21", "arm64"));
+        let (amd64, arm64) = (image_of(&fixture, "alpine:3.21", "amd64"), image_of(&fixture, "alpine:3.21", "arm64"));
         store.put_image(Image { root: Some(index.clone()), ..amd64 }).unwrap();
         store.put_image(Image { root: Some(index.clone()), ..arm64.clone() }).unwrap();
         assert_eq!(names(&store), ["alpine:3.21", "app:keep", "app:v1"], "two platforms of one index are one image");
@@ -900,14 +1041,15 @@ mod tests {
     fn a_name_given_to_a_dangling_image_takes_it_back() {
         let root = std::env::temp_dir().join(format!("ctrs-store-retag-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
-        let (old, new) = (image_of(&store, "app:v1", "old"), image_of(&store, "app:v1", "new"));
+        let fixture = store.lease();
+        let (old, new) = (image_of(&fixture, "app:v1", "old"), image_of(&fixture, "app:v1", "new"));
         store.put_image(old.clone()).unwrap();
         store.put_image(new.clone()).unwrap();
         let dangling = store.find(&old.config_digest).unwrap().unwrap();
         store.put_image(dangling.tagged("app:back".into())).unwrap();
         assert_eq!(names(&store), ["app:back", "app:v1"]);
 
-        store.put_image(image_of(&store, "app:v1", "newer")).unwrap();
+        store.put_image(image_of(&fixture, "app:v1", "newer")).unwrap();
         store.put_record(Image { name: "b1:latest".into(), ..new.clone() }).unwrap();
         assert_eq!(names(&store), ["app:back", "app:v1", "b1:latest", new.config_digest.as_str()], "a build mirror record is not a name for the dangling image");
         fs::remove_dir_all(&root).unwrap();
@@ -917,7 +1059,8 @@ mod tests {
     fn a_build_forgets_the_image_its_tag_held_and_rmi_force_keeps_it() {
         let root = std::env::temp_dir().join(format!("ctrs-store-forget-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
-        let (old, new) = (image_of(&store, "app:v1", "old"), image_of(&store, "app:v1", "new"));
+        let fixture = store.lease();
+        let (old, new) = (image_of(&fixture, "app:v1", "old"), image_of(&fixture, "app:v1", "new"));
         store.put_image(old).unwrap();
         store.name_image(new.clone(), Previous::Forgotten).unwrap();
         assert_eq!(names(&store), ["app:v1"]);
@@ -929,6 +1072,108 @@ mod tests {
         assert_eq!(names(&store), [new.config_digest.as_str()], "the last name leaves it dangling");
         assert!(store.blobs_of(&new).iter().all(|d| store.blob_path(d).unwrap().is_file()));
         assert_eq!(store.untag_image("app:v1").unwrap(), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn present(store: &Store, digest: &str) -> bool {
+        store.blob_path(digest).unwrap().is_file()
+    }
+
+    #[test]
+    fn a_blob_a_pull_and_a_build_found_survives_the_image_it_came_from_being_dropped() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-lease-race-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let old = image_of(&fixture, "app:v1", "old");
+        store.put_image(old.clone()).unwrap();
+        drop(fixture);
+        let shared = old.layers[0].clone();
+
+        let pull = store.lease();
+        assert!(pull.has_blob(&shared.digest, shared.size), "the pull finds the layer and skips its download");
+        let build = store.lease();
+        assert!(build.has(&shared.digest), "the build mirror answers BuildKit's HEAD for it, so BuildKit skips its upload");
+
+        let fixture = store.lease();
+        let rebuilt = image_of(&fixture, "app:v1", "rebuilt");
+        store.name_image(rebuilt, Previous::Forgotten).unwrap();
+        drop(fixture);
+        assert!(present(&store, &shared.digest), "the pull and the build still hold it");
+        assert!(!present(&store, &old.config_digest), "what nothing holds goes");
+
+        let mut built = image_of(&build, "b1:latest", "built");
+        built.layers.push(shared.clone());
+        store.put_record(built).unwrap();
+        let mut pulled = image_of(&pull, "base:1", "base");
+        pulled.layers.push(shared.clone());
+        store.put_image(pulled).unwrap();
+        drop((pull, build));
+        assert!(present(&store, &shared.digest), "their records keep it now");
+
+        store.remove_image("b1:latest").unwrap();
+        store.remove_image("base:1").unwrap();
+        assert!(!present(&store, &shared.digest), "and the last of them frees it");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn repeated_rebuilds_keep_the_store_bounded() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-rebuild-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let base = image_of(&fixture, "base:1", "base");
+        store.put_image(base.clone()).unwrap();
+        drop(fixture);
+        let blobs = || fs::read_dir(root.join("blobs/sha256")).unwrap().count();
+        let mut counts = Vec::new();
+        for n in 0..10 {
+            let build = store.lease();
+            assert!(build.has_blob(&base.layers[0].digest, base.layers[0].size));
+            let mut built = image_of(&build, "b1:latest", &format!("build {n}"));
+            built.layers.insert(0, base.layers[0].clone());
+            store.put_record(built.clone()).unwrap();
+            store.name_image(built.tagged("app:v1".into()), Previous::Forgotten).unwrap();
+            store.remove_image("b1:latest").unwrap();
+            drop(build);
+            counts.push(blobs());
+        }
+        assert_eq!(counts, [4; 10], "the base's layer and config, and the newest build's");
+        assert_eq!(names(&store), ["app:v1", "base:1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lease_dropped_before_any_record_names_its_blobs_frees_them() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-abandon-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let lease = store.lease();
+        let partial = image_of(&lease, "never:1", "partial");
+        assert!(store.blobs_of(&partial).iter().all(|d| present(&store, d)));
+        drop(lease);
+        assert!(store.blobs_of(&partial).iter().all(|d| !present(&store, d)), "a failed pull or build leaves nothing");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_manifest_stops_the_collection_and_other_files_stay() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-unreadable-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let orphan = image_of(&fixture, "orphan:1", "orphan");
+        let (bad_root, _) = {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(b"not a manifest").unwrap();
+            w.finish().unwrap()
+        };
+        store.put_image(Image { root: Some(bad_root), ..image_of(&fixture, "app:1", "app") }).unwrap();
+        fs::write(root.join("blobs/sha256/not-a-digest"), b"x").unwrap();
+        drop(fixture);
+        assert_eq!(store.collect().map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData));
+        assert!(present(&store, &orphan.config_digest), "nothing is freed when a record's blobs cannot all be known");
+
+        store.remove_image("app:1").unwrap();
+        assert!(!present(&store, &orphan.config_digest));
+        assert!(root.join("blobs/sha256/not-a-digest").is_file(), "a file that is not a blob stays");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -14,4 +14,4 @@ pub mod tags;
 pub use cancel::Cancel;
 pub use reference::Reference;
 pub use registry::{Client, Credentials, Platform, Progress, PushProgress, set_proxy_source};
-pub use store::{Image, Layer, RunConfig, Store};
+pub use store::{BlobWriter, Image, Layer, Lease, RunConfig, Store};

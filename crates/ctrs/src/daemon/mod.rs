@@ -216,6 +216,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     prepare_root(&root)?;
     let _root_lock = root_lock(&root)?;
     let store = ctrs_image::Store::open(root)?;
+    match store.collect() {
+        Ok(0) => {}
+        Ok(bytes) => diag::info!("freed image blobs no image names", bytes = bytes),
+        Err(e) => diag::warn!("image blobs no image names were not freed", error = e),
+    }
     let engine = engine::Engine::boot(store).inspect_err(|e| diag::error!("engine did not start", error = e))?;
     diag::info!("engine ready", version = env!("CARGO_PKG_VERSION"), ms = t0.elapsed().as_millis(), socket = format!("unix://{}", socket.display()));
     // The pidfile is the fallback handle for `ctrs engine stop` when the
