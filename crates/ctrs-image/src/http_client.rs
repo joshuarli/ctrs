@@ -662,6 +662,9 @@ pub enum SendError {
     /// The certificate is not for `host`: the DNS names and IP addresses
     /// it is for.
     NameMismatch { host: String, dns: Vec<String>, ips: Vec<String> },
+    /// The certificate has no subject alternative names, and its common
+    /// name is the host, which Go no longer reads.
+    LegacyCommonName,
     /// The certificate is not valid at `now`, seconds since the Unix epoch:
     /// it ended at `bound` (`expired`), or begins at it.
     Validity { now: u64, bound: u64, expired: bool },
@@ -887,6 +890,7 @@ impl std::fmt::Display for SendError {
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
             SendError::RemoteAlert(code) => write!(f, "the server sent TLS alert {code}"),
             SendError::NameMismatch { host, dns, ips } => write!(f, "the certificate is for {:?} {:?}, not {host}", dns, ips),
+            SendError::LegacyCommonName => f.write_str("the certificate names the host only in its legacy common name"),
             SendError::Validity { now, bound, expired: true } => write!(f, "the certificate expired at {bound}, before {now}"),
             SendError::Validity { now, bound, expired: false } => write!(f, "the certificate is valid from {bound}, after {now}"),
             SendError::Eof => f.write_str("the server closed the connection inside the TLS handshake"),
@@ -958,7 +962,14 @@ impl HttpClient {
         let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
         match self.proxies.proxy_for(&scheme, host, port)? {
             None => {
-                let response = self.client.request_with_timeout(built, timeout).map_err(classify)?;
+                let response = match self.client.request_with_timeout(built, timeout).map_err(classify) {
+                    Ok(response) => response,
+                    Err(error) if names_nothing(&error) => {
+                        let legacy = connect_tcp(host, port, self.connect_timeout).is_ok_and(|tcp| relies_on_common_name(&self.tls, tcp, host, self.connect_timeout));
+                        return Err(if legacy { SendError::LegacyCommonName } else { error });
+                    }
+                    Err(error) => return Err(error),
+                };
                 let status = response.status();
                 let headers = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
                 Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) })
@@ -1075,8 +1086,17 @@ impl TlsConnector {
     ///
     /// [`SendError`] says why the handshake failed.
     pub fn connect(&self, tcp: TcpStream, server: &str, timeout: Option<Duration>) -> Result<TlsStream, SendError> {
+        let peer = tcp.peer_addr();
         let mut stream = Stream::Tcp(tcp);
-        let session = handshake(&self.0, &mut stream, server, timeout.map(|t| Instant::now() + t))?;
+        let session = match handshake(&self.0, &mut stream, server, timeout.map(|t| Instant::now() + t)) {
+            Ok(session) => session,
+            Err(error) if names_nothing(&error) => {
+                let limit = timeout.unwrap_or(LEGACY_PROBE_TIMEOUT);
+                let legacy = peer.and_then(|addr| TcpStream::connect_timeout(&addr, limit)).is_ok_and(|tcp| relies_on_common_name(&self.0, tcp, server, limit));
+                return Err(if legacy { SendError::LegacyCommonName } else { error });
+            }
+            Err(error) => return Err(error),
+        };
         let Stream::Tcp(socket) = stream else { unreachable!("the handshake keeps the stream it was given") };
         Ok(TlsStream(Arc::new(TlsShared { socket, session: Mutex::new(session), reading: Mutex::new(Vec::new()), writing: Mutex::new(()) })))
     }
@@ -1220,6 +1240,121 @@ impl Write for TlsStream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// How long the second handshake that reads a refused certificate may
+/// take when the first had no limit.
+const LEGACY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A name mismatch where webpki found no name at all in the certificate,
+/// which Go reads further: a certificate without subject alternative names
+/// whose common name is the host fails with its own words.
+fn names_nothing(error: &SendError) -> bool {
+    matches!(error, SendError::NameMismatch { dns, ips, .. } if dns.is_empty() && ips.is_empty())
+}
+
+/// Go's `HostnameError` legacy case, for a server whose certificate
+/// webpki found no name in: a second handshake over `tcp` reads the
+/// certificate, which then has no subject alternative names extension and
+/// a common name `matchHostnames` matches with `server`.
+fn relies_on_common_name(config: &Arc<rustls::ClientConfig>, tcp: TcpStream, server: &str, timeout: Duration) -> bool {
+    let capture = Arc::new(Capture { provider: default_provider(), leaf: Mutex::new(None) });
+    let mut probe = (**config).clone();
+    probe.dangerous().set_certificate_verifier(capture.clone());
+    let mut stream = Stream::Tcp(tcp);
+    let _refused = handshake(&Arc::new(probe), &mut stream, server, Some(Instant::now() + timeout));
+    let Some(leaf) = lock(&capture.leaf).take() else { return false };
+    let Some((common_name, alternative_names)) = names_of(&leaf) else { return false };
+    !alternative_names && match_hostnames(&common_name, server)
+}
+
+/// A verifier that keeps the server's certificate and refuses it, so a
+/// handshake ends once the certificate has been read.
+#[derive(Debug)]
+struct Capture {
+    provider: Arc<CryptoProvider>,
+    leaf: Mutex<Option<Vec<u8>>>,
+}
+
+impl ServerCertVerifier for Capture {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        *lock(&self.leaf) = Some(end_entity.as_ref().to_vec());
+        Err(rustls::Error::General("the certificate was read".to_owned()))
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A DER certificate's subject common name, the last as Go's `pkix.Name`
+/// keeps it, and whether it has a subject alternative names extension.
+fn names_of(cert: &[u8]) -> Option<(String, bool)> {
+    const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+    const ALTERNATIVE_NAMES: &[u8] = &[0x55, 0x1d, 0x11];
+    let (_, certificate) = der_element(cert, 0x30)?;
+    let (_, mut tbs) = der_element(certificate, 0x30)?;
+    if let Some((version, _)) = der_element(tbs, 0xa0) {
+        tbs = &tbs[version.len()..];
+    }
+    for tag in [0x02, 0x30, 0x30, 0x30] {
+        let (skipped, _) = der_element(tbs, tag)?;
+        tbs = &tbs[skipped.len()..];
+    }
+    let (subject, mut names) = der_element(tbs, 0x30)?;
+    tbs = &tbs[subject.len()..];
+    let mut common_name = String::new();
+    while let Some((set, mut attributes)) = der_element(names, 0x31) {
+        names = &names[set.len()..];
+        while let Some((attribute, contents)) = der_element(attributes, 0x30) {
+            attributes = &attributes[attribute.len()..];
+            let Some((oid, oid_value)) = der_element(contents, 0x06) else { continue };
+            if oid_value == COMMON_NAME {
+                common_name = der_any(&contents[oid.len()..]).map(|value| String::from_utf8_lossy(value).into_owned()).unwrap_or_default();
+            }
+        }
+    }
+    let (spki, _) = der_element(tbs, 0x30)?;
+    tbs = &tbs[spki.len()..];
+    let mut alternative_names = false;
+    while let Some(first) = tbs.first() {
+        let (element, contents) = der_element(tbs, *first)?;
+        tbs = &tbs[element.len()..];
+        if *first != 0xa3 {
+            continue;
+        }
+        let (_, mut extensions) = der_element(contents, 0x30)?;
+        while let Some((extension, fields)) = der_element(extensions, 0x30) {
+            extensions = &extensions[extension.len()..];
+            alternative_names |= der_element(fields, 0x06).is_some_and(|(_, oid)| oid == ALTERNATIVE_NAMES);
+        }
+    }
+    Some((common_name, alternative_names))
+}
+
+/// The contents of the DER element `data` begins with, whatever its tag.
+fn der_any(data: &[u8]) -> Option<&[u8]> {
+    der_element(data, *data.first()?).map(|(_, contents)| contents)
+}
+
+/// Go's `matchHostnames`: equal labels, ASCII case aside, with a leading
+/// `*` label matching any one label; the host's trailing dot ignored.
+fn match_hostnames(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if pattern.is_empty() || host.is_empty() {
+        return false;
+    }
+    let (patterns, hosts): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), host.split('.').collect());
+    patterns.len() == hosts.len() && patterns.iter().zip(&hosts).enumerate().all(|(i, (p, h))| (i == 0 && *p == "*") || p == h)
 }
 
 fn build(request: &HttpRequest<'_>) -> Result<http::Request<Vec<u8>>, SendError> {
@@ -1751,6 +1886,43 @@ sDBbCIUsF0vM0ZoBgktROL1svuyFwDtvK8e7V7gkSz4ntA5LUcU4Bcu2
         assert!(identities.resolve(&[], &[SignatureScheme::ED25519]).is_none(), "no identity signs with an accepted scheme");
         assert_eq!(ClientIdentity::from_pem(LEAF_KEY.as_bytes(), LEAF_KEY.as_bytes()).unwrap_err(), KeyPairError::KeyInCertificateInput);
         assert_eq!(ClientIdentity::from_pem(LEAF.as_bytes(), LEAF.as_bytes()).unwrap_err(), KeyPairError::CertificateInKeyInput);
+    }
+
+    const SANLESS: &str = "-----BEGIN CERTIFICATE-----
+MIIBozCCAUigAwIBAgIUTJNxGAst3dpK6U1PXaRn9o7X4EswCgYIKoZIzj0EAwIw
+NzEMMAoGA1UECgwDYzEzMRMwEQYDVQQDDApvdGhlci50ZXN0MRIwEAYDVQQDDAls
+b2NhbGhvc3QwHhcNMjYxMTI5MjA0NTA4WhcNMjYxMjAxMjA0NTA4WjA3MQwwCgYD
+VQQKDANjMTMxEzARBgNVBAMMCm90aGVyLnRlc3QxEjAQBgNVBAMMCWxvY2FsaG9z
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJsfeiofJOPdCsBPmWypnnIYVP1J
+bT6Zk+NCICb31MEwGO1jQ1s6BTSI/Slb/TMtWxgEYw13m/w9HNmRxnMzonyjMjAw
+MB0GA1UdDgQWBBSCGuWogfnW09p7kJesEp0f1JhUCjAPBgNVHRMBAf8EBTADAQH/
+MAoGCCqGSM49BAMCA0kAMEYCIQD2GLhp0wXVvHULJyYuktV8yDDiZHADua4zwxpq
+QJ1j0gIhAKGR2vJkpkvDrvHFunsQEfRdLrtMBbWOwEGijOUL4+hi
+-----END CERTIFICATE-----
+";
+    const EMAIL_SAN: &str = "-----BEGIN CERTIFICATE-----
+MIIBcTCCARegAwIBAgIUHNtlMLmXgoJpaHJriFzvNSoJK2wwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEyOTIwNDUwOFoXDTI2MTIwMTIw
+NDUwOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEyRGZR7uqe8qYX7YhoqWn48bdIPyCN+gxOVekKHi7WtdE+Jy4Fn1kEpb9
+o6xNdENjeCFKAv3lBt0xsgXJuYWg36NHMEUwHQYDVR0OBBYEFGYrcEtaoUCPuRDb
+wBp/b7a1W/G2MA8GA1UdEwEB/wQFMAMBAf8wEwYDVR0RBAwwCoEIYUBiLnRlc3Qw
+CgYIKoZIzj0EAwIDSAAwRQIgRHpNmimULLQ4xHTT6wGvKbOaFqioPqQqevboGGSm
+QIwCIQC9S3eF+OXW2/KL7XGOlj7ien94EQAisQWxZnxf9XVAlg==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn certificate_names_read_as_gos_legacy_check_reads_them() {
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap().as_ref().to_vec();
+        assert_eq!(names_of(&der(SANLESS)), Some(("localhost".to_owned(), false)), "the last common name, and no alternative names");
+        assert_eq!(names_of(&der(EMAIL_SAN)), Some(("localhost".to_owned(), true)), "an extension with no DNS or IP name is one");
+        assert_eq!(names_of(&der(LEAF)), Some(("c12 unit leaf".to_owned(), false)));
+        assert!(match_hostnames("LocalHost", "localhost."));
+        assert!(match_hostnames("*.example.test", "a.example.test"));
+        assert!(!match_hostnames("*.example.test", "example.test"));
+        assert!(match_hostnames("127.0.0.1", "127.0.0.1"), "an address host is matched by labels too");
+        assert!(!match_hostnames("", "localhost"));
     }
 
     #[test]

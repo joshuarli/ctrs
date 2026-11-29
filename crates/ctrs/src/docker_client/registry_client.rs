@@ -955,6 +955,7 @@ pub fn tls_text(error: &SendError) -> Option<String> {
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
         SendError::RemoteAlert(code) => format!("remote error: {}", alert_text(*code)),
         SendError::NameMismatch { host, dns, ips } => format!("tls: failed to verify certificate: {}", hostname_error(host, dns, ips)),
+        SendError::LegacyCommonName => "tls: failed to verify certificate: x509: certificate relies on legacy Common Name field, use SANs instead".to_owned(),
         SendError::Validity { now, bound, expired } => {
             let at = |secs: u64, loc| super::gotime::Time::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), loc).format("2006-01-02T15:04:05Z07:00");
             let relation = if *expired { "after" } else { "before" };

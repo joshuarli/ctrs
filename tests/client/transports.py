@@ -10,7 +10,9 @@ TLS listeners (tlsrelay/, Go's crypto/tls as dockerd's `--tlsverify`
 listener serves it) with a server certificate a throwaway CA signed for
 127.0.0.1 and localhost, one taking any client, one requiring a client
 certificate that CA signed, and one requiring it over TLS 1.2 at most; a
-TLS listener whose certificate names only c13.invalid; a server that
+TLS listener whose certificate names only c13.invalid, and three whose
+certificates have no subject alternative names, their common names
+127.0.0.1, localhost and another name; a server that
 answers TLS with an HTTP 400, one that answers with an SSH banner, and a
 closed port. `ssh` on PATH is a stub that logs its arguments and whether
 it leads its own session, then relays its standard input and output to
@@ -207,6 +209,10 @@ def cases() -> list[Case]:
     add("tls certificate for another name by name", *verify, "-H", "tcp://localhost:{wrongname_port}", "ps")
     add("tls without the client certificate", *verify, "-H", "tcp://{mtls}", "ps")
     add("tls 1.2 without the client certificate", *verify, "-H", "tcp://{mtls12}", "ps")
+    add("tls SAN-less certificate for the address", *verify, "-H", "tcp://{sanless_ip}", "ps")
+    add("tls SAN-less certificate for the name", *verify, "-H", "tcp://localhost:{sanless_name_port}", "ps")
+    add("tls SAN-less certificate by address", *verify, "-H", "tcp://{sanless_name}", "ps")
+    add("tls SAN-less certificate for another name", *verify, "-H", "tcp://localhost:{sanless_other_port}", "ps")
     add("tls client certificate", *verify, *client, "-H", "tcp://{mtls}", "ps", *fmt)
     add("tls 1.2 client certificate", *verify, *client, "-H", "tcp://{mtls12}", "ps", *fmt)
     add("tls client certificate of another CA", *verify, "--tlscert", "{certs}/otherclient.crt", "--tlskey", "{certs}/otherclient.key", "-H", "tcp://{mtls}", "ps")
@@ -318,6 +324,9 @@ def main() -> int:
         other = testca.authority(certs, "c13other")
         testca.issue(certs, ca, "server", "c13 server", "serverAuth", ["127.0.0.1", "localhost"])
         testca.issue(certs, ca, "wrongname", "c13 wrong name", "serverAuth", ["c13.invalid"])
+        testca.issue(certs, ca, "sanless-ip", "127.0.0.1", "serverAuth")
+        testca.issue(certs, ca, "sanless-name", "localhost", "serverAuth")
+        testca.issue(certs, ca, "sanless-other", "other.c13.test", "serverAuth")
         testca.issue(certs, ca, "client", "c13 client", "clientAuth")
         testca.issue(certs, other, "otherclient", "c13 other client", "clientAuth")
         subprocess.run(["openssl", "pkey", "-in", str(certs / "client.key"), "-traditional", "-aes128", "-passout", "pass:c13", "-out", str(certs / "encrypted.key")], check=True, capture_output=True)
@@ -347,6 +356,9 @@ def main() -> int:
             "mtls": tls_listener("server", "-clientca", str(certs / "c13ca.crt")),
             "mtls12": tls_listener("server", "-clientca", str(certs / "c13ca.crt"), "-maxtls12"),
             "wrongname": tls_listener("wrongname"),
+            "sanless_ip": tls_listener("sanless-ip"),
+            "sanless_name": tls_listener("sanless-name"),
+            "sanless_other": tls_listener("sanless-other"),
         }
         for name, handler in (("plain", relay_to(str(engine))), ("http400", answer_with(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")), ("banner", answer_with(b"SSH-2.0-c13\r\n"))):
             s = Server(handler)
@@ -356,7 +368,8 @@ def main() -> int:
         values["closed"] = f"127.0.0.1:{closed.getsockname()[1]}"
         closed.close()
         values["tls_port"] = values["tls"].rsplit(":", 1)[1]
-        values["wrongname_port"] = values["wrongname"].rsplit(":", 1)[1]
+        for name in ("wrongname", "sanless_name", "sanless_other"):
+            values[f"{name}_port"] = values[name].rsplit(":", 1)[1]
 
         bin_dir = work / "bin"
         bin_dir.mkdir()

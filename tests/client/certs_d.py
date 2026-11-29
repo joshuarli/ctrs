@@ -107,6 +107,7 @@ def cases() -> list[Case]:
         Case("certificate without IP names for an IP", ["manifest", "inspect", "127.0.0.1:{tls}/c10/app:1"], ca, "127.0.0.1:{tls}"),
         Case("certificate for another IP", ["manifest", "inspect", "127.0.0.1:{otherip}/c10/app:1"], ca, "127.0.0.1:{otherip}"),
         Case("certificate with no names", ["manifest", "inspect", "localhost:{nonames}/c10/app:1"], ca, "localhost:{nonames}"),
+        Case("certificate naming the host only in its common name", ["manifest", "inspect", "localhost:{legacycn}/c10/app:1"], ca, "localhost:{legacycn}"),
         Case("certificate errors under insecure", ["manifest", "inspect", "--insecure", "localhost:{expired}/c10/app:1"], ca, "localhost:{expired}"),
     ]
 
@@ -195,6 +196,7 @@ def main() -> int:
         "othername": testca.issue(work, ca, "othername", "registry.other.test", "serverAuth", ["registry.other.test", "other.test"]),
         "otherip": testca.issue(work, ca, "otherip", "10.0.0.1", "serverAuth", ["10.0.0.1", "10.0.0.2"]),
         "nonames": testca.issue(work, ca, "nonames", "elsewhere.test", "serverAuth"),
+        "legacycn": testca.issue(work, ca, "legacycn", "localhost", "serverAuth"),
     }
     registry = manifest_auth.Registry()
     servers: list[ThreadingHTTPServer] = []
