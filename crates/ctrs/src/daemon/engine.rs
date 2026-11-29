@@ -569,6 +569,13 @@ pub struct ExtraNetwork {
     pub ipv6_address: String,
     #[serde(default)]
     pub mac_address: String,
+    /// The request's `Aliases` was a list, though an empty one, which
+    /// Docker shows as `[]` rather than null.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aliases_listed: bool,
+    /// The request's `DriverOpts`, kept as Docker keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_opts: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug)]
@@ -970,6 +977,8 @@ pub enum Error {
     Conflict(String),
     BadRequest(String),
     Unauthorized(String),
+    /// Docker's 403: an operation the object's state forbids.
+    Forbidden(String),
     /// Docker's 503: a feature that needs something this engine is not.
     Unavailable(String),
     Io(io::Error),
@@ -2285,6 +2294,9 @@ impl Engine {
                         if let Some(mtu) = n.mtu() {
                             net6_opts.push(format!("{}={mtu}", ctrs_proto::net_opts::MTU));
                         }
+                        if n.isolated() {
+                            net6_opts.push(format!("{}=1", ctrs_proto::net_opts::ISOLATED));
+                        }
                     }
                     Err(e) => {
                         self.lock_networks().release(&n.name, ip);
@@ -2765,7 +2777,20 @@ impl Engine {
     /// the guest (addresses, routes, DNS, the IPv6 NAT rule), if the VM is up.
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
         let n = self.lock_networks().find(key).cloned();
-        self.lock_networks().remove(key)?;
+        let removed = self.lock_networks().remove(key);
+        if let (Err(e), Some(n)) = (&removed, &n)
+            && e.ends_with("has active endpoints")
+        {
+            // Docker names each endpoint, by its container's name and its
+            // own short id, which is the container's here.
+            let mut active: Vec<(String, String)> = self.network_members(&n.name).into_iter().filter(|(_, _, ip, ip6)| ip.is_some() || ip6.is_some()).map(|(id, name, _, _)| (id, name)).collect();
+            active.sort();
+            if !active.is_empty() {
+                let list: Vec<String> = active.iter().map(|(id, name)| format!("name:{name:?} id:{:?}", &id[..id.len().min(12)])).collect();
+                return Err(format!("{e} ({})", list.join(", ")));
+            }
+        }
+        removed?;
         if let Some(n) = &n {
             self.emit_network("destroy", n, None);
         }
@@ -2937,6 +2962,9 @@ impl Engine {
         if let Some(mtu) = net.mtu() {
             opts.push(format!("{}={mtu}", ctrs_proto::net_opts::MTU));
         }
+        if net.isolated() {
+            opts.push(format!("{}=1", ctrs_proto::net_opts::ISOLATED));
+        }
         if let Err(e) = vm.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts) {
             let mut nets = self.lock_networks();
             nets.release(&net.name, ip);
@@ -2954,14 +2982,15 @@ impl Engine {
         Ok(())
     }
 
-    /// `docker network connect`.
-    pub fn connect(&self, network: &str, key: &str, aliases: Vec<String>, ipv4_address: String, ipv6_address: String, mac_address: String) -> Result<(), Error> {
+    /// `docker network connect`, with the endpoint the request asks for
+    /// (its `name` the network's own).
+    pub fn connect(&self, network: &str, key: &str, endpoint: ExtraNetwork) -> Result<(), Error> {
         let id = self.resolve(key)?;
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
-        if let Some(ip) = super::network::parse_ip(&ipv4_address) {
+        if let Some(ip) = super::network::parse_ip(&endpoint.ipv4_address) {
             net.check_static(ip).map_err(Error::BadRequest)?;
         }
-        if let Some(ip) = super::network::parse_ip6(&ipv6_address) {
+        if let Some(ip) = super::network::parse_ip6(&endpoint.ipv6_address) {
             net.check_static6(ip).map_err(Error::BadRequest)?;
         }
         let (n, running) = {
@@ -2976,7 +3005,7 @@ impl Engine {
             if c.spec.network_mode.starts_with("container:") {
                 return Err(Error::BadRequest("container sharing network namespace with another container or host cannot be connected to any other network".into()));
             }
-            c.spec.extra_networks.push(ExtraNetwork { name: net.name.clone(), aliases, ipv4_address, ipv6_address, mac_address });
+            c.spec.extra_networks.push(ExtraNetwork { name: net.name.clone(), ..endpoint });
             (c.spec.extra_networks.len() as u32, c.status == Status::Running)
         };
         self.save();
@@ -3896,7 +3925,7 @@ fn close_monitor(h: &mut HealthRun) {
 
 pub(super) fn error_text(e: &Error) -> String {
     match e {
-        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Unavailable(m) => m.clone(),
+        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) => m.clone(),
         Error::Io(e) => e.to_string(),
     }
 }

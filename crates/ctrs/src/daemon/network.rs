@@ -167,6 +167,12 @@ impl Network {
         self.options["com.docker.network.driver.mtu"].as_str().and_then(|m| m.parse().ok()).filter(|m| *m != 0)
     }
 
+    /// `com.docker.network.bridge.enable_icc=false`: its containers do not
+    /// reach one another.
+    pub fn isolated(&self) -> bool {
+        self.options["com.docker.network.bridge.enable_icc"].as_str().is_some_and(|v| parse_bool("", v) == Ok(false))
+    }
+
     pub fn builtin(&self) -> bool {
         matches!(self.name.as_str(), "bridge" | "host" | "none")
     }
@@ -578,7 +584,8 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> 
                 }
                 true
             }
-            "com.docker.network.bridge.enable_icc" | "com.docker.network.bridge.enable_ip_masquerade" => parse_bool(key, value)?,
+            "com.docker.network.bridge.enable_icc" => parse_bool(key, value).map(|_| true)?,
+            "com.docker.network.bridge.enable_ip_masquerade" => parse_bool(key, value)?,
             "com.docker.network.bridge.inhibit_ipv4" => !parse_bool(key, value)?,
             "com.docker.network.enable_ipv4" => parse_bool(key, value)? == ipv4,
             "com.docker.network.enable_ipv6" => parse_bool(key, value)? == ipv6,
@@ -962,6 +969,8 @@ mod tests {
         assert_eq!(create(kept.clone()).unwrap(), kept);
         let mtu = serde_json::json!({"com.docker.network.driver.mtu": "1400", "com.docker.network.enable_ipv4": "true"});
         assert_eq!(create(mtu.clone()).unwrap(), mtu);
+        let icc = serde_json::json!({"com.docker.network.bridge.enable_icc": "False"});
+        assert_eq!(create(icc.clone()).unwrap(), icc);
         for (key, value, error) in [
             ("com.docker.network.driver.mtu", "abc", "failed to parse com.docker.network.driver.mtu value: abc (strconv.Atoi: parsing \"abc\": invalid syntax)"),
             ("com.docker.network.driver.mtu", "-1", "invalid MTU number: -1"),
@@ -974,7 +983,6 @@ mod tests {
             assert_eq!(create(serde_json::json!({ key: value })).unwrap_err(), error, "{key}={value}");
         }
         for (key, value) in [
-            ("com.docker.network.bridge.enable_icc", "false"),
             ("com.docker.network.bridge.enable_ip_masquerade", "false"),
             ("com.docker.network.bridge.host_binding_ipv4", "127.0.0.1"),
             ("com.docker.network.bridge.name", "br-mine"),
@@ -992,7 +1000,8 @@ mod tests {
         drop(create);
         assert_eq!(n.all()[4].mtu(), Some(1400));
         assert_eq!(n.all()[3].mtu(), None, "MTU 0 is the default");
-        assert_eq!(n.all().len(), 5, "only the three built-in networks and the two accepted ones exist");
+        assert_eq!((n.all()[3].isolated(), n.all()[5].isolated()), (false, true), "ICC off isolates its containers");
+        assert_eq!(n.all().len(), 6, "only the three built-in networks and the three accepted ones exist");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

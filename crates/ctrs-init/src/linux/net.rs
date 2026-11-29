@@ -75,6 +75,8 @@ pub struct Plug {
     /// The network's MTU, when it is not [`CONTAINER_MTU`]; the bridge
     /// takes the smallest of its ports'.
     pub mtu: Option<u32>,
+    /// No traffic with the network's other containers (ICC off).
+    pub isolated: bool,
 }
 
 impl Plug {
@@ -84,6 +86,7 @@ impl Plug {
             internal: k::values(opts, k::INTERNAL).next().is_some(),
             no_ipv4: k::values(opts, k::NO_IPV4).next().is_some(),
             mtu: k::values(opts, k::MTU).next().and_then(|m| m.parse().ok()),
+            isolated: k::values(opts, k::ISOLATED).next().is_some(),
         }
     }
 }
@@ -677,7 +680,7 @@ pub fn attach_container(
 /// MAC is made from it): neither the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug) -> io::Result<()> {
-    let Plug { internal, no_ipv4, mtu } = plug;
+    let Plug { internal, no_ipv4, mtu, isolated } = plug;
     let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
     let bridge_index = bridges.ensure(bridge, (!no_ipv4).then_some(gateway), prefix, v6)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
@@ -685,7 +688,7 @@ pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc:
     // A stopped container's veth may still hold this address and MAC.
     delete_retired(&mut host);
     let ifname = format!("eth{n}");
-    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac)?;
+    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac, isolated)?;
     // By name: a new namespace may have tunl0, gre0 … before it.
     let index = netlink::index_in(&netns, &ifname)?;
     if v6.is_none() {

@@ -119,6 +119,7 @@ pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
         Error::Conflict(m) => http::error(w, 409, &m),
         Error::BadRequest(m) => http::error(w, 400, &m),
         Error::Unauthorized(m) => http::error(w, 401, &m),
+        Error::Forbidden(m) => http::error(w, 403, &m),
         Error::Unavailable(m) => http::error(w, 503, &m),
         Error::Io(e) => http::error(w, 500, &e.to_string()),
     }
@@ -2200,10 +2201,10 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             if network_mode.starts_with("container:") {
                 return Err(Error::BadRequest("container sharing network namespace with another container or host cannot be connected to any other network".into()));
             }
-            let names = strings(&ep["Aliases"]).unwrap_or_default();
             let found = engine.lock_net().find(net).cloned().ok_or_else(|| Error::NotFound(format!("network {net} not found")))?;
             let canonical = found.name.clone();
-            let (ip, ip6, mac) = endpoint_address(ep)?;
+            let requested = endpoint(ep, canonical.clone())?;
+            let (names, ip, ip6, mac) = (requested.aliases.clone(), requested.ipv4_address.clone(), requested.ipv6_address.clone(), requested.mac_address.clone());
             if let Some(a) = super::network::parse_ip(&ip) {
                 found.check_static(a).map_err(Error::BadRequest)?;
             }
@@ -2218,7 +2219,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
                     mac_address = mac;
                 }
             } else if !extra_networks.iter().any(|x: &super::engine::ExtraNetwork| x.name == canonical) {
-                extra_networks.push(super::engine::ExtraNetwork { name: canonical, aliases: names, ipv4_address: ip, ipv6_address: ip6, mac_address: mac });
+                extra_networks.push(requested);
             }
         }
     }
@@ -2505,6 +2506,23 @@ fn container_mode_allowed(body: &Value, target: &str) -> Result<(), Error> {
 
 /// An endpoint's `IPAMConfig.IPv4Address`, `IPv6Address` and `MacAddress`,
 /// checked for form.
+/// The endpoint an `EndpointSettings` asks for on network `name`: its
+/// aliases, fixed addresses and MAC, and its `Aliases` and `DriverOpts`
+/// as given, which Docker shows again as they came.
+pub(super) fn endpoint(ep: &Value, name: String) -> Result<super::engine::ExtraNetwork, Error> {
+    let (ipv4_address, ipv6_address, mac_address) = endpoint_address(ep)?;
+    let driver_opts = match &ep["DriverOpts"] {
+        Value::Null => None,
+        Value::Object(m) => Some(
+            m.iter()
+                .map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())).ok_or_else(|| Error::BadRequest(format!("invalid DriverOpts: the value of {k} must be a string"))))
+                .collect::<Result<_, _>>()?,
+        ),
+        _ => return Err(Error::BadRequest("invalid DriverOpts: must be an object of strings".into())),
+    };
+    Ok(super::engine::ExtraNetwork { name, aliases: strings(&ep["Aliases"]).unwrap_or_default(), ipv4_address, ipv6_address, mac_address, aliases_listed: ep["Aliases"].is_array(), driver_opts })
+}
+
 pub(super) fn endpoint_address(ep: &Value) -> Result<(String, String, String), Error> {
     let ip = ep["IPAMConfig"]["IPv4Address"].as_str().unwrap_or_default().to_owned();
     if !ip.is_empty() && super::network::parse_ip(&ip).is_none() {
@@ -2612,7 +2630,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
     }
     let running = c.status == Status::Running;
     let mut out = serde_json::Map::new();
-    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str| {
+    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, echo: Option<&super::engine::ExtraNetwork>| {
         let net = networks.iter().find(|n| n.name == name || n.id == name);
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
         let ip6 = ip6.filter(|_| running);
@@ -2626,9 +2644,9 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             json!({
                 "IPAMConfig": ipam_config(want4, want6),
                 "Links": null,
-                "Aliases": if aliases.is_empty() { Value::Null } else { json!(aliases) },
+                "Aliases": if aliases.is_empty() && !echo.is_some_and(|x| x.aliases_listed) { Value::Null } else { json!(aliases) },
                 "MacAddress": "",
-                "DriverOpts": null,
+                "DriverOpts": echo.and_then(|x| x.driver_opts.as_ref()).map_or(Value::Null, |o| json!(o)),
                 "NetworkID": net.map(|n| n.id.clone()).unwrap_or_default(),
                 "EndpointID": if running { c.id.as_str() } else { "" },
                 "Gateway": gateway,
@@ -2641,10 +2659,10 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             }),
         );
     };
-    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address);
+    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, None);
     for x in &c.spec.extra_networks {
         let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip);
-        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address);
+        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, Some(x));
     }
     Value::Object(out)
 }
@@ -2949,7 +2967,9 @@ fn state_word(c: &Container) -> &'static str {
 fn net_error(m: String) -> Error {
     if m.contains("not found") {
         Error::NotFound(m)
-    } else if m.contains("active endpoints") || m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
+    } else if m.contains("has active endpoints") {
+        Error::Forbidden(m)
+    } else if m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
         Error::Conflict(m)
     } else {
         Error::BadRequest(m)

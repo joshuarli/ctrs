@@ -456,6 +456,10 @@ pub mod net_opts {
     /// `mtu=1400` (`com.docker.network.driver.mtu`): the MTU of the
     /// container's interface on the network, which its bridge takes on.
     pub const MTU: &str = "mtu";
+    /// `isolated=1` (`com.docker.network.bridge.enable_icc=false`): the
+    /// container's bridge port is isolated, so it reaches no other
+    /// container on the network, only the bridge and what is beyond it.
+    pub const ISOLATED: &str = "isolated";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {

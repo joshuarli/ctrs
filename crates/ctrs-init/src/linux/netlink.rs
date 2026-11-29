@@ -31,6 +31,7 @@ const IFLA_MTU: u16 = 4;
 const IFLA_MASTER: u16 = 10;
 const IFLA_PROTINFO: u16 = 12;
 const IFLA_BRPORT_MODE: u16 = 4;
+const IFLA_BRPORT_ISOLATED: u16 = 33;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_INFO_KIND: u16 = 1;
@@ -234,7 +235,9 @@ fn random_bytes() -> [u8; 6] {
 /// peer is created straight inside `netns` as `peer`. The kernel picks the
 /// peer's interface index: a new namespace is not always only lo (with ipip
 /// or gre loaded it has tunl0, gre0 … too), so it is looked up by name.
-pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std::fs::File, mtu: u32, peer: &str, peer_mac: Option<[u8; 6]>) -> io::Result<()> {
+/// An `isolated` port forwards nothing to the bridge's other isolated ports.
+#[allow(clippy::too_many_arguments)]
+pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std::fs::File, mtu: u32, peer: &str, peer_mac: Option<[u8; 6]>, isolated: bool) -> io::Result<()> {
     let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
     m.raw(&ifinfo(0, libc::IFF_UP as u32, libc::IFF_UP as u32)).attr_str(IFLA_IFNAME, host).attr_u32(IFLA_MASTER, bridge_index as u32);
     m.attr_u32(IFLA_MTU, mtu);
@@ -246,18 +249,25 @@ pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std:
     }
     m.end().end().end();
     nl.request(&mut [m])?;
-    nl.request(&mut [hairpin(index_of(host)?)])
+    nl.request(&mut [bridge_port(index_of(host)?, isolated)])
 }
 
 /// Hairpin mode on bridge port `index`: the bridge may send a frame back out
 /// of the port it came in by. A container's connection to its own published
 /// port at the gateway is DNATed back to it on the same bridge (bridged
-/// DNAT, br_netfilter), so it leaves by the port it arrived on.
-fn hairpin(index: i32) -> Msg {
+/// DNAT, br_netfilter), so it leaves by the port it arrived on. An isolated
+/// port is Docker's `enable_icc=false`: the bridge forwards nothing between
+/// it and another isolated port, as Docker's rule drops what goes from its
+/// bridge to itself.
+fn bridge_port(index: i32, isolated: bool) -> Msg {
     let mut info = ifinfo(index, 0, 0);
     info[0] = libc::AF_BRIDGE as u8;
     let mut m = Msg::new(RTM_SETLINK, NLM_F_ACK);
-    m.raw(&info).nest(IFLA_PROTINFO).attr(IFLA_BRPORT_MODE, &[1]).end();
+    m.raw(&info).nest(IFLA_PROTINFO).attr(IFLA_BRPORT_MODE, &[1]);
+    if isolated {
+        m.attr(IFLA_BRPORT_ISOLATED, &[1]);
+    }
+    m.end();
     m
 }
 
@@ -1276,13 +1286,18 @@ mod tests {
 
     #[test]
     fn a_container_port_sends_frames_back_out_of_itself() {
-        let m = hairpin(7);
+        let m = bridge_port(7, false);
         assert_eq!(u16::from_ne_bytes([m.buf[4], m.buf[5]]), RTM_SETLINK);
         // ifinfomsg: AF_BRIDGE, then the port's index
         assert_eq!(m.buf[16], libc::AF_BRIDGE as u8);
         assert_eq!(i32::from_ne_bytes(m.buf[20..24].try_into().unwrap()), 7);
         let a = attrs(&m.buf[32..]);
-        assert_eq!(get(&attrs(get(&a, IFLA_PROTINFO)), IFLA_BRPORT_MODE), &[1], "hairpin on");
+        let port = attrs(get(&a, IFLA_PROTINFO));
+        assert_eq!(get(&port, IFLA_BRPORT_MODE), &[1], "hairpin on");
+        assert!(port.iter().all(|(k, _)| *k != IFLA_BRPORT_ISOLATED), "not isolated unless ICC is off");
+        let m = bridge_port(7, true);
+        let port = attrs(get(&attrs(&m.buf[32..]), IFLA_PROTINFO));
+        assert_eq!((get(&port, IFLA_BRPORT_MODE), get(&port, IFLA_BRPORT_ISOLATED)), (&[1u8][..], &[1u8][..]), "hairpin on, isolated");
     }
 
     #[test]

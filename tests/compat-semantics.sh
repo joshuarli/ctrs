@@ -1535,6 +1535,55 @@ if want networks; then
   fails network-prune-until-twice "more than one until filter specified" $D network prune -f --filter label=compat.net=none --filter until=1h --filter until=2h
   cleanup
   for n in cs-net-used cs-net-stopped cs-net-free cs-net-other; do $D network rm "$n" >/dev/null 2>&1; done
+
+  section "network endpoints"
+  # With enable_icc=false a network's containers do not reach one another,
+  # by name or address, and still reach the gateway and resolve names.
+  # network connect keeps --driver-opt, and an endpoint shows the Aliases
+  # and DriverOpts its request gave, as given. Removing a network in use
+  # names its endpoints.
+  for n in cs-icc-off cs-icc-on cs-ep cs-ep1; do $D network rm "$n" >/dev/null 2>&1; done
+  $D network create -o com.docker.network.bridge.enable_icc=false cs-icc-off >/dev/null
+  $D network create cs-icc-on >/dev/null
+  eq network-icc-option '{"com.docker.network.bridge.enable_icc":"false"}' $D network inspect -f '{{json .Options}}' cs-icc-off
+  for net in cs-icc-off cs-icc-on; do
+    named "$net-srv"
+    named "$net-cli"
+    $D run -d --name "$net-srv" --network "$net" -w /tmp "$PY" python3 -m http.server 8080 >/dev/null
+    $D run -d --name "$net-cli" --network "$net" "$I" sleep 300 >/dev/null
+    for _ in $(seq 50); do
+      $D exec "$net-srv" wget -q -O /dev/null http://127.0.0.1:8080/ 2>/dev/null && break
+      sleep 0.2
+    done
+  done
+  peers() {
+    peers_ip=$($D inspect -f "{{(index .NetworkSettings.Networks \"$1\").IPAddress}}" "$1-srv")
+    peers_gw=$($D network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$1")
+    $D exec "$1-cli" sh -c "for to in $1-srv $peers_ip; do wget -q -T 2 -O /dev/null http://\$to:8080/ 2>/dev/null && echo reached || echo blocked; done; ping -c 1 -W 2 $peers_gw >/dev/null && echo gateway; nslookup $1-srv >/dev/null 2>&1 && echo names" | tr '\n' ' '
+  }
+  eq network-icc-off-blocks-peers "blocked blocked gateway names " peers cs-icc-off
+  eq network-icc-on-reaches-peers "reached reached gateway names " peers cs-icc-on
+  $D network create cs-ep >/dev/null
+  ep() { $D inspect -f "{{json (index .NetworkSettings.Networks \"cs-ep\").DriverOpts}} {{json (index .NetworkSettings.Networks \"cs-ep\").Aliases}}" "$1"; }
+  named cs-ep-opts
+  named cs-ep-plain
+  named cs-ep-created
+  $D run -d --name cs-ep-opts "$I" sleep 300 >/dev/null
+  $D run -d --name cs-ep-plain "$I" sleep 300 >/dev/null
+  $D run -d --name cs-ep-created --network cs-ep "$I" sleep 300 >/dev/null
+  $D network connect --driver-opt com.example.a=1 --driver-opt com.example.b=2 --alias al1 cs-ep cs-ep-opts
+  $D network connect cs-ep cs-ep-plain
+  eq network-connect-driver-opts '{"com.example.a":"1","com.example.b":"2"} ["al1"]' ep cs-ep-opts
+  eq network-connect-without-options '{} []' ep cs-ep-plain
+  eq network-create-endpoint-null 'null null' ep cs-ep-created
+  $D network create cs-ep1 >/dev/null
+  named cs-ep-one
+  $D run -d --name cs-ep-one --network cs-ep1 "$I" sleep 300 >/dev/null
+  ep_id=$($D inspect -f '{{(index .NetworkSettings.Networks "cs-ep1").EndpointID}}' cs-ep-one | cut -c1-12)
+  fails network-rm-in-use-names-endpoints "Error response from daemon: error while removing network: network cs-ep1 has active endpoints (name:\"cs-ep-one\" id:\"$ep_id\")" $D network rm cs-ep1
+  eq network-rm-in-use-status 403 curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' -X DELETE http://engine/v1.47/networks/cs-ep1
+  cleanup
+  for n in cs-icc-off cs-icc-on cs-ep cs-ep1; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 if want transfer; then
