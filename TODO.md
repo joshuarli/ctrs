@@ -140,8 +140,7 @@ Next: 148
 
 - **Area:** ctrs · api
 - **Where:** crates/ctrs/src/daemon/api.rs inspect rendering
-- **Problem:** ctrs emits alphabetical keys and a different field set; Docker 29 containerd store reports the index digest as image ID (C1 E8, E9).
-- **Observed 2026-11-29:** the C5b trial's kache image inspect showed `"Variant": ""` where Docker omits the key (`crates/ctrs/src/daemon/api.rs:644`).
+- **Problem:** ctrs emits alphabetical keys and a different field set; Docker 29 containerd store reports the index digest as image ID (C1 E8, E9). The C5b trial (2026-11-29) also saw image inspect return `"Variant": ""` where Docker omits the key (`crates/ctrs/src/daemon/api.rs:644`).
 - **Recommendation:** Render inspect through Docker struct field order and set; decide the image ID policy with the root design.
 - **Fix with:** reference-parity
 - **Effort:** M
