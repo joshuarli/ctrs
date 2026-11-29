@@ -923,11 +923,12 @@ impl Client {
     }
 
     /// Every tag of `r`'s repository, in the order the registry lists
-    /// them, for `docker pull --all-tags`. A repository the registry does
-    /// not know is [`Error::NotFound`], in Docker's words.
+    /// them, for `docker pull --all-tags`. A name that is not a tag is left
+    /// out, as moby leaves it. A repository the registry does not know is
+    /// [`Error::NotFound`], in Docker's words.
     pub fn all_tags(&self, r: &Reference) -> Result<Vec<String>, Error> {
         // A registry that never ends its list is refused, not followed.
-        const ALL_TAG_PAGES: usize = 1000;
+        const ALL_TAG_PAGES: usize = 100;
         let name = r.short().rsplit_once(':').map(|(n, _)| n.to_owned()).unwrap_or_else(|| r.short());
         let (tags, more) = self.tag_pages(r, ALL_TAG_PAGES).map_err(|e| match e {
             Error::Status { status: 404, body, .. } => {
@@ -937,15 +938,12 @@ impl Client {
                     None => format!("repository {name} not found"),
                 })
             }
-            Error::Status { status: 401 | 403, ref body, .. } if !body.contains("incorrect username or password") => {
-                Error::NotFound(format!("pull access denied for {name}, repository does not exist or may require 'docker login'"))
-            }
-            e => e,
+            e => not_found(e, r),
         })?;
         if more {
             return Err(Error::Manifest(format!("{name} lists more than {ALL_TAG_PAGES} pages of tags")));
         }
-        Ok(tags)
+        Ok(tags.into_iter().filter(|t| crate::reference::is_tag(t)).collect())
     }
 
     /// Up to `pages` pages of `r`'s tag list, and whether the registry has
@@ -1694,7 +1692,7 @@ mod tests {
 
     #[test]
     fn every_tag_comes_in_the_registrys_order() {
-        let list = br#"{"name":"test/repo","tags":["latest","v1","sha256-abc.sig","1.0"]}"#.to_vec();
+        let list = br#"{"name":"test/repo","tags":["latest","v1","sha256-abc.sig","../x","1.0"]}"#.to_vec();
         let (host, server) = registry_stub(vec![("/v2/test/repo/tags/list?n=1000".to_owned(), "application/json", list)]);
         let client = test_client();
         let tags = client.all_tags(&Reference::parse(&format!("{host}/test/repo")).unwrap());

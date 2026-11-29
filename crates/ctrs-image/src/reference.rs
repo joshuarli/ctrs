@@ -41,8 +41,7 @@ impl Reference {
             // in Docker, but it must still be a valid one.
             let name = match tag_colon(name) {
                 Some(i) => {
-                    let tag = &name[i + 1..];
-                    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
+                    if !is_tag(&name[i + 1..]) {
                         return Err(bad());
                     }
                     &name[..i]
@@ -112,6 +111,13 @@ pub fn is_repository(input: &str) -> bool {
     !input.contains('@') && tag_colon(input).is_none()
 }
 
+/// True if `tag` is a tag as Docker's reference grammar has it: a word
+/// character, then up to 127 word characters, dots and dashes.
+pub fn is_tag(tag: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    tag.len() <= 128 && tag.bytes().next().is_some_and(word) && tag.bytes().all(|b| word(b) || b == b'.' || b == b'-')
+}
+
 /// Where the tag of `name` starts: a colon after the last slash is a tag,
 /// and one before it is a port.
 fn tag_colon(name: &str) -> Option<usize> {
@@ -176,6 +182,12 @@ mod tests {
         let d = format!("sha256:{}", "a".repeat(64));
         for s in ["alpine:3", "localhost:5000/app:v1", &format!("alpine@{d}")] {
             assert!(!is_repository(s), "{s}");
+        }
+        for t in ["latest", "v1.2-rc_3", "_x", &"a".repeat(128)] {
+            assert!(is_tag(t), "{t}");
+        }
+        for t in ["", ".x", "-x", "a/b", "a?b", "a b", "../x", &"a".repeat(129)] {
+            assert!(!is_tag(t), "{t}");
         }
     }
 
