@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # images limits devices init volumes logs import build networks names order
-# sizes.
+# sizes rootfs.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -992,6 +992,30 @@ if want sizes; then
     eq "image-size-$c" "$c yes" sh -c 'printf "%s\n" "$1" | grep "^$2 "' _ "$sizes" "$c"
   done
   eq image-in-use-mark "U" sh -c "$D images '$I' | awk 'NR == 2 { print \$NF }'"
+  cleanup
+fi
+
+if want rootfs; then
+  section "container sizes"
+  # With size=1, SizeRw is what the container's writable layer takes, as
+  # du counts it, and SizeRootFs adds its image's unpacked layers and,
+  # on Docker, a small init layer. Without it, neither field is there.
+  named cs-rw
+  $D run -d --name cs-rw "$I" sleep 300 >/dev/null
+  rw_id=$($D inspect -f '{{.Id}}' cs-rw)
+  listed() { api GET "/containers/json?${2:-}filters=%7B%22id%22%3A%5B%22$rw_id%22%5D%7D" | grep -oE "\"$1\":[0-9]+" | cut -d: -f2; }
+  inspected() { api GET "/containers/$rw_id/json?${2:-}" | grep -oE "\"$1\":[0-9]+" | cut -d: -f2; }
+  rw_before=$(listed SizeRw size=1\&)
+  $D exec cs-rw dd if=/dev/zero of=/grown bs=1024 count=64 2>/dev/null
+  rw=$(listed SizeRw size=1\&)
+  root=$(listed SizeRootFs size=1\&)
+  unpacked=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$I%22%5D%7D" | grep -oE '"Unpacked":[1-9][0-9]*' | cut -d: -f2)
+  eq rootfs-rw-grows-by-a-file "65536" echo "$((rw - ${rw_before:-0}))"
+  eq rootfs-adds-the-image "yes" sh -c '[ "$(($2 - $1 - $3))" -ge 0 ] && [ "$(($2 - $1 - $3))" -lt 65536 ] && echo yes' _ "${rw:-0}" "${root:-0}" "${unpacked:-0}"
+  eq rootfs-inspect-matches-list "$rw $root" sh -c "$D inspect -s -f '{{.SizeRw}} {{.SizeRootFs}}' cs-rw"
+  eq rootfs-api-inspect "$rw|$root" sh -c 'printf "%s\n%s\n" "$1" "$2"' _ "$(inspected SizeRw size=1)" "$(inspected SizeRootFs size=1)"
+  eq rootfs-absent-without-size "|" sh -c 'printf "%s|%s" "$1" "$2"' _ "$(listed SizeRw)" "$(inspected SizeRw)"
+  has ps-size-virtual " (virtual " $D ps -s --filter "id=$rw_id" --format '{{.Size}}'
   cleanup
 fi
 

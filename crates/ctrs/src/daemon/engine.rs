@@ -1718,18 +1718,43 @@ impl Engine {
     pub fn unpacked_sizes(&self) -> HashMap<String, u64> {
         let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
         let current = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).0 == Some(now);
-        if !current {
-            let _ = self.measure_usage(UNPACKED_WAIT);
+        if !current && let Some(vm) = self.awake() {
+            let _ = self.measure_usage(&vm, UNPACKED_WAIT);
         }
         self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
+    /// Each container's SizeRw and SizeRootFs, by id: what its writable
+    /// layer takes on disk, and that with its image's unpacked layers, as
+    /// the guest's `du` counts them. A container whose writable layer is not
+    /// there yet has 0. Wakes the VM; None if it does not answer in time.
+    pub fn container_sizes(&self) -> Option<HashMap<String, (u64, u64)>> {
+        let vm = self.vm().ok()?;
+        let lines = self.measure_usage(&vm, Duration::from_secs(120))?;
+        let rw: HashMap<&str, u64> = lines
+            .iter()
+            .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                ["c", id, bytes] => Some((id, bytes.parse().ok()?)),
+                _ => None,
+            })
+            .collect();
+        let unpacked = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+        Some(
+            self.each(|c| {
+                let rw = rw.get(c.id.as_str()).copied().unwrap_or(0);
+                Some((c.id.clone(), (rw, rw + c.layers.iter().filter_map(|l| unpacked.get(l)).sum::<u64>())))
+            })
+            .into_iter()
+            .collect(),
+        )
+    }
+
     /// What the guest's layers, containers and volumes take on disk, as the
-    /// `KIND NAME BYTES` lines of `Msg::Usage`, measured now; None while the
-    /// VM sleeps or if it does not answer within `wait`.
-    pub fn measure_usage(&self, wait: Duration) -> Option<Vec<String>> {
+    /// `KIND NAME BYTES` lines of `Msg::Usage`, measured now; None if the
+    /// guest does not answer within `wait`.
+    fn measure_usage(&self, vm: &VmLink, wait: Duration) -> Option<Vec<String>> {
         let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
-        let lines = self.awake()?.usage(wait)?;
+        let lines = vm.usage(wait)?;
         let sizes = lines
             .iter()
             .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {

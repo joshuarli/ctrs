@@ -250,7 +250,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
     if let Some(rest) = p.strip_prefix("/containers/") {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
-            ("GET", "json") => return reply(w, container_inspect(engine, id), 200),
+            ("GET", "json") => return reply(w, container_inspect(req, engine, id), 200),
             ("POST", "start") => {
                 use super::builder::BuilderBoot;
                 match super::builder::before_start(engine, id) {
@@ -2507,13 +2507,19 @@ fn ipam_config(want4: &str, want6: &str) -> Value {
 }
 
 /// `GET /containers/{id}/json`: [`inspect`] plus what needs the engine's
-/// networks and healthcheck state.
-fn container_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
+/// networks and healthcheck state, and with `size` the guest's measure of
+/// its writable layer and root filesystem.
+fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
     let id = engine.resolve(key)?;
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let health = engine.health(&id);
+    let size = if req.flag("size") { engine.container_sizes().and_then(|s| s.get(&id).copied()) } else { None };
     engine.with(&id, |c| {
         let mut v = inspect(c, &networks);
+        if let Some((rw, root)) = size {
+            v["SizeRw"] = rw.into();
+            v["SizeRootFs"] = root.into();
+        }
         v["NetworkSettings"]["Networks"] = endpoints(c, &networks);
         // The old top-level fields describe the default bridge only.
         if c.spec.network_mode == "bridge" {
@@ -2552,6 +2558,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // A status filter lists stopped containers without --all, as Docker does.
     let all = req.flag("all") || limit.is_some() || f.values("status").is_some() || f.values("exited").is_some();
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
+    let sizes = if req.flag("size") { engine.container_sizes() } else { None };
     let mut rows = engine.each(|c| {
         if !all && c.status != Status::Running {
             return None;
@@ -2596,6 +2603,18 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }),
         ))
     });
+    // Docker leaves out a size of 0.
+    if let Some(sizes) = &sizes {
+        for (_, row) in &mut rows {
+            if let Some(&(rw, root)) = row["Id"].as_str().and_then(|id| sizes.get(id)) {
+                for (key, bytes) in [("SizeRw", rw), ("SizeRootFs", root)] {
+                    if bytes > 0 {
+                        row[key] = bytes.into();
+                    }
+                }
+            }
+        }
+    }
     // Newest first by the full creation time, as Docker sorts.
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     if let Some(n) = limit {
