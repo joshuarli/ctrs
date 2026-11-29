@@ -1958,6 +1958,7 @@ if want info; then
   ping_headers() { curl -sS --unix-socket "$SOCK" -D - -o /dev/null "http://engine$1" | tr -d '\r' | grep -i -e '^swarm:' -e '^cache-control:' -e '^pragma:' | sort -f; }
   eq ping-swarm-inactive "Cache-Control: no-cache, no-store, must-revalidate|Pragma: no-cache|Swarm: inactive" ping_headers /_ping
   eq ping-versioned-swarm-inactive "Cache-Control: no-cache, no-store, must-revalidate|Pragma: no-cache|Swarm: inactive" ping_headers /v1.47/_ping
+  eq info-swarm-inactive '{"NodeID":"","NodeAddr":"","LocalNodeState":"inactive","ControlAvailable":false,"Error":"","RemoteManagers":null}' $D info --format '{{json .Swarm}}'
 fi
 
 if want networks; then

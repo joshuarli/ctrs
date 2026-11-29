@@ -511,6 +511,7 @@ fn info(engine: &Engine) -> Value {
             "Authorization": null,
             "Log": super::logfile::drivers().collect::<Vec<_>>(),
         },
+        "Swarm": {"NodeID": "", "NodeAddr": "", "LocalNodeState": "inactive", "ControlAvailable": false, "Error": "", "RemoteManagers": null},
         // Not in Docker's /info (the ping's Builder-Version header is), but
         // tools print it: the classic builder API, served by builder.rs.
         "BuilderVersion": "1",
