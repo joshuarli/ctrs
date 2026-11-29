@@ -298,7 +298,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
         Ok(w.finish()?)
     })();
     if pause {
-        let _ = engine.pause(&id, false);
+        let _ = engine.resume(&id);
     }
     // An uncompressed layer: its digest is its diff id.
     let (digest, size) = layer?;

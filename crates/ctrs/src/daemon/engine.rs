@@ -1193,6 +1193,33 @@ impl From<io::Error> for Error {
     }
 }
 
+impl Error {
+    /// The same error with `context: ` before its message and its status
+    /// kept, as Go's `errors.Wrapf` keeps a moby error's kind.
+    pub fn wrapped(self, context: &str) -> Error {
+        let wrap = |m: String| format!("{context}: {m}");
+        match self {
+            Error::NotFound(m) => Error::NotFound(wrap(m)),
+            Error::Conflict(m) => Error::Conflict(wrap(m)),
+            Error::BadRequest(m) => Error::BadRequest(wrap(m)),
+            Error::Unauthorized(m) => Error::Unauthorized(wrap(m)),
+            Error::Forbidden(m) => Error::Forbidden(wrap(m)),
+            Error::Unavailable(m) => Error::Unavailable(wrap(m)),
+            Error::Io(e) => Error::Io(io::Error::new(e.kind(), wrap(e.to_string()))),
+        }
+    }
+}
+
+/// moby's error for a name another container holds.
+fn name_conflict(name: &str, holder: &str) -> Error {
+    Error::Conflict(format!("Conflict. The container name \"/{name}\" is already in use by container \"{holder}\". You have to remove (or rename) that container to be able to reuse that name."))
+}
+
+/// moby's `errNotRunning`, naming the container by its full ID.
+fn not_running(id: &str) -> Error {
+    Error::Conflict(format!("container {id} is not running"))
+}
+
 fn ns(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
@@ -2333,10 +2360,8 @@ impl Engine {
                 if !valid_container_name(&n) {
                     return Err(Error::BadRequest(format!("Invalid container name ({n}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
                 }
-                if st.containers.values().any(|c| c.name == n) {
-                    return Err(Error::Conflict(format!(
-                        "Conflict. The container name \"/{n}\" is already in use. You have to remove (or rename) that container to be able to reuse that name."
-                    )));
+                if let Some(holder) = st.containers.values().find(|c| c.name == n) {
+                    return Err(name_conflict(&n, &holder.id));
                 }
                 n
             }
@@ -3331,7 +3356,8 @@ impl Engine {
                 return Err(Error::BadRequest(format!("ctrs cannot disconnect a container from its first network ({})", net.name)));
             }
             let Some(pos) = c.spec.extra_networks.iter().position(|x| x.name == net.name) else {
-                return Err(Error::NotFound(format!("container {} is not connected to network {}", &id[..12], net.name)));
+                let the = if c.status == Status::Running { "" } else { "the " };
+                return Err(Error::Io(io::Error::other(format!("container {id} is not connected to {the}network {}", net.name))));
             };
             c.spec.extra_networks.remove(pos);
             let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
@@ -3362,13 +3388,30 @@ impl Engine {
             if paused && c.status == Status::Restarting {
                 return Err(restarting(&id));
             }
-            if c.status != Status::Running {
-                return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
+            if paused && c.status != Status::Running {
+                return Err(not_running(&id));
             }
-            if c.paused == paused {
-                return Err(Error::Conflict(format!("Container {} is {}paused", &id[..12], if paused { "already " } else { "not " })));
+            if paused && c.paused {
+                return Err(Error::Conflict(format!("container {id} is already paused")));
+            }
+            if !paused && !c.paused {
+                return Err(Error::Io(io::Error::other(format!("Container {id} is not paused"))));
             }
         }
+        self.set_frozen(&id, paused)
+    }
+
+    /// Thaws a container the engine paused itself, an idle builder or one
+    /// being committed; one that is no longer paused stays as it is.
+    pub fn resume(&self, id: &str) -> Result<(), Error> {
+        if !self.is_paused(id) {
+            return Ok(());
+        }
+        self.set_frozen(id, false)
+    }
+
+    fn set_frozen(&self, id: &str, paused: bool) -> Result<(), Error> {
+        let id = id.to_owned();
         self.vm()?.freeze(&id, paused)?;
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.paused = paused;
@@ -3427,7 +3470,7 @@ impl Engine {
             return Err(restarting(&id));
         }
         if !self.is_running(&id) {
-            return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
+            return Err(not_running(&id));
         }
         Ok(self.vm()?.top(&id)?)
     }
@@ -3513,21 +3556,26 @@ impl Engine {
         Ok(running)
     }
 
+    /// `docker rename`, checked in moby's order: both names given, the
+    /// container, a new name, then the name's form and its holder.
     pub fn rename(&self, key: &str, new: &str) -> Result<(), Error> {
-        let new = new.trim_start_matches('/');
-        if !valid_container_name(new) {
-            return Err(Error::BadRequest(format!("Invalid container name ({new}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
+        if key.is_empty() || new.is_empty() {
+            return Err(Error::BadRequest("Neither old nor new names may be empty".into()));
         }
+        let new = new.strip_prefix('/').unwrap_or(new);
         let (id, old) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
-            if st.containers.values().any(|c| c.name == new && c.id != id) {
-                return Err(Error::Conflict(format!("Conflict. The container name \"/{new}\" is already in use by another container.")));
+            if st.containers.get(&id).is_some_and(|c| c.name == new) {
+                return Err(Error::BadRequest("Renaming a container with the same name as its current name".into()));
+            }
+            if !valid_container_name(new) {
+                return Err(Error::BadRequest(format!("Invalid container name (/{new}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")).wrapped("Error when allocating new name"));
+            }
+            if let Some(holder) = st.containers.values().find(|c| c.name == new && c.id != id) {
+                return Err(name_conflict(new, &holder.id).wrapped("Error when allocating new name"));
             }
             let c = st.containers.get_mut(&id).expect("resolved");
-            if c.name == new {
-                return Err(Error::Conflict("Renaming a container with the same name as its current name".to_string()));
-            }
             let old = std::mem::replace(&mut c.name, new.to_owned());
             (id, old)
         };
@@ -3542,7 +3590,7 @@ impl Engine {
     pub fn pause_idle_builder(&self, id: &str) -> Result<(), Error> {
         self.pause(id, true)?;
         if self.running_execs(id) > 0 {
-            self.pause(id, false)?;
+            self.resume(id)?;
             return Err(Error::Conflict("an exec started in it".into()));
         }
         Ok(())
@@ -3613,7 +3661,7 @@ impl Engine {
             return Ok(());
         }
         if !self.is_running(&id) {
-            return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
+            return Err(not_running(&id));
         }
         if calls_off {
             self.mark_stopped(&id);
@@ -3636,23 +3684,22 @@ impl Engine {
         Ok(())
     }
 
+    /// `docker rm`; a refusal names the container as the client did.
     pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let name = self.lock().containers.get(&id).filter(|c| c.status == Status::Restarting).map(|c| c.name.clone());
-        if let Some(name) = name {
+        let (restarting, paused) = self.lock().containers.get(&id).map(|c| (c.status == Status::Restarting, c.paused)).unwrap_or_default();
+        if restarting {
             if !force {
-                return Err(Error::Conflict(format!(
-                    "cannot remove container \"{name}\": container is restarting: stop the container before removing or force remove"
-                )));
+                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is restarting: stop the container before removing or force remove")));
             }
             self.mark_stopped(&id);
         }
         if self.is_running(&id) {
+            if !force && paused {
+                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is paused and must be unpaused first")));
+            }
             if !force {
-                return Err(Error::Conflict(format!(
-                    "cannot remove container \"{}\": container is running: stop the container before removing or force remove",
-                    &id[..12]
-                )));
+                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
             }
             self.mark_stopped(&id);
             self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
@@ -3713,9 +3760,9 @@ impl Engine {
         Ok(v)
     }
 
-    /// Containers using a volume, by name.
+    /// Containers using a volume, by ID.
     pub fn volume_users(&self, name: &str) -> Vec<String> {
-        self.each(|c| (c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|v| v == name)).then(|| c.name.clone()))
+        self.each(|c| (c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|v| v == name)).then(|| c.id.clone()))
     }
 
     pub fn volume_list(&self) -> Vec<super::volumes::Volume> {
@@ -3769,21 +3816,18 @@ impl Engine {
             return Err(restarting(&container_id));
         }
         if st.containers.get(&container_id).is_none_or(|c| c.status != Status::Running) {
-            return Err(Error::Conflict(format!("container {} is not running", &container_id[..12])));
+            return Err(not_running(&container_id));
         }
         // A paused BuildKit container is only idle: the exec resumes it. If the
         // idle pause comes back before the exec starts, exec_start resumes it.
         let builder = st.containers.get(&container_id).is_some_and(|c| c.paused && is_builder(c));
         if builder {
             drop(st);
-            match self.pause(&container_id, false) {
-                Ok(()) | Err(Error::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
+            self.resume(&container_id)?;
             st = self.lock();
         }
         if !builder && st.containers.get(&container_id).is_some_and(|c| c.paused) {
-            return Err(Error::Conflict(format!("Container {} is paused, unpause the container before exec", &container_id[..12])));
+            return Err(Error::Conflict(format!("Container {container_id} is paused, unpause the container before exec")));
         }
         if config.argv.is_empty() {
             return Err(Error::BadRequest("no exec command specified".into()));
@@ -3828,8 +3872,7 @@ impl Engine {
         // would hang. Marked running first, so pause_idle_builder sees it if
         // it pauses after this look.
         if self.lock().containers.get(&container_id).is_some_and(|c| c.paused && is_builder(c))
-            && let Err(e) = self.pause(&container_id, false)
-            && !matches!(e, Error::Conflict(_))
+            && let Err(e) = self.resume(&container_id)
         {
             crate::diag::warn!("BuildKit container not resumed for an exec", error = format!("{e:?}"));
         }

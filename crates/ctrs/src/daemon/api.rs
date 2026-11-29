@@ -314,7 +314,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 }
             }
             ("POST", "kill") => {
-                let r = parse_signal(req.query("signal").filter(|s| !s.is_empty()).unwrap_or("KILL")).map_err(Error::BadRequest).and_then(|sig| engine.kill(id, sig));
+                let r = parse_signal(req.query("signal").filter(|s| !s.is_empty()).unwrap_or("KILL")).map_err(Error::BadRequest).and_then(|sig| engine.kill(id, sig)).map_err(|e| e.wrapped(&format!("cannot kill container: {id}")));
                 return reply(w, r.map(|()| Value::Null), 204);
             }
             ("POST", "wait") => return wait(req, engine, id, w),
@@ -3560,6 +3560,15 @@ pub(super) fn send_chunks(archive: &mut dyn io::Read, to_guest: &mut impl io::Wr
 }
 
 /// The guest says why a copy failed; Docker's status codes follow from it.
+/// A `docker cp` failure as moby words it: a path that is not there names
+/// the container as the client did.
+fn archive_error(m: &str, path: &str, key: &str) -> Error {
+    if m.starts_with("notfound: ") {
+        return Error::NotFound(format!("Could not find the file {path} in container {key}"));
+    }
+    copy_error(m)
+}
+
 pub(super) fn copy_error(m: &str) -> Error {
     if let Some(m) = m.strip_prefix("notfound: ") {
         Error::NotFound(m.to_owned())
@@ -3619,11 +3628,11 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
             // HEAD answers carry no body, so the reason goes nowhere; the CLI
             // reports "no such file" from the status alone.
             if req.method == "HEAD" {
-                let status = match copy_error(m) { Error::NotFound(_) => 404, _ => 400 };
+                let status = match archive_error(m, path, id) { Error::NotFound(_) => 404, _ => 400 };
                 http::head_only(w, status, "")?;
                 return Ok(Next::KeepAlive);
             }
-            return reply(w, Err(copy_error(m)), 200);
+            return reply(w, Err(archive_error(m, path, id)), 200);
         }
         other => return reply(w, Err(Error::Io(io::Error::other(format!("unexpected copy reply: {other:?}")))), 200),
     };
@@ -3723,7 +3732,7 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
     let result = match guest_frame(&mut from_guest) {
         Ok(frame) => match ctrs_proto::decode(&frame) {
             Ok(ctrs_proto::Msg::CopyDone) => Ok(()),
-            Ok(ctrs_proto::Msg::Error(m)) => Err(copy_error(m)),
+            Ok(ctrs_proto::Msg::Error(m)) => Err(archive_error(m, path, id)),
             Ok(other) => Err(Error::Io(io::Error::other(format!("unexpected copy reply: {other:?}")))),
             Err(e) => Err(Error::Io(io::Error::other(format!("bad copy reply: {e:?}")))),
         },

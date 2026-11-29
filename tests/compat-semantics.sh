@@ -1537,6 +1537,44 @@ if want names; then
   eq names-list-filter-each-name "\"RepoDigests\":[\"cs-names/a@$digest\"]|\"RepoTags\":[\"cs-names/a:1\"]" rows cs-names/a
   eq names-info-counts-images "$images_before" $D info --format '{{.Images}}'
   for n in $names; do $D rmi "$n" >/dev/null 2>&1; done
+
+  section "errors name what the client named"
+  # moby names a container in an error as the request did, or by its full
+  # ID where its own check names it; kill's errors all say which kill.
+  for n in cs-err-a cs-err-b cs-err-r cs-err-u; do named "$n"; done
+  $D volume rm -f cs-err-v >/dev/null 2>&1
+  $D network rm cs-err-n >/dev/null 2>&1
+  $D volume create cs-err-v >/dev/null
+  $D network create cs-err-n >/dev/null
+  err_a=$($D create --name cs-err-a "$I")
+  err_b=$($D create --name cs-err-b "$I")
+  err_r=$($D run -d --name cs-err-r "$I" sleep 300)
+  err_u=$($D create --name cs-err-u -v cs-err-v:/v "$I")
+  conflict() { printf 'Conflict. The container name \\"/%s\\" is already in use by container \\"%s\\". You have to remove (or rename) that container to be able to reuse that name.' "$1" "$2"; }
+  eq error-name-conflict "409 {\"message\":\"$(conflict cs-err-a "$err_a")\"}" said POST /containers/create?name=cs-err-a "{\"Image\":\"$I\"}"
+  eq error-kill-not-running "409 {\"message\":\"cannot kill container: cs-err-a: container $err_a is not running\"}" said POST /containers/cs-err-a/kill
+  eq error-kill-missing '404 {"message":"cannot kill container: cs-err-zz: No such container: cs-err-zz"}' said POST /containers/cs-err-zz/kill
+  eq error-kill-bad-signal '400 {"message":"cannot kill container: cs-err-r: invalid signal: NOPE"}' said POST "/containers/cs-err-r/kill?signal=NOPE"
+  eq error-rm-running '409 {"message":"cannot remove container \"cs-err-r\": container is running: stop the container before removing or force remove"}' said DELETE /containers/cs-err-r
+  eq error-rm-running-by-id "409 {\"message\":\"cannot remove container \\\"$err_r\\\": container is running: stop the container before removing or force remove\"}" said DELETE "/containers/$err_r"
+  $D pause cs-err-r >/dev/null
+  eq error-rm-paused '409 {"message":"cannot remove container \"cs-err-r\": container is paused and must be unpaused first"}' said DELETE /containers/cs-err-r
+  eq error-pause-paused "409 {\"message\":\"container $err_r is already paused\"}" said POST /containers/cs-err-r/pause
+  $D unpause cs-err-r >/dev/null
+  eq error-unpause-not-paused "500 {\"message\":\"Container $err_a is not paused\"}" said POST /containers/cs-err-a/unpause
+  eq error-top-not-running "409 {\"message\":\"container $err_a is not running\"}" said GET /containers/cs-err-a/top
+  eq error-exec-not-running "409 {\"message\":\"container $err_a is not running\"}" said POST /containers/cs-err-a/exec '{"Cmd":["true"]}'
+  eq error-rename-taken "409 {\"message\":\"Error when allocating new name: $(conflict cs-err-b "$err_b")\"}" said POST "/containers/cs-err-a/rename?name=cs-err-b"
+  eq error-rename-same '400 {"message":"Renaming a container with the same name as its current name"}' said POST "/containers/cs-err-a/rename?name=cs-err-a"
+  eq error-rename-empty '400 {"message":"Neither old nor new names may be empty"}' said POST "/containers/cs-err-a/rename?name="
+  eq error-rename-invalid '400 {"message":"Error when allocating new name: Invalid container name (/bad!), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"}' said POST "/containers/cs-err-a/rename?name=bad%21"
+  eq error-cp-missing-path '404 {"message":"Could not find the file /nope in container cs-err-r"}' said GET "/containers/cs-err-r/archive?path=/nope"
+  eq error-volume-in-use "409 {\"message\":\"remove cs-err-v: volume is in use - [$err_u]\"}" said DELETE /volumes/cs-err-v
+  eq error-disconnect-running "500 {\"message\":\"container $err_r is not connected to network cs-err-n\"}" said POST /networks/cs-err-n/disconnect '{"Container":"cs-err-r"}'
+  eq error-disconnect-created "500 {\"message\":\"container $err_a is not connected to the network cs-err-n\"}" said POST /networks/cs-err-n/disconnect '{"Container":"cs-err-a"}'
+  cleanup
+  $D volume rm -f cs-err-v >/dev/null 2>&1
+  $D network rm cs-err-n >/dev/null 2>&1
 fi
 
 if want order; then

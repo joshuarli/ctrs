@@ -884,8 +884,8 @@ fn start_or_resume(engine: &Engine, id: &str, say: &mut dyn FnMut(&str), proof: 
         write_config(engine, id)?;
         say("Starting ctrs's builder (BuildKit)");
         engine.start(id)?;
-    } else if engine.is_paused(id) {
-        engine.pause(id, false)?;
+    } else {
+        engine.resume(id)?;
     }
     let id = id.to_owned();
     LAST_USE.store(now_secs(), Ordering::Relaxed);
