@@ -40,7 +40,10 @@ writes, or stdout) by member name, type, mode, owner, size and content
 hash, without times. `{tmp}` in arguments is the cell's scratch
 directory, `{fixtures}` tests/client/fixtures, `{registry}` the throwaway
 registry. `ids` cases also normalize object IDs within one engine, for
-IDs a cell makes afresh (an import's image, an anonymous volume).
+IDs a cell makes afresh (an import's image, an anonymous volume);
+`sizes` cases read byte sizes as <size> between the clients on one
+engine, for an imported image whose size varies with the creation time
+its config records; across engines sizes stay compared.
 Every cell's PATH is the stub helper directory and the system
 directories only; helpers named docker-credential-* resolve only from the
 stubs, and a real helper on that PATH stops the run, so no case can reach
@@ -99,6 +102,9 @@ class Case:
     ids: bool = False
     registry: bool = False
     plugin: bool = False
+    # Sizes that vary between cells (an imported image's config holds its
+    # creation time), read as <size>.
+    sizes: bool = False
     group: str = "c1"
 
 
@@ -310,10 +316,10 @@ def c4_cases() -> list[Case]:
     add("commit bad change", "commit", "-c", "BOGUS x", "c4-com", setup=commit_setup, cleanup=[rm("c4-com")])
 
     # image prune
-    add("image prune label", "image", "prune", "-f", "--filter", "label=c4.prune=yes", ids=True, setup=[import_labelled], probes=[["images", "-a", "-q", "--filter", "label=c4.prune=yes"]], cleanup=[prune_images])
+    add("image prune label", "image", "prune", "-f", "--filter", "label=c4.prune=yes", ids=True, setup=[import_labelled], probes=[["images", "-a", "-q", "--filter", "label=c4.prune=yes"]], cleanup=[prune_images], sizes=True)
     add("image prune declined", "image", "prune", stdin="n\n")
     add("image prune all declined", "image", "prune", "-a", stdin="N\n")
-    add("image prune confirmed", "image", "prune", "--filter", "label=c4.prune=yes", stdin="y\n", ids=True, setup=[import_labelled], cleanup=[prune_images])
+    add("image prune confirmed", "image", "prune", "--filter", "label=c4.prune=yes", stdin="y\n", ids=True, setup=[import_labelled], cleanup=[prune_images], sizes=True)
     add("image prune no input", "image", "prune")
     add("image prune bad filter", "image", "prune", "-f", "--filter", "nofilter")
 
@@ -416,7 +422,7 @@ def c4_cases() -> list[Case]:
     add("system prune label", "system", "prune", "-f", "--filter", "label=c4.prune=yes", ids=True,
         setup=[["-", "@sh", "curl -s -o /dev/null --unix-socket ${DOCKER_HOST#unix://} -X POST 'http://x/build/prune?all=1'"], rm("c4-prune"), ["-", "network", "rm", "c4net-p"], ["create", "--name", "c4-prune", "--label", "c4.prune=yes", "{image}"], prune_net, import_labelled],
         probes=[["ps", "-a", "-q", "-f", "label=c4.prune=yes"], ["network", "ls", "-q", "-f", "label=c4.prune=yes"], ["images", "-a", "-q", "-f", "label=c4.prune=yes"]],
-        cleanup=[rm("c4-prune"), ["-", "network", "rm", "c4net-p"], prune_images])
+        cleanup=[rm("c4-prune"), ["-", "network", "rm", "c4net-p"], prune_images], sizes=True)
 
     # events
     ev_once = [rm("c4-ev"), ["create", "--name", "c4-ev", "--label", "c4.ev=1", "{image}", "true"], ["rm", "c4-ev"]]
@@ -505,6 +511,7 @@ DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|min
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
 TEMP_MOUNT = re.compile(r"containerd-mount\d+")
+SIZE = re.compile(r"\b\d+(\.\d+)?[kMGT]?B\b")
 JSON_TIME = re.compile(r'"(time|timeNano)":\d+')
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?( [A-Z]{2,5})?")
 
@@ -619,6 +626,8 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
             out = tar_listing(r.raw)
         ids = across_engines or case.ids
         out, err = normalize(out, ids), normalize(err, ids)
+        if case.sizes and not across_engines:
+            out, err = SIZE.sub("<size>", out), SIZE.sub("<size>", err)
         if case.unordered:
             out = "\n".join(sorted(out.split("\n")))
         return r.code, out, err + normalize(program_name(r.extra), ids)
