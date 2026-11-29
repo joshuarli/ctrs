@@ -20,26 +20,43 @@ use super::gotypes::TYPES;
 use super::value::Missing;
 use super::value::Value;
 
+/// The hook functions of a plugin hook's template, by name.
+pub type HookFunctions<'a> = dyn Fn(&str, &[Value]) -> Result<Value, String> + 'a;
+
 /// Which function set an execution uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Funcs {
+#[derive(Clone, Copy)]
+pub enum Funcs<'a> {
     /// Docker's `basicFunctions`.
     Docker,
     /// Docker's `HeaderFunctions`: the table header pass, where most
     /// functions return their first argument.
     Header,
+    /// A plugin hook's template: `text/template`'s own functions and the
+    /// hook functions (`command`, `flagValue`, `argValue`, `flag`, `arg`),
+    /// which this closure answers.
+    Hooks(&'a HookFunctions<'a>),
+}
+
+impl std::fmt::Debug for Funcs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Funcs::Docker => "Docker",
+            Funcs::Header => "Header",
+            Funcs::Hooks(_) => "Hooks",
+        })
+    }
 }
 
 /// Execution options.
 #[derive(Clone, Copy, Debug)]
-pub struct Options {
+pub struct Options<'a> {
     /// `missingkey=error`: a missing map key fails instead of printing
     /// `<no value>`.
     pub missing_key_error: bool,
-    pub funcs: Funcs,
+    pub funcs: Funcs<'a>,
 }
 
-impl Default for Options {
+impl Default for Options<'_> {
     fn default() -> Self {
         Options { missing_key_error: false, funcs: Funcs::Docker }
     }
@@ -62,6 +79,13 @@ pub struct ExecError {
 const FUNCTIONS: &[&str] = &[
     "and", "or", "not", "len", "index", "slice", "print", "printf", "println", "eq", "ne", "lt", "le", "gt", "ge", "html", "js", "urlquery", "call",
     "json", "split", "join", "title", "lower", "upper", "pad", "truncate",
+];
+
+/// The functions a plugin hook's template has: `text/template`'s own and
+/// `cli-plugins/hooks`' `ParseTemplate` adds.
+const HOOK_FUNCTIONS: &[&str] = &[
+    "and", "or", "not", "len", "index", "slice", "print", "printf", "println", "eq", "ne", "lt", "le", "gt", "ge", "html", "js", "urlquery", "call",
+    "command", "flagValue", "argValue", "flag", "arg",
 ];
 
 #[derive(Clone, Debug)]
@@ -425,6 +449,7 @@ struct ParseState<'a> {
     items: Vec<Item>,
     at: usize,
     range_depth: usize,
+    functions: &'static [&'static str],
 }
 
 enum Stop {
@@ -707,7 +732,7 @@ impl ParseState<'_> {
             Tok::Dot => ArgKind::Dot,
             Tok::Var(v) => ArgKind::Var(v, chained(self)),
             Tok::Ident(name) => {
-                if !FUNCTIONS.contains(&name.as_str()) {
+                if !self.functions.contains(&name.as_str()) {
                     return Err(self.error(item.pos, &format!("function {name:?} not defined")));
                 }
                 if name == "call" {
@@ -811,8 +836,18 @@ fn parse_number(text: &str) -> Option<Value> {
 impl Template {
     /// Parses `text`; errors read `template: NAME:LINE: MESSAGE`.
     pub fn parse(name: &str, text: &str) -> Result<Template, String> {
+        Template::parse_functions(name, text, FUNCTIONS)
+    }
+
+    /// Parses a plugin hook's template, with the hook functions in place
+    /// of Docker's.
+    pub fn parse_hook(text: &str) -> Result<Template, String> {
+        Template::parse_functions("", text, HOOK_FUNCTIONS)
+    }
+
+    fn parse_functions(name: &str, text: &str, functions: &'static [&'static str]) -> Result<Template, String> {
         let items = lex(text).map_err(|(pos, message)| format!("template: {name}:{}: {message}", 1 + text[..pos.min(text.len())].matches('\n').count()))?;
-        let mut state = ParseState { name, text, items, at: 0, range_depth: 0 };
+        let mut state = ParseState { name, text, items, at: 0, range_depth: 0, functions };
         let (root, _) = state.list(true)?;
         Ok(Template { name: name.to_owned(), text: text.to_owned(), root })
     }
@@ -1003,6 +1038,11 @@ fn signature(name: &str, funcs: Funcs) -> (&'static [Param], Option<Param>) {
         ("pad", _) => (&[Str, Int, Int], None),
         ("index" | "slice" | "eq" | "and" | "or", _) => (&[Any], Some(Any)),
         ("printf", _) => (&[Str], Some(Any)),
+        ("command", Funcs::Hooks(_)) => (&[], None),
+        ("flagValue", Funcs::Hooks(_)) => (&[Str], None),
+        ("argValue", Funcs::Hooks(_)) => (&[Int], None),
+        ("flag", Funcs::Hooks(_)) => (&[Any, Str], None),
+        ("arg", Funcs::Hooks(_)) => (&[Any, Int], None),
         ("ne" | "lt" | "le" | "gt" | "ge", _) => (&[Any, Any], None),
         _ => (&[], Some(Any)),
     }
@@ -1032,7 +1072,7 @@ fn good_results(name: &str, results: &[&str]) -> Result<(), String> {
 
 struct Exec<'t> {
     tmpl: &'t Template,
-    options: Options,
+    options: Options<'t>,
     out: String,
     vars: Vec<(String, Held)>,
     /// The object type and field [`Template::reads_field`] watches for.
@@ -1606,7 +1646,12 @@ fn int_arg(v: &Value) -> Result<i64, String> {
 
 /// A builtin or Docker function on `values`, whose Go types are `types`.
 fn call(name: &str, values: &[Value], types: &[String], funcs: Funcs) -> Result<Value, String> {
-    if funcs == Funcs::Header && matches!(name, "json" | "split" | "join" | "title" | "lower" | "upper" | "truncate") {
+    if let Funcs::Hooks(hook) = funcs
+        && matches!(name, "command" | "flagValue" | "argValue" | "flag" | "arg")
+    {
+        return hook(name, values);
+    }
+    if matches!(funcs, Funcs::Header) && matches!(name, "json" | "split" | "join" | "title" | "lower" | "upper" | "truncate") {
         let n = match name {
             "json" | "title" | "lower" | "upper" => 1,
             _ => 2,

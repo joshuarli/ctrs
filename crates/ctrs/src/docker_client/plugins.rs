@@ -31,7 +31,7 @@ pub const NAME_PREFIX: &str = "docker-";
 pub const ENTRYPOINT: &str = "ctrs-client";
 
 const METADATA_SUBCOMMAND: &str = "docker-cli-plugin-metadata";
-const REEXEC_ENV: &str = "DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND";
+pub const REEXEC_ENV: &str = "DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND";
 const SOCKET_ENV: &str = "DOCKER_CLI_PLUGIN_SOCKET";
 const RESOURCE_ATTRIBUTES_ENV: &str = "OTEL_RESOURCE_ATTRIBUTES";
 const NAME_FORMAT: &str = "^[a-z][a-z0-9]*$";
@@ -235,7 +235,7 @@ fn fetch_metadata(path: &Path) -> Result<Vec<u8>, String> {
     }
 }
 
-fn exit_text(status: ExitStatus) -> String {
+pub fn exit_text(status: ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("exit status {code}"),
@@ -537,7 +537,7 @@ fn buildkit_env(env: &Environment) -> io::Result<Option<bool>> {
     }
 }
 
-fn parse_bool(v: &str) -> Option<bool> {
+pub fn parse_bool(v: &str) -> Option<bool> {
     match v {
         "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
         "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),

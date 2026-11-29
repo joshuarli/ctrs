@@ -24,6 +24,7 @@ mod gomethod;
 mod gotime;
 mod gotype;
 mod gotypes;
+mod hooks;
 mod image;
 mod images;
 mod info;
@@ -222,6 +223,8 @@ pub struct Cli {
     pub config: ConfigFile,
     endpoint: Option<Endpoint>,
     api: Option<Api>,
+    /// The command this run invoked, for the plugin hooks after it.
+    pub invoked: Option<hooks::Invoked>,
 }
 
 impl Cli {
@@ -319,7 +322,9 @@ pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Resu
     let program = cli.program.clone();
     let usage = format!("{program} {}", spec.usage.replace("{program}", &program));
     let path = format!("{program} {}", spec.path);
+    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, parsed: None });
     let parsed = flags::parse(spec.flags, args, spec.interspersed).map_err(|e| Failure::usage(&e, &usage, &path))?;
+    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, parsed: Some(parsed.clone()) });
     if parsed.help {
         let deprecated = "Flag shorthand -h has been deprecated, use --help\n".repeat(args.iter().filter(|a| a.as_str() == "-h").count());
         let mut help = spec.help;
@@ -587,7 +592,7 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
         },
     };
     let prefix: Vec<String> = args[..args.len() - rest.len()].iter().filter(|a| !matches!(a.as_str(), "--help" | "-h")).cloned().collect();
-    let mut cli = Cli { program: program.to_owned(), argv: args.to_vec(), globals, env, config_dir, config: ConfigFile::default(), endpoint: None, api: None };
+    let mut cli = Cli { program: program.to_owned(), argv: args.to_vec(), globals, env, config_dir, config: ConfigFile::default(), endpoint: None, api: None, invoked: None };
     cli.config = load_config(&mut cli)?;
     if cli.globals.help {
         return help_for(&mut cli, &prefix, &rest, HelpAsked::Flag);
@@ -603,7 +608,8 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
     if name == "help" {
         return help_for(&mut cli, &prefix, args, HelpAsked::Command);
     }
-    dispatch(&mut cli, COMMANDS, &[], name, args)
+    let result = dispatch(&mut cli, COMMANDS, &[], name, args);
+    hooks::after(&mut cli, result)
 }
 
 /// How help was asked for: `--help` before the command, or the `help`
@@ -622,6 +628,7 @@ fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, a
     let Some(command) = find(commands, name) else {
         if parents.is_empty() {
             if let Some(result) = plugins::run_named(cli, name) {
+                cli.invoked = Some(hooks::Invoked::Plugin { args: std::iter::once(name.to_owned()).chain(args.iter().cloned()).collect() });
                 return result;
             }
             return Err(plugins::unknown_command(&cli.program, name));

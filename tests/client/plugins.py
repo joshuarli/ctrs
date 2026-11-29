@@ -58,6 +58,11 @@ def note(**kw):
     kw['t'] = time.monotonic()
     log.write(json.dumps(kw) + '\n')
 env = {k: v for k, v in os.environ.items() if k.startswith(('DOCKER_', 'BUILDX_', 'OTEL_')) or k == 'DEBUG'}
+if sys.argv[2:3] == ['docker-cli-plugin-hooks']:
+    name = os.path.basename(me)[len('docker-'):]
+    note(event='hook', plugin=sys.argv[1], request=sys.argv[3], reexec=env.get('DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND'))
+    sys.stdout.write(os.environ.get('STUB_HOOK_' + name.upper(), ''))
+    sys.exit(int(os.environ.get('STUB_HOOK_EXIT', '0')))
 note(event='start', path=me, argv=sys.argv[1:], cwd=os.getcwd(), env=env, pid=os.getpid(), pgid=os.getpgid(0))
 mode = os.environ.get('STUB_MODE', '')
 if mode == 'echo':
@@ -750,6 +755,79 @@ def case_help_lists_plugins(c: Case) -> None:
             plugins = sorted(line for line in lines if re.match(r'^  \S+\*', line) or line.startswith('  run '))
             out[which] = (code, plugins, invalid, stderr)
         same(f'{args}', out['docker'], out['ctrs'])
+
+
+# --- hooks --------------------------------------------------------------------
+
+def on_terminal(c: Case, which: str, args: list[str], env: dict[str, str]) -> tuple[int, str, str, list[dict]]:
+    """Runs a client with stdout on a terminal and stderr on a pipe: its
+    exit, stdout, stderr and the hook requests the plugins received, by
+    plugin, since Go ranges over config.json's plugins map."""
+    c.log.unlink(missing_ok=True)
+    main, sub = os.openpty()
+    p = subprocess.Popen(c.argv(which, args), env=env, cwd=c.dir, stdin=subprocess.DEVNULL, stdout=sub, stderr=subprocess.PIPE)
+    os.close(sub)
+    out = b''
+    while True:
+        r, _, _ = select.select([main], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(main, 65536)
+            except OSError:
+                chunk = b''
+            if not chunk:
+                break
+            out += chunk
+        elif p.poll() is not None:
+            break
+    err = p.stderr.read().decode(errors='replace')
+    code = p.wait(timeout=60)
+    os.close(main)
+    hooks = [{k: v for k, v in r.items() if k not in ('t',)} for r in c.records() if r['event'] == 'hook']
+    for h in hooks:
+        want = str(c.world.oracle) if which == 'docker' else str(c.world.client)
+        if h.pop('reexec') != want:
+            raise Fail(f'{which}: the hook saw another DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND than the client')
+    return code, out.decode(errors='replace').replace('\r\n', '\n'), program_neutral(err, which), sorted(hooks, key=lambda h: h['plugin'])
+
+
+def case_hooks(c: Case) -> None:
+    """features.hooks and the hook protocol: which plugins are asked, with
+    what, and what is printed, on a terminal and off it."""
+    c.plugin(c.extra, 'probe')
+    c.plugin(c.extra, 'other')
+    c.plugin(c.extra, 'probe2', '{"SchemaVersion":"0.1.0"}')
+    hooks = {'probe': {'hooks': 'context ls,context inspect', 'error-hooks': 'context rm'}, 'other': {'hooks': 'context'}, 'probe2': {'hooks': 'context ls'}, 'absent': {'hooks': 'context ls'}}
+    next_steps = json.dumps({'Type': 0, 'Template': 'Ran {{command}} with {{flagValue "format"}} {{flagValue "quiet"}}\n{{if .Name}}named {{.Name}}{{end}}'})
+    generic = json.dumps({'Type': 1, 'Template': 'plain words'})
+    answers = {'STUB_HOOK_PROBE': next_steps, 'STUB_HOOK_OTHER': generic, 'STUB_HOOK_PROBE2': generic}
+    runs = [
+        ('enabled', {'features': {'hooks': 'true'}, 'plugins': hooks}, {}, ['context', 'ls', '-q', '--format', '{{.Name}}']),
+        ('disabled', {'plugins': hooks}, {}, ['context', 'ls', '-q']),
+        ('DOCKER_CLI_HOOKS over the file', {'features': {'hooks': 'true'}, 'plugins': hooks}, {'DOCKER_CLI_HOOKS': 'false'}, ['context', 'ls', '-q']),
+        ('DOCKER_CLI_HINTS', {'plugins': hooks}, {'DOCKER_CLI_HINTS': '1'}, ['context', 'ls', '--format', '{{.Name}}']),
+        ('features not a boolean', {'features': {'hooks': 'yes'}, 'plugins': hooks}, {}, ['context', 'ls', '-q']),
+        ('an error and its hook', {'features': {'hooks': 'true'}, 'plugins': hooks}, {}, ['context', 'rm', 'c12-nope']),
+        ('argument values', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context inspect'}}}, {'STUB_HOOK_PROBE': json.dumps({'Type': 0, 'Template': '{{argValue 0}} {{arg . 0}} {{flag . "format"}}'})}, ['context', 'inspect', 'default', '--format', '{{.Name}}']),
+        ('a missing argument', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_PROBE': json.dumps({'Type': 0, 'Template': '{{argValue 3}}'})}, ['context', 'ls', '-q']),
+        ('an unknown type', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_PROBE': json.dumps({'Type': 7, 'Template': 'x'})}, ['context', 'ls', '-q']),
+        ('too many lines', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_PROBE': json.dumps({'Type': 0, 'Template': 'a\n' * 11})}, ['context', 'ls', '-q']),
+        ('a failing hook', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_EXIT': '3'}, ['-D', 'context', 'ls', '-q']),
+        ('a plugin command', {'features': {'hooks': 'true'}, 'plugins': {'other': {'hooks': 'probe sub'}}}, {}, ['probe', 'sub', '--flag', '-x', 'value']),
+    ]
+    for label, config, extra, args in runs:
+        c.config(config)
+        got = {}
+        for which in ('docker', 'ctrs'):
+            env = c.env(**{**answers, **extra})
+            code, out, err, asked = on_terminal(c, which, args, env)
+            err = re.sub(r'time="[^"]*"', 'time="<time>"', err)
+            got[which] = (code, out, err, asked)
+        same(label, got['docker'], got['ctrs'])
+    c.config({'features': {'hooks': 'true'}, 'plugins': hooks})
+    for which in ('docker', 'ctrs'):
+        _, _, _, records = c.run(which, ['context', 'ls', '-q'], c.env(**answers))
+        same(f'{which} off a terminal asks no plugin', [], [r for r in records if r['event'] == 'hook'])
 
 
 CASES = {name[5:]: fn for name, fn in globals().items() if name.startswith('case_')}

@@ -59,7 +59,7 @@ impl Spec {
 }
 
 /// The flags given, in order, and the remaining arguments.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Parsed {
     /// `(long name, value)`; a boolean's value is `"true"` or `"false"`.
     pub flags: Vec<(&'static str, String)>,
