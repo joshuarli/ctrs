@@ -74,7 +74,8 @@ pub fn df(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let api = cli.api()?;
     api.ping();
     let legacy = super::api::version_less(api.version(), "1.52");
-    let body = api.get_body("/system/df", &query, 256 << 20)?;
+    let mut response = api.get("/system/df", &query)?;
+    let body = response.body.read_to_end_limited(256 << 20).map_err(|e| Failure::general(format!("retrieving disk usage: {e}")))?;
     let du = parse_json(&body).map_err(|e| Failure::general(format!("retrieving disk usage: {}", e.0)))?;
     let sections = if legacy { legacy_usage(&du) } else { usage(&du, verbose) };
     let mut fmt = parsed.last("format").unwrap_or("").to_owned();
@@ -263,6 +264,7 @@ fn verbose_write(cli: &mut Cli, fmt: &str, sections: &[Usage; 4]) -> Result<(), 
         marshal: Marshal::Fields,
         json: None,
         display: None,
+        embedded: Vec::new(),
     }));
     let text = tmpl.execute(&data, Options::default()).map_err(|e| Failure::general(format!("template parsing error: {}", e.message)))?;
     cli.out(&text)
@@ -417,7 +419,7 @@ fn event_value(e: &Value) -> Value {
         _ => Value::Map(Vec::new()),
     };
     let actor_id = actor.and_then(|a| a.get("ID")).map(|v| v.text().to_owned()).unwrap_or_default();
-    let actor_value = Value::Object(Rc::new(Object { type_name: "events.Actor".to_owned(), fields: vec![("ID".to_owned(), Value::Str(actor_id)), ("Attributes".to_owned(), attributes)], methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: None, display: None }));
+    let actor_value = Value::Object(Rc::new(Object { type_name: "events.Actor".to_owned(), fields: vec![("ID".to_owned(), Value::Str(actor_id)), ("Attributes".to_owned(), attributes)], methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: None, display: None, embedded: Vec::new() }));
     let text = |key: &str| e.get(key).map(|v| v.text().to_owned()).unwrap_or_default();
     let scope = text("scope");
     let time = int(e, "time");
@@ -447,6 +449,7 @@ fn event_value(e: &Value) -> Value {
         marshal: Marshal::Fields,
         json: Some(Value::Map(json)),
         display: None,
+        embedded: Vec::new(),
     }))
 }
 

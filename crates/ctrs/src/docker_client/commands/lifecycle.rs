@@ -130,27 +130,9 @@ impl ExitWait {
 /// An outcome's exit status, logging a failed wait as Docker does.
 pub fn status_of(outcome: Result<i64, String>) -> i64 {
     outcome.unwrap_or_else(|line| {
-        log_error(&line);
+        super::super::log::error(&line, &[]);
         125
     })
-}
-
-/// logrus's line for an error, as the Docker CLI logs it on stderr.
-pub fn log_error(message: &str) {
-    let line = if streams::STDERR.is_terminal() { format!("ERRO[0000] {message}\n") } else { format!("time=\"{}\" level=error msg=\"{}\"\n", rfc3339_now(), message.replace('\\', "\\\\").replace('"', "\\\"")) };
-    streams::write_stderr(line.as_bytes());
-}
-
-fn rfc3339_now() -> String {
-    let secs = units::now_nanos().div_euclid(1_000_000_000) as i64;
-    let offset = units::local_offset(secs);
-    let t = (secs + offset) as libc::time_t;
-    // SAFETY: tm is a plain C struct; all zeroes is a valid value.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: gmtime_r reads one time_t and writes one tm, both live here.
-    unsafe { libc::gmtime_r(&t, &mut tm) };
-    let zone = if offset == 0 { "Z".to_owned() } else { format!("{}{:02}:{:02}", if offset < 0 { '-' } else { '+' }, offset.abs() / 3600, offset.abs() % 3600 / 60) };
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 /// A wait answer: `{"StatusCode":N,"Error":{"Message":"..."}}`.

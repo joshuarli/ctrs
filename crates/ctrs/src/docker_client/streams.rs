@@ -736,6 +736,14 @@ pub fn stream(conn: Hijacked, attached: &Attached, env: &Environment) -> Result<
                     };
                     demux(&mut reader, &mut out, &mut err)
                 };
+                super::log::debug("[hijack] End of stdout", &[]);
+                if let Err(e) = &result {
+                    let text = match e {
+                        CopyError::Read(e) | CopyError::Write(e) => super::errno_text(e),
+                        CopyError::Stream(message) => message.clone(),
+                    };
+                    super::log::debug(&format!("Error receiveStdout: {text}"), &[]);
+                }
                 let _ = tx.send(Event::Output(result));
             });
         }
@@ -743,9 +751,13 @@ pub fn stream(conn: Hijacked, attached: &Attached, env: &Environment) -> Result<
         let stopped = &stopped;
         scope.spawn(move || {
             if attached.stdin {
-                let detached = send_stdin(input, raw.then_some(keys), stopped);
+                let sent = send_stdin(input, raw.then_some(keys), stopped);
                 restore_terminal();
-                if detached {
+                if sent == Sent::Stopped {
+                    return;
+                }
+                super::log::debug("[hijack] End of stdin", &[]);
+                if sent == Sent::Detached {
                     let _ = tx.send(Event::Detached);
                     return;
                 }
@@ -767,10 +779,22 @@ pub fn stream(conn: Hijacked, attached: &Attached, env: &Environment) -> Result<
     })
 }
 
-/// Copies stdin to the connection until it ends or `stop` closes; `true`
-/// when the detach keys ended it.
-fn send_stdin(mut conn: &UnixStream, keys: Option<Vec<u8>>, stop: &UnixStream) -> bool {
+/// How the copy of stdin ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Stdin ended, failed, or the connection refused it.
+    Ended,
+    /// The detach keys ended it.
+    Detached,
+    /// The stream was over first, so the copy was told to stop: Docker's
+    /// copy goes on waiting for stdin until the process exits.
+    Stopped,
+}
+
+/// Copies stdin to the connection until it ends or `stop` closes.
+fn send_stdin(mut conn: &UnixStream, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent {
     let mut buf = vec![0u8; 32 * 1024];
+    let stopped = std::cell::Cell::new(false);
     let read = |b: &mut [u8]| -> io::Result<usize> {
         loop {
             let mut fds = [libc::pollfd { fd: STDIN.0, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
@@ -784,18 +808,20 @@ fn send_stdin(mut conn: &UnixStream, keys: Option<Vec<u8>>, stop: &UnixStream) -
                 return Err(e);
             }
             if fds[1].revents != 0 {
+                stopped.set(true);
                 return Ok(0);
             }
             return STDIN.read(b);
         }
     };
+    let ended = || if stopped.get() { Sent::Stopped } else { Sent::Ended };
     match keys {
         None => loop {
             match read(&mut buf) {
-                Ok(0) | Err(_) => return false,
+                Ok(0) | Err(_) => return ended(),
                 Ok(n) => {
                     if conn.write_all(&buf[..n]).is_err() {
-                        return false;
+                        return ended();
                     }
                 }
             }
@@ -804,15 +830,15 @@ fn send_stdin(mut conn: &UnixStream, keys: Option<Vec<u8>>, stop: &UnixStream) -
             let mut proxy = EscapeProxy::new(read, keys);
             loop {
                 match proxy.read(&mut buf) {
-                    Ok(Proxied::Data(0)) | Err(_) => return false,
+                    Ok(Proxied::Data(0)) | Err(_) => return ended(),
                     Ok(Proxied::Data(n)) => {
                         if conn.write_all(&buf[..n]).is_err() {
-                            return false;
+                            return ended();
                         }
                     }
                     Ok(Proxied::Escape(n)) => {
                         let _ = conn.write_all(&buf[..n]);
-                        return true;
+                        return Sent::Detached;
                     }
                 }
             }

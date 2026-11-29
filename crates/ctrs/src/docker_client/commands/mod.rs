@@ -7,6 +7,7 @@ mod attach;
 mod copts;
 mod cp;
 mod exec;
+mod inflate;
 pub mod help;
 mod lifecycle;
 mod logs;

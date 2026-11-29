@@ -1,0 +1,6 @@
+Client: Docker Engine - Community
+ Version:    29.10.0
+ Context:    default
+ Debug Mode: false
+
+Server:

@@ -322,9 +322,7 @@ fn fetch(cli: &mut Cli, name: &str) -> Result<(Value, Vec<u8>), Failure> {
     let id = trim_id(name)?;
     let api = cli.api()?;
     let raw = api.get_body(&format!("/volumes/{id}"), &Query::new(), 64 << 20)?;
-    let mut value = parse_json(&raw).map_err(|e| Failure::general(e.0))?;
-    inspect::fill_zeros(&mut value, inspect::VOLUME_ZEROS);
-    Ok((value, raw))
+    Ok((inspect::typed(&raw, "volume", false)?, raw))
 }
 
 pub fn ls(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
@@ -476,7 +474,7 @@ pub fn update(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &spec, args)? else { return Ok(()) };
     opts::require_command_version(cli, "volume update", "1.42")?;
     let (mut volume, _) = fetch(cli, &parsed.args[0])?;
-    let Some(Value::Map(_)) = volume.get("ClusterVolume").map(Value::plain).cloned() else {
+    let Some(Value::Map(_)) = volume.get("ClusterVolume").cloned() else {
         return Err(Failure::general("can only update cluster volumes"));
     };
     let cluster = match &mut volume {

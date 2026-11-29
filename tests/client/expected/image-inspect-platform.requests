@@ -1,0 +1,1 @@
+GET /v1.54/images/nginx:1.27/json?platform=%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D

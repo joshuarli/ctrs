@@ -1,0 +1,1 @@
+{running true false false false false 4242 0  2023-11-14T22:13:21.5Z 0001-01-01T00:00:00Z <nil>}|[{volume data /var/lib/docker/volumes/data/_data /data local z true }]|map[80/tcp:[{0.0.0.0 8080} {:: 8080}]]|map[80/tcp:{}]|&{running true false false false false 4242 0  2023-11-14T22:13:21.5Z 0001-01-01T00:00:00Z <nil>}|<nil>

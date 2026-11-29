@@ -1,0 +1,9 @@
+# The answers of an engine that sends Docker's objects in alphabetical key
+# order, without some of their fields and with fields of its own, as ctrs
+# does (E8): the same objects as routes.txt. Same format as routes.txt.
+GET /info 200 info-ctrs.json
+GET /version 200 version.json
+GET /containers/web/json 200 container-ctrs.json
+GET /images/nginx:1.27/json 200 image-ctrs.json
+GET /networks/c4net 200 network-ctrs.json
+GET /volumes/c4vol 200 volume-ctrs.json

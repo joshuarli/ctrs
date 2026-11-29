@@ -1,6 +1,8 @@
 # METHOD PATH STATUS FIXTURE-OR-MESSAGE. The path is matched without its
 # /vX.Y prefix and query; the first match wins. A 404 line answers with
-# {"message": ...} as the reference engine words it.
+# {"message": ...} as the reference engine words it. The status 200-cut
+# sends the first half of the fixture under the whole one's length and
+# closes: a body that breaks off.
 GET /containers/json 200 containers.json
 GET /images/json 200 images.json
 GET /info 200 info.json

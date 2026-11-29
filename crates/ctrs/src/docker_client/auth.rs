@@ -76,6 +76,17 @@ pub struct ConfigDoc {
     /// The file exists and is not a JSON object: writes are refused rather
     /// than replacing it.
     unreadable: Option<String>,
+    /// A value of the file has the wrong JSON kind for its field.
+    mistyped: bool,
+}
+
+/// A `config.json` string, as Go decodes one into a `string` field: any
+/// other kind leaves the field empty (and `config.json`'s loader warns).
+fn go_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 /// Docker decides once, when it first reads `config.json`, whether a
@@ -100,7 +111,7 @@ impl ConfigDoc {
 
     pub fn load(config_dir: &Path) -> ConfigDoc {
         let path = config_dir.join("config.json");
-        let mut doc = ConfigDoc { path, root: Vec::new(), unreadable: None };
+        let mut doc = ConfigDoc { path, root: Vec::new(), unreadable: None, mistyped: false };
         let bytes = match std::fs::read(&doc.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return doc,
@@ -111,6 +122,7 @@ impl ConfigDoc {
         };
         match super::value::decode(&bytes) {
             Ok((Value::Map(entries), end)) => {
+                doc.mistyped = super::configfile::type_error(&entries).is_some();
                 doc.root = entries;
                 if bytes[end..].iter().any(|b| !b" \t\r\n".contains(b)) {
                     doc.unreadable = Some("data follows the JSON object".to_owned());
@@ -132,22 +144,27 @@ impl ConfigDoc {
     }
 
     fn text(&self, key: &str) -> Option<String> {
-        self.get(key).map(|v| v.text().to_owned()).filter(|s| !s.is_empty())
+        self.get(key).and_then(go_string).filter(|s| !s.is_empty())
     }
 
     /// The `auths` entries, decoded as `LoadFromReader` decodes them. An
     /// entry whose `auth` does not decode stops Docker's loop before it
     /// clears that `auth` and sets the entry's address, so it stays as
-    /// the file has it; the other entries read as decoded.
+    /// the file has it; the other entries read as decoded. A value of the
+    /// wrong kind anywhere in the file stops `LoadFromReader` before that
+    /// loop, so then every entry stays as the file has it.
     fn auths(&self) -> Vec<(String, AuthConfig)> {
         let Some(Value::Map(entries)) = self.get("auths") else { return Vec::new() };
         entries
             .iter()
             .map(|(key, entry)| {
-                let field = |name: &str| entry.get(name).map(|v| v.text().to_owned()).unwrap_or_default();
+                let field = |name: &str| entry.get(name).and_then(go_string).unwrap_or_default();
                 let mut auth = AuthConfig { username: field("username"), password: field("password"), server_address: key.clone(), identity_token: field("identitytoken"), registry_token: field("registrytoken"), auth: String::new() };
                 let encoded = field("auth");
-                if !encoded.is_empty() {
+                if self.mistyped {
+                    auth.auth = encoded;
+                    auth.server_address = field("serveraddress");
+                } else if !encoded.is_empty() {
                     match decode_auth_checked(&encoded) {
                         Ok((user, pass)) => {
                             auth.username = user;
@@ -166,7 +183,7 @@ impl ConfigDoc {
 
     fn cred_helper(&self, key: &str) -> Option<String> {
         let Some(Value::Map(helpers)) = self.get("credHelpers") else { return None };
-        helpers.iter().find(|(k, _)| k == key).map(|(_, v)| v.text().to_owned())
+        helpers.iter().find(|(k, _)| k == key).and_then(|(_, v)| go_string(v))
     }
 
     /// `ContainsAuth`.
@@ -610,9 +627,14 @@ fn decode_auth_checked(text: &str) -> Result<(String, String), String> {
 /// does not decode, which Docker prints as a config-file warning. Docker
 /// meets the entries in Go's random map order; this reports the first by
 /// key.
-pub fn undecodable(config: &serde_json::Value) -> Option<String> {
-    let serde_json::Value::Object(auths) = config.get("auths")? else { return None };
-    auths.values().filter_map(|entry| entry.get("auth")?.as_str()).filter(|auth| !auth.is_empty()).find_map(|auth| decode_auth_checked(auth).err())
+pub fn undecodable(config: &[(String, Value)]) -> Option<String> {
+    let Some((_, Value::Map(auths))) = config.iter().rev().find(|(k, _)| k == "auths") else { return None };
+    let mut by_key: Vec<&(String, Value)> = auths.iter().collect();
+    by_key.sort_by(|a, b| a.0.cmp(&b.0));
+    by_key.into_iter().filter_map(|(_, entry)| match entry.get("auth") {
+        Some(Value::Str(auth)) if !auth.is_empty() => Some(auth),
+        _ => None,
+    }).find_map(|auth| decode_auth_checked(auth).err())
 }
 
 #[cfg(test)]

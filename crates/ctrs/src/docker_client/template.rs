@@ -795,34 +795,25 @@ impl Template {
 
     /// Executes against `data`.
     pub fn execute(&self, data: &Value, options: Options) -> Result<String, ExecError> {
-        let mut exec = Exec { tmpl: self, options, out: String::new(), vars: vec![("$".to_owned(), data.clone())] };
-        match exec.walk(data, &self.root) {
+        self.run(data, options, None).0
+    }
+
+    /// Executes against `data` and says whether the execution read the
+    /// field or method `name` of an object of type `type_name`, or encoded
+    /// such an object with `json`, which reads all of them: what a Docker
+    /// formatter context records in its `FieldsUsed`.
+    pub fn reads_field(&self, data: &Value, options: Options, type_name: &str, name: &str) -> (Result<String, ExecError>, bool) {
+        self.run(data, options, Some((type_name, name)))
+    }
+
+    fn run(&self, data: &Value, options: Options, watch: Option<(&str, &str)>) -> (Result<String, ExecError>, bool) {
+        let mut exec = Exec { tmpl: self, options, out: String::new(), vars: vec![("$".to_owned(), data.clone())], watch, seen: false };
+        let result = match exec.walk(data, &self.root) {
             Ok(_) => Ok(exec.out),
             Err(Flow::Error(message)) => Err(ExecError { partial: exec.out, message }),
             Err(Flow::Break | Flow::Continue) => Ok(exec.out),
-        }
-    }
-
-    /// Whether executing could read the field `name` of the data (a cheap
-    /// check of the parsed tree, like Docker's `FieldsUsed`).
-    pub fn mentions_field(&self, name: &str) -> bool {
-        fn in_pipe(p: &Pipe, name: &str) -> bool {
-            p.cmds.iter().any(|c| c.args.iter().any(|a| match &a.kind {
-                ArgKind::Field(f) => f.first().is_some_and(|n| n == name),
-                ArgKind::Var(v, f) => v == "$" && f.first().is_some_and(|n| n == name),
-                ArgKind::Pipe(p, _) => in_pipe(p, name),
-                _ => false,
-            }))
-        }
-        fn in_nodes(nodes: &[Node], name: &str) -> bool {
-            nodes.iter().any(|n| match n {
-                Node::Text(_) | Node::Break | Node::Continue => false,
-                Node::Action(pipe) => in_pipe(pipe, name),
-                Node::If { branches, otherwise } | Node::With { branches, otherwise } => branches.iter().any(|(p, b)| in_pipe(p, name) || in_nodes(b, name)) || in_nodes(otherwise, name),
-                Node::Range { pipe, body, otherwise } => in_pipe(pipe, name) || in_nodes(body, name) || in_nodes(otherwise, name),
-            })
-        }
-        in_nodes(&self.root, name)
+        };
+        (result, exec.seen)
     }
 }
 
@@ -837,6 +828,9 @@ struct Exec<'t> {
     options: Options,
     out: String,
     vars: Vec<(String, Value)>,
+    /// The object type and field [`Template::reads_field`] watches for.
+    watch: Option<(&'t str, &'t str)>,
+    seen: bool,
 }
 
 impl Exec<'_> {
@@ -857,7 +851,7 @@ impl Exec<'_> {
                 Node::Action(pipe) => {
                     let v = self.pipeline(dot, pipe)?;
                     if pipe.decl.is_empty() {
-                        self.out.push_str(&v.sprint());
+                        self.out.push_str(&v.template_print());
                     }
                 }
                 Node::If { branches, otherwise } => {
@@ -905,14 +899,15 @@ impl Exec<'_> {
         let mut plain = pipe.clone();
         let decl = std::mem::take(&mut plain.decl);
         let v = self.pipeline(dot, &plain)?;
-        let items: Vec<(Value, Value)> = match v.plain() {
+        let items: Vec<(Value, Value)> = match &v {
             Value::List(list) => list.iter().enumerate().map(|(i, e)| (Value::Int(i as i64), e.clone())).collect(),
             Value::Map(entries) => {
                 let mut sorted: Vec<&(String, Value)> = entries.iter().collect();
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                sorted.into_iter().map(|(k, e)| (Value::str(k.clone()), e.plain().clone())).collect()
+                sorted.into_iter().map(|(k, e)| (Value::str(k.clone()), e.clone())).collect()
             }
             Value::Int(n) => (0..*n.max(&0)).map(|i| (Value::Int(i), Value::Int(i))).collect(),
+            Value::Go(g) if let super::gotype::Go::Keyed(_, entries) = &**g => entries.iter().map(|(k, e)| (Value::str(k.clone()), e.clone())).collect(),
             Value::Nil | Value::Unset | Value::NilSlice | Value::NilMap => Vec::new(),
             other => return Err(self.fail(pipe.pos, &plain.text(), &format!("range can't iterate over {}", other.sprint()))),
         };
@@ -1026,8 +1021,11 @@ impl Exec<'_> {
 
     fn field(&mut self, dot: &Value, receiver: &Value, name: &str, at: &Arg, args: &[Arg], last: Option<Value>) -> Result<Value, Flow> {
         let has_args = !args.is_empty() || last.is_some();
-        match receiver.plain() {
+        match receiver {
             Value::Object(o) => {
+                if self.watch.is_some_and(|(t, f)| t == o.type_name && f == name) {
+                    self.seen = true;
+                }
                 if let Some((_, method)) = o.methods.iter().find(|(n, _)| n == name) {
                     let method = Rc::clone(method);
                     let mut values = Vec::new();
@@ -1054,7 +1052,7 @@ impl Exec<'_> {
                     return Err(self.fail(at.pos, &at.text(), &format!("{name} is not a method but has arguments")));
                 }
                 match entries.iter().find(|(k, _)| k == name) {
-                    Some((_, v)) => Ok(v.plain().clone()),
+                    Some((_, v)) => Ok(v.clone()),
                     None if self.options.missing_key_error => Err(self.fail(at.pos, &at.text(), &format!("map has no entry for key {name:?}"))),
                     None => Ok(Value::Unset),
                 }
@@ -1066,6 +1064,17 @@ impl Exec<'_> {
                 Ok(Value::Unset)
             }
             Value::Nil => Err(self.fail(at.pos, &at.text(), &format!("nil pointer evaluating interface {{}}.{name}"))),
+            Value::Go(g) => match g.target() {
+                Some(target) => {
+                    let target = target.clone();
+                    self.field(dot, &target, name, at, args, last).map_err(|e| match e {
+                        Flow::Error(message) => Flow::Error(message.replace(&format!("in type {}", target.type_name()), &format!("in type {}", g.type_name()))),
+                        other => other,
+                    })
+                }
+                None if g.points_to_field(name) => Err(self.fail(at.pos, &at.text(), &format!("nil pointer evaluating {}.{name}", g.type_name()))),
+                None => Err(self.fail(at.pos, &at.text(), &format!("can't evaluate field {name} in type {}", g.type_name()))),
+            },
             other => Err(self.fail(at.pos, &at.text(), &format!("can't evaluate field {name} in type {}", other.type_name()))),
         }
     }
@@ -1117,6 +1126,9 @@ impl Exec<'_> {
             values.push(self.arg(dot, a)?);
         }
         values.extend(last);
+        if name == "json" && let Some((watched, _)) = self.watch && values.iter().any(|v| matches!(v, Value::Object(o) if o.type_name == watched)) {
+            self.seen = true;
+        }
         call(name, &values, self.options.funcs).map_err(|e| {
             let message = if e.starts_with("wrong number of args") || e.starts_with("wrong type for value") { e } else { format!("error calling {name}: {e}") };
             self.fail(at.pos, &at.text(), &message)
@@ -1129,14 +1141,14 @@ fn want(name: &str, values: &[Value], n: usize) -> Result<(), String> {
 }
 
 fn string_arg(v: &Value) -> Result<String, String> {
-    match v.plain() {
+    match v {
         Value::Str(s) => Ok(s.clone()),
         other => Err(format!("wrong type for value; expected string; got {}", other.type_name())),
     }
 }
 
 fn int_arg(v: &Value) -> Result<i64, String> {
-    match v.plain() {
+    match v {
         Value::Int(i) => Ok(*i),
         other => Err(format!("wrong type for value; expected int; got {}", other.type_name())),
     }
@@ -1163,25 +1175,30 @@ fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
                 Value::List(l) => Ok(Value::Int(l.len() as i64)),
                 Value::NilSlice | Value::NilMap => Ok(Value::Int(0)),
                 Value::Map(m) => Ok(Value::Int(m.len() as i64)),
+                Value::Go(g) if let super::gotype::Go::Keyed(_, m) = &**g => Ok(Value::Int(m.len() as i64)),
                 other => Err(format!("len of type {}", other.type_name())),
             }
         }
         "index" => {
             let Some((first, keys)) = values.split_first() else { return Err("wrong number of args for index: want at least 1 got 0".to_owned()) };
-            let mut v = first.plain().clone();
+            let mut v = first.clone();
             for key in keys {
-                v = match (&v, key.plain()) {
+                v = match (&v, key) {
                     (Value::List(l), k) => {
                         let i = k.as_i64().ok_or_else(|| format!("cannot index slice/array with type {}", k.type_name()))?;
                         l.get(usize::try_from(i).map_err(|_| format!("index out of range: {i}"))?).cloned().ok_or_else(|| format!("index out of range: {i}"))?
                     }
                     (Value::Map(m), Value::Str(k)) => match m.iter().find(|(name, _)| name == k) {
-                        Some((_, v)) => v.plain().clone(),
-                        None if m.iter().all(|(_, v)| matches!(v.plain(), Value::Str(_))) => Value::str(""),
+                        Some((_, v)) => v.clone(),
+                        None if m.iter().all(|(_, v)| matches!(v, Value::Str(_))) => Value::str(""),
                         None => Value::Nil,
                     },
                     (Value::Map(_), k) => return Err(format!("value has type {}; should be string", k.type_name())),
                     (Value::NilMap, _) => Value::Nil,
+                    (Value::Go(g), k) if matches!(**g, super::gotype::Go::Keyed(..)) => {
+                        let key = g.type_name().strip_prefix("map[").and_then(|t| t.split_once(']')).map_or("", |(k, _)| k);
+                        return Err(format!("value has type {}; should be {key}", k.type_name()));
+                    }
                     (Value::NilSlice, k) => return Err(format!("index out of range: {}", k.sprint())),
                     (Value::Nil | Value::Unset, _) => return Err("index of untyped nil".to_owned()),
                     (other, _) => return Err(format!("can't index item of type {}", other.type_name())),
@@ -1523,7 +1540,7 @@ enum Basic {
 }
 
 fn basic(v: &Value) -> Option<Basic> {
-    match v.plain() {
+    match v {
         Value::Bool(b) => Some(Basic::Bool(*b)),
         Value::Int(i) => Some(Basic::Int(*i)),
         Value::Float(f) => Some(Basic::Float(*f)),

@@ -12,16 +12,20 @@ mod archive;
 mod auth;
 mod base64;
 mod commands;
+mod configfile;
 mod container_ops;
 mod context;
 mod context_store;
 pub mod endpoint;
 pub mod flags;
 pub mod format;
+mod gotype;
+mod gotypes;
 mod image;
 mod images;
 mod info;
 mod inspect;
+mod log;
 mod login;
 mod network;
 mod opts;
@@ -239,6 +243,12 @@ impl Cli {
             self.api = Some(api);
         }
         Ok(self.api.as_mut().expect("connected above"))
+    }
+
+    /// Docker's `debug.IsEnabled`: `-D`, or a `DEBUG` the environment
+    /// already has.
+    pub fn debug_enabled(&self) -> bool {
+        self.globals.debug || self.env.get_os("DEBUG").is_some()
     }
 
     /// Writes to stdout. A closed stdout ends the process by SIGPIPE.
@@ -558,11 +568,11 @@ pub fn finish(result: Result<(), Failure>) -> ExitCode {
 /// Runs one invocation as `program`, with `env` as its environment.
 pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failure> {
     let (globals, rest) = parse_globals(program, args)?;
-    if let Some(level) = &globals.log_level
-        && !matches!(level.to_ascii_lowercase().as_str(), "panic" | "fatal" | "error" | "warn" | "warning" | "info" | "debug" | "trace")
-    {
-        return Err(Failure::general(format!("Unable to parse logging level: {level}")));
-    }
+    let level = match globals.log_level.as_deref().filter(|l| !l.is_empty()) {
+        Some(text) => log::Level::parse(text).ok_or_else(|| Failure::general(format!("Unable to parse logging level: {text}")))?,
+        None => log::Level::Info,
+    };
+    log::set_level(if globals.debug { log::Level::Debug } else { level });
     let config_dir = match &globals.config {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => match env.get_os("DOCKER_CONFIG") {
@@ -785,8 +795,9 @@ fn home_dir(env: &Environment) -> PathBuf {
 fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
     let path = cli.config_dir.join("config.json");
     let empty = ConfigFile { plugins: plugins::Config { dir: cli.config_dir.clone(), ..plugins::Config::default() }, ..ConfigFile::default() };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let warn = |cli: &mut Cli, error: &str| cli.err(&format!("WARNING: Error parsing config file ({}): {error}\n", path.display()));
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty),
         Err(e) => {
             let text = format!("WARNING: Error loading config file: open {}: {}\n", path.display(), errno_text(&e));
@@ -794,9 +805,27 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
             return Ok(empty);
         }
     };
-    let warn = |cli: &mut Cli, error: &str| cli.err(&format!("WARNING: Error parsing config file ({}): {error}\n", path.display()));
+    let mut bytes = Vec::new();
+    if let Err(e) = io::Read::read_to_end(&mut file, &mut bytes) {
+        warn(cli, &format!("read {}: {}", path.display(), errno_text(&e)))?;
+        return Ok(empty);
+    }
+    let mut mistyped = false;
     let value = match value::decode(&bytes) {
-        Ok((value::Value::Map(_), end)) => serde_json::from_slice::<serde_json::Value>(&bytes[..end]).unwrap_or(serde_json::Value::Null),
+        Ok((value::Value::Map(entries), end)) => {
+            match configfile::type_error(&entries) {
+                Some(error) => {
+                    mistyped = true;
+                    warn(cli, &error)?;
+                }
+                None => {
+                    if let Some(error) = auth::undecodable(&entries) {
+                        warn(cli, &error)?;
+                    }
+                }
+            }
+            serde_json::from_slice::<serde_json::Value>(&bytes[..end]).unwrap_or(serde_json::Value::Null)
+        }
         Ok((value::Value::Nil, _)) | Err(value::DecodeError::Eof) => return Ok(empty),
         Ok((other, _)) => {
             warn(cli, &format!("json: cannot unmarshal {} into Go value of type configfile.ConfigFile", other.json_kind()))?;
@@ -807,15 +836,12 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
             return Ok(empty);
         }
     };
-    if let Some(error) = auth::undecodable(&value) {
-        warn(cli, &error)?;
-    }
     let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
     let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
     let index_username = match field("auth") {
-        Some(auth) => auth::decode_auth(auth).map(|(user, _)| user),
-        None => field("username").map(str::to_owned),
+        Some(auth) if !mistyped => auth::decode_auth(auth).map(|(user, _)| user),
+        Some(_) | None => field("username").map(str::to_owned),
     };
     let plugins = match plugins::Config::from_value(cli.config_dir.clone(), &value) {
         Ok(plugins) => plugins,

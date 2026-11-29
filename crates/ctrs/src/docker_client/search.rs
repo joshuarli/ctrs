@@ -109,6 +109,7 @@ fn row(result: &Value, trunc: bool) -> Value {
         marshal: Marshal::SortedEscaped,
         json: Some(json),
         display: None,
+        embedded: Vec::new(),
     }))
 }
 

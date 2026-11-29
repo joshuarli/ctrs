@@ -1,0 +1,10 @@
+# Answers that break off halfway (see routes.txt for 200-cut), for the
+# moby client's words around a body it could not decode.
+GET /info 200-cut info.json
+GET /system/df 200-cut df.json
+GET /containers/json 200-cut containers.json
+POST /containers/prune 200-cut prune-containers.json
+POST /images/prune 200-cut prune-images.json
+POST /networks/prune 200-cut prune-networks.json
+POST /volumes/prune 200-cut prune-volumes.json
+POST /build/prune 200-cut prune-build.json

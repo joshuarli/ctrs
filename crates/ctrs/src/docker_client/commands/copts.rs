@@ -881,7 +881,7 @@ fn mount(value: &str, cwd: &Path) -> Result<Value, String> {
     m.insert("Type".to_owned(), json!("volume"));
     let (mut bind, mut volume, mut tmpfs, mut image, mut driver) = (Map::new(), Map::new(), Map::new(), Map::new(), Map::new());
     let mut readonly = false;
-    for field in csv_fields(value)? {
+    for field in super::super::opts::csv_record(value)? {
         let (key, val, has_value) = match field.split_once('=') {
             Some((k, v)) => (k.to_owned(), v.to_owned(), true),
             None => (field.clone(), String::new(), false),
@@ -1012,49 +1012,6 @@ fn mount(value: &str, cwd: &Path) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(m))
-}
-
-/// One record of Go's `encoding/csv`: fields split on commas, a field in
-/// double quotes may hold commas and `""` for a quote.
-fn csv_fields(line: &str) -> Result<Vec<String>, String> {
-    let mut fields = Vec::new();
-    let mut chars = line.chars().peekable();
-    loop {
-        let mut field = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            loop {
-                match chars.next() {
-                    Some('"') if chars.peek() == Some(&'"') => {
-                        chars.next();
-                        field.push('"');
-                    }
-                    Some('"') => break,
-                    Some(c) => field.push(c),
-                    None => return Err("parse error on line 1, column 0: extraneous or missing \" in quoted-field".to_owned()),
-                }
-            }
-            if !matches!(chars.peek(), None | Some(',')) {
-                return Err("parse error on line 1, column 0: extraneous or missing \" in quoted-field".to_owned());
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c == ',' {
-                    break;
-                }
-                if c == '"' {
-                    return Err("parse error on line 1, column 0: bare \" in non-quoted-field".to_owned());
-                }
-                field.push(c);
-                chars.next();
-            }
-        }
-        fields.push(field);
-        match chars.next() {
-            Some(',') => continue,
-            _ => return Ok(fields),
-        }
-    }
 }
 
 /// The network a `--network` value names: the value, or its `name=` field.
@@ -1195,7 +1152,7 @@ fn attachment(value: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
         out.insert("name".to_owned(), vec![value.to_owned()]);
         return Ok(out);
     }
-    for field in csv_fields(value)? {
+    for field in super::super::opts::csv_record(value)? {
         let Some((k, v)) = field.split_once('=') else { return Err(format!("invalid field '{field}' must be a key=value pair")) };
         let key = k.trim().to_ascii_lowercase();
         if !matches!(key.as_str(), "name" | "alias" | "ip" | "ip6" | "mac-address" | "link-local-ip" | "driver-opt" | "gw-priority") {

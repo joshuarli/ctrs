@@ -2,14 +2,14 @@
 //! `cli/command/system/inspect.go` and `cli/command/inspect/inspector.go`.
 //!
 //! Docker executes a template against its Go types first and against the
-//! raw JSON (`missingkey=error`) when that fails. This client executes once,
-//! against the engine's JSON with the zero values Docker's types give the
-//! fields an engine may leave out (`omitempty`), so a template that works
-//! with either of Docker's passes works here.
+//! raw JSON (`missingkey=error`) when that fails. This client does the
+//! same, with the engine's JSON in Docker's Go types (`gotype`).
 
 use super::api::ApiError;
 use super::api::Query;
 use super::flags::Spec;
+use super::gotype;
+use super::gotypes;
 use super::template::Options;
 use super::template::Template;
 use super::value::compact;
@@ -105,123 +105,28 @@ Options:
                         templates
 ";
 
-/// Fields Docker's types give a zero value when the engine leaves them
-/// out: `(path, zero)`, where the zero is `nil`, an empty map or list, an
-/// empty string or `false`.
-const CONTAINER_ZEROS: &[(&str, Zero)] = &[
-    ("State.Health", Zero::Nil),
-    ("GraphDriver", Zero::Nil),
-    ("Storage", Zero::Nil),
-    ("SizeRw", Zero::Nil),
-    ("SizeRootFs", Zero::Nil),
-    ("ImageManifestDescriptor", Zero::Nil),
-    ("Config.ExposedPorts", Zero::Map),
-    ("Config.Healthcheck", Zero::Nil),
-    ("Config.ArgsEscaped", Zero::False),
-    ("Config.NetworkDisabled", Zero::False),
-    ("Config.OnBuild", Zero::List),
-    ("Config.StopSignal", Zero::Str),
-    ("Config.StopTimeout", Zero::Nil),
-    ("Config.Shell", Zero::List),
-];
-
-const IMAGE_ZEROS: &[(&str, Zero)] = &[
-    ("RootFS.Type", Zero::Str),
-    ("RootFS.Layers", Zero::List),
-    ("Comment", Zero::Str),
-    ("Created", Zero::Str),
-    ("Author", Zero::Str),
-    ("Variant", Zero::Str),
-    ("OsVersion", Zero::Str),
-    ("GraphDriver", Zero::Nil),
-    ("Descriptor", Zero::Nil),
-    ("Manifests", Zero::List),
-    ("Identity", Zero::Nil),
-    ("Config.User", Zero::Str),
-    ("Config.ExposedPorts", Zero::Map),
-    ("Config.Env", Zero::List),
-    ("Config.Entrypoint", Zero::List),
-    ("Config.Cmd", Zero::List),
-    ("Config.Volumes", Zero::Map),
-    ("Config.WorkingDir", Zero::Str),
-    ("Config.Labels", Zero::Map),
-    ("Config.StopSignal", Zero::Str),
-    ("Config.ArgsEscaped", Zero::False),
-    ("Config.Healthcheck", Zero::Nil),
-    ("Config.OnBuild", Zero::List),
-    ("Config.Shell", Zero::List),
-];
-
-pub const NETWORK_ZEROS: &[(&str, Zero)] = &[("EnableIPv4", Zero::Nil), ("EnableIPv6", Zero::Nil), ("Services", Zero::Map), ("Status", Zero::Nil), ("Peers", Zero::List)];
-
-pub const VOLUME_ZEROS: &[(&str, Zero)] = &[("ClusterVolume", Zero::Nil), ("CreatedAt", Zero::Str), ("Status", Zero::Map), ("UsageData", Zero::Nil)];
-
-/// The zero value Docker's Go type gives a field the engine left out: a
-/// nil map or slice prints as empty and encodes as `null`.
-#[derive(Clone, Copy)]
-pub enum Zero {
-    Nil,
-    /// A Go struct value: an object whose own missing fields are filled
-    /// by the entries that follow it.
-    Struct,
-    Map,
-    List,
-    Str,
-    False,
-    Int,
-}
-
-impl Zero {
-    fn value(self) -> Value {
-        match self {
-            Zero::Nil => Value::Nil,
-            Zero::Struct => Value::Map(Vec::new()),
-            Zero::Map => Value::NilMap,
-            Zero::List => Value::NilSlice,
-            Zero::Str => Value::str(""),
-            Zero::False => Value::Bool(false),
-            Zero::Int => Value::Int(0),
-        }
+/// The Go type Docker decodes an object of `kind` into, for templates.
+fn go_type(kind: &str, pointer: bool) -> Option<u16> {
+    match kind {
+        "container" if pointer => Some(gotypes::CONTAINER_INSPECT_PTR),
+        "container" => Some(gotypes::CONTAINER_INSPECT),
+        "image" => Some(gotypes::IMAGE_INSPECT),
+        "network" => Some(gotypes::NETWORK_INSPECT),
+        "volume" => Some(gotypes::VOLUME),
+        _ => None,
     }
 }
 
-/// Adds each missing `(dotted path, zero)` of an `omitempty` field whose
-/// parent object exists; `json` leaves these out, as Go does.
-pub fn fill_zeros(value: &mut Value, zeros: &[(&str, Zero)]) {
-    for (path, zero) in zeros {
-        let parts: Vec<&str> = path.split('.').collect();
-        insert_zero(value, &parts, *zero, true);
-    }
-}
-
-/// Adds each missing `(dotted path, zero)` of a field without
-/// `omitempty`, which `json` encodes, as Go does.
-pub fn fill_present(value: &mut Value, zeros: &[(&str, Zero)]) {
-    for (path, zero) in zeros {
-        let parts: Vec<&str> = path.split('.').collect();
-        insert_zero(value, &parts, *zero, false);
-    }
-}
-
-fn insert_zero(node: &mut Value, parts: &[&str], zero: Zero, omitempty: bool) {
-    let Value::Map(entries) = node else { return };
-    match parts {
-        [] => {}
-        [last] => {
-            if !entries.iter().any(|(k, _)| k == last) {
-                let value = if omitempty { Value::Zeroed(Box::new(zero.value())) } else { zero.value() };
-                entries.push(((*last).to_owned(), value));
-            }
-        }
-        [first, rest @ ..] => {
-            if let Some((_, child)) = entries.iter_mut().find(|(k, _)| k == first) {
-                match child {
-                    Value::Zeroed(inner) => insert_zero(inner, rest, zero, omitempty),
-                    other => insert_zero(other, rest, zero, omitempty),
-                }
-            }
-        }
-    }
+/// An object as a template sees it: the engine's JSON in Docker's Go type
+/// for `kind` (`pointer` for the `*container.InspectResponse` that
+/// `container inspect` gives its templates), or as JSON for a kind this
+/// client has no type for.
+pub fn typed(raw: &[u8], kind: &str, pointer: bool) -> Result<Value, Failure> {
+    let value = parse_json(raw).map_err(|e| Failure::general(e.0))?;
+    Ok(match go_type(kind, pointer) {
+        Some(ty) => gotype::typed(Some(&value), ty),
+        None => value,
+    })
 }
 
 /// What to print for the objects found.
@@ -249,16 +154,35 @@ pub fn run_container(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &CONTAINER, args)? else { return Ok(()) };
     let inspector = inspector(parsed.last("format").unwrap_or(""))?;
     let size = parsed.bool("size");
-    inspect_all(cli, &parsed.args, &inspector, |cli, reference| get(cli, "container", reference, size).map(|(v, raw)| Some((v, raw))))
+    inspect_all(cli, &parsed.args, &inspector, |cli, reference| get(cli, "container", reference, size, true).map(Some))
 }
 
+/// `image inspect`; `--platform` needs API 1.49 (the flag's `version`
+/// annotation) and goes to the engine as the OCI platform's JSON.
 pub fn run_image(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &IMAGE, args)? else { return Ok(()) };
-    if parsed.last("platform").is_some_and(|p| !p.is_empty()) {
-        return Err(Failure::general(format!("{}: image inspect --platform is not implemented yet; it does not fall back to Docker", cli.program)));
-    }
+    super::opts::require_version(cli, parsed.is_set("platform"), "platform", "1.49")?;
+    let platform = match parsed.last("platform").filter(|p| !p.is_empty()) {
+        Some(p) => Some(super::opts::Platform::parse(p).map_err(Failure::general)?),
+        None => None,
+    };
     let inspector = inspector(parsed.last("format").unwrap_or(""))?;
-    inspect_all(cli, &parsed.args, &inspector, |cli, reference| get(cli, "image", reference, false).map(|(v, raw)| Some((v, raw))))
+    inspect_all(cli, &parsed.args, &inspector, |cli, reference| {
+        let raw = fetch_image(cli, reference, platform.as_ref()).map_err(Failure::from)?;
+        Ok(Some((typed(&raw, "image", false)?, raw)))
+    })
+}
+
+fn fetch_image(cli: &mut Cli, reference: &str, platform: Option<&super::opts::Platform>) -> Result<Vec<u8>, ApiError> {
+    let Some(platform) = platform else { return fetch(cli, "image", reference, false) };
+    let id = reference.trim();
+    if id.is_empty() {
+        return Err(ApiError::Status { status: 400, message: "invalid image name or ID: value is empty".to_owned() });
+    }
+    let mut query = Query::new();
+    query.push("platform", platform.json());
+    let api = cli.api().map_err(|f| ApiError::Connect(f.message))?;
+    api.get_body(&format!("/images/{id}/json"), &query, 256 << 20)
 }
 
 pub fn inspector(format: &str) -> Result<Inspector, Failure> {
@@ -323,60 +247,52 @@ pub fn inspect_all(cli: &mut Cli, references: &[String], inspector: &Inspector, 
     if errors.is_empty() { Ok(()) } else { Err(Failure::general(errors.join("\n"))) }
 }
 
-/// Docker's two passes: with its types' zero values, then, if that fails,
-/// against the raw JSON with `missingkey=error`, whose error is the one
-/// reported.
+/// Docker's two passes: over its Go type, then, if that fails, over the
+/// raw JSON with `missingkey=error`, whose error is the one reported.
 fn execute(template: &Template, (typed, raw): &(Value, Vec<u8>)) -> Result<String, String> {
-    let strict = Options { missing_key_error: true, ..Options::default() };
-    let first = match template.execute(typed, strict) {
+    let first = match template.execute(typed, Options::default()) {
         Ok(text) => return Ok(text),
         Err(e) => e.message,
     };
     let Ok(raw) = parse_json(raw) else { return Err(first) };
-    template.execute(&raw, strict).map_err(|e| e.message)
+    template.execute(&raw, Options { missing_key_error: true, ..Options::default() }).map_err(|e| e.message)
 }
 
-/// One object of a type: its value (with Docker's zero values filled in)
-/// and its raw JSON.
-fn get(cli: &mut Cli, kind: &str, reference: &str, size: bool) -> Result<(Value, Vec<u8>), Failure> {
-    let (raw, zeros) = fetch(cli, kind, reference, size).map_err(Failure::from)?;
-    let mut value = parse_json(&raw).map_err(|e| Failure::general(e.0))?;
-    fill_zeros(&mut value, zeros);
-    Ok((value, raw))
+/// One object of a type: its value in Docker's Go type and its raw JSON.
+fn get(cli: &mut Cli, kind: &str, reference: &str, size: bool, pointer: bool) -> Result<(Value, Vec<u8>), Failure> {
+    let raw = fetch(cli, kind, reference, size).map_err(Failure::from)?;
+    Ok((typed(&raw, kind, pointer)?, raw))
 }
 
-type Zeros = &'static [(&'static str, Zero)];
-
-fn fetch(cli: &mut Cli, kind: &str, reference: &str, size: bool) -> Result<(Vec<u8>, Zeros), ApiError> {
+fn fetch(cli: &mut Cli, kind: &str, reference: &str, size: bool) -> Result<Vec<u8>, ApiError> {
     let id = reference.trim();
     if id.is_empty() {
         return Err(ApiError::Status { status: 400, message: format!("invalid {kind} name or ID: value is empty") });
     }
     let name = id;
     let mut query = Query::new();
-    let (path, zeros): (String, Zeros) = match kind {
+    let path = match kind {
         "container" => {
             if size {
                 query.push("size", "1");
             }
-            (format!("/containers/{name}/json"), CONTAINER_ZEROS)
+            format!("/containers/{name}/json")
         }
-        "image" => (format!("/images/{name}/json"), IMAGE_ZEROS),
-        "network" => (format!("/networks/{name}"), NETWORK_ZEROS),
-        "volume" => (format!("/volumes/{name}"), VOLUME_ZEROS),
-        "plugin" => (format!("/plugins/{name}/json"), &[]),
+        "image" => format!("/images/{name}/json"),
+        "network" => format!("/networks/{name}"),
+        "volume" => format!("/volumes/{name}"),
+        "plugin" => format!("/plugins/{name}/json"),
         "service" => {
             query.push("insertDefaults", "true");
-            (format!("/services/{name}"), &[])
+            format!("/services/{name}")
         }
-        "task" => (format!("/tasks/{name}"), &[]),
-        "node" => (format!("/nodes/{name}"), &[]),
-        "secret" => (format!("/secrets/{name}"), &[]),
-        _ => (format!("/configs/{name}"), &[]),
+        "task" => format!("/tasks/{name}"),
+        "node" => format!("/nodes/{name}"),
+        "secret" => format!("/secrets/{name}"),
+        _ => format!("/configs/{name}"),
     };
     let api = cli.api().map_err(|f| ApiError::Connect(f.message))?;
-    let body = api.get_body(&path, &query, 256 << 20)?;
-    Ok((body, zeros))
+    api.get_body(&path, &query, 256 << 20)
 }
 
 fn skippable(e: &ApiError) -> bool {
@@ -417,13 +333,11 @@ fn find(cli: &mut Cli, reference: &str, constraint: &str, size: bool) -> Result<
             }
         }
         match fetch(cli, kind, reference, size) {
-            Ok((raw, zeros)) => {
+            Ok(raw) => {
                 if size && !size_supported {
                     cli.err(&format!("WARNING: --size ignored for {kind}\n"))?;
                 }
-                let mut value = parse_json(&raw).map_err(|e| Failure::general(e.0))?;
-                fill_zeros(&mut value, zeros);
-                return Ok(Some((value, raw)));
+                return Ok(Some((typed(&raw, kind, false)?, raw)));
             }
             Err(e) if constraint.is_empty() && skippable(&e) => continue,
             Err(e) => return Err(Failure::from(e)),

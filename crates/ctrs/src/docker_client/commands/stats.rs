@@ -16,6 +16,7 @@ use serde_json::Value as Json;
 use super::super::api::Api;
 use super::super::api::Query;
 use super::super::flags::Spec;
+use super::super::log;
 use super::super::format;
 use super::super::ps;
 use super::super::streams::OnTerminate;
@@ -273,6 +274,9 @@ fn render(shared: &Shared, format_text: &str, trunc: bool) -> Result<Vec<u8>, Fa
     format::render(format_text, &header, &rows)
 }
 
+/// The line Docker logs at debug level when it starts on a container.
+const COLLECTING: &str = "collecting stats for container";
+
 fn run_stats(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::super::parse_command(cli, spec, args)? else { return Ok(()) };
     let _signals = Signals::install(OnTerminate::ExitZero)?;
@@ -328,12 +332,14 @@ fn run_stats(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -
             if let Some(id) = c.get("Id").and_then(Json::as_str)
                 && add(&shared, &mut collectors, &api, id, stream, Some(first_tx.clone()))
             {
+                log::debug(COLLECTING, &[("container", id)]);
                 expected += 1;
             }
         }
     } else {
         for id in &parsed.args {
             if add(&shared, &mut collectors, &api, id, stream, Some(first_tx.clone())) {
+                log::debug(COLLECTING, &[("container", id)]);
                 expected += 1;
             }
         }
@@ -385,9 +391,13 @@ fn run_stats(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -
             if id.is_empty() {
                 continue;
             }
+            let fields = [("event", action), ("container", id.as_str())];
             if action == "start" || (all && action == "create") {
-                add(&shared, &mut collectors, &api, &id, true, None);
+                if add(&shared, &mut collectors, &api, &id, true, None) {
+                    log::debug(COLLECTING, &fields);
+                }
             } else if action == "destroy" || (!all && action == "die") {
+                log::debug("stop collecting stats for container", &fields);
                 remove(&shared, &id);
             }
         }

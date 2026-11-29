@@ -86,7 +86,7 @@ pub fn run(cli: &mut Cli, kind: Kind, all: bool, filters: &Filters) -> Result<(u
     }
     let api = cli.api().map_err(|f| ApiError::Connect(f.message))?;
     let mut response = api.request("POST", path, &q, super::transport::RequestBody::Empty)?;
-    let body = response.body.read_to_end_limited(256 << 20).map_err(|e| ApiError::body(&e))?;
+    let body = response.body.read_to_end_limited(256 << 20).map_err(|e| ApiError::Protocol(decode_failure(kind, &e.to_string())))?;
     let report = parse_json(&body).map_err(|e| ApiError::Protocol(decode_failure(kind, &e.0)))?;
     let list = |key: &str| report.get(key).map(Value::as_list).unwrap_or_default().to_vec();
     let space = report.get("SpaceReclaimed").and_then(Value::as_i64).unwrap_or(0).max(0) as u64;
@@ -138,11 +138,14 @@ pub fn run(cli: &mut Cli, kind: Kind, all: bool, filters: &Filters) -> Result<(u
     Ok((space, out))
 }
 
+/// The moby client's words for a prune report that broke off or did not
+/// decode.
 fn decode_failure(kind: Kind, error: &str) -> String {
     match kind {
-        Kind::Image => format!("Error retrieving disk usage: {error}"),
+        Kind::Container | Kind::Image => format!("Error retrieving disk usage: {error}"),
         Kind::BuildCache => format!("error retrieving disk usage: {error}"),
-        Kind::Container | Kind::Network | Kind::Volume => error.to_owned(),
+        Kind::Network => format!("Error retrieving network prune report: {error}"),
+        Kind::Volume => format!("error retrieving volume prune report: {error}"),
     }
 }
 

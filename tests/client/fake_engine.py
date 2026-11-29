@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A fake Docker Engine on a Unix socket: fake_engine.py SOCKET.
+"""A fake Docker Engine on a Unix socket: fake_engine.py SOCKET [ROUTES [API]].
 
-Answers from fixtures/routes.txt (see its header) with API version 1.47 and
-logs each request line to SOCKET.log. Request bodies are read and dropped;
+Answers from fixtures/ROUTES (default routes.txt; see its header) with API
+version API (default 1.47) and logs each request line to SOCKET.log. Request bodies are read and dropped;
 a 204 or 304 answer has no body. capture.sh runs the pinned Docker CLI
 against it to record the expected output that crates/ctrs/tests/
 client_offline.rs checks `ctrs client` against, with the same fixtures.
@@ -20,24 +20,34 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent / "fixtures"
 
 
+ROUTES = sys.argv[2] if len(sys.argv) > 2 else "routes.txt"
+# The status "200-cut": the fixture's first half under the whole one's
+# Content-Length, then the connection closes, as a body that breaks off.
+CUT = -1
+API = sys.argv[3] if len(sys.argv) > 3 else "1.47"
+
+
 def routes() -> list[tuple[str, str, int, str]]:
     out = []
-    for line in (HERE / "routes.txt").read_text().splitlines():
+    for line in (HERE / ROUTES).read_text().splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         method, path, status, rest = line.split(" ", 3)
-        out.append((method, path, int(status), rest))
+        out.append((method, path, CUT if status == "200-cut" else int(status), rest))
     return out
 
 
 def answer(method: str, target: str) -> bytes:
-    head = "Api-Version: 1.47\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n"
+    head = f"Api-Version: {API}\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n"
     path = re.sub(r"^/v[0-9.]+", "", target.split("?", 1)[0])
     if path == "/_ping":
         body = b"" if method == "HEAD" else b"OK"
         return f"HTTP/1.1 200 OK\r\n{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n".encode() + body
     for m, p, status, rest in routes():
         if m == method and p == path:
+            if status == CUT:
+                body = (HERE / rest).read_bytes()
+                return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[: len(body) // 2]
             if status == 200:
                 body = (HERE / rest).read_bytes()
                 return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
@@ -79,7 +89,10 @@ def serve(conn: socket.socket, log) -> None:
             if not target.endswith("/_ping"):
                 log.write(f"{method} {target}\n")
                 log.flush()
-            conn.sendall(answer(method, target))
+            data = answer(method, target)
+            conn.sendall(data)
+            if data.startswith(b"HTTP/1.1 200 OK") and len(data.split(b"\r\n\r\n", 1)[1]) < int(re.search(rb"Content-Length: (\d+)", data).group(1)):
+                return
 
 
 def main() -> None:

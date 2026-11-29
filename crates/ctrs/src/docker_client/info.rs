@@ -3,12 +3,12 @@
 
 use std::rc::Rc;
 
+use super::api::ApiError;
 use super::api::Query;
 use super::flags::Spec;
 use super::format;
-use super::inspect::fill_present;
-use super::inspect::fill_zeros;
-use super::inspect::Zero;
+use super::gotype;
+use super::gotypes;
 use super::template::Options;
 use super::template::Template;
 use super::value::parse_json;
@@ -42,94 +42,6 @@ const FLAGS: &[Spec] = &[Spec::value("format", Some('f'), "string")];
 const INFO: CommandSpec = CommandSpec { path: "info", usage: "info [OPTIONS]", help: HELP, flags: FLAGS, arity: Arity::None, interspersed: true, older_help: None };
 const SYSTEM_INFO: CommandSpec = CommandSpec { path: "system info", usage: "system info [OPTIONS]", help: HELP, flags: FLAGS, arity: Arity::None, interspersed: true, older_help: None };
 
-/// `system.Info` fields without `omitempty` an engine may leave out, with
-/// their Go zero values.
-const ZEROS: &[(&str, Zero)] = &[
-    ("ID", Zero::Str),
-    ("Containers", Zero::Int),
-    ("ContainersRunning", Zero::Int),
-    ("ContainersPaused", Zero::Int),
-    ("ContainersStopped", Zero::Int),
-    ("Images", Zero::Int),
-    ("Driver", Zero::Str),
-    ("DriverStatus", Zero::List),
-    ("Plugins", Zero::Struct),
-    ("Plugins.Volume", Zero::List),
-    ("Plugins.Network", Zero::List),
-    ("Plugins.Authorization", Zero::List),
-    ("Plugins.Log", Zero::List),
-    ("MemoryLimit", Zero::False),
-    ("SwapLimit", Zero::False),
-    ("CpuCfsPeriod", Zero::False),
-    ("CpuCfsQuota", Zero::False),
-    ("CPUShares", Zero::False),
-    ("CPUSet", Zero::False),
-    ("PidsLimit", Zero::False),
-    ("IPv4Forwarding", Zero::False),
-    ("Debug", Zero::False),
-    ("NFd", Zero::Int),
-    ("OomKillDisable", Zero::False),
-    ("NGoroutines", Zero::Int),
-    ("SystemTime", Zero::Str),
-    ("LoggingDriver", Zero::Str),
-    ("CgroupDriver", Zero::Str),
-    ("NEventsListener", Zero::Int),
-    ("KernelVersion", Zero::Str),
-    ("OperatingSystem", Zero::Str),
-    ("OSVersion", Zero::Str),
-    ("OSType", Zero::Str),
-    ("Architecture", Zero::Str),
-    ("IndexServerAddress", Zero::Str),
-    ("RegistryConfig", Zero::Nil),
-    ("NCPU", Zero::Int),
-    ("MemTotal", Zero::Int),
-    ("GenericResources", Zero::List),
-    ("DockerRootDir", Zero::Str),
-    ("HttpProxy", Zero::Str),
-    ("HttpsProxy", Zero::Str),
-    ("NoProxy", Zero::Str),
-    ("Name", Zero::Str),
-    ("Labels", Zero::List),
-    ("ExperimentalBuild", Zero::False),
-    ("ServerVersion", Zero::Str),
-    ("Runtimes", Zero::Map),
-    ("DefaultRuntime", Zero::Str),
-    ("Swarm", Zero::Struct),
-    ("Swarm.NodeID", Zero::Str),
-    ("Swarm.NodeAddr", Zero::Str),
-    ("Swarm.LocalNodeState", Zero::Str),
-    ("Swarm.ControlAvailable", Zero::False),
-    ("Swarm.Error", Zero::Str),
-    ("Swarm.RemoteManagers", Zero::List),
-    ("LiveRestoreEnabled", Zero::False),
-    ("Isolation", Zero::Str),
-    ("InitBinary", Zero::Str),
-    ("ContainerdCommit", Zero::Struct),
-    ("ContainerdCommit.ID", Zero::Str),
-    ("RuncCommit", Zero::Struct),
-    ("RuncCommit.ID", Zero::Str),
-    ("InitCommit", Zero::Struct),
-    ("InitCommit.ID", Zero::Str),
-    ("SecurityOptions", Zero::List),
-    ("CDISpecDirs", Zero::List),
-    ("Warnings", Zero::List),
-];
-
-/// The `omitempty` fields of `system.Info`.
-const OMITTED: &[(&str, Zero)] = &[
-    ("SystemStatus", Zero::List),
-    ("CgroupVersion", Zero::Str),
-    ("ProductLicense", Zero::Str),
-    ("DefaultAddressPools", Zero::List),
-    ("FirewallBackend", Zero::Nil),
-    ("DiscoveredDevices", Zero::List),
-    ("NRI", Zero::Nil),
-    ("Containerd", Zero::Nil),
-];
-
-/// Go field names whose JSON names differ.
-const GO_NAMES: &[(&str, &str)] = &[("CPUCfsPeriod", "CpuCfsPeriod"), ("CPUCfsQuota", "CpuCfsQuota"), ("HTTPProxy", "HttpProxy"), ("HTTPSProxy", "HttpsProxy")];
-
 pub fn run(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     info(cli, &INFO, args)
 }
@@ -145,7 +57,7 @@ fn info(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
         other => other.to_owned(),
     };
     let context = cli.endpoint()?.context.clone();
-    let debug = cli.globals.debug;
+    let debug = cli.debug_enabled();
     if format.is_empty() {
         return pretty(cli, &context, debug);
     }
@@ -156,71 +68,88 @@ fn info(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
         let sparse = object("system.sparseInfo", vec![("ClientInfo".to_owned(), client.clone()), ("ClientErrors".to_owned(), Value::List(Vec::new()))], None);
         template.execute(&sparse, Options::default()).is_err()
     };
-    let mut server = None;
+    let mut server = Value::Map(Vec::new());
     let mut server_errors = Vec::new();
     let mut connection_error = None;
     if needs_server {
-        match cli.api()?.get_body("/info", &Query::new(), 64 << 20) {
-            Ok(body) => server = Some(parse_json(&body).map_err(|e| Failure::general(e.0))?),
-            Err(super::api::ApiError::Connect(message)) => connection_error = Some(Failure::general(message)),
-            Err(e) => {
-                let line = format!("{}\n", e.message());
-                cli.err(&line)?;
-                server_errors.push(Value::str(e.message()));
+        match fetch(cli) {
+            Ok(info) => server = info,
+            Err(InfoError::Connection(message)) => connection_error = Some(message),
+            Err(InfoError::Server(message)) => {
+                cli.err(&format!("{message}\n"))?;
+                server_errors.push(Value::Str(message));
             }
         }
     }
-    let data = info_value(server, server_errors, client);
+    let data = info_value(gotype::typed(Some(&server), gotypes::SYSTEM_INFO_PTR), server_errors, client);
     let (text, error) = match template.execute(&data, Options::default()) {
         Ok(text) => (text, None),
-        Err(e) => (e.partial, Some(Failure::general(e.message))),
+        Err(e) => (e.partial, Some(e.message)),
     };
     cli.out(&format!("{text}\n"))?;
     match (connection_error, error) {
-        (Some(c), Some(e)) => Err(Failure::general(format!("{}\n{}", c.message, e.message))),
-        (Some(f), None) | (None, Some(f)) => Err(f),
+        (Some(c), Some(e)) => Err(Failure::general(format!("{c}\n{e}"))),
+        (Some(m), None) | (None, Some(m)) => Err(Failure::general(m)),
         (None, None) => Ok(()),
     }
 }
 
-fn object(type_name: &str, fields: Vec<(String, Value)>, json: Option<Value>) -> Value {
-    Value::Object(Rc::new(Object { type_name: type_name.to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json, display: None }))
+/// How `SystemInfo` failed: a connection failure, which `info` returns,
+/// or an answer it could not use, which it reports and goes on without.
+enum InfoError {
+    Connection(String),
+    Server(String),
 }
 
+/// `GET /info`, decoded as the moby client decodes it.
+fn fetch(cli: &mut Cli) -> Result<Value, InfoError> {
+    let api = cli.api().map_err(|f| InfoError::Connection(f.message))?;
+    let mut response = match api.get("/info", &Query::new()) {
+        Ok(response) => response,
+        Err(e @ (ApiError::Connect(_) | ApiError::Protocol(_))) => return Err(InfoError::Connection(e.message().to_owned())),
+        Err(e @ ApiError::Status { .. }) => return Err(InfoError::Server(e.message().to_owned())),
+    };
+    let unusable = |e: &dyn std::fmt::Display| InfoError::Server(format!("Error reading remote info: {e}"));
+    let body = response.body.read_to_end_limited(64 << 20).map_err(|e| unusable(&e))?;
+    parse_json(&body).map_err(|e| unusable(&e.0))
+}
+
+fn object(type_name: &str, fields: Vec<(String, Value)>, json: Option<Value>) -> Value {
+    Value::Object(Rc::new(Object { type_name: type_name.to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json, display: None, embedded: Vec::new() }))
+}
+
+/// The CLI's `*clientInfo`, which embeds its `clientVersion`.
 fn client_info(version: &ClientVersion, debug: bool) -> Value {
-    let mut fields = vec![("Debug".to_owned(), Value::Bool(debug))];
-    fields.extend(version.fields());
-    fields.push(("Plugins".to_owned(), Value::List(Vec::new())));
-    fields.push(("Warnings".to_owned(), Value::Nil));
+    let embedded = object("system.clientVersion", version.fields(), None);
+    let fields = vec![("Debug".to_owned(), Value::Bool(debug)), ("clientVersion".to_owned(), embedded), ("Plugins".to_owned(), Value::List(Vec::new())), ("Warnings".to_owned(), Value::NilSlice)];
     let mut json = vec![("Debug".to_owned(), Value::Bool(debug))];
     json.extend(version.json_fields());
     json.push(("Plugins".to_owned(), Value::List(Vec::new())));
     json.push(("Warnings".to_owned(), Value::Nil));
-    object("*system.clientInfo", fields, Some(Value::Map(json)))
+    Value::Object(Rc::new(Object { type_name: "*system.clientInfo".to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(Value::Map(json)), display: None, embedded: vec![1] }))
 }
 
-fn info_value(server: Option<Value>, server_errors: Vec<Value>, client: Value) -> Value {
-    let mut fields = Vec::new();
-    let mut json = Vec::new();
-    if let Some(mut server) = server {
-        fill_present(&mut server, ZEROS);
-        fill_zeros(&mut server, OMITTED);
-        if let Value::Map(entries) = &server {
-            for (k, v) in entries {
-                json.push((k.clone(), v.clone()));
-                let name = GO_NAMES.iter().find(|(_, j)| j == k).map_or(k.as_str(), |(g, _)| g);
-                fields.push((name.to_owned(), v.clone()));
-            }
-        }
+/// The CLI's `dockerInfo`: the engine's `*system.Info` embedded, so its
+/// fields are the info's own and its JSON is inlined, then the errors and
+/// the client section.
+fn info_value(server: Value, server_errors: Vec<Value>, client: Value) -> Value {
+    let mut json = match &server {
+        Value::Go(g) => match g.json_value() {
+            Value::Object(o) => match &o.json {
+                Some(Value::Map(entries)) => entries.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let errors = if server_errors.is_empty() { Value::NilSlice } else { Value::List(server_errors) };
+    if !matches!(errors, Value::NilSlice) {
+        json.push(("ServerErrors".to_owned(), errors.clone()));
     }
-    if !server_errors.is_empty() {
-        json.push(("ServerErrors".to_owned(), Value::List(server_errors.clone())));
-    }
-    fields.push(("ServerErrors".to_owned(), Value::List(server_errors)));
     json.push(("ClientInfo".to_owned(), client.clone()));
-    fields.push(("ClientInfo".to_owned(), client));
-    fields.push(("ClientErrors".to_owned(), Value::List(Vec::new())));
-    object("system.dockerInfo", fields, Some(Value::Map(json)))
+    let fields = vec![("Info".to_owned(), server), ("ServerErrors".to_owned(), errors), ("UserName".to_owned(), Value::str("")), ("ClientInfo".to_owned(), client), ("ClientErrors".to_owned(), Value::NilSlice)];
+    Value::Object(Rc::new(Object { type_name: "system.dockerInfo".to_owned(), fields, methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(Value::Map(json)), display: None, embedded: vec![0] }))
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -242,22 +171,18 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
     let username = cli.config.index_username.clone();
     let mut out = format!("Client: {PLATFORM}\n Version:    {}\n Context:    {context}\n Debug Mode: {debug}\n\nServer:\n", env!("CARGO_PKG_VERSION"));
-    let response = cli.api()?.get_body("/info", &Query::new(), 64 << 20);
-    let info = match response {
-        Ok(body) => parse_json(&body).map_err(|e| Failure::general(e.0))?,
-        Err(super::api::ApiError::Connect(message)) => {
+    let info = match fetch(cli) {
+        Ok(raw) => gotype::typed(Some(&raw), gotypes::SYSTEM_INFO),
+        Err(InfoError::Connection(message)) => {
             cli.out(&out)?;
             return Err(Failure::general(message));
         }
-        Err(e) => {
+        Err(InfoError::Server(message)) => {
             cli.out(&out)?;
-            cli.err(&format!("ERROR: {}\n", e.message()))?;
+            cli.err(&format!("ERROR: {message}\n"))?;
             return Err(Failure::general("errors pretty printing info"));
         }
     };
-    let mut info = info;
-    fill_present(&mut info, ZEROS);
-    fill_zeros(&mut info, OMITTED);
     let line = |out: &mut String, label: &str, value: String| out.push_str(&format!("{label} {value}\n"));
     let non_empty = |out: &mut String, label: &str, value: String| {
         if !value.is_empty() {
@@ -366,8 +291,8 @@ fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
         line(&mut out, "  System Time:", text(&info, "SystemTime"));
         line(&mut out, "  EventsListeners:", text(&info, "NEventsListener"));
     }
-    non_empty(&mut out, " HTTP Proxy:", text(&info, "HttpProxy"));
-    non_empty(&mut out, " HTTPS Proxy:", text(&info, "HttpsProxy"));
+    non_empty(&mut out, " HTTP Proxy:", text(&info, "HTTPProxy"));
+    non_empty(&mut out, " HTTPS Proxy:", text(&info, "HTTPSProxy"));
     non_empty(&mut out, " No Proxy:", text(&info, "NoProxy"));
     non_empty(&mut out, " Username:", username.unwrap_or_default());
     let labels = strings(&info, "Labels");
@@ -378,7 +303,7 @@ fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
         }
     }
     line(&mut out, " Experimental:", info.get("ExperimentalBuild").is_some_and(Value::truthy).to_string());
-    if let Some(registry) = info.get("RegistryConfig").filter(|r| !matches!(r, Value::Nil)) {
+    if let Some(registry) = info.get("RegistryConfig").filter(|r| r.truthy()) {
         let cidrs = strings(registry, "InsecureRegistryCIDRs");
         let index = match registry.get("IndexConfigs") {
             Some(Value::Map(entries)) => entries.clone(),
@@ -415,13 +340,13 @@ fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
             out.push_str(&format!("   Base: {}, Size: {}\n", text(p, "Base"), text(p, "Size")));
         }
     }
-    if let Some(firewall) = info.get("FirewallBackend").filter(|f| !matches!(f, Value::Nil)) {
+    if let Some(firewall) = info.get("FirewallBackend").filter(|f| f.truthy()) {
         line(&mut out, " Firewall Backend:", text(firewall, "Driver"));
         for (k, v) in pairs(firewall, "Info") {
             out.push_str(&format!("  {k}: {v}\n"));
         }
     }
-    if let Some(nri) = info.get("NRI").filter(|n| !matches!(n, Value::Nil)) {
+    if let Some(nri) = info.get("NRI").filter(|n| n.truthy()) {
         out.push_str(" NRI:\n");
         for (k, v) in pairs(nri, "Info") {
             out.push_str(&format!("  {k}: {v}\n"));

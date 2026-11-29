@@ -451,9 +451,12 @@ fn detect(head: &[u8]) -> Compression {
 }
 
 /// go-archive's `DecompressStream`, which `Untar` reads an archive
-/// through: plain tar as it is, gzip in this process, xz through the `xz`
+/// through: plain tar as it is, gzip in this process as Go decodes it, xz
+/// through the `xz`
 /// executable on `PATH` as Docker runs it. Docker decompresses bzip2 and
-/// zstd in process too; this client has no decoder for them and says so.
+/// zstd in process; this client has no decoder of its own for them, so it
+/// runs `bzip2` or `zstd` from `PATH` the same way, and says so when
+/// there is none.
 pub fn decompress<R: Read + Send + 'static>(mut src: R) -> io::Result<Box<dyn Read + Send>> {
     let mut head = Vec::with_capacity(10);
     while head.len() < 10 {
@@ -472,50 +475,43 @@ pub fn decompress<R: Read + Send + 'static>(mut src: R) -> io::Result<Box<dyn Re
     let stream = io::Cursor::new(head).chain(src);
     match kind {
         Compression::None => Ok(Box::new(stream)),
-        Compression::Gzip => Ok(Box::new(GoGzip(flate2::read::MultiGzDecoder::new(stream)))),
-        Compression::Xz => Ok(Box::new(Xz::spawn(stream)?)),
-        Compression::Bzip2 | Compression::Zstd => {
-            let name = if kind == Compression::Bzip2 { "bzip2" } else { "zstd" };
-            Err(io::Error::other(format!("ctrs client cannot decompress a {name} archive from the engine; it does not fall back to Docker")))
-        }
+        Compression::Gzip => Ok(Box::new(super::inflate::Gunzip::new(stream)?)),
+        Compression::Xz => Ok(Box::new(Filter::spawn("xz", stream).map_err(|e| missing("xz", e, None))?)),
+        Compression::Bzip2 => Ok(Box::new(Filter::spawn("bzip2", stream).map_err(|e| missing("bzip2", e, Some("bzip2")))?)),
+        Compression::Zstd => Ok(Box::new(Filter::spawn("zstd", stream).map_err(|e| missing("zstd", e, Some("zstd")))?)),
     }
 }
 
-/// flate2's gzip errors, worded as Go's `compress/gzip` words them.
-struct GoGzip<R>(R);
-
-impl<R: Read> Read for GoGzip<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf).map_err(|e| {
-            let text = e.to_string();
-            match e.kind() {
-                io::ErrorKind::UnexpectedEof => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
-                _ if text.contains("invalid gzip header") => io::Error::new(io::ErrorKind::InvalidData, "gzip: invalid header"),
-                _ if text.contains("checksum") => io::Error::new(io::ErrorKind::InvalidData, "gzip: invalid checksum"),
-                _ => e,
-            }
-        })
+/// The error for a decompressor that could not start: Go's `exec` words
+/// for one that is not on `PATH`, and for `bzip2` and `zstd`, which Docker
+/// decodes itself, what this client lacks.
+fn missing(program: &str, e: io::Error, in_docker: Option<&str>) -> io::Error {
+    if e.kind() != io::ErrorKind::NotFound {
+        return e;
+    }
+    let exec = format!("exec: \"{program}\": executable file not found in $PATH");
+    match in_docker {
+        None => io::Error::other(exec),
+        Some(format) => io::Error::other(format!("ctrs client decompresses a {format} archive from the engine with {program} on PATH, and there is none ({exec}); it does not fall back to Docker")),
     }
 }
 
-/// `xz -d -c -q` with the archive on its standard input, as go-archive's
-/// `cmdStream` runs it: its output is the archive, and a failure is the
-/// exit status and what it wrote to standard error.
-struct Xz {
+/// `PROGRAM -d -c -q` with the archive on its standard input, as
+/// go-archive's `cmdStream` runs `xz`: its output is the archive, and a
+/// failure is the exit status and what it wrote to standard error.
+struct Filter {
     child: std::process::Child,
     stdout: std::process::ChildStdout,
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
     feeder: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Xz {
-    fn spawn(mut input: impl Read + Send + 'static) -> io::Result<Xz> {
+impl Filter {
+    fn spawn(program: &str, mut input: impl Read + Send + 'static) -> io::Result<Filter> {
         use std::process::Stdio;
-        let mut child = std::process::Command::new("xz").args(["-d", "-c", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound { io::Error::other("exec: \"xz\": executable file not found in $PATH") } else { e }
-        })?;
+        let mut child = std::process::Command::new(program).args(["-d", "-c", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
-            return Err(io::Error::other("xz: no pipes"));
+            return Err(io::Error::other(format!("{program}: no pipes")));
         };
         let feeder = std::thread::spawn(move || {
             let _ = io::copy(&mut input, &mut stdin);
@@ -525,11 +521,11 @@ impl Xz {
             let _ = stderr.read_to_end(&mut text);
             text
         });
-        Ok(Xz { child, stdout, stderr: Some(stderr), feeder: Some(feeder) })
+        Ok(Filter { child, stdout, stderr: Some(stderr), feeder: Some(feeder) })
     }
 }
 
-impl Read for Xz {
+impl Read for Filter {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.stdout.read(buf)?;
         if n > 0 || buf.is_empty() {
@@ -548,7 +544,7 @@ impl Read for Xz {
     }
 }
 
-impl Drop for Xz {
+impl Drop for Filter {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1046,7 +1042,7 @@ fn create<R: Read>(reader: &mut Reader<R>, path: &Path, h: &Header, dest: &Path)
         }
     }
     if !ignored.is_empty() {
-        super::lifecycle::log_error(&format!("ignored xattrs in archive: underlying filesystem doesn't support them: {}", ignored.join(", ")));
+        super::super::log::warn("ignored xattrs in archive: underlying filesystem doesn't support them", &[("errors", &format!("[{}]", ignored.join(" ")))]);
     }
     let target_is_symlink = link_target.as_ref().is_some_and(|t| std::fs::symlink_metadata(t).is_ok_and(|m| m.file_type().is_symlink()));
     if h.kind != Kind::Symlink && !target_is_symlink {

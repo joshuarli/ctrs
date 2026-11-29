@@ -1,7 +1,11 @@
-# NAME<TAB>ARGUMENTS (shell words)[<TAB>server]. Each case runs against
+# NAME<TAB>ARGUMENTS (shell words)[<TAB>OPTIONS]. Each case runs against
 # fake_engine.py; expected/NAME.{out,err,code,requests} hold the pinned
-# Docker CLI's answer. "server" compares stdout from its "Server:" line on,
-# because the client section is the client's own identity.
+# Docker CLI's answer. OPTIONS are space-separated: "server" compares stdout
+# from its "Server:" line on, because the client section is the client's own
+# identity; "routes=FILE" answers from that file of fixtures/ instead of
+# routes.txt (routes-ctrs.txt has ctrs's shape of the same objects:
+# alphabetical keys, fields missing and added); "api=VERSION" answers as an
+# engine of that API version instead of 1.47.
 ps	ps -a
 ps-no-trunc	ps -a --no-trunc
 ps-json	ps -a --format json
@@ -92,3 +96,52 @@ container-prune	container prune -f
 container-prune-filters	container prune -f --filter until=24h --filter label=a=b
 container-prune-bad-filter	container prune -f --filter nofilter
 container-prune-arguments	container prune -f extra
+# Lane C8. Templates over Docker's Go types: whole structs as Go's fmt
+# prints them, json as encoding/json encodes them, from both the
+# reference shape and ctrs's (routes-ctrs.txt).
+inspect-structs	inspect -f '{{.State}}|{{.Mounts}}|{{.NetworkSettings.Ports}}|{{.Config.ExposedPorts}}|{{print .State}}|{{.HostConfig.Init}}' web
+inspect-structs-ctrs	inspect -f '{{.State}}|{{.Mounts}}|{{.NetworkSettings.Ports}}|{{.State.Health}}|{{range .State.Health.Log}}{{.Start}} {{json .End}}{{end}}' web	routes=routes-ctrs.txt
+inspect-json-ctrs	inspect -f '{{json .State}}|{{json .Config}}|{{json .NetworkSettings}}|{{json .HostConfig.PortBindings}}' web	routes=routes-ctrs.txt
+container-inspect-struct-ctrs	container inspect -f '{{.}}' web	routes=routes-ctrs.txt
+container-inspect-hostconfig-ctrs	container inspect -f '{{.HostConfig}}|{{json .HostConfig}}' web	routes=routes-ctrs.txt
+inspect-engine-field-ctrs	inspect -f '{{.CtrsVm}} {{.State.Error}}x {{index .Config.Labels "nope"}}y {{.Config.Labels.nope}}' web	routes=routes-ctrs.txt
+inspect-missing-field-ctrs	inspect -f '{{.Nope}}' web	routes=routes-ctrs.txt
+image-inspect-struct-ctrs	image inspect -f '{{.}}|{{json .}}' nginx:1.27	routes=routes-ctrs.txt
+image-inspect-config-ctrs	image inspect -f '{{.Config}}|{{json .Config}}|{{.Metadata}}|{{.RootFS}}' nginx:1.27	routes=routes-ctrs.txt
+network-inspect-struct-ctrs	network inspect -f '{{.}}|{{json .}}|{{.Created}}' c4net	routes=routes-ctrs.txt
+volume-inspect-struct-ctrs	volume inspect -f '{{.}}|{{json .}}' c4vol	routes=routes-ctrs.txt
+info-json-plugins-ctrs	info --format '{{json .Plugins}}'	routes=routes-ctrs.txt
+info-structs-ctrs	info --format '{{.Plugins}}|{{.Swarm}}|{{.RegistryConfig}}|{{json .RegistryConfig}}|{{.Runtimes}}|{{.DefaultAddressPools}}|{{.ContainerdCommit}}|{{.}}|{{json .Swarm}}'	routes=routes-ctrs.txt
+info-unknown-field-ctrs	info --format '{{.CtrsGuest}}'	routes=routes-ctrs.txt
+info-server-ctrs	info	server routes=routes-ctrs.txt
+# info when the engine answers with an error, and answers that break off.
+info-format-engine-error	info --format '{{.ServerVersion}}|{{.ServerErrors}}|{{json .Plugins}}|{{.Swarm}}'	routes=routes-failing.txt
+info-engine-error	info	server routes=routes-failing.txt
+info-format-cut	info --format '{{.ID}}|{{.ServerErrors}}'	routes=routes-cut.txt
+info-cut	info	server routes=routes-cut.txt
+system-df-cut	system df	routes=routes-cut.txt
+container-prune-cut	container prune -f	routes=routes-cut.txt
+image-prune-cut	image prune -f	routes=routes-cut.txt
+network-prune-cut	network prune -f	routes=routes-cut.txt
+volume-prune-cut	volume prune -f	routes=routes-cut.txt
+system-prune-cut	system prune -f	routes=routes-cut.txt
+ps-cut	ps -a	routes=routes-cut.txt
+# image inspect --platform: API 1.49 and up.
+image-inspect-platform-old	image inspect --platform linux/arm64 nginx:1.27
+image-inspect-platform-empty-old	image inspect --platform '' nginx:1.27
+image-inspect-platform	image inspect --platform linux/arm64 -f '{{.Os}}' nginx:1.27	api=1.54
+image-inspect-platform-empty	image inspect --platform '' -f '{{.Os}}' nginx:1.27	api=1.54
+image-inspect-platform-bad	image inspect --platform bogus/x/y/z nginx:1.27	api=1.54
+# ps asks for sizes when executing the template reads .Size.
+ps-size-if-false	ps -a --format '{{if false}}{{.Size}}{{end}}x'
+ps-size-json-var	ps -a --format '{{$x := .}}{{json $x}}'
+ps-size-with	ps -a --format '{{with .}}{{.Size}}{{end}}'
+ps-size-comment	ps -a --format '{{.Names}}{{/* .Size */}}'
+ps-size-false-flag	ps -a --size=false --format '{{.Size}}'
+# CSV fields of flag values, with Go's columns.
+create-mount-csv	create --mount 'type=volume,"x' alpine
+create-network-csv	create --network 'name="n1,alias=a' alpine
+# Log levels.
+debug-info	-D info --format '{{.ClientInfo.Debug}}'
+log-level-bad	--log-level bogus ps
+log-level-upper	-l DEBUG ps -q

@@ -41,7 +41,7 @@ pub fn header(columns: &[(&str, &str)]) -> Value {
         let last = name.rsplit('.').next().unwrap_or("").replace(['-', '_'], " ");
         Ok(Value::Str(last))
     });
-    Value::Object(Rc::new(Object { type_name: "formatter.SubHeaderContext".to_owned(), fields, methods: vec![("Label".to_owned(), label)], missing: Missing::NoValue, marshal: Marshal::Fields, json: None, display: None }))
+    Value::Object(Rc::new(Object { type_name: "formatter.SubHeaderContext".to_owned(), fields, methods: vec![("Label".to_owned(), label)], missing: Missing::NoValue, marshal: Marshal::Fields, json: None, display: None, embedded: Vec::new() }))
 }
 
 /// `formatter.Context.Write`: every row through the template, then, for a
@@ -87,6 +87,7 @@ pub fn context(type_name: &str, fields: Vec<(&str, Value)>, methods: Vec<(&str, 
         marshal: Marshal::SortedEscaped,
         json: None,
         display: None,
+        embedded: Vec::new(),
     }))
 }
 
@@ -190,10 +191,23 @@ fn scale<'u>(mut size: f64, base: f64, units: &[&'u str]) -> (f64, &'u str) {
     (size, units[i])
 }
 
-/// Go's `time.Unix(secs, 0).String()` in the local zone:
-/// `2006-01-02 15:04:05 -0700 MST`.
-pub fn local_time(secs: i64) -> String {
-    let t: libc::time_t = secs as libc::time_t;
+/// A Unix time in the local zone, as `localtime_r` gives it.
+pub struct LocalTime {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// Seconds east of UTC.
+    pub offset: i64,
+    /// The zone's abbreviation, empty when the C library has none.
+    pub zone: String,
+}
+
+/// `secs` in the local zone; `None` when the C library cannot convert it.
+pub fn localtime(secs: i64) -> Option<LocalTime> {
+    let t = libc::time_t::try_from(secs).ok()?;
     // SAFETY: `tm` is plain integers and a pointer, for which all-zero bits
     // are valid; localtime_r fills it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -201,9 +215,8 @@ pub fn local_time(secs: i64) -> String {
     // localtime_r is the reentrant form and keeps no reference to them.
     let filled = unsafe { libc::localtime_r(&t, &mut tm) };
     if filled.is_null() {
-        return format!("{secs}");
+        return None;
     }
-    let offset = tm.tm_gmtoff;
     let zone = if tm.tm_zone.is_null() {
         String::new()
     } else {
@@ -211,24 +224,35 @@ pub fn local_time(secs: i64) -> String {
         // the C library's zone data, which outlives this call.
         unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_string_lossy().into_owned()
     };
-    let sign = if offset < 0 { '-' } else { '+' };
-    let abs = offset.abs();
-    let zone = if zone.is_empty() || zone.starts_with(['+', '-']) {
+    let field = |v: libc::c_int| u32::try_from(v).unwrap_or(0);
+    Some(LocalTime { year: i64::from(tm.tm_year) + 1900, month: field(tm.tm_mon + 1), day: field(tm.tm_mday), hour: field(tm.tm_hour), minute: field(tm.tm_min), second: field(tm.tm_sec), offset: tm.tm_gmtoff, zone })
+}
+
+/// Go's `time.Unix(secs, 0).String()` in the local zone:
+/// `2006-01-02 15:04:05 -0700 MST`.
+pub fn local_time(secs: i64) -> String {
+    let Some(t) = localtime(secs) else { return format!("{secs}") };
+    let sign = if t.offset < 0 { '-' } else { '+' };
+    let abs = t.offset.abs();
+    let zone = if t.zone.is_empty() || t.zone.starts_with(['+', '-']) {
         if abs % 3600 == 0 { format!("{sign}{:02}", abs / 3600) } else { format!("{sign}{:02}{:02}", abs / 3600, abs % 3600 / 60) }
     } else {
-        zone
+        t.zone
     };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}{:02} {zone}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        abs / 3600,
-        abs % 3600 / 60
-    )
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}{:02} {zone}", t.year, t.month, t.day, t.hour, t.minute, t.second, abs / 3600, abs % 3600 / 60)
+}
+
+/// `time.Unix(secs, 0).Format(time.RFC3339)` in the local zone, as
+/// logrus stamps a line.
+pub fn local_rfc3339(secs: i64) -> String {
+    let Some(t) = localtime(secs) else { return format!("{secs}") };
+    let zone = if t.offset == 0 {
+        "Z".to_owned()
+    } else {
+        let abs = t.offset.abs();
+        format!("{}{:02}:{:02}", if t.offset < 0 { '-' } else { '+' }, abs / 3600, abs % 3600 / 60)
+    };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}", t.year, t.month, t.day, t.hour, t.minute, t.second)
 }
 
 #[cfg(test)]

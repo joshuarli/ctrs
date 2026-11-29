@@ -1,0 +1,165 @@
+// Command gotypes writes crates/ctrs/src/docker_client/gotypes.rs: the
+// field order, Go names, JSON names and kinds of the Engine API types
+// Docker CLI 29.10.0 runs `--format` templates over, read by reflection
+// from the github.com/moby/moby/api and client versions that CLI vendors.
+//
+//	cd tests/client/gotypes && go run . > ../../../crates/ctrs/src/docker_client/gotypes.rs
+package main
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/api/types/volume"
+	"github.com/moby/moby/client"
+)
+
+// Types whose printing and JSON are their methods', not their fields'.
+var special = map[string]string{
+	"time.Time":            "Time",
+	"time.Duration":        "Duration",
+	"netip.Addr":           "Addr",
+	"netip.Prefix":         "Prefix",
+	"network.Port":         "Port",
+	"network.HardwareAddr": "HardwareAddr",
+	"fs.FileMode":          "FileMode",
+}
+
+var roots = []struct {
+	name string
+	t    reflect.Type
+}{
+	{"CONTAINER_INSPECT", reflect.TypeFor[container.InspectResponse]()},
+	{"IMAGE_INSPECT", reflect.TypeFor[client.ImageInspectResult]()},
+	{"NETWORK_INSPECT", reflect.TypeFor[network.Inspect]()},
+	{"VOLUME", reflect.TypeFor[volume.Volume]()},
+	{"SYSTEM_INFO", reflect.TypeFor[system.Info]()},
+	{"CONTAINER_INSPECT_PTR", reflect.TypeFor[*container.InspectResponse]()},
+	{"SYSTEM_INFO_PTR", reflect.TypeFor[*system.Info]()},
+}
+
+type gen struct {
+	index map[reflect.Type]int
+	order []reflect.Type
+}
+
+func (g *gen) id(t reflect.Type) int {
+	if i, ok := g.index[t]; ok {
+		return i
+	}
+	i := len(g.order)
+	g.index[t] = i
+	g.order = append(g.order, t)
+	if _, ok := special[t.String()]; ok {
+		return i
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		g.id(t.Elem())
+	case reflect.Map:
+		g.id(t.Key())
+		g.id(t.Elem())
+	case reflect.Struct:
+		for _, f := range fields(t) {
+			g.id(f.Type)
+		}
+	}
+	return i
+}
+
+func fields(t reflect.Type) []reflect.StructField {
+	var out []reflect.StructField
+	for i := range t.NumField() {
+		if f := t.Field(i); f.IsExported() {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (g *gen) kind(t reflect.Type) string {
+	if s, ok := special[t.String()]; ok {
+		return "Kind::Special(Special::" + s + ")"
+	}
+	switch t.Kind() {
+	case reflect.Bool:
+		return "Kind::Bool"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return "Kind::Int"
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "Kind::Uint"
+	case reflect.String:
+		return "Kind::Str"
+	case reflect.Interface:
+		return "Kind::Any"
+	case reflect.Pointer:
+		return fmt.Sprintf("Kind::Ptr(%d)", g.index[t.Elem()])
+	case reflect.Slice:
+		return fmt.Sprintf("Kind::Slice(%d)", g.index[t.Elem()])
+	case reflect.Array:
+		return fmt.Sprintf("Kind::Array(%d, %d)", g.index[t.Elem()], t.Len())
+	case reflect.Map:
+		return fmt.Sprintf("Kind::Map(%d, %d)", g.index[t.Key()], g.index[t.Elem()])
+	case reflect.Struct:
+		var b strings.Builder
+		b.WriteString("Kind::Struct(&[")
+		for _, f := range fields(t) {
+			tag := f.Tag.Get("json")
+			name, opts, _ := strings.Cut(tag, ",")
+			if name == "" && !f.Anonymous {
+				name = f.Name
+			}
+			field := fmt.Sprintf("Field::new(%q, %q, %d)", f.Name, name, g.index[f.Type])
+			if f.Anonymous && name == "" {
+				field = fmt.Sprintf("Field::embedded(%q, %d)", f.Name, g.index[f.Type])
+			}
+			if tag == "-" {
+				panic("json:\"-\" on " + t.String() + "." + f.Name)
+			}
+			for _, o := range strings.Split(opts, ",") {
+				switch o {
+				case "omitempty":
+					field += ".omitempty()"
+				case "omitzero":
+					field += ".omitzero()"
+				case "", "string":
+					if o == "string" {
+						panic("string option on " + t.String() + "." + f.Name)
+					}
+				}
+			}
+			b.WriteString("\n        " + field + ",")
+		}
+		b.WriteString("\n    ])")
+		return b.String()
+	}
+	panic("unsupported kind " + t.String())
+}
+
+func main() {
+	g := &gen{index: map[reflect.Type]int{}}
+	for _, r := range roots {
+		g.id(r.t)
+	}
+	w := os.Stdout
+	fmt.Fprintln(w, "//! The Engine API types Docker CLI 29.10.0 runs templates over, from the")
+	fmt.Fprintln(w, "//! github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors: written by")
+	fmt.Fprintln(w, "//! `tests/client/gotypes` (`go run .`); do not edit.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "use super::gotype::{Field, Kind, Special, Type};")
+	fmt.Fprintln(w)
+	for _, r := range roots {
+		fmt.Fprintf(w, "pub const %s: u16 = %d;\n", r.name, g.index[r.t])
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "pub static TYPES: [Type; %d] = [\n", len(g.order))
+	for _, t := range g.order {
+		fmt.Fprintf(w, "    Type::new(%q, %s),\n", t.String(), g.kind(t))
+	}
+	fmt.Fprintln(w, "];")
+}

@@ -7,6 +7,8 @@
 use std::fmt::Write;
 use std::rc::Rc;
 
+use super::gotype::Go;
+
 /// A method that takes arguments, such as `.Label "key"`.
 pub type Method = Rc<dyn Fn(&[Value]) -> Result<Value, String>>;
 
@@ -42,11 +44,36 @@ pub struct Object {
     pub json: Option<Value>,
     /// What printing shows, for a Go type with a `String` method.
     pub display: Option<String>,
+    /// The indices of embedded structs in `fields`, whose own fields a
+    /// lookup finds when the struct has no field of that name.
+    pub embedded: Vec<usize>,
 }
 
 impl Object {
+    /// The struct's fields as `fmt` prints them: `{a b …}`.
+    pub fn print_fields(&self, out: &mut String) {
+        out.push('{');
+        for (i, (_, v)) in self.fields.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            v.print_into(out, false);
+        }
+        out.push('}');
+    }
+
     pub fn field(&self, name: &str) -> Option<&Value> {
-        self.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+        if let Some((_, v)) = self.fields.iter().find(|(k, _)| k == name) {
+            return Some(v);
+        }
+        self.embedded.iter().find_map(|i| match self.fields.get(*i).map(|(_, v)| v) {
+            Some(Value::Object(inner)) => inner.field(name),
+            Some(Value::Go(g)) => match g.target() {
+                Some(Value::Object(inner)) => inner.field(name),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 }
 
@@ -72,10 +99,10 @@ pub enum Value {
     /// Go encodes the struct the engine marshalled it from.
     Map(Vec<(String, Value)>),
     Object(Rc<Object>),
-    /// A zero value Docker's Go type gives a field the engine left out: it
-    /// evaluates as the value inside, and `json` leaves it out, as Go's
-    /// `omitempty` does.
-    Zeroed(Box<Value>),
+    /// A value of one of Docker's Go types that the kinds above do not
+    /// hold: a pointer, a map with keys that are not strings, or a type
+    /// printed and encoded by its own methods.
+    Go(Rc<Go>),
 }
 
 impl std::fmt::Debug for Value {
@@ -89,26 +116,19 @@ impl Value {
         Value::Str(text.into())
     }
 
-    /// The value itself, without a [`Value::Zeroed`] wrapper.
-    pub fn plain(&self) -> &Value {
-        match self {
-            Value::Zeroed(inner) => inner.plain(),
-            other => other,
-        }
-    }
-
     /// A map lookup.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        match self.plain() {
-            Value::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.plain()),
+        match self {
+            Value::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             Value::Object(o) => o.field(key),
+            Value::Go(g) => g.target()?.get(key),
             _ => None,
         }
     }
 
     /// An integer, from an int or an integral JSON number.
     pub fn as_i64(&self) -> Option<i64> {
-        match self.plain() {
+        match self {
             Value::Int(i) => Some(*i),
             Value::Number(n) => n.parse().ok(),
             Value::Float(f) if f.fract() == 0.0 => Some(*f as i64),
@@ -117,7 +137,7 @@ impl Value {
     }
 
     pub fn as_list(&self) -> &[Value] {
-        match self.plain() {
+        match self {
             Value::List(items) => items,
             _ => &[],
         }
@@ -125,7 +145,7 @@ impl Value {
 
     /// Text for a string-like value; empty otherwise.
     pub fn text(&self) -> &str {
-        match self.plain() {
+        match self {
             Value::Str(s) | Value::Number(s) => s,
             _ => "",
         }
@@ -138,9 +158,25 @@ impl Value {
         out
     }
 
-    fn print_into(&self, out: &mut String, top: bool) {
+    /// What a template action prints: `text/template`'s `printableValue`,
+    /// which follows a pointer before `fmt` prints the value.
+    pub fn template_print(&self) -> String {
         match self {
-            Value::Zeroed(inner) => inner.print_into(out, top),
+            Value::Go(g) => g.template_print(),
+            Value::Object(o) if o.display.is_none() && o.type_name.starts_with('*') => {
+                let mut out = String::new();
+                o.print_fields(&mut out);
+                out
+            }
+            other => other.sprint(),
+        }
+    }
+
+    /// `fmt.Sprint` into `out`: `top` is depth 0, where a pointer to a
+    /// struct prints as `&{…}`; below it, a pointer prints as an address.
+    pub fn print_into(&self, out: &mut String, top: bool) {
+        match self {
+            Value::Go(g) => g.print_into(out, top),
             Value::Unset => out.push_str(if top { "<no value>" } else { "<nil>" }),
             Value::Nil => out.push_str("<nil>"),
             Value::NilSlice => out.push_str("[]"),
@@ -178,17 +214,14 @@ impl Value {
                     out.push_str(text);
                     return;
                 }
-                if top && o.type_name.starts_with('*') {
+                if o.type_name.starts_with('*') {
+                    if !top {
+                        out.push_str(super::gotype::ADDRESS);
+                        return;
+                    }
                     out.push('&');
                 }
-                out.push('{');
-                for (i, (_, v)) in o.fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    v.print_into(out, false);
-                }
-                out.push('}');
+                o.print_fields(out);
             }
         }
     }
@@ -196,7 +229,6 @@ impl Value {
     /// The Go type name, as template errors print it.
     pub fn type_name(&self) -> String {
         match self {
-            Value::Zeroed(inner) => inner.type_name(),
             Value::Unset | Value::Nil => "<nil>".to_owned(),
             Value::NilSlice => "[]interface {}".to_owned(),
             Value::NilMap => "map[string]interface {}".to_owned(),
@@ -208,13 +240,13 @@ impl Value {
             Value::List(_) => "[]interface {}".to_owned(),
             Value::Map(_) => "map[string]interface {}".to_owned(),
             Value::Object(o) => o.type_name.clone(),
+            Value::Go(g) => g.type_name().to_owned(),
         }
     }
 
     /// Go's template truth.
     pub fn truthy(&self) -> bool {
         match self {
-            Value::Zeroed(inner) => inner.truthy(),
             Value::Unset | Value::Nil | Value::NilSlice | Value::NilMap => false,
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
@@ -224,6 +256,7 @@ impl Value {
             Value::List(items) => !items.is_empty(),
             Value::Map(entries) => !entries.is_empty(),
             Value::Object(_) => true,
+            Value::Go(g) => g.truthy(),
         }
     }
 
@@ -245,7 +278,7 @@ impl Value {
     }
 
     fn marshal_any_into(&self, out: &mut String) {
-        match self.plain() {
+        match self {
             Value::Number(n) => out.push_str(&format_float_json(n.parse().unwrap_or(0.0))),
             Value::Map(entries) => {
                 out.push('{');
@@ -275,7 +308,7 @@ impl Value {
 
     fn json_into(&self, out: &mut String, escape_html: bool) {
         match self {
-            Value::Zeroed(inner) => inner.json_into(out, escape_html),
+            Value::Go(g) => g.json_value().json_into(out, escape_html),
             Value::Unset | Value::Nil | Value::NilSlice | Value::NilMap => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Int(i) => {
@@ -296,8 +329,7 @@ impl Value {
             }
             Value::Map(entries) => {
                 out.push('{');
-                let present = entries.iter().filter(|(_, v)| !matches!(v, Value::Zeroed(_)));
-                for (i, (k, v)) in present.enumerate() {
+                for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
@@ -479,7 +511,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Number(_) | Value::Int(_) | Value::Float(_) => "number",
             Value::Bool(_) => "bool",
-            Value::Zeroed(inner) => inner.json_kind(),
+            Value::Go(_) => "object",
             Value::Unset | Value::Nil | Value::NilSlice | Value::NilMap => "null",
         }
     }

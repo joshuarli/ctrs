@@ -382,28 +382,36 @@ fn use_api_socket_is_refused_before_any_request() {
     assert!(engine.targets().iter().all(|t| !t.contains("/containers/create")), "nothing is created: {:?}", engine.targets());
 }
 
-/// The fixture engine of `tests/client/`: answers from `routes.txt`, as
-/// `fake_engine.py` does for the oracle capture.
-fn fixture_engine() -> FakeEngine {
+/// `routes.txt`'s `200-cut`: half a body, then the connection closes.
+const CUT: u16 = 0;
+
+/// The fixture engine of `tests/client/`: answers from `routes` (in
+/// `fixtures/`) as an engine of API `api`, as `fake_engine.py` does for the
+/// oracle capture.
+fn fixture_engine(routes: &str, api: &'static str) -> FakeEngine {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client/fixtures");
-    let routes: Vec<(String, String, u16, String)> = std::fs::read_to_string(dir.join("routes.txt"))
+    let routes: Vec<(String, String, u16, String)> = std::fs::read_to_string(dir.join(routes))
         .unwrap()
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .map(|l| {
             let mut parts = l.splitn(4, ' ');
             let (m, p, s, r) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-            (m.to_owned(), p.to_owned(), s.parse().unwrap(), r.to_owned())
+            (m.to_owned(), p.to_owned(), if s == "200-cut" { CUT } else { s.parse().unwrap() }, r.to_owned())
         })
         .collect();
     FakeEngine::start(move |seen| {
-        let head = "Api-Version: 1.47\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n";
+        let head = format!("Api-Version: {api}\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n");
         let path = seen.target.split('?').next().unwrap_or("");
-        let path = path.strip_prefix("/v1.47").unwrap_or(path);
+        let path = path.strip_prefix(&format!("/v{api}")).unwrap_or(path);
         if path == "/_ping" {
             return Answer::raw(format!("HTTP/1.1 200 OK\r\n{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n").as_bytes());
         }
         let found = routes.iter().find(|(m, p, _, _)| *m == seen.method && p == path);
+        if let Some((_, _, CUT, file)) = found {
+            let body = std::fs::read_to_string(dir.join(file)).unwrap();
+            return Answer::raw(format!("HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), &body[..body.len() / 2]).as_bytes());
+        }
         let (status, body) = match found {
             Some((_, _, 200, file)) => (200, std::fs::read_to_string(dir.join(file)).unwrap()),
             Some((_, _, status, message)) => (*status, format!("{{\"message\":{message:?}}}\n")),
@@ -461,8 +469,10 @@ fn words(line: &str) -> Vec<String> {
 }
 
 /// The normalization `tests/client/run.py` declares: relative times and
-/// the padding their width changes; the client's name in messages.
+/// the padding their width changes; the client's name in messages; the
+/// addresses Go's `fmt` prints for pointers, which differ from run to run.
 fn normalized(text: &str) -> String {
+    let text = &addresses(text);
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
         let mut words: Vec<String> = Vec::new();
@@ -502,9 +512,27 @@ fn normalized(text: &str) -> String {
     out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ")
 }
 
+/// `0x` and six or more hex digits, as `0xADDRESS`.
+fn addresses(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("0x") {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 2..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        if digits >= 6 {
+            out.push_str("0xADDRESS");
+        } else {
+            out.push_str(&rest[at..at + 2 + digits]);
+        }
+        rest = &rest[at + 2 + digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
 fn fixture_cases_match_the_pinned_docker_cli() {
-    let engine = fixture_engine();
+    let mut engines: Vec<((String, String), FakeEngine)> = Vec::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client");
     let cases = std::fs::read_to_string(root.join("cases.txt")).unwrap();
     let mut failures = Vec::new();
@@ -512,7 +540,15 @@ fn fixture_cases_match_the_pinned_docker_cli() {
     for line in cases.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
         let mut columns = line.split('\t');
         let (name, args) = (columns.next().unwrap(), columns.next().unwrap());
-        let server_only = columns.next() == Some("server");
+        let options: Vec<&str> = columns.next().unwrap_or("").split(' ').collect();
+        let server_only = options.contains(&"server");
+        let option = |key: &str, default: &str| options.iter().find_map(|o| o.strip_prefix(key)).unwrap_or(default).to_owned();
+        let key = (option("routes=", "routes.txt"), option("api=", "1.47"));
+        if !engines.iter().any(|(k, _)| *k == key) {
+            let api: &'static str = Box::leak(key.1.clone().into_boxed_str());
+            engines.push((key.clone(), fixture_engine(&key.0, api)));
+        }
+        let engine = &engines.iter().find(|(k, _)| *k == key).expect("started above").1;
         let part = |s: String| if server_only { s.find("Server:").map_or(s.clone(), |at| s[at..].to_owned()) } else { s };
         let expected = |ext: &str| std::fs::read_to_string(root.join("expected").join(format!("{name}.{ext}"))).unwrap();
         let mut argv = vec!["-H".to_owned(), engine.host()];
@@ -585,7 +621,7 @@ fn custom_headers_come_from_the_environment_or_config_json() {
 
 #[test]
 fn config_json_formats_apply_unless_overridden() {
-    let engine = fixture_engine();
+    let engine = fixture_engine("routes.txt", "1.47");
     let config = scratch("formats");
     std::fs::write(config.join("config.json"), r#"{"psFormat":"{{.Names}}","imagesFormat":"{{.Repository}}:{{.Tag}}"}"#).unwrap();
     let dir = config.to_string_lossy().into_owned();
@@ -650,4 +686,17 @@ fn a_signal_while_saving_to_a_file_leaves_no_file_and_ends_the_client() {
         let _ = std::fs::remove_dir_all(&home);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_mode_comes_from_the_flag_or_the_environment() {
+    let engine = fixture_engine("routes.txt", "1.47");
+    let host = engine.host();
+    for (args, env, want) in [(&["info", "--format", "{{.ClientInfo.Debug}}"][..], &[][..], "false\n"), (&["-D", "info", "--format", "{{.ClientInfo.Debug}}"], &[], "true\n"), (&["info", "--format", "{{.ClientInfo.Debug}}"], &[("DEBUG", "1")], "true\n")] {
+        let mut argv = vec!["-H", host.as_str()];
+        argv.extend_from_slice(args);
+        let out = client(&argv, env);
+        assert_exit(&out, 0);
+        assert_eq!(text(&out.stdout), want, "{args:?} {env:?}: Docker CLI 29.10.0's debug.IsEnabled reads -D or DEBUG");
+    }
 }

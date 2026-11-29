@@ -1,0 +1,1 @@
+{<nil> 2026-11-29T05:24:47Z local map[a:b c4.vol:1] /var/lib/docker/volumes/c4vol/_data c4vol map[] local map[] <nil>}|{"CreatedAt":"2026-11-29T05:24:47Z","Driver":"local","Labels":{"a":"b","c4.vol":"1"},"Mountpoint":"/var/lib/docker/volumes/c4vol/_data","Name":"c4vol","Options":null,"Scope":"local"}

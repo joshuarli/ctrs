@@ -1,0 +1,3 @@
+# An engine whose /info fails with a server error, as a daemon that
+# answers but cannot report itself does. Same format as routes.txt.
+GET /info 500 c8 info failure

@@ -329,6 +329,20 @@ def cases() -> list[Case]:
         ("non-ASCII", '{"psFormat": \u00e9}'.encode()),
     ]:
         c.append(Case(f"config syntax {label}", ["pull", "-q", ref], config=text))
+    for label, text in [
+        ("string field", b'{"psFormat": 1}'),
+        ("map field", b'{"auths": []}'),
+        ("auth entry field", b'{"auths": {"' + REGISTRY.encode() + b'": {"auth": 1}}}'),
+        ("auths stay undecoded", b'{"auths": {"' + REGISTRY.encode() + b'": {"auth": "' + good.encode() + b'"}}, "psFormat": 2}'),
+        ("before an undecodable auth", b'{"auths": {"' + REGISTRY.encode() + b'": {"auth": "!!!"}}, "credHelpers": {"x": 1}}'),
+        ("list item", b'{"cliPluginsExtraDirs": ["/c8", 1]}'),
+        ("index-like key", b'{"auths": {"123": 1}}'),
+        ("key in another case", b'{"PSFORMAT": true}'),
+        ("plugin config", b'{"aliases": 3, "plugins": {"x": {"y": 1}}}'),
+        ("proxies", b'{"proxies": {"default": {"httpProxy": 1}}}'),
+        ("the first of two", b'{"credsStore": 1.5, "psFormat": []}'),
+    ]:
+        c.append(Case(f"config type {label}", ["pull", "-q", ref], config=text))
     for label, value in [("cut", '{"auths":'), ("array", "[1]"), ("second object", '{"auths": {}} {}'), ("closing brace after", '{"auths": {}} }'), ("base64", '{"auths": {"x": {"auth": "!!"}}}'), ("escape", '{"auths": {"\\q": {}}}')]:
         c.append(Case(f"DOCKER_AUTH_CONFIG {label}", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": good}}}, env={"DOCKER_AUTH_CONFIG": value}))
     ctx_env = {"DOCKER_HOST": "unix:///tmp/c4-config-host.sock"}

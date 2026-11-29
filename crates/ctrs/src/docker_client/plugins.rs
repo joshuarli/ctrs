@@ -108,17 +108,18 @@ impl Config {
 
     /// The plugin settings of a parsed `config.json`. Keys match as the
     /// Docker CLI's JSON decoding matches them: exactly, else ignoring case.
+    /// A value of the wrong kind decodes as nothing, as Go leaves it after
+    /// the warning `config.json`'s loader prints for it; a list item that
+    /// is not a path is skipped.
     pub fn from_value(dir: PathBuf, value: &Value) -> Result<Config, String> {
         let Value::Object(top) = value else { return Err("the configuration is not a JSON object".into()) };
         let extra_dirs = match field(top, "cliPluginsExtraDirs") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(dirs)) => dirs.iter().map(|d| d.as_str().map(PathBuf::from).ok_or("cliPluginsExtraDirs holds a value that is not a path")).collect::<Result<_, _>>()?,
-            Some(_) => return Err("cliPluginsExtraDirs is not a list of paths".into()),
+            Some(Value::Array(dirs)) => dirs.iter().filter_map(|d| d.as_str().map(PathBuf::from)).collect(),
+            _ => Vec::new(),
         };
         let aliases = match field(top, "aliases") {
-            None | Some(Value::Null) => BTreeMap::new(),
-            Some(Value::Object(m)) => m.iter().map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())).ok_or("aliases holds a value that is not a command")).collect::<Result<_, _>>()?,
-            Some(_) => return Err("aliases is not an object".into()),
+            Some(Value::Object(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned()))).collect(),
+            _ => BTreeMap::new(),
         };
         Ok(Config { dir, extra_dirs, aliases })
     }
@@ -374,7 +375,7 @@ fn forward(cli: &mut Cli, words: &[&str], args: &[String]) -> Result<(), Failure
     let buildkit = buildkit_env(&cli.env).map_err(|e| Failure::general(e.to_string()))?;
     let at = cli.argv.len() - args.len() - words.len();
     let command = cli.argv[at..].to_vec();
-    let broken = if cli.globals.debug || cli.env.get_os("DEBUG").is_some() { BrokenLinks::Keep } else { BrokenLinks::Skip };
+    let broken = if cli.debug_enabled() { BrokenLinks::Keep } else { BrokenLinks::Skip };
     let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, broken, &install_note(&cli.program)).map_err(|e| Failure::general(e.to_string()))? else {
         return Err(Failure::general(format!("{p}: {p} {} with the legacy builder is not implemented; it does not fall back to Docker", words.join(" "), p = cli.program)));
     };
@@ -976,15 +977,18 @@ mod tests {
     }
 
     #[test]
-    fn config_reads_extra_dirs_and_aliases_and_refuses_wrong_types() {
+    fn config_reads_extra_dirs_and_aliases_and_skips_wrong_types() {
         let v = serde_json::json!({"cliPluginsExtraDirs": ["/a", "/b"], "aliases": {"builder": "buildx"}, "auths": {}});
         let c = Config::from_value(PathBuf::from("/c"), &v).unwrap();
         assert_eq!(c.extra_dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(c.aliases.get("builder").map(String::as_str), Some("buildx"));
         let lower = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"clipluginsextradirs": ["/x"]})).unwrap();
         assert_eq!(lower.extra_dirs, [PathBuf::from("/x")]);
-        assert!(Config::from_value(PathBuf::from("/c"), &serde_json::json!({"cliPluginsExtraDirs": "/a"})).is_err());
-        assert!(Config::from_value(PathBuf::from("/c"), &serde_json::json!({"aliases": {"builder": 1}})).is_err());
+        let wrong = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"cliPluginsExtraDirs": "/a", "aliases": {"builder": 1, "x": "y"}})).unwrap();
+        assert!(wrong.extra_dirs.is_empty(), "Go leaves a field of the wrong JSON kind empty");
+        assert_eq!(wrong.aliases.into_iter().collect::<Vec<_>>(), [("x".to_owned(), "y".to_owned())]);
+        let items = Config::from_value(PathBuf::from("/c"), &serde_json::json!({"cliPluginsExtraDirs": [1, "/b"]})).unwrap();
+        assert_eq!(items.extra_dirs, [PathBuf::from("/b")]);
     }
 
     #[test]

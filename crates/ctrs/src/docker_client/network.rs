@@ -496,9 +496,7 @@ fn fetch(cli: &mut Cli, name: &str, verbose: bool) -> Result<(Value, Vec<u8>), F
     }
     let api = cli.api()?;
     let raw = api.get_body(&format!("/networks/{id}"), &query, 64 << 20)?;
-    let mut value = parse_json(&raw).map_err(|e| Failure::general(e.0))?;
-    inspect::fill_zeros(&mut value, inspect::NETWORK_ZEROS);
-    Ok((value, raw))
+    Ok((inspect::typed(&raw, "network", false)?, raw))
 }
 
 pub fn ls(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {

@@ -105,7 +105,7 @@ pub const PLATFORM: &str = "ctrs";
 
 /// A Go struct value for templates, with an optional JSON view.
 pub fn object(type_name: &str, fields: Vec<(&str, Value)>, json: Option<Value>) -> Value {
-    Value::Object(Rc::new(Object { type_name: type_name.to_owned(), fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(), methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json, display: None }))
+    Value::Object(Rc::new(Object { type_name: type_name.to_owned(), fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(), methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json, display: None, embedded: Vec::new() }))
 }
 
 pub fn run(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {

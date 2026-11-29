@@ -3,7 +3,7 @@
 
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
-        [--group c1|c3|c4|c7|all] [--select REGEX]
+        [--group c1|c3|c4|c7|c8|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
 against the reference engine and the ctrs engine. Both engines get the same
@@ -19,7 +19,8 @@ under test. Cells, as docs/roadmap.md defines them:
 Comparison is on exit status, stdout and stderr. Declared normalizations,
 and nothing else: the client's name in usage and help text (`docker` reads
 as `ctrs client`); relative times ("3 minutes ago", "Up 2 hours") and the
-column padding they change; containerd's temporary mount names; across
+column padding they change; containerd's temporary mount names; the
+addresses Go's fmt prints for pointers inside structs; across
 engines also object IDs and absolute timestamps (event `time` fields
 included). Per case, and declared in cases(): a client section that is the
 client's own identity is left out ("server" part); rows Docker orders by Go
@@ -59,6 +60,9 @@ formats. Every cell's PATH is the stub helper directory and the system
 directories only; helpers named docker-credential-* resolve only from the
 stubs, and a real helper on that PATH stops the run, so no case can reach
 the owner's keychain.
+Lane C8 cases (c8_cases) print whole structs and `json` of engine objects
+through Docker's Go types, `image inspect --platform`, and `-D` and `-l`
+log lines, whose clock reads as <time> (`times`).
 """
 
 import argparse
@@ -595,12 +599,42 @@ def c7_cases() -> list[Case]:
     return c
 
 
+def c8_cases() -> list[Case]:
+    """Lane C8: whole structs and `json` in templates as Docker's Go types
+    print and encode them, `image inspect --platform` (API 1.49), and the
+    lines logrus writes at the levels `-D` and `-l` set (`times`: each
+    line's clock)."""
+    c: list[Case] = []
+
+    def add(name: str, *args: str, **kw) -> None:
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c8", **kw))
+
+    add("inspect structs", "inspect", "-f", "{{.State.Status}} {{.Config.Labels}} {{.Mounts}} {{.HostConfig.RestartPolicy}} {{.HostConfig.LogConfig}} {{json .Config.Labels}} {{json .HostConfig.RestartPolicy}} {{json .HostConfig.LogConfig}}", "c1-web")
+    add("container inspect json fields", "container", "inspect", "-f", "{{json .State.Running}} {{json .Config.Cmd}} {{json .HostConfig.PortBindings}} {{.NetworkSettings.Ports}} {{.HostConfig.PortBindings}} {{json .Config.ExposedPorts}}", "c1-web")
+    add("inspect state struct", "inspect", "-f", "{{.State}} {{.State.Running}} {{.State.Health}} {{print .State.ExitCode}}", "c1-exited")
+    add("image inspect structs", "image", "inspect", "-f", "{{.RootFS}} {{json .RootFS}} {{.Config.Cmd}} {{json .Config.Env}} {{json .Config.Labels}} {{.Os}}", "{image}")
+    add("image inspect platform", "image", "inspect", "--platform", "linux/arm64", "-f", "{{.Os}}/{{.Architecture}}/{{.Variant}}", "{image}")
+    add("image inspect platform empty", "image", "inspect", "--platform", "", "-f", "{{.Os}}", "{image}")
+    add("image inspect platform bad", "image", "inspect", "--platform", "bogus/x/y/z", "{image}")
+    add("info structs", "info", "--format", "{{.Plugins}} {{json .Swarm}} {{.Swarm}} {{json .RegistryConfig.Mirrors}} {{.ContainerdCommit.ID | len | printf \"%d\"}}")
+    add("debug run", "-D", "run", "--rm", "{image}", "echo", "c8", times=True)
+    add("debug run stdin", "-D", "run", "--rm", "-i", "{image}", "cat", stdin="c8 data\n", times=True)
+    add("log level debug run", "-l", "debug", "run", "--rm", "{image}", "true", times=True)
+    add("debug stats missing", "-D", "stats", "--no-stream", "c8-missing", times=True)
+    add("log level fatal stats missing", "-l", "fatal", "stats", "--no-stream", "c8-missing")
+    add("ps format size read", "ps", "-a", "--filter", "name=c1-", "--format", "{{.Names}} {{if .Size}}sized{{end}}")
+    return c
+
+
 DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\b")
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
 TEMP_MOUNT = re.compile(r"containerd-mount\d+")
 SIZE = re.compile(r"\b\d+(\.\d+)?[kMGT]?B\b")
 JSON_TIME = re.compile(r'"(time|timeNano)":\d+')
+# The address Go's fmt prints for a pointer inside a struct, which differs
+# from run to run.
+GO_POINTER = re.compile(r"\b0x[0-9a-f]{6,}\b")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?( [A-Z]{2,5})?")
 
 
@@ -614,6 +648,7 @@ def program_name(text: str) -> str:
 
 def normalize(text: str, ids: bool, times: bool) -> str:
     text = DURATION.sub("<duration>", text)
+    text = GO_POINTER.sub("0xADDRESS", text)
     text = TEMP_MOUNT.sub("containerd-mount<n>", text)
     if ids:
         text = HEX_ID.sub("<id>", text)
@@ -792,7 +827,7 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
-    parser.add_argument("--group", default="all", help="c1, c3, c4, c7 or all")
+    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
     parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
@@ -853,7 +888,7 @@ def main() -> int:
     oracle_config = work / "oracle-config"
     oracle_config.mkdir()
     (oracle_config / "config.json").write_text(json.dumps({"auths": {args.registry or "c4-oracle.invalid": {"auth": registry_auth}}}))
-    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
+    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
     for case in selected:

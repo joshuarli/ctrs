@@ -148,10 +148,11 @@ fn list(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
     let limit = if parsed.bool("latest") && last == -1 { 1 } else { last };
     if !format.is_empty() {
         let tmpl = Template::parse("", &format).map_err(|e| Failure::general(format!("failed to parse template: {e}")))?;
-        if let Err(e) = tmpl.execute(&container_context(&Value::Map(Vec::new()), false), Options::default()) {
+        let (result, reads_size) = tmpl.reads_field(&container_context(&Value::Map(Vec::new()), false), Options::default(), CONTAINER_CONTEXT, "Size");
+        if let Err(e) = result {
             return Err(Failure::general(format!("failed to execute template: {}", e.message)));
         }
-        if !quiet && !size && !size_changed && (tmpl.mentions_field("Size") || format.contains("json .")) {
+        if !quiet && !size && !size_changed && reads_size {
             size = true;
         }
     }
@@ -233,6 +234,8 @@ fn int(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
+const CONTAINER_CONTEXT: &str = "*formatter.ContainerContext";
+
 /// A `ContainerContext` for one container summary.
 pub fn container_context(c: &Value, trunc: bool) -> Value {
     let id = text(c, "Id");
@@ -289,7 +292,7 @@ pub fn container_context(c: &Value, trunc: bool) -> Value {
         let Value::Str(name) = name else { return Err(format!("wrong type for value; expected string; got {}", name.type_name())) };
         Ok(Value::str(labels.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or("")))
     });
-    format::context("*formatter.ContainerContext", fields, vec![("Label", label)])
+    format::context(CONTAINER_CONTEXT, fields, vec![("Label", label)])
 }
 
 fn display_names(names: &[String], trunc: bool) -> String {
@@ -335,7 +338,7 @@ fn platform(c: &Value) -> Value {
         display.push('/');
         display.push_str(&variant);
     }
-    Value::Object(Rc::new(Object { type_name: "*formatter.Platform".to_owned(), fields: Vec::new(), methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(p.clone()), display: Some(display) }))
+    Value::Object(Rc::new(Object { type_name: "*formatter.Platform".to_owned(), fields: Vec::new(), methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: Some(p.clone()), display: Some(display), embedded: Vec::new() }))
 }
 
 fn health_status(c: &Value) -> String {

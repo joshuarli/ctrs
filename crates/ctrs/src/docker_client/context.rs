@@ -474,6 +474,7 @@ fn typed(doc: Value) -> Value {
             marshal: super::value::Marshal::Fields,
             json: None,
             display: None,
+            embedded: Vec::new(),
         }))
     };
     let metadata = object("store.Metadata", vec![("Name", field("Name")), ("Metadata", field("Metadata")), ("Endpoints", field("Endpoints"))]);
@@ -488,6 +489,7 @@ fn typed(doc: Value) -> Value {
         marshal: super::value::Marshal::Fields,
         json: Some(doc),
         display: None,
+        embedded: Vec::new(),
     }))
 }
 

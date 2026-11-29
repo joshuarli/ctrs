@@ -1,0 +1,5 @@
+invalid argument "name=\"n1,alias=a" for "--network" flag: parse error on line 1, column 6: bare " in non-quoted-field
+
+Usage:  docker create [OPTIONS] IMAGE [COMMAND] [ARG...]
+
+Run 'docker create --help' for more information
