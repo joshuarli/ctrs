@@ -3,7 +3,8 @@
 
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
-        [--group c1|c3|c4|c7|c8|c9|all] [--select REGEX]
+        [--registry HOST:PORT --registry-reset CMD [--tls-registry HOST:PORT]] \
+        [--group c1|c3|c4|c7|c8|c9|c10|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
 against the reference engine and the ctrs engine. Both engines get the same
@@ -61,6 +62,9 @@ formats. Every cell's PATH is the stub helper directory and the system
 directories only; helpers named docker-credential-* resolve only from the
 stubs, and a real helper on that PATH stops the run, so no case can reach
 the owner's keychain.
+Lane C10 cases (c10_cases) run `manifest` against `--registry` and a TLS
+registry, `--tls-registry`, refilled with fixed images before every
+cell; `--registry-reset` must empty both.
 Lane C8 cases (c8_cases) print whole structs and `json` of engine objects
 through Docker's Go types, `image inspect --platform`, and `-D` and `-l`
 log lines, whose clock reads as <time> (`times`).
@@ -152,6 +156,8 @@ class Case:
     stdout_tar: bool = False
     tar_times: bool = False
     registry: bool = False
+    # Needs the TLS registry (`--tls-registry`) too.
+    tls: bool = False
     plugin: bool = False
     # Sizes that vary between cells (an imported image's config holds its
     # creation time), read as <size>.
@@ -655,6 +661,99 @@ def c9_cases() -> list[Case]:
     return c
 
 
+def c10_cases() -> list[Case]:
+    """Lane C10: manifest inspect, create, annotate, push and rm against
+    the htpasswd registry over plain HTTP ({registry}) and a second one
+    with the same users over TLS with a self-signed certificate
+    ({tls_registry}), both emptied and then filled with
+    tests/client/registry_seed.py's fixed images before every cell. The
+    commands do not use the engine, so the cells show that neither
+    client's answer depends on it. Local lists are made by the Docker CLI
+    in the cell's own config directory; probes print the cell's manifest
+    store and what a push left in the registry."""
+    c: list[Case] = []
+    seed = ["@sh", "python3 -I {fixtures}/../registry_seed.py http://{registry} {registry_user}:{registry_password} && python3 -I {fixtures}/../registry_seed.py https://{tls_registry} {registry_user}:{registry_password}"]
+    auths = '{"auths": {"{registry}": {"auth": "{registry_auth}"}, "{tls_registry}": {"auth": "{registry_auth}"}}}'
+
+    def add(name: str, *args: str, **kw) -> None:
+        kw.setdefault("config", auths)
+        kw["setup"] = [seed, *kw.get("setup", [])]
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c10", registry=True, tls=True, **kw))
+
+    def made(*args: str) -> list[str]:
+        return ["@sh", "{docker} --config {tmp}/config manifest " + " ".join(args) + " >/dev/null"]
+
+    store = ["@sh", "cd {tmp}/config/manifests 2>/dev/null || { echo no store; exit 0; }; for d in *; do for f in \"$d\"/*; do echo \"== $f\"; cat \"$f\"; echo; done; done"]
+    pushed = lambda repo, ref, scheme="http", where="{registry}": ["@sh", f"curl -sk -u {{registry_user}}:{{registry_password}} -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' -H 'Accept: application/vnd.oci.image.index.v1+json' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' -H 'Accept: application/vnd.oci.image.manifest.v1+json' {scheme}://{where}/v2/{repo}/manifests/{ref}; echo"]
+    app = "{registry}/c10/app"
+    tls_app = "{tls_registry}/c10/app"
+    for command in ("manifest", "manifest inspect", "manifest create", "manifest annotate", "manifest push", "manifest rm"):
+        c.append(Case(f"help {command}", [*command.split(), "--help"], {}, help=True, group="c10"))
+    c.append(Case("help manifest command", ["help", "manifest", "push"], {}, help=True, group="c10"))
+    c.append(Case("manifest alone", ["manifest"], {}, group="c10"))
+    c.append(Case("manifest unknown command", ["manifest", "bogus"], {}, group="c10"))
+    for name, args in [("inspect no argument", []), ("inspect three arguments", ["a", "b", "c"])]:
+        c.append(Case(f"manifest {name}", ["manifest", "inspect", *args], {}, group="c10"))
+    c.append(Case("manifest create one argument", ["manifest", "create", "x"], {}, group="c10"))
+    c.append(Case("manifest annotate one argument", ["manifest", "annotate", "x"], {}, group="c10"))
+    c.append(Case("manifest push two arguments", ["manifest", "push", "a", "b"], {}, group="c10"))
+    c.append(Case("manifest rm no argument", ["manifest", "rm"], {}, group="c10"))
+    c.append(Case("manifest inspect bad flag", ["manifest", "inspect", "--bogus", "x"], {}, group="c10"))
+    c.append(Case("manifest annotate bad os-features", ["manifest", "annotate", "a", "b", "--os-features", 'x"y'], {}, group="c10"))
+    c.append(Case("manifest inspect bad reference", ["manifest", "inspect", "bad@@ref"], {}, group="c10"))
+
+    add("manifest inspect plain http", "manifest", "inspect", f"{app}:schema2")
+    add("manifest inspect schema2", "manifest", "inspect", "--insecure", f"{app}:schema2")
+    add("manifest inspect schema2 verbose", "manifest", "inspect", "--insecure", "-v", f"{app}:schema2")
+    add("manifest inspect oci verbose", "manifest", "inspect", "--insecure", "--verbose", f"{app}:oci")
+    add("manifest inspect windows verbose", "manifest", "inspect", "--insecure", "-v", f"{app}:win")
+    add("manifest inspect artifact verbose", "manifest", "inspect", "--insecure", "-v", f"{app}:artifact")
+    add("manifest inspect final newline", "manifest", "inspect", "--insecure", f"{app}:spaced")
+    add("manifest inspect config gone", "manifest", "inspect", "--insecure", f"{app}:noconfig")
+    add("manifest inspect index", "manifest", "inspect", "--insecure", f"{app}:index")
+    add("manifest inspect index verbose", "manifest", "inspect", "--insecure", "-v", f"{app}:index")
+    add("manifest inspect list", "manifest", "inspect", "--insecure", f"{app}:list")
+    add("manifest inspect list verbose", "manifest", "inspect", "--insecure", "-v", f"{app}:list")
+    add("manifest inspect missing tag", "manifest", "inspect", "--insecure", f"{app}:nosuch")
+    add("manifest inspect by digest", "manifest", "inspect", "--insecure", f"{app}@sha256:411b67a7744f6c6b2bd7598c0751dce3f368e2ef35185b10e3d489569e944e67")
+    add("manifest inspect no credentials", "manifest", "inspect", "--insecure", f"{app}:schema2", config="{}")
+    add("manifest inspect wrong password", "manifest", "inspect", "--insecure", f"{app}:schema2", config='{"auths": {"{registry}": {"auth": "YzR1c2VyOmM0LXdyb25n"}}}')
+    add("manifest inspect tls untrusted", "manifest", "inspect", f"{tls_app}:schema2")
+    add("manifest inspect tls insecure", "manifest", "inspect", "--insecure", "-v", f"{tls_app}:oci")
+    add("manifest inspect refused", "manifest", "inspect", "127.0.0.1:1/c10/app:1")
+
+    add("manifest create", "manifest", "create", "--insecure", "{registry}/c10/list:1", f"{app}:schema2", f"{app}:oci", probes=[store])
+    add("manifest create exists", "manifest", "create", "--insecure", "{registry}/c10/list:1", f"{app}:win", setup=[made("create", "--insecure", "{registry}/c10/list:1", f"{app}:schema2")], probes=[store])
+    add("manifest create amend", "manifest", "create", "--amend", "--insecure", "{registry}/c10/list:1", f"{app}:win", setup=[made("create", "--insecure", "{registry}/c10/list:1", f"{app}:schema2")], probes=[store])
+    add("manifest create from a list", "manifest", "create", "--insecure", "{registry}/c10/list:1", f"{app}:index", probes=[store])
+    add("manifest create plain http", "manifest", "create", "{registry}/c10/list:1", f"{app}:schema2", probes=[store])
+    add("manifest create bad list name", "manifest", "create", "bad@@ref", f"{app}:schema2")
+
+    two = [made("create", "--insecure", "{registry}/c10/list:1", f"{app}:schema2", f"{app}:oci")]
+    add("manifest annotate", "manifest", "annotate", "{registry}/c10/list:1", f"{app}:oci", "--os-features", "x,y,x", "--os-version", "1.2", "--variant", "v9", setup=two, probes=[store])
+    add("manifest annotate missing", "manifest", "annotate", "{registry}/c10/list:1", f"{app}:win", "--os", "linux", setup=two)
+    add("manifest annotate invalid arch", "manifest", "annotate", "{registry}/c10/list:1", f"{app}:oci", "--arch", "a b", setup=two, probes=[store])
+    add("manifest annotate no platform", "manifest", "annotate", "{registry}/c10/a:1", f"{app}:artifact", "--variant", "v1", setup=[made("create", "--insecure", "{registry}/c10/a:1", f"{app}:artifact")], probes=[store])
+    add("manifest inspect local list", "manifest", "inspect", "{registry}/c10/list:1", setup=two)
+    add("manifest inspect local list verbose", "manifest", "inspect", "-v", "{registry}/c10/list:1", setup=two)
+    add("manifest inspect local entry", "manifest", "inspect", "{registry}/c10/list:1", f"{app}:oci", setup=two)
+    add("manifest inspect local entry missing", "manifest", "inspect", "{registry}/c10/list:1", f"{app}:win", setup=two)
+
+    add("manifest push same repository", "manifest", "push", "--insecure", f"{app}:both", setup=[made("create", "--insecure", f"{app}:both", f"{app}:schema2", f"{app}:oci")], probes=[pushed("c10/app", "both")])
+    add("manifest push other repository", "manifest", "push", "--insecure", "{registry}/c10/list:1", setup=two, probes=[pushed("c10/list", "1"), store])
+    add("manifest push purge", "manifest", "push", "--insecure", "--purge", "{registry}/c10/list:1", setup=two, probes=[pushed("c10/list", "1"), store])
+    add("manifest push windows", "manifest", "push", "--insecure", "{registry}/c10/w:1", setup=[made("create", "--insecure", "{registry}/c10/w:1", f"{app}:win", f"{app}:schema2")], probes=[pushed("c10/w", "1")])
+    add("manifest push plain http", "manifest", "push", "{registry}/c10/list:1", setup=two, probes=[pushed("c10/list", "1")])
+    add("manifest push tls", "manifest", "push", "--insecure", "{tls_registry}/c10/list:1", setup=[made("create", "--insecure", "{tls_registry}/c10/list:1", f"{tls_app}:oci", f"{tls_app}:win")], probes=[pushed("c10/list", "1", "https", "{tls_registry}")])
+    add("manifest push no platform", "manifest", "push", "--insecure", "{registry}/c10/a:1", setup=[made("create", "--insecure", "{registry}/c10/a:1", f"{app}:artifact")])
+    add("manifest push other registry", "manifest", "push", "--insecure", "{tls_registry}/c10/x:1", setup=[made("create", "--insecure", "{tls_registry}/c10/x:1", f"{app}:oci")])
+    add("manifest push missing", "manifest", "push", "--insecure", "{registry}/c10/nosuch:1")
+
+    add("manifest rm", "manifest", "rm", "{registry}/c10/list:1", setup=two, probes=[store])
+    add("manifest rm missing and bad", "manifest", "rm", "{registry}/c10/list:1", "{registry}/c10/nosuch:1", "bad@@ref", setup=two, probes=[store])
+    return c
+
+
 DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\b")
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
@@ -672,6 +771,7 @@ def program_name(text: str) -> str:
     text = text.replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ").replace('"docker image ', '"ctrs client image ')
     text = re.sub(r"^  docker (\S)", r"  ctrs client \1", text, flags=re.M)
     text = re.sub(r"^\tdocker ", "\tctrs client ", text, flags=re.M)
+    text = re.sub(r"^    docker manifest ", "    ctrs client manifest ", text, flags=re.M).replace("**docker manifest**", "**ctrs client manifest**")
     return text.replace(", docker ", ", ctrs client ")
 
 
@@ -865,11 +965,12 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
-    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9 or all")
+    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9, c10 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
     parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
     parser.add_argument("--registry-user", default="c4user:c4pass", help="its user:password")
+    parser.add_argument("--tls-registry", default="", help="host:port of a second throwaway htpasswd registry, over TLS with a self-signed certificate and the same user, for the manifest cases")
     parser.add_argument("--registry-reset", default="", help="shell command that empties the registry, run before each registry cell")
     parser.add_argument("--plugins", default="", help="directory holding the pinned docker-buildx, for the plugin credential cases")
     args = parser.parse_args()
@@ -908,6 +1009,7 @@ def main() -> int:
         "client_sha256": sha256(client),
         "source": rev + ("+dirty" if dirty else ""),
         "registry": args.registry,
+        "tls_registry": args.tls_registry,
     }
     engines = {"reference": args.reference, "ctrs": args.ctrs}
     for label, host in engines.items():
@@ -926,12 +1028,15 @@ def main() -> int:
     oracle_config = work / "oracle-config"
     oracle_config.mkdir()
     (oracle_config / "config.json").write_text(json.dumps({"auths": {args.registry or "c4-oracle.invalid": {"auth": registry_auth}}}))
-    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() + c9_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
+    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() + c9_cases() + c10_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
     for case in selected:
         if case.registry and not args.registry:
             print(f"{case.name:40} skipped: no --registry")
+            continue
+        if case.tls and not args.tls_registry:
+            print(f"{case.name:40} skipped: no --tls-registry")
             continue
         if case.plugin and not args.plugins:
             print(f"{case.name:40} skipped: no --plugins")
@@ -939,7 +1044,7 @@ def main() -> int:
         results: dict[str, Run] = {}
         for label, host in engines.items():
             make_context(config_dir, host)
-            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins}
+            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "tls_registry": args.tls_registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins}
             if case.once:
                 values["since"] = str(int(time.time()) - 1)
                 for command in case.once:
