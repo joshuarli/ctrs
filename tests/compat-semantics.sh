@@ -484,6 +484,20 @@ if want logging; then
     has "fluentd-forward $field" "$field" printf '%s' "$fluent"
   done
   fails fluentd-unreachable "dial tcp 127.0.0.1:1: connect: connection refused" $D run --rm --log-driver fluentd --log-opt fluentd-address=127.0.0.1:1 "$I" true
+  # moby's fluentd parseConfig: its option set, Go's duration, integer and
+  # URL words, and fluent-logger's read timeout taken, as acks would use it.
+  named cs-fluent-opts
+  fluentd_create() { $D rm -f cs-fluent-opts >/dev/null 2>&1; $D create --name cs-fluent-opts --log-driver fluentd --log-opt fluentd-address=127.0.0.1:1 "$@" "$I" true >/dev/null && echo created; }
+  fails fluentd-async-connect-unknown "unknown log opt 'fluentd-async-connect' for fluentd log driver" fluentd_create --log-opt fluentd-async-connect=true
+  eq fluentd-read-timeout-taken created fluentd_create --log-opt fluentd-read-timeout=1s
+  fails fluentd-read-timeout-negative "invalid value for fluentd-read-timeout: value must be a duration that is non-negative" fluentd_create --log-opt fluentd-read-timeout=-1s
+  fails fluentd-write-timeout-unitless 'invalid value for fluentd-write-timeout: value must be a duration: time: missing unit in duration "5"' fluentd_create --log-opt fluentd-write-timeout=5
+  fails fluentd-retry-wait-unitless 'Error response from daemon: time: missing unit in duration "500"' fluentd_create --log-opt fluentd-retry-wait=500
+  fails fluentd-reconnect-interval-range 'invalid value for fluentd-async-reconnect-interval: value ("20m0s") must be between 100ms and 10s' fluentd_create --log-opt fluentd-async-reconnect-interval=20m
+  fails fluentd-max-retries-syntax 'strconv.ParseUint: parsing "-1": invalid syntax' fluentd_create --log-opt fluentd-max-retries=-1
+  fails fluentd-async-syntax 'strconv.ParseBool: parsing "maybe": invalid syntax' fluentd_create --log-opt fluentd-async=maybe
+  fails fluentd-address-port 'invalid fluentd-address (h:abc): parse "tcp://h:abc": invalid port ":abc" after host' $D create --name cs-fluent-opts --log-driver fluentd --log-opt fluentd-address=h:abc "$I" true
+  fails fluentd-address-path 'invalid fluentd-address (tcp://h/p): should not contain a path element' $D create --name cs-fluent-opts --log-driver fluentd --log-opt fluentd-address=tcp://h/p "$I" true
   fails journald-unavailable "journald" $D run --rm --log-driver journald "$I" true
   fails log-driver-unknown 'error looking up logging plugin nosuch: plugin "nosuch" not found' $D run --rm --log-driver nosuch "$I" true
   fails json-file-unknown-opt "unknown log opt 'foo' for json-file log driver" $D run --rm --log-opt foo=bar "$I" true

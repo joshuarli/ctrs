@@ -99,10 +99,10 @@ fn go_int(s: &str) -> Result<i64, &'static str> {
 /// date or time that names no zone is in the daemon's zone at `now`.
 pub fn docker_time(value: &str, now: SystemTime) -> Result<Timestamp, String> {
     if value != "0"
-        && let Some(d) = go_duration(value)
+        && let Ok(d) = go_parse_duration(value)
     {
         let at = Timestamp::of(now);
-        let nanos = i128::from(at.secs) * 1_000_000_000 + i128::from(at.nanos) - d;
+        let nanos = i128::from(at.secs) * 1_000_000_000 + i128::from(at.nanos) - i128::from(d);
         return Ok(Timestamp { secs: nanos.div_euclid(1_000_000_000) as i64, nanos: 0 });
     }
     let zoned = value.contains(['z', 'Z', '+']) || value.matches('-').count() == 3;
@@ -179,49 +179,114 @@ fn local_offset(t: SystemTime) -> i64 {
     }
 }
 
-/// Go's `time.ParseDuration`, in nanoseconds: `90s`, `1h30m`, `-1.5h`, `300ms`.
-pub(super) fn go_duration(s: &str) -> Option<i128> {
-    let (negative, mut rest) = match s.as_bytes().first()? {
-        b'-' => (true, &s[1..]),
-        b'+' => (false, &s[1..]),
+/// Go's `time.ParseDuration`, in nanoseconds, with its errors: `90s`,
+/// `1h30m`, `-1.5h`, `300ms`.
+pub(super) fn go_parse_duration(s: &str) -> Result<i64, String> {
+    const LIMIT: u64 = 1 << 63;
+    let invalid = || format!("time: invalid duration {}", go_time_quote(s));
+    let (negative, mut rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
         _ => (false, s),
     };
     if rest == "0" {
-        return Some(0);
+        return Ok(0);
     }
     if rest.is_empty() {
-        return None;
+        return Err(invalid());
     }
-    let mut total: i128 = 0;
+    let mut total: u64 = 0;
     while !rest.is_empty() {
-        let number_end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-        let (number, tail) = rest.split_at(number_end);
-        let unit_end = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
-        let (unit, next) = tail.split_at(unit_end);
-        let scale: i128 = match unit {
+        if !rest.starts_with(|c: char| c == '.' || c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let int_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let mut v: u64 = 0;
+        for c in rest[..int_end].bytes() {
+            if v > LIMIT / 10 {
+                return Err(invalid());
+            }
+            v = v * 10 + u64::from(c - b'0');
+            if v > LIMIT {
+                return Err(invalid());
+            }
+        }
+        rest = &rest[int_end..];
+        let (mut fraction, mut scale, mut fraction_digits) = (0u64, 1f64, 0);
+        if let Some(after) = rest.strip_prefix('.') {
+            fraction_digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
+            let mut overflow = false;
+            for c in after[..fraction_digits].bytes() {
+                if overflow || fraction > (LIMIT - 1) / 10 {
+                    overflow = true;
+                    continue;
+                }
+                let next = fraction * 10 + u64::from(c - b'0');
+                if next > LIMIT {
+                    overflow = true;
+                    continue;
+                }
+                fraction = next;
+                scale *= 10.0;
+            }
+            rest = &after[fraction_digits..];
+        }
+        if int_end == 0 && fraction_digits == 0 {
+            return Err(invalid());
+        }
+        let unit_end = rest.find(|c: char| c == '.' || c.is_ascii_digit()).unwrap_or(rest.len());
+        if unit_end == 0 {
+            return Err(format!("time: missing unit in duration {}", go_time_quote(s)));
+        }
+        let (unit, next) = rest.split_at(unit_end);
+        rest = next;
+        let unit: u64 = match unit {
             "ns" => 1,
-            "us" | "µs" | "μs" => 1_000,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
             "ms" => 1_000_000,
             "s" => 1_000_000_000,
             "m" => 60_000_000_000,
             "h" => 3_600_000_000_000,
-            _ => return None,
+            _ => return Err(format!("time: unknown unit {} in duration {}", go_time_quote(unit), go_time_quote(s))),
         };
-        let (whole, frac) = number.split_once('.').map_or((number, ""), |(w, f)| (w, f));
-        if (whole.is_empty() && frac.is_empty()) || frac.contains('.') {
-            return None;
+        if v > LIMIT / unit {
+            return Err(invalid());
         }
-        let whole: i128 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
-        let mut part = whole.checked_mul(scale)?;
-        let mut place = scale;
-        for b in frac.bytes() {
-            place /= 10;
-            part += i128::from(b - b'0') * place;
+        v *= unit;
+        if fraction > 0 {
+            v += (fraction as f64 * (unit as f64 / scale)) as u64;
+            if v > LIMIT {
+                return Err(invalid());
+            }
         }
-        total = total.checked_add(part)?;
-        rest = next;
+        total = total.checked_add(v).filter(|t| *t <= LIMIT).ok_or_else(invalid)?;
     }
-    Some(if negative { -total } else { total })
+    if negative {
+        return Ok((total as i64).wrapping_neg());
+    }
+    i64::try_from(total).map_err(|_| invalid())
+}
+
+/// How Go's time package quotes text in its errors: bytes that are not
+/// printable ASCII as `\xNN`, `"` and `\` escaped.
+fn go_time_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if !c.is_ascii() || (c as u32) < 0x20 {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("\\x{b:02x}"));
+            }
+        } else {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
 }
 
 // Howard Hinnant's civil date algorithms.
@@ -251,6 +316,25 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn durations_read_and_fail_as_go_reads_them() {
+        assert_eq!(go_parse_duration("1m30s"), Ok(90_000_000_000));
+        assert_eq!(go_parse_duration("-1.5h"), Ok(-5_400_000_000_000));
+        assert_eq!(go_parse_duration("+.5s"), Ok(500_000_000));
+        assert_eq!(go_parse_duration("1\u{b5}s"), Ok(1_000));
+        assert_eq!(go_parse_duration("0"), Ok(0));
+        assert_eq!(go_parse_duration("-0"), Ok(0));
+        assert_eq!(go_parse_duration("2562047h47m16.854775807s"), Ok(i64::MAX));
+        assert_eq!(go_parse_duration("-2562047h47m16.854775808s"), Ok(i64::MIN));
+        assert_eq!(go_parse_duration("2562047h47m16.854775808s"), Err("time: invalid duration \"2562047h47m16.854775808s\"".into()));
+        assert_eq!(go_parse_duration("500"), Err("time: missing unit in duration \"500\"".into()));
+        assert_eq!(go_parse_duration("5x"), Err("time: unknown unit \"x\" in duration \"5x\"".into()));
+        assert_eq!(go_parse_duration("bogus"), Err("time: invalid duration \"bogus\"".into()));
+        assert_eq!(go_parse_duration(""), Err("time: invalid duration \"\"".into()));
+        assert_eq!(go_parse_duration(".s"), Err("time: invalid duration \".s\"".into()));
+        assert_eq!(go_parse_duration("1\u{e9}"), Err("time: unknown unit \"\\xc3\\xa9\" in duration \"1\\xc3\\xa9\"".into()));
+    }
 
     #[test]
     fn round_trips() {

@@ -118,18 +118,186 @@ pub fn gelf_address(address: &str) -> Result<Address, String> {
     Ok(if scheme == "udp" { Address::Udp(host.to_owned()) } else { Address::Tcp(host.to_owned()) })
 }
 
-/// `fluentd-address`: `host:port`, `tcp://host:port` or `unix:///path`;
-/// `localhost:24224` when none is given.
+/// `fluentd-address`, as moby's fluentd `parseAddress` reads it with Go's
+/// `url.Parse`: `host`, `host:port`, `tcp://host:port` or `unix:///path`,
+/// with `127.0.0.1` and 24224 for what it leaves out. ctrs has no TLS
+/// client for log drivers, so `tls://` is refused.
 pub fn fluentd_address(address: &str) -> Result<Address, String> {
+    const PORT: u16 = 24224;
     if address.is_empty() {
-        return Ok(Address::Tcp("localhost:24224".into()));
+        return Ok(Address::Tcp(format!("127.0.0.1:{PORT}")));
     }
-    match split_url(address) {
-        ("unix", path) => Ok(Address::Unix(PathBuf::from(path))),
-        ("" | "tcp", rest) => Ok(Address::Tcp(host_port(rest, 24224))),
-        ("tls", _) => Err("fluentd over tls is not supported: ctrs has no TLS client for log drivers".into()),
-        (scheme, _) => Err(format!("{scheme}: unsupported protocol")),
+    let full = if address.contains("://") { address.to_owned() } else { format!("tcp://{address}") };
+    let url = GoUrl::parse(&full)?;
+    match url.scheme.as_str() {
+        "unix" if url.path.trim_start_matches('/').is_empty() => Err("path is empty".into()),
+        "unix" => Ok(Address::Unix(PathBuf::from(url.path))),
+        "tcp" | "tls" if !url.path.is_empty() => Err("should not contain a path element".into()),
+        "tcp" => {
+            let host = if url.hostname.is_empty() { "127.0.0.1" } else { url.hostname.as_str() };
+            let port = match url.port.as_str() {
+                "" => PORT,
+                p => match go_parse_uint(p, u64::from(u16::MAX)).map_err(|e| format!("invalid port: {e}"))? {
+                    0 => PORT,
+                    p => p as u16,
+                },
+            };
+            Ok(Address::Tcp(if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }))
+        }
+        "tls" => Err("fluentd over tls is not supported: ctrs has no TLS client for log drivers".into()),
+        other => Err(format!("unsupported scheme: '{other}'")),
     }
+}
+
+/// The parts of a `scheme://authority/path` URL Go's `url.Parse` gives,
+/// failing in its words for the forms a log address takes.
+struct GoUrl {
+    scheme: String,
+    hostname: String,
+    port: String,
+    path: String,
+}
+
+impl GoUrl {
+    fn parse(raw: &str) -> Result<GoUrl, String> {
+        let failed = |why: String| format!("parse {raw:?}: {why}");
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(failed("net/url: invalid control character in URL".into()));
+        }
+        let before_fragment = raw.split('#').next().unwrap_or_default();
+        let (scheme, rest) = before_fragment.split_once("://").map_or(("", before_fragment), |(s, r)| (s, r));
+        if scheme.is_empty() || !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return Err(failed("missing protocol scheme".into()));
+        }
+        let rest = rest.split('?').next().unwrap_or_default();
+        let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let valid_port = |p: &str| p.is_empty() || p.strip_prefix(':').is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+        let (hostname, port) = if let Some(bracketed) = host.strip_prefix('[') {
+            let close = bracketed.rfind(']').ok_or_else(|| failed("missing ']' in host".into()))?;
+            let colon_port = &bracketed[close + 1..];
+            if !valid_port(colon_port) {
+                return Err(failed(format!("invalid port {colon_port:?} after host")));
+            }
+            (&bracketed[..close], colon_port.trim_start_matches(':'))
+        } else if let Some(i) = host.rfind(':') {
+            if !valid_port(&host[i..]) {
+                return Err(failed(format!("invalid port {:?} after host", &host[i..])));
+            }
+            (&host[..i], &host[i + 1..])
+        } else {
+            (host, "")
+        };
+        let host_char = |c: char| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:[]<>\"%".contains(c) || !c.is_ascii();
+        if let Some(bad) = hostname.chars().find(|c| !host_char(*c)) {
+            return Err(failed(format!("invalid character {:?} in host name", bad.to_string())));
+        }
+        Ok(GoUrl { scheme: scheme.to_ascii_lowercase(), hostname: hostname.to_owned(), port: port.to_owned(), path: path.to_owned() })
+    }
+}
+
+/// Go's `strconv.ParseUint(s, 10, bits)`, with `max` the largest value of
+/// that many bits, and its errors.
+fn go_parse_uint(s: &str, max: u64) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("strconv.ParseUint: parsing {s:?}: invalid syntax"));
+    }
+    s.parse::<u64>().ok().filter(|n| *n <= max).ok_or_else(|| format!("strconv.ParseUint: parsing {s:?}: value out of range"))
+}
+
+/// fluent-logger's settings, read from the options as moby's fluentd
+/// `parseConfig` reads them, in its order and words, with fluent-logger's
+/// own defaults where a value comes to zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FluentdConfig {
+    pub address: Address,
+    /// Records an async logger queues before it drops one.
+    pub buffer_limit: usize,
+    /// fluent-logger's `RetryWait`, in milliseconds; a negative one waits for nothing.
+    pub retry_wait_ms: i64,
+    /// fluent-logger's `MaxRetry`: dials per failed write, and writes per record.
+    pub max_retry: u32,
+    pub asynchronous: bool,
+    /// An async logger dials again before a write once its connection is older than this.
+    pub reconnect_interval: Option<Duration>,
+    pub sub_second: bool,
+    pub request_ack: bool,
+    pub write_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+}
+
+pub fn fluentd_config(config: &LogConfig) -> Result<FluentdConfig, String> {
+    const FLUENT_LOGGER_BUFFER_LIMIT: usize = 8 * 1024;
+    const DEFAULT_RETRY_WAIT_MS: i64 = 1000;
+    const FLUENT_LOGGER_RETRY_WAIT_MS: i64 = 500;
+    const DEFAULT_MAX_RETRIES: u32 = i32::MAX as u32;
+    const FLUENT_LOGGER_MAX_RETRIES: u32 = 13;
+    const RECONNECT_INTERVAL: std::ops::RangeInclusive<i64> = 100_000_000..=10_000_000_000;
+    let opt = |k: &str| config.config.get(k).map(String::as_str).unwrap_or("");
+    let given = |k: &str| Some(opt(k)).filter(|v| !v.is_empty());
+    let address = fluentd_address(opt("fluentd-address")).map_err(|e| format!("invalid fluentd-address ({}): {e}", opt("fluentd-address")))?;
+    let buffer_limit = match given("fluentd-buffer-limit") {
+        None => FLUENTD_BUFFER,
+        Some(v) => match super::go_units_size(v, 1 << 10)? {
+            0 => FLUENT_LOGGER_BUFFER_LIMIT,
+            n => n as usize,
+        },
+    };
+    let retry_wait_ms = match given("fluentd-retry-wait") {
+        None => DEFAULT_RETRY_WAIT_MS,
+        Some(v) => {
+            let ns = super::super::time::go_parse_duration(v)?;
+            let seconds = (ns / 1_000_000_000) as f64 + (ns % 1_000_000_000) as f64 / 1e9;
+            match (seconds * 1000.0) as i64 {
+                0 => FLUENT_LOGGER_RETRY_WAIT_MS,
+                ms => ms,
+            }
+        }
+    };
+    let max_retry = match given("fluentd-max-retries") {
+        None => DEFAULT_MAX_RETRIES,
+        Some(v) => match go_parse_uint(v, u64::from(u32::MAX))? {
+            n if n > i32::MAX as u64 => return Err("invalid fluentd-max-retries: value out of range".into()),
+            0 => FLUENT_LOGGER_MAX_RETRIES,
+            n => n as u32,
+        },
+    };
+    let flag = |k: &str| given(k).map_or(Ok(false), super::go_parse_bool);
+    let asynchronous = flag("fluentd-async")?;
+    let reconnect_interval = match given("fluentd-async-reconnect-interval") {
+        None => None,
+        Some(v) => match super::super::time::go_parse_duration(v).map_err(|e| format!("invalid value for fluentd-async-reconnect-interval: {e}"))? {
+            0 => None,
+            ns if !RECONNECT_INTERVAL.contains(&ns) => {
+                let shown = format!("{}{}", if ns < 0 { "-" } else { "" }, super::super::health::go_duration(Duration::from_nanos(ns.unsigned_abs())));
+                return Err(format!("invalid value for fluentd-async-reconnect-interval: value ({shown:?}) must be between 100ms and 10s"));
+            }
+            ns => Some(Duration::from_nanos(ns as u64)),
+        },
+    };
+    let sub_second = flag("fluentd-sub-second-precision")?;
+    let request_ack = flag("fluentd-request-ack")?;
+    let timeout = |k: &str| -> Result<Option<Duration>, String> {
+        match given(k).map(super::super::time::go_parse_duration) {
+            None => Ok(None),
+            Some(Err(e)) => Err(format!("invalid value for {k}: value must be a duration: {e}")),
+            Some(Ok(ns)) if ns < 0 => Err(format!("invalid value for {k}: value must be a duration that is non-negative")),
+            Some(Ok(0)) => Ok(None),
+            Some(Ok(ns)) => Ok(Some(Duration::from_nanos(ns as u64))),
+        }
+    };
+    let write_timeout = timeout("fluentd-write-timeout")?;
+    let read_timeout = timeout("fluentd-read-timeout")?;
+    Ok(FluentdConfig { address, buffer_limit, retry_wait_ms, max_retry, asynchronous, reconnect_interval, sub_second, request_ack, write_timeout, read_timeout })
+}
+
+/// fluent-logger's wait after dial `dial` (from 0) of a reconnect has
+/// failed: `RetryWait * int(1.5^(dial-1))` milliseconds, at most a minute.
+/// The second dial comes at once, as `int(1.5^-1)` is 0.
+fn fluent_logger_wait(retry_wait_ms: i64, dial: u32) -> Duration {
+    const MAX_RETRY_WAIT_MS: i64 = 60_000;
+    let factor = 1.5f64.powi(i32::try_from(dial).unwrap_or(i32::MAX) - 1) as i64;
+    Duration::from_millis(retry_wait_ms.saturating_mul(factor).clamp(0, MAX_RETRY_WAIT_MS) as u64)
 }
 
 /// An open connection to a destination.
@@ -252,16 +420,20 @@ enum Compression {
     None,
 }
 
-/// How a sink sends a message again after a failed write: a fresh
-/// connection, after `wait` (doubling each time with `backoff`), up to
-/// `attempts` times. srslog tries once; go-gelf's TCP writer and the
-/// fluent logger take their counts from `gelf-tcp-max-reconnect`,
-/// `gelf-tcp-reconnect-delay`, `fluentd-max-retries` and `fluentd-retry-wait`.
+/// How a sink sends a message again after a failed write.
 #[derive(Debug, Clone, Copy)]
-struct Retry {
-    attempts: u32,
-    wait: Duration,
-    backoff: bool,
+enum Retry {
+    /// A fresh connection after `wait`, up to `attempts` times: srslog
+    /// tries once; go-gelf's TCP writer takes `gelf-tcp-max-reconnect` and
+    /// `gelf-tcp-reconnect-delay`.
+    Fixed { attempts: u32, wait: Duration },
+    /// fluent-logger's: a failed write drops the connection and writes
+    /// again, up to `max_retry` writes, each on a connection of up to
+    /// `max_retry` dials spaced as [`fluent_logger_wait`] spaces them; when
+    /// none connects, the record is dropped. An async logger also dials
+    /// again before a write once its connection is older than
+    /// `reconnect_interval`.
+    FluentLogger { max_retry: u32, retry_wait_ms: i64, reconnect_interval: Option<Duration> },
 }
 
 /// What a sink does with a record when the destination is behind.
@@ -280,18 +452,17 @@ enum Admission {
 }
 
 impl Admission {
-    fn from_config(config: &LogConfig, asynchronous: bool) -> Result<Admission, String> {
+    /// `async_records` is an async fluentd logger's buffer limit.
+    fn from_config(config: &LogConfig, async_records: Option<usize>) -> Result<Admission, String> {
         let opt = |k: &str| config.config.get(k).map(String::as_str).unwrap_or("");
-        let size = |k: &str, default: usize| -> Result<usize, String> {
-            match opt(k) {
-                "" => Ok(default),
-                v => super::parse_size(v).map(|n| n as usize).ok_or_else(|| format!("invalid value for {k}: {v}")),
-            }
-        };
-        if asynchronous {
-            Ok(Admission::Records(size("fluentd-buffer-limit", FLUENTD_BUFFER)?))
+        if let Some(records) = async_records {
+            Ok(Admission::Records(records))
         } else if opt("mode") == "non-blocking" {
-            Ok(Admission::Bytes(size("max-buffer-size", RING)?))
+            let max = match opt("max-buffer-size") {
+                "" => RING,
+                v => super::parse_size(v).map(|n| n as usize).ok_or_else(|| format!("invalid value for max-buffer-size: {v}"))?,
+            };
+            Ok(Admission::Bytes(max))
         } else {
             Ok(Admission::Wait)
         }
@@ -398,12 +569,7 @@ impl Sink {
                 v => v.parse().map_err(|_| format!("invalid value for {k}: {v}")),
             }
         };
-        let duration = |k: &str, default: Duration| -> Result<Duration, String> {
-            match opt(k) {
-                "" => Ok(default),
-                v => super::parse_duration(v).ok_or_else(|| format!("invalid value for {k}: {v}")),
-            }
-        };
+        let fluentd = (config.kind == "fluentd").then(|| fluentd_config(config)).transpose()?;
         let tag = super::render_tag(opt("tag"), ctx)?;
         let (address, format, lazy) = match config.kind.as_str() {
             "syslog" => {
@@ -433,36 +599,24 @@ impl Sink {
                 (address, Format::Gelf { fields: gelf_fields(ctx, &tag, &super::extras(config, ctx)), compression, tcp }, false)
             }
             "fluentd" => {
+                let f = fluentd.as_ref().expect("a fluentd config is read for the fluentd driver");
                 let mut record = vec![("container_id".to_owned(), ctx.id.clone()), ("container_name".to_owned(), format!("/{}", ctx.name))];
                 record.extend(super::extras(config, ctx));
-                let lazy = super::parse_bool(opt("fluentd-async")).unwrap_or(false) || super::parse_bool(opt("fluentd-async-connect")).unwrap_or(false);
-                let sub_second = super::parse_bool(opt("fluentd-sub-second-precision")).unwrap_or(false);
-                (fluentd_address(opt("fluentd-address"))?, Format::Fluentd { tag, record, sub_second }, lazy)
+                (f.address.clone(), Format::Fluentd { tag, record, sub_second: f.sub_second }, f.asynchronous)
             }
             other => return Err(format!("{other} is not a remote log driver")),
         };
         let retry = match config.kind.as_str() {
             "gelf" if matches!(address, Address::Tcp(_)) => {
-                Retry { attempts: number("gelf-tcp-max-reconnect", 3)? as u32, wait: Duration::from_secs(number("gelf-tcp-reconnect-delay", 1)?), backoff: false }
+                Retry::Fixed { attempts: number("gelf-tcp-max-reconnect", 3)? as u32, wait: Duration::from_secs(number("gelf-tcp-reconnect-delay", 1)?) }
             }
-            // An async logger reconnects at its own interval, when one is given.
-            "fluentd" if lazy && !opt("fluentd-async-reconnect-interval").is_empty() => Retry {
-                attempts: number("fluentd-max-retries", u64::from(i32::MAX as u32))?.min(u64::from(u32::MAX)) as u32,
-                wait: duration("fluentd-async-reconnect-interval", Duration::from_secs(1))?,
-                backoff: false,
+            _ => match &fluentd {
+                Some(f) => Retry::FluentLogger { max_retry: f.max_retry, retry_wait_ms: f.retry_wait_ms, reconnect_interval: f.reconnect_interval.filter(|_| f.asynchronous) },
+                None => Retry::Fixed { attempts: 1, wait: Duration::ZERO },
             },
-            "fluentd" => Retry {
-                attempts: number("fluentd-max-retries", u64::from(i32::MAX as u32))?.min(u64::from(u32::MAX)) as u32,
-                wait: duration("fluentd-retry-wait", Duration::from_secs(1))?,
-                backoff: true,
-            },
-            _ => Retry { attempts: 1, wait: Duration::ZERO, backoff: false },
         };
-        let admission = Admission::from_config(config, config.kind == "fluentd" && lazy)?;
-        let write_timeout = match duration("fluentd-write-timeout", Duration::ZERO)? {
-            Duration::ZERO => None,
-            d => Some(d),
-        };
+        let admission = Admission::from_config(config, fluentd.as_ref().filter(|f| f.asynchronous).map(|f| f.buffer_limit))?;
+        let write_timeout = fluentd.as_ref().and_then(|f| f.write_timeout);
         let conn = if lazy { None } else { Some(Conn::dial(&address)?) };
         let shared = Arc::new(Shared::default());
         let id = ctx.id[..ctx.id.len().min(12)].to_owned();
@@ -542,6 +696,15 @@ struct Link {
 /// queue is empty, or when a closed sink's timeout passes.
 fn deliver(shared: &Shared, link: Link, mut conn: Option<Conn>, format: Format) {
     let gave_up = || shared.lock().gave_up();
+    // Waits in short steps, so a closed sink does not linger; false once it gives up.
+    let pause = |wait: Duration| {
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !gave_up() {
+            std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
+        }
+        !gave_up()
+    };
+    let mut connected_at = conn.as_ref().map(|_| Instant::now());
     loop {
         let rec = {
             let mut q = shared.lock();
@@ -561,29 +724,59 @@ fn deliver(shared: &Shared, link: Link, mut conn: Option<Conn>, format: Format) 
         };
         shared.changed.notify_all();
         for msg in format.encode(&rec) {
-            if conn.as_mut().is_some_and(|c| c.send(&msg, link.write_timeout, &gave_up).is_ok()) {
-                continue;
+            let send = |conn: &mut Option<Conn>| conn.as_mut().is_some_and(|c| c.send(&msg, link.write_timeout, &gave_up).is_ok());
+            match link.retry {
+                Retry::Fixed { attempts, wait } => {
+                    let mut sent = send(&mut conn);
+                    for _ in 0..attempts {
+                        if sent || !pause(wait) {
+                            break;
+                        }
+                        conn = Conn::dial(&link.address).ok();
+                        sent = send(&mut conn);
+                    }
+                }
+                Retry::FluentLogger { max_retry, retry_wait_ms, reconnect_interval } => {
+                    let connect = || fluent_logger_connect(&link.address, max_retry, retry_wait_ms, &pause);
+                    if reconnect_interval.is_some_and(|every| connected_at.is_none_or(|t| t.elapsed() > every)) {
+                        conn = connect();
+                        connected_at = conn.as_ref().map(|_| Instant::now());
+                    }
+                    for _ in 0..max_retry {
+                        if conn.is_none() {
+                            conn = connect();
+                            if conn.is_none() {
+                                break;
+                            }
+                            connected_at = Some(Instant::now());
+                        }
+                        if send(&mut conn) {
+                            break;
+                        }
+                        conn = None;
+                    }
+                }
             }
-            let mut wait = link.retry.wait;
-            for _ in 0..link.retry.attempts {
-                // Waits in short steps, so a closed sink does not linger.
-                let until = Instant::now() + wait;
-                while Instant::now() < until && !gave_up() {
-                    std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
-                }
-                if gave_up() {
-                    return;
-                }
-                conn = Conn::dial(&link.address).ok();
-                if conn.as_mut().is_some_and(|c| c.send(&msg, link.write_timeout, &gave_up).is_ok()) {
-                    break;
-                }
-                if link.retry.backoff {
-                    wait = (wait * 2).min(Duration::from_secs(60));
-                }
+            if gave_up() {
+                return;
             }
         }
     }
+}
+
+/// fluent-logger's `connectWithRetry`: up to `max_retry` dials, the first
+/// at once and each failure followed by [`fluent_logger_wait`] unless it was
+/// the last. None when none connects or the sink gives up meanwhile.
+fn fluent_logger_connect(address: &Address, max_retry: u32, retry_wait_ms: i64, pause: &dyn Fn(Duration) -> bool) -> Option<Conn> {
+    for dial in 0..max_retry {
+        if let Ok(conn) = Conn::dial(address) {
+            return Some(conn);
+        }
+        if dial + 1 < max_retry && !pause(fluent_logger_wait(retry_wait_ms, dial)) {
+            return None;
+        }
+    }
+    None
 }
 
 impl Format {
@@ -1052,7 +1245,7 @@ pub(super) mod tests {
 
     #[test]
     fn fluentd_async_drops_past_its_buffer_limit_in_records() {
-        let (addr, release, h) = stalled_receiver();
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let c = config("fluentd", &[("fluentd-address", &addr), ("fluentd-async", "true"), ("fluentd-buffer-limit", "10"), ("fluentd-retry-wait", "10ms")]);
         let sink = Arc::new(Sink::open(&c, &ctx()).unwrap());
         assert_eq!(sink.admission, Admission::Records(10));
@@ -1060,7 +1253,13 @@ pub(super) mod tests {
         sending.join().unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 1000);
         assert!(sink.shared.lock().records.len() <= 10);
-        release.send(()).unwrap();
+        let l = TcpListener::bind(&addr).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            got
+        });
         drop(sink);
         let got = String::from_utf8_lossy(&h.join().unwrap()).matches("line-").count();
         assert!(got > 0 && got <= 11, "the buffer and the record in flight: {got}");
@@ -1105,14 +1304,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn fluentd_dials_again_on_fluent_loggers_schedule() {
+        let waits: Vec<u128> = (0..14).map(|dial| fluent_logger_wait(1000, dial).as_millis()).collect();
+        assert_eq!(waits, [0, 1000, 1000, 2000, 3000, 5000, 7000, 11_000, 17_000, 25_000, 38_000, 57_000, 60_000, 60_000]);
+        assert_eq!(fluent_logger_wait(-1000, 3), Duration::ZERO, "a negative retry wait waits for nothing");
+        assert_eq!(fluent_logger_wait(1000, u32::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
     fn options_choose_how_a_full_buffer_is_handled() {
-        let admission = |kind: &str, opts: &[(&str, &str)]| Admission::from_config(&config(kind, opts), kind == "fluentd" && opts.iter().any(|(k, v)| *k == "fluentd-async" && *v == "true")).unwrap();
+        let admission = |kind: &str, opts: &[(&str, &str)]| {
+            let c = config(kind, opts);
+            let records = (kind == "fluentd").then(|| fluentd_config(&c).unwrap()).filter(|f| f.asynchronous).map(|f| f.buffer_limit);
+            Admission::from_config(&c, records).unwrap()
+        };
         assert_eq!(admission("syslog", &[]), Admission::Wait);
         assert_eq!(admission("fluentd", &[("fluentd-buffer-limit", "64")]), Admission::Wait, "a synchronous fluentd logger has no buffer");
         assert_eq!(admission("gelf", &[("mode", "non-blocking")]), Admission::Bytes(1_000_000));
         assert_eq!(admission("gelf", &[("mode", "non-blocking"), ("max-buffer-size", "1m")]), Admission::Bytes(1 << 20));
         assert_eq!(admission("fluentd", &[("fluentd-async", "true")]), Admission::Records(1 << 20));
         assert_eq!(admission("fluentd", &[("fluentd-async", "true"), ("mode", "non-blocking"), ("fluentd-buffer-limit", "8k")]), Admission::Records(8192));
+        assert_eq!(admission("fluentd", &[("fluentd-async", "true"), ("fluentd-buffer-limit", "0")]), Admission::Records(8192), "fluent-logger's own default");
     }
 
     #[test]

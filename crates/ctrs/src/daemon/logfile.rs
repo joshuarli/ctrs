@@ -116,11 +116,11 @@ const DRIVERS: [(&str, &[&str], &str); 5] = [
             "fluentd-retry-wait",
             "fluentd-max-retries",
             "fluentd-async",
-            "fluentd-async-connect",
             "fluentd-async-reconnect-interval",
             "fluentd-sub-second-precision",
             "fluentd-request-ack",
             "fluentd-write-timeout",
+            "fluentd-read-timeout",
         ],
         "for fluentd log driver",
     ),
@@ -141,33 +141,6 @@ const COMMON: [&str; 2] = ["mode", "max-buffer-size"];
 const CACHE: [&str; 4] = ["cache-disabled", "cache-max-size", "cache-max-file", "cache-compress"];
 /// What `labels`, `env` and `tag` add to every record (and `--details`).
 const ATTRS: [&str; 5] = ["labels", "labels-regex", "env", "env-regex", "tag"];
-
-/// A Go duration as the drivers' options take one: `500ms`, `2s`, `1m30s`;
-/// a bare number is milliseconds, as fluentd's options read it.
-fn parse_duration(v: &str) -> Option<Duration> {
-    if let Ok(ms) = v.parse::<u64>() {
-        return Some(Duration::from_millis(ms));
-    }
-    let mut total = Duration::ZERO;
-    let mut rest = v;
-    while !rest.is_empty() {
-        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').filter(|i| *i > 0)?;
-        let n: f64 = rest[..digits].parse().ok()?;
-        let unit_end = rest[digits..].find(|c: char| c.is_ascii_digit()).map_or(rest.len(), |i| i + digits);
-        let scale = match &rest[digits..unit_end] {
-            "ns" => 1e-9,
-            "us" | "µs" => 1e-6,
-            "ms" => 1e-3,
-            "s" => 1.0,
-            "m" => 60.0,
-            "h" => 3600.0,
-            _ => return None,
-        };
-        total += Duration::from_secs_f64(n * scale);
-        rest = &rest[unit_end..];
-    }
-    Some(total)
-}
 
 /// Go's `strconv.ParseBool`.
 fn parse_bool(v: &str) -> Option<bool> {
@@ -299,33 +272,21 @@ impl LogConfig {
                 return Err(format!("the {key} log option is not supported by ctrs"));
             }
         }
-        for key in ["cache-disabled", "cache-compress", "fluentd-async", "fluentd-async-connect", "fluentd-sub-second-precision", "fluentd-request-ack", "syslog-tls-skip-verify"] {
+        for key in ["cache-disabled", "cache-compress", "syslog-tls-skip-verify"] {
             if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
                 && parse_bool(v).is_none()
             {
                 return Err(format!("invalid value for {key}: {v}"));
             }
         }
-        for key in ["gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay", "fluentd-max-retries"] {
+        for key in ["gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay"] {
             if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
                 && v.parse::<u64>().is_err()
             {
                 return Err(format!("invalid value for {key}: {v}"));
             }
         }
-        for key in ["fluentd-retry-wait", "fluentd-write-timeout", "fluentd-async-reconnect-interval"] {
-            if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
-                && parse_duration(v).is_none()
-            {
-                return Err(format!("invalid value for {key}: {v}"));
-            }
-        }
-        if let Some(v) = self.config.get("fluentd-buffer-limit").filter(|v| !v.is_empty())
-            && parse_size(v).is_none()
-        {
-            return Err(format!("invalid value for fluentd-buffer-limit: {v}"));
-        }
-        if parse_bool(opt("fluentd-request-ack")) == Some(true) {
+        if driver == "fluentd" && remote::fluentd_config(self)?.request_ack {
             return Err("fluentd-request-ack is not supported by ctrs: it sends without waiting for acknowledgements".into());
         }
         match driver {
@@ -341,9 +302,6 @@ impl LogConfig {
                 if !matches!(opt("gelf-compression-type"), "" | "gzip" | "zlib" | "none") {
                     return Err(format!("Unknown gelf compression type: {}", opt("gelf-compression-type")));
                 }
-            }
-            "fluentd" => {
-                remote::fluentd_address(opt("fluentd-address"))?;
             }
             _ => {}
         }
@@ -1348,15 +1306,49 @@ mod tests {
         assert_eq!(refused("gelf", serde_json::json!({})), "gelf-address is a required parameter");
         assert!(refused("json-file", serde_json::json!({"labels-regex": "^a"})).contains("not supported"));
         assert!(refused("fluentd", serde_json::json!({"fluentd-request-ack": "true"})).contains("not supported"));
-        assert_eq!(refused("fluentd", serde_json::json!({"fluentd-retry-wait": "soon"})), "invalid value for fluentd-retry-wait: soon");
         assert_eq!(refused("gelf", serde_json::json!({"gelf-address": "tcp://x:1", "gelf-tcp-max-reconnect": "-1"})), "invalid value for gelf-tcp-max-reconnect: -1");
         assert!(host("none", serde_json::json!({"anything": "goes"})).is_ok());
         assert!(host("json-file", serde_json::json!({"mode": "non-blocking", "max-buffer-size": "1m", "compress": "true", "labels": "a", "tag": "t"})).is_ok());
         assert!(host("fluentd", serde_json::json!({"fluentd-address": "logs:24224", "fluentd-async": "true", "cache-max-size": "5m"})).is_ok());
-        assert_eq!(parse_duration("1500"), Some(Duration::from_millis(1500)));
-        assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
-        assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
-        assert_eq!(parse_duration("2x"), None);
+    }
+
+    #[test]
+    fn fluentd_options_are_checked_in_dockers_order_and_words() {
+        let refused = |opts: serde_json::Value| LogConfig::from_host(&serde_json::json!({"Type": "fluentd", "Config": opts})).unwrap_err();
+        let cases = [
+            (serde_json::json!({"fluentd-async-connect": "true"}), "unknown log opt 'fluentd-async-connect' for fluentd log driver"),
+            (serde_json::json!({"fluentd-read-timeout": "bogus"}), "invalid value for fluentd-read-timeout: value must be a duration: time: invalid duration \"bogus\""),
+            (serde_json::json!({"fluentd-read-timeout": "-1s"}), "invalid value for fluentd-read-timeout: value must be a duration that is non-negative"),
+            (serde_json::json!({"fluentd-write-timeout": "5"}), "invalid value for fluentd-write-timeout: value must be a duration: time: missing unit in duration \"5\""),
+            (serde_json::json!({"fluentd-retry-wait": "500"}), "time: missing unit in duration \"500\""),
+            (serde_json::json!({"fluentd-retry-wait": "bogus"}), "time: invalid duration \"bogus\""),
+            (serde_json::json!({"fluentd-async-reconnect-interval": "500"}), "invalid value for fluentd-async-reconnect-interval: time: missing unit in duration \"500\""),
+            (serde_json::json!({"fluentd-async-reconnect-interval": "50ms"}), "invalid value for fluentd-async-reconnect-interval: value (\"50ms\") must be between 100ms and 10s"),
+            (serde_json::json!({"fluentd-async-reconnect-interval": "20m"}), "invalid value for fluentd-async-reconnect-interval: value (\"20m0s\") must be between 100ms and 10s"),
+            (serde_json::json!({"fluentd-max-retries": "-1"}), "strconv.ParseUint: parsing \"-1\": invalid syntax"),
+            (serde_json::json!({"fluentd-max-retries": "2147483648"}), "invalid fluentd-max-retries: value out of range"),
+            (serde_json::json!({"fluentd-buffer-limit": "x"}), "invalid size: 'x'"),
+            (serde_json::json!({"fluentd-async": "maybe"}), "strconv.ParseBool: parsing \"maybe\": invalid syntax"),
+            (serde_json::json!({"fluentd-address": "ftp://x"}), "invalid fluentd-address (ftp://x): unsupported scheme: 'ftp'"),
+            (serde_json::json!({"fluentd-address": "unix://"}), "invalid fluentd-address (unix://): path is empty"),
+            (serde_json::json!({"fluentd-address": "tcp://h:99999"}), "invalid fluentd-address (tcp://h:99999): invalid port: strconv.ParseUint: parsing \"99999\": value out of range"),
+            (serde_json::json!({"fluentd-address": "tcp://h/p"}), "invalid fluentd-address (tcp://h/p): should not contain a path element"),
+            (serde_json::json!({"fluentd-address": "h:abc"}), "invalid fluentd-address (h:abc): parse \"tcp://h:abc\": invalid port \":abc\" after host"),
+            (serde_json::json!({"fluentd-address": "tcp://[::1"}), "invalid fluentd-address (tcp://[::1): parse \"tcp://[::1\": missing ']' in host"),
+            (serde_json::json!({"fluentd-address": "a b"}), "invalid fluentd-address (a b): parse \"tcp://a b\": invalid character \" \" in host name"),
+        ];
+        for (opts, want) in cases {
+            assert_eq!(refused(opts.clone()), want, "{opts}");
+        }
+        for opts in [
+            serde_json::json!({"fluentd-read-timeout": "1s"}),
+            serde_json::json!({"fluentd-read-timeout": "0"}),
+            serde_json::json!({"fluentd-retry-wait": "-1s"}),
+            serde_json::json!({"fluentd-address": "unix:///x/y.sock"}),
+            serde_json::json!({"fluentd-address": "logs"}),
+        ] {
+            assert!(LogConfig::from_host(&serde_json::json!({"Type": "fluentd", "Config": opts})).is_ok(), "{opts}");
+        }
     }
 
     fn ctx() -> LogContext {

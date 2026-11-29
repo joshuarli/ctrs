@@ -304,7 +304,7 @@ fn healthcheck(rest: &str) -> Result<Value, Error> {
             }
             _ => return Err(bad(format!("unknown flag: --{name}"))),
         };
-        let ns = super::time::go_duration(value).ok_or_else(|| bad(format!("invalid duration {value:?} for flag --{name}")))?;
+        let ns = super::time::go_parse_duration(value).map_err(|_| bad(format!("invalid duration {value:?} for flag --{name}")))?;
         if ns != 0 && ns < 1_000_000 {
             return Err(bad(format!("{field} {value:?} cannot be less than 1ms")));
         }
@@ -312,7 +312,7 @@ fn healthcheck(rest: &str) -> Result<Value, Error> {
             return Err(bad(format!("{field} {value:?} cannot be negative")));
         }
         if ns > 0 {
-            hc[field] = (ns as i64).into();
+            hc[field] = ns.into();
         }
         rest = tail.trim_start();
     }
