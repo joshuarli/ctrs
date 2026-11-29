@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # images limits devices init volumes logs import build networks names order
-# sizes rootfs.
+# sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -1017,6 +1017,29 @@ if want rootfs; then
   eq rootfs-absent-without-size "|" sh -c 'printf "%s|%s" "$1" "$2"' _ "$(listed SizeRw)" "$(inspected SizeRw)"
   has ps-size-virtual " (virtual " $D ps -s --filter "id=$rw_id" --format '{{.Size}}'
   cleanup
+fi
+
+if want info; then
+  section "engine info and missing images"
+  # /info names the drivers the engine has: these at least, and log's
+  # none, which needs no driver, is not listed. A missing image is named as
+  # Docker normalizes the reference: the default tag, no docker.io/library.
+  plugins() { $D info --format "{{range .Plugins.$1}}{{println .}}{{end}}" | grep -x -e "$2"; }
+  eq info-plugins-volume '["local"]' $D info --format '{{json .Plugins.Volume}}'
+  eq info-plugins-network "bridge|host|null" plugins Network 'bridge\|host\|null'
+  eq info-plugins-log "fluentd|gelf|json-file|local|syslog" plugins Log 'fluentd\|gelf\|json-file\|local\|syslog\|none'
+  eq info-plugins-authorization null $D info --format '{{json .Plugins.Authorization}}'
+  missing="Error response from daemon: No such image: cs-missing:latest"
+  fails no-such-image-default-tag "$missing" $D image inspect cs-missing
+  fails no-such-image-tag "No such image: cs-missing:2" $D image inspect docker.io/library/cs-missing:2
+  fails no-such-image-registry "No such image: ghcr.io/o/cs-missing:latest" $D image inspect ghcr.io/o/cs-missing
+  fails no-such-image-id "No such image: sha256:$(printf '0%.0s' $(seq 64))" $D image inspect "$(printf '0%.0s' $(seq 64))"
+  fails no-such-image-rmi "$missing" $D rmi cs-missing
+  fails no-such-image-tag-source "$missing" $D tag cs-missing cs-missing:2
+  fails no-such-image-history "$missing" $D history cs-missing
+  fails no-such-image-save "$missing" $D save -o "$TMPDIR/cs-missing.tar" cs-missing
+  has no-such-image-create '{"message":"No such image: cs-missing:latest"}' api POST /containers/create '{"Image":"cs-missing"}'
+  has no-such-image-platform "{\"message\":\"image with reference $I was found but does not provide the specified platform (linux/386)\"}" api POST '/containers/create?platform=linux/386' "{\"Image\":\"$I\"}"
 fi
 
 if want networks; then

@@ -434,6 +434,12 @@ fn info(engine: &Engine) -> Value {
         "DefaultRuntime": "ctrs",
         "Runtimes": {"ctrs": {"path": "ctrs-init"}},
         "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
+        "Plugins": {
+            "Volume": ["local"],
+            "Network": network_drivers(engine),
+            "Authorization": null,
+            "Log": super::logfile::drivers().collect::<Vec<_>>(),
+        },
         // Not in Docker's /info (the ping's Builder-Version header is), but
         // tools print it: the classic builder API, served by builder.rs.
         "BuilderVersion": "1",
@@ -448,6 +454,13 @@ fn info(engine: &Engine) -> Value {
         "CtrsCpuPercent": engine.cpu_percent(),
         "Warnings": [],
     })
+}
+
+/// The network drivers `/info` lists: those of the engine's networks,
+/// bridge, host and null, as Docker lists each driver once, sorted.
+fn network_drivers(engine: &Engine) -> Vec<String> {
+    let drivers: std::collections::BTreeSet<String> = engine.lock_net().all().iter().map(|n| n.driver.clone()).collect();
+    drivers.into_iter().collect()
 }
 
 pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
@@ -544,6 +557,28 @@ fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &Ha
     (rows, size)
 }
 
+/// Docker's error for an image that is not here, naming it as [`familiar`] does.
+pub(super) fn no_such_image(name: &str) -> Error {
+    Error::NotFound(format!("No such image: {}", familiar(name)))
+}
+
+/// A reference as Docker's errors name it: without `docker.io/library/`,
+/// with the default tag (`alpine:latest`), a tag beside a digest kept, and
+/// a bare 64-hex ID as a digest. A name that does not parse stays as it is.
+fn familiar(name: &str) -> String {
+    if name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return format!("sha256:{name}");
+    }
+    let Ok(r) = Reference::parse(name) else { return name.to_owned() };
+    let short = r.short();
+    let Some((named, digest)) = name.split_once('@') else { return short };
+    let repo = short.split_once('@').map_or(short.as_str(), |(repo, _)| repo);
+    match named.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')) {
+        Some((_, tag)) => format!("{repo}:{tag}@{digest}"),
+        None => format!("{repo}@{digest}"),
+    }
+}
+
 /// `RepoTags`: every name of one image's records, none for a dangling one,
 /// which the CLI shows as `<none>`.
 fn repo_tags(names: &[&ctrs_image::Image]) -> Vec<String> {
@@ -567,7 +602,7 @@ pub(super) fn image_labels(engine: &Engine, image: &ctrs_image::Image) -> Value 
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let i = engine.image(name)?.ok_or_else(|| no_such_image(name))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let rootfs = image_rootfs(&cfg, i.layers.len())?;
     let c = &cfg["config"];
@@ -628,7 +663,7 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
 /// commits a container from its image.
 fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
     let force = req.flag("force");
-    let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let i = engine.image(name)?.ok_or_else(|| no_such_image(name))?;
     // With another tag on the same image, removing this one only untags it.
     let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
     let held = engine.store.blobs_of(&i);
@@ -665,7 +700,7 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
 
 /// `docker tag SOURCE TARGET`: another name for the same image.
 fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<(), Error> {
-    let i = engine.image(source)?.ok_or_else(|| Error::NotFound(format!("No such image: {source}")))?;
+    let i = engine.image(source)?.ok_or_else(|| no_such_image(source))?;
     let repo = req.query("repo").unwrap_or_default();
     if repo.is_empty() {
         return Err(Error::BadRequest("repository name must have at least one component".into()));
@@ -850,7 +885,7 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
     for n in names {
         match engine.image(n) {
             Ok(Some(i)) => images.push(i),
-            Ok(None) => return reply(w, Err(Error::NotFound(format!("No such image: {n}"))), 200),
+            Ok(None) => return reply(w, Err(no_such_image(n)), 200),
             Err(e) => return reply(w, Err(Error::Io(e)), 200),
         }
     }
@@ -2133,12 +2168,15 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         parse_signal(s)?;
     }
 
-    let mut image = engine.image(image_name)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
+    let mut image = engine.image(image_name)?.ok_or_else(|| no_such_image(image_name))?;
     // The CLI pulls the image for its platform when told there is none here.
     if let Some(raw) = req.query("platform").filter(|p| !p.is_empty()) {
         let p = Platform::parse(raw).ok_or_else(|| Error::BadRequest(format!("invalid platform {raw:?}: want os/arch (e.g. linux/arm64, linux/amd64)")))?;
         if image.platform != p.to_string() {
-            image = engine.store.platform_image(&image, &p)?.ok_or_else(|| Error::NotFound(format!("No such image: {image_name} for {p}")))?;
+            image = engine
+                .store
+                .platform_image(&image, &p)?
+                .ok_or_else(|| Error::NotFound(format!("image with reference {} was found but does not provide the specified platform ({p})", familiar(image_name))))?;
         }
     }
     if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
@@ -3487,6 +3525,26 @@ mod tests {
         assert_eq!(body.len(), length);
         assert!(body.contains("classic builder API"), "{body}");
         assert!(uploaded.is_ok(), "upload lost the early response connection: {uploaded:?}");
+    }
+
+    #[test]
+    fn a_missing_image_is_named_as_docker_normalizes_it() {
+        let hex = "0123456789abcdef".repeat(4);
+        for (name, shown) in [
+            ("c1-missing", "c1-missing:latest".to_owned()),
+            ("c1-missing:2", "c1-missing:2".to_owned()),
+            ("docker.io/library/c1-missing", "c1-missing:latest".to_owned()),
+            ("ghcr.io/o/r", "ghcr.io/o/r:latest".to_owned()),
+            ("localhost:5000/x", "localhost:5000/x:latest".to_owned()),
+            ("0123456789ab", "0123456789ab:latest".to_owned()),
+            (&hex, format!("sha256:{hex}")),
+            (&format!("sha256:{hex}"), format!("sha256:{hex}")),
+            (&format!("c1-missing@sha256:{hex}"), format!("c1-missing@sha256:{hex}")),
+            (&format!("docker.io/library/c1-missing:latest@sha256:{hex}"), format!("c1-missing:latest@sha256:{hex}")),
+            ("Missing", "Missing".to_owned()),
+        ] {
+            assert_eq!(familiar(name), shown, "{name}");
+        }
     }
 
     #[test]

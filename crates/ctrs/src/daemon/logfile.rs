@@ -103,6 +103,37 @@ pub struct LogContext {
 /// The drivers Docker has that ctrs does not; asking for one fails at
 /// create rather than logging nowhere.
 const UNSUPPORTED: [&str; 6] = ["journald", "awslogs", "splunk", "gcplogs", "logentries", "etwlogs"];
+/// The log drivers ctrs runs, besides `none`, in Docker's sorted order:
+/// each with its own options and how Docker's error names it for an
+/// unknown one.
+const DRIVERS: [(&str, &[&str], &str); 5] = [
+    (
+        "fluentd",
+        &[
+            "fluentd-address",
+            "fluentd-buffer-limit",
+            "fluentd-retry-wait",
+            "fluentd-max-retries",
+            "fluentd-async",
+            "fluentd-async-connect",
+            "fluentd-async-reconnect-interval",
+            "fluentd-sub-second-precision",
+            "fluentd-request-ack",
+            "fluentd-write-timeout",
+        ],
+        "for fluentd log driver",
+    ),
+    ("gelf", &["gelf-address", "gelf-compression-level", "gelf-compression-type", "gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay"], "for gelf log driver"),
+    ("json-file", &["max-file", "max-size", "compress"], "for json-file log driver"),
+    ("local", &["max-file", "max-size", "compress"], "for log driver local"),
+    ("syslog", &["syslog-address", "syslog-facility", "syslog-format", "syslog-tls-ca-cert", "syslog-tls-cert", "syslog-tls-key", "syslog-tls-skip-verify"], "for syslog log driver"),
+];
+
+/// The log drivers `/info` lists: those ctrs runs, as Docker leaves out
+/// `none`.
+pub fn drivers() -> impl Iterator<Item = &'static str> {
+    DRIVERS.iter().map(|(name, _, _)| *name)
+}
 /// Options every driver takes.
 const COMMON: [&str; 2] = ["mode", "max-buffer-size"];
 /// The local copy's options for a remote driver.
@@ -249,27 +280,8 @@ impl LogConfig {
         if UNSUPPORTED.contains(&driver) {
             return Err(format!("logger: the {driver} log driver is not supported by ctrs"));
         }
-        let (own, unknown): (&[&str], String) = match driver {
-            "json-file" => (&["max-file", "max-size", "compress"], "for json-file log driver".into()),
-            "local" => (&["max-file", "max-size", "compress"], "for log driver local".into()),
-            "syslog" => (&["syslog-address", "syslog-facility", "syslog-format", "syslog-tls-ca-cert", "syslog-tls-cert", "syslog-tls-key", "syslog-tls-skip-verify"], "for syslog log driver".into()),
-            "gelf" => (&["gelf-address", "gelf-compression-level", "gelf-compression-type", "gelf-tcp-max-reconnect", "gelf-tcp-reconnect-delay"], "for gelf log driver".into()),
-            "fluentd" => (
-                &[
-                    "fluentd-address",
-                    "fluentd-buffer-limit",
-                    "fluentd-retry-wait",
-                    "fluentd-max-retries",
-                    "fluentd-async",
-                    "fluentd-async-connect",
-                    "fluentd-async-reconnect-interval",
-                    "fluentd-sub-second-precision",
-                    "fluentd-request-ack",
-                    "fluentd-write-timeout",
-                ],
-                "for fluentd log driver".into(),
-            ),
-            other => return Err(format!("error looking up logging plugin {other}: plugin \"{other}\" not found")),
+        let Some(&(_, own, unknown)) = DRIVERS.iter().find(|(name, _, _)| *name == driver) else {
+            return Err(format!("error looking up logging plugin {driver}: plugin \"{driver}\" not found"));
         };
         let remote = self.remote();
         for key in self.config.keys() {
@@ -1018,6 +1030,19 @@ mod tests {
 
     fn host(kind: &str, opts: serde_json::Value) -> Result<LogConfig, String> {
         LogConfig::from_host(&serde_json::json!({"Type": kind, "Config": opts}))
+    }
+
+    #[test]
+    fn the_listed_drivers_are_the_ones_a_container_can_use() {
+        let listed: Vec<&str> = drivers().collect();
+        assert_eq!(listed, ["fluentd", "gelf", "json-file", "local", "syslog"], "sorted, without none");
+        let known = |driver: &str| host(driver, serde_json::json!({})).map_or_else(|e| !e.contains("not found") && !e.contains("not supported"), |_| true);
+        for driver in listed.iter().chain(&["none"]) {
+            assert!(known(driver), "{driver}");
+        }
+        for driver in UNSUPPORTED.iter().chain(&["nope"]) {
+            assert!(!known(driver), "{driver}");
+        }
     }
 
     #[test]
