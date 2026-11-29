@@ -590,6 +590,10 @@ pub fn no_content(w: &mut impl Write) -> io::Result<()> {
     respond(w, 204, "", b"")
 }
 
+pub fn not_modified(w: &mut impl Write) -> io::Result<()> {
+    respond(w, 304, "", b"")
+}
+
 /// Docker's error shape: `{"message": "..."}`.
 pub fn error(w: &mut impl Write, status: u16, message: &str) -> io::Result<()> {
     json(w, status, &serde_json::json!({ "message": message }).to_string())

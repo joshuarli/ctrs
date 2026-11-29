@@ -23,6 +23,10 @@ pub fn measure(layers: &Path, containers: &Path, volumes: &Path) -> Vec<String> 
         if upper.is_dir() {
             lines.push(format!("c {id} {}", du(&upper)));
         }
+        let init = path.join(super::initlayer::DIR);
+        if init.is_dir() {
+            lines.push(format!("i {id} {}", du(&init)));
+        }
     }
     for (name, path) in entries(volumes) {
         lines.push(format!("v {name} {}", du(&path)));
@@ -79,6 +83,7 @@ mod tests {
         let (layers, containers, volumes) = (root.join("layers"), root.join("containers"), root.join("volumes"));
         fs::create_dir_all(layers.join("ab12")).unwrap();
         fs::create_dir_all(containers.join("c1/upper")).unwrap();
+        fs::create_dir_all(containers.join("c1/init/etc")).unwrap();
         fs::create_dir_all(volumes.join("data/_data/sub")).unwrap();
         fs::write(layers.join("ab12/f"), vec![1u8; 64 << 10]).unwrap();
         fs::write(volumes.join("data/_data/sub/big"), vec![1u8; 256 << 10]).unwrap();
@@ -93,9 +98,10 @@ mod tests {
             let l = lines.iter().find(|l| l.starts_with(&format!("{kind} {name} "))).unwrap_or_else(|| panic!("no {kind} {name} in {lines:?}"));
             l.rsplit(' ').next().unwrap().parse().unwrap()
         };
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(size("l", "ab12") >= 64 << 10);
         assert!(size("c", "c1") < 64 << 10);
+        assert_eq!(size("i", "c1"), du(&containers.join("c1/init")), "the init layer apart from the writable one");
         let v = size("v", "data");
         assert!((256 << 10..512 << 10).contains(&v), "the hard link was counted twice, or the symlink followed: {v}");
         let _ = fs::remove_dir_all(&root);

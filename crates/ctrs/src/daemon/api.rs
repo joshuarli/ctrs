@@ -255,6 +255,17 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("GET", "json") => return reply(w, container_inspect(req, engine, id), 200),
             ("POST", "start") => {
                 use super::builder::BuilderBoot;
+                // moby's validateState: a paused container is refused, and
+                // a running or restarting one is already as asked (304).
+                match engine.with(id, |c| (c.paused, c.status.running_for_docker())) {
+                    Ok((true, _)) => return reply(w, Err(Error::Conflict("cannot start a paused container, try unpause instead".into())), 409),
+                    Ok((false, true)) => {
+                        http::not_modified(w)?;
+                        return Ok(Next::KeepAlive);
+                    }
+                    Ok(_) => {}
+                    Err(e) => return reply(w, Err(e), 204),
+                }
                 match super::builder::before_start(engine, id) {
                     BuilderBoot::Clean => return reply(w, engine.start(id).map(|()| Value::Null), 204),
                     BuilderBoot::Replaced => {

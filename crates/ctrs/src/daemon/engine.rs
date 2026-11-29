@@ -2110,24 +2110,29 @@ impl Engine {
     }
 
     /// Each container's SizeRw and SizeRootFs, by id: what its writable
-    /// layer takes on disk, and that with its image's unpacked layers, as
-    /// the guest's `du` counts them. A container whose writable layer is not
-    /// there yet has 0. Wakes the VM; None if it does not answer in time.
+    /// layer takes on disk, and that with its init layer and its image's
+    /// unpacked layers, as the guest's `du` counts them. A container whose
+    /// writable layer is not there yet has 0. Wakes the VM; None if it does
+    /// not answer in time.
     pub fn container_sizes(&self) -> Option<HashMap<String, (u64, u64)>> {
         let vm = self.vm().ok()?;
         let lines = self.measure_usage(&vm, Duration::from_secs(120))?;
-        let rw: HashMap<&str, u64> = lines
-            .iter()
-            .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-                ["c", id, bytes] => Some((id, bytes.parse().ok()?)),
-                _ => None,
-            })
-            .collect();
+        let measured = |kind: &str| -> HashMap<&str, u64> {
+            lines
+                .iter()
+                .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                    [k, id, bytes] if k == kind => Some((id, bytes.parse().ok()?)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (rw, init) = (measured("c"), measured("i"));
         let unpacked = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         Some(
             self.each(|c| {
                 let rw = rw.get(c.id.as_str()).copied().unwrap_or(0);
-                Some((c.id.clone(), (rw, rw + c.layers.iter().filter_map(|l| unpacked.get(l)).sum::<u64>())))
+                let init = init.get(c.id.as_str()).copied().unwrap_or(0);
+                Some((c.id.clone(), (rw, rw + init + c.layers.iter().filter_map(|l| unpacked.get(l)).sum::<u64>())))
             })
             .into_iter()
             .collect(),
@@ -3484,16 +3489,21 @@ impl Engine {
     pub fn kill(&self, key: &str, signal: u32) -> Result<(), Error> {
         let id = self.resolve(key)?;
         self.thaw_for_signal(&id);
-        // A restarting container has no process: the signal only ends its
-        // restart, as Docker's does.
-        if self.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting) {
-            self.mark_stopped(&id);
+        // moby's killWithSignal: the restart policy is called off by
+        // SIGKILL, or by a container's own stop signal (any signal, when it
+        // has none). A restarting container has no process to signal.
+        let (restarting, stop_signal) = self.lock().containers.get(&id).map(|c| (c.status == Status::Restarting, c.spec.stop_signal)).unwrap_or_default();
+        let calls_off = signal == libc::SIGKILL as u32 || stop_signal.is_none_or(|s| s == signal);
+        if restarting {
+            if calls_off {
+                self.mark_stopped(&id);
+            }
             return Ok(());
         }
         if !self.is_running(&id) {
             return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
         }
-        if signal == libc::SIGKILL as u32 || signal == libc::SIGTERM as u32 {
+        if calls_off {
             self.mark_stopped(&id);
         }
         self.emit_container("kill", &id, &[("signal", signal.to_string())]);

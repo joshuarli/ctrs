@@ -123,7 +123,9 @@ pub enum Msg<'a> {
     UsageQuery,
     /// The reply: one `KIND NAME BYTES` line per entry, KIND `l` (an
     /// unpacked layer, by blob hex), `c` (a container's writable layer, by
-    /// id) or `v` (a volume, by name). BYTES is what it takes on disk.
+    /// id), `i` (a container's init layer, by id) or `v` (a volume, by
+    /// name). BYTES is what it takes on disk. A reader skips a KIND it does
+    /// not know.
     Usage(StrList<'a>),
     /// Guest → host: memory is tight right now (a PSI trigger fired); grow
     /// the VM's memory. No reply.

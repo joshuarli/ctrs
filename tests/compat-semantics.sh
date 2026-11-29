@@ -938,6 +938,53 @@ if want state; then
     sleep 2
     eq "restarting-$how-for-good" "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' "cs-state-$how"
   done
+  # A start of a running or restarting container is answered 304, as
+  # moby's validateState answers it, and a paused one is refused.
+  started() { curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' -X POST "http://engine/v1.47/containers/$1/start"; }
+  named cs-state-up
+  $D run -d --name cs-state-up "$I" sleep 300 >/dev/null
+  eq start-running-not-modified 304 started cs-state-up
+  named cs-state-rs
+  $D run -d --name cs-state-rs --restart always "$I" sh -c 'exit 3' >/dev/null
+  restarting cs-state-rs 3
+  eq start-restarting-not-modified 304 started cs-state-rs
+  $D pause cs-state-up >/dev/null
+  eq start-paused-refused 409 started cs-state-up
+  has start-paused-says-why "cannot start a paused container, try unpause instead" curl -sS --unix-socket "$SOCK" -X POST http://engine/v1.47/containers/cs-state-up/start
+  $D unpause cs-state-up >/dev/null
+  # kill -s calls off a restart as moby's killWithSignal does: SIGKILL
+  # always, another signal only when the container has no stop signal or
+  # names this one; a restarting container gets no signal either way.
+  trapped='trap "exit 4" TERM USR1; while :; do sleep 0.2; done'
+  policy() {
+    for _ in $(seq 150); do
+      [ "$($D inspect -f '{{.State.Status}} {{ge .RestartCount '"$2"'}}' "$1")" = "running true" ] && break
+      sleep 0.1
+    done
+    $D inspect -f '{{.State.Status}} {{ge .RestartCount '"$2"'}}' "$1"
+  }
+  named cs-kill-other
+  $D run -d --name cs-kill-other --restart always --stop-signal SIGUSR1 "$I" sh -c "$trapped" >/dev/null
+  $D kill -s TERM cs-kill-other >/dev/null
+  eq kill-other-than-stop-signal-keeps-restart "running true" policy cs-kill-other 1
+  named cs-kill-nostop
+  $D run -d --name cs-kill-nostop --restart always "$I" sh -c "$trapped" >/dev/null
+  $D kill -s USR1 cs-kill-nostop >/dev/null
+  sleep 2
+  eq kill-without-stop-signal-calls-off "exited 4 0" $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' cs-kill-nostop
+  named cs-kill-rs-other
+  $D run -d --name cs-kill-rs-other --restart always --stop-signal SIGUSR1 "$I" sh -c 'exit 3' >/dev/null
+  restarting cs-kill-rs-other 2
+  count=$($D inspect -f '{{.RestartCount}}' cs-kill-rs-other)
+  $D kill -s TERM cs-kill-rs-other >/dev/null
+  eq restarting-kill-other-signal-keeps-restart "yes" sh -c 'for _ in $(seq 200); do [ "$('"$D"' inspect -f "{{.RestartCount}}" cs-kill-rs-other)" -gt "$1" ] && echo yes && exit; sleep 0.1; done; echo no' _ "$count"
+  named cs-kill-rs-stop
+  $D run -d --name cs-kill-rs-stop --restart always --stop-signal SIGUSR1 "$I" sh -c 'exit 3' >/dev/null
+  restarting cs-kill-rs-stop 2
+  count=$($D inspect -f '{{.RestartCount}}' cs-kill-rs-stop)
+  $D kill -s USR1 cs-kill-rs-stop >/dev/null
+  sleep 2
+  eq restarting-kill-stop-signal-calls-off "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' cs-kill-rs-stop
   cleanup
 fi
 
@@ -1334,8 +1381,8 @@ fi
 if want rootfs; then
   section "container sizes"
   # With size=1, SizeRw is what the container's writable layer takes, as
-  # du counts it, and SizeRootFs adds its image's unpacked layers and,
-  # on Docker, a small init layer. Without it, neither field is there.
+  # du counts it, and SizeRootFs adds its init layer and its image's
+  # unpacked layers. Without it, neither field is there.
   named cs-rw
   $D run -d --name cs-rw "$I" sleep 300 >/dev/null
   rw_id=$($D inspect -f '{{.Id}}' cs-rw)
@@ -1348,6 +1395,9 @@ if want rootfs; then
   unpacked=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$I%22%5D%7D" | grep -oE '"Unpacked":[1-9][0-9]*' | cut -d: -f2)
   eq rootfs-rw-grows-by-a-file "65536" echo "$((rw - ${rw_before:-0}))"
   eq rootfs-adds-the-image "yes" sh -c '[ "$(($2 - $1 - $3))" -ge 0 ] && [ "$(($2 - $1 - $3))" -lt 65536 ] && echo yes' _ "${rw:-0}" "${root:-0}" "${unpacked:-0}"
+  # The rest is the init layer: /, /dev, /dev/pts, /dev/shm and /etc, as
+  # du counts five directories.
+  eq rootfs-adds-the-init-layer 20480 echo "$((${root:-0} - ${rw:-0} - ${unpacked:-0}))"
   eq rootfs-inspect-matches-list "$rw $root" sh -c "$D inspect -s -f '{{.SizeRw}} {{.SizeRootFs}}' cs-rw"
   eq rootfs-api-inspect "$rw|$root" sh -c 'printf "%s\n%s\n" "$1" "$2"' _ "$(inspected SizeRw size=1)" "$(inspected SizeRootFs size=1)"
   eq rootfs-absent-without-size "|" sh -c 'printf "%s|%s" "$1" "$2"' _ "$(listed SizeRw)" "$(inspected SizeRw)"
