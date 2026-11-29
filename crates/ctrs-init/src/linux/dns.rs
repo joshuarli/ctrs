@@ -507,6 +507,40 @@ impl Dns {
     }
 }
 
+pub struct StartingNames<'a> {
+    pub dns: &'a mut Dns,
+    pid: i32,
+    entries: Vec<(String, [u8; 4])>,
+    started: bool,
+}
+
+impl<'a> StartingNames<'a> {
+    pub fn new(dns: &'a mut Dns, pid: i32) -> Self {
+        StartingNames { dns, pid, entries: Vec::new(), started: false }
+    }
+
+    pub fn add(&mut self, bridge: &str, ip: [u8; 4]) {
+        self.entries.push((bridge.to_owned(), ip));
+    }
+
+    pub fn started(mut self) -> Vec<(String, [u8; 4])> {
+        self.started = true;
+        std::mem::take(&mut self.entries)
+    }
+}
+
+impl Drop for StartingNames<'_> {
+    fn drop(&mut self) {
+        if self.started {
+            return;
+        }
+        for (bridge, ip) in &self.entries {
+            self.dns.unregister(bridge, *ip);
+        }
+        self.dns.drop_container(self.pid);
+    }
+}
+
 /// A UDP socket connected to `dest`:53 with `msg` sent on it, or None if
 /// it couldn't be sent (no route, the network down).
 fn ask(dest: [u8; 4], msg: &[u8]) -> Option<OwnedFd> {
@@ -582,7 +616,7 @@ fn parse_question(q: &[u8]) -> Option<(String, u16, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dns, Pending, Server, response_matches, udp_socket};
+    use super::{Dns, Pending, Server, StartingNames, response_matches, udp_socket};
 
     #[test]
     fn host_names_answer_on_every_network() {
@@ -616,6 +650,31 @@ mod tests {
         assert!(dns.answer(0, &query("db", 1)).is_none(), "gone with the network");
         dns.drop_container(42);
         assert!(dns.servers.is_empty());
+    }
+
+    #[test]
+    fn a_start_that_fails_takes_back_the_names_it_gave() {
+        let mut dns = Dns::default();
+        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        {
+            let mut names = StartingNames::new(&mut dns, 42);
+            names.dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: Some((42, [10, 5, 0, 2])) });
+            names.dns.register("ctrs1", ["web", "alias"].iter(), [10, 5, 0, 2]);
+            names.dns.register6("ctrs1", ["web"].iter(), [10, 5, 0, 2], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            names.dns.set_upstream([10, 5, 0, 2], vec![[9, 9, 9, 9]]);
+            names.add("ctrs1", [10, 5, 0, 2]);
+        }
+        for (name, kind) in [("web", 1), ("alias", 1), ("web", 28)] {
+            assert!(dns.answer(0, &query(name, kind)).is_none(), "{name} {kind} still answered");
+        }
+        assert_eq!(dns.servers.len(), 1, "only the gateway's server is left");
+        assert!(dns.clients.is_empty());
+        let mut names = StartingNames::new(&mut dns, 43);
+        names.dns.register("ctrs1", ["db"].iter(), [10, 5, 0, 3]);
+        names.add("ctrs1", [10, 5, 0, 3]);
+        assert_eq!(names.started(), [("ctrs1".to_owned(), [10, 5, 0, 3])]);
+        let q = query("db", 1);
+        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
     }
 
     #[test]

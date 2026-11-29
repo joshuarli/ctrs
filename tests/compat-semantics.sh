@@ -1876,6 +1876,20 @@ if want networks; then
   $D network rm cs-ns-c >/dev/null
   fails network-extra-missing-fails-start "Error response from daemon: failed to set up container networking: network cs-ns-c not found" $D start cs-ns-gone
   eq network-extra-missing-stays "created 128 cs-ns-a cs-ns-c " $D inspect -f "{{.State.Status}} {{.State.ExitCode}} $nets_of" cs-ns-gone
+  # A start that fails takes back the names it gave each network's DNS,
+  # whichever step failed.
+  named cs-ns-probe
+  $D run -d --name cs-ns-probe --network cs-ns-a "$I" sleep 300 >/dev/null
+  named cs-ns-noexec
+  $D run --name cs-ns-noexec --network cs-ns-a --network-alias cs-ns-noexec-alias "$I" /nope >/dev/null 2>&1
+  named cs-ns-nosysctl
+  $D run --name cs-ns-nosysctl --network cs-ns-a --sysctl net.ipv4.conf.all.nope=1 "$I" true >/dev/null 2>&1
+  named cs-ns-extra-noexec
+  $D create --name cs-ns-extra-noexec --network cs-ns-b "$I" /nope >/dev/null
+  $D network connect cs-ns-a cs-ns-extra-noexec
+  $D start cs-ns-extra-noexec >/dev/null 2>&1
+  resolved() { for n in "$@"; do if $D exec cs-ns-probe nslookup "$n" >/dev/null 2>&1; then printf '%s ' "$n"; else printf 'no-%s ' "$n"; fi; done; }
+  eq failed-start-names-gone "cs-ns-probe no-cs-ns-noexec no-cs-ns-noexec-alias no-cs-ns-nosysctl no-cs-ns-extra-noexec " resolved cs-ns-probe cs-ns-noexec cs-ns-noexec-alias cs-ns-nosysctl cs-ns-extra-noexec
   cleanup
   for n in cs-ns-a cs-ns-b cs-ns-c cs-ns-later; do $D network rm "$n" >/dev/null 2>&1; done
 

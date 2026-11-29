@@ -498,7 +498,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         }
     };
     let mut veths = Vec::new();
-    let mut dns_entries = Vec::new();
+    let mut names = super::dns::StartingNames::new(&mut *net.dns, pid);
     let mut loopback = None;
     // Not bridged, but with sysctls to write: no network to wait for.
     if let Some(go) = go.take_if(|_| !bridged) {
@@ -539,37 +539,31 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             // An IPv6-only network's bridge has no IPv4 address to serve on,
             // and its containers no A records.
             if plug.bridge_has_ipv4() && spec.net.gateway != [0; 4] {
-                net.dns.serve(spec.net.bridge, spec.net.gateway).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
+                names.dns.serve(spec.net.bridge, spec.net.gateway).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             }
             if !plug.no_ipv4 {
-                net.dns.register(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip);
+                names.dns.register(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip);
             }
-            dns_entries.push((spec.net.bridge.to_owned(), spec.net.ip));
+            names.add(spec.net.bridge, spec.net.ip);
             // 127.0.0.11 in the container, when its resolv.conf names it. Not
             // when it names the gateway (the default bridge in the VM): the
             // listener would only hold port 53, and a DNS server in the
             // container could not bind it.
             if nameserver == Some(super::dns::EMBEDDED) {
                 std::fs::File::open(format!("/proc/{pid}/ns/net"))
-                    .and_then(|ns| net.dns.serve_in(&ns, pid, spec.net.ip, spec.net.bridge))
+                    .and_then(|ns| names.dns.serve_in(&ns, pid, spec.net.ip, spec.net.bridge))
                     .map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             }
             if let Some(v) = v6 {
-                net.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
+                names.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
             }
             // `--dns`: names the network does not know go to these instead.
             let servers: Vec<[u8; 4]> = net_opts::values(spec.net.opts, net_opts::NAMESERVER).filter_map(net::parse_ip).collect();
-            net.dns.set_upstream(spec.net.ip, servers);
+            names.dns.set_upstream(spec.net.ip, servers);
         }
         for n in &extras {
-            if let Err(e) = net::extra_dns(net.dns, pid, n) {
-                for (bridge, ip) in &dns_entries {
-                    net.dns.unregister(bridge, *ip);
-                }
-                net.dns.drop_container(pid);
-                return Err(kill_child(io::Error::new(e.kind(), format!("dns: {e}"))));
-            }
-            dns_entries.push((n.bridge.to_owned(), n.ip));
+            net::extra_dns(names.dns, pid, n).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
+            names.add(n.bridge, n.ip);
         }
         if let Some(group) = net_opts::values(spec.net.opts, net_opts::HOST_LOOPBACK).next() {
             loopback = Some(host_loopback(pid, &cgroup, group).map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: host loopback: {e}"))))?);
@@ -592,7 +586,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         stderr,
         stdin,
         tty: prepared.tty,
-        dns_entries,
+        dns_entries: names.started(),
         veths,
         netns,
         loopback,
