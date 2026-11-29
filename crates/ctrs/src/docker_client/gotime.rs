@@ -182,6 +182,12 @@ impl Time {
         (self.wall().0.div_euclid(86_400) - (super::units::days_from_civil(y, 1, 1) + DAYS_TO_1970) + 1) as u32
     }
 
+    /// Seconds since 0001-01-01 00:00:00 UTC, which Go's `Time` keeps in
+    /// `ext` when it has no monotonic reading.
+    pub fn seconds_since_year_one(&self) -> i64 {
+        self.seconds
+    }
+
     pub fn nanosecond(&self) -> u32 {
         self.nanos
     }

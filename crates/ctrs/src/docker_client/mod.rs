@@ -20,6 +20,7 @@ mod context_store;
 pub mod endpoint;
 pub mod flags;
 pub mod format;
+mod gofmt;
 mod gomethod;
 mod gourl;
 mod gotime;

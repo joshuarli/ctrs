@@ -1818,9 +1818,9 @@ fn sprint(values: &[Value]) -> String {
     out
 }
 
-/// Go's `fmt.Sprintf` for the verbs templates use: `%v %s %d %q %x %X %t
-/// %f %e %g %c %%`, with flags, width and precision.
-/// Go's `fmt.Sprintf` over `args`, whose Go types are `types`.
+/// Go's `fmt.Sprintf` over `args`, whose Go types are `types`: flags,
+/// widths and precisions, `*` taking either from the next argument, and
+/// values of Docker's Go types printed through them ([`super::gofmt`]).
 fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
     let mut out = String::new();
     let mut next = 0;
@@ -1836,6 +1836,18 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
             chars.next();
         }
         let mut width = String::new();
+        if chars.peek() == Some(&'*') {
+            chars.next();
+            match int_from_arg(args, types, &mut next) {
+                Some(n) if n < 0 => {
+                    flags = flags.replace('0', "");
+                    flags.push('-');
+                    width = n.unsigned_abs().to_string();
+                }
+                Some(n) => width = n.to_string(),
+                None => out.push_str("%!(BADWIDTH)"),
+            }
+        }
         while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
             width.push(d);
             chars.next();
@@ -1843,12 +1855,20 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         let mut precision: Option<usize> = None;
         if chars.peek() == Some(&'.') {
             chars.next();
-            let mut p = String::new();
-            while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
-                p.push(d);
+            if chars.peek() == Some(&'*') {
                 chars.next();
+                match int_from_arg(args, types, &mut next) {
+                    Some(n) if n >= 0 => precision = Some(n as usize),
+                    _ => out.push_str("%!(BADPREC)"),
+                }
+            } else {
+                let mut p = String::new();
+                while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    p.push(d);
+                    chars.next();
+                }
+                precision = Some(p.parse().unwrap_or(0));
             }
-            precision = Some(p.parse().unwrap_or(0));
         }
         let Some(verb) = chars.next() else {
             out.push_str("%!(NOVERB)");
@@ -1864,7 +1884,7 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         };
         let ty = types.get(next).map_or("", String::as_str);
         next += 1;
-        let body = if verb == 'T' { ty.to_owned() } else { format_verb(verb, arg, ty, &flags, precision) };
+        let body = if verb == 'T' { ty.to_owned() } else { super::gofmt::print(arg, ty, verb, &flags, precision, &format_verb).unwrap_or_else(|| format_verb(verb, arg, ty, &flags, precision)) };
         let width: usize = width.parse().unwrap_or(0);
         let len = body.chars().count();
         if len >= width {
@@ -1872,7 +1892,7 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         } else if flags.contains('-') {
             out.push_str(&body);
             out.push_str(&" ".repeat(width - len));
-        } else if flags.contains('0') && matches!(verb, 'd' | 'f' | 'e' | 'g' | 'x' | 'X') {
+        } else if flags.contains('0') && matches!(verb, 'd' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X') {
             let (sign, digits) = if body.starts_with(['-', '+']) { body.split_at(1) } else { ("", body.as_str()) };
             let _ = write!(out, "{sign}{}{digits}", "0".repeat(width - len));
         } else {
@@ -1887,6 +1907,20 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         out.push(')');
     }
     out
+}
+
+/// Go's `intFromArg`: the next argument as a `*` width or precision, when
+/// it is of an integer kind; it is consumed either way.
+fn int_from_arg(args: &[Value], types: &[String], next: &mut usize) -> Option<i64> {
+    let arg = args.get(*next)?;
+    let ty = types.get(*next).map_or("", String::as_str);
+    *next += 1;
+    let integer_kind = matches!(ty, "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "time.Month" | "time.Weekday" | "time.Duration");
+    match arg {
+        Value::Int(i) if integer_kind => Some(*i),
+        Value::Number(n) if integer_kind => n.parse().ok(),
+        _ => None,
+    }
 }
 
 /// One verb of `fmt` on an argument of Go type `ty`: a `Stringer`'s text for
@@ -1953,6 +1987,7 @@ fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option
             Value::Int(i) => {
                 let (sign, n) = if *i < 0 { ("-", i.unsigned_abs()) } else { ("", *i as u64) };
                 match verb {
+                    'b' if flags.contains('#') => format!("{sign}0b{n:b}"),
                     'b' => format!("{sign}{n:b}"),
                     'o' if flags.contains('#') => format!("{sign}0{n:o}"),
                     'o' => format!("{sign}{n:o}"),
@@ -1964,16 +1999,24 @@ fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option
         },
         'q' => match arg {
             Value::Str(s) => go_quote(s),
-            Value::Int(i) => char::from_u32(*i as u32).map_or_else(bad, |c| format!("'{c}'")),
+            Value::Int(i) => go_quote_rune(u32::try_from(*i).ok().and_then(char::from_u32).unwrap_or('\u{fffd}')),
             _ => bad(),
         },
         'x' | 'X' => {
+            let sharp = flags.contains('#');
             let text = match arg {
+                Value::Int(i) if sharp && *i < 0 => format!("-0x{:x}", i.unsigned_abs()),
+                Value::Int(i) if sharp => format!("0x{i:x}"),
                 Value::Int(i) => format!("{i:x}"),
-                Value::Str(s) => s.bytes().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
+                Value::Str(s) => {
+                    let spaced = flags.contains(' ');
+                    let prefix = if sharp { "0x" } else { "" };
+                    let bytes: Vec<String> = s.bytes().map(|b| format!("{b:02x}")).collect();
+                    if spaced { bytes.iter().map(|b| format!("{prefix}{b}")).collect::<Vec<_>>().join(" ") } else if bytes.is_empty() { String::new() } else { format!("{prefix}{}", bytes.concat()) }
+                }
                 _ => return bad(),
             };
-            if verb == 'X' { text.to_uppercase() } else { text }
+            if verb == 'X' { text.replace("0x", "0X").to_uppercase() } else { text }
         }
         't' => match arg {
             Value::Bool(b) => b.to_string(),
@@ -1984,17 +2027,33 @@ fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option
             _ => bad(),
         },
         'f' | 'F' => number(arg).map_or_else(bad, |f| format!("{f:.*}", precision.unwrap_or(6))),
-        'e' => number(arg).map_or_else(bad, |f| {
+        'e' | 'E' => number(arg).map_or_else(bad, |f| {
             let text = format!("{f:.*e}", precision.unwrap_or(6));
             let (m, e) = text.split_once('e').unwrap_or((&text, "0"));
             let e: i32 = e.parse().unwrap_or(0);
-            format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+            format!("{m}{verb}{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
         }),
-        'g' => number(arg).map_or_else(bad, |f| match precision {
-            Some(p) => super::value::format_g_precision(f, p),
-            None => super::value::format_float_g(f),
+        'g' | 'G' => number(arg).map_or_else(bad, |f| {
+            let text = match precision {
+                Some(p) => super::value::format_g_precision(f, p),
+                None => super::value::format_float_g(f),
+            };
+            if verb == 'G' { text.replace('e', "E") } else { text }
         }),
         _ => bad(),
+    }
+}
+
+/// Go's `strconv.QuoteRune`: the rune in single quotes, escaped as
+/// `strconv.Quote` escapes it, a quote mark itself included.
+fn go_quote_rune(c: char) -> String {
+    match c {
+        '\'' => "'\\''".to_owned(),
+        '"' => "'\"'".to_owned(),
+        c => {
+            let quoted = go_quote(&c.to_string());
+            format!("'{}'", &quoted[1..quoted.len() - 1])
+        }
     }
 }
 
