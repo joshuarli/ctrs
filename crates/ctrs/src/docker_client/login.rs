@@ -15,7 +15,6 @@ use super::api::Query;
 use super::auth;
 use super::auth::AuthConfig;
 use super::flags::Spec;
-use super::opts;
 use super::transport::RequestBody;
 use super::value::parse_json;
 use super::Arity;
@@ -141,7 +140,7 @@ fn read_secret_from_stdin() -> Result<String, Failure> {
 /// `maybePrintEnvAuthWarning`.
 fn env_auth_warning(cli: &mut Cli) -> Result<(), Failure> {
     if cli.env.get("DOCKER_AUTH_CONFIG").is_some() {
-        let text = opts::plain_note(opts::WARNING, "DOCKER_AUTH_CONFIG is set and takes precedence.\nUnset DOCKER_AUTH_CONFIG to restore the CLI auth behaviour.\n");
+        let text = super::tui::Output::new(super::streams::STDERR, &cli.env).warning("DOCKER_AUTH_CONFIG is set and takes precedence.\nUnset DOCKER_AUTH_CONFIG to restore the CLI auth behaviour.\n");
         cli.err(&text)?;
     }
     Ok(())
@@ -156,7 +155,7 @@ fn login_with_stored(cli: &mut Cli, mut stored: AuthConfig) -> Result<Result<Str
         text.push_str(&format!(" [Username: {}]", stored.username));
     }
     text.push('\n');
-    text.push_str(&opts::plain_note(opts::NOTE, &format!("To login with a different account, run '{program} logout' followed by '{program} login'")));
+    text.push_str(&super::tui::Output::new(super::streams::STDERR, &cli.env).note(&format!("To login with a different account, run '{program} logout' followed by '{program} login'")));
     text.push_str("\n\n");
     cli.err(&text)?;
     let response = registry_login(cli, &stored);
@@ -222,7 +221,8 @@ fn prompt_for_credentials(cli: &mut Cli, user: &mut String, password: &mut Strin
     if password.trim().is_empty() {
         let echo = EchoOff::new();
         if server_address == auth::INDEX_SERVER {
-            cli.err(&opts::plain_note(opts::NOTE, "A Personal Access Token (PAT) can be used instead.\nTo create a PAT, visit https://app.docker.com/settings\n\n"))?;
+            let note = super::tui::Output::new(super::streams::STDERR, &cli.env).note("A Personal Access Token (PAT) can be used instead.\nTo create a PAT, visit \x1b[4mhttps://app.docker.com/settings\x1b[0m\n\n");
+            cli.err(&note)?;
         }
         cli.out("Password: ")?;
         *password = read_line();

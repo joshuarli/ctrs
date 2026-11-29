@@ -447,26 +447,6 @@ pub fn confirm(cli: &mut Cli, message: &str) -> Result<bool, Failure> {
     Ok(line.trim().eq_ignore_ascii_case("y"))
 }
 
-/// Docker's `tui` note or warning on a stream that is not a terminal:
-/// a blank line, the header, and the text with its lines indented under
-/// the first.
-pub fn plain_note(header: &str, text: &str) -> String {
-    let mut out = format!("\n{header}");
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push_str(&" ".repeat(header.chars().count()));
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// `tui.PrintNote`'s plain header.
-pub const NOTE: &str = " Info -> ";
-/// `tui.PrintWarning`'s plain header.
-pub const WARNING: &str = " Warn -> ";
-
 /// Writes to a stream that may be discarded (`--quiet`).
 pub enum Out {
     Stdout,

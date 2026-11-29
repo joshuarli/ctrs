@@ -197,6 +197,8 @@ class Case:
     # Run on a terminal: each (prompt, answer) types the answer once the
     # prompt has appeared; stdout and stderr are the one transcript.
     tty: list = field(default_factory=list)
+    # Run on a terminal with no prompts to answer.
+    terminal: bool = False
     # Docker CLI commands run in the cell before the case, as the oracle,
     # with the cell's configuration and working directory.
     setup: list = field(default_factory=list)
@@ -281,6 +283,17 @@ def cases() -> list[Case]:
     ]:
         c.append(Case(f"search {label}", ["search", term], config=config, stores=stores))
     c.append(Case("search DOCKER_AUTH_CONFIG", ["search", "c4/app"], config={}, env={"DOCKER_AUTH_CONFIG": json.dumps({"auths": {hub: {"auth": good}}})}))
+    color = {"NO_COLOR": ""}
+    c += [
+        Case("login note in color", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env=color, terminal=True),
+        Case("login note NO_COLOR", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env={"NO_COLOR": "1"}, terminal=True),
+        Case("login note not a terminal", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env=color),
+        Case("login DOCKER_AUTH_CONFIG warning in color", ["login", REGISTRY, "-u", "c4user", "-p", "good"], config={}, env=dict(color, DOCKER_AUTH_CONFIG=json.dumps({"auths": {"x.test": {"auth": good}}})), terminal=True),
+        Case("login PAT note in color", ["login", "-u", "c4user"], config={}, env=color, tty=[("Password: ", "good")]),
+        Case("login PAT note NO_COLOR", ["login", "-u", "c4user"], config={}, tty=[("Password: ", "good")]),
+        Case("push platform note in color", ["push", "--platform", "linux/arm64", f"{REGISTRY}/c4/app:1"], config={}, env=color, terminal=True),
+        Case("push platform note NO_COLOR", ["push", "--platform", "linux/arm64", f"{REGISTRY}/c4/app:1"], config={}, env={"NO_COLOR": "x"}, terminal=True),
+    ]
     for label, auth in (("base64", "!!!"), ("no colon", base64.b64encode(b"c7nocolon").decode()), ("empty user", base64.b64encode(b":c7").decode())):
         c.append(Case(f"config auth {label} warns", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": auth}, "other.test": other}, "psFormat": "{{.ID}}"}))
     for label, text in [
@@ -619,7 +632,7 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
     before = len(engine.seen)
     engine.pulled = False
     stdin = (archives / case.stdin[len("@archives/"):]).read_bytes() if case.stdin.startswith("@archives/") else case.stdin.encode()
-    if case.tty:
+    if case.tty or case.terminal:
         p = on_terminal(full, env, case.tty)
     else:
         p = subprocess.run(full, env=env, input=stdin, capture_output=True, timeout=60, check=False, cwd=cwd)

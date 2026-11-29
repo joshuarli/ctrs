@@ -38,6 +38,7 @@ pub mod tabwriter;
 pub mod template;
 mod transfer;
 pub mod transport;
+mod tui;
 mod units;
 pub mod value;
 mod version;

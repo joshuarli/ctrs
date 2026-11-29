@@ -123,7 +123,8 @@ fn run_push(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Fa
                 return Err(Failure::general(e));
             }
         }
-        cli.out(&opts::plain_note(opts::NOTE, "Using --platform pushes only the specified platform manifest of a multi-platform image index.\nOther components, like attestations, will not be included.\nTo push the complete multi-platform image, remove the --platform flag.\n"))?;
+        let note = super::tui::Output::new(super::streams::STDOUT, &cli.env).note("Using --platform pushes only the specified platform manifest of a multi-platform image index.\nOther components, like attestations, will not be included.\nTo push the complete multi-platform image, remove the --platform flag.\n");
+        cli.out(&note)?;
     }
     let mut named = Named::parse(&parsed.args[0]).map_err(Failure::general)?;
     if all && !named.is_name_only() {
@@ -160,8 +161,9 @@ fn run_push(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Fa
     if shown.is_ok() && quiet {
         cli.out(&format!("{}\n", named.full()))?;
     }
+    let output = super::tui::Output::new(super::streams::STDOUT, &cli.env);
     for note in &notes {
-        cli.out(&opts::plain_note(opts::NOTE, note))?;
+        cli.out(&output.note(note))?;
     }
     shown
 }
