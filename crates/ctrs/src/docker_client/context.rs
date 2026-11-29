@@ -202,7 +202,7 @@ pub fn inspect(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         };
         match &inspector {
             inspect::Inspector::Template(t) => {
-                let value = parse_json(doc.as_bytes()).map_err(|e| Failure::general(e.0))?;
+                let value = typed(parse_json(doc.as_bytes()).map_err(|e| Failure::general(e.0))?);
                 match t.execute(&value, Options { missing_key_error: true, ..Options::default() }) {
                     Ok(text) => {
                         out.push_str(&text);
@@ -225,6 +225,37 @@ pub fn inspect(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     };
     cli.out(&text)?;
     if errors.is_empty() { Ok(()) } else { Err(Failure::general(errors.join("\n"))) }
+}
+
+/// What a `context inspect` template sees: Docker's
+/// `contextWithTLSListing`, which embeds `store.Metadata`, so `.Metadata`
+/// is that struct and `.Metadata.Metadata` the context's own metadata.
+fn typed(doc: Value) -> Value {
+    let field = |key: &str| doc.get(key).cloned().unwrap_or(Value::Nil);
+    let object = |type_name: &str, fields: Vec<(&str, Value)>| {
+        Value::Object(std::rc::Rc::new(super::value::Object {
+            type_name: type_name.to_owned(),
+            fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            methods: Vec::new(),
+            missing: super::value::Missing::Error,
+            marshal: super::value::Marshal::Fields,
+            json: None,
+            display: None,
+        }))
+    };
+    let metadata = object("store.Metadata", vec![("Name", field("Name")), ("Metadata", field("Metadata")), ("Endpoints", field("Endpoints"))]);
+    let storage = doc.get("Storage");
+    let storage = object("store.StorageInfo", vec![("MetadataPath", storage.and_then(|s| s.get("MetadataPath")).cloned().unwrap_or(Value::str(""))), ("TLSPath", storage.and_then(|s| s.get("TLSPath")).cloned().unwrap_or(Value::str("")))]);
+    let fields = vec![("Name", field("Name")), ("Metadata", metadata), ("Endpoints", field("Endpoints")), ("TLSMaterial", field("TLSMaterial")), ("Storage", storage)];
+    Value::Object(std::rc::Rc::new(super::value::Object {
+        type_name: "context.contextWithTLSListing".to_owned(),
+        fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        methods: Vec::new(),
+        missing: super::value::Missing::Error,
+        marshal: super::value::Marshal::Fields,
+        json: Some(doc),
+        display: None,
+    }))
 }
 
 /// The JSON `context inspect` prints for one context, HTML-escaped as
