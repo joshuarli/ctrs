@@ -85,6 +85,17 @@ success (see `crates/ctrs/src/daemon/mirror.rs`,
    export+send+import delta measured on W7; residual vs true
    docker-driver is export serialization + push protocol overhead.
 
+What the mirror holds lives exactly as long as the build that made it
+(2026-11-29). A build's push repo carries its lease, the manifests and
+tags BuildKit PUT, and the records they made; naming the result or
+dropping the records removes all of it, so a long-lived daemon keeps
+nothing per finished build. Each running build (a classic `/build`, or
+a `/grpc` connection) also holds what the mirror shows it, because
+BuildKit resolves a `FROM` when the build starts and fetches its layers
+when a step needs them: an image another build replaces meanwhile keeps
+those blobs, served under the repository they were shown in, until the
+build ends.
+
 ## Risks / open questions
 
 - gRPC/protobuf surface: SolveRequest exporter attrs are a
