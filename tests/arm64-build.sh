@@ -782,10 +782,15 @@ case_platform() {
   local load_out loaded_id
   if load_out=$(isoc "docker load < /root/export.oci.tar" 2>&1); then
     loaded_id=$(sed -n 's/^Loaded image ID: //p' <<< "$load_out" | head -1)
-    case "$(isoc "docker image inspect --format '{{.Architecture}}' $loaded_id" 2>&1)" in
-      arm64) ok "multi-platform OCI load kept, arm64 by default: $loaded_id" ;;
-      *) miss "multi-platform OCI load: no arm64 image $loaded_id ($load_out)"; plat_rc=1 ;;
-    esac
+    local engine_arch default_arch arm_arch
+    engine_arch=$(isoc "docker version --format '{{.Server.Arch}}'" 2>&1)
+    default_arch=$(isoc "docker image inspect --format '{{.Architecture}}' $loaded_id" 2>&1)
+    arm_arch=$(isoc "docker image inspect --platform linux/arm64 --format '{{.Architecture}}' $loaded_id" 2>&1)
+    if [ "$default_arch" = "$engine_arch" ] && [ "$arm_arch" = arm64 ]; then
+      ok "multi-platform OCI load kept arm64 and defaults to the engine's $engine_arch: $loaded_id"
+    else
+      miss "multi-platform OCI load $loaded_id: default '$default_arch' (engine $engine_arch), arm64 '$arm_arch' ($load_out)"; plat_rc=1
+    fi
     isoc "docker rmi -f $loaded_id" >/dev/null 2>&1 || true
   else
     miss "multi-platform OCI load failed: $load_out"; plat_rc=1
