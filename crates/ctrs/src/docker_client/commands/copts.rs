@@ -630,10 +630,9 @@ fn is_cdi_name(device: &str) -> bool {
 }
 
 /// `path:value` with a `/dev/` path, as Docker's blkio validators split it.
-fn device_value<'a>(value: &'a str) -> Result<(&'a str, &'a str), String> {
+fn device_value(value: &str) -> Result<(&str, &str), String> {
     match value.split_once(':') {
-        Some((path, _)) if path.is_empty() => Err(format!("bad format: {value}")),
-        None => Err(format!("bad format: {value}")),
+        Some(("", _)) | None => Err(format!("bad format: {value}")),
         Some((path, _)) if !path.starts_with("/dev/") => Err(format!("bad format for device path: {value}")),
         Some(split) => Ok(split),
     }
