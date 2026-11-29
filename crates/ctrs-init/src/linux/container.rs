@@ -1664,8 +1664,6 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             // The pty comes from the container's own /dev/pts, so `tty` and
             // job control see a terminal that exists inside the container.
             let (master, slave) = sys::open_pty().unwrap_or_else(|e| fail("terminal", e));
-            // Before the agent has the terminal, so a resize it is sent
-            // later comes after this.
             if let Some((rows, cols)) = p.console_size {
                 sys::resize_pty(slave.as_raw_fd(), rows, cols);
             }

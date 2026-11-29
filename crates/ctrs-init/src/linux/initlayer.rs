@@ -48,9 +48,6 @@ pub fn ensure(base: &Path, lower: &str) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     fs::create_dir_all(base)?;
-    // Made under names of this process's own, then renamed into place: a
-    // crash leaves no half-made layer, and of two mounts racing (a start
-    // and a copy) one layer wins.
     let pid = std::process::id();
     let (made, work, at) = (base.join(format!("{DIR}.{pid}")), base.join(format!("{DIR}-work.{pid}")), base.join(format!("{DIR}-mount.{pid}")));
     remove_leftover(&made)?;
@@ -78,7 +75,6 @@ fn remove_leftover(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Only ever an empty directory: never reaches into a mount left on it.
 fn remove_mount_point(dir: &Path) -> io::Result<()> {
     match fs::remove_dir(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
