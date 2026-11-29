@@ -32,8 +32,8 @@ usage() {
   exit 2
 }
 
-CASES_DEFAULT="tagged provenance-default untagged load push push-loopback loopback-steps output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
-CASES_CONTAINER="tagged untagged load push push-loopback loopback-steps push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
+CASES_DEFAULT="tagged provenance-default untagged load push push-loopback loopback-steps builder-unreachable output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
+CASES_CONTAINER="tagged untagged load push push-loopback loopback-steps builder-unreachable push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
 
 CASES_EXTRA="engine-restart"
 
@@ -311,6 +311,42 @@ DOCKERFILE
   check "build exit" "$RC" 0
   check "the step's own loopback" "$(cat "$SCRATCH/$CASE/own" 2>&1)" "$CASE-$RUN"
   check "the registry at the step's 127.0.0.1" "$(cat "$SCRATCH/$CASE/registry" 2>&1)" unreachable
+}
+
+# builder-unreachable: no container reaches BuildKit's API over a network.
+# Docker's default driver serves BuildKit only through the engine socket,
+# and a docker-container builder's buildkitd listens on a unix socket alone.
+case_builder_unreachable() {
+  build -t "compat/$CASE"
+  check "build exit" "$RC" 0
+  MADE_IMAGES="$MADE_IMAGES compat/$CASE:latest"
+  builders=$(docker ps --filter name=buildx_buildkit_ --format '{{.Names}}' 2>&1) || :
+  if [ "$DRIVER" = container ]; then
+    contains "running builders" "$builders" "buildx_buildkit_${BX}0"
+  elif $CTRS; then
+    contains "running builders" "$builders" "buildx_buildkit_ctrs-build0"
+  fi
+  for b in $builders; do
+    if ! tcp=$(docker exec "$b" cat /proc/net/tcp /proc/net/tcp6 2>&1); then
+      bad "listeners of $b: $tcp"
+      continue
+    fi
+    listening=$(awk '$4 == "0A" { sub(/.*:/, "", $2); print $2 }' <<EOF_TCP
+$tcp
+EOF_TCP
+)
+    ports=1234
+    for hex in $listening; do
+      p=$(printf '%d' "0x$hex")
+      case " $ports " in *" $p "*) ;; *) ports="$ports $p" ;; esac
+    done
+    for ne in $(docker inspect "$b" --format '{{range $n, $e := .NetworkSettings.Networks}}{{$n}}={{$e.IPAddress}} {{end}}'); do
+      n=${ne%%=*} ip=${ne#*=}
+      open=$(docker run --rm --network "$n" alpine:3.22 sh -c \
+        "nc -lk -p 5999 >/dev/null & sleep 1; nc -z -w 3 \$(hostname -i) 5999 && echo control; for p in $ports; do nc -z -w 3 $ip \$p && echo \$p; done" 2>&1) || :
+      check "$b at $n $ip: listeners a container reaches (of $ports)" "$(printf '%s' "$open" | tr '\n' ' ')" "control"
+    done
+  done
 }
 
 case_output_image() {

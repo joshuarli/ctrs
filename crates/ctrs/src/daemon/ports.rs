@@ -813,7 +813,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
 /// One client connection: a vsock stream to the agent, the target address,
 /// then bytes both ways until both sides are done.
 /// A vsock stream to the guest relay, already pointed at `ip:port`.
-pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::VsockStream> {
+fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::VsockStream> {
     let guest = vm.connect(RELAY_PORT)?;
     let mut header = [0u8; 6];
     header[..4].copy_from_slice(&ip);

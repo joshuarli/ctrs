@@ -3203,7 +3203,7 @@ fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut dyn http::DynBufRead) 
 /// it closely follows data, though the next read would see the end. For
 /// `docker run -i` that was a process waiting forever for the end of its input,
 /// in 1 to 5 runs in 100. poll is woken for it.
-fn wait_readable(stream: &UnixStream) {
+pub(super) fn wait_readable(stream: &UnixStream) {
     let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd. Any other failure leaves the read to block or to
     // report it, as without this.

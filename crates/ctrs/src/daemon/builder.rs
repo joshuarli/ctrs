@@ -147,9 +147,9 @@ pub struct BuilderSnapshot {
     /// The image ID the container was created from: the config digest.
     pub image_id: String,
     pub owned: bool,
-    /// buildkitd was started with the TCP listener the h2c endpoints
-    /// need (containers predating it only serve buildctl over exec).
-    pub tcp: bool,
+    /// buildkitd runs with [`BUILDKITD_FLAGS`]; an older container also
+    /// listened on TCP at its bridge address.
+    pub current_flags: bool,
     pub created: SystemTime,
 }
 
@@ -162,12 +162,7 @@ fn snapshot(c: &super::engine::Container) -> BuilderSnapshot {
         image: c.spec.image.clone(),
         image_id: c.spec.image_id.clone(),
         owned: c.spec.labels.as_object().is_some_and(|l| l.get(LABEL).is_some_and(|v| v == "1")),
-        tcp: c
-            .spec
-            .cmd
-            .iter()
-            .any(|a| a.contains("0.0.0.0:1234"))
-            && c.spec.cmd.iter().any(|a| a.contains("buildkitd.sock")),
+        current_flags: c.spec.cmd == BUILDKITD_FLAGS,
         created: c.created,
     }
 }
@@ -249,7 +244,7 @@ fn classify(snap: Option<&BuilderSnapshot>) -> Assessment {
     if !s.owned {
         return Assessment::Foreign;
     }
-    if s.image_id == managed().config && s.tcp {
+    if s.image_id == managed().config && s.current_flags {
         return Assessment::Matching;
     }
     // A paused container is never in the replaceable set, whatever its
@@ -610,15 +605,18 @@ fn desired_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<ctrs_imag
     Ok(pulled)
 }
 
+/// buildx's docker-container driver's buildkitd flags. buildkitd then
+/// listens on its unix socket alone, which only the container's own
+/// processes and execs reach.
+const BUILDKITD_FLAGS: [&str; 1] = ["--allow-insecure-entitlement=network.host"];
+
 /// The body of the builder's create: what buildx's docker-container driver
 /// makes (privileged, the state volume at /var/lib/buildkit, the same
 /// buildkitd flag), without a restart policy, since it starts on demand.
 fn create_body() -> Value {
     json!({
         "Image": PINNED,
-        // The unix socket keeps buildctl (classic builds, readiness
-        // probe) working; the TCP listener serves the h2c endpoints.
-        "Cmd": ["--allow-insecure-entitlement=network.host", "--addr", "unix:///run/buildkit/buildkitd.sock", "--addr", "tcp://0.0.0.0:1234"],
+        "Cmd": BUILDKITD_FLAGS,
         "Labels": {LABEL: "1"},
         "HostConfig": {
             "Privileged": true,
@@ -834,7 +832,7 @@ pub fn create_for_buildx(engine: &Engine, name: Option<&str>) -> Option<Result<V
 /// The builder id, ensured running, for the h2c `/grpc` and `/session`
 /// endpoints (buildgrpc.rs). Same pin and lifecycle gates as classic
 /// builds; the caller reaches buildkitd's TCP listener itself.
-pub(crate) fn ensure_for_driver(engine: &Engine) -> Result<String, Error> {
+fn ensure_for_driver(engine: &Engine) -> Result<String, Error> {
     ensure_running(engine, &mut |_| {})
 }
 
@@ -984,6 +982,85 @@ impl Drop for Busy {
 }
 
 // --- In and out of the container -------------------------------------------
+
+/// A connection to the builder's buildkitd, made as buildx's
+/// docker-container driver makes one: `buildctl dial-stdio` in the
+/// container, its stdin and stdout the stream. It is an exec while open,
+/// so the idle watch leaves the builder running under it.
+pub(super) struct BuildkitConn {
+    pub stream: UnixStream,
+    engine: Arc<Engine>,
+    exec: String,
+    pumps: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BuildkitConn {
+    /// Ends the connection: the client side closes, the exec is killed so
+    /// its output ends, and both pumps are joined.
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if self.engine.with_exec(&self.exec, |e| e.running).unwrap_or(false)
+            && let Ok(vm) = self.engine.vm()
+        {
+            let _ = vm.kill(&self.exec, libc::SIGKILL as u32);
+        }
+        for pump in self.pumps.drain(..) {
+            let _ = pump.join();
+        }
+        self.engine.forget_exec(&self.exec);
+    }
+}
+
+pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
+    let id = ensure_for_driver(engine)?;
+    let (ours, theirs) = UnixStream::pair()?;
+    let exec = engine.exec_create(&id, internal_exec(&["buildctl".into(), "dial-stdio".into()], true, Vec::new()))?;
+    let rx = match engine.exec_start(&exec) {
+        Ok((_, rx)) => rx,
+        Err(e) => {
+            engine.forget_exec(&exec);
+            return Err(e);
+        }
+    };
+    let mut conn = BuildkitConn { stream: ours, engine: engine.clone(), exec: exec.clone(), pumps: Vec::with_capacity(2) };
+    let mut from_client = theirs.try_clone()?;
+    let (input, input_exec) = (engine.clone(), exec.clone());
+    conn.pumps.push(std::thread::Builder::new().name("ctrs-buildkit-in".into()).spawn(move || {
+        let mut buf = vec![0u8; ctrs_proto::MAX_OUTPUT_CHUNK];
+        loop {
+            api::wait_readable(&from_client);
+            match from_client.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if input.input(&input_exec, &buf[..n]).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = input.close_stdin(&input_exec);
+    })?);
+    let output = engine.clone();
+    conn.pumps.push(std::thread::Builder::new().name("ctrs-buildkit-out".into()).spawn(move || {
+        let mut to_client = theirs;
+        let mut stderr = Vec::new();
+        let mut client_gone = false;
+        for (stream, data) in rx {
+            match stream {
+                Stream::Stdout if !client_gone => client_gone = io::Write::write_all(&mut to_client, &data).is_err(),
+                Stream::Stdout => {}
+                Stream::Stderr => stderr.extend_from_slice(&data[..data.len().min(4096usize.saturating_sub(stderr.len()))]),
+            }
+        }
+        let _ = to_client.shutdown(std::net::Shutdown::Write);
+        let code = output.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
+        output.forget_exec(&exec);
+        if code != 0 && code != 128 + libc::SIGKILL && !stderr.is_empty() {
+            crate::diag::warn!("buildctl dial-stdio ended", code = code, stderr = String::from_utf8_lossy(&stderr).trim());
+        }
+    })?);
+    Ok(conn)
+}
 
 fn internal_exec(argv: &[String], stdin: bool, env: Vec<String>) -> ExecConfig {
     ExecConfig { console_size: None, argv: argv.to_vec(), env, cwd: "/".into(), user: String::new(), tty: false, stdin, privileged: true, internal: true }
@@ -1782,7 +1859,7 @@ mod tests {
             image: if image_id == managed().config { PINNED.into() } else { IMAGE.into() },
             image_id: image_id.into(),
             owned,
-            tcp: true,
+            current_flags: true,
             created: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         }
     }
@@ -1815,6 +1892,9 @@ mod tests {
         assert_eq!(classify(Some(&snap(true, Status::Running, false, m.config))), Assessment::Matching);
         assert_eq!(classify(Some(&snap(true, Status::Exited, false, m.config))), Assessment::Matching);
         assert_eq!(classify(Some(&snap(true, Status::Running, true, m.config))), Assessment::Matching);
+        let listening_on_tcp = |status| BuilderSnapshot { current_flags: false, ..snap(true, status, false, m.config) };
+        assert_eq!(classify(Some(&listening_on_tcp(Status::Exited))), Assessment::StaleStopped);
+        assert_eq!(classify(Some(&listening_on_tcp(Status::Running))), Assessment::StaleRunning);
 
         let stale = format!("sha256:{}", "0".repeat(64));
         assert_eq!(classify(Some(&snap(true, Status::Created, false, &stale))), Assessment::StaleStopped);

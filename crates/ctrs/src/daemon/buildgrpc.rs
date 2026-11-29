@@ -6,7 +6,7 @@
 //! auth) as a byte splice through BuildKit's `Control.Session` RPC.
 //!
 //! `/grpc` terminates HTTP/2 on both hops: buildx on one side, the
-//! managed builder's buildkitd (`--addr tcp://0.0.0.0:1234`) on the
+//! managed builder's buildkitd, through `buildctl dial-stdio`, on the
 //! other. HPACK header blocks are relayed verbatim — each connection's
 //! dynamic table sees the same block sequence, so indexed references
 //! stay valid. The one mutation is the `moby` exporter, which buildx's
@@ -38,9 +38,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::engine::Engine;
 use super::http::{self, DynBufRead};
 use super::mirror::PushTarget;
-
-/// buildkitd's TCP listener inside the managed builder container.
-pub const BUILDKIT_TCP_PORT: u16 = 1234;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_MAX_FRAME: usize = 1 << 22;
@@ -115,23 +112,15 @@ pub fn serve(engine: &Arc<Engine>, req: &http::Request, path: &str, w: &mut Unix
     };
     w.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")?;
     w.flush()?;
+    let stream = backend.stream.try_clone()?;
     match path {
-        "/grpc" => grpc(engine, early, sock, backend),
-        _ => session(req, early, sock, backend),
+        "/grpc" => grpc(engine, early, sock, stream),
+        _ => session(req, early, sock, stream),
     }
 }
 
-/// The builder's buildkitd TCP port, reached through the guest relay
-/// at the builder container's bridge address.
-fn dial_builder(engine: &Arc<Engine>) -> io::Result<UnixStream> {
-    let id = super::builder::ensure_for_driver(engine).map_err(|e| io_err(format!("ensure: {e:?}")))?;
-    let ip = engine
-        .with(&id, |c| c.ip)
-        .map_err(|e| io_err(format!("lookup: {e:?}")))?
-        .ok_or_else(|| io_err("the builder has no address"))?;
-    let vm = engine.vm()?;
-    let conn = super::ports::open_relay(&vm, ip, BUILDKIT_TCP_PORT).map_err(|e| io_err(format!("relay {ip:?}:{BUILDKIT_TCP_PORT}: {e}")))?;
-    Ok(UnixStream::from(conn.fd.try_clone()?))
+fn dial_builder(engine: &Arc<Engine>) -> io::Result<super::builder::BuildkitConn> {
+    super::builder::dial(engine).map_err(|e| io_err(format!("ensure: {e:?}")))
 }
 
 // --- framing ---------------------------------------------------------------

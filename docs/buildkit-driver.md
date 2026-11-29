@@ -143,12 +143,17 @@ strictly larger. Status quo (documented structural gap, matched
   request headers. Must implement h2 client flow control
   (SETTINGS/WINDOW_UPDATE/PING/GOAWAY/RST_STREAM) and grpc 5-byte
   prefixes.
-- Transport: managed builder container (`buildx_buildkit_ctrs-build0`)
-  gets `--addr tcp://0.0.0.0:1234` added to `create_body` Cmd (additive;
-  unix sock remains for buildctl/dial-stdio). Daemon reaches it via
-  `ports::open_relay(vm, container_ip, 1234)`; container IP from engine
-  inspect. Extend `BuilderSnapshot`/`classify` to compare `spec.cmd`
-  so pre-change builders go stale and are replaced.
+- Transport: the managed builder container (`buildx_buildkit_ctrs-build0`)
+  runs buildkitd with buildx's docker-container flags, so it listens on
+  its unix socket alone. The daemon reaches it as buildx's
+  docker-container driver does: each `/grpc` or `/session` connection is
+  an internal exec of `buildctl dial-stdio` in the builder, its stdin and
+  stdout spliced to a socket pair (`builder::dial`). While one is open
+  the builder has a running exec, so the idle watch leaves it alone.
+  `BuilderSnapshot`/`classify` compare `spec.cmd` with those flags, so a
+  builder from before (which also listened on `tcp://0.0.0.0:1234`, where
+  any container on the default bridge reached its API, CTRS-132) goes
+  stale and is replaced at the next build once stopped.
 - Ensure path: `builder::ensure_running(engine, say)` (make
   `pub(crate)`); call it lazily on first /grpc or /session conn.
 - `/grpc` and `/session` conns must never be served by accident:
