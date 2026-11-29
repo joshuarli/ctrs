@@ -27,7 +27,9 @@ map iteration compare as a multiset; output that prints the engine's own
 identity (version, kernel, OS) is not compared across engines, so its
 integrated cell is the clients' agreement on the ctrs engine. Results go to
 DIR/results.tsv with every raw output beside it. Docker's CLI must be the
-pinned 29.10.0; the runner refuses another.
+pinned 29.10.0; the runner refuses another. Scratch goes under TMPDIR, else
+the checkout's .work/tmp (tests/client/scratch.py); each cell's TMPDIR is a
+short name for a directory there, so plugin sockets fit macOS's limit.
 
 Lane C3 cases (container lifecycle, streams, terminals and copies) are
 tests/client/stream_cases.py's, which documents their fields. `--group`
@@ -67,12 +69,12 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
 
+import scratch
 import stream_cases
 
 PINNED_DOCKER = "29.10.0"
@@ -757,7 +759,9 @@ def main() -> int:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    work = Path(tempfile.mkdtemp(prefix="c1cells-", dir="/tmp"))
+    short = scratch.Short("c1cells-")
+    work = short.target
+    (work / "tmp").mkdir()
     config_dir = work / "docker-config"
     config_dir.mkdir()
     stubs = work / "helpers"
@@ -766,7 +770,7 @@ def main() -> int:
         (config_dir / "cli-plugins").mkdir()
         (config_dir / "cli-plugins" / "docker-buildx").symlink_to((Path(args.plugins) / "docker-buildx").resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "CTRS_SOCKET"))}
-    env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(work), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
+    env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(short.path / "tmp"), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
     refuse_real_helpers(env["PATH"], stubs)
 
     version = run([args.docker, "--version"], env)
@@ -906,7 +910,7 @@ def main() -> int:
     if not args.keep:
         for host in engines.values():
             run([args.docker, "-H", host, "rm", "-f", "c1-web", "c1-exited"], env)
-    shutil.rmtree(work, ignore_errors=True)
+    short.close()
     return 0 if totals["client"][1] == 0 else 1
 
 

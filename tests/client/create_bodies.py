@@ -19,13 +19,13 @@ import argparse
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 from pathlib import Path
+
+import scratch
 
 CASES = [
     ("plain", []),
@@ -170,7 +170,8 @@ def main() -> int:
     parser.add_argument("select", nargs="?", default="")
     args = parser.parse_args()
     client = str(Path(args.client).resolve())
-    work = Path(tempfile.mkdtemp(prefix="c3bodies-", dir=Path.home() / ".s"))
+    short = scratch.Short("c3bodies-")
+    work = short.path
     (work / "env").write_text("FILE_VAR=1\nFROM_CLIENT\n# comment\n")
     (work / "labels").write_text("lf=1\n")
     (work / "seccomp.json").write_text('{ "defaultAction": "SCMP_ACT_ALLOW" }\n')
@@ -202,7 +203,7 @@ def main() -> int:
                         print(f"      query {q}\n      body {json.dumps(b, sort_keys=True)}")
     finally:
         engine.close()
-        shutil.rmtree(work, ignore_errors=True)
+        short.close()
     print(f"{failed} of the selected cases differ")
     return 1 if failed else 0
 

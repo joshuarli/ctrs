@@ -6,10 +6,15 @@ set -eu
 docker=${1:-/opt/homebrew/bin/docker}
 here=tests/client
 "$docker" --version | grep -q 'Docker version 29.10.0,' || { echo "capture.sh: $docker is not Docker CLI 29.10.0" >&2; exit 1; }
-work=$(mktemp -d /tmp/c1capture.XXXXXX)
-sock=$work/engine.sock
+scratch=${TMPDIR:-$PWD/.work/tmp}
+mkdir -p "$scratch"
+work=$(mktemp -d "$scratch/c1capture.XXXXXX")
+# The socket's path must fit macOS's 104 bytes: a short name in /tmp for it.
+short=$(mktemp -u /tmp/c1cap.XXXXXX)
+ln -s "$work" "$short"
+sock=$short/engine.sock
 python3 -I "$here/fake_engine.py" "$sock" & pid=$!
-trap 'kill $pid 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $pid 2>/dev/null; rm -f "$short"; rm -rf "$work"' EXIT
 while [ ! -S "$sock" ]; do sleep 0.1; done
 mkdir -p "$here/expected" "$work/config"
 grep -v '^#' "$here/cases.txt" | while IFS='	' read -r name args part; do

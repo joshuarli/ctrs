@@ -35,11 +35,12 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import scratch
 
 PINNED_DOCKER = "29.10.0"
 REGISTRY = "registry.c4.test:5000"
@@ -403,7 +404,8 @@ def main() -> int:
     parser.add_argument("--out", default="", help="write each case's results here")
     args = parser.parse_args()
 
-    work = Path(tempfile.mkdtemp(prefix="c4cfg-", dir="/tmp"))
+    short = scratch.Short("c4cfg-")
+    work = short.target
     stubs = work / "helpers"
     stubs.mkdir()
     for name in ("osxkeychain", "pass", "secretservice", "c4stub", "c4stub-broken"):
@@ -415,11 +417,11 @@ def main() -> int:
         found = [n for n in os.listdir(entry) if n.startswith("docker-credential-")] if os.path.isdir(entry) else []
         if found:
             raise SystemExit(f"config.py: {entry} holds credential helpers ({', '.join(found)}); refusing to run")
-    base_env = {"PATH": path, "HOME": str(work), "TMPDIR": str(work), "TZ": "UTC", "CTRS_SOCKET": "/tmp/c4-config-ctrs.sock", "NO_COLOR": "1"}
+    base_env = {"PATH": path, "HOME": str(work), "TMPDIR": str(short.path), "TZ": "UTC", "CTRS_SOCKET": "/tmp/c4-config-ctrs.sock", "NO_COLOR": "1"}
     version = subprocess.run([args.docker, "--version"], capture_output=True, text=True, env=base_env, check=False).stdout
     if PINNED_DOCKER not in version:
         raise SystemExit(f"config.py: {args.docker} is {version.strip()}, not Docker CLI {PINNED_DOCKER}")
-    engine = FakeEngine(work / "engine.sock")
+    engine = FakeEngine(short.path / "engine.sock")
     client = str(Path(args.client).resolve())
     out = Path(args.out) if args.out else None
     if out:
@@ -465,7 +467,7 @@ def main() -> int:
         if out:
             (out / f"{i:03d}.json").write_text(json.dumps({"case": case.name, "docker": docker, "client": ours, "problems": problems}, indent=1))
     print(f"config.py: {passed} pass, {failed} fail ({version.strip()})")
-    shutil.rmtree(work, ignore_errors=True)
+    short.close()
     return 1 if failed else 0
 
 

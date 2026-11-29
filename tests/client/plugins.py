@@ -16,7 +16,8 @@ such `docker` is first on PATH. A case fails if either is ever called.
 Environment:
   CTRS_BIN       the ctrs binary under test
   ORACLE_DOCKER  the Docker CLI 29.10.0 executable
-  TMPDIR         scratch root (default .work/tmp)
+  TMPDIR         scratch root (default .work/tmp); each case's TMPDIR is a
+                 short /tmp name for a directory there (tests/client/scratch.py)
 
 Usage: CTRS_BIN=target/debug/ctrs ORACLE_DOCKER=/path/to/docker-29.10.0 tests/client/plugins.py [CASE...]
        tests/client/plugins.py --list
@@ -32,12 +33,12 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+import scratch
+
 ORACLE_VERSION = '29.10.0'
 GOOD = '{"SchemaVersion":"0.1.0","Vendor":"probe"}'
 BUILDX = '{"SchemaVersion":"0.1.0","Vendor":"probe","Version":"v0.39.0"}'
@@ -118,20 +119,11 @@ class Fail(Exception):
     pass
 
 
-def short_socket_root() -> Path:
-    """`~/.s`: socket paths under it stay inside macOS's 104 bytes."""
-    root = Path.home() / '.s'
-    root.mkdir(mode=0o700, exist_ok=True)
-    return root
-
-
 class World:
     """The scratch layout every case shares: the ctrs install, sentinels and a short TMPDIR."""
 
     def __init__(self, ctrs_bin: Path, oracle: Path):
-        root = Path(os.environ.get('TMPDIR') or REPO / '.work/tmp').resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix='plugins-', dir=root)).resolve()
+        self.root = scratch.make('plugins-')
         self.oracle = oracle
         self.bin = self.root / 'bin'
         self.bin.mkdir()
@@ -148,10 +140,11 @@ class World:
             p.chmod(0o755)
         self.stub = self.root / 'stub.py'
         self.stub.write_text(STUB)
-        self.short_tmp = Path(tempfile.mkdtemp(prefix='c2p', dir=short_socket_root())).resolve()
+        self.short = scratch.Short('c2p')
+        self.short_tmp = self.short.path
 
     def close(self) -> None:
-        shutil.rmtree(self.short_tmp, ignore_errors=True)
+        self.short.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
 

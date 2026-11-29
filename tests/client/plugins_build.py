@@ -46,13 +46,13 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+import scratch
+
 ORACLE_VERSION = '29.10.0'
 BASE = os.environ.get('QUALIFY_ALPINE', 'public.ecr.aws/docker/library/alpine:3.22')
 # Compose v5.5.0 and buildx v0.39.0 release binaries: compose's from its
@@ -99,13 +99,6 @@ RUN echo "slow-$MARK" && sleep 600
 
 class Fail(Exception):
     pass
-
-
-def short_socket_root() -> Path:
-    """`~/.s`: socket paths under it stay inside macOS's 104 bytes."""
-    root = Path.home() / '.s'
-    root.mkdir(mode=0o700, exist_ok=True)
-    return root
 
 
 class Skip(Exception):
@@ -243,10 +236,9 @@ class Relay:
 class World:
     def __init__(self):
         self.run_id = f'{os.getpid()}'
-        root = Path(os.environ.get('TMPDIR') or REPO / '.work/tmp').resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix='plugins-build-', dir=root)).resolve()
-        self.short = Path(tempfile.mkdtemp(prefix='c2b', dir=short_socket_root())).resolve()
+        self.root = scratch.make('plugins-build-')
+        self.scratch = scratch.Short('c2b')
+        self.short = self.scratch.path
         self.oracle = Path(os.environ.get('ORACLE_DOCKER', 'docker-oracle-not-given'))
         self.plugins = Path(os.environ['PLUGINS']).resolve()
         self.relay = None
@@ -283,7 +275,7 @@ class World:
             self.engine.remove_image(ref)
         if self.relay:
             self.relay.close()
-        shutil.rmtree(self.short, ignore_errors=True)
+        self.scratch.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
 
