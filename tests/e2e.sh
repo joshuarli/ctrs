@@ -1044,7 +1044,10 @@ NATIVE_NODE=ctrs-test/native-node:$$
 if $D tag alpine:latest "$NATIVE_ALPINE" && $D tag node:22-alpine "$NATIVE_NODE"; then
 t rosetta-uname "x86_64" $D run --rm --platform linux/amd64 alpine uname -m
 t rosetta-binary "x86-64" bash -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
-t rosetta-inspect "linux/amd64" $D image inspect -f '{{.Os}}/{{.Architecture}}' alpine
+# A name runs the host platform when its index has it here, whichever was
+# pulled last, as Docker's containerd store resolves it.
+t rosetta-inspect "linux/$ENGINE_ARCH" $D image inspect -f '{{.Os}}/{{.Architecture}}' alpine
+t rosetta-run-default "$ENGINE_UNAME" $D run --rm alpine uname -m
 t rosetta-amd64-only-repo "x86_64" $D run --rm amd64/alpine:3.22 uname -m
 t rosetta-node "v22" $D run --rm --platform linux/amd64 node:22-alpine node --version
 t native-again "native images restored" bash -c "
@@ -1061,7 +1064,7 @@ fi
 $D rmi "$NATIVE_ALPINE" "$NATIVE_NODE" >/dev/null 2>&1
 else
   skip_cases 'requires an AMD64 engine or the macOS Ctrs VM' \
-    rosetta-uname rosetta-binary rosetta-inspect rosetta-amd64-only-repo rosetta-node native-again
+    rosetta-uname rosetta-binary rosetta-inspect rosetta-run-default rosetta-amd64-only-repo rosetta-node native-again
 fi
 
 section "security: seccomp, capabilities, read-only"

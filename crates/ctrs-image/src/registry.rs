@@ -476,7 +476,9 @@ impl Client {
     }
 
     /// Pulls `reference` for `platform` into `store` and records it in the
-    /// image index. Layers already in the store are not downloaded again.
+    /// image index; the name records the host platform instead when its
+    /// root's content for that is here. Layers already in the store are not
+    /// downloaded again.
     pub fn pull(
         &self,
         store: &Store,
@@ -652,7 +654,11 @@ impl Client {
         if let Some(child) = &platform_bytes {
             keep_manifest(store, &image.digest, child)?;
         }
-        store.put_image(image.clone())?;
+        // Docker's containerd store runs a name as the host platform of its
+        // index whenever that platform's content is here.
+        let host = Platform::host_linux();
+        let record = if *platform == host { image.clone() } else { store.platform_image(&image, &host)?.unwrap_or_else(|| image.clone()) };
+        store.put_image(record)?;
         Ok(image)
     }
 
@@ -1799,6 +1805,46 @@ mod tests {
     #[test]
     fn pull_accepts_a_matching_config_and_records_the_platform() {
         pull_case("linux/arm64", image_routes("linux", Some("arm64"), None), None);
+    }
+
+    #[test]
+    fn a_name_runs_the_host_platform_of_its_root_whichever_was_pulled_last() {
+        let host = Platform::host_linux();
+        let other = Platform { os: "linux".into(), architecture: if host.architecture == "amd64" { "arm64" } else { "amd64" }.into() };
+        let mut routes = Vec::new();
+        let mut entries = Vec::new();
+        let mut manifests = std::collections::HashMap::new();
+        for p in [&host, &other] {
+            let layer = format!("layer-{}", p.architecture).into_bytes();
+            let cfg = serde_json::to_vec(&json!({"os": "linux", "architecture": p.architecture, "config": {"Cmd": ["/bin/true"]}})).unwrap();
+            let m = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest_of(&cfg), "size": cfg.len()},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": digest_of(&layer), "size": layer.len()}]})).unwrap();
+            entries.push(json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest_of(&m), "size": m.len(), "platform": {"os": "linux", "architecture": p.architecture}}));
+            manifests.insert(p.architecture.clone(), digest_of(&m));
+            routes.push((format!("/v2/test/repo/manifests/{}", digest_of(&m)), "application/vnd.oci.image.manifest.v1+json", m));
+            routes.push((format!("/v2/test/repo/blobs/{}", digest_of(&cfg)), "application/vnd.oci.image.config.v1+json", cfg));
+            routes.push((format!("/v2/test/repo/blobs/{}", digest_of(&layer)), "application/vnd.oci.image.layer.v1.tar+gzip", layer));
+        }
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": entries})).unwrap();
+        routes.push(("/v2/test/repo/manifests/latest".to_owned(), "application/vnd.oci.image.index.v1+json", index.clone()));
+        let (registry, server) = registry_stub(routes);
+        let reference = Reference::parse(&format!("{registry}/test/repo:latest")).unwrap();
+        for (order, recorded) in [([&host, &other], &host), ([&other, &host], &host)] {
+            let dir = tmp_root("pull-host-platform");
+            let store = Store::open(&dir).unwrap();
+            let first = test_client().pull(&store, &reference, order[0], &|_| {}).unwrap();
+            assert_eq!(store.find(&reference.short()).unwrap().as_ref(), Some(&first), "one platform: the one pulled");
+            test_client().pull(&store, &reference, order[1], &|_| {}).unwrap();
+            let image = store.find(&reference.short()).unwrap().expect("recorded");
+            assert_eq!((image.platform.as_str(), image.digest.as_str()), (recorded.to_string().as_str(), manifests[&recorded.architecture].as_str()), "pulled {} then {}", order[0], order[1]);
+            assert_eq!((image.index_digest.as_deref(), image.root.as_deref()), (Some(digest_of(&index).as_str()), Some(digest_of(&index).as_str())));
+            let theirs = store.platform_image(&image, &other).unwrap().expect("the other platform stays");
+            assert_eq!(theirs.digest, manifests[&other.architecture]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        quit(&registry);
+        let _ = server.join();
     }
 
     #[test]
