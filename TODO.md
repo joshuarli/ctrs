@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 191
+Next: 193
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -100,6 +100,15 @@ Next: 191
 - **Fix with:** root-cause
 - **Effort:** S
 
+### CTRS-181 · P3 · Test pulls through a local Docker Hub mirror; run.py fixed port
+
+- **Area:** tests
+- **Where:** tests harnesses, tests/client/run.py
+- **Problem:** Lanes share Docker Hub and public.ecr.aws anonymous limits; run.py still uses a fixed port (rest of CTRS-102, D21). D24: this IP had 0 of 100 anonymous Docker Hub pulls per hour left, and ctrs has no mirror for engine pulls; suites keep needing reruns.
+- **Recommendation:** Route harness pulls through a local pull-through mirror and pick run.py ports dynamically.
+- **Fix with:** root-cause
+- **Effort:** M
+
 ### CTRS-182 · P3 · Merge the client cp decoder into the engine decoder
 
 - **Area:** client · archive
@@ -109,13 +118,13 @@ Next: 191
 - **Fix with:** deduplicate
 - **Effort:** S
 
-### CTRS-183 · P3 · Large-layer pull still about 1 s awake
+### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
-- **Where:** agent blob copy, guest unpack
-- **Problem:** After D22 a postgres:17-alpine pull from a local registry takes about 942 ms awake (Docker-comparable work, but D20 base was 255 ms before unpack-at-pull): 600–900 ms decoding the 110 MB layer, 100–140 ms copying it from the share in the agent main loop, 90–130 ms syncfs.
-- **Recommendation:** Read the blob straight from the share instead of copying it in the agent main loop, then stream a large layer into the guest while it downloads; measure paired against D22.
-- **Fix with:** make-it-fast
+- **Where:** pull path, guest install, wire protocol
+- **Problem:** After D24 the postgres:17-alpine pull is about 700–900 ms; the decode starts only after the ~230 ms download. Streaming would start it about 200 ms earlier but needs a guest install fed from a host-opened connection and per-layer coordination (rest of CTRS-183).
+- **Recommendation:** Design with the next wire-protocol bump, together with CTRS-140 (vsock relay for buildkitd) and CTRS-175 (guest log stamps); measure paired against D24.
+- **Fix with:** architect
 - **Effort:** M
 
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
@@ -235,42 +244,6 @@ Next: 191
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-181 · P4 · Test pulls through a local Docker Hub mirror; run.py fixed port
-
-- **Area:** tests
-- **Where:** tests harnesses, tests/client/run.py
-- **Problem:** Lanes share Docker Hub and public.ecr.aws anonymous limits; run.py still uses a fixed port (rest of CTRS-102, D21).
-- **Recommendation:** Route harness pulls through a local pull-through mirror and pick run.py ports dynamically.
-- **Fix with:** root-cause
-- **Effort:** M
-
-### CTRS-184 · P4 · commit stores uncompressed layers and commit/import save no index.json
-
-- **Area:** engine · images
-- **Where:** commit, save
-- **Problem:** Docker gzips committed layers; ctrs stores uncompressed tar. A commit or import has no root, so docker save writes no index.json where Docker writes the full OCI layout (D22).
-- **Recommendation:** Gzip committed layers and give commits and imports a root.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-185 · P4 · Pulls skip registry referrers; provenance=false stores OCI manifest
-
-- **Area:** engine · images
-- **Where:** pull, BuildKit export
-- **Problem:** Docker save lists referrers (io.containerd.manifest.subject) fetched at pull; ctrs fetches none. A BuildKit build with --provenance=false stores an OCI manifest where Docker stores Docker v2 (D22).
-- **Recommendation:** Fetch referrers as the containerd store does; match the manifest media type.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-186 · P4 · Cut bzip2 archive fails as exit status 2 with no text
-
-- **Area:** engine · import
-- **Where:** host-program decoder
-- **Problem:** bzip2 -q prints nothing for a cut stream, so ctrs reports exit status 2: where Docker says unexpected EOF (D22).
-- **Recommendation:** Report a truncated stream as unexpected EOF.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-188 · P4 · Client RSS limit counts the ssh helper the client reaps
 
 - **Area:** tests · client
@@ -295,6 +268,15 @@ Next: 191
 - **Where:** crates/ctrs/src/daemon/ports.rs tests
 - **Problem:** Failed once in C13 runs.
 - **Recommendation:** Root-cause the race before deciding on a fix.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-192 · P4 · docker-driver builds with --output type=docker|oci|tar|local keep BuildKit 0.31 defaults
+
+- **Area:** engine · builder
+- **Where:** daemon gRPC proxy
+- **Problem:** The proxy rewrites only solves with a moby export to compatibility 0.15, because it reads only each stream first message and cannot tell other RPCs from a SolveRequest (D24).
+- **Recommendation:** Decode the method path to identify Solve and rewrite every export type.
 - **Fix with:** root-cause
 - **Effort:** S
 
