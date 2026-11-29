@@ -2603,8 +2603,21 @@ for line in sys.stdin:
   $D tag "$R/source:1" "$R/copy:1"
   $A push -q "$R/copy:1" >/dev/null
   eq save-pushed-source '"containerd.io/distribution.source.localhost":"cs/copy,cs/source"' sources "$R/source:1"
+  # moby's pull asks the registry for the referrers of the attestation it
+  # fetches (the referrers API, else the sha256-HEX tag), keeps cosign
+  # signatures and sigstore bundles, and docker save lists each after the
+  # image's root, by digest, with its subject.
+  signed=$($D run --rm -i --network container:cs-reg "$PY" python3 - localhost:5000 cs/signed 1 "$($D version --format '{{.Server.Arch}}')" cs cspass <"$H/referrers.py")
+  $A pull -q "$R/signed:1" >/dev/null
+  eq save-pulled-referrers "$(printf '%s' "$signed" | tr '\n' '|')" sh -c "$D save '$R/signed:1' | python3 '$H/tar_members.py' referrers"
+  # A load keeps each referrer its index.json lists with its subject.
+  $D save -o "$TMPDIR/cs-signed.tar" "$R/signed:1"
+  $D rmi "$R/signed:1" >/dev/null
+  $D load -q -i "$TMPDIR/cs-signed.tar" >/dev/null
+  rm -f "$TMPDIR/cs-signed.tar"
+  eq load-keeps-referrers "$(printf '%s' "$signed" | tr '\n' '|')" sh -c "$D save '$R/signed:1' | python3 '$H/tar_members.py' referrers"
   cleanup
-  $D rmi "$R/app:1" "$R/app:2" "$R/layers:1" "$R/source:1" "$R/copy:1" compat-source:1 >/dev/null 2>&1
+  $D rmi "$R/app:1" "$R/app:2" "$R/layers:1" "$R/source:1" "$R/copy:1" "$R/signed:1" compat-source:1 >/dev/null 2>&1
   rm -r "$reg"
 
   section "history and save"

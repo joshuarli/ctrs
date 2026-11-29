@@ -23,6 +23,10 @@
                                 layers' media types, or for an index each
                                 entry's media type with its config's and
                                 its artifact type
+  tar_members.py referrers      the entries `docker save`'s index.json lists
+                                after the first, as compact JSON, then whole
+                                if each one's manifest, config and layers
+                                are in the archive, else what is missing
   tar_members.py layers         each layer `docker save`'s manifest.json
                                 names: how it is compressed, from its bytes
                                 (gzip, zstd or tar), its size and digest,
@@ -150,6 +154,23 @@ def root() -> None:
         print(f"{entry['mediaType']} {keys(manifest)} {form} {manifest['config']['mediaType']} {layer_types}")
 
 
+def referrers() -> None:
+    archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+    files = {m.name: archive.extractfile(m).read() for m in archive if m.isreg()}
+    listed = json.loads(files["index.json"], object_pairs_hook=dict)["manifests"][1:]
+    print(json.dumps(listed, separators=(",", ":")))
+
+    def blob(d: str) -> str:
+        return "blobs/sha256/" + d.removeprefix("sha256:")
+
+    missing = [entry["digest"] for entry in listed if blob(entry["digest"]) not in files]
+    for entry in listed:
+        if blob(entry["digest"]) in files:
+            manifest = json.loads(files[blob(entry["digest"])])
+            missing += [b["digest"] for b in [manifest["config"], *manifest["layers"]] if blob(b["digest"]) not in files]
+    print("whole" if not missing else "missing " + ",".join(missing))
+
+
 def layers() -> None:
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     files = {m.name: archive.extractfile(m).read() for m in archive if m.isreg()}
@@ -175,6 +196,9 @@ def main() -> int:
         return 0
     if command == "root":
         root()
+        return 0
+    if command == "referrers":
+        referrers()
         return 0
     if command == "write":
         write()

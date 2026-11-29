@@ -16,6 +16,10 @@ use sha2::{Digest as _, Sha256};
 use crate::reference::Reference;
 use crate::store::{Image, Layer, Lease, OCI_CONFIG, OCI_INDEX, OCI_MANIFEST, RunConfig, Store};
 
+/// The annotation containerd gives a referrer's descriptor: the digest of
+/// the manifest it refers to.
+const SUBJECT: &str = "io.containerd.manifest.subject";
+
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
 /// Largest single blob kept while reading an archive; the guest caps
@@ -242,8 +246,16 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
     let index: Value = serde_json::from_slice(index_json).map_err(|e| invalid(format!("index.json: {e}")))?;
     let mut roots = Vec::new();
+    let mut referrers: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
     for root in index["manifests"].as_array().into_iter().flatten() {
         let digest = root["digest"].as_str().ok_or_else(|| invalid("index.json: a manifest without a digest"))?;
+        // A referrer is no image: containerd's import keeps it with its subject.
+        if let Some(subject) = root["annotations"][SUBJECT].as_str() {
+            if store.blob_path(digest)?.is_file() {
+                referrers.entry(subject).or_default().insert(digest.to_owned());
+            }
+            continue;
+        }
         let name = root["annotations"]["io.containerd.image.name"].as_str().and_then(|n| Reference::parse(n).ok()).map(|r| r.short());
         // The descriptor's own annotations stay with the root; its names
         // are the records'.
@@ -265,6 +277,9 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
         store.annotate_root(digest, kept)?;
         roots.push(OciRoot { image, name });
     }
+    for (subject, of) in referrers {
+        store.add_referrers(subject, of)?;
+    }
     Ok(roots)
 }
 
@@ -278,6 +293,7 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     let mut written: Vec<String> = Vec::new();
     let mut manifest = Vec::new();
     let mut index = Vec::new();
+    let mut referrers = std::collections::BTreeMap::new();
     let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
     for image in images {
         let Some(root) = image.root.as_deref() else { continue };
@@ -287,7 +303,11 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
             }
         }
         index.push(index_entry(store, image, root)?);
+        for (subject, referrer) in store.root_referrers(root)? {
+            referrers.insert(referrer.clone(), referrer_entry(store, &subject, &referrer)?);
+        }
     }
+    index.extend(referrers.into_values());
     // Images that share a config are one entry with several tags.
     let mut by_config: Vec<(&Image, Vec<String>)> = Vec::new();
     for i in images {
@@ -358,6 +378,8 @@ struct Descriptor {
     size: u64,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     annotations: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_type: Option<String>,
 }
 
 /// index.json's entry for `image`'s root, annotated as containerd writes
@@ -373,7 +395,21 @@ fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descripto
         annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
     }
     annotations.extend(store.source_labels(root)?);
-    Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations })
+    Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations, artifact_type: None })
+}
+
+/// index.json's entry for a referrer kept with `subject`, as containerd's
+/// exporter lists one its image does not reach otherwise: the media type
+/// and artifact type its manifest names, and its subject.
+fn referrer_entry(store: &Store, subject: &str, referrer: &str) -> io::Result<Descriptor> {
+    let m = store.read_manifest(referrer)?;
+    Ok(Descriptor {
+        media_type: m["mediaType"].as_str().unwrap_or_default().to_owned(),
+        digest: referrer.to_owned(),
+        size: std::fs::metadata(store.blob_path(referrer)?)?.len(),
+        annotations: std::collections::BTreeMap::from([(SUBJECT.to_owned(), subject.to_owned())]),
+        artifact_type: m["artifactType"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
+    })
 }
 
 /// A blob, read-only as containerd's content store keeps it.
@@ -671,6 +707,53 @@ mod tests {
         let other = Store::open(dir.join("other")).unwrap();
         let loaded = load(&other, tarball.as_slice()).unwrap();
         assert_eq!((loaded[0].root.as_deref(), loaded[0].digest.as_str(), loaded[0].config_digest.as_str()), (Some(manifest.as_str()), manifest.as_str(), cfg.as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A referrer kept with a manifest of a saved root is listed after the
+    /// roots with its subject, as containerd's exporter lists one, and its
+    /// blobs are written; a load keeps it with that subject again and makes
+    /// no image of it.
+    #[test]
+    fn kept_referrers_save_after_the_roots_and_load_back() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let config = json!({"os": "linux", "architecture": "arm64", "rootfs": {"type": "layers", "diff_ids": []}});
+        let (cfg, cfg_size) = put(&serde_json::to_vec(&config).unwrap());
+        let (layer, size) = put(b"\x1f\x8bnot really gzip");
+        let manifest = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": {"mediaType": OCI_CONFIG, "digest": cfg, "size": cfg_size}, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": size}]});
+        let (root, _) = put(&serde_json::to_vec(&manifest).unwrap());
+        let (empty, _) = put(b"{}");
+        let (bundle, bundle_size) = put(b"{\"bundle\":true}");
+        let artifact = "application/vnd.dev.sigstore.bundle.v0.3+json";
+        let referrer = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "artifactType": artifact, "config": {"mediaType": "application/vnd.oci.empty.v1+json", "digest": empty, "size": 2}, "layers": [{"mediaType": artifact, "digest": bundle, "size": bundle_size}]});
+        let (signed, signed_size) = put(&serde_json::to_vec(&referrer).unwrap());
+        store.add_referrers(&root, [signed.clone()].into()).unwrap();
+        let image = store.root_image("demo:1".into(), &root).unwrap();
+        store.put_image(image.clone()).unwrap();
+        drop(fixture);
+        assert!(store.blob_path(&bundle).unwrap().is_file(), "the image keeps its referrer's blobs");
+
+        let listed = json!({"mediaType": OCI_MANIFEST, "digest": signed, "size": signed_size, "annotations": {"io.containerd.manifest.subject": root}, "artifactType": artifact});
+        let mut tarball = Vec::new();
+        save(&store, std::slice::from_ref(&image), &mut tarball).unwrap();
+        assert_eq!(saved_index(&tarball)["manifests"].as_array().unwrap()[1..], *std::slice::from_ref(&listed));
+        let names: Vec<String> = tar::Archive::new(tarball.as_slice()).entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+        assert!([&signed, &empty, &bundle].iter().all(|d| names.contains(&format!("blobs/sha256/{}", &d[7..]))), "{names:?}");
+
+        let other = Store::open(dir.join("other")).unwrap();
+        let loaded = load(&other, tarball.as_slice()).unwrap();
+        assert_eq!(loaded.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["demo:1"]);
+        assert_eq!(other.images().unwrap().len(), 1, "no image of the referrer");
+        let mut again = Vec::new();
+        save(&other, &loaded, &mut again).unwrap();
+        assert_eq!(saved_index(&again)["manifests"].as_array().unwrap()[1..], [listed]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

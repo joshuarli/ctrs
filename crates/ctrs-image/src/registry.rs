@@ -12,13 +12,17 @@ use serde::Deserialize;
 use crate::cancel::Cancel;
 use crate::tags::{next_link, version_order};
 use crate::reference::Reference;
-use crate::store::{Image, Layer, OCI_MANIFEST, RunConfig, Store, sha256_digest};
+use crate::store::{Image, Layer, OCI_INDEX, OCI_MANIFEST, RunConfig, Store, sha256_digest};
 use crate::transport::{Body, Request, Transport, with_query};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
     application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
+
+/// The artifact types of the registry referrers moby's pull keeps for an
+/// attestation: cosign signatures and sigstore bundles.
+const SIGNATURES: [&str; 2] = ["application/vnd.dev.cosign.artifact.sig.v1+json", "application/vnd.dev.sigstore.bundle.v0.3+json"];
 
 /// Layers downloaded at once. Registries and CDNs serve a few streams well;
 /// more mostly adds contention.
@@ -687,6 +691,10 @@ impl Client {
             Some(d) => Some((self.fetch_attestation(&lease, reference, &d, progress, cancel).map_err(stopped)?, d)),
             None => None,
         };
+        let signatures = match &attestation {
+            Some((_, d)) => self.fetch_signatures(&lease, reference, d, cancel).map_err(stopped)?,
+            None => Vec::new(),
+        };
         // The record was verified when the config landed; re-read it for
         // the image metadata (created, run command).
         let cfg_bytes = store.read_config(&config.digest)?;
@@ -723,6 +731,10 @@ impl Client {
         }
         if let Some((bytes, digest)) = &attestation {
             keep_manifest(&lease, digest, bytes)?;
+            for (signature, bytes) in &signatures {
+                keep_manifest(&lease, signature, bytes)?;
+            }
+            store.add_referrers(digest, signatures.iter().map(|(d, _)| d.clone()).collect())?;
         }
         // Docker's containerd store runs a name as the host platform of its
         // index whenever that platform's content is here.
@@ -756,6 +768,50 @@ impl Client {
             }
         }
         Ok(bytes)
+    }
+
+    /// The registry's signatures of the attestation `digest` a pull
+    /// fetched, as moby's pull asks for them: its referrers that are cosign
+    /// signatures or sigstore bundles, each fetched with its config and
+    /// layers into the store under `lease`. Returns each manifest's digest
+    /// and bytes.
+    fn fetch_signatures(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, cancel: &Cancel) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let Some(index) = self.referrers(r, digest)? else { return Ok(Vec::new()) };
+        let listed: Referrers = serde_json::from_slice(&index).map_err(|e| Error::Manifest(format!("referrers of {digest}: {e}")))?;
+        let mut out = Vec::new();
+        for referrer in listed.manifests.iter().filter(|m| SIGNATURES.contains(&m.artifact_type.as_str()) && m.media_type == OCI_MANIFEST) {
+            let (bytes, _) = self.manifest(r, &referrer.digest)?;
+            if sha256_digest(&bytes) != referrer.digest {
+                return Err(Error::Manifest(format!("manifest {} failed digest check", referrer.digest)));
+            }
+            let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+            for blob in m.config.iter().chain(m.layers.iter().flatten()) {
+                if !lease.has_blob(&blob.digest, blob.size) {
+                    let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
+                    if got != blob.size {
+                        return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
+                    }
+                }
+            }
+            out.push((referrer.digest.clone(), bytes));
+        }
+        Ok(out)
+    }
+
+    /// The index of `digest`'s referrers, as containerd asks for it: the
+    /// referrers API, else, after any failure there, the `sha256-HEX` tag
+    /// of the OCI fallback; None if that tag is not there either.
+    fn referrers(&self, r: &Reference, digest: &str) -> Result<Option<Vec<u8>>, Error> {
+        let api = format!("{}/v2/{}/referrers/{digest}", r.api_base(), r.repository);
+        if let Ok(resp) = self.get(r, &api, Some(OCI_INDEX)) {
+            return Ok(Some(resp.bytes(4 << 20)?));
+        }
+        let tag = format!("{}/v2/{}/manifests/{}", r.api_base(), r.repository, digest.replacen(':', "-", 1));
+        match self.get(r, &tag, Some(OCI_INDEX)) {
+            Ok(resp) => Ok(Some(resp.bytes(4 << 20)?)),
+            Err(Error::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn manifest(&self, r: &Reference, reference: &str) -> Result<(Vec<u8>, String), Error> {
@@ -1323,6 +1379,22 @@ struct Manifest {
     manifests: Option<Vec<IndexEntry>>,
     config: Option<Descriptor>,
     layers: Option<Vec<Descriptor>>,
+}
+
+/// The referrers index a registry lists for a manifest.
+#[derive(Deserialize)]
+struct Referrers {
+    #[serde(default)]
+    manifests: Vec<Referrer>,
+}
+
+#[derive(Deserialize)]
+struct Referrer {
+    digest: String,
+    #[serde(rename = "mediaType", default)]
+    media_type: String,
+    #[serde(rename = "artifactType", default)]
+    artifact_type: String,
 }
 
 #[derive(Deserialize)]
@@ -2175,6 +2247,59 @@ mod tests {
         store.remove_image(&image.name).unwrap();
         assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees them too");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// moby's pull asks for the referrers of the attestation it fetches,
+    /// through the referrers API or else the `sha256-HEX` tag, and keeps the
+    /// signatures and sigstore bundles with it; other artifacts stay behind.
+    #[test]
+    fn a_pull_keeps_the_signatures_the_registry_lists_for_its_attestation() {
+        let blob = |media: &str, bytes: &[u8]| json!({"mediaType": media, "digest": digest_of(bytes), "size": bytes.len()});
+        let cfg = serde_json::to_vec(&json!({"os": "linux", "architecture": "arm64"})).unwrap();
+        let layer = b"layer".to_vec();
+        let image = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": blob("application/vnd.oci.image.config.v1+json", &cfg), "layers": [blob("application/vnd.oci.image.layer.v1.tar+gzip", &layer)]})).unwrap();
+        let (unknown, statement) = (b"{\"architecture\":\"unknown\",\"os\":\"unknown\"}".to_vec(), b"{\"predicateType\":\"https://slsa.dev/provenance/v0.2\"}".to_vec());
+        let att = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": blob("application/vnd.oci.image.config.v1+json", &unknown), "layers": [blob("application/vnd.in-toto+json", &statement)]})).unwrap();
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": digest_of(&image), "size": image.len(), "platform": {"os": "linux", "architecture": "arm64"}},
+            {"mediaType": OCI_MANIFEST, "digest": digest_of(&att), "size": att.len(), "platform": {"os": "unknown", "architecture": "unknown"},
+             "annotations": {"vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": digest_of(&image)}}]})).unwrap();
+        let referrer = |artifact: &str, content: &[u8]| {
+            serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "artifactType": artifact, "config": blob("application/vnd.oci.empty.v1+json", b"{}"), "layers": [blob(artifact, content)], "subject": blob(OCI_MANIFEST, &att)})).unwrap()
+        };
+        let (bundle, other_content) = (b"{\"bundle\":true}".to_vec(), b"{\"other\":true}".to_vec());
+        let (signed, other) = (referrer(SIGNATURES[1], &bundle), referrer("application/vnd.example.other+json", &other_content));
+        let listed = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": digest_of(&signed), "size": signed.len(), "artifactType": SIGNATURES[1]},
+            {"mediaType": OCI_MANIFEST, "digest": digest_of(&other), "size": other.len(), "artifactType": "application/vnd.example.other+json"}]})).unwrap();
+        for listed_at in [format!("/v2/test/repo/referrers/{}", digest_of(&att)), format!("/v2/test/repo/manifests/{}", digest_of(&att).replacen(':', "-", 1))] {
+            let mut routes = vec![
+                ("/v2/test/repo/manifests/latest".to_owned(), OCI_INDEX, index.clone()),
+                (format!("/v2/test/repo/manifests/{}", digest_of(&image)), OCI_MANIFEST, image.clone()),
+                (format!("/v2/test/repo/manifests/{}", digest_of(&att)), OCI_MANIFEST, att.clone()),
+                (format!("/v2/test/repo/manifests/{}", digest_of(&signed)), OCI_MANIFEST, signed.clone()),
+                (format!("/v2/test/repo/manifests/{}", digest_of(&other)), OCI_MANIFEST, other.clone()),
+                (listed_at.clone(), OCI_INDEX, listed.clone()),
+            ];
+            for b in [&cfg, &layer, &unknown, &statement, &b"{}".to_vec(), &bundle, &other_content] {
+                routes.push((format!("/v2/test/repo/blobs/{}", digest_of(b)), "application/octet-stream", b.clone()));
+            }
+            let dir = tmp_root("pull-referrers");
+            let store = Store::open(&dir).unwrap();
+            let (host, server) = registry_stub(routes);
+            let reference = Reference::parse(&format!("{host}/test/repo:latest")).unwrap();
+            let pulled = test_client().pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|_| {}).unwrap();
+            quit(&host);
+            let _ = server.join();
+
+            assert_eq!(store.root_referrers(&digest_of(&index)).unwrap(), vec![(digest_of(&att), digest_of(&signed))], "listed at {listed_at}");
+            let kept = store.blobs_of(&pulled);
+            assert!([&signed, &bundle, &b"{}".to_vec()].iter().all(|b| kept.contains(&digest_of(b))), "the bundle and its blobs stay with the image");
+            assert!(!store.blob_path(&digest_of(&other)).unwrap().is_file(), "another artifact is not fetched");
+            store.remove_image(&pulled.name).unwrap();
+            assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees its referrers too");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A manifest PUT as the registry got it: (reference, content type, body).

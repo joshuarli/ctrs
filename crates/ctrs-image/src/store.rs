@@ -8,6 +8,7 @@
 //! images.json            the image index
 //! sources.json           the repositories each manifest here came from or went to
 //! annotations.json       the annotations of the descriptor each root was stored under
+//! referrers.json         the registry referrers kept with each manifest
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
 //!
@@ -268,8 +269,12 @@ type Sources = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 /// Each root's descriptor annotations: digest → key → value.
 type Annotations = BTreeMap<String, BTreeMap<String, String>>;
 
+/// Each manifest's kept registry referrers: subject digest → manifests.
+type Referrers = BTreeMap<String, BTreeSet<String>>;
+
 const SOURCES: &str = "sources.json";
 const ANNOTATIONS: &str = "annotations.json";
+const REFERRERS: &str = "referrers.json";
 
 /// A registry's host as containerd keys its source labels, the host of
 /// `dummy://REGISTRY`: without the port, and an IPv6 address without its
@@ -337,8 +342,9 @@ impl Store {
         let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let leases = self.leases();
         let mut keep: BTreeSet<String> = leases.held.values().flatten().cloned().collect();
+        let mut referrers: Referrers = self.read_doc(REFERRERS)?;
         for image in self.images()? {
-            keep.extend(self.reachable(&image)?);
+            keep.extend(self.reachable(&image, &referrers)?);
         }
         let mut freed = 0;
         let mut freed_any = false;
@@ -370,8 +376,50 @@ impl Store {
             if annotations.len() != annotated {
                 self.write_doc(ANNOTATIONS, &annotations)?;
             }
+            let before = referrers.clone();
+            referrers.retain(|subject, of| {
+                of.retain(|r| here(r));
+                here(subject) && !of.is_empty()
+            });
+            if referrers != before {
+                self.write_doc(REFERRERS, &referrers)?;
+            }
         }
         Ok(freed)
+    }
+
+    /// Keeps `referrers`, manifests here, as referrers of `subject`, as
+    /// containerd labels the attestation a pull fetched with the signatures
+    /// the registry lists for it, and what a load's index.json lists with
+    /// a subject: they stay while `subject` does, and a save lists them.
+    pub fn add_referrers(&self, subject: &str, referrers: BTreeSet<String>) -> io::Result<()> {
+        if referrers.is_empty() {
+            return Ok(());
+        }
+        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Referrers = self.read_doc(REFERRERS)?;
+        let kept = all.entry(subject.to_owned()).or_default();
+        let before = kept.len();
+        kept.extend(referrers);
+        if kept.len() != before { self.write_doc(REFERRERS, &all) } else { Ok(()) }
+    }
+
+    /// Each kept referrer here of a manifest `root` reaches, or of such a
+    /// referrer, as (subject, referrer).
+    pub fn root_referrers(&self, root: &str) -> io::Result<Vec<(String, String)>> {
+        let referrers: Referrers = self.read_doc(REFERRERS)?;
+        let mut todo: Vec<String> = self.root_manifests(root).into_iter().map(|(d, _)| d).collect();
+        let mut seen: BTreeSet<String> = todo.iter().cloned().collect();
+        let mut out = Vec::new();
+        while let Some(subject) = todo.pop() {
+            for r in referrers.get(&subject).into_iter().flatten().filter(|r| self.blob_path(r).is_ok_and(|p| p.is_file())) {
+                out.push((subject.clone(), r.clone()));
+                if seen.insert(r.clone()) {
+                    todo.push(r.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Labels `root`, and every manifest it reaches that is here, with the
@@ -443,7 +491,7 @@ impl Store {
     /// The blobs `image` keeps, as [`Store::blobs_of`] finds them, but an
     /// error for a manifest that is here and cannot be read, where
     /// `blobs_of` ends that branch.
-    fn reachable(&self, image: &Image) -> io::Result<BTreeSet<String>> {
+    fn reachable(&self, image: &Image, referrers: &Referrers) -> io::Result<BTreeSet<String>> {
         let mut out = BTreeSet::from([image.config_digest.clone()]);
         out.extend(image.layers.iter().map(|l| l.digest.clone()));
         let mut todo: Vec<String> = image.root.iter().cloned().collect();
@@ -459,6 +507,7 @@ impl Store {
                 Err(e) => return Err(e),
             };
             todo.extend(m["manifests"].as_array().into_iter().flatten().filter_map(|c| c["digest"].as_str()).map(str::to_owned));
+            todo.extend(referrers.get(&digest).into_iter().flatten().cloned());
             out.extend(std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter_map(|b| b["digest"].as_str()).map(str::to_owned));
         }
         Ok(out)
@@ -487,11 +536,14 @@ impl Store {
     }
 
     /// Every blob `root` reaches: itself, each manifest an index lists
-    /// (attestations and nested indexes too), and each manifest's config
-    /// and layers. A manifest the store does not have ends its branch.
+    /// (attestations and nested indexes too), each manifest's config and
+    /// layers, and each kept referrer with its config and layers. A
+    /// manifest the store does not have ends its branch.
     pub(crate) fn root_blobs(&self, root: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::from([root.to_owned()]);
-        for (digest, m) in self.root_manifests(root) {
+        let referrers = self.root_referrers(root).unwrap_or_default().into_iter().map(|(_, r)| r);
+        let manifests = self.root_manifests(root).into_iter().chain(referrers.filter_map(|r| Some((r.clone(), self.read_manifest(&r).ok()?))));
+        for (digest, m) in manifests {
             out.insert(digest);
             out.extend(m["manifests"].as_array().into_iter().flatten().filter_map(|c| c["digest"].as_str()).map(str::to_owned));
             out.extend(std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter_map(|b| b["digest"].as_str()).map(str::to_owned));
