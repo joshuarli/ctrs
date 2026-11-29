@@ -471,8 +471,8 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `DOCKER_HOST` | — | verified | — | offline; it wins over `DOCKER_CONTEXT`, as in Docker |
 | `--context` together with `-H` | verified | verified | verified | case `host and context` |
 | A context that does not exist | verified | verified | verified | case `context missing` |
-| No selector: the ctrs socket | — | intentional | intentional | offline; Docker uses `/var/run/docker.sock` |
-| `currentContext` in `config.json` | — | intentional | intentional | ignored for endpoint selection, so a context another tool chose (OrbStack's installer writes `"currentContext": "orbstack"`) cannot redirect `ctrs client`; following it waits on an owner decision (decisions.md, 2026-11-29). The context commands report it as Docker does. `config.py` `currentContext selects the engine`, `currentContext missing` (declared differences), offline `contexts_resolve_from_the_selected_config_directory` |
+| No selector and no `currentContext`: the ctrs socket | — | intentional | intentional | offline; Docker uses `/var/run/docker.sock` |
+| `currentContext` in `config.json` | — | verified | — | selects the endpoint after `DOCKER_CONTEXT`, as `resolveContextName` does (owner decision, CTRS-118, lane C10): a context another tool chose, such as OrbStack's `"currentContext": "orbstack"`, sends a plain `ctrs client` command to that engine, as it does `docker`; `default` and `""` are the default context, and a name with no context fails with Docker's `context not found`. Plugins get no `DOCKER_HOST` then and read the context themselves, as under Docker. `config.py` `currentContext *` (11 cases), `plugins.py` `current_context`, `default_endpoint`, offline `contexts_resolve_from_the_selected_config_directory` |
 | `--config`, `DOCKER_CONFIG` | — | verified | verified | offline, and every cell uses `DOCKER_CONFIG` |
 | API negotiation (`HEAD /_ping`, then the lower version) | identity | verified | verified | case `version negotiated api`; offline negotiation tests |
 | `DOCKER_API_VERSION` at or below the server | verified | verified | verified | case `version DOCKER_API_VERSION` (1.44) |
@@ -682,8 +682,8 @@ the E7 gap.
 | --- | --- | --- | --- | --- |
 | `context ls`, `list`: `--format`, `-q` | — | verified | — | `config.py`; the default context's endpoint is `-H`, else `DOCKER_HOST`, else the ctrs socket (intentional) |
 | `context inspect`: `-f`, several and missing contexts | — | verified | — | templates see Docker's typed shape (`.Metadata.Metadata`) |
-| `context show` | — | verified | — | names Docker's current context, `currentContext` included (lane C7), although endpoint selection ignores `currentContext` |
-| `context use` | — | intentional | — | writes `currentContext` as Docker does, changing only that key, and adds one line saying `ctrs client` does not follow it |
+| `context show` | — | verified | — | names Docker's current context, `currentContext` included (lane C7), the context endpoint selection uses (lane C10) |
+| `context use` | — | verified | — | writes `currentContext` as Docker does, changing only that key; later commands follow it (lane C10) |
 | `context create`: `--description`, `--docker` (`host`, `ca`, `cert`, `key`, `skip-tls-verify`, `from`), `--from`, from the current context | — | verified, intentional | — | `config.py` `context create *`: the store's files and modes compared byte for byte; a non-`unix://` endpoint is refused and nothing written (intentional) |
 | `context export`: file, `-`, the default context, TLS files | — | verified, intentional | — | archives byte for byte as Docker's; no empty file is left when the context is missing (intentional) |
 | `context import`: tar, zip, `-`, TLS files, Docker's errors | — | verified, intentional | — | a failed import writes nothing, where Docker leaves the metadata it read; a non-`unix://` endpoint is refused (intentional) |
@@ -713,7 +713,7 @@ the E7 gap.
 
 | Item | Docker CLI | `ctrs client` |
 | --- | --- | --- |
-| Default endpoint | `currentContext`, else `/var/run/docker.sock` | the ctrs socket; `currentContext` is not read for endpoint selection |
+| Default context's endpoint | `DOCKER_HOST`, else `/var/run/docker.sock` | `DOCKER_HOST`, else the ctrs socket |
 | Client identity in `version`, `info`, `--version` | `Docker Engine - Community`, 29.10.0 | `ctrs` and its version |
 | Program name in usage and help | `docker` | `ctrs client` |
 | Top-level help | every command | native commands, then those not implemented |
@@ -722,7 +722,6 @@ the E7 gap.
 | A malformed `config.json` | warned about, then overwritten by the next write | warned about, never overwritten |
 | Docker Hub logout with a web-login token | revokes the refresh token with Docker's identity provider | erases the tokens and says they were not revoked |
 | An archive that breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT while `save -o` or `export -o` has its temporary file | the partial file is renamed into place | no file is left, and the client dies by the signal; `client_offline` `a_signal_while_saving_to_a_file_leaves_no_file_and_ends_the_client` |
-| `context use` | sets the CLI's current context | the same, and a line saying `ctrs client` selects engines only by `--context`, `-H`, `DOCKER_HOST` or `DOCKER_CONTEXT` |
 | A context whose Docker endpoint is not `unix://` (`context create`, `update`, `import`) | written | refused; nothing written |
 | A failed `context import` or `context export` | leaves the metadata read so far, or an empty archive file | leaves nothing |
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |

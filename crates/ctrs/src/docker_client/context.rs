@@ -2,13 +2,11 @@
 //! `update` and `use`: Docker's `cli/command/context`, over the context
 //! store in the selected config directory (`context_store.rs`).
 //!
-//! The context these commands call current is Docker's
-//! (`resolveContextName`): `--context`, then `-H` or `DOCKER_HOST` (the
+//! The current context is Docker's (`resolveContextName`), the one
+//! endpoint selection uses: `--context`, then `-H` or `DOCKER_HOST` (the
 //! default context), then `DOCKER_CONTEXT`, then `currentContext` in
 //! `config.json`, else the default context, whose endpoint is the ctrs
-//! socket. Endpoint selection does not read `currentContext`
-//! (`endpoint::resolve`), so `context use` writes it for the Docker CLI and
-//! other clients and says that `ctrs client` does not follow it.
+//! socket.
 //!
 //! `ctrs client` reaches engines only over Unix sockets, so it never
 //! writes a context whose Docker endpoint is anything else: `create`,
@@ -551,7 +549,7 @@ pub fn use_context(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     if name != endpoint::DEFAULT_CONTEXT && cli.env.get("DOCKER_HOST").is_some() {
         cli.err(&format!("Warning: DOCKER_HOST environment variable overrides the active context. To use {}, either set the global --context flag, or unset DOCKER_HOST environment variable.\n", opts::go_quote(&name)))?;
     }
-    cli.err(&format!("{}: this sets the Docker CLI's current context; {} itself selects an engine only with --context, -H, DOCKER_HOST or DOCKER_CONTEXT\n", cli.program, cli.program))
+    Ok(())
 }
 
 const CONTEXT_CREATE_HELP: &str = "Create a context

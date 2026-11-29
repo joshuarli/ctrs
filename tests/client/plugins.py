@@ -23,6 +23,7 @@ Usage: CTRS_BIN=target/debug/ctrs ORACLE_DOCKER=/path/to/docker-29.10.0 tests/cl
        tests/client/plugins.py --list
 Exits 0 when every selected case passes, 1 otherwise, 2 on usage errors.
 """
+import hashlib
 import json
 import os
 import pty
@@ -676,6 +677,20 @@ def case_default_endpoint(c: Case) -> None:
         same(f'{args} DOCKER_HOST', f'unix://{sock}', records[0]['env'].get('DOCKER_HOST'))
     _, _, _, records = c.run('ctrs', ['-H', f'unix://{c.dir}/x.sock', 'probe'], c.env(DOCKER_HOST=None, CTRS_SOCKET=str(sock)))
     same('-H stays the plugin\'s to read', None, records[0]['env'].get('DOCKER_HOST'))
+    c.config({'currentContext': 'default'})
+    _, _, _, records = c.run('ctrs', ['probe'], c.env(DOCKER_HOST=None, CTRS_SOCKET=str(sock)))
+    same('currentContext default', f'unix://{sock}', records[0]['env'].get('DOCKER_HOST'))
+
+
+def case_current_context(c: Case) -> None:
+    """A context currentContext names is the plugin's to read, as in Docker: neither client sets DOCKER_HOST."""
+    c.plugin(c.extra, 'probe')
+    meta = c.cfg / 'contexts' / 'meta' / hashlib.sha256(b'c10ctx').hexdigest()
+    meta.mkdir(parents=True)
+    (meta / 'meta.json').write_text(json.dumps({'Name': 'c10ctx', 'Metadata': {}, 'Endpoints': {'docker': {'Host': f'unix://{c.dir}/c10ctx.sock', 'SkipTLSVerify': False}}}))
+    c.config({'currentContext': 'c10ctx'})
+    r = both(c, ['probe'], env=c.env(DOCKER_HOST=None, CTRS_SOCKET=str(c.dir / 'ctrs.sock')))
+    same('DOCKER_HOST', None, r['plugin'][0]['env'].get('DOCKER_HOST'))
 
 
 CASES = {name[5:]: fn for name, fn in globals().items() if name.startswith('case_')}

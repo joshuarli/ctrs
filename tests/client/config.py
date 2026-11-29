@@ -47,7 +47,6 @@ from pathlib import Path
 import scratch
 
 PINNED_DOCKER = "29.10.0"
-USE_NOTE = "ctrs client: this sets the Docker CLI's current context; ctrs client itself selects an engine only with --context, -H, DOCKER_HOST or DOCKER_CONTEXT\n"
 # The Docker CLI the cases' setup steps run; main sets it.
 ORACLE = "docker"
 REGISTRY = "registry.c4.test:5000"
@@ -387,8 +386,6 @@ def cases() -> list[Case]:
     ]:
         if config == "endpoint":
             c.append(Case(name, args, env=env, engine=False, contexts=True, default_endpoint=True))
-        elif name in ("context use", "context use default", "context use DOCKER_HOST"):
-            c.append(Case(name, args, config=config, env=env, engine=False, contexts=True, intentional="ctrs client adds one line saying it does not follow currentContext", check=use_note))
         else:
             c.append(Case(name, args, config=config, env=env, engine=False, contexts=True))
     c += [
@@ -408,29 +405,6 @@ def kept_unknown_keys(d: dict, o: dict) -> list[str]:
         problems.append("expected ctrs client to keep x-c4-custom and the other entry, and Docker to drop them")
     if dict(comparable(o), config=None) != dict(comparable(d), config=None):
         problems.append("differs beyond config.json")
-    return problems
-
-
-def use_note(d: dict, o: dict) -> list[str]:
-    """Docker's output and effects, and one more stderr line saying ctrs
-    client does not follow currentContext."""
-    if o["stderr"] != d["stderr"] + USE_NOTE or dict(comparable(o), stderr="") != dict(comparable(d), stderr=""):
-        return ["expected Docker's output and effects, and one more stderr line saying ctrs client does not follow currentContext"]
-    return []
-
-
-def ignores_current_context(d: dict, o: dict) -> list[str]:
-    """ctrs client selects no engine by currentContext (C1's precedence,
-    docs/decisions.md): with no option or variable selecting one it uses the
-    ctrs socket, where the Docker CLI uses the context currentContext
-    names."""
-    problems = []
-    if o["exit"] != 1 or "failed to connect to the docker API at unix:///tmp/c4-config-ctrs.sock;" not in o["stderr"]:
-        problems.append(f"ctrs client should use the ctrs socket: exit {o['exit']} {o['stderr']!r}")
-    if o["engine saw"]:
-        problems.append(f"ctrs client reached the context's engine: {o['engine saw']!r}")
-    if (d["exit"], d["stderr"]) == (o["exit"], o["stderr"]):
-        problems.append("the Docker CLI did the same; the case no longer shows the difference")
     return problems
 
 
@@ -477,8 +451,8 @@ def config_kept(d: dict, o: dict) -> list[str]:
 
 def context_cases() -> list[Case]:
     """Lane C7: context create, export, import, rm and update, and
-    currentContext: reported by the context commands as Docker reports it,
-    never selecting the endpoint (C1). Each cell starts from the c4ctx
+    currentContext, which selects the endpoint after DOCKER_CONTEXT as in
+    Docker (CTRS-118). Each cell starts from the c4ctx
     context; `{fixtures}` is tests/client/fixtures and `{archives}` the
     import archives this run makes (`make_archives`)."""
     host = {"DOCKER_HOST": "unix:///tmp/c7-config-host.sock"}
@@ -580,11 +554,13 @@ def context_cases() -> list[Case]:
     add("context inspect normalized", "context", "inspect", "c7i", setup=[["context", "import", "c7i", "{archives}/ok.tar"]])
 
     current = {"currentContext": "c7eng"}
-    add("currentContext selects the engine", "pull", "-q", f"{REGISTRY}/c4/app:1", config=current, intentional="ctrs client does not select an engine by currentContext (C1); the Docker CLI does", check=ignores_current_context)
+    add("currentContext selects the engine", "pull", "-q", f"{REGISTRY}/c4/app:1", config=current)
     add("currentContext show", "context", "show", config={"currentContext": "c4ctx"})
     add("currentContext ls", "context", "ls", config={"currentContext": "c4ctx"}, default_endpoint=True)
     add("currentContext inspect", "context", "inspect", "-f", "{{.Name}}", config={"currentContext": "c4ctx"})
-    add("currentContext missing", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"currentContext": "c7-nosuch"}, intentional="ctrs client does not select an engine by currentContext (C1); the Docker CLI does", check=ignores_current_context)
+    add("currentContext missing", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"currentContext": "c7-nosuch"})
+    add("currentContext key in another case", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"CURRENTCONTEXT": "c7eng"})
+    add("currentContext empty", "context", "show", config={"currentContext": ""})
     add("currentContext DOCKER_CONTEXT first", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"currentContext": "c7-nosuch"}, env={"DOCKER_CONTEXT": "c7eng"})
     add("currentContext DOCKER_HOST first", "context", "show", config=current, env=host)
     add("currentContext host flag first", "-H", "unix:///tmp/c7-flag.sock", "context", "show", config=current)
