@@ -1012,9 +1012,12 @@ t pull-no-auth "pull access denied" bash -c "$R logout localhost:5055 >/dev/null
 PUSH_AUTH_ERROR='no basic auth credentials'
 if $CTRS_ENGINE; then PUSH_AUTH_ERROR='authentication required'; fi
 t push-no-auth "$PUSH_AUTH_ERROR" bash -c "$R tag alpine localhost:5055/team/alp:2 && $R push localhost:5055/team/alp:2 2>&1"
-# Not pushed, so no RepoDigest: not alpine's from Docker Hub, nor one made up.
+# Not pushed, so the registry's digest is not recorded: the tag's repository
+# is named with the image's own index, as Docker's containerd store names
+# every name of an image with its target.
 if $CTRS_ENGINE; then
-  t push-failed-no-digest "[]" $R image inspect localhost:5055/team/alp:2 --format '{{json .RepoDigests}}'
+  ALP_INDEX=$($D image inspect alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^alpine@//p')
+  t push-failed-no-digest "localhost:5055/team/alp@${ALP_INDEX:-missing}" bash -c "$R image inspect localhost:5055/team/alp:2 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost:5055"
 else
   t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass http://localhost:5055/v2/team/alp/manifests/2
 fi

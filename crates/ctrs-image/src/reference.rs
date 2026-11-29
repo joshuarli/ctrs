@@ -103,6 +103,13 @@ impl Reference {
         let sep = if self.is_digest() { '@' } else { ':' };
         format!("{repo}{sep}{}", self.reference)
     }
+
+    /// The whole name, as containerd keeps and orders image names:
+    /// `docker.io/library/alpine:latest`, `localhost:5000/app@sha256:…`.
+    pub fn full(&self) -> String {
+        let sep = if self.is_digest() { '@' } else { ':' };
+        format!("{}/{}{sep}{}", self.registry, self.repository, self.reference)
+    }
 }
 
 /// True if `input` names a repository with neither a tag nor a digest:
@@ -195,6 +202,19 @@ mod tests {
     fn short_form_round_trips() {
         for s in ["alpine:latest", "bitnami/redis:7", "ghcr.io/o/r:v1"] {
             assert_eq!(Reference::parse(s).unwrap().short(), s);
+        }
+    }
+
+    #[test]
+    fn the_full_name_names_the_registry_and_library() {
+        let d = format!("sha256:{}", "a".repeat(64));
+        for (s, full) in [
+            ("alpine", "docker.io/library/alpine:latest".to_owned()),
+            ("c1/tagged:1", "docker.io/c1/tagged:1".to_owned()),
+            ("localhost:5000/q:1", "localhost:5000/q:1".to_owned()),
+            (&format!("alpine@{d}"), format!("docker.io/library/alpine@{d}")),
+        ] {
+            assert_eq!(Reference::parse(s).unwrap().full(), full, "{s}");
         }
     }
 

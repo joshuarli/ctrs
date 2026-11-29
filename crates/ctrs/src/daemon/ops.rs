@@ -369,9 +369,11 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
     let measured = engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
     let du = measured.as_deref().map(DiskUsage::parse);
     let layer_size = |l: &ctrs_image::Layer| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size);
-    // How many images use each layer, for each image's shared size.
+    // How many images use each layer, for each image's shared size: an
+    // image under several names counts once.
+    let named = ctrs_image::store::by_identity(&images);
     let mut users: HashMap<&str, usize> = HashMap::new();
-    for i in &images {
+    for i in named.iter().map(|names| super::api::row_image(names)) {
         let mut mine: Vec<&str> = i.layers.iter().map(|l| l.digest.as_str()).collect();
         mine.dedup();
         for d in mine {
@@ -387,16 +389,17 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
         layers_size += d.layers.iter().filter(|(hex, _)| !seen.contains(hex.as_str())).map(|(_, b)| b).sum::<u64>();
     }
     let image_size = |i: &ctrs_image::Image| -> u64 { i.layers.iter().map(layer_size).sum() };
-    let image_rows: Vec<Value> = images
+    let image_rows: Vec<Value> = named
         .iter()
-        .map(|i| {
+        .map(|names| {
+            let i = super::api::row_image(names);
             let size = image_size(i);
             let shared: u64 = i.layers.iter().filter(|l| users.get(l.digest.as_str()).is_some_and(|n| *n > 1)).map(layer_size).sum();
             json!({
                 "Id": i.config_digest,
                 "ParentId": "",
-                "RepoTags": [i.name],
-                "RepoDigests": [],
+                "RepoTags": names.iter().filter(|n| !n.is_dangling()).map(|n| n.name.as_str()).collect::<Vec<_>>(),
+                "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
                 "Created": time::parse_unix(&i.created),
                 "Size": size,
                 "SharedSize": shared,

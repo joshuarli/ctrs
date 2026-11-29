@@ -7,7 +7,7 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init volumes logs import build networks.
+# images limits devices init volumes logs import build networks names.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -932,6 +932,31 @@ EOF
   has classic-build-api-error "{\"error\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\",\"errorDetail\":{\"code\":3,\"message\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\"}}" curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?dockerfile=Dockerfile.fail"
   for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
   rm -r "$ctx" "$tarball"
+fi
+
+if want names; then
+  section "image names"
+  # One image under several names: inspect by any name or by its ID shows
+  # every name, and the list makes one row of them. Names are in
+  # containerd's order, by full name: docker.io/cs-names/... sorts before
+  # docker.io/library/alpine and localhost:5000/... after it.
+  names="cs-names/b:1 cs-names/a:1 localhost:5000/cs-names:1"
+  for n in $names; do $D rmi "$n" >/dev/null 2>&1; done
+  images_before=$($D info --format '{{.Images}}')
+  digest=$($D image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$I" | sed -n 's/^alpine@//p' | head -n 1)
+  for n in $names; do $D tag "$I" "$n"; done
+  tags() { $D image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$1" | grep -e cs-names -e "^$I\$"; }
+  digests() { $D image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" | grep -e cs-names -e '^alpine@'; }
+  rows() { api GET "/images/json?filters=%7B%22reference%22%3A%5B%22$1%22%5D%7D" | grep -oE '"Repo(Tags|Digests)":\[[^]]*\]'; }
+  all_tags="cs-names/a:1|cs-names/b:1|$I|localhost:5000/cs-names:1"
+  eq names-inspect-tags "$all_tags" tags cs-names/b:1
+  eq names-inspect-tags-other-registry "$all_tags" tags localhost:5000/cs-names:1
+  eq names-inspect-tags-by-id "$all_tags" tags "$($D image inspect -f '{{.Id}}' "$I")"
+  eq names-inspect-digests "cs-names/a@$digest|cs-names/b@$digest|alpine@$digest|localhost:5000/cs-names@$digest" digests cs-names/a:1
+  eq names-list-one-row "\"RepoDigests\":[\"cs-names/b@$digest\"]|\"RepoTags\":[\"cs-names/a:1\",\"cs-names/b:1\"]" rows 'cs-names/*'
+  eq names-list-filter-each-name "\"RepoDigests\":[\"cs-names/a@$digest\"]|\"RepoTags\":[\"cs-names/a:1\"]" rows cs-names/a
+  eq names-info-counts-images "$images_before" $D info --format '{{.Images}}'
+  for n in $names; do $D rmi "$n" >/dev/null 2>&1; done
 fi
 
 if want networks; then

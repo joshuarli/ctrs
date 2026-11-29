@@ -409,7 +409,7 @@ fn version() -> Value {
 fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
-    let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
+    let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
     json!({
         "ID": "ctrs",
@@ -468,36 +468,49 @@ pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// `GET /images/json`, as Docker's containerd store lists: each name is
+/// filtered on its own, then the names that pass make one row per image.
 fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["reference", "dangling", "label"])?;
     let list = engine.store.images()?;
-    Ok(Value::Array(
-        list.iter()
-            .map(|i| (i, image_labels(engine, i)))
-            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()))
-            .map(|(i, labels)| {
-                json!({
-                    "Id": i.config_digest,
-                    "ParentId": "",
-                    "RepoTags": repo_tags(i),
-                    "RepoDigests": i.repo_digest().into_iter().collect::<Vec<_>>(),
-                    "Created": time::parse_unix(&i.created),
-                    "Size": i.size,
-                    "SharedSize": -1,
-                    "VirtualSize": i.size,
-                    "Labels": labels,
-                    "Containers": -1,
-                    // Not Docker's: when this image arrived here, for the window.
-                    "Pulled": i.pulled_at,
-                })
-            })
-            .collect(),
-    ))
+    let passed = list.iter().filter(|i| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
+    let mut rows: Vec<(i64, Value)> = ctrs_image::store::by_identity(passed)
+        .iter()
+        .map(|names| {
+            let i = row_image(names);
+            let created = time::parse_unix(&i.created);
+            let row = json!({
+                "Id": i.config_digest,
+                "ParentId": "",
+                "RepoTags": repo_tags(names),
+                "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
+                "Created": created,
+                "Size": i.size,
+                "SharedSize": -1,
+                "VirtualSize": i.size,
+                "Labels": image_labels(engine, i),
+                "Containers": -1,
+                // Not Docker's: when this image arrived here, for the window.
+                "Pulled": i.pulled_at,
+            });
+            (created, row)
+        })
+        .collect();
+    rows.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
+    Ok(Value::Array(rows.into_iter().map(|(_, row)| row).collect()))
 }
 
-/// `RepoTags`: none for a dangling image, which the CLI shows as `<none>`.
-fn repo_tags(i: &ctrs_image::Image) -> Value {
-    if i.is_dangling() { json!([]) } else { json!([i.name]) }
+/// `RepoTags`: every name of one image's records, none for a dangling one,
+/// which the CLI shows as `<none>`.
+fn repo_tags(names: &[&ctrs_image::Image]) -> Vec<String> {
+    names.iter().filter(|i| !i.is_dangling()).map(|i| i.name.clone()).collect()
+}
+
+/// The record a list row of one image's names shows: the last name, as
+/// moby builds the row from the last image object it saw; a dangling
+/// image's own record.
+pub(super) fn row_image<'a>(names: &[&'a ctrs_image::Image]) -> &'a ctrs_image::Image {
+    names.iter().rev().find(|i| !i.is_dangling()).or(names.first()).expect("an image has a record")
 }
 
 /// An image's labels, from its config: an object, or null with none.
@@ -514,10 +527,18 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let rootfs = image_rootfs(&cfg, i.layers.len())?;
     let c = &cfg["config"];
+    let all = engine.store.images()?;
+    let names = ctrs_image::store::names_of(&all, &i);
+    let mut digests: Vec<String> = Vec::new();
+    for d in names.iter().filter_map(|n| n.name_digest()) {
+        if !digests.contains(&d) {
+            digests.push(d);
+        }
+    }
     Ok(json!({
         "Id": i.config_digest,
-        "RepoTags": repo_tags(&i),
-        "RepoDigests": i.repo_digest().into_iter().collect::<Vec<_>>(),
+        "RepoTags": repo_tags(&names),
+        "RepoDigests": digests,
         "Created": i.created,
         "Size": i.size,
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),

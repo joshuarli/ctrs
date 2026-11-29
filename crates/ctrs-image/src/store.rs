@@ -136,6 +136,34 @@ impl Image {
         }
     }
 
+    /// What makes records one image under several names, as an image's
+    /// target does in Docker's containerd store: its root, or for a record
+    /// without one its config digest, ctrs's image id.
+    pub fn identity(&self) -> &str {
+        self.root.as_deref().unwrap_or(&self.config_digest)
+    }
+
+    /// The name as containerd keeps and orders it (`docker.io/library/alpine:3.22`);
+    /// a dangling record's id, or a name that does not parse, as it is.
+    pub fn full_name(&self) -> String {
+        if self.is_dangling() {
+            return self.name.clone();
+        }
+        Reference::parse(&self.name).map(|r| r.full()).unwrap_or_else(|_| self.name.clone())
+    }
+
+    /// This name's entry in RepoDigests, as Docker's containerd store names
+    /// each name's repository with the image's target: the digest the record
+    /// holds for its repository, else its root. None for a dangling image,
+    /// and for one with neither, such as a commit, whose manifest ctrs does
+    /// not keep.
+    pub fn name_digest(&self) -> Option<String> {
+        if self.is_dangling() {
+            return None;
+        }
+        self.repo_digest().or_else(|| self.root.as_ref().map(|root| format!("{}@{root}", self.repo())))
+    }
+
     /// This image under another name (`docker tag`). Its registry digests
     /// belong to its repository: in another one it has none until a push.
     pub fn tagged(&self, name: String) -> Image {
@@ -633,6 +661,33 @@ impl Drop for Lease {
         self.store.leases().held.remove(&self.id);
         let _ = self.store.collect();
     }
+}
+
+/// The records of `images` by image: those with one identity together,
+/// each image where its first record is, its records in containerd's
+/// order of their names.
+pub fn by_identity<'a>(images: impl IntoIterator<Item = &'a Image>) -> Vec<Vec<&'a Image>> {
+    let mut groups: Vec<Vec<&Image>> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for image in images {
+        match at.get(image.identity()) {
+            Some(&g) => groups[g].push(image),
+            None => {
+                at.insert(image.identity(), groups.len());
+                groups.push(vec![image]);
+            }
+        }
+    }
+    for g in &mut groups {
+        g.sort_by_cached_key(|i| i.full_name());
+    }
+    groups
+}
+
+/// Every record of `image`'s identity in `images`, in containerd's order of
+/// their names; `image` alone if it is not among them.
+pub fn names_of<'a>(images: &'a [Image], image: &'a Image) -> Vec<&'a Image> {
+    by_identity(images.iter().filter(|i| i.identity() == image.identity())).pop().unwrap_or_else(|| vec![image])
 }
 
 /// Keeps `image`, whose name has gone from `images`, as a dangling record
@@ -1208,5 +1263,43 @@ mod tests {
         });
         assert_eq!(store.images().unwrap().len(), 64);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_names_of_one_image_are_read_together_in_containerds_order() {
+        let h = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let pulled = Image {
+            name: "alpine:3.22".into(),
+            digest: h('m'),
+            index_digest: Some(h('i')),
+            config_digest: h('c'),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            root: Some(h('i')),
+        };
+        let committed = Image { name: "app:1".into(), digest: h('a'), index_digest: None, config_digest: h('a'), root: None, ..pulled.clone() };
+        let records = vec![
+            pulled.tagged("localhost:5000/q:1".into()),
+            committed.clone(),
+            pulled.clone(),
+            pulled.tagged("c1/tagged:1".into()),
+            committed.tagged("app:2".into()),
+            committed.untagged(),
+        ];
+        let names = |g: &[&Image]| g.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let groups = by_identity(&records);
+        assert_eq!(groups.len(), 2, "one image per root, or per config without one");
+        assert_eq!(names(&groups[0]), ["c1/tagged:1", "alpine:3.22", "localhost:5000/q:1"], "by full name: docker.io/c1, docker.io/library, localhost:5000");
+        assert_eq!(names(&groups[1]), ["app:1", "app:2", h('a').as_str()]);
+        assert_eq!(names(&names_of(&records, &records[0])), names(&groups[0]));
+
+        let digests: Vec<Option<String>> = groups[0].iter().map(|i| i.name_digest()).collect();
+        assert_eq!(digests, [Some(format!("c1/tagged@{}", h('i'))), Some(format!("alpine@{}", h('i'))), Some(format!("localhost:5000/q@{}", h('i')))]);
+        assert_eq!(groups[0][0].repo_digest(), None, "a tag into another repository has no registry digest until a push");
+        assert_eq!(groups[1].iter().map(|i| i.name_digest()).collect::<Vec<_>>(), [None, None, None], "a commit keeps no manifest to name");
     }
 }
