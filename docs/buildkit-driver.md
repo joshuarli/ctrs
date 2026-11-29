@@ -87,6 +87,12 @@ success (see `crates/ctrs/src/daemon/mirror.rs`,
    A manifest root keeps the `config.digest` annotation BuildKit's
    exporter gives the image it makes, which `docker save` writes
    (2026-11-29); the classic builder's images have none, as on Docker.
+   The rewritten request asks BuildKit for compatibility version 0.15,
+   the one dockerd's BuildKit v0.30 builds at, unless the client names
+   one: the export then uses Docker media types unless attestations or
+   annotations need OCI ones, and attestation manifests are image
+   manifests rather than OCI artifacts, as Docker stores them
+   (2026-11-29).
 
 What the mirror holds lives exactly as long as the build that made it
 (2026-11-29). A build's push repo carries its lease, the manifests and
