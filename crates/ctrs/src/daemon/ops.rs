@@ -405,8 +405,15 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| created > u) {
             continue;
         }
+        let present: Vec<(String, u64)> = held
+            .into_iter()
+            .filter_map(|d| {
+                let len = std::fs::metadata(engine.store.blob_path(&d).ok()?).ok()?.len();
+                Some((d, len))
+            })
+            .collect();
         if engine.store.remove_image(&i.name)?.is_some() {
-            reclaimed += i.size;
+            reclaimed += present.iter().filter(|(d, _)| !engine.store.blob_path(d).is_ok_and(|p| p.is_file())).map(|(_, len)| len).sum::<u64>();
             deleted.push(json!({"Untagged": i.name}));
             engine.emit_image("untag", &i.config_digest, &i.name);
             if !engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest) {

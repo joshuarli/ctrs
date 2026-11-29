@@ -10,6 +10,8 @@
   tar_members.py write          writes, instead of reading, an archive of a
                                 directory t whose members have set times
                                 (TIMES), one a hard link and one a symlink
+  tar_members.py blobs          each blobs/sha256/ file of `docker save`'s
+                                layout: NAME SIZE, in archive order
   tar_members.py layout         `docker save`'s layout: each kind of member
                                 once (KIND MODE IDS NAME, a blob as *, IDS
                                 how the header writes its uid, gid and
@@ -134,6 +136,11 @@ def main() -> int:
             m.mode &= 0o7777
             out.addfile(m, archive.extractfile(m) if m.isreg() else None)
         out.close()
+        return 0
+    if command == "blobs":
+        for m in archive:
+            if m.isreg() and m.name.startswith("blobs/sha256/"):
+                print(f"{m.name} {m.size}")
         return 0
     typed = 0
     for m in archive:

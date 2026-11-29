@@ -866,6 +866,24 @@ if want images; then
   $D image prune -a -f --filter label=compat.mark=1 >/dev/null
   eq image-prune-label "compat-img:plain " kept
   $D rmi compat-img:plain >/dev/null 2>&1
+  # A prune reclaims the blobs it frees: a layer another image keeps stays,
+  # and is not counted.
+  named cs-prune-src
+  $D run --name cs-prune-src "$I" sh -c 'head -c 100000 /dev/urandom > /p'
+  $D commit -c 'LABEL compat.prune=yes' cs-prune-src compat-prune:1 >/dev/null
+  $D rm cs-prune-src >/dev/null
+  saved_blobs() {
+    $D save -o "$TMPDIR/cs-saved.tar" "$1" || return 1
+    saved_blobs_list=$(python3 "$H/tar_members.py" blobs <"$TMPDIR/cs-saved.tar") || return 1
+    rm -f "$TMPDIR/cs-saved.tar"
+    printf '%s\n' "$saved_blobs_list" | LC_ALL=C sort >"$2"
+  }
+  saved_blobs compat-prune:1 "$TMPDIR/cs-prune-blobs" && saved_blobs "$I" "$TMPDIR/cs-base-blobs" || exit 1
+  unshared=$(LC_ALL=C join -v1 "$TMPDIR/cs-prune-blobs" "$TMPDIR/cs-base-blobs" | awk '{ s += $2 } END { print s + 0 }')
+  rm -f "$TMPDIR/cs-prune-blobs" "$TMPDIR/cs-base-blobs"
+  reclaimed() { api POST "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%2C%22label%22%3A%5B%22compat.prune%3Dyes%22%5D%7D" | grep -oE '"SpaceReclaimed":[0-9]+' | cut -d: -f2; }
+  eq image-prune-reclaims-only-freed-blobs "$unshared" reclaimed
+
   # A reference is matched as Go's path.Match matches it against the
   # name's familiar and full forms, with and without a tag, so a registry
   # port is no tag.
