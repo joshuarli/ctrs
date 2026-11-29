@@ -638,6 +638,10 @@ pub enum SendError {
     /// The server answered the TLS handshake with something that is not
     /// TLS, as a plain HTTP server does.
     NotTls,
+    /// The server answered the TLS handshake with something that is
+    /// neither TLS nor begins `HTTP/`. Only a proxied connection, whose
+    /// bytes this client reads itself, tells this from [`SendError::NotTls`].
+    NotTlsRecord,
     /// The certificate chain leads to no trusted root.
     UnknownAuthority,
     /// The server ended the TLS session with this alert.
@@ -864,6 +868,7 @@ impl std::fmt::Display for SendError {
         match self {
             SendError::Connect(e) => write!(f, "connection failed: {e}"),
             SendError::NotTls => f.write_str("the server answered TLS with something else"),
+            SendError::NotTlsRecord => f.write_str("the server answered TLS with something that is not HTTP either"),
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
             SendError::RemoteAlert(code) => write!(f, "the server sent TLS alert {code}"),
             SendError::NameMismatch { host, dns, ips } => write!(f, "the certificate is for {:?} {:?}, not {host}", dns, ips),
@@ -995,10 +1000,15 @@ impl HttpClient {
         let mut session = rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| classify_tls(&e))?;
         let mut stream = stream;
         let deadline = Instant::now() + self.connect_timeout;
+        let mut first = Vec::new();
         while session.is_handshaking() {
             stream.arm(deadline)?;
-            session.complete_io(&mut stream).map_err(|e| match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
-                Some(tls) => classify_tls(tls),
+            let mut recording = FirstBytes { stream: &mut stream, first: &mut first };
+            session.complete_io(&mut recording).map_err(|e| match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+                Some(tls) => match classify_tls(tls) {
+                    SendError::NotTls if !first.starts_with(b"HTTP/") => SendError::NotTlsRecord,
+                    other => other,
+                },
                 None if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => SendError::Timeout,
                 None => SendError::Tls(e.to_string()),
             })?;
@@ -1032,6 +1042,32 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream
         }
     }
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "could not resolve the proxy host to a socket address")))
+}
+
+/// A stream that keeps the first five bytes read from it: a TLS record
+/// header, which Go's `net/http` compares with `HTTP/`.
+struct FirstBytes<'a> {
+    stream: &'a mut Stream,
+    first: &'a mut Vec<u8>,
+}
+
+impl Read for FirstBytes<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(output)?;
+        let room = 5usize.saturating_sub(self.first.len()).min(n);
+        self.first.extend_from_slice(&output[..room]);
+        Ok(n)
+    }
+}
+
+impl Write for FirstBytes<'_> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.stream.write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// A connection to a proxy, or a TLS session over one.

@@ -907,17 +907,41 @@ fn alert_text(code: u8) -> String {
     format!("tls: {text}")
 }
 
+/// The DNS server a failed lookup names: on Linux, where Docker's static
+/// build resolves names with Go's own resolver, the first `nameserver` of
+/// `/etc/resolv.conf` that is an address, at port 53, else `127.0.0.1:53`;
+/// none on macOS, where it asks the system's resolver.
+fn name_server() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let server = conf.lines().filter(|l| !l.starts_with([';', '#'])).find_map(|l| {
+        let mut words = l.split_whitespace();
+        (words.next() == Some("nameserver")).then(|| words.next()).flatten().filter(|a| a.parse::<std::net::IpAddr>().is_ok())
+    });
+    Some(match server {
+        Some(a) if a.contains(':') => format!("[{a}]:53"),
+        Some(a) => format!("{a}:53"),
+        None => "127.0.0.1:53".to_owned(),
+    })
+}
+
 /// Go's words for a connection to `address` (`host` as named) that failed.
 fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
     match error {
         SendError::Connect(io) => {
             if io.to_string().contains("failed to lookup address information") {
-                return format!("dial tcp: lookup {host}: no such host");
+                return match name_server() {
+                    Some(server) => format!("dial tcp: lookup {host} on {server}: no such host"),
+                    None => format!("dial tcp: lookup {host}: no such host"),
+                };
             }
             let first = std::net::ToSocketAddrs::to_socket_addrs(address).ok().and_then(|mut a| a.next()).map_or_else(|| address.to_owned(), |a| a.to_string());
             format!("dial tcp {first}: connect: {}", super::errno_text(io))
         }
         SendError::NotTls => "http: server gave HTTP response to HTTPS client".to_owned(),
+        SendError::NotTlsRecord => "tls: first record does not look like a TLS handshake".to_owned(),
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
         SendError::RemoteAlert(code) => format!("remote error: {}", alert_text(*code)),
         SendError::NameMismatch { host, dns, ips } => format!("tls: failed to verify certificate: {}", hostname_error(host, dns, ips)),
