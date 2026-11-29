@@ -1,6 +1,5 @@
 //! Registry tag lists: following their pages, and putting them newest
-//! first. The engine's registry client uses it, and so does the Windows
-//! window (crates/ctrs-win/src/hub.rs, by #[path]: it doesn't link this crate).
+//! first, for the engine's registry client.
 
 /// The next page's path from a `Link` header, as the distribution spec
 /// sends it: `</v2/o/r/tags/list?last=x&n=1000>; rel="next"`.
