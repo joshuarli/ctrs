@@ -22,8 +22,11 @@ the client CA signs. Each case writes its certificate directory before
 each cell and removes it after. Compared: exit status, stdout, stderr
 (the client's name, the cell's directory, logrus's clock and Go's pointer addresses
 normalized),
-the manifest store and every request the registry received. Exits 0
-when every case matched, 1 otherwise.
+the manifest store and every request the registry received. Further
+certificates, each signed by the same CA, are expired, not yet valid,
+for other names or for other addresses, for Go's `x509` words (the
+current time Go prints in them reads as <now>). Exits 0 when every case
+matched, 1 otherwise.
 """
 
 import argparse
@@ -55,7 +58,8 @@ class Case:
     args: list[str]
     # Files of the certificate directory, by name: a key of `pem` or text.
     files: dict[str, str] = field(default_factory=dict)
-    # The registry port the directory is named for: tls, mtls or other.
+    # The host[:port] the directory is named for, as a template of the
+    # registry ports (tls, mtls, other and the certificate ports).
     named: str = ""
     rootless: bool = False
     config: dict = field(default_factory=dict)
@@ -73,30 +77,37 @@ def cases() -> list[Case]:
     login = ["login", "-u", manifest_auth.USER, "--password-stdin"]
     return [
         Case("no directory", ["manifest", "inspect", tls_app]),
-        Case("ca", ["manifest", "inspect", tls_app], ca, "tls"),
-        Case("ca among other files", ["manifest", "inspect", tls_app], {"a.crt": "garbage", "ca.crt": "ca", "notes.txt": "garbage", "z.pem": "ca"}, "tls"),
-        Case("ca for another port", ["manifest", "inspect", tls_app], ca, "other"),
-        Case("ca that is not pem", ["manifest", "inspect", tls_app], {"ca.crt": "garbage"}, "tls"),
-        Case("ca with insecure", ["manifest", "inspect", "--insecure", tls_app], ca, "tls"),
-        Case("client certificate", ["manifest", "inspect", "-v", mtls_app], client, "mtls"),
-        Case("client certificate not offered", ["manifest", "inspect", mtls_app], ca, "mtls"),
-        Case("client certificate with insecure", ["manifest", "inspect", "--insecure", mtls_app], client, "mtls"),
-        Case("client certificate for push", ["manifest", "push", "localhost:{mtls}/c10/list:1"], client, "mtls", config=creds, setup=made),
-        Case("client certificate for push with insecure", ["manifest", "push", "--insecure", "localhost:{mtls}/c10/list:1"], client, "mtls", config=creds, setup=made),
-        Case("client certificate chain and key in one file", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "client key and client"}, "mtls"),
-        Case("other client certificate first", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "a.cert": "stranger", "a.key": "stranger key", "client.cert": "client", "client.key": "client key"}, "mtls"),
-        Case("key without certificate", ["manifest", "inspect", tls_app], {"ca.crt": "ca", "client.key": "client key"}, "tls"),
-        Case("certificate without key", ["manifest", "inspect", tls_app], {"ca.crt": "ca", "client.cert": "client"}, "tls"),
-        Case("key of another certificate", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "stranger key"}, "mtls"),
-        Case("key of another type", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "rsa key"}, "mtls"),
-        Case("certificate that is a key", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client key", "client.key": "client key"}, "mtls"),
-        Case("key that is a certificate", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "client"}, "mtls"),
-        Case("certificate that is not pem", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "garbage", "client.key": "client key"}, "mtls"),
-        Case("key that is not pem", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "garbage"}, "mtls"),
-        Case("rootless directory", ["manifest", "inspect", tls_app], ca, "tls", rootless=True),
-        Case("login with ca", [*login, "localhost:{tls}"], ca, "tls", stdin=manifest_auth.PASSWORD + "\n"),
-        Case("login with client certificate", [*login, "localhost:{mtls}"], client, "mtls", stdin=manifest_auth.PASSWORD + "\n"),
+        Case("ca", ["manifest", "inspect", tls_app], ca, "localhost:{tls}"),
+        Case("ca among other files", ["manifest", "inspect", tls_app], {"a.crt": "garbage", "ca.crt": "ca", "notes.txt": "garbage", "z.pem": "ca"}, "localhost:{tls}"),
+        Case("ca for another port", ["manifest", "inspect", tls_app], ca, "localhost:{other}"),
+        Case("ca that is not pem", ["manifest", "inspect", tls_app], {"ca.crt": "garbage"}, "localhost:{tls}"),
+        Case("ca with insecure", ["manifest", "inspect", "--insecure", tls_app], ca, "localhost:{tls}"),
+        Case("client certificate", ["manifest", "inspect", "-v", mtls_app], client, "localhost:{mtls}"),
+        Case("client certificate not offered", ["manifest", "inspect", mtls_app], ca, "localhost:{mtls}"),
+        Case("client certificate with insecure", ["manifest", "inspect", "--insecure", mtls_app], client, "localhost:{mtls}"),
+        Case("client certificate for push", ["manifest", "push", "localhost:{mtls}/c10/list:1"], client, "localhost:{mtls}", config=creds, setup=made),
+        Case("client certificate for push with insecure", ["manifest", "push", "--insecure", "localhost:{mtls}/c10/list:1"], client, "localhost:{mtls}", config=creds, setup=made),
+        Case("client certificate chain and key in one file", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "client key and client"}, "localhost:{mtls}"),
+        Case("other client certificate first", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "a.cert": "stranger", "a.key": "stranger key", "client.cert": "client", "client.key": "client key"}, "localhost:{mtls}"),
+        Case("key without certificate", ["manifest", "inspect", tls_app], {"ca.crt": "ca", "client.key": "client key"}, "localhost:{tls}"),
+        Case("certificate without key", ["manifest", "inspect", tls_app], {"ca.crt": "ca", "client.cert": "client"}, "localhost:{tls}"),
+        Case("key of another certificate", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "stranger key"}, "localhost:{mtls}"),
+        Case("key of another type", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "rsa key"}, "localhost:{mtls}"),
+        Case("certificate that is a key", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client key", "client.key": "client key"}, "localhost:{mtls}"),
+        Case("key that is a certificate", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "client"}, "localhost:{mtls}"),
+        Case("certificate that is not pem", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "garbage", "client.key": "client key"}, "localhost:{mtls}"),
+        Case("key that is not pem", ["manifest", "inspect", mtls_app], {"ca.crt": "ca", "client.cert": "client", "client.key": "garbage"}, "localhost:{mtls}"),
+        Case("rootless directory", ["manifest", "inspect", tls_app], ca, "localhost:{tls}", rootless=True),
+        Case("login with ca", [*login, "localhost:{tls}"], ca, "localhost:{tls}", stdin=manifest_auth.PASSWORD + "\n"),
+        Case("login with client certificate", [*login, "localhost:{mtls}"], client, "localhost:{mtls}", stdin=manifest_auth.PASSWORD + "\n"),
         Case("login without ca", [*login, "localhost:{tls}"], stdin=manifest_auth.PASSWORD + "\n"),
+        Case("certificate expired", ["manifest", "inspect", "localhost:{expired}/c10/app:1"], ca, "localhost:{expired}"),
+        Case("certificate not yet valid", ["manifest", "inspect", "localhost:{future}/c10/app:1"], ca, "localhost:{future}"),
+        Case("certificate for another name", ["manifest", "inspect", "localhost:{othername}/c10/app:1"], ca, "localhost:{othername}"),
+        Case("certificate without IP names for an IP", ["manifest", "inspect", "127.0.0.1:{tls}/c10/app:1"], ca, "127.0.0.1:{tls}"),
+        Case("certificate for another IP", ["manifest", "inspect", "127.0.0.1:{otherip}/c10/app:1"], ca, "127.0.0.1:{otherip}"),
+        Case("certificate with no names", ["manifest", "inspect", "localhost:{nonames}/c10/app:1"], ca, "localhost:{nonames}"),
+        Case("certificate errors under insecure", ["manifest", "inspect", "--insecure", "localhost:{expired}/c10/app:1"], ca, "localhost:{expired}"),
     ]
 
 
@@ -109,6 +120,7 @@ def expand(text: str, values: dict[str, str]) -> str:
 def neutral(raw: bytes, cell: Path) -> str:
     text = raw.decode(errors="replace").replace("ctrs client", "docker").replace(str(cell), "{cell}")
     text = re.sub(r'time="[^"]*"', 'time="<time>"', text)
+    text = re.sub(r"current time \S+ is", "current time <now> is", text)
     return re.sub(r"0x[0-9a-f]{6,}", "0xADDRESS", text)
 
 
@@ -124,7 +136,7 @@ def run_cell(argv: list[str], case: Case, cell: Path, registry: manifest_auth.Re
     shutil.rmtree(SYSTEM_CERTS_D, ignore_errors=True)
     registry.reset("")
     if case.named:
-        host_dir = certs_d / f"localhost:{values[case.named]}"
+        host_dir = certs_d / expand(case.named, values)
         host_dir.mkdir(parents=True)
         for name, content in case.files.items():
             (host_dir / name).write_text("".join(pem.get(part, part) for part in content.split(" and ")))
@@ -177,6 +189,13 @@ def main() -> int:
     mtls.load_cert_chain(cert, key)
     mtls.verify_mode = ssl.CERT_REQUIRED
     mtls.load_verify_locations(client_ca[0])
+    flawed = {
+        "expired": testca.issue(work, ca, "expired", "localhost", "serverAuth", ["localhost"], ("20200101000000Z", "20200102000000Z")),
+        "future": testca.issue(work, ca, "future", "localhost", "serverAuth", ["localhost"], ("20990101000000Z", "20990102000000Z")),
+        "othername": testca.issue(work, ca, "othername", "registry.other.test", "serverAuth", ["registry.other.test", "other.test"]),
+        "otherip": testca.issue(work, ca, "otherip", "10.0.0.1", "serverAuth", ["10.0.0.1", "10.0.0.2"]),
+        "nonames": testca.issue(work, ca, "nonames", "elsewhere.test", "serverAuth"),
+    }
     registry = manifest_auth.Registry()
     servers: list[ThreadingHTTPServer] = []
     passed = failed = 0
@@ -187,6 +206,10 @@ def main() -> int:
         threading.Thread(target=lambda: plain.serve_forever(poll_interval=0.2), daemon=True).start()
         realm = plain.server_address[1]
         values = {"tls": str(serve(registry, tls, realm, servers)), "mtls": str(serve(registry, mtls, realm, servers)), "other": "1"}
+        for name, (flawed_cert, flawed_key) in flawed.items():
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(flawed_cert, flawed_key)
+            values[name] = str(serve(registry, context, realm, servers))
         for i, case in enumerate(c for c in cases() if re.search(args.case, c.name)):
             docker = run_cell([args.docker], case, work / f"{i}-docker", registry, values, pem, args.docker)
             ours = run_cell([client, "client"], case, work / f"{i}-client", registry, values, pem, args.docker)

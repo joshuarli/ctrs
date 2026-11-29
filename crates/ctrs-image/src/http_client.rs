@@ -623,6 +623,12 @@ pub enum SendError {
     UnknownAuthority,
     /// The server ended the TLS session with this alert.
     RemoteAlert(u8),
+    /// The certificate is not for `host`: the DNS names and IP addresses
+    /// it is for.
+    NameMismatch { host: String, dns: Vec<String>, ips: Vec<String> },
+    /// The certificate is not valid at `now`, seconds since the Unix epoch:
+    /// it ended at `bound` (`expired`), or begins at it.
+    Validity { now: u64, bound: u64, expired: bool },
     /// Another TLS failure, in rustls's words.
     Tls(String),
     /// Writing the request or reading the response head took longer than
@@ -837,6 +843,9 @@ impl std::fmt::Display for SendError {
             SendError::NotTls => f.write_str("the server answered TLS with something else"),
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
             SendError::RemoteAlert(code) => write!(f, "the server sent TLS alert {code}"),
+            SendError::NameMismatch { host, dns, ips } => write!(f, "the certificate is for {:?} {:?}, not {host}", dns, ips),
+            SendError::Validity { now, bound, expired: true } => write!(f, "the certificate expired at {bound}, before {now}"),
+            SendError::Validity { now, bound, expired: false } => write!(f, "the certificate is valid from {bound}, after {now}"),
             SendError::Tls(text) => write!(f, "TLS failed: {text}"),
             SendError::Timeout => f.write_str("the request timed out"),
             SendError::ProxyConnect { host, port, cause } => write!(f, "the proxy {host}:{port} could not be reached: {cause}"),
@@ -1330,6 +1339,15 @@ fn classify_tls(error: &rustls::Error) -> SendError {
         rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => SendError::NotTls,
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => SendError::UnknownAuthority,
         rustls::Error::AlertReceived(alert) => SendError::RemoteAlert(u8::from(*alert)),
+        // webpki presents a certificate's names as its GeneralName Debug
+        // text: DnsName("name"), IpAddress(address).
+        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext { expected, presented }) => SendError::NameMismatch {
+            host: expected.to_str().into_owned(),
+            dns: presented.iter().filter_map(|p| p.strip_prefix("DnsName(\"")?.strip_suffix("\")")).map(str::to_owned).collect(),
+            ips: presented.iter().filter_map(|p| p.strip_prefix("IpAddress(")?.strip_suffix(')')).map(|t| t.parse::<IpAddr>().map_or_else(|_| t.to_owned(), |ip| ip.to_string())).collect(),
+        },
+        rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext { time, not_after }) => SendError::Validity { now: time.as_secs(), bound: not_after.as_secs(), expired: true },
+        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYetContext { time, not_before }) => SendError::Validity { now: time.as_secs(), bound: not_before.as_secs(), expired: false },
         // rustls-platform-verifier reports Security.framework's
         // errSecNotTrusted (-67843) only as text ending in its code.
         rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) if other.to_string().ends_with(": -67843") => SendError::UnknownAuthority,

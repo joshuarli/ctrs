@@ -79,6 +79,11 @@ pub fn location_name(loc: Loc) -> String {
 }
 
 impl Time {
+    /// `time.Unix(secs, 0).In(loc)`.
+    pub fn from_unix(secs: i64, loc: Loc) -> Time {
+        Time { seconds: secs + SECONDS_TO_1970, nanos: 0, loc }
+    }
+
     /// `time.Parse(time.RFC3339Nano, text)`: `Z` is UTC; an offset the local
     /// zone has at that instant is the local zone; any other is an unnamed
     /// fixed zone.

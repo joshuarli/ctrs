@@ -850,6 +850,21 @@ fn send_error_text(error: &SendError, url: &Url) -> String {
     }
 }
 
+/// `x509.HostnameError`'s text for a certificate whose SANs are `dns` and
+/// `ips`: the IP addresses when `host` is one, else the DNS names.
+fn hostname_error(host: &str, dns: &[String], ips: &[String]) -> String {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        if ips.is_empty() {
+            return format!("x509: cannot validate certificate for {host} because it doesn't contain any IP SANs");
+        }
+        return format!("x509: certificate is valid for {}, not {host}", ips.join(", "));
+    }
+    if dns.is_empty() {
+        return format!("x509: certificate is not valid for any names, but wanted to match {host}");
+    }
+    format!("x509: certificate is valid for {}, not {host}", dns.join(", "))
+}
+
 /// Go's `tls.alert` text for an alert code.
 fn alert_text(code: u8) -> String {
     let text = match code {
@@ -905,6 +920,12 @@ fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
         SendError::NotTls => "http: server gave HTTP response to HTTPS client".to_owned(),
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
         SendError::RemoteAlert(code) => format!("remote error: {}", alert_text(*code)),
+        SendError::NameMismatch { host, dns, ips } => format!("tls: failed to verify certificate: {}", hostname_error(host, dns, ips)),
+        SendError::Validity { now, bound, expired } => {
+            let at = |secs: u64, loc| super::gotime::Time::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), loc).format("2006-01-02T15:04:05Z07:00");
+            let relation = if *expired { "after" } else { "before" };
+            format!("tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time {} is {relation} {}", at(*now, super::gotime::Loc::Local), at(*bound, super::gotime::Loc::Utc))
+        }
         SendError::Tls(text) => format!("tls: {text}"),
         SendError::Timeout => "context deadline exceeded (Client.Timeout exceeded while awaiting headers)".to_owned(),
         SendError::Other(text) => text.clone(),

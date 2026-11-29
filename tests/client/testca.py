@@ -19,15 +19,17 @@ def authority(d: Path, name: str) -> tuple[Path, Path]:
     return ca, key
 
 
-def issue(d: Path, ca: tuple[Path, Path], stem: str, subject: str, usage: str, names: list[str] = ()) -> tuple[Path, Path]:
+def issue(d: Path, ca: tuple[Path, Path], stem: str, subject: str, usage: str, names: list[str] = (), valid: tuple[str, str] | None = None) -> tuple[Path, Path]:
     """A certificate CA signs for SUBJECT with extended key usage USAGE
-    (serverAuth or clientAuth) and NAMES as its subject alternative names:
-    its certificate and key."""
+    (serverAuth or clientAuth) and NAMES as its subject alternative names,
+    valid for two days from now or over VALID, two openssl times
+    (YYYYMMDDHHMMSSZ): its certificate and key."""
     cert, key, csr, ext = d / f"{stem}.crt", d / f"{stem}.key", d / f"{stem}.csr", d / f"{stem}.ext"
     sans = ",".join(f"IP:{n}" if is_ip(n) else f"DNS:{n}" for n in names)
     ext.write_text(f"basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={usage}\n" + (f"subjectAltName={sans}\n" if sans else ""))
     subprocess.run(["openssl", "req", *EC, "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={subject}"], **QUIET)
-    subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca[0]), "-CAkey", str(ca[1]), "-CAcreateserial", "-out", str(cert), "-days", "2", "-extfile", str(ext)], **QUIET)
+    period = ["-not_before", valid[0], "-not_after", valid[1]] if valid else ["-days", "2"]
+    subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca[0]), "-CAkey", str(ca[1]), "-CAcreateserial", "-out", str(cert), *period, "-extfile", str(ext)], **QUIET)
     return cert, key
 
 
