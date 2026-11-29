@@ -276,6 +276,44 @@ lane C11). Then it ran every client suite again.
 | `cargo test -p ctrs` | unit 372, `client_offline` 17 (`login_without_an_engine_answer_asks_the_registry_itself` fails at the base), `client_streams` 11, `engine_stop` 1, `help` 4; all pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 
+### Lane C12 run
+
+Lane C12 closed client tickets against the pinned CLI (decisions.md,
+2026-11-29, lane C12): registry requests through HTTP, HTTPS and SOCKS5
+proxies (CTRS-149), a registry's certificate directory (CTRS-148),
+plugins in `info` and `--help` (CTRS-64), `version` and `info` typed as
+the CLI's own types (CTRS-143), alias targets and `detachKeys`
+(CTRS-144), typed values in `len`, `printf` and the comparisons
+(CTRS-142), Go's `x509` words wherever webpki checks a certificate
+(CTRS-150, in part), the `stats all streaming table` flake (CTRS-151, a
+harness cause) and plugin hooks (CTRS-65). CTRS-67 waits on the owner.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c12-client`: `f411336` for the whole four-cell run; `a303b0a` (hooks, the gate fixes and the Linux findings since) for groups `c10` and `c12`, the plugin and terminal cases again, and every other suite |
+| `ctrs client` | `target/debug/ctrs` with its `ctrs-client` link; sha256 `8062a9440f7da9b1…` at `f411336`, `8fe73ecc8e66acd9…` at `a303b0a`. On Linux, the same source built for `aarch64-unknown-linux-musl` with rust-lld |
+| Docker CLI | 29.10.0 (Homebrew), as above; buildx 0.39.0 (Homebrew) for the plugin cases. On Linux, Docker's static release `docker-29.10.0.tgz` for aarch64 (sha256 `6e5159e8b5615e0c…`, build `fdd4b8e`) |
+| Reference engine | Docker Engine 29.5.2, API 1.54, in the devbox `c12ref` (`examples/devbox` on ECR Public's `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`), reached at `unix://$HOME/.s/c12ref.sock` through `tests/client/relay.py` |
+| ctrs engine | the lane's private engine (own data root, state, socket and home under the worktree's `.work/`), `CTRS_CPUS=8`, `CTRS_MEMORY_MIB=12288`, API 1.47, `cargo xtask host` and `cargo xtask guest` at the base `cd45d0b`, the kernel and data-disk template of the main checkout's `guest/out`; it also hosts the devbox |
+| Registries | `registry:2` with htpasswd authentication on a network the devbox joins: plain HTTP on the Mac's `127.0.0.1:55310` and TLS with a self-signed certificate on `127.0.0.1:55311`, both relayed to the same addresses inside the devbox; emptied and restarted before every registry cell |
+| Linux harnesses | `alpine:3.22` containers on the lane's engine, as root, with Alpine's `python3` and `openssl`, the Linux Docker CLI and `ctrs client`; `certs_d.py` writes the container's own `/etc/docker/certs.d` |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 604 cases (8 new, group `c12`) | Client 603 / 1, C7's Docker oracle defect (`c3 pty raw mode restored after hangup`); integrated 537 pass, 66 engine gap, 1 fail (that defect); engine 538 pass, 66 not. `stats all streaming table` passed in every cell (C11: client 594 / 2, integrated 509 / 85 / 2) |
+| `run.py --group c12` | client 8 / 8; integrated 7 pass and 1 engine gap (E48); the client at the base failed 6 |
+| `run.py --group c10`, at `a303b0a` | 62 / 62 in every cell |
+| Plugin and terminal cases again, at `a303b0a` (`--select 'buildx\|compose\|plugin\|pty'`, 27 cases) | client 26 / 1 (C7's Docker defect); integrated 24 pass, 2 engine gap, 1 fail (the same defect) |
+| `tests/client/proxy.py` (new) | macOS 32 / 32, Linux 32 / 32; the client at the base matched 4 on macOS and none on Linux |
+| `tests/client/certs_d.py` (new, Linux) | 32 / 32; the client at the base matched 6 |
+| `tests/client/login_fallback.py` | Linux 18 / 18; macOS 4 / 4, 14 skipped |
+| `tests/client/manifest_auth.py` (macOS) | 20 / 20 |
+| `tests/client/config.py` | 283 / 283 (12 new; 10 fail at the base) |
+| `tests/client/plugins.py` | 27 / 27 (`info_lists_plugins`, `help_lists_plugins` and `hooks` new; all three fail at the base) |
+| `tests/client/test_run.py` | 4 / 4 (`keep_rows` new) |
+| `cargo test -p ctrs -p ctrs-image` | all pass: ctrs unit 383, `client_offline` 17 (its fixture test with 14 new `c12-*` recorded cases, 11 of which the client at the base fails), `client_streams` 11, `engine_stop` 1, `help` 4, ctrs-image 79 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+
 ## Clean install
 
 `tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
@@ -969,4 +1007,4 @@ Engine 29.5.2. They belong to the engine lanes.
 | `help PLUGIN`, `--help PLUGIN` | verified | `client_offline`; matched by hand against Docker CLI 29.10.0 |
 | Plugin hooks (`features.hooks`, `DOCKER_CLI_HOOKS`, `DOCKER_CLI_HINTS`; `plugins.NAME.hooks` and `error-hooks`) | verified | `plugins.py` `hooks` (lane C12, CTRS-65): with hooks on and stdout a terminal, the command's error printed first, then each matching plugin run with `docker-cli-plugin-hooks` and Go's request JSON (`RootCmd`, the flags given, `CommandError`), its template's `command`, `flagValue`, `argValue`, `flag` and `arg`, the generic messages and `What's next:` grouped as Docker prints them, and its refusals (an unknown type, more than ten lines, a failing hook) logged at debug level; a plugin command's hooks with its naive flags; nothing off a terminal. `flagValue` of a flag left unset reads its type's zero value, where Docker prints the flag's own default (`table` for `context ls --format`); the hooks run in `config.json`'s order, where Docker's map order varies |
 | Plugins listed in `info` and `--help` | verified | `plugins.py` `info_lists_plugins`, `help_lists_plugins` (lane C12, CTRS-64): `ListPlugins`' first candidate of each name with its shadowed paths, in natural name order, broken links only under `-D`; `info`'s client section and its `WARNING: Plugin … is not valid` lines, `.ClientInfo.Plugins` as `[]manager.Plugin` (its fields, `Err` and `MarshalJSON`); the top-level help lists each valid, visible plugin as `NAME*` among its commands and the invalid ones under Docker's `Invalid Plugins:`, padded to the longest root name as cobra pads it. The rest of the top-level help is this client's own (intentional) |
-| Plugins over endpoints that are not Unix sockets | not implemented | CTRS-67 |
+| Plugins over endpoints that are not Unix sockets | refused | CTRS-67: `ctrs client -H tcp://…` or `ssh://…` fails before any plugin or command runs with `ctrs client: tcp:// endpoints are not supported, only unix:// sockets (…)`, where Docker hands the endpoint to the plugin (checked by hand in lane C12). Adding a transport waits on the owner's decision of the client's transport scope |
