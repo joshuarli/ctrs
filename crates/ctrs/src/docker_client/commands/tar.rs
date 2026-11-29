@@ -425,6 +425,136 @@ fn ustar_block(h: &Header, prefix: &[u8], name: &[u8]) -> [u8; BLOCK] {
     b
 }
 
+/// What go-archive's `compression.Detect` finds at an archive's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compression {
+    None,
+    Bzip2,
+    Gzip,
+    Xz,
+    Zstd,
+}
+
+fn detect(head: &[u8]) -> Compression {
+    let skippable = head.len() >= 8 && u32::from_le_bytes([head[0], head[1], head[2], head[3]]) & 0xffff_fff0 == 0x184d_2a50;
+    if head.starts_with(&[0x42, 0x5a, 0x68]) {
+        Compression::Bzip2
+    } else if head.starts_with(&[0x1f, 0x8b, 0x08]) {
+        Compression::Gzip
+    } else if head.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        Compression::Xz
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || skippable {
+        Compression::Zstd
+    } else {
+        Compression::None
+    }
+}
+
+/// go-archive's `DecompressStream`, which `Untar` reads an archive
+/// through: plain tar as it is, gzip in this process, xz through the `xz`
+/// executable on `PATH` as Docker runs it. Docker decompresses bzip2 and
+/// zstd in process too; this client has no decoder for them and says so.
+pub fn decompress<R: Read + Send + 'static>(mut src: R) -> io::Result<Box<dyn Read + Send>> {
+    let mut head = Vec::with_capacity(10);
+    while head.len() < 10 {
+        let mut buf = [0u8; 10];
+        let n = match src.read(&mut buf[..10 - head.len()]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let kind = detect(&head);
+    let stream = io::Cursor::new(head).chain(src);
+    match kind {
+        Compression::None => Ok(Box::new(stream)),
+        Compression::Gzip => Ok(Box::new(GoGzip(flate2::read::MultiGzDecoder::new(stream)))),
+        Compression::Xz => Ok(Box::new(Xz::spawn(stream)?)),
+        Compression::Bzip2 | Compression::Zstd => {
+            let name = if kind == Compression::Bzip2 { "bzip2" } else { "zstd" };
+            Err(io::Error::other(format!("ctrs client cannot decompress a {name} archive from the engine; it does not fall back to Docker")))
+        }
+    }
+}
+
+/// flate2's gzip errors, worded as Go's `compress/gzip` words them.
+struct GoGzip<R>(R);
+
+impl<R: Read> Read for GoGzip<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| {
+            let text = e.to_string();
+            match e.kind() {
+                io::ErrorKind::UnexpectedEof => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
+                _ if text.contains("invalid gzip header") => io::Error::new(io::ErrorKind::InvalidData, "gzip: invalid header"),
+                _ if text.contains("checksum") => io::Error::new(io::ErrorKind::InvalidData, "gzip: invalid checksum"),
+                _ => e,
+            }
+        })
+    }
+}
+
+/// `xz -d -c -q` with the archive on its standard input, as go-archive's
+/// `cmdStream` runs it: its output is the archive, and a failure is the
+/// exit status and what it wrote to standard error.
+struct Xz {
+    child: std::process::Child,
+    stdout: std::process::ChildStdout,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    feeder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Xz {
+    fn spawn(mut input: impl Read + Send + 'static) -> io::Result<Xz> {
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("xz").args(["-d", "-c", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound { io::Error::other("exec: \"xz\": executable file not found in $PATH") } else { e }
+        })?;
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            return Err(io::Error::other("xz: no pipes"));
+        };
+        let feeder = std::thread::spawn(move || {
+            let _ = io::copy(&mut input, &mut stdin);
+        });
+        let stderr = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        Ok(Xz { child, stdout, stderr: Some(stderr), feeder: Some(feeder) })
+    }
+}
+
+impl Read for Xz {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stdout.read(buf)?;
+        if n > 0 || buf.is_empty() {
+            return Ok(n);
+        }
+        let status = self.child.wait()?;
+        let text = self.stderr.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
+        if status.success() {
+            return Ok(0);
+        }
+        let code = status.code().map_or_else(|| "signal".to_owned(), |c| format!("exit status {c}"));
+        Err(io::Error::other(format!("{code}: {}", String::from_utf8_lossy(&text))))
+    }
+}
+
+impl Drop for Xz {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// The end of an archive: two zero blocks.
 pub const TRAILER: [u8; BLOCK * 2] = [0; BLOCK * 2];
 

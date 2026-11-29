@@ -10,6 +10,7 @@ use std::io::Read;
 use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
@@ -477,6 +478,84 @@ fn path_stat_headers_decode_as_docker_streams_them() {
         let want = error.map_or((Some(0), String::new()), |e| (Some(1), format!("unable to get resource stat from response: unable to decode container path stat header: {e}\n")));
         assert_eq!((out.status.code(), text(&out.stderr)), want, "{name}");
     }
+}
+
+/// A compressed archive from the engine, as Docker CLI 29.10.0 copied it
+/// from a fake engine: `Untar` decompresses gzip itself and xz through the
+/// `xz` on `PATH`; an archive whose entries are renamed is read as tar
+/// first, so a compressed one fails there with `unexpected EOF`. Docker
+/// decompresses bzip2 and zstd too; `ctrs client` refuses them.
+#[test]
+fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut dir = tar::Header::new_ustar();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_mode(0o755);
+    dir.set_size(0);
+    builder.append_data(&mut dir, "x", std::io::empty()).unwrap();
+    let mut file = tar::Header::new_ustar();
+    file.set_mode(0o640);
+    file.set_size(9);
+    builder.append_data(&mut file, "x/f", &b"hello c7\n"[..]).unwrap();
+    let plain = builder.into_inner().unwrap();
+    let gzip = |data: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let gz = gzip(&plain);
+    let mut multi = gzip(&plain[..700]);
+    multi.extend_from_slice(&gzip(&plain[700..]));
+    let bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("plain", plain.clone()),
+        ("gzip", gz.clone()),
+        ("multi", multi),
+        ("cut", gz[..gz.len() / 2].to_vec()),
+        ("xz", b"\xfd7zXZ\x00 stands in for xz data".to_vec()),
+        ("bzip2", b"BZh91AY&SY stands in for bzip2 data".to_vec()),
+        ("zstd", b"\x28\xb5\x2f\xfd stands in for zstd data".to_vec()),
+    ];
+    let stat = "eyJuYW1lIjoieCIsInNpemUiOjY0LCJtb2RlIjoyMTQ3NDg0MTQxLCJtdGltZSI6IjIwMjYtMDEtMDFUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6IiJ9";
+    let served = bodies.clone();
+    let engine = Engine::start(move |seen, out, _| {
+        let body = served.iter().find(|(name, _)| seen.target.split(['?', '&']).any(|part| part == format!("path=%2F{name}"))).map_or(&[][..], |(_, b)| b.as_slice());
+        let body = if seen.method == "HEAD" { &[][..] } else { body };
+        let _ = out.write_all(format!("HTTP/1.1 200 OK\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+        let _ = out.write_all(body);
+    });
+    let root = std::env::temp_dir().join(format!("ctrs-cs-cp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (tools, empty) = (root.join("tools"), root.join("empty"));
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(root.join("plain.tar"), &plain).unwrap();
+    let xz = tools.join("xz");
+    std::fs::write(&xz, format!("#!/bin/sh\necho \"$@\" > {args}\n/bin/cat > /dev/null\n/bin/cat {plain}\n", args = root.join("xz-args").display(), plain = root.join("plain.tar").display())).unwrap();
+    std::fs::set_permissions(&xz, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = |name: &str, path: &Path, into: &str| {
+        let dest = root.join(format!("{name}-{}", path.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        let target = if into == "existing" { dest.clone() } else { dest.join("renamed") };
+        let out = Command::new(env!("CARGO_BIN_EXE_ctrs")).args(["client", "-H", &engine.host(), "cp", &format!("web:/{name}"), &target.to_string_lossy()]).env_clear().env("HOME", &root).env("DOCKER_CONFIG", root.join("cfg")).env("PATH", path).output().unwrap();
+        let copied = std::fs::read(dest.join("x/f")).ok();
+        (out.status.code(), text(&out.stderr), copied)
+    };
+    let hello = Some(b"hello c7\n".to_vec());
+    for name in ["plain", "gzip", "multi"] {
+        assert_eq!(copy(name, &empty, "existing"), (Some(0), String::new(), hello.clone()), "{name}");
+    }
+    assert_eq!(copy("plain", &empty, "new").0, Some(0));
+    assert_eq!(copy("gzip", &empty, "new"), (Some(1), "unexpected EOF\n".to_owned(), None), "a renamed archive is read as tar before it is decompressed");
+    assert_eq!(copy("cut", &empty, "existing").1, "unexpected EOF\n");
+    assert_eq!(copy("xz", &tools, "existing"), (Some(0), String::new(), hello.clone()));
+    assert_eq!(std::fs::read_to_string(root.join("xz-args")).unwrap(), "-d -c -q\n");
+    assert_eq!(copy("xz", &empty, "existing").1, "exec: \"xz\": executable file not found in $PATH\n");
+    for name in ["bzip2", "zstd"] {
+        assert_eq!(copy(name, &empty, "existing").1, format!("ctrs client cannot decompress a {name} archive from the engine; it does not fall back to Docker\n"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

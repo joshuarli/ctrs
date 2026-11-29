@@ -319,8 +319,10 @@ fn from_container(cli: &mut Cli, options: &Options, container: &str, src: &str, 
 }
 
 /// go-archive's `CopyTo`: where an archive of `src` lands for `dst`, then
-/// its extraction there.
-fn copy_to(content: impl Read, src: &str, src_is_dir: bool, rebase: &str, dst: &str, mut rebases: Vec<Rebase>) -> Result<(), Failure> {
+/// its extraction there. Docker renames entries by reading the archive as
+/// tar before `Untar` decompresses it, so only an archive extracted
+/// without renaming is decompressed.
+fn copy_to(content: impl Read + Send + 'static, src: &str, src_is_dir: bool, rebase: &str, dst: &str, mut rebases: Vec<Rebase>) -> Result<(), Failure> {
     let (exists, dst_is_dir, dst) = destination_info(dst)?;
     let (dst_dir, dst_base) = split_dir_entry(&dst);
     let (_, mut src_base) = split_dir_entry(src);
@@ -337,7 +339,12 @@ fn copy_to(content: impl Read, src: &str, src_is_dir: bool, rebase: &str, dst: &
         rebases.push(Rebase::new(src_base.as_bytes(), dst_base.as_bytes()));
         dst_dir
     };
-    tar::unpack(content, Path::new(&clean(&target)), &rebases).map_err(|e| Failure::general(super::super::errno_text(&e)))
+    let failed = |e: std::io::Error| Failure::general(super::super::errno_text(&e));
+    if rebases.is_empty() {
+        let content = tar::decompress(content).map_err(failed)?;
+        return tar::unpack(content, Path::new(&clean(&target)), &rebases).map_err(failed);
+    }
+    tar::unpack(content, Path::new(&clean(&target)), &rebases).map_err(failed)
 }
 
 /// go-archive's `CopyInfoDestinationPath`: whether `path` exists, whether
