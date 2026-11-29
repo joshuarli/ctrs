@@ -369,6 +369,52 @@ fn go_arch() -> &'static str {
     }
 }
 
+/// The host platform as moby's `maximumSpec` names it in a create's
+/// platform warning: arm64 with its baseline variant, amd64 with the
+/// x86-64 level this CPU reaches, as go-archvariant reads it.
+fn host_platform_spec() -> String {
+    match go_arch() {
+        "arm64" => "linux/arm64/v8".to_owned(),
+        "amd64" => format!("linux/amd64/{}", amd64_level()),
+        arch => format!("linux/{arch}"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn amd64_level() -> &'static str {
+    macro_rules! all {
+        ($($f:tt),*) => { true $(&& std::arch::is_x86_feature_detected!($f))* };
+    }
+    if !all!("sse3", "ssse3", "cmpxchg16b", "sse4.1", "sse4.2", "popcnt") {
+        "v1"
+    } else if !all!("avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave") {
+        "v2"
+    } else if !all!("avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl") {
+        "v3"
+    } else {
+        "v4"
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn amd64_level() -> &'static str {
+    "v1"
+}
+
+/// The warning moby's create gives when it resolves an image named without
+/// a platform to one the host's platform does not run: an arm64 host runs
+/// arm64 and 32-bit arm images, an amd64 host amd64 and 386 ones.
+fn platform_mismatch_warning(image_platform: &str) -> Option<String> {
+    let mut parts = image_platform.split('/');
+    let (os, arch) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let runs = match go_arch() {
+        "arm64" => ["arm64", "arm"].contains(&arch),
+        "amd64" => ["amd64", "386"].contains(&arch),
+        host => arch == host,
+    };
+    (os != "linux" || !runs).then(|| format!("The requested image's platform ({image_platform}) does not match the detected host platform ({}) and no specific platform was requested", host_platform_spec()))
+}
+
 /// On an Intel Mac the VM is x86-64 and there is no Rosetta for Linux:
 /// amd64 images run natively, and Ctrs does not emulate Arm (no qemu), so
 /// an image with no amd64 build is refused with the reason rather than
@@ -2426,14 +2472,17 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
     let mut image = find_image(engine, image_name)?;
     // The CLI pulls the image for its platform when told there is none here.
-    if let Some(raw) = req.query("platform").filter(|p| !p.is_empty()) {
-        let p = Platform::parse(raw).ok_or_else(|| Error::BadRequest(format!("invalid platform {raw:?}: want os/arch (e.g. linux/arm64, linux/amd64)")))?;
-        if image.platform != p.to_string() {
-            image = engine
-                .store
-                .platform_image(&image, &p)?
-                .ok_or_else(|| Error::NotFound(format!("image with reference {} was found but does not provide the specified platform ({p})", familiar(image_name))))?;
+    match req.query("platform").filter(|p| !p.is_empty()) {
+        Some(raw) => {
+            let p = Platform::parse(raw).ok_or_else(|| Error::BadRequest(format!("invalid platform {raw:?}: want os/arch (e.g. linux/arm64, linux/amd64)")))?;
+            if image.platform != p.to_string() {
+                image = engine
+                    .store
+                    .platform_image(&image, &p)?
+                    .ok_or_else(|| Error::NotFound(format!("image with reference {} was found but does not provide the specified platform ({p})", familiar(image_name))))?;
+            }
         }
+        None => warnings.extend(platform_mismatch_warning(&image.platform)),
     }
     if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
         return Err(Error::BadRequest(why));
@@ -4166,6 +4215,22 @@ mod tests {
             at += len;
         }
         assert_eq!((got, at), (archive, wire.len()));
+    }
+
+    #[test]
+    fn a_create_without_a_platform_warns_of_an_image_the_host_does_not_run() {
+        let host = format!("linux/{}", go_arch());
+        assert_eq!(platform_mismatch_warning(&host), None);
+        let foreign = if go_arch() == "arm64" { "linux/amd64" } else { "linux/arm64" };
+        let warned = platform_mismatch_warning(foreign).expect("a foreign architecture warns");
+        assert_eq!(warned, format!("The requested image's platform ({foreign}) does not match the detected host platform ({}) and no specific platform was requested", host_platform_spec()));
+        if go_arch() == "arm64" {
+            assert_eq!(host_platform_spec(), "linux/arm64/v8");
+            assert_eq!(platform_mismatch_warning("linux/arm"), None, "an arm64 host runs 32-bit arm");
+        } else {
+            assert!(host_platform_spec().starts_with("linux/amd64/v"));
+            assert_eq!(platform_mismatch_warning("linux/386"), None, "an amd64 host runs 386");
+        }
     }
 
     #[test]

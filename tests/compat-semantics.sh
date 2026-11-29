@@ -897,6 +897,25 @@ if want images; then
   eq rmi-id-force-untags-every-name "Untagged: compat-rmid-b:1|Untagged: compat-rmid:1|Untagged: compat-rmid:2|Deleted: $rmid" $D rmi -f "$rmid_short"
   $D rmi -f compat-rmid:1 compat-rmid:2 compat-rmid-b:1 >/dev/null 2>&1
 
+  # A create that names no platform warns when the image it resolves is
+  # not the host's.
+  if [ "$($D version --format '{{.Server.Arch}}')" = arm64 ]; then
+    amd=public.ecr.aws/docker/library/busybox:1.37
+    $D rmi -f compat-plat:amd "$amd" >/dev/null 2>&1
+    $D pull -q --platform linux/amd64 "$amd" >/dev/null
+    $D tag "$amd" compat-plat:amd
+    created_warnings() {
+      created=$(api POST /containers/create "{\"Image\":\"$1\"}") || return 1
+      created_id=$(printf '%s' "$created" | sed -n 's/.*"Id":"\([0-9a-f]*\)".*/\1/p')
+      [ -n "$created_id" ] && api DELETE "/containers/$created_id" >/dev/null
+      printf '%s' "$created" | sed -n 's/.*"Warnings":\(.*\)}$/\1/p'
+    }
+    eq create-platform-mismatch-warns '["The requested image'"'"'s platform (linux/amd64) does not match the detected host platform (linux/arm64/v8) and no specific platform was requested"]' created_warnings compat-plat:amd
+    $D rmi -f compat-plat:amd "$amd" >/dev/null 2>&1
+  else
+    skip create-platform-mismatch-warns "the expected host platform is written for an arm64 engine"
+  fi
+
   section "image names in requests"
   # A path's escapes are decoded as Go's router decodes them, and a name
   # that is no reference is refused in distribution/reference's words
