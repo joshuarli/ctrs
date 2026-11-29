@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `b55b14e` with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (340/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `bb7fe29` (D11 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (379/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -42,7 +42,7 @@ The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
 run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
-**Rows:** 131 — verified 122, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 135 — verified 126, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 This summary is not a count of fully compatible behaviors. A verified row
 can still disclose a mismatch or partial refusal in Notes; those exceptions
@@ -123,6 +123,8 @@ not establish native-client support.
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
 | prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
 | list filters | verified | e2e `filter-*` | |
+| list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
+| `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*` | a fresh container counts its mount points in the writable layer, so bytes differ (CTRS-100) |
 | checkpoint | refused | not routed | |
 
 ## Images
@@ -138,6 +140,8 @@ not establish native-client support.
 | import of bzip2, xz and zstd archives | refused | compat-semantics `import-bzip2` (fails) | Docker decodes them; CTRS-57 |
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
+| image list `Size`, `Manifests`, `Containers` at API 1.47 | verified | compat-semantics `image-size-*` | an image no container used counts no unpacked size (layers unpack at first use, CTRS-99); the attestation manifest a pull omits shifts sizes slightly (CTRS-44) |
+| missing-image errors (`x:latest`, platform wording) | verified | compat-semantics `no-such-image-*` | |
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*` | a `reference` with a registry port matches nothing (CTRS-52) |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
 | dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are collected (e2e `rebuild-store-bounded`) |

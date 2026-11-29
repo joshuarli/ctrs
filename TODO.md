@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 99
+Next: 103
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,15 +18,6 @@ Next: 99
 - **Recommendation:** Create the link in xtask host and every install path (C5), with a clean-install check.
 - **Fix with:** root-cause
 - **Effort:** S
-
-### CTRS-71 · P2 · docker tag makes a separate image record, so RepoTags and RepoDigests miss names
-
-- **Area:** ctrs-image · store
-- **Where:** crates/ctrs-image/src/store.rs tag
-- **Problem:** After docker tag, inspect of either name shows only its own RepoTags; Docker shows every name of the image (C1 E3).
-- **Recommendation:** Aggregate names per image identity in list and inspect.
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-82 · P2 · stop -s SIG is not honored
 
@@ -153,33 +144,6 @@ Next: 99
 - **Recommendation:** Add a plugin listing to plugins.rs and render it in info and help (C4), checked against Docker CLI 29.10.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-69 · P3 · Containers created in the same second list oldest first
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs container list
-- **Problem:** Docker lists newest first using sub-second creation time; ctrs orders same-second containers oldest first (C1 four-cell E1).
-- **Recommendation:** Sort by full-precision Created, newest first.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-70 · P3 · images list Size is compressed, Manifests absent, Containers -1
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs images
-- **Problem:** Docker 29 containerd store reports unpacked Size, a Manifests array and container counts; ctrs differs (C1 E2).
-- **Recommendation:** Report unpacked size and Manifests from the image root, and count containers.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-72 · P3 · SizeRw and SizeRootFs absent for ps -s and inspect -s
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs
-- **Problem:** Docker reports both with size=1; ctrs omits them (C1 E4).
-- **Recommendation:** Compute the container layer and rootfs sizes in the guest.
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-74 · P3 · Engine API 1.47 hides 1.48-1.54 features from clients
 
@@ -316,6 +280,24 @@ Next: 99
 - **Fix with:** architect
 - **Effort:** L
 
+### CTRS-99 · P3 · Layers unpack at first use, so an unused image lists no unpacked size
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs-image store; guest layer expansion
+- **Problem:** Docker unpacks at pull, so images Size includes unpacked layers immediately; ctrs unpacks at first container use (busybox 1.9MB vs 6.14MB). Unpacking at pull changes pull latency and wakes the VM.
+- **Recommendation:** Owner decision: unpack at pull, or report the would-be unpacked size from layer metadata.
+- **Fix with:** architect
+- **Effort:** M
+
+### CTRS-100 · P3 · Container mount points live in the writable layer; no init layer
+
+- **Area:** ctrs · runtime
+- **Where:** ctrs-init rootfs setup
+- **Problem:** A fresh container diff shows C /etc and A /etc/resolv.conf and SizeRw is 8192 vs Docker 4096, because ctrs has no init layer for its mount points (with CTRS-36).
+- **Recommendation:** Create mount points in a separate init layer as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** M
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -451,15 +433,6 @@ Next: 99
 - **Fix with:** bug-report
 - **Effort:** S
 
-### CTRS-73 · P4 · /info lacks Plugins; No such image lacks :latest
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs info, image lookup errors
-- **Problem:** Docker /info has a Plugins object, and its No such image error names the normalized reference with :latest (C1 E5, E6).
-- **Recommendation:** Add Plugins and normalize the reference in the error.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-77 · P4 · ctrs client small gaps: config.json error wording, --debug/--log-level, ps size detection, --version revision
 
 - **Area:** ctrs client
@@ -529,6 +502,24 @@ Next: 99
 - **Where:** tests/client/cases.txt info
 - **Problem:** Docker prints Runtimes in Go map order, so the oracle output varies.
 - **Recommendation:** Declare Runtimes ordering unstable in the case normalization.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-101 · P4 · API request paths are not percent-decoded; bad image names return 404 not 400
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/http.rs routing
+- **Problem:** /images/alpine%3A3.23/json returns 404; an unparsable image name returns 404 No such image where Docker returns 400 invalid reference format.
+- **Recommendation:** Percent-decode path segments and validate references first.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-102 · P4 · Lanes collide on fixed test ports and share Docker Hub anonymous pull limits
+
+- **Area:** tests
+- **Where:** tests/client/run.py (18080), tests/e2e.sh (5055/5056)
+- **Problem:** Parallel lanes failed on port conflicts and Docker Hub 429s.
+- **Recommendation:** Pick free ports per run and pull fixtures from the ECR Public mirror.
 - **Fix with:** root-cause
 - **Effort:** S
 
