@@ -54,9 +54,13 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 ## Hard invariants
 
 - Local Unix socket only; no remote TCP control plane.
-- `ctrs run`/`ps`/… delegate to the external `docker` CLI with
-  `DOCKER_CONTEXT` stripped; nothing in the tree creates or edits a docker
-  context.
+- Existing `ctrs run`/`ps`/… delegate to the external `docker` CLI with
+  `DOCKER_CONTEXT` stripped until each native replacement qualifies.
+  The accepted `ctrs client` campaign implements an independent client of
+  public Docker protocols, with Docker as a test oracle and no Docker CLI
+  fallback; keep stock-client engine tests. See the roadmap for parallel
+  ownership and cutover gates. Do not silently create/edit Docker contexts
+  or change the user's selected endpoint/builder.
 - macOS: ad-hoc signed binary with the
   `com.apple.security.virtualization` entitlement. Linux: agent runs as
   root on the host kernel. No QEMU/runc/dockerd dependency.

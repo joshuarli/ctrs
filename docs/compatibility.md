@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | `8354088` for the Compose, ecosystem and e2e results; `785ca09` for `tests/compat-buildx.sh` (default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -43,6 +43,18 @@ independent oracle for Mac-boundary file behavior; OrbStack is, and was not
 run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
 **Rows:** 130 — verified 114, unqualified 8, refused 8, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
+
+This summary is not a count of fully compatible behaviors. A verified row
+can still disclose a mismatch or partial refusal in Notes; those exceptions
+remain open. D3 will split them into independently asserted cases rather
+than treating the first status as parity for the whole row. The shared
+guest-kernel reference also cannot qualify missing host/kernel features
+merely because both engines fail the same way.
+
+This table measures the engine through stock clients. The planned
+[`ctrs client` campaign](roadmap.md#campaign-native-docker-compatible-client)
+will qualify its own command/option contract separately; these results do
+not establish native-client support.
 
 ## Containers: create fields
 
@@ -133,7 +145,7 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 
 ## Build
 
-`tests/compat-buildx.sh <default|container>` checks each artifact (image contents, tags, architecture, metadata, registry manifests) on any engine; ctrs `d670da8`: default 131/133, container 117/117; reference: default 154/154, container 129/129.
+`tests/compat-buildx.sh <default|container>` checks each artifact (image contents, tags, architecture, metadata, registry manifests) on any engine. The latest ctrs run at `785ca09` passed default 168/168 and container 128/128. The earlier `d670da8` result (default 131/133, container 117/117) and earlier reference result (default 154/154, container 129/129) are historical suite revisions, not paired coverage denominators for the latest run.
 
 | Surface | Status | Evidence | Notes |
 | --- | --- | --- | --- |

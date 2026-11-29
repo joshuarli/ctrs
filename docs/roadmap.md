@@ -4,9 +4,10 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- 2026-11-28 owner direction: Docker replacement compatibility is the primary milestone, ahead of performance work; Kubernetes stays excluded. OrbStack remains the fallback until the milestone passes. Its campaign is [Docker replacement compatibility](#campaign-docker-replacement-compatibility). D1 to D8 are integrated: [docs/compatibility.md](compatibility.md) reads 114 verified, 0 wrong, 8 refused and 8 unqualified of 130 rows (from 74 verified and 25 wrong at `8354088`), with `tests/compat-semantics.sh`, `tests/compat-buildx.sh`, `tests/compose.py` and `tests/ecosystem/` as its evidence. D5 fixed CTRS-38 (host relay behind the macOS firewall) and CTRS-33 (local multi-platform index and attestations) and found CTRS-40 (the build mirror serves a local single-platform pull for every platform) and CTRS-41 (buildx cancel hangs). D6 fixed CTRS-40 (pulls keep the registry index as their root) and traced CTRS-41 to the docker CLI's plugin socket under a long macOS TMPDIR, now refused by the harness. D7 fixed CTRS-37 (UDP and hairpin at the gateway) and CTRS-43 (unqualified names run the host platform); CTRS-42 did not reproduce. D8 kept dangling images (CTRS-50) and pulled every tag (CTRS-51); CTRS-49 was already fixed. Open: CTRS-34, 35, 36, 39, 44 to 48 and 52 to 56, then the replacement trial. The guest kernel options for the crabc consumer (CTRS-17 to 19, PROC_CHILDREN and the distribution syscall set) landed; CTRS-20 is a guest scheduler defect.
-- paused 2026-11-28; native performance campaign stopped after the W12/W13 diagnosis, before Linux evidence preservation. Resume prompt: "resume the roadmap". First command with a Linux host available: L1 below.
-- Last accepted source revision `c395d39`. Integration was green at `b5ec34b` on Mac (smoke 21/21, e2e 509/0/0, watch recovery, inode bound and layer expansion); no later full integration result is recorded.
+- 2026-11-28 owner direction: Docker replacement compatibility is the primary milestone, ahead of performance work; Kubernetes stays excluded. OrbStack remains the fallback until the milestone passes. Its campaign is [Docker replacement compatibility](#campaign-docker-replacement-compatibility). D1 to D8 are integrated: [docs/compatibility.md](compatibility.md) reads 114 verified, 0 wrong, 8 refused and 8 unqualified of 130 rows (from 74 verified and 25 wrong at `8354088`), with `tests/compat-semantics.sh`, `tests/compat-buildx.sh`, `tests/compose.py` and `tests/ecosystem/` as its evidence. These are first-status row counts, not full parity: verified rows still disclose mismatches and partial refusals. D3 must give those exceptions their own cases and dispositions. D5 fixed CTRS-38 (host relay behind the macOS firewall) and CTRS-33 (local multi-platform index and attestations) and found CTRS-40 (the build mirror serves a local single-platform pull for every platform) and CTRS-41 (buildx cancel hangs). D6 fixed CTRS-40 (pulls keep the registry index as their root) and traced CTRS-41 to the docker CLI's plugin socket under a long macOS TMPDIR, now refused by the harness. D7 fixed CTRS-37 (UDP and hairpin at the gateway) and CTRS-43 (unqualified names run the host platform); CTRS-42 did not reproduce. D8 kept dangling images (CTRS-50) and pulled every tag (CTRS-51); CTRS-49 was already fixed. Open: CTRS-34, 35, 36, 39, 44 to 48 and 52 to 56, then the replacement trial. The guest kernel options for the crabc consumer (CTRS-17 to 19, PROC_CHILDREN and the distribution syscall set) landed; CTRS-20 is a guest scheduler defect.
+- 2026-11-28 owner direction: add a native Docker-compatible `ctrs client`, with Docker as the external behavior oracle until replacement is qualified. [Native Docker-compatible client](#campaign-native-docker-compatible-client) C1 and C2 start immediately, in parallel with engine compatibility; neither waits for Linux evidence preservation or the performance campaign. This is an accepted plan, not an implemented command. Existing top-level Docker routes still delegate during qualification.
+- Native performance paused 2026-11-28 after the W12/W13 diagnosis, before Linux evidence preservation. Resume prompt: "resume the roadmap". L1 is the first performance task when its Linux host is available, not a prerequisite for D or C work.
+- Historical performance baseline: last accepted source revision `c395d39`; Mac integration was green at `b5ec34b` (smoke 21/21, e2e 509/0/0, watch recovery, inode bound and layer expansion). New compatibility evidence at `785ca09` records e2e 556/0, Compose 134/0, Dev Containers 12/0 and buildx 168/168 default plus 128/128 container. Those results do not refresh the performance baseline or close its gates.
 - All macOS performance gates remain open. W1 warm, W6, W7 and W8 were remeasured at `b5ec34b`; other cells retain their recorded binary identities.
 - `.work/` was deleted on 2026-11-28 (132 GiB). Unique scratch scripts and reports are on `archive/ctrs-scratch`; conclusions are in tracked docs. Rebuild order before the first gate:
   1. `mkdir -p .work/tmp .work/native-perf/inputs && export TMPDIR="$PWD/.work/tmp"`
@@ -17,12 +18,22 @@ This is the single plan for this repository: all current and future work, and th
   6. `make test-bench`
 - Recoverable: rejected full-sync candidate `8a233fe` (Fsync to Full) — `git show archive/ctrs-scratch:patches/mac-w3v4-full-sync.patch | git apply`. Restore any archived scratch file with `git show archive/ctrs-scratch:<path> > <path>`.
 - Parked branches: `campaign/build-mirror-vsock-b5ec34b` (no strict W6/W7 win; retry with a new causal hypothesis), `diagnostic/vsock-rtt` (diagnostic only, not for main), W12 full-bind (needs a transport design), W11 `campaign/w11-bind-completed-cycles`, `campaign/w11-required-cells-20261117` and `campaign/w11-admission-20261117` (unaccepted; review, native proof, durability admission and bounded growth), `campaign/np-full-sync` (durability decision and fresh resources), refusal TTL candidates (re-establish the baseline first).
-- Next: copy and verify Linux evidence (L1), then qualify the integrated Linux runtime (L2). Do not repeat finished Linux performance investigations.
+- Next: continue D1 to D3 on the remaining engine cases and start C1 plus C2 with separate owners. Copy and verify Linux evidence (L1) when available, before qualifying the integrated Linux runtime (L2). Do not repeat finished Linux performance investigations.
 
 ## Sequence
 
+Take independent ready items in parallel. D and C work do not wait for the
+paused performance lane. C acceptance below describes work to implement;
+the new client module, contract table and harness do not exist yet.
+
 | ID | Campaign | Owned files or resources | Prerequisites | Acceptance command |
 | --- | --- | --- | --- | --- |
+| D1–D3 | Docker replacement compatibility | Existing engine lane ownership below, `docs/compatibility.md`, matching effect tests | Current runtime; owned reference and ctrs engines for execution | Existing semantics, buildx, Compose and ecosystem suites; give mixed-row exceptions separate statuses and qualify independent host/kernel behavior. |
+| C1 | Native client: first useful slice and oracle | New `crates/ctrs/src/docker_client/` core; `crates/ctrs/tests/client_offline.rs`, `tests/client/`, `docs/client-compatibility.md` | Start now; offline tests need no engine | Add and pass `cargo test -p ctrs --test client_offline`; run the core slice through the four cells below when engines are available. |
+| C2 | Native client: plugin host and first-build proof | New `docker_client/plugins.rs`, `tests/client/` plugin cases; narrow builder-provisioning changes | Start now alongside C1; agree endpoint/dispatch interfaces, then use real pinned plugins and an owned engine | Real `ctrs client build`, `buildx build`, `compose build` and `compose up --build --wait` with Docker absent, plus reentry, cancellation and image-use assertions. |
+| C3 | Native client: lifecycle, terminals and streams | `docker_client/commands/`, `docker_client/streams.rs`, client effect and PTY fixtures | C1 transport/dispatch; independent of C2 | Four-cell run/exec/attach/logs/wait/copy cases; exact process exits and stream integrity, terminal restoration, bounded memory. |
+| C4 | Native client: command and configuration coverage | Client command/render/config/auth modules and client contract cases | C1; integrate C3 streams where needed; independent of C2 | Close per-command/per-option gaps for images, networks, volumes, system, formatting and credentials against the pinned oracle. |
+| C5 | Native client: installation and migration | Install/package docs and scripts, client results; one integrator for existing aliases | C1–C4 qualified for the replacement contract; engine gaps remain visible | Fresh macOS and Linux installations, Docker absent, actual-project trial and separately recorded engine/client results; migrate only qualified aliases. |
 | L1 | Native performance | `/home/ubuntu/ctrs-evidence/`, durable destination | Linux host and off-host storage | Copy all evidence; run `sha256sum -c` for every committed `docs/evidence/linux-*.sha256` from its documented root. |
 | L2 | Native performance | Linux runtime, `crates/ctrs-init/`, `tests/` | L1; owned Linux engine and isolated Docker | `CARGO_ENCODED_RUSTFLAGS="" cargo xtask linux --arch amd64`, `make test`, `make lint`, root `cargo test -p ctrs-init --target x86_64-unknown-linux-musl`, `tests/linux-host.sh`, `tests/kernel-features.sh`, and `tests/e2e.sh` on each owned engine. |
 | L3 | Native performance | Linux layer store | L2; running ctrs | `CTRS_SOCKET=<sock> CTRS_LAYER_ROOT=/var/lib/ctrs/layers tests/layer-expansion.sh`, including zstd-refusal-cleanup. |
@@ -36,6 +47,13 @@ A stock Docker CLI, buildx and Compose perform the relevant Linux-container work
 
 Reference: Docker Engine 29 with its default containerd image store, run as the dockerd inside a ctrs devbox (`examples/devbox/`) on the same guest kernel, or OrbStack's engine for Mac-boundary behavior. Record the CLI, Compose, buildx, BuildKit, reference engine and ctrs identities with every result.
 
+The devbox reference isolates engine behavior but shares ctrs's guest kernel
+and Mac file transport. Matching failures there do not qualify a feature
+that works on ordinary Docker hosts (for example CTRS-35's missing blkio
+controllers). Add an independent native Linux Docker reference for kernel
+effects and OrbStack on the Mac for bind files, notifications, networking,
+sleep/wake and recovery. Keep unavailable cells unqualified.
+
 Source: an owner-supplied review of `4e1de56` (resource, namespace, SecurityOpt, logging and mount options accepted without effect; buildx default-driver `moby` exporter forwarded to standalone BuildKit for untagged and push builds; local multi-platform index and attestations flattened; Compose and client ecosystem coverage narrower than full parity).
 
 ### Lanes
@@ -46,7 +64,205 @@ Source: an owner-supplied review of `4e1de56` (resource, namespace, SecurityOpt,
 | D2 | buildx: default Docker driver and docker-container builder qualified separately; untagged, tagged, `--load`, `--push`, annotations, multiple outputs, OCI export; secrets, SSH, auth, named contexts, cache import/export, Bake, cancellation, builder restart; local multi-platform index, provenance and SBOM | `crates/ctrs/src/daemon/buildgrpc.rs`, `builder.rs`, `mirror.rs`, `crates/ctrs-image/`, `tests/build*` | Each case's image contents, tags, architecture, metadata and registry artifacts match the reference or fail clearly; the `moby` exporter path is reproduced and fixed. |
 | D3 | Contract and ecosystem: the field- and operation-level compatibility table, Compose matrix (`up --build --wait`, health, jobs, recreate, scale, profiles, exit propagation, file secrets/configs, `develop.watch`, external resources, interruption), Testcontainers and Dev Containers workloads, strudel's host-boundary contracts not already covered | `docs/compatibility.md`, `tests/compose*`, `tests/ecosystem/`, `README.md` compatibility wording | The table states verified, implemented-but-unqualified, unsupported and wrong-behavior for every row, each verified row pointing at a test that checks the effect. |
 
-Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. Full-bind performance losses stay recorded separately.
+D3 must split mixed rows into independently asserted cases; a passing base
+case does not qualify the exception in its Notes column. Preserve known
+losses such as blocking remote logs dropping lines, unapplied top/events
+options, image filtering/removal differences and unreclaimed rebuild blobs.
+Prioritize log loss, unbounded blob retention and host/kernel gaps before
+cosmetic output differences.
+Keep the stock Docker-client suites as a permanent engine compatibility
+gate as the native client arrives.
+
+Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. The engine trial can proceed before the native client is complete; C5 repeats the applicable workflows through `ctrs client` before claiming a replacement that needs no Docker CLI. Full-bind performance losses stay recorded separately.
+
+## Campaign: Native Docker-compatible client
+
+### Goal and boundaries
+
+Ship `ctrs client [GLOBAL OPTIONS] COMMAND ...` as a native Docker-compatible
+client, so installed ctrs workflows no longer require a separately installed
+Docker CLI. Docker remains a pinned development/test oracle. Keep upstream
+Compose and buildx as supported plugin binaries; do not rewrite Compose,
+Bake, BuildKit or Dockerfile semantics to remove the Docker executable.
+The supported installation must supply the required plugins or install them
+through a documented ctrs path, without sending the user back to Docker.
+
+The client speaks public Docker Engine and, where the command requires
+them, registry/plugin protocols. It must work against both ctrs and the
+reference engine. Do not call engine internals or the guest protocol, share
+server request construction to make tests agree, or fall back to `docker`.
+Client failures and engine failures are separate work items.
+
+Keep the engine's local Unix-socket control plane. Qualify client Unix
+endpoints on macOS and Linux first; other client transports remain explicit
+gaps, not implicit parity. Specify endpoint/config precedence before the
+first slice: the intentional default is the ctrs socket when no endpoint
+is selected; explicit host/local-context selectors and Docker environment
+variables must have documented, oracle-tested precedence and conflicts.
+Do not silently create/edit Docker contexts, change the user's selected
+builder, or redirect a command to another engine. Use isolated config and
+data roots in tests. Explicit login/logout can update credentials in the
+selected credential store without losing unrelated configuration.
+
+The new namespace is opt-in while it is incomplete. Existing `ctrs run`,
+`ps`, `build`, `compose`, etc. retain their current delegation until their
+native equivalents qualify and a small migration change switches them.
+Native commands never silently delegate unfinished options. The installed
+client contract must list every relevant pinned Docker command family and
+option, including gaps and intentional differences. Kubernetes remains
+excluded; an existing engine refusal or an unimplemented client command
+must not disappear from the replacement score by being called out of scope.
+
+### Start now; keep ownership narrow
+
+C1 lands the first usable slice, with its contract and tests in the same
+change: `ctrs client --help`, `version`, `info`, `ps`, `images` and `inspect`,
+Unix endpoint resolution, API negotiation, supported flags, output and
+error/exit behavior. Create `docs/client-compatibility.md` as a results
+table, not a second plan. Add a small four-cell runner under `tests/client/`
+and an offline fake Unix HTTP server. Exercise fragmented/chunked responses,
+malformed or truncated bodies, API errors, missing sockets, flag boundaries
+and offline help. Mark partial command/format support explicitly. Do not
+wait for a comprehensive harness before landing working commands.
+
+C2 starts alongside C1: prove real Compose/buildx interoperability and a
+first build with no Docker executable before expanding the command list.
+A stub plugin or `buildx version` alone is insufficient. Use the endpoint
+and dispatch contract from C1 without waiting for its whole command slice.
+
+Use a new `crates/ctrs/src/docker_client/` module for transport, parsing,
+rendering, configuration, streams, commands and plugin hosting. The current
+`client.rs` is a management helper that buffers responses and sets a
+120-second read timeout; it is not a general streaming Docker transport.
+Keep it and `docker.rs` stable initially. One integrator owns `main.rs`,
+`help.rs`, `cli_names.rs` and Cargo dependency changes; C2 owns plugin code,
+minimal native `system dial-stdio`/reentry behavior and narrowly assigned
+provisioning changes, without waiting for C4's system-command coverage.
+D lanes retain daemon/API,
+image-store and guest ownership. Avoid a shared-engine/client refactor.
+
+Route the client before the ctrs-only `engine_version_check()` and give it
+an explicit process-exit path: a reference Docker server's version is not
+the ctrs package version, and container/plugin exits cannot all become 1.
+Preserve command arguments and paths, including `run IMAGE --help` and
+arguments after `--`; management help must not consume container arguments.
+
+### Docker as the oracle
+
+Keep four independently reported cells for each applicable fixture:
+
+| Client | Reference Docker engine / independent OrbStack endpoint | ctrs engine |
+| --- | --- | --- |
+| Pinned stock Docker CLI | Reference behavior | Engine compatibility |
+| `ctrs client` | Client compatibility | Integrated replacement |
+
+Start with the recorded Docker CLI 29.10.0, Compose v5.5.0 and buildx
+v0.39.0 identities; also pin executable hashes, Engine/BuildKit versions,
+API negotiation/overrides, guest assets and fixtures. Version changes start
+a new result set. Record the actual endpoint and running binaries. Use
+owned resources with equivalent initial state for each mutating cell;
+never run destructive comparisons on the user's projects or shared engine
+state. Existing engine tests remain useful and must not be rewritten to
+depend only on the new client.
+
+Compare exit codes, stdout/stderr, request meaning and observable effects:
+resources, files, image contents, platforms, credentials and persisted
+state. Normalize only declared unstable values such as generated IDs and
+timestamps. Do not erase missing fields, stream loss, errors, different
+defaults or platform selection. Keep fixtures/expectations independent of
+the native implementation. Record an oracle defect explicitly rather than
+copying it or changing expected results to make the candidate pass.
+
+If the new client fails against Docker, investigate the client. If stock
+Docker fails against ctrs, investigate the engine. If only the combined
+cell fails, investigate integration/negotiation. Both clients agreeing on
+the same wrong ctrs result is not parity. The 130-row engine table is not
+the native-client score; unrun or partial cases remain unqualified.
+
+### Required behavior, delivered in useful increments
+
+| Slice | Observable contract |
+| --- | --- |
+| Parsing and output (C1, C4) | Docker command/alias grammar, flag position/repetition, `--`, defaults, filters, quiet/JSON output, truncation, help/errors and `--format`. A few template substitutions do not qualify Go-template compatibility; track expression-level gaps. |
+| Containers and streams (C3) | Create/run/start/stop/restart/kill/wait/rm, exec/attach, logs/events/stats and copy; stdout/stderr multiplexing versus TTY bytes, stdin half-close/EOF, signal forwarding, resize/detach, terminal restoration and cancellation. Preserve Docker's 125/126/127 cases and container/plugin exits. Idle streams must not inherit a fixed request deadline. |
+| Images and archives (C4) | Pull/push/tag/list/inspect/history/remove, save/load/import/export/commit and relevant manifest operations, platform/index/attestation handling and registry errors. Verify resulting content; stream large archives with bounded memory and correct file metadata. |
+| Networks, volumes and system (C4) | Create/inspect/list/connect/disconnect/remove and supported prune/df/top/update operations, including filters and refusal behavior. Preserve existing safety prompts, force flags, resource selection and error status. |
+| Config and auth (C1, C4) | `--config`, `DOCKER_CONFIG`, host/context and API-version selection, registry auth, `credsStore`/`credHelpers`, login/logout and relevant auth environment variables. Native pull/push and plugins use the same selected credentials; helpers are allowed dependencies, tokens never appear in logs. |
+| Build and Compose (C2) | Upstream plugin host contract, first-use provisioning, `build`/`image build`/`builder`/`bake` forwarding, both default and docker-container drivers, loaded runnable images, push/export, secrets/SSH/auth, caches, named contexts, multi-platform metadata, cancellation and Compose lifecycle/build/watch. |
+
+Add correctness fixtures with each useful slice, then use the existing
+effect suites where applicable. Measure client startup/command latency,
+CPU and peak memory separately; bound bulk-transfer memory. A faster
+client does not refresh engine/VM performance evidence, and a second full
+performance campaign is not a prerequisite for implementing it.
+
+### Early plugin and installation gates
+
+The first C2 integration must exercise the actual pinned plugins:
+
+1. **Discovery and invocation.** Implement Docker-compatible plugin
+   discovery, metadata validation, global-option forwarding, config/env,
+   stdin/stdout/stderr, working directory, process exits and signals.
+   Test invalid metadata and precedence/shadowing as well as successful
+   discovery. Compose must find the same buildx through its own discovery
+   and run its nested Bake path. A ctrs-private plugin directory visible
+   only to the host is insufficient.
+2. **Executable reentry.**
+   `DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND` is one executable path, not the
+   string `ctrs client`. Provide a ctrs-owned executable entrypoint (or
+   tested argv[0] entrypoint) that independently enters native client mode.
+   Prove `system dial-stdio` reentry with global flags, and reentry from
+   another terminal without relying solely on an inherited environment
+   marker. It must never reach the legacy Docker-delegation dispatcher.
+   No global `docker` alias is installed as a side effect.
+3. **First build and normal selection.** `builds.rs::builder()` currently
+   shells out to `docker buildx version/inspect/rm/create`; remove that
+   dependency from the native path. Prove a first `ctrs client build`,
+   `buildx build` and `compose up --build --wait` with fresh state, including
+   managed-builder creation where used. Preserve plain-build default
+   builder/local-load behavior and explicit builder selection; inspect
+   and run the result rather than accepting a successful solve alone.
+   Until C3's native `run` exists, the independent fixture harness can
+   inspect/run that result through the public Engine API or the separate
+   oracle process. Those checks stay outside the Docker-free candidate
+   execution environment; C3 then adds the native-run assertion.
+4. **Interruption.** Exercise plugin cancellation, parent termination,
+   pipe/terminal input and exit propagation, including long macOS `TMPDIR`
+   paths. Docker's known cancellation-socket failure is a regression case
+   to handle, not a required behavior to reproduce.
+5. **No Docker executable.** A fail-on-invocation Docker sentinel helps
+   during development. C5 additionally runs on fresh macOS/Linux installs
+   where Docker is genuinely absent, using packaged plugins and declared
+   credential helpers. Audit child executable provenance and bootstrap:
+   removing Docker from PATH alone is insufficient because current
+   discovery also searches beside ctrs. No sibling or hidden absolute
+   Docker fallback is allowed. The oracle runs separately in the test
+   harness, never inside the native candidate path.
+
+Implementation references are pinned upstream source, not assumptions
+about a generic subprocess launcher: Docker CLI
+[plugin manager](https://github.com/docker/cli/blob/v29.10.0/cli-plugins/manager/manager.go),
+[plugin reentry](https://github.com/docker/cli/blob/v29.10.0/cli-plugins/plugin/plugin.go),
+[cancellation socket](https://github.com/docker/cli/blob/v29.10.0/cli-plugins/socket/socket.go)
+and [build forwarding](https://github.com/docker/cli/blob/v29.10.0/cmd/docker/builder.go);
+Compose [Bake](https://github.com/docker/compose/blob/v5.5.0/pkg/compose/build_bake.go)
+and [shellout](https://github.com/docker/compose/blob/v5.5.0/pkg/compose/shellout.go);
+buildx [terminal reentry](https://github.com/docker/buildx/blob/v0.39.0/dap/debug_shell.go).
+
+### Replacement and cutover
+
+C5 requires the versioned client contract, real Compose/buildx workflows,
+installation without Docker, and the owner's representative projects on
+macOS and Linux. Reuse the engine replacement trial's restart, sleep/wake
+(Mac), interrupted operations, persistence, export/restore and cleanup
+cases through the native client. Report remaining engine and client gaps
+separately; refusal is truthful behavior, not delivered feature parity.
+Keep stock-client regression coverage permanently, even after native
+commands qualify. Change existing aliases only after their native cases
+pass, with help/install docs and explicit failure for any remaining gap.
+Ship useful qualified subsets early; do not advertise full replacement
+before this gate, and do not wait for an OrbStack performance win to start
+or deliver the client.
 
 ## Campaign: Native performance
 

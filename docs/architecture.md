@@ -19,6 +19,15 @@ Deleted in CTRS-06/07: `ctrs-win`, `ctrs-share-proto`, `crates/ctrs/src/ui/`, `w
 
 `ctrs daemon`, `ctrs build-with [docker|ctrs]`, `ctrs diag …`, plus Docker's commands delegated to the external `docker` CLI against the daemon socket (`DOCKER_HOST=unix://…`, `DOCKER_CONTEXT` stripped). Nothing elsewhere creates a docker context.
 
+The accepted [native client campaign](roadmap.md#campaign-native-docker-compatible-client)
+adds `ctrs client` as an independent consumer of public Docker protocols,
+qualified against Docker's CLI and reference engine. It is not implemented
+yet. Existing routes keep delegating until their native replacements pass;
+the new path must not fall back to Docker. Upstream Compose/buildx remain
+plugin binaries, with native plugin hosting and provisioning qualified on
+an installation without a Docker executable. The delegation audit below
+describes the current implementation, not a requirement to retain it.
+
 ## Host daemon, `crates/ctrs/src/daemon/`
 
 - `api.rs` — Docker Engine API 1.47 surface; request routing, ~30 resource families. ctrs-specific routes: guest IP, resources, proxy setting, system df.
@@ -59,8 +68,8 @@ Every process the engine or its CLI spawns, and what to make of it. Test-only sp
 
 | Spawner | Binary | Why | Verdict |
 | --- | --- | --- | --- |
-| `docker.rs` (`ctrs ps`/`run`/…) | external `docker` CLI on PATH | Docker's own commands, delegated: `DOCKER_HOST=unix://<socket>`, `DOCKER_CONTEXT` removed, argv untouched | intended delegation; tested with a stub CLI (argv + env) |
-| `builds.rs` (`ctrs build-with ctrs` / first `docker build`) | `docker buildx` | BuildKit builder provisioning for `docker build`: `buildx version → inspect → rm --keep-state → create`. The builder is addressed by **endpoint** (`unix://<socket>`), never a docker context; ctrs never creates one | intended delegation, user- or first-build-triggered; no context created (CTRS-10) |
+| `docker.rs` (`ctrs ps`/`run`/…) | external `docker` CLI on PATH | Docker's own commands, delegated: `DOCKER_HOST=unix://<socket>`, `DOCKER_CONTEXT` removed, argv untouched | current transitional delegation; tested with a stub CLI (argv + env); native migration is in the roadmap |
+| `builds.rs` (`ctrs build-with ctrs` / first `docker build`) | `docker buildx` | BuildKit builder provisioning for `docker build`: `buildx version → inspect → rm --keep-state → create`. The builder is addressed by **endpoint** (`unix://<socket>`), never a docker context; ctrs never creates one | current delegation; C2 must remove this dependency from native-client provisioning; no context created (CTRS-10) |
 | `service.rs` | `ps` | `ctrs engine status` RSS/uptime readout | OS helper |
 | `service.rs` | the `ctrs` binary itself | `ctrs engine start` spawns `ctrs daemon` in its own process group | self; not a delegation |
 | `guest.rs` | `/usr/bin/tar` | unpacks the packed 1 TiB `data.img.tgz` template (holes preserved as sparse) | OS helper; fails loudly if missing |
