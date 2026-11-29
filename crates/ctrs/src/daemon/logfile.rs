@@ -16,7 +16,8 @@
 //! Files rotate as Docker's drivers rotate theirs (see [`Rotation`]):
 //! `json-file` keeps one file that grows for as long as the container
 //! lives unless `max-size` is set, and `local` keeps 20 MiB × 5. Rotated
-//! files are not compressed.
+//! files are gzipped as `container.log.N.gz` when the driver compresses:
+//! `local` unless `compress=false`, `json-file` with `compress=true`.
 //!
 //! A `--rm` container started with a client attached (`docker run --rm`
 //! without `-d`) keeps its newest 1 MiB in memory instead: its client sees
@@ -50,6 +51,7 @@ use super::vmlink::Carrier;
 /// The `local` driver's defaults, which also bound a remote driver's local copy.
 const LOCAL_MAX_SIZE: u64 = 20 << 20;
 const LOCAL_MAX_FILE: u32 = 5;
+const MAX_FILES: i64 = 1000;
 /// Docker splits lines longer than this into several messages.
 const MAX_LINE: usize = 16 << 10;
 /// Anything claiming to be longer is a torn or foreign record.
@@ -297,7 +299,7 @@ impl LogConfig {
                 return Err(format!("the {key} log option is not supported by ctrs"));
             }
         }
-        for key in ["compress", "cache-disabled", "cache-compress", "fluentd-async", "fluentd-async-connect", "fluentd-sub-second-precision", "fluentd-request-ack", "syslog-tls-skip-verify"] {
+        for key in ["cache-disabled", "cache-compress", "fluentd-async", "fluentd-async-connect", "fluentd-sub-second-precision", "fluentd-request-ack", "syslog-tls-skip-verify"] {
             if let Some(v) = self.config.get(key).filter(|v| !v.is_empty())
                 && parse_bool(v).is_none()
             {
@@ -345,7 +347,6 @@ impl LogConfig {
             }
             _ => {}
         }
-        self.rotation()?;
         Ok(())
     }
 
@@ -373,39 +374,69 @@ impl LogConfig {
     }
 
     /// How the local copy's files are bounded, from the options or the
-    /// driver's defaults.
+    /// driver's defaults, or the logger's error for a bad option: Docker
+    /// reads these when the container starts.
     pub fn rotation(&self) -> Result<Rotation, String> {
         // Docker's local copy reads only the `local` driver's own option
         // names, which a remote driver's options never hold, so the
         // `cache-` bounds it accepts change nothing.
         if self.remote() {
-            return Ok(Rotation::BySize { size: LOCAL_MAX_SIZE, files: LOCAL_MAX_FILE });
+            return Ok(Rotation::BySize { size: LOCAL_MAX_SIZE, files: LOCAL_MAX_FILE, compress: true });
         }
-        let size = match self.config.get("max-size").map(String::as_str) {
-            None | Some("") => None,
-            Some(s) => {
-                let n = parse_human_size(s).ok_or_else(|| format!("invalid size: '{s}'"))?;
-                if n == 0 {
-                    return Err("max-size must be a positive number".into());
-                }
-                Some(n)
+        let opt = |k: &str| self.config.get(k).map(String::as_str);
+        if self.kind == "local" {
+            let size = match opt("max-size") {
+                Some(v) => go_units_size(v, 1000).map_err(|e| format!("invalid value for max-size: {v}: {e}"))?,
+                None => LOCAL_MAX_SIZE as i64,
+            };
+            let files = match opt("max-file") {
+                Some(v) => go_atoi(v).map_err(|e| format!("invalid value for max-file: {v}: {e}"))?,
+                None => i64::from(LOCAL_MAX_FILE),
+            };
+            let compress = match opt("compress") {
+                Some(v) => go_parse_bool(v).map_err(|e| format!("invalid boolean value for compress: {e}"))?,
+                None => true,
+            };
+            if size < 0 {
+                return Err("max-size must not be negative".into());
             }
-        };
-        let files = match self.config.get("max-file").map(String::as_str) {
-            None | Some("") => None,
-            Some(s) => {
-                let n: i64 = s.parse().map_err(|_| format!("strconv.Atoi: parsing \"{s}\": invalid syntax"))?;
-                if n < 1 {
-                    return Err("max-file cannot be less than 1".into());
-                }
-                Some(n.min(1000) as u32)
+            if files < 0 {
+                return Err("max-file must not be negative".into());
             }
+            if compress && files <= 1 {
+                return Err("compression cannot be enabled when max file count is 1".into());
+            }
+            return Ok(Rotation::BySize { size: size as u64, files: files.min(MAX_FILES) as u32, compress });
+        }
+        let size = match opt("max-size") {
+            Some(v) => match go_units_size(v, 1000)? {
+                n if n <= 0 => return Err("max-size must be a positive number".into()),
+                n => Some(n as u64),
+            },
+            None => None,
         };
-        Ok(match (self.kind.as_str(), size) {
-            ("local", size) => Rotation::BySize { size: size.unwrap_or(LOCAL_MAX_SIZE), files: files.unwrap_or(LOCAL_MAX_FILE) },
-            (_, None) => Rotation::Never,
-            (_, Some(size)) => Rotation::BySize { size, files: files.unwrap_or(1) },
+        let files = match opt("max-file") {
+            Some(v) => match go_atoi(v)? {
+                n if n < 1 => return Err("max-file cannot be less than 1".into()),
+                n => n,
+            },
+            None => 1,
+        };
+        let compress = match opt("compress") {
+            Some(v) => go_parse_bool(v)?,
+            None => false,
+        };
+        if compress && (files == 1 || size.is_none()) {
+            return Err("compress cannot be true when max-file is less than 2 or max-size is not set".into());
+        }
+        Ok(match size {
+            None => Rotation::Never,
+            Some(size) => Rotation::BySize { size, files: files.min(MAX_FILES) as u32, compress },
         })
+    }
+
+    fn shows_path(&self) -> bool {
+        self.kind == "json-file"
     }
 }
 
@@ -416,41 +447,67 @@ pub enum Rotation {
     /// container lives.
     Never,
     /// A new file before one would pass `size` bytes, keeping the newest
-    /// `files`; with one file, it starts over.
-    BySize { size: u64, files: u32 },
+    /// `files`; with one file, it starts over. With `compress`, each file
+    /// that rotates out is gzipped.
+    BySize { size: u64, files: u32, compress: bool },
 }
 
 /// `10m`, `1.5g`, `500k`, `2048`, `20MB`: binary units, as Docker's
 /// `units.RAMInBytes` reads them.
 pub fn parse_size(s: &str) -> Option<u64> {
-    parse_units(s, 1 << 10)
+    go_units_size(s, 1 << 10).ok().map(|n| n as u64)
 }
 
-/// The same in decimal units, as Docker's `units.FromHumanSize` reads a
-/// log's `max-size`: `10m` is 10,000,000 bytes.
-fn parse_human_size(s: &str) -> Option<u64> {
-    parse_units(s, 1000)
-}
-
-fn parse_units(s: &str, base: u64) -> Option<u64> {
-    let s = s.trim();
-    let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
-    let (num, unit) = s.split_at(end);
-    let n: f64 = num.parse().ok()?;
-    let unit = unit.trim_start().to_ascii_lowercase();
-    let unit = unit.strip_suffix('b').unwrap_or(&unit);
-    let unit = unit.strip_suffix('i').unwrap_or(unit);
-    let power = match unit {
-        "" => 0,
-        "k" => 1,
-        "m" => 2,
-        "g" => 3,
-        "t" => 4,
-        "p" => 5,
-        _ => return None,
+/// go-units' `parseSize`, with its errors: `base` is 1000 for
+/// `FromHumanSize` and 1024 for `RAMInBytes`.
+fn go_units_size(s: &str, base: u64) -> Result<i64, String> {
+    let Some(sep) = s.rfind(|c: char| c.is_ascii_digit() || c == '.' || c == ' ') else {
+        return Err(format!("invalid size: '{s}'"));
     };
-    let mult = base.pow(power);
-    Some((n * mult as f64) as u64)
+    let (num, sfx) = if s.as_bytes()[sep] == b' ' { (&s[..sep], &s[sep + 1..]) } else { (&s[..=sep], &s[sep + 1..]) };
+    let mut size: f64 = num.parse().map_err(|_| format!("strconv.ParseFloat: parsing {num:?}: invalid syntax"))?;
+    if size < 0.0 {
+        return Err(format!("invalid size: '{s}'"));
+    }
+    if sfx.is_empty() {
+        return Ok(size as i64);
+    }
+    let bad = |sfx: &str| format!("invalid suffix: '{sfx}'");
+    if sfx.len() > 3 {
+        return Err(bad(sfx));
+    }
+    let sfx = sfx.to_ascii_lowercase();
+    if sfx.starts_with('b') {
+        return if sfx.len() > 1 { Err(bad(&sfx)) } else { Ok(size as i64) };
+    }
+    let power = match sfx.as_bytes()[0] {
+        b'k' => 1,
+        b'm' => 2,
+        b'g' => 3,
+        b't' => 4,
+        b'p' => 5,
+        _ => return Err(bad(&sfx)),
+    };
+    size *= base.pow(power) as f64;
+    match sfx.len() {
+        2 if !sfx.ends_with('b') => Err(bad(&sfx)),
+        3 if !sfx.ends_with("ib") => Err(bad(&sfx)),
+        _ => Ok(size as i64),
+    }
+}
+
+fn go_atoi(s: &str) -> Result<i64, String> {
+    s.parse::<i64>().map_err(|e| {
+        let why = match e.kind() {
+            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!("strconv.Atoi: parsing {s:?}: {why}")
+    })
+}
+
+fn go_parse_bool(s: &str) -> Result<bool, String> {
+    parse_bool(s).ok_or_else(|| format!("strconv.ParseBool: parsing {s:?}: invalid syntax"))
 }
 
 /// Where a container's logs are kept.
@@ -491,6 +548,9 @@ pub struct Log {
     rotation: Rotation,
     /// `--log-driver none`: nothing is kept.
     off: bool,
+    shows_path: bool,
+    logger_started: bool,
+    compressing: Option<std::thread::JoinHandle<()>>,
     /// Removed with its container: nothing more is written.
     gone: bool,
     file: Option<File>,
@@ -513,9 +573,12 @@ pub struct Log {
 impl Log {
     pub fn new(dir: PathBuf, config: &LogConfig) -> Log {
         Log {
+            logger_started: dir.join(FILE).exists(),
             dir,
             rotation: config.rotation().unwrap_or(Rotation::Never),
             off: !config.readable(),
+            shows_path: config.shows_path(),
+            compressing: None,
             gone: false,
             file: None,
             size: 0,
@@ -533,6 +596,11 @@ impl Log {
     pub fn connect(&mut self, config: &LogConfig, ctx: &LogContext) -> Result<(), String> {
         self.close_remote();
         self.wait_for_drain();
+        self.logger_started = true;
+        self.rotation = config.rotation()?;
+        if !self.off && self.file.is_none() {
+            self.open().map_err(|e| e.to_string())?;
+        }
         if config.remote() {
             self.remote = Some(Arc::new(remote::Sink::open(config, ctx)?));
         }
@@ -554,9 +622,10 @@ impl Log {
         }
     }
 
-    /// The file inspect calls `LogPath`; empty with `none`.
+    /// The file inspect calls `LogPath`: json-file's, once its logger has
+    /// started; Docker shows no other driver's files.
     pub fn path(&self) -> String {
-        if self.off { String::new() } else { self.dir.join(FILE).display().to_string() }
+        if self.shows_path && self.logger_started { self.dir.join(FILE).display().to_string() } else { String::new() }
     }
 
     /// The records `data` completes on `stream`: each whole line with its
@@ -602,11 +671,11 @@ impl Log {
                 continue;
             }
             let len = 17 + line.len() as u64;
-            if let Rotation::BySize { size, files } = self.rotation
+            if let Rotation::BySize { size, files, compress } = self.rotation
                 && self.size > 0
                 && self.size + len > size
             {
-                self.rotate(files);
+                self.rotate(files, compress);
                 if self.file.is_none() && self.open().is_err() {
                     continue;
                 }
@@ -660,6 +729,7 @@ impl Log {
     /// Deletes the files: the container is gone.
     pub fn remove(&mut self) {
         self.gone = true;
+        self.wait_for_compression();
         self.partial = [Vec::new(), Vec::new()];
         self.close_remote();
         self.wait_for_drain();
@@ -683,22 +753,43 @@ impl Log {
         }
         let mut files = Vec::new();
         if self.off || self.gone {
-            return Snapshot { files };
+            return Snapshot { files, dir: self.dir.clone() };
         }
-        let rotated = (1..).take_while(|&i| self.file_path(i).exists()).count() as u32;
+        let rotated = (1..).take_while(|&i| self.file_path(i).exists() || self.gzipped_path(i).exists()).count() as u32;
         for i in (0..=rotated).rev() {
-            let p = self.file_path(i);
-            if let Ok(f) = File::open(&p)
-                && let Ok(m) = f.metadata() {
-                    let len = if i == 0 && self.file.is_some() { self.size.min(m.len()) } else { m.len() };
-                    files.push((f, len));
+            let plain = File::open(self.file_path(i)).and_then(|f| Ok((f.metadata()?.len(), f)));
+            match plain {
+                Ok((len, f)) => {
+                    let len = if i == 0 && self.file.is_some() { self.size.min(len) } else { len };
+                    files.push(Kept::Plain(f, len));
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && i > 0 => {
+                    if let Ok(f) = File::open(self.gzipped_path(i)) {
+                        files.push(Kept::Gzipped(f));
+                    }
+                }
+                Err(_) => {}
+            }
         }
-        Snapshot { files }
+        Snapshot { files, dir: self.dir.clone() }
     }
 
     fn file_path(&self, i: u32) -> PathBuf {
         if i == 0 { self.dir.join(FILE) } else { self.dir.join(format!("{FILE}.{i}")) }
+    }
+
+    fn gzipped_path(&self, i: u32) -> PathBuf {
+        self.dir.join(format!("{FILE}.{i}.gz"))
+    }
+
+    fn rotated_path(&self, i: u32, compress: bool) -> PathBuf {
+        if compress { self.gzipped_path(i) } else { self.file_path(i) }
+    }
+
+    fn wait_for_compression(&mut self) {
+        if let Some(job) = self.compressing.take() {
+            let _ = job.join();
+        }
     }
 
     fn open(&mut self) -> io::Result<()> {
@@ -727,19 +818,34 @@ impl Log {
         }
     }
 
-    /// `container.log` → `.1` → `.2` …, dropping the oldest; with one file, it starts over.
-    fn rotate(&mut self, files: u32) {
+    /// `container.log` → `.1` → `.2` …, dropping the oldest; with one file,
+    /// it starts over. With `compress` the files that rotated out are
+    /// `.N.gz`, and `.1` is gzipped on a thread of its own, as Docker's
+    /// logger does it, before the next rotation.
+    fn rotate(&mut self, files: u32, compress: bool) {
         self.flush();
         self.file = None;
         self.size = 0;
+        self.wait_for_compression();
         if files <= 1 {
             let _ = fs::remove_file(self.file_path(0));
             return;
         }
-        let _ = fs::remove_file(self.file_path(files - 1));
-        for i in (0..files - 1).rev() {
-            let _ = fs::rename(self.file_path(i), self.file_path(i + 1));
+        let _ = fs::remove_file(self.rotated_path(files - 1, compress));
+        for i in (1..files - 1).rev() {
+            let _ = fs::rename(self.rotated_path(i, compress), self.rotated_path(i + 1, compress));
         }
+        let rotated = self.file_path(1);
+        if fs::rename(self.file_path(0), &rotated).is_err() || !compress {
+            return;
+        }
+        let gzipped = self.gzipped_path(1);
+        self.compressing = Some(std::thread::spawn(move || {
+            if let Err(e) = gzip_file(&rotated, &gzipped) {
+                crate::diag::warn!("compressing a rotated container log failed", file = rotated.display(), error = e);
+                let _ = fs::remove_file(&gzipped);
+            }
+        }));
     }
 }
 
@@ -786,29 +892,76 @@ fn valid_end(f: &File, len: u64) -> u64 {
     r.pos
 }
 
+fn gzip_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut src = File::open(from)?;
+    let mut gz = flate2::write::GzEncoder::new(File::create(to)?, flate2::Compression::default());
+    io::copy(&mut src, &mut gz)?;
+    gz.finish()?.sync_all()?;
+    fs::remove_file(from)
+}
+
+enum Kept {
+    Plain(File, u64),
+    Gzipped(File),
+}
+
+impl Kept {
+    fn readable(&mut self, dir: &Path) -> Option<(&File, u64)> {
+        if let Kept::Gzipped(f) = self {
+            let unpacked = gunzip_unlinked(f, dir).inspect_err(|e| crate::diag::warn!("reading a gzipped container log failed", dir = dir.display(), error = e)).ok()?;
+            *self = unpacked;
+        }
+        match self {
+            Kept::Plain(f, len) => Some((f, *len)),
+            Kept::Gzipped(_) => None,
+        }
+    }
+
+    fn into_readable(mut self, dir: &Path) -> Option<(File, u64)> {
+        self.readable(dir)?;
+        match self {
+            Kept::Plain(f, len) => Some((f, len)),
+            Kept::Gzipped(_) => None,
+        }
+    }
+}
+
+fn gunzip_unlinked(gz: &File, dir: &Path) -> io::Result<Kept> {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!(".reading-{}-{n}", std::process::id()));
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    fs::remove_file(&path)?;
+    let len = io::copy(&mut flate2::read::GzDecoder::new(gz), &mut out)?;
+    io::Seek::rewind(&mut out)?;
+    Ok(Kept::Plain(out, len))
+}
+
 /// A container's files as they were when `docker logs` asked, oldest first,
-/// each with how much of it to read.
+/// each with how much of it to read; a gzipped one is unpacked when read.
 pub struct Snapshot {
-    files: Vec<(File, u64)>,
+    files: Vec<Kept>,
+    dir: PathBuf,
 }
 
 impl Snapshot {
     /// The records from the `n`th last on, or all of them if `n` is `None`.
     /// The start is found walking back from the end, reading only the
     /// records' length fields, so a short tail of a big log is cheap.
-    pub fn tail(self, n: Option<usize>) -> Reader {
+    pub fn tail(mut self, n: Option<usize>) -> Reader {
         let mut start = (0, 0);
         if let Some(n) = n {
             start = (self.files.len(), 0);
             let mut left = n;
-            'files: for (i, (f, len)) in self.files.iter().enumerate().rev() {
+            'files: for i in (0..self.files.len()).rev() {
                 if left == 0 {
                     break;
                 }
-                let starts = match back_starts(f, *len, left) {
+                let Some((f, len)) = self.files[i].readable(&self.dir) else { continue };
+                let starts = match back_starts(f, len, left) {
                     Some(s) => s,
                     // Not walkable backwards: read it forwards.
-                    None => forward_starts(f, *len),
+                    None => forward_starts(f, len),
                 };
                 if starts.len() >= left {
                     start = (i, starts[starts.len() - left]);
@@ -819,7 +972,9 @@ impl Snapshot {
             }
         }
         let (i, off) = start;
-        Reader { files: self.files.into_iter().skip(i).enumerate().map(|(j, (f, l))| (f, l, if j == 0 { off } else { 0 })).collect(), cur: None, pos: 0 }
+        let dir = self.dir;
+        let files = self.files.into_iter().skip(i).filter_map(|k| k.into_readable(&dir)).enumerate().map(|(j, (f, l))| (f, l, if j == 0 { off } else { 0 })).collect();
+        Reader { files, cur: None, pos: 0 }
     }
 }
 
@@ -988,8 +1143,15 @@ mod tests {
         assert_eq!(parse_size("2048"), Some(2048));
         assert_eq!(parse_size("1g"), Some(1 << 30));
         assert_eq!(parse_size("10x"), None);
-        assert_eq!(parse_human_size("10m"), Some(10_000_000));
-        assert_eq!(parse_human_size("1.5k"), Some(1500));
+        assert_eq!(go_units_size("10m", 1000), Ok(10_000_000));
+        assert_eq!(go_units_size("1.5k", 1000), Ok(1500));
+        assert_eq!(go_units_size("10 MB", 1000), Ok(10_000_000));
+        assert_eq!(go_units_size("2KiB", 1000), Ok(2000));
+        assert_eq!(go_units_size("bogus", 1000), Err("invalid size: 'bogus'".into()));
+        assert_eq!(go_units_size("-1", 1000), Err("invalid size: '-1'".into()));
+        assert_eq!(go_units_size("1x", 1000), Err("invalid suffix: 'x'".into()));
+        assert_eq!(go_units_size("1kbb", 1000), Err("invalid suffix: 'kbb'".into()));
+        assert_eq!(go_units_size("", 1000), Err("invalid size: ''".into()));
         assert!(config("1m", "0").rotation().is_err());
         assert!(config("big", "2").rotation().is_err());
         assert_eq!(LogConfig::from_host(&serde_json::Value::Null).unwrap(), LogConfig::default());
@@ -1001,13 +1163,85 @@ mod tests {
         let rotation = |kind: &str, opts: serde_json::Value| host(kind, opts).and_then(|c| c.rotation());
         assert_eq!(rotation("json-file", serde_json::json!({})), Ok(Rotation::Never));
         assert_eq!(rotation("json-file", serde_json::json!({"max-file": "3"})), Ok(Rotation::Never), "max-file alone changes nothing");
-        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "10m"})), Ok(Rotation::BySize { size: 10_000_000, files: 1 }));
-        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "1k", "max-file": "3"})), Ok(Rotation::BySize { size: 1000, files: 3 }));
-        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "-1"})), Err("invalid size: '-1'".into()));
-        assert_eq!(rotation("local", serde_json::json!({})), Ok(Rotation::BySize { size: 20 << 20, files: 5 }));
-        assert_eq!(rotation("local", serde_json::json!({"max-size": "1m"})), Ok(Rotation::BySize { size: 1_000_000, files: 5 }));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "10m"})), Ok(Rotation::BySize { size: 10_000_000, files: 1, compress: false }));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "1k", "max-file": "3"})), Ok(Rotation::BySize { size: 1000, files: 3, compress: false }));
+        assert_eq!(rotation("json-file", serde_json::json!({"max-size": "1k", "max-file": "2", "compress": "true"})), Ok(Rotation::BySize { size: 1000, files: 2, compress: true }));
+        assert_eq!(rotation("local", serde_json::json!({})), Ok(Rotation::BySize { size: 20 << 20, files: 5, compress: true }));
+        assert_eq!(rotation("local", serde_json::json!({"max-size": "1m"})), Ok(Rotation::BySize { size: 1_000_000, files: 5, compress: true }));
+        assert_eq!(rotation("local", serde_json::json!({"max-size": "0"})), Ok(Rotation::BySize { size: 0, files: 5, compress: true }));
+        assert_eq!(rotation("local", serde_json::json!({"max-file": "0", "compress": "false"})), Ok(Rotation::BySize { size: 20 << 20, files: 0, compress: false }));
         let cache = serde_json::json!({"syslog-address": "udp://x:514", "cache-max-size": "10k", "cache-max-file": "2"});
-        assert_eq!(rotation("syslog", cache), Ok(Rotation::BySize { size: 20 << 20, files: 5 }), "Docker's local copy ignores its cache- bounds");
+        assert_eq!(rotation("syslog", cache), Ok(Rotation::BySize { size: 20 << 20, files: 5, compress: true }), "Docker's local copy ignores its cache- bounds");
+    }
+
+    #[test]
+    fn option_values_are_the_loggers_to_refuse_when_it_starts() {
+        let refused = [
+            ("json-file", serde_json::json!({"compress": "true"}), "compress cannot be true when max-file is less than 2 or max-size is not set"),
+            ("json-file", serde_json::json!({"max-size": "1k", "compress": "true"}), "compress cannot be true when max-file is less than 2 or max-size is not set"),
+            ("json-file", serde_json::json!({"max-size": "0"}), "max-size must be a positive number"),
+            ("json-file", serde_json::json!({"max-size": "bogus"}), "invalid size: 'bogus'"),
+            ("json-file", serde_json::json!({"max-size": "-1"}), "invalid size: '-1'"),
+            ("json-file", serde_json::json!({"max-file": "0"}), "max-file cannot be less than 1"),
+            ("json-file", serde_json::json!({"max-file": "x"}), "strconv.Atoi: parsing \"x\": invalid syntax"),
+            ("json-file", serde_json::json!({"max-file": "99999999999999999999"}), "strconv.Atoi: parsing \"99999999999999999999\": value out of range"),
+            ("json-file", serde_json::json!({"compress": "x"}), "strconv.ParseBool: parsing \"x\": invalid syntax"),
+            ("local", serde_json::json!({"max-file": "1"}), "compression cannot be enabled when max file count is 1"),
+            ("local", serde_json::json!({"max-file": "0"}), "compression cannot be enabled when max file count is 1"),
+            ("local", serde_json::json!({"max-file": "-1", "compress": "false"}), "max-file must not be negative"),
+            ("local", serde_json::json!({"max-size": "-1"}), "invalid value for max-size: -1: invalid size: '-1'"),
+            ("local", serde_json::json!({"max-size": "bogus"}), "invalid value for max-size: bogus: invalid size: 'bogus'"),
+            ("local", serde_json::json!({"max-file": "x"}), "invalid value for max-file: x: strconv.Atoi: parsing \"x\": invalid syntax"),
+            ("local", serde_json::json!({"compress": "x"}), "invalid boolean value for compress: strconv.ParseBool: parsing \"x\": invalid syntax"),
+        ];
+        for (kind, opts, why) in refused {
+            let config = host(kind, opts.clone()).unwrap_or_else(|e| panic!("{kind} {opts} refused at create: {e}"));
+            assert_eq!(config.rotation(), Err(why.to_owned()), "{kind} {opts}");
+            let mut log = Log::new(tmp("refused-at-start"), &config);
+            assert_eq!(log.connect(&config, &ctx()), Err(why.to_owned()), "{kind} {opts}");
+        }
+    }
+
+    #[test]
+    fn log_path_is_json_files_once_its_logger_has_started() {
+        let started = |kind: &str| {
+            let config = host(kind, serde_json::json!({})).unwrap();
+            let mut log = Log::new(tmp(&format!("log-path-{kind}")), &config);
+            let before = log.path();
+            log.connect(&config, &ctx()).unwrap();
+            (before, log.path())
+        };
+        let (before, after) = started("json-file");
+        assert_eq!(before, "");
+        assert!(after.ends_with("/container.log") && Path::new(&after).exists(), "{after}");
+        assert_eq!(started("local"), (String::new(), String::new()));
+        assert_eq!(started("none"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn rotated_files_are_gzipped_and_still_read() {
+        let d = tmp("gzipped");
+        let config = host("json-file", serde_json::json!({"max-size": "1k", "max-file": "3", "compress": "true"})).unwrap();
+        let mut log = Log::new(d.clone(), &config);
+        log.connect(&config, &ctx()).unwrap();
+        for i in 0..400u64 {
+            append(&mut log, Stream::Stdout, i, format!("line-{i}\n").as_bytes());
+        }
+        log.flush();
+        log.wait_for_compression();
+        let mut names: Vec<String> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["container.log", "container.log.1.gz", "container.log.2.gz"]);
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(File::open(d.join("container.log.1.gz")).unwrap()).read_to_end(&mut unpacked).unwrap();
+        assert!(unpacked.windows(5).any(|w| w == b"line-"), "the gzipped file holds records");
+        let kept: Vec<u64> = log.snapshot(None).tail(None).map(|r| String::from_utf8(r.data).unwrap().trim_start_matches("line-").trim_end().parse().unwrap()).collect();
+        assert_eq!(kept.last(), Some(&399));
+        assert!(kept.windows(2).all(|w| w[1] == w[0] + 1), "{kept:?}");
+        assert!(kept.len() > 1000 / 26, "more than the current file's records, so the gzipped ones were read");
+        let tail: Vec<Vec<u8>> = log.snapshot(None).tail(Some(kept.len() - 1)).map(|r| r.data).collect();
+        assert_eq!(tail.len(), kept.len() - 1);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "reading leaves no unpacked copy behind");
     }
 
     #[test]

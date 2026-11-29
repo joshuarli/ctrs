@@ -488,6 +488,58 @@ if want logging; then
   $D run --name cs-cache --log-driver syslog --log-opt syslog-address=udp://127.0.0.1:9 --log-opt cache-max-size=10k --log-opt cache-max-file=2 "$I" seq 1 100000 >/dev/null 2>&1
   eq log-cache-bounds-change-nothing "100000 1" sh -c "$D logs cs-cache 2>&1 | awk 'NR == 1 { first = \$0 } END { print NR, first }'"
   fails log-max-size-negative "invalid size: '-1'" $D run --rm --log-opt max-size=-1 "$I" true
+  # json-file and local check only their option names at create. The
+  # logger reads the values when it starts, so a bad one fails the start
+  # in the logger's words and leaves the container created; local
+  # compresses its rotated files unless compress=false.
+  logger_failed='500 {"message":"failed to create task for container: failed to initialize logging driver: '
+  log_opts_start() {
+    $D rm -f cs-logopt >/dev/null 2>&1
+    $D create --name cs-logopt "$@" "$I" true >/dev/null || return 1
+    log_opts_said=$(start_said cs-logopt)
+    case $log_opts_said in
+      204*) echo started ;;
+      *) printf '%s|%s\n' "$log_opts_said" "$($D inspect -f '{{.State.Status}} {{.State.ExitCode}}' cs-logopt)" ;;
+    esac
+  }
+  named cs-logopt
+  eq log-json-compress-without-max-size "${logger_failed}compress cannot be true when max-file is less than 2 or max-size is not set\"}|created 128" log_opts_start --log-opt compress=true
+  eq log-json-compress-one-file "${logger_failed}compress cannot be true when max-file is less than 2 or max-size is not set\"}|created 128" log_opts_start --log-opt max-size=1k --log-opt compress=true
+  eq log-json-max-size-zero "${logger_failed}max-size must be a positive number\"}|created 128" log_opts_start --log-opt max-size=0
+  eq log-json-max-size-bogus "${logger_failed}invalid size: 'bogus'\"}|created 128" log_opts_start --log-opt max-size=bogus
+  eq log-json-max-file-zero "${logger_failed}max-file cannot be less than 1\"}|created 128" log_opts_start --log-opt max-file=0
+  eq log-json-max-file-not-a-number "${logger_failed}strconv.Atoi: parsing \\\"x\\\": invalid syntax\"}|created 128" log_opts_start --log-opt max-file=x
+  eq log-json-compress-not-a-bool "${logger_failed}strconv.ParseBool: parsing \\\"x\\\": invalid syntax\"}|created 128" log_opts_start --log-opt compress=x
+  eq log-local-compressed-one-file "${logger_failed}compression cannot be enabled when max file count is 1\"}|created 128" log_opts_start --log-driver local --log-opt max-file=1
+  eq log-local-uncompressed-no-files "started" log_opts_start --log-driver local --log-opt max-file=0 --log-opt compress=false
+  eq log-local-max-size-zero "started" log_opts_start --log-driver local --log-opt max-size=0
+  eq log-local-max-file-negative "${logger_failed}max-file must not be negative\"}|created 128" log_opts_start --log-driver local --log-opt max-file=-1 --log-opt compress=false
+  eq log-local-max-size-negative "${logger_failed}invalid value for max-size: -1: invalid size: '-1'\"}|created 128" log_opts_start --log-driver local --log-opt max-size=-1
+  eq log-local-max-file-not-a-number "${logger_failed}invalid value for max-file: x: strconv.Atoi: parsing \\\"x\\\": invalid syntax\"}|created 128" log_opts_start --log-driver local --log-opt max-file=x
+  eq log-local-compress-not-a-bool "${logger_failed}invalid boolean value for compress: strconv.ParseBool: parsing \\\"x\\\": invalid syntax\"}|created 128" log_opts_start --log-driver local --log-opt compress=x
+  # LogPath is json-file's file once its logger has started, and empty for
+  # local, whose files are not an API.
+  named cs-logpath
+  $D create --name cs-logpath "$I" true >/dev/null
+  eq log-path-before-start "[]" $D inspect -f '[{{.LogPath}}]' cs-logpath
+  named cs-logpath-local
+  $D run --name cs-logpath-local --log-driver local "$I" true >/dev/null
+  eq log-path-local-hidden "[]" $D inspect -f '[{{.LogPath}}]' cs-logpath-local
+  # With compress=true a rotated file is gzipped beside the log, as
+  # LOGPATH.1.gz, LOGPATH.2.gz, and docker logs still reads it.
+  named cs-log-gz
+  $D run --name cs-log-gz --log-opt max-size=1k --log-opt max-file=3 --log-opt compress=true "$I" sh -c 'for i in $(seq 1 400); do echo line-$i; done' >/dev/null
+  log_gz=$($D inspect -f '{{.LogPath}}' cs-log-gz)
+  for _ in $(seq 50); do
+    [ -e "$log_gz.1" ] || break
+    sleep 0.1
+  done
+  rotated_gzipped() {
+    for f in "$log_gz.1" "$log_gz.1.gz" "$log_gz.2" "$log_gz.2.gz"; do [ -e "$f" ] && printf '%s ' "${f#"$log_gz"}"; done
+    gzip -dc <"$log_gz.1.gz" 2>/dev/null | grep -q line- && printf 'readable '
+    $D logs cs-log-gz | awk -F- 'NR > 1 && $2 != prev + 1 { gap = 1 } { prev = $2 } END { print (gap ? "gap" : "consecutive") " to line-" prev }'
+  }
+  eq log-rotated-files-gzipped ".1.gz .2.gz readable consecutive to line-400" rotated_gzipped
   # An attached `run --rm` logs as any other container does, so `docker
   # logs` of it while it runs returns all 2,688,895 bytes of the seq.
   $D run --rm --name cs-rm-attached "$I" sh -c 'seq 1 400000; exec sleep 30' >/dev/null &
