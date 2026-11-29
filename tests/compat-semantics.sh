@@ -837,8 +837,8 @@ if want stop; then
   eq stop-signal-invalid-when-stopped "cs-stop-bad" $D stop -s SIGBOGUS cs-stop-bad
   fails stop-signal-create-invalid "Error response from daemon: invalid signal: BOGUS" $D create --stop-signal BOGUS "$I" true
   fails kill-signal-invalid "invalid signal: BOGUS" $D kill -s BOGUS cs-stop-flag
-  $D rmi compat-stopsig:1 >/dev/null 2>&1
   cleanup
+  $D rmi compat-stopsig:1 >/dev/null 2>&1
 fi
 
 if want programs; then
