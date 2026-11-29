@@ -91,15 +91,6 @@ Next: 202
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-181 · P3 · Test pulls through a local Docker Hub mirror; run.py fixed port
-
-- **Area:** tests
-- **Where:** tests harnesses, tests/client/run.py
-- **Problem:** Lanes share Docker Hub and public.ecr.aws anonymous limits; run.py still uses a fixed port (rest of CTRS-102, D21). D24: this IP had 0 of 100 anonymous Docker Hub pulls per hour left, and ctrs has no mirror for engine pulls; suites keep needing reruns.
-- **Recommendation:** Route harness pulls through a local pull-through mirror and pick run.py ports dynamically.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-182 · P3 · Merge the client cp decoder into the engine decoder
 
 - **Area:** client · archive
@@ -248,7 +239,7 @@ Next: 202
 
 - **Area:** tests · engine
 - **Where:** crates/ctrs/src/daemon/ports.rs tests
-- **Problem:** Failed once in C13 runs.
+- **Problem:** Failed once in C13 runs. D26b ran it 200 consecutive times under concurrent CPU load without a failure; no cause found yet.
 - **Recommendation:** Root-cause the race before deciding on a fix.
 - **Fix with:** root-cause
 - **Effort:** S
@@ -287,14 +278,5 @@ Next: 202
 - **Problem:** When the engine refuses a streamed upload early (load --platform on ctrs) ctrs client prints broken pipe instead of the engine error (D23).
 - **Recommendation:** Read the response on write failure and report it, as the Docker CLI does.
 - **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-200 · P4 · compat-semantics said helper uses a fixed temp file; a daemon unit test is flaky
-
-- **Area:** tests
-- **Where:** tests/compat-semantics.sh said; crates/ctrs daemon tests
-- **Problem:** said writes $TMPDIR/cs-said, so concurrent runs sharing TMPDIR collide; one unnamed daemon unit test failed once in six runs under load (D23).
-- **Recommendation:** Use mktemp in said; identify and root-cause the flaky test.
-- **Fix with:** root-cause
 - **Effort:** S
 
