@@ -74,6 +74,12 @@ pub fn run_ls(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
 /// Parses repeated `--filter name=value` options into Docker's filter
 /// map, sorted as `json.Marshal` writes it.
 pub fn filters(cli: &Cli, spec: &CommandSpec, values: &[&str]) -> Result<Vec<(String, Vec<String>)>, Failure> {
+    filters_named(cli, spec, "-f, --filter", values)
+}
+
+/// [`filters`] for a filter flag named `display` in errors (`--filter`
+/// where the command gives it no shorthand).
+pub fn filters_named(cli: &Cli, spec: &CommandSpec, display: &str, values: &[&str]) -> Result<Vec<(String, Vec<String>)>, Failure> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for value in values {
         if value.is_empty() {
@@ -82,7 +88,7 @@ pub fn filters(cli: &Cli, spec: &CommandSpec, values: &[&str]) -> Result<Vec<(St
         let Some((name, val)) = value.split_once('=') else {
             let usage = format!("{} {}", cli.program, spec.usage);
             let path = format!("{} {}", cli.program, spec.path);
-            return Err(Failure::usage(&format!("invalid argument \"{value}\" for \"-f, --filter\" flag: bad format of filter (expected name=value)"), &usage, &path));
+            return Err(Failure::usage(&format!("invalid argument \"{value}\" for \"{display}\" flag: bad format of filter (expected name=value)"), &usage, &path));
         };
         let (name, val) = (name.trim().to_lowercase(), val.trim().to_owned());
         match out.iter_mut().find(|(n, _)| *n == name) {

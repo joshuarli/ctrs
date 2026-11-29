@@ -425,7 +425,7 @@ pub fn volume_context(v: &Value) -> Value {
 
 pub fn prune(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &PRUNE, args)? else { return Ok(()) };
-    let filters = ps::filters(cli, &PRUNE, &parsed.all("filter"))?;
+    let filters = ps::filters_named(cli, &PRUNE, "--filter", &parsed.all("filter"))?;
     opts::require_command_version(cli, "volume prune", "1.25")?;
     opts::require_version(cli, parsed.is_set("all"), "all", "1.42")?;
     let mut filters = prune::with_config(cli, filters);

@@ -209,7 +209,7 @@ pub fn rfc3339_local(secs: i64) -> String {
 
 pub fn image_prune(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &IMAGE_PRUNE, args)? else { return Ok(()) };
-    let filters = ps::filters(cli, &IMAGE_PRUNE, &parsed.all("filter"))?;
+    let filters = ps::filters_named(cli, &IMAGE_PRUNE, "--filter", &parsed.all("filter"))?;
     opts::require_command_version(cli, "image prune", "1.25")?;
     let all = parsed.bool("all");
     let mut filters = prune::with_config(cli, filters);

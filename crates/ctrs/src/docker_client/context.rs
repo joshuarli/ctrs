@@ -298,7 +298,7 @@ pub fn use_context(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         get(cli, &name).map_err(Failure::general)?;
         value = name.clone();
     }
-    let mut doc = ConfigDoc::load(&cli.config_dir);
+    let mut doc = ConfigDoc::load_for(cli);
     if doc.current_context() != value {
         doc.set_current_context(&value);
         doc.save().map_err(Failure::general)?;

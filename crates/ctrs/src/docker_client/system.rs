@@ -328,11 +328,6 @@ fn cache_context(c: &Value, trunc: bool) -> Value {
     format::context("*formatter.buildCacheContext", fields, Vec::new())
 }
 
-/// Seconds since the epoch of an RFC 3339 time.
-fn unix_of(text: &str) -> Option<i64> {
-    let (secs, _) = parse_time(text, 0)?;
-    Some(secs)
-}
 
 pub fn events(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     run_events(cli, &EVENTS, args)
@@ -414,7 +409,7 @@ fn event_value(e: &Value) -> Value {
     let actor = e.get("Actor");
     let attributes = match actor.and_then(|a| a.get("Attributes")) {
         Some(Value::Map(entries)) => Value::Map(entries.clone()),
-        _ => Value::NilMap,
+        _ => Value::Map(Vec::new()),
     };
     let actor_id = actor.and_then(|a| a.get("ID")).map(|v| v.text().to_owned()).unwrap_or_default();
     let actor_value = Value::Object(Rc::new(Object { type_name: "events.Actor".to_owned(), fields: vec![("ID".to_owned(), Value::Str(actor_id)), ("Attributes".to_owned(), attributes)], methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: None, display: None }));
@@ -507,12 +502,32 @@ fn get_timestamp(value: &str, now: (i64, i64)) -> Result<String, String> {
         return Ok(at.div_euclid(1_000_000_000).to_string());
     }
     let in_location = !value.contains(['z', 'Z', '+']) && value.matches('-').count() != 3;
+    let layout: &[&str] = if value.contains('.') {
+        if in_location { &["2006", "-", "01", "-", "02", "T", "15", ":", "04", ":", "05", ".999999999"] } else { &["2006", "-", "01", "-", "02", "T", "15", ":", "04", ":", "05", ".999999999", "Z07:00"] }
+    } else if value.contains('T') {
+        let mut colons = value.matches(':').count();
+        if !in_location && !value.contains(['z', 'Z']) && colons > 0 {
+            colons -= 1;
+        }
+        match (in_location, colons) {
+            (true, 0) => &["2006", "-", "01", "-", "02", "T", "15"],
+            (true, 1) => &["2006", "-", "01", "-", "02", "T", "15", ":", "04"],
+            (true, _) => &["2006", "-", "01", "-", "02", "T", "15", ":", "04", ":", "05"],
+            (false, 0) => &["2006", "-", "01", "-", "02", "T", "15", "Z07:00"],
+            (false, 1) => &["2006", "-", "01", "-", "02", "T", "15", ":", "04", "Z07:00"],
+            (false, _) => &["2006", "-", "01", "-", "02", "T", "15", ":", "04", ":", "05", "Z07:00"],
+        }
+    } else if in_location {
+        &["2006", "-", "01", "-", "02"]
+    } else {
+        &["2006", "-", "01", "-", "02", "Z07:00"]
+    };
     let offset = if in_location { local_offset() } else { 0 };
-    match parse_time(value, offset) {
-        Some((secs, nanos)) => Ok(format!("{secs}.{nanos:09}")),
-        None => {
+    match go_parse(value, layout, offset) {
+        Ok((secs, nanos)) => Ok(format!("{secs}.{nanos:09}")),
+        Err(e) => {
             if value.contains('-') {
-                return Err(format!("parsing time {}: cannot parse {} as a time", opts::go_quote(value), opts::go_quote(value)));
+                return Err(e);
             }
             let (s, n) = value.split_once('.').unwrap_or((value, "0"));
             if s.parse::<i64>().is_err() || n.parse::<i64>().is_err() {
@@ -521,6 +536,107 @@ fn get_timestamp(value: &str, now: (i64, i64)) -> Result<String, String> {
             Ok(value.to_owned())
         }
     }
+}
+
+/// Go's `time.Parse` over a layout split into its elements, with Go's
+/// errors: `(seconds, nanoseconds)`, `offset` seconds east of UTC unless
+/// the value names a zone.
+fn go_parse(value: &str, layout: &[&str], offset: i64) -> Result<(i64, i64), String> {
+    let joined = layout.concat();
+    let cannot = |rest: &str, element: &str| format!("parsing time {} as {}: cannot parse {} as {}", opts::go_quote(value), opts::go_quote(&joined), opts::go_quote(rest), opts::go_quote(element));
+    let range = |what: &str| format!("parsing time {}: {what} out of range", opts::go_quote(value));
+    let digits = |rest: &str, fixed: bool| -> Option<(i64, usize)> {
+        let b = rest.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_digit() {
+            return None;
+        }
+        if b.len() < 2 || !b[1].is_ascii_digit() {
+            return if fixed { None } else { Some((i64::from(b[0] - b'0'), 1)) };
+        }
+        Some((i64::from(b[0] - b'0') * 10 + i64::from(b[1] - b'0'), 2))
+    };
+    let (mut year, mut month, mut day, mut hour, mut minute, mut second, mut nanos) = (0i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64);
+    let mut zone = offset;
+    let mut rest = value;
+    for (i, element) in layout.iter().enumerate() {
+        match *element {
+            "2006" => {
+                if rest.len() < 4 || !rest.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+                    return Err(cannot(rest, element));
+                }
+                year = rest[..4].parse().unwrap_or(0);
+                rest = &rest[4..];
+            }
+            "01" | "02" | "15" | "04" | "05" => {
+                let Some((n, used)) = digits(rest, *element != "15") else { return Err(cannot(rest, element)) };
+                rest = &rest[used..];
+                match *element {
+                    "01" if !(1..=12).contains(&n) => return Err(range("month")),
+                    "01" => month = n,
+                    "02" => day = n,
+                    "15" if n > 23 => return Err(range("hour")),
+                    "15" => hour = n,
+                    "04" if n > 59 => return Err(range("minute")),
+                    "04" => minute = n,
+                    _ if n > 59 => return Err(range("second")),
+                    _ => second = n,
+                }
+                let fraction_next = layout.get(i + 1) == Some(&".999999999");
+                if *element == "05" && !fraction_next && rest.len() >= 2 && matches!(rest.as_bytes()[0], b'.' | b',') && rest.as_bytes()[1].is_ascii_digit() {
+                    let end = 1 + rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+                    nanos = fraction(&rest[1..end]);
+                    rest = &rest[end..];
+                }
+            }
+            ".999999999" => {
+                if rest.len() >= 2 && matches!(rest.as_bytes()[0], b'.' | b',') && rest.as_bytes()[1].is_ascii_digit() {
+                    let end = 1 + rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+                    nanos = fraction(&rest[1..end]);
+                    rest = &rest[end..];
+                }
+            }
+            "Z07:00" => {
+                if let Some(after) = rest.strip_prefix('Z') {
+                    zone = 0;
+                    rest = after;
+                } else {
+                    let b = rest.as_bytes();
+                    let ok = b.len() >= 6 && matches!(b[0], b'+' | b'-') && b[3] == b':' && [1, 2, 4, 5].iter().all(|&j| b[j].is_ascii_digit());
+                    if !ok {
+                        return Err(cannot(rest, element));
+                    }
+                    let (h, m) = (rest[1..3].parse::<i64>().unwrap_or(0), rest[4..6].parse::<i64>().unwrap_or(0));
+                    zone = if b[0] == b'-' { -(h * 3600 + m * 60) } else { h * 3600 + m * 60 };
+                    rest = &rest[6..];
+                }
+            }
+            literal => match rest.strip_prefix(literal) {
+                Some(after) => rest = after,
+                None => return Err(cannot(rest, literal)),
+            },
+        }
+    }
+    if !rest.is_empty() {
+        return Err(format!("parsing time {}: extra text: {}", opts::go_quote(value), opts::go_quote(rest)));
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < 1 || day > days_in {
+        return Err(range("day"));
+    }
+    let days = days_from_civil(year, month, day);
+    Ok((days * 86400 + hour * 3600 + minute * 60 + second - zone, nanos))
+}
+
+/// Up to nine digits of a fraction of a second, in nanoseconds.
+fn fraction(digits: &str) -> i64 {
+    let kept: String = digits.chars().take(9).collect();
+    kept.parse::<i64>().unwrap_or(0) * 10i64.pow(9 - kept.len() as u32)
 }
 
 /// Go's `time.ParseDuration`, in nanoseconds.
@@ -562,54 +678,10 @@ fn parse_duration(text: &str) -> Option<i128> {
     Some(if negative { -nanos } else { nanos })
 }
 
-/// An RFC 3339 date or time, with `offset` seconds east of UTC when it
-/// names no zone: `(seconds, nanoseconds)`.
-fn parse_time(text: &str, offset: i64) -> Option<(i64, i64)> {
-    let digits = |s: &str, n: usize| -> Option<i64> { (s.len() == n && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() };
-    let (date, rest) = match text.find(['T', 't']) {
-        Some(at) => (&text[..at], &text[at + 1..]),
-        None => {
-            let zone_at = text.get(10..).map(|z| 10 + z.find(['Z', 'z', '+', '-']).unwrap_or(z.len())).unwrap_or(text.len());
-            (&text[..zone_at.min(text.len())], &text[zone_at.min(text.len())..])
-        }
-    };
-    let mut parts = date.split('-');
-    let (y, m, d) = (digits(parts.next()?, 4)?, digits(parts.next()?, 2)?, digits(parts.next()?, 2)?);
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let zone_at = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
-    let (clock, zone) = rest.split_at(zone_at);
-    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut fields = if hms.is_empty() { Vec::new() } else { hms.split(':').collect::<Vec<_>>() };
-    while fields.len() < 3 {
-        fields.push("00");
-    }
-    let (hh, mm, ss) = (digits(fields[0], 2)?, digits(fields[1], 2)?, digits(fields[2], 2)?);
-    if hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    let nanos = if frac.is_empty() {
-        0
-    } else {
-        let f: String = frac.chars().take(9).collect();
-        if !f.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        f.parse::<i64>().ok()? * 10i64.pow(9 - f.len() as u32)
-    };
-    let zone_offset = match zone {
-        "" => offset,
-        "Z" | "z" => 0,
-        z => {
-            let sign = if z.starts_with('-') { -1 } else { 1 };
-            let body = z[1..].replace(':', "");
-            let (h, mi) = (digits(body.get(..2)?, 2)?, digits(body.get(2..)?, 2)?);
-            sign * (h * 3600 + mi * 60)
-        }
-    };
-    let days = days_from_civil(y, m, d);
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss - zone_offset, nanos))
+/// Seconds since the epoch of an RFC 3339 time the engine wrote.
+fn unix_of(text: &str) -> Option<i64> {
+    let layout: &[&str] = &["2006", "-", "01", "-", "02", "T", "15", ":", "04", ":", "05", ".999999999", "Z07:00"];
+    go_parse(text, layout, 0).ok().map(|(secs, _)| secs)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -623,7 +695,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 pub fn prune(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &PRUNE, args)? else { return Ok(()) };
-    let filters = ps::filters(cli, &PRUNE, &parsed.all("filter"))?;
+    let filters = ps::filters_named(cli, &PRUNE, "--filter", &parsed.all("filter"))?;
     opts::require_command_version(cli, "system prune", "1.25")?;
     opts::require_version(cli, parsed.is_set("filter"), "filter", "1.28")?;
     let (all, volumes) = (parsed.bool("all"), parsed.bool("volumes"));
@@ -745,5 +817,8 @@ mod tests {
         assert_eq!(get_timestamp("1795927317", now).unwrap(), "1795927317");
         assert_eq!(get_timestamp("1795927317.25", now).unwrap(), "1795927317.25");
         assert_eq!(get_timestamp("bogus", now).unwrap_err(), "failed to parse value as time or duration: \"bogus\"");
+        assert_eq!(get_timestamp("c4-bogus", now).unwrap_err(), "parsing time \"c4-bogus\" as \"2006-01-02\": cannot parse \"c4-bogus\" as \"2006\"");
+        assert_eq!(get_timestamp("2026-13-45", now).unwrap_err(), "parsing time \"2026-13-45\": month out of range");
+        assert_eq!(get_timestamp("2026-02-30", now).unwrap_err(), "parsing time \"2026-02-30\": day out of range");
     }
 }

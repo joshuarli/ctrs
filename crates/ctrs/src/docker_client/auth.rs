@@ -17,6 +17,7 @@ use std::process::Command;
 use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
 use super::value::parse_json;
 use super::value::Value;
@@ -76,7 +77,26 @@ pub struct ConfigDoc {
     unreadable: Option<String>,
 }
 
+/// Docker decides once, when it first reads `config.json`, whether a
+/// file with no credentials uses the platform's helper
+/// (`LoadDefaultConfigFile`); the choice then lives in its in-memory
+/// config and is written with any save.
+static DEFAULT_STORE: OnceLock<Option<String>> = OnceLock::new();
+
 impl ConfigDoc {
+    /// The config as Docker holds it: the file, with the default
+    /// credential store when the file names no credentials.
+    pub fn load_for(cli: &Cli) -> ConfigDoc {
+        let mut doc = ConfigDoc::load(&cli.config_dir);
+        let decided = DEFAULT_STORE.get_or_init(|| if doc.contains_auth() { None } else { detect_default_store(cli) });
+        if let Some(store) = decided
+            && doc.text("credsStore").is_none()
+        {
+            doc.set("credsStore", Value::str(store.clone()));
+        }
+        doc
+    }
+
     pub fn load(config_dir: &Path) -> ConfigDoc {
         let path = config_dir.join("config.json");
         let mut doc = ConfigDoc { path, root: Vec::new(), unreadable: None };
@@ -211,7 +231,7 @@ struct Store {
 /// The credentials for a registry host, as `GetAuthConfig` finds them.
 pub fn get(cli: &mut Cli, registry: &str) -> Result<AuthConfig, String> {
     let key = auth_config_key(registry);
-    let mut doc = ConfigDoc::load(&cli.config_dir);
+    let mut doc = ConfigDoc::load_for(cli);
     let store = store_for(cli, &doc, &key);
     store.get(cli, &mut doc, &key)
 }
@@ -219,14 +239,14 @@ pub fn get(cli: &mut Cli, registry: &str) -> Result<AuthConfig, String> {
 /// Stores credentials for `auth.server_address` (`GetCredentialsStore`
 /// of that address, then `Store`).
 pub fn store(cli: &mut Cli, auth: &AuthConfig) -> Result<(), String> {
-    let mut doc = ConfigDoc::load(&cli.config_dir);
+    let mut doc = ConfigDoc::load_for(cli);
     let store = store_for(cli, &doc, &auth.server_address);
     store.store(cli, &mut doc, auth)
 }
 
 /// Erases the credentials stored under `key`.
 pub fn erase(cli: &mut Cli, key: &str) -> Result<(), String> {
-    let mut doc = ConfigDoc::load(&cli.config_dir);
+    let mut doc = ConfigDoc::load_for(cli);
     let store = store_for(cli, &doc, key);
     store.erase(cli, &mut doc, key)
 }
@@ -246,15 +266,7 @@ pub fn auth_config_key(domain: &str) -> String {
 
 fn store_for(cli: &mut Cli, doc: &ConfigDoc, registry: &str) -> Store {
     let key = auth_config_key(registry);
-    let helper = match doc.cred_helper(&key).filter(|_| !key.is_empty()) {
-        Some(h) => Some(h),
-        None => match doc.text("credsStore") {
-            Some(s) => Some(s),
-            None if !doc.contains_auth() => detect_default_store(cli),
-            None => None,
-        },
-    }
-    .filter(|h| !h.is_empty());
+    let helper = doc.cred_helper(&key).filter(|_| !key.is_empty()).or_else(|| doc.text("credsStore")).filter(|h| !h.is_empty());
     let env = match cli.env.get("DOCKER_AUTH_CONFIG").map(str::to_owned) {
         None => None,
         Some(text) => match parse_env_config(&text) {

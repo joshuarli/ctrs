@@ -561,7 +561,7 @@ fn network_context(n: &Value, trunc: bool) -> Value {
 
 pub fn prune(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let Some(parsed) = super::parse_command(cli, &PRUNE, args)? else { return Ok(()) };
-    let filters = ps::filters(cli, &PRUNE, &parsed.all("filter"))?;
+    let filters = ps::filters_named(cli, &PRUNE, "--filter", &parsed.all("filter"))?;
     opts::require_command_version(cli, "network prune", "1.25")?;
     let filters = prune::with_config(cli, filters);
     if !parsed.bool("force") && !opts::confirm(cli, PRUNE_WARNING)? {
@@ -595,7 +595,7 @@ pub fn rm(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
             }
         }
     }
-    if failed { Err(Failure::new(1, "")) } else { Ok(()) }
+    if failed { Err(Failure::general("exit status 1")) } else { Ok(()) }
 }
 
 fn remove(cli: &mut Cli, name: &str) -> Result<(), ApiError> {

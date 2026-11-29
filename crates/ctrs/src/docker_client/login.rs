@@ -310,17 +310,19 @@ pub fn logout(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
         oauth_logout(cli)?;
     }
     cli.out(&format!("Removing login credentials for {hostname}\n"))?;
-    let mut errors = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
     for registry in &registries {
         if let Err(e) = auth::erase(cli, registry) {
-            errors.push(format!("{registry}: {e}"));
+            match errors.iter_mut().find(|(r, _)| r == registry) {
+                Some(slot) => slot.1 = e,
+                None => errors.push((registry.clone(), e)),
+            }
         }
     }
     if errors.len() == registries.len() {
         let mut text = "WARNING: could not erase credentials:\n".to_owned();
-        for line in errors {
-            text.push_str(&line);
-            text.push('\n');
+        for (registry, e) in errors {
+            text.push_str(&format!("{registry}: {e}\n"));
         }
         cli.err(&text)?;
     }
