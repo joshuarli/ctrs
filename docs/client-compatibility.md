@@ -104,6 +104,29 @@ suites only; no engine was started.
 | `tests/client/create_bodies.py` | 40 / 40 |
 | `events` and `system events` against the Docker CLI on a fake engine | same exit status, stdout, stderr and `Accept` headers for templates, `json`, filters, `--since` and `--until` errors, `application/json-seq` and concatenated streams, a truncated stream and an interrupt (130). Docker pings the engine before it reports a bad `--since` or `--until`; `ctrs client` does not. |
 
+### Lane C6 consolidation run
+
+Lane C6 gave each shared client helper one owner (decisions.md,
+2026-11-29, lane C6) and ran every client suite again.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c6-client-consolidate`, `023c109` for the four-cell run; `41a807d` builds the same `target/debug/ctrs` |
+| `ctrs client` | `target/debug/ctrs` with a `ctrs-client` link beside it, sha256 `e111b38b125d4fa8cbd21f11caa0c288911c24ed60c8b73ea8337409e9ee93d3` |
+| Docker CLI | 29.10.0, as above; buildx v0.39.0 and Compose v5.5.0 release binaries (`0190e4b9…`, `6777710e…`) as plugins |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c6ref` (`bip` 10.250.0.1/16, pool 10.251.0.0/16 size 24) on the lane's private ctrs engine, through `tests/client/relay.py` |
+| ctrs engine | that private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, guest `Image` `97fbf7cea0fa869b…`, initramfs built at the lane base; it also hosts the devbox |
+| Registry | `registry:2` with htpasswd authentication in the devbox, published to `localhost:27316`, emptied before every registry cell |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 489 cases | Client 485 / 4: `c3 run refused flag` (a refusal), `c3 pty raw mode restored after hangup` (the Docker defect), `c3 logs follow interrupted` (Docker exited 1 in its cancellation race; 130 in one of three reruns) and `c3 pty raw mode restored after force exit`, where the Docker CLI left the reference cell's terminal raw once and restored it in three reruns, as `ctrs client` did every time. Per lane: C1 80 / 0, C3 127 / 4, C4 278 / 0. Integrated 365 pass, 121 engine gap, 3 fail: the refusal, the Docker defect, and `info format json plugins`, where `{{json .Plugins}}` keeps the ctrs engine's key order (the template gap below) and the Docker CLI re-marshals `system.PluginsInfo`. The C4 cases reproduce lane C4's record exactly (engine 205 / 69 / 4, integrated 209 / 69 / 0). |
+| `cargo test -p ctrs` | 365 / 0: unit 338, `client_offline` 12, `client_streams` 10, `engine_stop` 1, `help` 4 |
+| `tests/client/config.py` | 102 / 0, with 21 new `create` and `run` pull cases (the client before C6 passed 2 of them) |
+| `tests/client/plugins.py` | 21 / 0 |
+| `tests/client/create_bodies.py` | 54 / 54, with 14 new size, CPU, blkio and reference cases |
+| `tests/client/plugins_build.py installed-entrypoint` | passes on the `cargo xtask host` output; fails with the `ctrs-client` link missing or replaced by a copy |
+
 ## Global options, endpoint and configuration
 
 The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
