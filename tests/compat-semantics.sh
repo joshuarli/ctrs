@@ -1799,6 +1799,20 @@ if want names; then
   eq names-list-one-row "\"RepoDigests\":[\"cs-names/b@$digest\"]|\"RepoTags\":[\"cs-names/a:1\",\"cs-names/b:1\"]" rows 'cs-names/*'
   eq names-list-filter-each-name "\"RepoDigests\":[\"cs-names/a@$digest\"]|\"RepoTags\":[\"cs-names/a:1\"]" rows cs-names/a
   eq names-info-counts-images "$images_before" $D info --format '{{.Images}}'
+  # ps's ancestor filter looks each value up as an image, as moby's
+  # GetImage does, and lists the containers made from one it finds: a
+  # registry's port is no tag, and a value naming no image lists none.
+  named cs-names-anc
+  $D tag "$I" localhost:5000/cs-names-anc >/dev/null
+  $D create --name cs-names-anc localhost:5000/cs-names-anc >/dev/null
+  ancestor() { $D ps -a --filter "ancestor=$1" --filter name=cs-names-anc --format '{{.Names}}'; }
+  eq names-ancestor-registry-port "cs-names-anc" ancestor localhost:5000/cs-names-anc
+  eq names-ancestor-by-tag "cs-names-anc" ancestor localhost:5000/cs-names-anc:latest
+  eq names-ancestor-by-other-name "cs-names-anc" ancestor "$I"
+  eq names-ancestor-no-such-image "" ancestor localhost:5000/cs-names-none
+  eq names-ancestor-glob-is-no-image "" ancestor 'localhost:5000/cs-names-*'
+  cleanup
+  $D rmi localhost:5000/cs-names-anc >/dev/null 2>&1
   for n in $names; do $D rmi "$n" >/dev/null 2>&1; done
 
   section "errors name what the client named"

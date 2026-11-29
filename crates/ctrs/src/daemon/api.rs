@@ -587,19 +587,6 @@ pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
     Ok(f)
 }
 
-/// Docker's reference filter: `alpine`, `alpine:3`, `library/*`, `*:latest`.
-pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
-    let (repo, tag) = name.rsplit_once(':').unwrap_or((name, "latest"));
-    let glob = |p: &str, s: &str| match p.split_once('*') {
-        Some((a, b)) => s.len() >= a.len() + b.len() && s.starts_with(a) && s.ends_with(b),
-        None => p == s,
-    };
-    match pattern.rsplit_once(':') {
-        Some((p, t)) if !p.contains('/') || !t.contains('/') => glob(p, repo) && glob(t, tag),
-        _ => glob(pattern, repo) || glob(pattern, name),
-    }
-}
-
 /// Docker's `reference` filter on an image list, as its containerd store
 /// applies it to each name: every pattern is matched with Go's `path.Match`
 /// against the name's familiar form, its familiar repository, its full
@@ -3711,6 +3698,10 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let all = req.flag("all") || limit.is_some() || f.values("status").is_some() || f.values("exited").is_some();
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let sizes = if req.flag("size") { engine.container_sizes() } else { None };
+    // moby's ancestor filter: each value an image, looked up as `GetImage`
+    // looks one up (one that names none is passed over), and the
+    // containers made from one of them.
+    let ancestors: Option<Vec<String>> = f.values("ancestor").map(|v| v.iter().filter_map(|a| find_image(engine, a).ok()).map(|i| i.config_digest).collect());
     let mut rows = engine.each(|c| {
         if !all && !c.status.running_for_docker() {
             return None;
@@ -3722,7 +3713,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             && f.labels(&labels)
             && f.any("status", |v| v == state_word(c))
             && f.any("exited", |v| c.status == Status::Exited && v.parse() == Ok(c.exit_code))
-            && f.any("ancestor", |v| reference_matches(v, &c.spec.image) || c.spec.image == v || c.spec.image_id.trim_start_matches("sha256:").starts_with(v.trim_start_matches("sha256:")))
+            && ancestors.as_ref().is_none_or(|ids| ids.contains(&c.spec.image_id))
             && f.any("network", |v| net.is_some_and(|n| n.name == v || n.id.starts_with(v)))
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
             && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()));
