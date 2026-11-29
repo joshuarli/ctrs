@@ -1977,6 +1977,20 @@ mod tests {
         let _ = client.read(&mut [0u8; 1]);
         drop(client);
         drop(loopback);
+        if cfg!(target_os = "linux") {
+            assert_eq!(refusal(&[tcp("", p)]), format!("Bind for 0.0.0.0:{p} failed: port is already allocated"));
+        }
+        let loopback = std::net::TcpListener::from(super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), false).unwrap());
+        use std::os::fd::AsRawFd;
+        // SAFETY: listen on a fresh bound stream socket.
+        assert_eq!(unsafe { libc::listen(loopback.as_raw_fd(), 8) }, 0);
+        let p = loopback.local_addr().unwrap().port();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let (served, _) = loopback.accept().unwrap();
+        drop(served);
+        let _ = client.read(&mut [0u8; 1]);
+        drop(client);
+        drop(loopback);
         let (wildcard_bound, _) = super::bind_all(&[tcp("", p)]).expect("the wildcard beside a connection in TIME_WAIT");
         drop(wildcard_bound);
         super::bind_all(&[tcp("127.0.0.1", p)]).expect("the address beside a connection in TIME_WAIT");
