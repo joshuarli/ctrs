@@ -336,33 +336,13 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"Id": config_digest}))
 }
 
-fn until_ok(f: &super::filters::Filters, t: std::time::SystemTime) -> bool {
-    f.any("until", |v| {
-        let secs = time::unix(t);
-        match v.parse::<f64>() {
-            Ok(u) => (secs as f64) < u,
-            Err(_) => parse_duration(v).is_some_and(|d| t.elapsed().is_ok_and(|age| age >= d)),
-        }
-    })
-}
-
-/// `10m`, `24h`, `30s`.
-fn parse_duration(s: &str) -> Option<Duration> {
-    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
-    let n: u64 = n.parse().ok()?;
-    Some(Duration::from_secs(match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => return None,
-    }))
-}
-
 fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["until", "label", "label!"])?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     let doomed = engine.each(|c| {
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
-        (c.status != Status::Running && f.labels(&labels) && until_ok(&f, c.created)).then(|| c.id.clone())
+        let old_enough = until.is_none_or(|u| time::Timestamp::of(c.created) <= u);
+        (c.status != Status::Running && f.labels(&labels) && old_enough).then(|| c.id.clone())
     });
     let mut deleted = Vec::new();
     for id in doomed {
@@ -375,6 +355,7 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     // Without `-a` only dangling images go.
     let dangling_only = f.bool("dangling").unwrap_or(true);
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
@@ -385,8 +366,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.is_dangling()) {
             continue;
         }
-        let created = std::time::UNIX_EPOCH + Duration::from_secs(time::parse_unix(&i.created).max(0) as u64);
-        if !f.labels(&super::api::image_labels(engine, &i)) || !until_ok(&f, created) {
+        let created = time::Timestamp { secs: time::parse_unix(&i.created), nanos: 0 };
+        if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| created > u) {
             continue;
         }
         if engine.store.remove_image(&i.name)?.is_some() {

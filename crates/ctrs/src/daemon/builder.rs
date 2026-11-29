@@ -1379,7 +1379,10 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
         }
         Err(m) => {
             crate::diag::warn!("build failed", error = m);
-            out.line(json!({"errorDetail": {"message": m}, "error": m}));
+            match classic_failure(&m) {
+                Some((m, code)) => out.line(json!({"errorDetail": {"code": code, "message": m}, "error": m})),
+                None => out.line(json!({"errorDetail": {"message": m}, "error": m})),
+            }
         }
     }
     if !out.broken {
@@ -1610,6 +1613,44 @@ pub(crate) fn discard_pushed(engine: &Engine, repo: &str) {
     for name in pushed.keep.into_iter().map(|k| k.name).chain(pushed.drop) {
         let _ = engine.store.remove_image(&name);
     }
+}
+
+/// A failed `RUN` in the classic builder's words, and its exit code, which
+/// the CLI exits with: BuildKit says `process "<command>" did not complete
+/// successfully: exit code: N`, quoting the command as Go's `%q` does.
+fn classic_failure(m: &str) -> Option<(String, i64)> {
+    let rest = m.split_once("process \"")?.1;
+    let (quoted, code) = rest.rsplit_once("\" did not complete successfully: exit code: ")?;
+    let code: i64 = code.trim().parse().ok()?;
+    let command = go_unquote(quoted)?;
+    Some((format!("The command '{command}' returned a non-zero code: {code}"), code))
+}
+
+/// The inside of a Go `%q` string.
+fn go_unquote(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let hex = |chars: &mut std::str::Chars<'_>, n: usize| -> Option<u32> { u32::from_str_radix(&chars.by_ref().take(n).collect::<String>(), 16).ok() };
+        out.push(match chars.next()? {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'v' => '\u{b}',
+            'x' => char::from_u32(hex(&mut chars, 2)?)?,
+            'u' => char::from_u32(hex(&mut chars, 4)?)?,
+            'U' => char::from_u32(hex(&mut chars, 8)?)?,
+            other => other,
+        });
+    }
+    Some(out)
 }
 
 /// buildctl's own last word on a failed build (`error: failed to solve: …`).
@@ -2035,6 +2076,13 @@ mod tests {
         assert_eq!(default_cache(2000 * GB), 20 * GB);
         assert!(config_toml(8 * GB, "").contains(&format!("maxUsedSpace = {}", 8 * GB)));
         assert_eq!(failure(&["#5 ERROR: boom".into(), "error: failed to solve: boom".into()], 1), "failed to solve: boom");
+        let run = |m: &str| classic_failure(m);
+        assert_eq!(run(r#"failed to solve: process "/bin/sh -c exit 3" did not complete successfully: exit code: 3"#), Some(("The command '/bin/sh -c exit 3' returned a non-zero code: 3".into(), 3)));
+        assert_eq!(
+            run(r#"failed to solve: process "/bin/sh -c echo \"a b\" \\ x" did not complete successfully: exit code: 127"#),
+            Some((r#"The command '/bin/sh -c echo "a b" \ x' returned a non-zero code: 127"#.into(), 127))
+        );
+        assert_eq!(run("failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory"), None);
         assert_eq!(failure(&[], 2), "buildctl exited with code 2");
     }
 }

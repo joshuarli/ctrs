@@ -52,7 +52,7 @@ pub fn from_host(host: &Value) -> Value {
 /// The value inspect shows for `key`: as given, else Docker's empty value.
 pub fn inspect(opts: &Value, key: &str) -> Value {
     match (&opts[key], key) {
-        (Value::Null, "Ulimits" | "Devices") => json!([]),
+        (Value::Null, "Devices") => json!([]),
         (Value::Null, _) => Value::Null,
         (v, _) => v.clone(),
     }
@@ -305,6 +305,7 @@ mod tests {
         assert_eq!(kept, json!({"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}]}));
         assert_eq!(inspect(&kept, "Devices"), json!([]));
         assert_eq!(inspect(&kept, "GroupAdd"), Value::Null);
-        assert_eq!(inspect(&Value::Null, "Ulimits"), json!([]));
+        assert_eq!(inspect(&Value::Null, "Ulimits"), Value::Null);
+        assert_eq!(inspect(&Value::Null, "Devices"), json!([]));
     }
 }

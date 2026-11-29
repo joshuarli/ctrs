@@ -1459,7 +1459,7 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         "" => super::engine::random_hex(32),
         n => n.to_owned(),
     };
-    let options = super::volumes::local_options(&body["DriverOpts"]).map_err(Error::BadRequest)?;
+    let options = super::volumes::local_options(&body["DriverOpts"]).map_err(|e| Error::BadRequest(format!("create {name}: {e}")))?;
     let v = engine.volume_ensure_with(&name, body["Labels"].clone(), options)?;
     Ok(volume_json(&v))
 }
@@ -2709,12 +2709,14 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 }
 
 fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let f = filters(req, &["label", "label!"])?;
+    let f = filters(req, &["until", "label", "label!"])?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     let nets = engine.lock_net();
     let unused: Vec<String> = nets
         .all()
         .iter()
         .filter(|n| !n.builtin() && !nets.in_use(&n.name) && f.labels(if n.labels.is_object() { &n.labels } else { &Value::Null }))
+        .filter(|n| until.is_none_or(|u| time::Timestamp::from_unix_nanos(n.created_ns) <= u))
         .map(|n| n.name.clone())
         .collect();
     drop(nets);
@@ -2921,8 +2923,14 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
         return Ok(Next::KeepAlive);
     }
     let tail = parse_tail(req.query("tail"));
-    let since = req.query("since").and_then(parse_time);
-    let until = req.query("until").and_then(parse_time);
+    let bound = |key: &str| parse_time(req.query(key).unwrap_or_default()).map_err(|e| Error::BadRequest(format!("invalid value for {key:?}: {e}")));
+    let (since, until) = match (bound("since"), bound("until")) {
+        (Ok(since), Ok(until)) => (since, until),
+        (Err(e), _) | (_, Err(e)) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     // An `until` already past ends the answer with what is stored.
     let follow = req.flag("follow") && until.is_none_or(|u| u > now);

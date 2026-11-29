@@ -873,22 +873,19 @@ fn read_record(r: &mut impl Read) -> Option<Record> {
     (u32::from_be_bytes(tail) == n).then_some(Record { stream, time, data })
 }
 
-/// `since`/`until` as the CLI sends them: Unix seconds with an optional
-/// fraction (`1700000000.123456789`), as nanoseconds; 0 or empty is none.
-pub fn parse_time(s: &str) -> Option<u64> {
-    let s = s.trim();
+/// `since`/`until` as the CLI sends them, Unix seconds with an optional
+/// fraction (`1700000000.123456789`), in nanoseconds: None for no bound
+/// (empty or 0), 0 for a time before the epoch. The error is Docker's.
+pub fn parse_time(s: &str) -> Result<Option<u64>, String> {
     if s.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (secs, frac) = s.split_once('.').unwrap_or((s, ""));
-    let secs: i64 = secs.parse().ok()?;
-    let mut digits: String = frac.chars().take_while(char::is_ascii_digit).take(9).collect();
-    while digits.len() < 9 {
-        digits.push('0');
-    }
-    let nanos: u64 = digits.parse().ok()?;
-    let t = u64::try_from(secs).ok()?.checked_mul(1_000_000_000)?.checked_add(nanos)?;
-    (t > 0).then_some(t)
+    let t = super::time::unix_timestamp(s).map_err(|e| format!("invalid timestamp {s:?}: {e}"))?;
+    Ok(match t.unix_nanos() {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(0),
+    })
 }
 
 /// `tail`: a number of lines, or everything (`all`, empty, or anything
@@ -997,11 +994,13 @@ mod tests {
 
     #[test]
     fn times_and_tails() {
-        assert_eq!(parse_time("1700000000.5"), Some(1_700_000_000_500_000_000));
-        assert_eq!(parse_time("1700000000.000000001"), Some(1_700_000_000_000_000_001));
-        assert_eq!(parse_time("1700000000"), Some(1_700_000_000_000_000_000));
-        assert_eq!(parse_time("0"), None);
-        assert_eq!(parse_time(""), None);
+        assert_eq!(parse_time("1700000000.5"), Ok(Some(1_700_000_000_500_000_000)));
+        assert_eq!(parse_time("1700000000.000000001"), Ok(Some(1_700_000_000_000_000_001)));
+        assert_eq!(parse_time("1700000000"), Ok(Some(1_700_000_000_000_000_000)));
+        assert_eq!(parse_time("0"), Ok(None));
+        assert_eq!(parse_time(""), Ok(None));
+        assert_eq!(parse_time("-5"), Ok(Some(0)));
+        assert_eq!(parse_time("1e5"), Err("invalid timestamp \"1e5\": invalid seconds \"1e5\": invalid syntax".into()));
         assert_eq!(parse_tail(Some("all")), None);
         assert_eq!(parse_tail(Some("0")), Some(0));
         assert_eq!(parse_tail(Some("50")), Some(50));
