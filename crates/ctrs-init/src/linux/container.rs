@@ -252,7 +252,7 @@ fn started(report: RawFd) -> Result<(), String> {
 
 /// What Docker's daemon says before runc's reason when a container's init
 /// refuses to start it.
-const INIT_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ";
+pub(super) const INIT_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ";
 
 /// The reason in a child's "ctrs: cannot start container: <reason>" line.
 fn start_failure(said: &str) -> Option<&str> {

@@ -274,6 +274,8 @@ if want resources; then
   eq ulimit-nofile-default "1048576|1048576" $D run --rm "$I" sh -c 'ulimit -n; ulimit -Hn'
   eq sysctl-net "1234" $D run --rm --sysctl net.core.somaxconn=1234 "$I" cat /proc/sys/net/core/somaxconn
   eq sysctl-ipc "123456789" $D run --rm --sysctl kernel.shmmax=123456789 "$I" cat /proc/sys/kernel/shmmax
+  # A key the kernel lacks fails the start in runc's words.
+  fails sysctl-missing-key "error during container init: open sysctl net.ipv4.cs_nosuch file: unsafe procfs detected: openat2 fsmount:fscontext:proc/./sys/net/ipv4/cs_nosuch: no such file or directory" $D run --rm --sysctl net.ipv4.cs_nosuch=1 "$I" true
   eq device "a:c8|opened" $D run --rm --device /dev/net/tun "$I" sh -c 'stat -c %t:%T /dev/net/tun; exec 3<>/dev/net/tun && echo opened'
   eq device-cgroup-rule "opened" $D run --rm --device-cgroup-rule 'c 10:229 rwm' "$I" sh -c 'mknod /tmp/fuse c 10 229 && exec 3<>/tmp/fuse && echo opened'
   fails device-cgroup-default-denies "Operation not permitted" $D run --rm "$I" sh -c 'mknod /tmp/fuse c 10 229; exec 3<>/tmp/fuse'

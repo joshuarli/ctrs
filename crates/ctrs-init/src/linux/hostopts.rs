@@ -383,9 +383,20 @@ pub fn apply_sysctls(pid: libc::pid_t, sysctls: &[Sysctl]) -> io::Result<()> {
             eprintln!("ctrs-init: cannot leave a container's {name} namespace: {e}");
             std::process::abort();
         }
-        written.map_err(|e| io::Error::new(e.kind(), format!("write sysctl key {}: {}", s.path.replace('/', "."), errno_text(&e))))?;
+        written.map_err(|e| sysctl_error(&s.path, &e))?;
     }
     Ok(())
+}
+
+/// Why a sysctl was not written: runc's words, after Docker's prefix, for a
+/// key the kernel lacks; ctrs's own for the rest.
+fn sysctl_error(path: &str, e: &io::Error) -> io::Error {
+    let key = path.replace('/', ".");
+    let why = match e.kind() {
+        io::ErrorKind::NotFound => format!("{}open sysctl {key} file: unsafe procfs detected: openat2 fsmount:fscontext:proc/./sys/{path}: {}", super::container::INIT_FAILED, errno_text(e)),
+        _ => format!("write sysctl key {key}: {}", errno_text(e)),
+    };
+    io::Error::new(e.kind(), why)
 }
 
 /// Writes `--device-read-bps` and the other per-device limits into the
@@ -623,5 +634,15 @@ mod tests {
         let s = Sysctl { ns: Ns::Net, path: "net/ipv4/ip_unprivileged_port_start".into(), value: "77".into() };
         let e = apply_sysctls(me, &[s]).unwrap_err();
         assert_eq!(e.to_string(), "sysctl \"net.ipv4.ip_unprivileged_port_start\" not allowed in host net namespace");
+    }
+
+    #[test]
+    fn a_key_the_kernel_lacks_fails_in_runcs_words() {
+        let e = sysctl_error("net/ipv4/cs_nosuch", &io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(
+            e.to_string(),
+            "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: open sysctl net.ipv4.cs_nosuch file: unsafe procfs detected: openat2 fsmount:fscontext:proc/./sys/net/ipv4/cs_nosuch: no such file or directory"
+        );
+        assert_eq!(sysctl_error("net/ipv4/ip_forward", &io::Error::from_raw_os_error(libc::EINVAL)).to_string(), "write sysctl key net.ipv4.ip_forward: invalid argument");
     }
 }
