@@ -436,12 +436,13 @@ pub fn errno_text(e: &io::Error) -> String {
 }
 
 /// The supplementary groups for a user, read from the container's
-/// /etc/passwd and /etc/group as runc does: every group that lists the
-/// user, unless the run named a group (`user:group`), then `--group-add`.
-pub fn supplementary_groups(user: &str, uid: u32, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
+/// /etc/passwd and /etc/group as Docker gives them: the primary group
+/// `gid`, every group that lists the user unless the run named a group
+/// (`user:group`), then `--group-add`; duplicates kept, as Docker keeps them.
+pub fn supplementary_groups(user: &str, uid: u32, gid: libc::gid_t, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
     let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
     let groups: Vec<Vec<&str>> = group_file.lines().map(|l| l.split(':').collect()).filter(|f: &Vec<&str>| f.len() >= 3).collect();
-    let mut out = Vec::new();
+    let mut out = vec![gid];
     let (name, group) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
     if group.is_none() {
         let name = if name.is_empty() || name.parse::<u32>().is_ok() { user_name(uid) } else { Some(name.to_owned()) };
@@ -462,11 +463,10 @@ pub fn supplementary_groups(user: &str, uid: u32, add: &[String]) -> io::Result<
                 .iter()
                 .find(|f| f[0] == g)
                 .and_then(|f| f[2].parse().ok())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unable to find group {g}: no matching entries in group file")))?,
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Unable to find group {g}: no matching entries in group file")))?,
         };
         out.push(gid);
     }
-    out.dedup();
     Ok(out)
 }
 

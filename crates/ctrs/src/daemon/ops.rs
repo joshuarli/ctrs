@@ -208,59 +208,6 @@ fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
     Ok(Next::KeepAlive)
 }
 
-/// Applies one `--change` line (a Dockerfile instruction) to a config.
-pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
-    let (instr, arg) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
-    let arg = arg.trim();
-    // JSON form, or shell form run by /bin/sh -c.
-    let words = |a: &str| -> Value {
-        match serde_json::from_str::<Vec<String>>(a) {
-            Ok(v) => json!(v),
-            Err(_) => json!(["/bin/sh", "-c", a]),
-        }
-    };
-    let c = &mut cfg["config"];
-    match instr.to_ascii_uppercase().as_str() {
-        "CMD" => c["Cmd"] = words(arg),
-        "ENTRYPOINT" => c["Entrypoint"] = words(arg),
-        "WORKDIR" => c["WorkingDir"] = arg.into(),
-        "USER" => c["User"] = arg.into(),
-        "ENV" => {
-            let (k, v) = arg.split_once('=').or_else(|| arg.split_once(' ')).unwrap_or((arg, ""));
-            let mut env: Vec<Value> = c["Env"].as_array().cloned().unwrap_or_default();
-            env.retain(|e| e.as_str().and_then(|e| e.split('=').next()) != Some(k));
-            env.push(format!("{k}={}", v.trim_matches('"')).into());
-            c["Env"] = env.into();
-        }
-        "EXPOSE" => {
-            for port in arg.split_whitespace() {
-                let key = if port.contains('/') { port.to_owned() } else { format!("{port}/tcp") };
-                if !c["ExposedPorts"].is_object() {
-                    c["ExposedPorts"] = json!({});
-                }
-                c["ExposedPorts"][key] = json!({});
-            }
-        }
-        "LABEL" => {
-            let (k, v) = arg.split_once('=').unwrap_or((arg, ""));
-            if !c["Labels"].is_object() {
-                c["Labels"] = json!({});
-            }
-            c["Labels"][k.trim_matches('"')] = v.trim_matches('"').into();
-        }
-        "VOLUME" => {
-            if !c["Volumes"].is_object() {
-                c["Volumes"] = json!({});
-            }
-            for v in serde_json::from_str::<Vec<String>>(arg).unwrap_or_else(|_| arg.split_whitespace().map(str::to_owned).collect()) {
-                c["Volumes"][v] = json!({});
-            }
-        }
-        other => return Err(Error::BadRequest(format!("{other} is not a valid change command"))),
-    }
-    Ok(())
-}
-
 /// `docker commit`: the container's writable layer on top of its image.
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
@@ -283,11 +230,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
     }
-    for change in req.queries("changes") {
-        for line in change.lines().filter(|l| !l.trim().is_empty()) {
-            apply_change(&mut cfg, line)?;
-        }
-    }
+    super::changes::apply(&mut cfg, req.queries("changes"))?;
     // Docker pauses a running container so the layer is consistent.
     let pause = running && req.query("pause").is_none_or(|v| v != "0" && v != "false") && !engine.is_paused(&id);
     if pause {
@@ -336,33 +279,13 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"Id": config_digest}))
 }
 
-fn until_ok(f: &super::filters::Filters, t: std::time::SystemTime) -> bool {
-    f.any("until", |v| {
-        let secs = time::unix(t);
-        match v.parse::<f64>() {
-            Ok(u) => (secs as f64) < u,
-            Err(_) => parse_duration(v).is_some_and(|d| t.elapsed().is_ok_and(|age| age >= d)),
-        }
-    })
-}
-
-/// `10m`, `24h`, `30s`.
-fn parse_duration(s: &str) -> Option<Duration> {
-    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
-    let n: u64 = n.parse().ok()?;
-    Some(Duration::from_secs(match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => return None,
-    }))
-}
-
 fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["until", "label", "label!"])?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     let doomed = engine.each(|c| {
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
-        (c.status != Status::Running && f.labels(&labels) && until_ok(&f, c.created)).then(|| c.id.clone())
+        let old_enough = until.is_none_or(|u| time::Timestamp::of(c.created) <= u);
+        (c.status != Status::Running && f.labels(&labels) && old_enough).then(|| c.id.clone())
     });
     let mut deleted = Vec::new();
     for id in doomed {
@@ -375,6 +298,7 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     // Without `-a` only dangling images go.
     let dangling_only = f.bool("dangling").unwrap_or(true);
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
@@ -385,8 +309,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.is_dangling()) {
             continue;
         }
-        let created = std::time::UNIX_EPOCH + Duration::from_secs(time::parse_unix(&i.created).max(0) as u64);
-        if !f.labels(&super::api::image_labels(engine, &i)) || !until_ok(&f, created) {
+        let created = time::Timestamp { secs: time::parse_unix(&i.created), nanos: 0 };
+        if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| created > u) {
             continue;
         }
         if engine.store.remove_image(&i.name)?.is_some() {

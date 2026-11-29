@@ -5,6 +5,7 @@ macro_rules! cli_start { () => { "start" }; }
 macro_rules! cli_stop { () => { "stop" }; }
 macro_rules! cli_restart { () => { "restart" }; }
 macro_rules! cli_build_with { () => { "build-with" }; }
+macro_rules! cli_client { () => { "client" }; }
 macro_rules! cli_diag { () => { "diag" }; }
 macro_rules! cli_logs { () => { "logs" }; }
 macro_rules! cli_report { () => { "report" }; }

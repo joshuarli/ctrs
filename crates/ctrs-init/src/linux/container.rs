@@ -161,6 +161,11 @@ struct Prepared {
     init: bool,
     /// Ulimits, groups and device nodes from the `opts` lines.
     host: HostApplied,
+    /// A container's start: where the child says why it could not start
+    /// its program. The agent's end reads EOF once the child has execed
+    /// (the pipe is close-on-exec), so the start fails or succeeds before
+    /// the agent answers it, as Docker's does.
+    start_report: Option<OwnedFd>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
@@ -205,6 +210,39 @@ fn child_report(fd: RawFd) -> Option<String> {
         return None;
     }
     start_failure(&String::from_utf8_lossy(&buf[..n as usize])).map(str::to_owned)
+}
+
+/// Waits until the child has execed its program, when its end of the
+/// report pipe closes, or has said why it could not. A child still busy
+/// after 10 s is let go: the agent serves every container from one thread.
+fn started(report: RawFd) -> Result<(), String> {
+    let mut said = Vec::new();
+    loop {
+        let mut ready = libc::pollfd { fd: report, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        match unsafe { libc::poll(&mut ready, 1, 10_000) } {
+            0 => {
+                eprintln!("ctrs-init: a container has not started its program after 10 s");
+                return Ok(());
+            }
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            n if n < 0 => return Err(format!("waiting for the container to start: {}", io::Error::last_os_error())),
+            _ => {}
+        }
+        let mut buf = [0u8; 2048];
+        // SAFETY: reading into a local buffer from a descriptor that is ready.
+        let n = unsafe { libc::read(report, buf.as_mut_ptr().cast(), buf.len()) };
+        match n {
+            0 => break,
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            n if n < 0 => return Err(format!("waiting for the container to start: {}", io::Error::last_os_error())),
+            n => said.extend_from_slice(&buf[..n as usize]),
+        }
+    }
+    match start_failure(&String::from_utf8_lossy(&said)) {
+        Some(why) => Err(why.to_owned()),
+        None => Ok(()),
+    }
 }
 
 /// The reason in a child's "ctrs: cannot start container: <reason>" line.
@@ -385,6 +423,8 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         go = Some(w);
     }
     let (parent_io, child_io) = stdio(&prepared).map_err(cleanup)?;
+    let (report, report_w) = sys::pipe().map_err(cleanup)?;
+    prepared.start_report = Some(report_w);
     let rootfs_c = sys::cstr(&rootfs).map_err(cleanup)?;
 
     let mut flags = libc::CLONE_NEWNS as u64 | CLONE_INTO_CGROUP;
@@ -426,6 +466,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         eprintln!("ctrs-init: cannot return to its own PID namespace: {e}");
         std::process::abort();
     }
+    drop(prepared.start_report.take());
     let pid = cloned.map_err(cleanup)?;
     if flags & libc::CLONE_NEWNET as u64 != 0 {
         netns = fs::File::open(format!("/proc/{pid}/ns/net")).map_or(0, |f| netns_inode(&f));
@@ -436,10 +477,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     // fails on a child that is already gone ("dns: No such file or
     // directory", "network: Out of memory"): that is only where it was
     // noticed, so the child's own message is the error.
-    let report = match &parent_io {
-        ParentStdio::Tty { sock } => sock.as_raw_fd(),
-        ParentStdio::Pipes { stderr, .. } => stderr.as_raw_fd(),
-    };
+    let report = report.as_raw_fd();
     let kill_child = |e: io::Error| {
         let own = child_report(report);
         // SAFETY: killing the child we just cloned.
@@ -499,6 +537,11 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
     }
     let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(kill_child)?;
+    if let Err(why) = started(report) {
+        // SAFETY: killing the child we just cloned, which has said it failed.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        return Err(io::Error::other(why));
+    }
     Ok(Process {
         id: spec.id.to_owned(),
         container: None,
@@ -912,6 +955,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         shm: Shm::Own(64 << 20),
         init: flags & run_flags::INIT != 0,
         host: HostApplied::default(),
+        start_report: None,
     })
 }
 
@@ -1283,17 +1327,19 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
         return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts));
     }
     let src = m.source.as_ref().expect("bind mounts have a source");
+    // A new volume is filled from the image's directory, as Docker does,
+    // never from a bind mounted over it earlier (`./:/app` then
+    // `/app/node_modules` must get the image's node_modules, not the
+    // host's): looked up in the image's own tree when there is one, and
+    // before the mount point is made, which would be found there otherwise
+    // and copy its owner and mode over the volume's.
+    let from = match image {
+        Some(img) if m.dir && m.copy_up => inroot::open(img, t, Last::Exists).ok(),
+        _ => None,
+    };
     let at = inroot::open(root, t, if m.dir { Last::Dir } else { Last::File })?;
     let target = at.proc_path();
     if m.dir && m.copy_up {
-        // A new volume is filled from the image's directory, as Docker does,
-        // never from a bind mounted over it earlier (`./:/app` then
-        // `/app/node_modules` must get the image's node_modules, not the
-        // host's): looked up in the image's own tree when there is one.
-        let from = match image {
-            Some(img) => inroot::open(img, t, Last::Exists).ok(),
-            None => None,
-        };
         let from_path = match &from {
             Some(f) => Some(f.proc_path()),
             None if image.is_none() && !at.created => Some(target.clone()),
@@ -1447,19 +1493,32 @@ fn bind_file(root: BorrowedFd<'_>, src: &CStr, target: &CStr) -> io::Result<()> 
     sys::mount(src, &at.proc_path(), c"none", libc::MS_BIND, None)
 }
 
-/// Where the child reports a failure before it has execed: the stderr pipe,
-/// or the pty socket (the agent reads text there instead of a descriptor).
-fn report_fd(io: &ChildStdio) -> RawFd {
-    match io {
-        ChildStdio::Tty { sock } => sock.as_raw_fd(),
-        ChildStdio::Pipes { stderr, .. } => stderr.as_raw_fd(),
+/// This agent's binary, read-only at /sbin/docker-init, as Docker binds
+/// its docker-init: `--init` containers run it as PID 1 (see `pid1`).
+fn bind_init(root: BorrowedFd<'_>) -> io::Result<()> {
+    let source = if super::transport::is_host_process() { sys::cstr(&std::env::current_exe()?)? } else { super::pid1::PATH.to_owned() };
+    let at = inroot::open(root, Path::new("sbin/docker-init"), Last::File)?;
+    let target = at.proc_path();
+    sys::mount(&source, &target, c"none", libc::MS_BIND, None)?;
+    let mounted = inroot::open(root, Path::new("sbin/docker-init"), Last::Exists)?;
+    sys::mount(c"none", &mounted.proc_path(), c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None)
+}
+
+/// Where the child reports a failure before it has execed: a start's
+/// report pipe; for an exec, the stderr pipe or the pty socket (the agent
+/// reads text there instead of a descriptor).
+fn report_fd(p: &Prepared, io: &ChildStdio) -> RawFd {
+    match (&p.start_report, io) {
+        (Some(report), _) => report.as_raw_fd(),
+        (None, ChildStdio::Tty { sock }) => sock.as_raw_fd(),
+        (None, ChildStdio::Pipes { stderr, .. }) => stderr.as_raw_fd(),
     }
 }
 
 /// Runs in the cloned child: PID 1 of the container, in its own namespaces
 /// and cgroup. Never returns: it execs or exits 127 with a message.
 fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
-    let err = report_fd(io);
+    let err = report_fd(p, io);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
     // Mount events must not leak back into the agent's namespace.
@@ -1482,6 +1541,9 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
         bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
     }
     docker_env(root).unwrap_or_else(|e| fail("/.dockerenv", e));
+    if p.init {
+        bind_init(root).unwrap_or_else(|e| fail("init", e));
+    }
     // The image's tree without the mounts made on it, for filling new
     // volumes; closed (and so unmounted) once they are all in place.
     let image = if p.mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
@@ -1530,7 +1592,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
 /// Runs in the cloned child of an exec: joins the container's remaining
 /// namespaces (the PID namespace was set before clone), then execs.
 fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio) -> ! {
-    let err = report_fd(io);
+    let err = report_fd(p, io);
     for (fd, kind) in namespaces {
         sys::setns(fd.as_raw_fd(), *kind).unwrap_or_else(|e| child_fail(err, "join container", e));
     }
@@ -1554,7 +1616,7 @@ fn bind_console(slave: &OwnedFd) {
 /// user, working directory, exec. `console`: a container's own start, whose
 /// terminal also becomes its /dev/console (an exec's doesn't).
 fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
-    let err = report_fd(io);
+    let err = report_fd(p, io);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
     match io {
@@ -1603,9 +1665,11 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
     }
 
-    // From here on stderr is the container's own (the pipe or the terminal),
-    // which is where the user will see why a start failed.
-    let fail = |what: &str, e: io::Error| -> ! { child_fail(2, what, e) };
+    // From here on an exec's stderr is its own (the pipe or the terminal),
+    // which is where the user will see why it failed. A start still says
+    // why on its report pipe, which the agent answers the start with.
+    let report = if p.start_report.is_some() { err } else { 2 };
+    let fail = |what: &str, e: io::Error| -> ! { child_fail(report, what, e) };
 
     // While still root with every capability: raising a hard limit, or
     // lowering the OOM score, needs CAP_SYS_RESOURCE.
@@ -1617,7 +1681,14 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // /etc/passwd and /etc/group.
     let (uid, gid) = resolve_user(&p.user).unwrap_or_else(|e| fail("user", e));
     // The user's /etc/group memberships and --group-add, as Docker gives them.
-    let groups = super::hostopts::supplementary_groups(&p.user, uid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
+    let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
+    // Docker makes a container's missing working directory, mkdir -p, as
+    // the container's root, so whichever user runs in it can enter it.
+    // SAFETY: valid NUL-terminated path.
+    if console && unsafe { libc::chdir(p.cwd.as_ptr()) } != 0 {
+        // SAFETY: the bytes came from a CString, so they are a valid path.
+        let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
+    }
 
     for cap in 0..=LAST_CAP {
         if !p.privileged && p.caps & (1 << cap) == 0 {
@@ -1650,19 +1721,15 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             fail("switch user", io::Error::last_os_error());
         }
         if libc::chdir(p.cwd.as_ptr()) != 0 {
-            // Docker creates the whole working directory path, like mkdir -p.
-            let _ = fs::create_dir_all(std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()));
+            if !console {
+                let _ = fs::create_dir_all(std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()));
+            }
             if libc::chdir(p.cwd.as_ptr()) != 0 {
                 fail("working directory", io::Error::last_os_error());
             }
         }
     }
 
-    let exe = find_executable(p).unwrap_or_else(|| {
-        fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
-    });
-    let mut argv: Vec<*const libc::c_char> = p.argv.iter().map(|a| a.as_ptr()).collect();
-    argv.push(std::ptr::null());
     // Docker sets HOME from the user's passwd entry when the image and the
     // run do not: /root for root, else / if the user has no entry.
     let home = (!p.envp.iter().any(|e| e.as_bytes().starts_with(b"HOME="))).then(|| {
@@ -1674,9 +1741,17 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         envp.push(h.as_ptr());
     }
     envp.push(std::ptr::null());
-    if console && p.init {
-        super::pid1::run(&exe, argv.as_ptr(), envp.as_ptr(), p.tty);
-    }
+    // With `--init` the program is docker-init's to find, so one that is
+    // not there ends the container with 127, as tini does, not the start.
+    let (exe, mut argv) = if console && p.init {
+        (super::pid1::PATH.to_owned(), [super::pid1::PATH.as_ptr(), c"--".as_ptr()].into_iter().chain(p.argv.iter().map(|a| a.as_ptr())).collect::<Vec<_>>())
+    } else {
+        let exe = find_executable(p).unwrap_or_else(|| {
+            fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
+        });
+        (exe, p.argv.iter().map(|a| a.as_ptr()).collect())
+    };
+    argv.push(std::ptr::null());
     // The program starts as Docker would start it: nothing blocked and
     // SIGPIPE at its default. The agent blocks SIGCHLD for its signalfd and
     // Rust ignores SIGPIPE, and both survive exec: with SIGCHLD blocked, a
@@ -1935,7 +2010,8 @@ fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
     };
     let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("unknown {what} {user}"));
     let (uid, primary_gid) = match u.parse::<u32>() {
-        Ok(id) => (id, lookup_gid_for_uid(id).unwrap_or(id)),
+        // A uid /etc/passwd does not name runs in group 0, as with runc.
+        Ok(id) => (id, lookup_gid_for_uid(id).unwrap_or(0)),
         Err(_) => lookup("/etc/passwd", u).ok_or_else(|| not_found("user"))?,
     };
     let gid = match g {

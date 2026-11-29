@@ -42,6 +42,48 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
+/// Streams a layer tar into the store, reading it as a tar on the way, as
+/// `docker import` unpacks it: an archive that is not one, or that ends
+/// early, is refused and nothing is kept. Returns the blob's digest (the
+/// layer's diff ID) and size.
+pub fn ingest_tar(store: &Store, src: impl Read) -> io::Result<(String, u64)> {
+    struct Tee<R, W> {
+        src: R,
+        out: W,
+        ended: bool,
+        broken: bool,
+    }
+    impl<R: Read, W: Write> Read for Tee<R, W> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.src.read(buf).inspect_err(|_| self.broken = true)?;
+            self.ended |= n == 0 && !buf.is_empty();
+            self.out.write_all(&buf[..n]).inspect_err(|_| self.broken = true)?;
+            Ok(n)
+        }
+    }
+    let mut tee = Tee { src: Capped { inner: src, left: MAX_BLOB }, out: store.ingest()?, ended: false, broken: false };
+    let checked = (|| -> io::Result<()> {
+        let mut archive = tar::Archive::new(&mut tee);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let size = entry.size();
+            if io::copy(&mut entry, &mut io::sink())? != size {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = checked {
+        return Err(match (tee.broken, tee.ended) {
+            (true, _) => e,
+            (false, true) => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
+            (false, false) => io::Error::new(io::ErrorKind::InvalidData, "invalid tar header"),
+        });
+    }
+    io::copy(&mut tee, &mut io::sink())?;
+    tee.out.finish()
+}
+
 /// Reads an archive into the store. Returns the images it named.
 ///
 /// Any failure undoes what this load ingested (blobs no image recorded
@@ -360,6 +402,30 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ctrs-archive-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn an_imported_layer_must_read_as_a_whole_tar() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, "etc/hello", &b"hello"[..]).unwrap();
+        let whole = tar.into_inner().unwrap();
+        let (digest, size) = ingest_tar(&store, &whole[..]).unwrap();
+        assert_eq!((digest, size), (crate::store::sha256_digest(&whole), whole.len() as u64));
+        for bad in [&b"not a tar archive\n"[..], &whole[..600]] {
+            let e = ingest_tar(&store, bad).unwrap_err();
+            assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned()));
+        }
+        let e = ingest_tar(&store, &[7u8; 1024][..]).unwrap_err();
+        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::InvalidData, "invalid tar header".to_owned()));
+        let blobs = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
+        assert_eq!(blobs, 1, "a refused layer leaves no blob");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
