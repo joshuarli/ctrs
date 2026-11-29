@@ -4,7 +4,7 @@
     tests/client/trial/trial.py --ctrs unix://CTRS_SOCKET --reference unix://REFERENCE_SOCKET \
         [--client target/release/ctrs] [--docker /opt/homebrew/bin/docker] \
         [--work .work/trial] [--sources ~/repos] [--project NAME]... \
-        [--cell ctrs|reference]... [--rev NAME=REV]...
+        [--cell ctrs|reference]... [--rev NAME=REV]... [--engine-control CELL=COMMAND]...
 
 It runs on Apple silicon macOS and on arm64 Linux. Each project in
 PROJECTS is cloned with `git clone --local` from SOURCES/NAME (--sources,
@@ -36,11 +36,23 @@ The reference engine runs in a devbox on the ctrs engine (README.md); a bind
 mount's source must exist inside it at the same path, so the devbox mounts
 --work at its own path.
 
+The lifecycle project has no repository; its steps run in a directory of
+the cell's own. It leaves containers under every restart policy, a named
+volume, a network with a fixed address, a published port, a Compose
+project and three client streams (`logs -f`, `wait`, `events`), then has
+the cell's engine stopped, started and restarted, and compares what
+survives and what the client says while the engine is down. Its engine
+steps run the cell's --engine-control COMMAND through /bin/sh with the
+action (stop, start or restart) as $1, in the harness's own environment
+and outside the sandbox, then wait up to ENGINE_WAIT seconds until the
+engine answers again, or for stop no longer answers.
+
 Compared, per step: the exit status and the facts the step names, read
 through the Engine API of the cell's engine (image config, tags, layer
 count), from files the step leaves (image archives, built binaries) and
-from its output, with the clone, the cell's home, its engine's socket and
-sha256 digests normalized. Wall time is recorded, not compared. Raw
+from its output, with the clone, the cell's home, its engine's socket,
+sha256 digests, absolute times and the addresses Go prints for pointers
+normalized. Wall time is recorded, not compared. Raw
 outputs and facts go to WORK/results/PROJECT/STEP/CELL/, the comparison
 to WORK/results.json, and the table to stdout. A cell's facts from an earlier run are compared
 when --cell runs only the other one. Exits 0 when every step's facts
@@ -49,6 +61,7 @@ agree, 1 otherwise, 2 on usage errors.
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -84,6 +97,7 @@ CONFIG_FIELDS = ('Entrypoint', 'Cmd', 'Env', 'WorkingDir', 'User', 'StopSignal',
                  'Volumes', 'Labels', 'Healthcheck', 'Shell', 'OnBuild')
 ELF_MACHINES = {62: 'x86-64', 183: 'aarch64'}
 STOP_GRACE = 15.0
+ENGINE_WAIT = 180.0
 
 
 class Usage(Exception):
@@ -107,7 +121,8 @@ class Ctx:
 
     def normalized(self, text: str) -> str:
         text = text.replace(str(self.clone), '<clone>').replace(str(self.cell.home), '<home>').replace(str(self.cell.endpoint), '<socket>')
-        return four_cell.program_name(DIGEST.sub('sha256:<digest>', text))
+        text = four_cell.TIMESTAMP.sub('<time>', four_cell.GO_POINTER.sub('0xADDRESS', DIGEST.sub('sha256:<digest>', text)))
+        return four_cell.program_name(text)
 
 
 Facts = Callable[[Ctx], dict[str, object]]
@@ -122,10 +137,21 @@ class Step:
 
 
 @dataclass(frozen=True)
+class EngineStep:
+    """The cell's engine stopped, started or restarted by its
+    --engine-control command, outside the cell; then the harness waits
+    until the engine answers, or no longer does."""
+    name: str
+    action: str
+    facts: tuple[Facts, ...] = ()
+
+
+@dataclass(frozen=True)
 class Project:
     name: str
-    revision: str
-    steps: tuple[Step, ...]
+    # None: no repository; the steps run in a directory of the cell's own.
+    revision: str | None
+    steps: tuple[Step | EngineStep, ...]
 
 
 def stdout(ctx: Ctx) -> dict[str, object]:
@@ -214,11 +240,66 @@ def archive(rel: str) -> Facts:
     return facts
 
 
+def tags(ref: str) -> Facts:
+    def facts(ctx: Ctx) -> dict[str, object]:
+        found = ctx.cell.engine.image(ref)
+        return {f'image {ref} tags': 'missing' if found is None else sorted(found.get('RepoTags') or [])}
+    return facts
+
+
+def containers(label: str) -> Facts:
+    """Each labelled container's state, restart policy and restart count,
+    by name."""
+    def facts(ctx: Ctx) -> dict[str, object]:
+        found = {}
+        for c in ctx.cell.engine.containers(label):
+            i = ctx.cell.engine.inspect(c['Id'])
+            state = i.get('State') or {}
+            found[i['Name'].lstrip('/')] = {'Status': state.get('Status'), 'ExitCode': state.get('ExitCode'), 'RestartCount': i.get('RestartCount'),
+                                            'RestartPolicy': ((i.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name')}
+        return {'containers': dict(sorted(found.items()))}
+    return facts
+
+
 KACHE_TAG = 'kache-builder:aarch64-unknown-linux-musl'
 KACHE_RUN = f'docker run --rm --init -e CI -v "$PWD:/kache" -w /kache {KACHE_TAG}'
 TINYLAND_TAG = 'bctl/ref-alpine-tinyland:latest'
 BCTL_TAG = 'bctl/ref-alpine-chromium:latest'
 BCTL_ARCHIVE = '.work/images/ref-alpine-chromium.tar'
+
+LC_IMAGE = 'c11lc/alpine:1'
+LC_LABEL = 'c11.lifecycle=1'
+LC_PORT = 47181
+
+
+def lc_loop(code: int) -> str:
+    """A program that says it started, then ends with CODE on SIGTERM."""
+    return f"sh -c 'echo started; trap \"exit {code}\" TERM; while :; do sleep 1; done'"
+
+
+LC_SHOW = 'show() { echo "== $*"; "$@" 2>&1; echo "-- exit $?"; }; '
+LC_STATE = LC_SHOW + '; '.join([
+    f"show sh -c \"docker ps -a --filter label={LC_LABEL} --format '{{{{.Names}}}} {{{{.State}}}}' | sort\"",
+    f'show docker run --rm -v lc-data:/data {LC_IMAGE} cat /data/f',
+    "show docker network inspect lc-net --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'",
+    "show docker inspect lc-unless --format '{{(index .NetworkSettings.Networks \"lc-net\").IPAddress}}'",
+    'show docker port lc-unless',
+    'show docker logs lc-always',
+    "show docker compose -p lc ps --format '{{.Service}} {{.State}}'",
+    f"show sh -c \"docker volume ls --filter label={LC_LABEL} --format '{{{{.Name}}}}'; docker network ls --filter label={LC_LABEL} --format '{{{{.Name}}}}'\"",
+    "show sh -c \"sleep 1; docker events --since \\$(cat streams/t0) --until \\$(date +%s) --filter container=lc-always --format '{{.Action}}'\"",
+])
+LC_COMPOSE = f'''services:
+  app:
+    image: {LC_IMAGE}
+    command: ["sh", "-c", "echo started; trap 'exit 0' TERM; while :; do sleep 1; done"]
+    restart: unless-stopped
+    labels: ["{LC_LABEL}"]
+    volumes: ["cache:/cache"]
+volumes:
+  cache: {{}}
+'''
+LC_STREAMS = ('logs', 'wait', 'events')
 
 PROJECTS = (
     Project('kache', '29d42b811f9417f4788b08b7c2179cd0dff206b6', (
@@ -243,6 +324,55 @@ PROJECTS = (
              (stdout,)),
         Step('load', f'docker rmi {BCTL_TAG} && docker load -i {BCTL_ARCHIVE} && docker run --rm {BCTL_TAG} check',
              (stdout, stderr, image(BCTL_TAG))),
+    )),
+    Project('lifecycle', None, (
+        Step('image', f'docker pull -q public.ecr.aws/docker/library/alpine:3.22 >/dev/null && docker tag public.ecr.aws/docker/library/alpine:3.22 {LC_IMAGE}',
+             (tags(LC_IMAGE),)),
+        Step('setup', '; '.join([
+            'set -e',
+            f'docker volume create --label {LC_LABEL} lc-data >/dev/null',
+            f"docker run --rm -v lc-data:/data {LC_IMAGE} sh -c 'echo kept > /data/f'",
+            f'docker network create --label {LC_LABEL} --subnet 10.252.71.0/24 lc-net >/dev/null',
+            f'docker run -d --name lc-always --label {LC_LABEL} --restart always {LC_IMAGE} {lc_loop(0)} >/dev/null',
+            f'docker run -d --name lc-unless --label {LC_LABEL} --restart unless-stopped --network lc-net --ip 10.252.71.10 '
+            f'-v lc-data:/data -p 127.0.0.1:{LC_PORT}:8080 {LC_IMAGE} {lc_loop(0)} >/dev/null',
+            f'docker run -d --name lc-unless-stopped --label {LC_LABEL} --restart unless-stopped {LC_IMAGE} {lc_loop(0)} >/dev/null',
+            'docker stop -t 5 lc-unless-stopped >/dev/null',
+            f'docker run -d --name lc-onfail --label {LC_LABEL} --restart on-failure:3 {LC_IMAGE} {lc_loop(7)} >/dev/null',
+            f'docker run -d --name lc-no --label {LC_LABEL} {LC_IMAGE} {lc_loop(0)} >/dev/null',
+            f'docker create --name lc-created --label {LC_LABEL} {LC_IMAGE} true >/dev/null',
+            f"docker run --name lc-exited --label {LC_LABEL} {LC_IMAGE} sh -c 'exit 3' || [ $? = 3 ]",
+        ]) + f"\ncat > compose.yaml <<'EOF'\n{LC_COMPOSE}EOF\ndocker compose -p lc up -d --wait > compose-up.out 2>&1",
+             (stdout, stderr, containers(LC_LABEL))),
+        Step('streams', 'mkdir -p streams || exit; date +%s > streams/t0; '
+                        '( docker logs -f lc-always > streams/logs.out 2> streams/logs.err; echo $? > streams/logs.exit ) & '
+                        '( docker wait lc-no > streams/wait.out 2> streams/wait.err; echo $? > streams/wait.exit ) & '
+                        "( docker events --filter container=lc-always --format '{{.Action}}' > streams/events.out 2> streams/events.err; echo $? > streams/events.exit ) & "
+                        'sleep 3'),
+        EngineStep('stop', 'stop'),
+        Step('down-ps', 'docker ps', (stdout, stderr)),
+        Step('down-run', f'docker run --rm {LC_IMAGE} true', (stdout, stderr)),
+        Step('down-logs', 'docker logs lc-always', (stdout, stderr)),
+        Step('down-info', "docker info --format '{{.ServerVersion}}'", (stdout, stderr)),
+        Step('down-version', "docker version --format '{{.Server.Version}}'", (stdout, stderr)),
+        Step('down-login', 'echo pw | docker login -u c11 --password-stdin 127.0.0.1:9', (stdout, stderr)),
+        Step('down-buildx', 'docker buildx ls', (stdout, stderr)),
+        Step('down-compose', 'docker compose -p lc ps', (stdout, stderr)),
+        Step('down-streams', 'i=0; while [ $i -lt 60 ] && ! { [ -f streams/logs.exit ] && [ -f streams/wait.exit ] && [ -f streams/events.exit ]; }; do sleep 1; i=$((i + 1)); done; '
+                             + ' '.join(f'echo "== {s} exit $(cat streams/{s}.exit)"; cat streams/{s}.out; echo "-- stderr"; cat streams/{s}.err;' for s in LC_STREAMS),
+             (stdout,)),
+        EngineStep('start', 'start', (containers(LC_LABEL),)),
+        Step('after-start', LC_STATE, (stdout,)),
+        Step('settled', 'sleep 10', (containers(LC_LABEL),)),
+        EngineStep('restart', 'restart', (containers(LC_LABEL),)),
+        Step('after-restart', 'sleep 10; ' + LC_STATE, (stdout, containers(LC_LABEL))),
+        Step('cleanup', '; '.join([
+            'docker compose -p lc down -v > compose-down.out 2>&1',
+            f'docker rm -f $(docker ps -aq --filter label={LC_LABEL}) >/dev/null',
+            'docker volume rm lc-data >/dev/null',
+            'docker network rm lc-net >/dev/null',
+            f'docker rmi {LC_IMAGE} >/dev/null',
+        ])),
     )),
 )
 
@@ -359,6 +489,30 @@ class Cell:
                    round(time.monotonic() - start, 1))
 
 
+    def answers(self) -> bool:
+        try:
+            self.engine.version()
+            return True
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+
+    def control(self, command: str, action: str, art: Path) -> Run:
+        start = time.monotonic()
+        with (art / 'out').open('wb') as out, (art / 'err').open('wb') as err:
+            try:
+                code: int | None = subprocess.run(['/bin/sh', '-c', command, 'engine-control', action], stdin=subprocess.DEVNULL,
+                                                  stdout=out, stderr=err, timeout=ENGINE_WAIT, check=False).returncode
+            except subprocess.TimeoutExpired:
+                code = None
+        deadline = time.monotonic() + ENGINE_WAIT
+        while code is not None and self.answers() != (action != 'stop'):
+            if time.monotonic() > deadline:
+                code = None
+            time.sleep(0.5)
+        return Run(code, (art / 'out').read_text(errors='replace'), (art / 'err').read_text(errors='replace'),
+                   round(time.monotonic() - start, 1))
+
+
 def stop(p: subprocess.Popen) -> None:
     os.killpg(p.pid, signal.SIGINT)
     try:
@@ -371,14 +525,23 @@ def stop(p: subprocess.Popen) -> None:
             p.wait()
 
 
-def run_cell(cell: Cell, sources: Path, project: Project, revision: str, results: Path) -> None:
-    clone = cell.clone(sources, project.name, revision)
+def run_cell(cell: Cell, sources: Path, project: Project, revision: str | None, results: Path, control: str | None) -> None:
+    if revision is None:
+        clone = cell.root / project.name
+        clone.mkdir()
+    else:
+        clone = cell.clone(sources, project.name, revision)
     for step in project.steps:
         art = results / project.name / step.name / cell.name
         shutil.rmtree(art, ignore_errors=True)
         art.mkdir(parents=True)
-        command = step.command.replace('{art}', shlex.quote(str(art)))
-        run = cell.run(command, clone, art, step.timeout)
+        if isinstance(step, EngineStep):
+            assert control is not None, 'main refuses engine steps without --engine-control'
+            command = f'engine {step.action}'
+            run = cell.control(control, step.action, art)
+        else:
+            command = step.command.replace('{art}', shlex.quote(str(art)))
+            run = cell.run(command, clone, art, step.timeout)
         ctx = Ctx(cell, clone, art, run)
         facts: dict[str, object] = {'exit': 'timeout' if run.code is None else run.code}
         for fn in step.facts:
@@ -452,6 +615,8 @@ def main() -> int:
     parser.add_argument('--project', action='append', choices=[p.name for p in PROJECTS])
     parser.add_argument('--cell', action='append', choices=CELLS)
     parser.add_argument('--rev', action='append', default=[], metavar='NAME=REV')
+    parser.add_argument('--engine-control', action='append', default=[], metavar='CELL=COMMAND',
+                        help='a shell command that stops, starts or restarts the cell\'s engine, given the action as $1; the lifecycle project needs it')
     args = parser.parse_args()
     selected = [c for c in CELLS if not args.cell or c in args.cell]
     work = Path(args.work).resolve()
@@ -465,6 +630,13 @@ def main() -> int:
         revisions = dict(r.split('=', 1) for r in args.rev)
         if unknown := revisions.keys() - {p.name for p in PROJECTS}:
             raise Usage(f'--rev names no project: {", ".join(sorted(unknown))}')
+        controls = dict(c.split('=', 1) for c in args.engine_control)
+        if unknown := controls.keys() - set(CELLS):
+            raise Usage(f'--engine-control names no cell: {", ".join(sorted(unknown))}')
+        projects = [p for p in PROJECTS if not args.project or p.name in args.project]
+        for project in projects:
+            if any(isinstance(step, EngineStep) for step in project.steps) and (missing := [c for c in selected if c not in controls]):
+                raise Usage(f'the {project.name} project stops and starts engines: give --engine-control for {", ".join(missing)}')
         client, docker = Path(args.client).resolve(), Path(args.docker)
         if 'reference' in selected and (version := docker_version(docker)) != plugins_build.ORACLE_VERSION:
             raise Usage(f'{docker} is Docker CLI {version}; the trial needs {plugins_build.ORACLE_VERSION}')
@@ -488,13 +660,12 @@ def main() -> int:
         raise SystemExit(f'{args.reference} is Docker Engine {engines["reference"].get("Version")}; the trial needs {REFERENCE_ENGINE}')
     results = work / 'results'
     plugins = install_plugins(work / 'plugins')
-    projects = [p for p in PROJECTS if not args.project or p.name in args.project]
     argv = {'ctrs': [str(client), 'client'], 'reference': [str(docker)]}
     cells = [Cell(name, endpoint[name], argv[name], work, plugins) for name in selected]
     try:
         for project in projects:
             for cell in cells:
-                run_cell(cell, Path(args.sources), project, revisions.get(project.name, project.revision), results)
+                run_cell(cell, Path(args.sources), project, revisions.get(project.name, project.revision), results, controls.get(cell.name))
     finally:
         for cell in cells:
             cell.tmp.close()

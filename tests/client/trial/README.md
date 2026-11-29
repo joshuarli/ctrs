@@ -122,13 +122,15 @@ guest kernel and run natively on arm64.
 
 3. With `DOCKER_HOST` and `DOCKER_CONFIG` naming the macOS engine as
    above, start the Linux engine in a container with its data on volumes,
-   and copy the harness, the binaries and the source in. `docker cp` keeps
-   the Mac's owner, which git refuses as root, hence the `chown`:
+   and copy the harness, the binaries and the source in. `ctrs engine
+   start` leaves the daemon to PID 1, so PID 1 must reap it, as a host's
+   init does: `tini`, a name the Docker check does not match. `docker cp`
+   keeps the Mac's owner, which git refuses as root, hence the `chown`:
 
    ```sh
    docker run -d --name c5blx --privileged --tmpfs /run -v c5blx-state:/var/lib/ctrs \
-       -v c5blx-data:/data -v c5blx-trial:/trial -e CTRS_DATA_DIR=/data alpine:3.22 tail -f /dev/null
-   docker exec c5blx apk add -q python3 git curl
+       -v c5blx-data:/data -v c5blx-trial:/trial -e CTRS_DATA_DIR=/data --entrypoint /bin/sh alpine:3.22 \
+       -c 'apk add -q python3 git curl tini && exec tini -s -- tail -f /dev/null'
    docker exec c5blx mkdir -p /opt/ctrs /trial/harness /trial/sources /trial/tmp
    docker cp target/linux/release/ctrs c5blx:/opt/ctrs/ctrs
    docker cp target/linux/release/ctrs-init c5blx:/opt/ctrs/ctrs-init
@@ -168,10 +170,52 @@ guest kernel and run natively on arm64.
        --work /trial/trial --sources /trial/sources --project kache
    ```
 
+## Run the lifecycle trial
+
+`--project lifecycle` needs no checkout. Its engine steps run each
+cell's `--engine-control` command with `stop`, `start` or `restart` as
+`$1`. Docker's own messages do not depend on the client's platform once
+paths are normalized, so one reference run in the Linux devbox serves
+both ctrs cells.
+
+1. In the Linux devbox, `dockerd-control` stops its Docker Engine with
+   SIGTERM and waits for it to exit, or starts it again with
+   `devbox-init` and the options above. Copy it in and run the reference
+   cell:
+
+   ```sh
+   docker cp tests/client/trial/dockerd-control c5blxref:/opt/oracle/dockerd-control
+   docker exec -e TMPDIR=/work/c5b/tmp c5blxref python3 -I /work/c5b/harness/tests/client/trial/trial.py \
+       --cell reference --reference unix:///var/run/docker.sock --docker /opt/oracle/docker \
+       --work /work/c5b/lc --project lifecycle --engine-control 'reference=/opt/oracle/dockerd-control "$1"'
+   docker cp c5blxref:/work/c5b/lc/results .work/tmp/lc/
+   ```
+
+2. Linux ctrs, after copying those results into `c5blx:/trial/lc/results`:
+
+   ```sh
+   docker exec -e TMPDIR=/trial/tmp c5blx python3 -I /trial/harness/tests/client/trial/trial.py \
+       --cell ctrs --ctrs unix:///root/.local/share/ctrs/run/docker.sock --client /opt/ctrs/ctrs \
+       --work /trial/lc --project lifecycle --engine-control 'ctrs=/opt/ctrs/ctrs engine "$1"'
+   ```
+
+3. macOS ctrs, on an engine of its own, since restarting the engine that
+   hosts the devbox and `c5blx` would stop them too. A script that runs
+   `ctrs engine "$1"` with that engine's `CTRS_DATA_DIR`, `CTRS_STATE_DIR`,
+   `CTRS_SOCKET`, `CTRS_GUEST_DIR` and `HOME` starts it and controls it:
+
+   ```sh
+   mkdir -p .work/lc && cp -R .work/tmp/lc/results .work/lc/
+   LC_CONTROL start
+   TMPDIR=$PWD/.work/tmp python3 -I tests/client/trial/trial.py --cell ctrs \
+       --ctrs unix://$HOME/.s/c5blc.sock --work .work/lc --project lifecycle --engine-control "ctrs=LC_CONTROL \"\$1\""
+   ```
+
 ## Stop and clean up
 
 ```sh
 DOCKER_HOST=unix://$HOME/.s/c5b.sock DOCKER_CONFIG=$e/dockercfg /opt/homebrew/bin/docker rm -f c5bref c5blx c5blxref
+LC_CONTROL stop
 kill RELAY_PID ENGINE_PID
-rm -rf .work/trial .work/engine .work/sources .work/dl
+rm -rf .work/trial .work/lc .work/engine .work/sources .work/dl
 ```

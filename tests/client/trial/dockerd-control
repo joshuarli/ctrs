@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+case $1 in
+stop)
+    pid=$(cat /var/run/docker.pid)
+    kill -TERM "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+    ;;
+start)
+    setsid sh -c 'exec /usr/local/sbin/devbox-init --bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24 >> /var/log/dockerd.log 2>&1' </dev/null >/dev/null 2>&1 &
+    ;;
+restart)
+    "$0" stop
+    "$0" start
+    ;;
+*)
+    echo "usage: dockerd-control stop|start|restart" >&2
+    exit 2
+    ;;
+esac
