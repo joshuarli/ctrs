@@ -174,7 +174,9 @@ guest kernel and run natively on arm64.
 
 `--project lifecycle` needs no checkout. Its engine steps run each
 cell's `--engine-control` command with `stop`, `start` or `restart` as
-`$1`. Docker's own messages do not depend on the client's platform once
+`$1`. Its `image` step compares every name of the image it pulls, so
+neither engine may hold other names for ECR Public's `alpine:3.22`, such
+as the four-cell runner's fixture tags. Docker's own messages do not depend on the client's platform once
 paths are normalized, so one reference run in the Linux devbox serves
 both ctrs cells.
 

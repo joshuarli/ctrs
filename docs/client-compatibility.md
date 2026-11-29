@@ -246,6 +246,36 @@ Lane C10 made `ctrs client` follow `currentContext` (CTRS-118) and added
 | `tests/client/plugins.py` | 24 / 24 (`current_context` new, failing at `eafd336`) |
 | `cargo test -p ctrs -p ctrs-image` | 476 / 0: ctrs unit 372, `client_offline` 16, `client_streams` 11, `engine_stop` 1, `help` 4, ctrs-image 72; `client_offline`'s `contexts_resolve_from_the_selected_config_directory` fails at the base |
 
+### Lane C11 run
+
+Lane C11 made a new login fall back to a client-side login when the
+engine gives no answer (CTRS-145), made `run.py --plugins` refuse a
+missing `ctrs-client` link (CTRS-146), and ran the owner-project trial on
+Linux and an engine lifecycle trial
+([owner-project trial](#owner-project-trial); decisions.md, 2026-11-29,
+lane C11). Then it ran every client suite again.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c11-linux-trial`: `f568459` for the four-cell run, `config.py`, `plugins.py` and `manifest_auth.py`; the client code is `46b9898`'s, which later commits changed only in tests and a refactor (`0f7b5b3`) |
+| `ctrs client` | `target/release/ctrs` of `cargo xtask host` at `ac6c333`, with its `ctrs-client` link, sha256 `dfabdc606de5d730b3cc260a07718d34599b2a98a1977f42ff9847f408510879` |
+| Docker CLI | 29.10.0 (Homebrew), as above; buildx 0.39.0 from the pinned release for the plugin credential cases |
+| Reference engine | Docker Engine 29.5.2, API 1.54, in the devbox `c11ref` (`examples/devbox` on ECR Public's `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`), reached at `unix://$HOME/.s/c11ref.sock` through `tests/client/relay.py` |
+| ctrs engine | the lane's private engine (own data root, state, socket and home under the worktree's `.work/`), `CTRS_CPUS=8`, `CTRS_MEMORY_MIB=12288`, API 1.47, guest `Image` `97fbf7cea0fa869b…` and initramfs `d5f1cde93deee4ae…` built at the base; it also hosts the devbox |
+| Registries | `registry:2` with htpasswd authentication on a network the devbox joins: plain HTTP on the Mac's `127.0.0.1:55210` and TLS with a self-signed certificate on `127.0.0.1:55211`, both relayed to the same addresses inside the devbox; emptied and restarted before every registry cell |
+| Fixtures | `alpine:3.22`, `busybox:1.37` and `registry:2` from ECR Public, tagged on both engines |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 596 cases | Client 594 / 2: C7's Docker oracle defect (`c3 pty raw mode restored after hangup`) and `buildx push selected config`, which the relative `--plugins` this run was given broke for both clients alike (fixed in `f5c9a38`; the six plugin cases again: client 6 / 6, that case passing in every cell). Integrated 509 pass, 85 engine gap, 2 fail, the same two. Engine 499 pass, 12 identity, 85 differ |
+| `tests/client/login_fallback.py` (new) | Linux 18 / 18 in five runs, where the client at the base failed 17 (the one it passed is the stored-credential login, which does not fall back); macOS 4 / 4 with the 14 that need Go to trust a test CA skipped |
+| `tests/client/manifest_auth.py` | 20 / 20 |
+| `tests/client/config.py` | 271 / 0 |
+| `tests/client/plugins.py` | 24 / 24 |
+| `tests/client/test_run.py` (new) | 3 / 3; at the base the two refusal tests fail |
+| `cargo test -p ctrs` | unit 372, `client_offline` 17 (`login_without_an_engine_answer_asks_the_registry_itself` fails at the base), `client_streams` 11, `engine_stop` 1, `help` 4; all pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+
 ## Clean install
 
 `tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
@@ -422,6 +452,75 @@ their size: CI's in-image `make test`, `make cc-oracle` and `make e2e`
 for the oracle cohort). `smoke` builds the same crate through the same
 `musl-cargo` path.
 
+### kache on Linux
+
+Lane C11 ran the same kache steps with both cells on arm64 Linux. The
+ctrs cell ran where no Docker program or socket exists, so each cell ran
+on its own Linux host and the ctrs run compared with the reference run's
+results ([README](../tests/client/trial/README.md#run-it-on-arm64-linux)).
+
+| Identity | Value |
+| --- | --- |
+| Source | harness at `48ef4ee` (lane `lane/c11-linux-trial`), binaries at the base `0ad5314`, run 2026-11-29 14:48 to 14:54 UTC on fresh build caches |
+| `ctrs client` | the Linux `ctrs` of `cargo xtask linux`, with its `ctrs-client` link, sha256 `c794c9e02a944a4d8eac55f5af67dfa4d1905d2b8188b11ced70e8d763ec6cff` |
+| Docker CLI | 29.10.0 for linux-aarch64 from Docker's static release (build `fdd4b8e`, the Homebrew CLI's commit), sha256 `9e043c9fae2e739e8f51032e1513f6c9958cd3d8206f6e9bd72834e65144f441` |
+| Plugins, both cells | Compose v5.5.0 and buildx v0.39.0 linux-arm64 at the pinned digests |
+| ctrs engine | the Linux `ctrs daemon` as root in a privileged `alpine:3.22` container with its data root on a volume, Linux 6.18.58 aarch64; `plugins_build.docker_on_linux()` found nothing there |
+| Reference engine | Docker Engine 29.5.2, API 1.54, in a devbox, with the Docker CLI beside it, so its bind mounts are its own disk's |
+| Host of both | the lane's private macOS ctrs engine, `CTRS_CPUS=8`, `CTRS_MEMORY_MIB=12288`, guest `Image` `97fbf7cea0fa869b…`, initramfs `d5f1cde93deee4ae…`; native arm64, no emulation |
+| Project | kache `29d42b811f94`, a depth-1 repository of that commit made from a `git clone --local` of `~/repos/kache`, cloned once per cell |
+
+| Step | ctrs cell | Reference cell | Comparison |
+| --- | --- | --- | --- |
+| image | exit 0 in 62.6 s; 15 layers, `Cmd ["/bin/sh"]`, `WorkingDir /`, the 8 `Env`; the iidfile names the tagged image; the same five metadata keys | exit 0 in 82.9 s; the same | `Variant` is `""` on ctrs and absent on Docker (CTRS-75) |
+| init | `docker-init`, and the shell is not PID 1; 4.8 s | the same; 1.4 s | same |
+| make-build | exit 2: `musl-cargo: unknown build mode: dev` | the same | same |
+| smoke | exit 0 in 27.9 s: `kache 2.0.0-rc.2`; both binaries aarch64 ELF in the clone | exit 0 in 35.6 s; the same | same |
+
+Verdict: on Linux, as on macOS, kache's image build and in-image Rust
+build work through `ctrs client` with Docker's result, and the one
+differing fact is CTRS-75's.
+
+### Engine lifecycle
+
+trial.py's `lifecycle` project (lane C11) runs C5's restart and
+persistence cases through the client. It leaves containers under every
+restart policy, a named volume holding a file, a network with a fixed
+address, a published port, a Compose project with `restart:
+unless-stopped`, and three client streams (`logs -f`, `wait`, `events`),
+then has the engine stopped, started and restarted by each cell's own
+`--engine-control` command and compares the containers' states through
+the Engine API and the client's words throughout.
+
+| Identity | Value |
+| --- | --- |
+| Source | harness at `82a5d56`, run 2026-11-29 15:44 to 15:48 UTC, the third run of each cell; the earlier two at `f568459` gave the same comparison |
+| Linux ctrs cell | the Linux `ctrs` of `cargo xtask linux` at `46b9898`, sha256 `fe096ddc40be6699ba85deb5f8b72c83c5340e4f60ea3ccdb1b85c6655638003`, in the Linux host above with `tini` as PID 1; `ctrs engine stop`, `start` and `restart` |
+| macOS ctrs cell | `target/release/ctrs` of `cargo xtask host` at `ac6c333`, sha256 `dfabdc606de5d730b3cc260a07718d34599b2a98a1977f42ff9847f408510879`, under the trial's sandbox, on a private engine of its own (`CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`), started and controlled by `ctrs engine` |
+| Reference cell | the Linux Docker CLI 29.10.0 beside Docker Engine 29.5.2 in the devbox; `tests/client/trial/dockerd-control` stops dockerd with SIGTERM, waits for it to exit and starts it again inside the running devbox. One reference run serves both ctrs cells: Docker's words do not depend on the client's platform once paths are normalized |
+
+| Phase | What the steps check | Reference | Linux ctrs | macOS ctrs |
+| --- | --- | --- | --- | --- |
+| setup | `always`, `unless-stopped` (with the network, its fixed address, the volume and the port), `unless-stopped` then `stop`, `on-failure:3` exiting 7 on SIGTERM, `no`, a created and an exited (3) container; `compose up -d --wait` | all as made | same | same |
+| streams across the stop | `logs -f lc-always`, `wait lc-no`, `events --filter container=lc-always` | `logs -f` ends 0 after the line; `wait` prints 0; `events` prints `kill`, `stop`, `die` and ends 0 | **engine gap E47**: `events` prints `die`, then `unexpected EOF`, exit 1 | same as Linux |
+| engine down | `ps`, `run`, `logs`, `info --format`, `version --format`, `compose ps` | exit 1: `failed to connect to the docker API at unix://SOCKET; check if the path is correct and if the daemon is running: dial unix SOCKET: connect: no such file or directory`, after an empty line for `info` and `version` | same: ctrs removes its socket when it stops, as dockerd does | same |
+| | `buildx ls` | exit 0: `default*` with status `error`, and `Cannot load builder default: …` | same | same |
+| | `login -u … --password-stdin 127.0.0.1:9` | the client-side login: the logrus line, then `Get "https://127.0.0.1:9/v2/": dial tcp 127.0.0.1:9: connect: connection refused`, exit 1 | same (CTRS-145) | same |
+| after start, after 10 s, after restart | each container's state, exit code, restart count and policy | `always`, both running `unless-stopped`, Compose's app and `on-failure:3` running; `no` exited 0; the stopped `unless-stopped` exited 0; created and exited (3) kept; every `RestartCount` 0 | **engine gap E46**: `on-failure:3` stays exited 7; the rest the same | same as Linux |
+| | the volume's file, the subnet, the fixed address, `port`, `logs`, `compose ps`, the labelled volume and network, `events` since before the stop | `kept`; `10.252.71.0/24`; `10.252.71.10`; `8080/tcp -> 127.0.0.1:47181`; one `started` line per start (2, then 3); `app running`; both listed; only the `start` after the engine came back | same | same |
+| cleanup | `compose down -v`, `rm -f`, `volume rm`, `network rm`, `rmi` | exit 0 | same | same |
+
+No macOS step's output held a sandbox refusal. Not compared, as no
+reference does the same: macOS sleep and wake, the VM's boot, the
+`ctrs engine` command itself (a stop took 0.6 to 1.0 s on the ctrs
+engines and 2.1 s on dockerd, a start 0.1 to 0.5 s on all three), a
+client meeting an engine that is
+still starting (every engine control returns only once the socket
+answers), and an engine that crashes rather than stops. Running `ctrs
+engine` in a container needs a PID 1 that reaps: `ctrs engine start`
+leaves the daemon to PID 1, and `ctrs engine stop` waits out its 150 s
+for a daemon that exited but was never reaped (ticketed).
+
 ### bctl
 
 bctl builds its images with `images/build.sh IMAGE`: `docker build -q
@@ -470,9 +569,12 @@ Chromium archive with its `.sha256` and `.acceptance.json`.
 | --- | --- | --- |
 | `GET /images/NAME/json` has `"Variant": ""` for an image without a variant, where Docker omits the key; `crates/ctrs/src/daemon/api.rs` writes it unconditionally. Both clients' `image inspect` print it against ctrs; `--format '{{.Variant}}'` prints the same empty line on both engines. | ctrs engine gap (E8) | CTRS-75 |
 | Errors begin `ctrs client:` and name `ctrs client run --help` where Docker writes `docker`. | intentional (`run.py`'s declared name normalization, which the trial applies) | none |
+| At engine start, an `on-failure` container that the engine's own stop left with a non-zero exit stays exited; Docker starts it again (macOS and Linux engines). | ctrs engine gap (E46) | to file |
+| At engine stop, `events` gets only `die` for a container the stop ends, and the stream breaks off (`unexpected EOF`, exit 1); Docker sends `kill`, `stop`, `die` and ends the stream (macOS and Linux engines). | ctrs engine gap (E47) | to file |
 
-The trial found no client gap and no Docker reference defect. One
-environment difference: the reference engine runs inside the ctrs VM, so
+The trial found no client gap and no Docker reference defect, and lane
+C11's Linux and lifecycle runs found none either; the lifecycle run found
+the engine gaps E46 and E47. One environment difference: the reference engine runs inside the ctrs VM, so
 its bind mount of the kache clone goes through the same virtiofs share as
 the ctrs cell's. The reference cell checks Docker's engine behavior, not
 Docker Desktop's file sharing. Neither project uses Compose, so the trial
@@ -691,6 +793,7 @@ the E7 gap.
 | Item | Engine | Client | Integrated | Evidence and notes |
 | --- | --- | --- | --- | --- |
 | `login`: `-u`, `-p`, `--password-stdin`, `SERVER` forms, stored credentials, the non-terminal refusal, terminal prompts | verified, E33 | verified | verified, E33 | `login *`, `config.py` |
+| `login` when the engine gives no answer (a missing or refused socket, an answer that is not HTTP): the registry checks a new login itself, over HTTPS alone with the certificate checked, as `loginClientSide` does; a login from stored credentials does not fall back | — | verified | — | `login_fallback.py` (lane C11, CTRS-145): Linux 18 / 18 request by request, basic and token auth, refused credentials, refresh tokens as identity tokens, 403 and 500; macOS the 4 cases that end before a certificate check, as Go reads `SSL_CERT_FILE` on Linux alone; `client_offline` `login_without_an_engine_answer_asks_the_registry_itself`; the lifecycle trial's `down-login`. Like `manifest`, it reads no `/etc/docker/certs.d` (CTRS-148) |
 | `logout` | verified | verified | verified | erases the server, its host and both URL forms |
 | `auths` in `config.json`, identity tokens | verified | verified | verified | |
 | `credsStore`, `credHelpers`, the docker-credential-* protocol | verified | verified | verified | stub helpers; get, store and erase calls compared |
@@ -780,8 +883,9 @@ fake bearer-token registry and compares every request it receives.
 | A failed `context import` or `context export` | leaves the metadata read so far, or an empty archive file | leaves nothing |
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |
 | A `manifest` store write | `os.WriteFile` over the file, so a crash can leave part of one | the whole file written in the store's root, synced, then renamed into place |
-| `manifest` through an HTTP proxy | sent through `HTTPS_PROXY` or `HTTP_PROXY` | refused with a message (lane C10) |
-| `manifest` TLS failures other than an unknown authority or a plain HTTP answer | Go's `x509` words | rustls's words |
+| `manifest` and the client-side `login` through an HTTP proxy | sent through `HTTPS_PROXY` or `HTTP_PROXY` | refused with a message (lanes C10, C11) |
+| `manifest` and client-side `login` TLS failures other than an unknown authority or a plain HTTP answer | Go's `x509` words | rustls's words |
+| A TLS handshake answered by bytes that are not TLS and do not begin `HTTP/` | `tls: first record does not look like a TLS handshake` | `http: server gave HTTP response to HTTPS client`, the words for an `HTTP/` answer (lane C11) |
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
 | An interrupted `logs -f` | exits 130, or 1 with `use of closed network connection`, as its cancellation races | exits 130; `c3 logs follow interrupted` |
 | buildx or Compose missing | `build` and `bake` point at docs.docker.com; `compose` and `buildx` are unknown commands | Docker's words, then one line naming the plugin steps of ctrs's `docs/install.md` (lane C8, CTRS-123); `plugins.py` `missing_plugins_name_the_install_steps` |
@@ -840,6 +944,8 @@ Engine 29.5.2. They belong to the engine lanes.
 | E43 | `container prune` reports `Total reclaimed space: 0B` for a removed container; Docker counts its writable layer (4.096kB for a never-started `alpine` container). |
 | E44 | `stats -a` shows `--` for a stopped container's name; Docker shows the name. |
 | E45 | `/info`'s `Swarm.LocalNodeState` is empty where Docker's is `inactive`, so `info` prints `Swarm:` with nothing after it; its `Plugins` list ctrs's own network and log drivers (lane C8's `info structs`). |
+| E46 | At engine start, an `on-failure:3` container that exited 7 on the engine's own SIGTERM stays exited; Docker restarts it, as `ShouldRestart` allows a non-zero exit (lane C11's lifecycle trial; the Docker CLI on the macOS ctrs engine saw the same). |
+| E47 | At engine stop, an `events` stream gets only `die` for a container the stop ends, then breaks off, so both clients print `unexpected EOF` and exit 1; Docker sends `kill`, `stop`, `die` and ends the stream, exit 0 (lane C11). |
 
 ## Plugin host (lane C2)
 
