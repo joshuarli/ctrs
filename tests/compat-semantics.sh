@@ -1733,7 +1733,7 @@ if want networks; then
   eq bridge-masquerade-off-stays-in unreachable beyond cs-bo-masq
   eq bridge-masquerade-on-goes-out reached beyond cs-bo-nat
   $D network create -o "$BO.host_binding_ipv4=127.0.0.1" cs-bo-bind >/dev/null
-  bo_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  bo_port=$(python3 "$here/lib/compat_buildx.py" free-port) || exit 1
   named cs-bo-bound
   named cs-bo-any
   $D run -d --name cs-bo-bound --network cs-bo-bind -p "$bo_port:80" "$I" sleep 300 >/dev/null
@@ -1761,7 +1761,8 @@ if want networks; then
   named cs-bo-iso2
   $D run -d --name cs-bo-iso1 --network cs-bo-iso "$I" sleep 300 >/dev/null
   $D run -d --name cs-bo-iso2 --network cs-bo-iso "$I" sleep 300 >/dev/null
-  iso_first=$(python3 -c 'import ipaddress, sys; print(next(ipaddress.ip_network(sys.argv[1]).hosts()))' "$iso_subnet")
+  iso_net=${iso_subnet%/*}
+  iso_first=${iso_net%.*}.$((${iso_net##*.} + 1))
   eq bridge-isolated-endpoint "\"\" \"$iso_first\"" $D inspect -f '{{json (index .NetworkSettings.Networks "cs-bo-iso").Gateway}} {{json (index .NetworkSettings.Networks "cs-bo-iso").IPAddress}}' cs-bo-iso1
   eq bridge-isolated-peers "noroute|peer|names" $D exec cs-bo-iso1 sh -c 'ip route | grep -q ^default && echo route || echo noroute; ping -c 1 -W 2 cs-bo-iso2 >/dev/null && echo peer; nslookup cs-bo-iso2 >/dev/null 2>&1 && echo names'
   $D network create --ipv6 --internal -o "$BO.gateway_mode_ipv6=isolated" cs-bo-iso6 >/dev/null
@@ -1780,9 +1781,9 @@ if want networks; then
   eq bridge-iface-prefix "bonding_masters cs0 eth0 lo |cs0" $D exec cs-bo-pfx1 sh -c 'ls /sys/class/net | tr "\n" " "; echo; ip route | awk "/^default/ {print \$5}"'
   for opt in "$BO.gateway_mode_ipv4=routed" "$BO.gateway_mode_ipv4=nat-unprotected" "$BO.trusted_host_interfaces=eth0"; do
     if [ "$ENGINE" = Ctrs ]; then
-      fails "bridge-refused-${opt#$BO.}" "ctrs does not support network option $opt: nothing outside the engine can route to its containers' addresses" $D network create -o "$opt" cs-bo-open
+      fails "bridge-refused-${opt#"$BO".}" "ctrs does not support network option $opt: nothing outside the engine can route to its containers' addresses" $D network create -o "$opt" cs-bo-open
     else
-      eq "bridge-refused-${opt#$BO.}" "${opt#*=}" sh -c "$D network create -o '$opt' cs-bo-open >/dev/null && $D network inspect -f '{{index .Options \"${opt%%=*}\"}}' cs-bo-open"
+      eq "bridge-refused-${opt#"$BO".}" "${opt#*=}" sh -c "$D network create -o '$opt' cs-bo-open >/dev/null && $D network inspect -f '{{index .Options \"${opt%%=*}\"}}' cs-bo-open"
     fi
     $D network rm cs-bo-open >/dev/null 2>&1
   done
