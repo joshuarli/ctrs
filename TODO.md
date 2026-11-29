@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 124
+Next: 127
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -8,15 +8,6 @@ Next: 124
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
-- **Effort:** M
-
-### CTRS-116 · P2 · docker cp into a container makes files root-owned
-
-- **Area:** ctrs · archive
-- **Where:** ctrs-init archive extract; copy request
-- **Problem:** Docker keeps the archive owners (a Mac file arrives 502:20); ctrs extracts as 0:0, a silent mismatch. With copyUIDGID and a container user, Docker chowns to that user, which needs an owner in the copy request (wire change) (D14).
-- **Recommendation:** Keep archive owners on extract now; design the copyUIDGID owner field with a wire bump.
-- **Fix with:** reference-parity
 - **Effort:** M
 
 ### CTRS-118 · P2 · Owner decision: should ctrs client follow config.json currentContext?
@@ -163,24 +154,6 @@ Next: 124
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-90 · P3 · Network engine gaps from C4: enable_icc refused, connect --driver-opt dropped, null DriverOpts/Aliases, rm in-use lists no endpoints
-
-- **Area:** ctrs · networks
-- **Where:** crates/ctrs/src/daemon/api.rs networks
-- **Problem:** C4 E11, E13, E14 differ from Docker 29.
-- **Recommendation:** Match each against the reference with compat cases.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-92 · P3 · Image transfer engine gaps from C4: pull errors in stream, push notes, history sizes, save layout, import Env, export modes
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs/src/daemon/api.rs images; ctrs-image archive
-- **Problem:** C4 E19 to E25 differ from Docker 29 (export misses .dockerenv, dev/*, resolv.conf and carries file-type bits in modes).
-- **Recommendation:** Match each, export first.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-93 · P3 · build-cache prune refuses the label filter, breaking system prune --filter label=
 
 - **Area:** ctrs · build
@@ -208,15 +181,6 @@ Next: 124
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-113 · P3 · No volume mount/unmount events
-
-- **Area:** ctrs · events
-- **Where:** crates/ctrs/src/daemon/events
-- **Problem:** Docker emits volume mount and unmount events around container start and stop; ctrs does not (D13).
-- **Recommendation:** Emit them.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-121 · P3 · Default-driver build --push to a 127.0.0.1:PORT registry dials the builder loopback
 
 - **Area:** ctrs · build
@@ -243,6 +207,15 @@ Next: 124
 - **Recommendation:** Keep Docker text, then add one line pointing to the ctrs install steps for the plugins (a declared difference).
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-124 · P3 · Endpoint options ifname and sysctls are kept but not applied
+
+- **Area:** ctrs · networks
+- **Where:** crates/ctrs/src/daemon/ networks; ctrs-init net
+- **Problem:** Docker applies com.docker.network.endpoint.ifname and .sysctls; ctrs keeps them unapplied, and the main network endpoint options at create are not kept (D15).
+- **Recommendation:** Apply or refuse each, matching the reference.
+- **Fix with:** reference-parity
+- **Effort:** M
 
 ### CTRS-39 · P4 · Bridge options other than MTU are refused instead of applied
 
@@ -494,5 +467,23 @@ Next: 124
 - **Problem:** C7 E43 and E44 differ from Docker 29.
 - **Recommendation:** Report reclaimed space and names as Docker does.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-125 · P4 · D15 small gaps: cp out dir names, error body newline, s390x platform, history rows, empty import, network inspect fields, pull network wording
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/
+- **Problem:** cp out names directories without the trailing slash; JSON error bodies lack the trailing newline; pull --platform linux/s390x is refused; history base rows show <missing> and the top row one tag; importing an empty file is refused; network inspect MacAddress, DNSNames and EndpointID differ; pull network failures use ctrs wording (D15).
+- **Recommendation:** Match each against Docker 29.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-126 · P4 · compat-semantics events-network-stopped is order-dependent on the reference
+
+- **Area:** tests · compat
+- **Where:** tests/compat-semantics.sh events section
+- **Problem:** Docker connects a container two networks in no set order, so the check fails about one run in four on the reference (D15).
+- **Recommendation:** Compare the connect events as a set.
+- **Fix with:** root-cause
 - **Effort:** S
 

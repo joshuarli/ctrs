@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `2995f89` (D14 lane head) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (510/1 on ctrs, the one failure `import-bzip2`; the reference 511/0; the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `85a81b2` (D15 lane head, wire protocol 11) with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (566/1 on ctrs, the one failure `import-bzip2`; the reference 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -179,7 +179,7 @@ not establish native-client support.
 | --- | --- | --- | --- |
 | Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*` | |
 | Network drivers other than bridge | refused | `api.rs` `network_create` | |
-| Network driver options: `com.docker.network.driver.mtu`; other bridge options | verified; refused unless default | `network::tests::bridge_driver_options_are_checked_and_unapplied_ones_refused`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | unknown keys kept as Docker keeps them; CTRS-39 |
+| Network driver options: `com.docker.network.driver.mtu`, `enable_icc`; other bridge options | verified; refused unless default | `network::tests::bridge_driver_options_are_checked_and_unapplied_ones_refused`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | unknown keys kept as Docker keeps them; CTRS-39 |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
 | Network connect, disconnect, aliases | verified | e2e `connect*`, `disconnect*` | |
 | Network prune | verified | compat-semantics `network-prune-*` | |
