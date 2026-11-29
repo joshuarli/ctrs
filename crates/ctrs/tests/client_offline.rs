@@ -328,6 +328,10 @@ fn malformed_truncated_and_error_answers_fail_like_docker() {
     let out = client(&["-H", &cut_events.host(), "events"], &[]);
     assert_exit(&out, 1);
     assert_eq!((text(&out.stdout).as_str(), text(&out.stderr).as_str()), ("container create \n", "unexpected EOF\n"));
+    let cut_pull = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"status\":\"c6 transfer\"}\n{\"status\":"));
+    let out = client(&["-H", &cut_pull.host(), "pull", "c6/app:1"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!((text(&out.stdout).as_str(), text(&out.stderr).as_str()), ("c6 transfer\n", "unexpected EOF\n"), "a pull stream that breaks off");
     let bad_chunk = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"));
     let out = client(&["-H", &bad_chunk.host(), "version"], &[]);
     assert_exit(&out, 1);

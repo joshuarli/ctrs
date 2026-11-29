@@ -59,7 +59,7 @@ pub fn display(cli: &mut Cli, body: impl Read, out: &Out, mut aux: impl FnMut(&s
     let mut ids: Vec<String> = Vec::new();
     let stream = serde_json::Deserializer::from_reader(BufReader::new(body)).into_iter::<serde_json::Value>();
     for item in stream {
-        let value = item.map_err(|e| Failure::general(decode_error(&e)))?;
+        let value = item.map_err(|e| Failure::general(stream_error(e)))?;
         let message = Message::from_value(&value);
         if let Some(data) = &message.aux {
             aux(data);
@@ -150,12 +150,15 @@ fn render(p: &Progress, width: u16) -> String {
     format!("{bar}{numbers}{left}")
 }
 
-fn decode_error(e: &serde_json::Error) -> String {
+/// What Go's `json.Decoder` reports for a JSON stream serde could not
+/// read: a stream cut inside a value, or a body that broke off, is
+/// `unexpected EOF`, and errors carry no position.
+pub fn stream_error(e: serde_json::Error) -> String {
     if e.is_eof() {
         return "unexpected EOF".to_owned();
     }
     if e.is_io() {
-        return e.to_string();
+        return super::errno_text(&std::io::Error::from(e));
     }
     let text = e.to_string();
     match text.find(" at line ") {
