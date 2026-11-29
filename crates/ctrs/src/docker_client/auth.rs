@@ -21,7 +21,6 @@ use std::sync::OnceLock;
 
 use super::base64;
 use super::base64::Alphabet;
-use super::value::parse_json;
 use super::value::Value;
 use super::Cli;
 use super::Failure;
@@ -110,10 +109,16 @@ impl ConfigDoc {
                 return doc;
             }
         };
-        match parse_json(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) {
-            Ok(Value::Map(entries)) => doc.root = entries,
+        match super::value::decode(&bytes) {
+            Ok((Value::Map(entries), end)) => {
+                doc.root = entries;
+                if bytes[end..].iter().any(|b| !b" \t\r\n".contains(b)) {
+                    doc.unreadable = Some("data follows the JSON object".to_owned());
+                }
+            }
+            Ok((Value::Nil, _)) | Err(super::value::DecodeError::Eof) => {}
             Ok(_) => doc.unreadable = Some("not a JSON object".to_owned()),
-            Err(e) => doc.unreadable = Some(e.0),
+            Err(e) => doc.unreadable = Some(e.text()),
         }
         doc
     }
@@ -130,7 +135,10 @@ impl ConfigDoc {
         self.get(key).map(|v| v.text().to_owned()).filter(|s| !s.is_empty())
     }
 
-    /// The `auths` entries, decoded as `LoadFromReader` decodes them.
+    /// The `auths` entries, decoded as `LoadFromReader` decodes them. An
+    /// entry whose `auth` does not decode stops Docker's loop before it
+    /// clears that `auth` and sets the entry's address, so it stays as
+    /// the file has it; the other entries read as decoded.
     fn auths(&self) -> Vec<(String, AuthConfig)> {
         let Some(Value::Map(entries)) = self.get("auths") else { return Vec::new() };
         entries
@@ -139,11 +147,17 @@ impl ConfigDoc {
                 let field = |name: &str| entry.get(name).map(|v| v.text().to_owned()).unwrap_or_default();
                 let mut auth = AuthConfig { username: field("username"), password: field("password"), server_address: key.clone(), identity_token: field("identitytoken"), registry_token: field("registrytoken"), auth: String::new() };
                 let encoded = field("auth");
-                if !encoded.is_empty()
-                    && let Some((user, pass)) = decode_auth(&encoded)
-                {
-                    auth.username = user;
-                    auth.password = pass;
+                if !encoded.is_empty() {
+                    match decode_auth_checked(&encoded) {
+                        Ok((user, pass)) => {
+                            auth.username = user;
+                            auth.password = pass;
+                        }
+                        Err(_) => {
+                            auth.auth = encoded;
+                            auth.server_address = field("serveraddress");
+                        }
+                    }
                 }
                 (key.clone(), auth)
             })
@@ -490,20 +504,9 @@ fn helper_get(_cli: &mut Cli, helper: &str, key: &str) -> Result<Option<(String,
         Err(e) if e.out == "credentials not found in native keychain" => return Ok(None),
         Err(e) => return Err(format!("error getting credentials - err: {}, out: `{}`", e.err, e.out)),
     };
-    let value: serde_json::Value = serde_json::from_slice(&out).map_err(|e| go_json_error(&e))?;
+    let value = super::value::decode_serde(&out)?;
     let text = |name: &str| value.get(name).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
     Ok(Some((text("Username"), text("Secret"))))
-}
-
-fn go_json_error(e: &serde_json::Error) -> String {
-    if e.is_eof() {
-        return "EOF".to_owned();
-    }
-    let text = e.to_string();
-    match text.find(" at line ") {
-        Some(at) => text[..at].to_owned(),
-        None => text,
-    }
 }
 
 fn signal_name(signal: i32) -> String {
@@ -519,8 +522,20 @@ fn signal_name(signal: i32) -> String {
 
 /// `parseEnvConfig`: `{"auths": {HOST: {"auth": BASE64}}}`, nothing else.
 fn parse_env_config(text: &str) -> Result<Vec<(String, AuthConfig)>, String> {
-    let value = parse_json(text.trim().as_bytes()).map_err(|e| e.0)?;
-    let Value::Map(root) = value else { return Err("json: cannot unmarshal into Go value of type configfile.configEnv".to_owned()) };
+    let bytes = text.as_bytes();
+    let (value, end) = match super::value::decode(bytes) {
+        Ok(decoded) => decoded,
+        Err(super::value::DecodeError::Eof) => return Ok(Vec::new()),
+        Err(e) => return Err(e.text()),
+    };
+    if bytes[end..].iter().find(|b| !b" \t\r\n".contains(b)).is_some_and(|b| !matches!(b, b']' | b'}')) {
+        return Err("DOCKER_AUTH_CONFIG does not support more than one JSON object".to_owned());
+    }
+    let root = match value {
+        Value::Map(root) => root,
+        Value::Nil => Vec::new(),
+        other => return Err(format!("json: cannot unmarshal {} into Go value of type configfile.configEnv", other.json_kind())),
+    };
     let mut out = Vec::new();
     for (key, v) in &root {
         if key != "auths" {
@@ -538,7 +553,7 @@ fn parse_env_config(text: &str) -> Result<Vec<(String, AuthConfig)>, String> {
             if auth.is_empty() {
                 return Err(format!("DOCKER_AUTH_CONFIG environment variable is missing key `auth` for {addr}"));
             }
-            let Some((username, password)) = decode_auth(&auth) else { return Err("invalid auth configuration file".to_owned()) };
+            let (username, password) = decode_auth_checked(&auth)?;
             out.push((addr.clone(), AuthConfig { username, password, server_address: addr.clone(), ..AuthConfig::default() }));
         }
     }
@@ -578,12 +593,26 @@ pub fn convert_to_hostname(maybe_url: &str) -> String {
 /// `decodeAuth`: standard base64 of `user:password`; `None` for anything
 /// Docker refuses.
 pub fn decode_auth(text: &str) -> Option<(String, String)> {
-    let decoded = String::from_utf8(base64::decode(text).ok()?).ok()?;
-    let (user, password) = decoded.split_once(':')?;
-    if user.is_empty() {
-        return None;
+    decode_auth_checked(text).ok()
+}
+
+/// `decodeAuth` with Docker's error for an `auth` it refuses.
+fn decode_auth_checked(text: &str) -> Result<(String, String), String> {
+    let bytes = base64::decode(text).map_err(|e| e.to_string())?;
+    let decoded = String::from_utf8_lossy(&bytes);
+    match decoded.split_once(':') {
+        Some((user, password)) if !user.is_empty() => Ok((user.to_owned(), password.trim_matches('\0').to_owned())),
+        _ => Err("invalid auth configuration file".to_owned()),
     }
-    Some((user.to_owned(), password.trim_matches('\0').to_owned()))
+}
+
+/// The error `LoadFromReader` stops at for an `auths` entry whose `auth`
+/// does not decode, which Docker prints as a config-file warning. Docker
+/// meets the entries in Go's random map order; this reports the first by
+/// key.
+pub fn undecodable(config: &serde_json::Value) -> Option<String> {
+    let serde_json::Value::Object(auths) = config.get("auths")? else { return None };
+    auths.values().filter_map(|entry| entry.get("auth")?.as_str()).filter(|auth| !auth.is_empty()).find_map(|auth| decode_auth_checked(auth).err())
 }
 
 #[cfg(test)]

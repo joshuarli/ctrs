@@ -13,7 +13,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use serde_json::Value;
 
 use super::super::api::Api;
 use super::super::api::ApiError;
@@ -185,15 +184,19 @@ struct PathStat {
     link_target: String,
 }
 
+/// `getContainerPathStatFromHeader`: a JSON decoder over a streaming
+/// base64 decoder, so only the first JSON value is read and the header
+/// may carry anything after it.
 fn path_stat(response: &super::super::transport::Response) -> Result<PathStat, String> {
     let encoded = response.header("X-Docker-Container-Path-Stat").unwrap_or("");
-    let decoded = super::super::base64::decode(encoded).map_err(|e| format!("unable to decode container path stat header: {e}"))?;
-    let v: Value = serde_json::from_slice(&decoded).map_err(|e| format!("unable to decode container path stat header: {e}"))?;
-    Ok(PathStat {
-        mode: v.get("mode").and_then(Value::as_u64).unwrap_or(0),
-        size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
-        link_target: v.get("linkTarget").and_then(Value::as_str).unwrap_or("").to_owned(),
-    })
+    let mut stream = super::super::base64::StreamDecoder::new(encoded);
+    let failed = |e: String| format!("unable to decode container path stat header: {e}");
+    let v = super::super::value::decode_stream(|room| stream.read(room)).map_err(|e| failed(e.text()))?;
+    if !matches!(v, super::super::value::Value::Map(_) | super::super::value::Value::Nil) {
+        return Err(failed(format!("json: cannot unmarshal {} into Go value of type container.PathStat", v.json_kind())));
+    }
+    let number = |key: &str| v.get(key).and_then(|n| n.text().parse::<u64>().ok()).unwrap_or(0);
+    Ok(PathStat { mode: number("mode"), size: number("size"), link_target: v.get("linkTarget").map(|t| t.text().to_owned()).unwrap_or_default() })
 }
 
 fn stat(api: &mut Api, container: &str, path: &str) -> Result<PathStat, ApiError> {

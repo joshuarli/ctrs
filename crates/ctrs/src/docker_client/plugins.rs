@@ -79,7 +79,7 @@ impl Config {
     pub fn load(dir: PathBuf) -> io::Result<Config> {
         let path = dir.join("config.json");
         let value = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
+            Ok(b) => super::value::decode_serde(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Object(Default::default()),
             Err(e) => return Err(e),
         };
@@ -237,7 +237,7 @@ fn exit_text(status: ExitStatus) -> String {
 }
 
 fn parse_metadata(raw: &[u8]) -> Result<Metadata, String> {
-    let value: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let value: Value = super::value::unmarshal_serde(raw)?;
     let Value::Object(o) = &value else { return Err(format!("json: cannot unmarshal {} into Go value of type metadata.Metadata", json_kind(&value))) };
     let text = |name: &str| match field(o, name) {
         None | Some(Value::Null) => Ok(String::new()),

@@ -443,16 +443,39 @@ fn an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Path-stat headers and what Docker CLI 29.10.0 answered for each, from a
+/// fake engine: a JSON decoder over a streaming base64 decoder, so the
+/// value may be followed by anything, an unpadded end is `unexpected EOF`
+/// only when the value needs it, and a bad byte's offset counts from the
+/// chunk Go's decoder was reading.
 #[test]
-fn a_path_stat_header_that_is_not_base64_fails_at_gos_offset() {
-    let engine = Engine::start(|seen, out, _| {
-        let stat = if seen.target.contains("path=%2Fbang") { "!!!!" } else { "eyJ=YQ==" };
+fn path_stat_headers_decode_as_docker_streams_them() {
+    let cases: &[(&str, &str, Option<&str>)] = &[
+        ("padded", "eyJuYW1lIjoieCIsInNpemUiOjUsIm1vZGUiOjQyMCwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifQ==", None),
+        ("unpadded", "eyJuYW1lIjoieCIsInNpemUiOjUsIm1vZGUiOjQyMCwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifSAg", None),
+        ("unpadded-cut", "eyJuYW1lIjoieCIsInNpemUiOjUsIm1vZGUiOjQyMCwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifQ", Some("unexpected EOF")),
+        ("after-padding", "eyJuYW1lIjoieCIsInNpemUiOjUsIm1vZGUiOjQyMCwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifXg=abcd", None),
+        ("second-value", "eyJuYW1lIjoieCIsInNpemUiOjUsIm1vZGUiOjQyMCwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifSB7ImEiOjF9", None),
+        ("bang", "!!!!", Some("illegal base64 data at input byte 0")),
+        ("garbage", "eyJ=YQ==", Some("illegal base64 data at input byte 4")),
+        ("empty", "", Some("EOF")),
+        ("space", "ICAg", Some("EOF")),
+        ("bad-json", "e2JhZH0=", Some("invalid character 'b' looking for beginning of object key string")),
+        ("cut-json", "eyJuYW1lIjoieCI=", Some("unexpected EOF")),
+        ("long-bad-early", "eyJuYW1lIjoibm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5u!m5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5uIiwic2l6ZSI6NSwibW9kZSI6NDIwLCJtdGltZSI6IjIwMjYtMDEtMDFUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6IiJ9", Some("illegal base64 data at input byte 132")),
+        ("long-bad-late", "eyJuYW1lIjoibm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5u!m5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5uIiwic2l6ZSI6NSwibW9kZSI6NDIwLCJtdGltZSI6IjIwMjYtMDEtMDFUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6IiJ9", Some("illegal base64 data at input byte 20")),
+        ("long-unpadded", "eyJuYW1lIjoibm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5uIiwic2l6ZSI6NSwibW9kZSI6NDIwLCJtdGltZSI6IjIwMjYtMDEtMDFUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6IiJ9", None),
+        ("number", "MTIz", Some("json: cannot unmarshal number into Go value of type container.PathStat")),
+    ];
+    let headers: Vec<(String, String)> = cases.iter().map(|(name, header, _)| (format!("path=%2F{name}"), (*header).to_owned())).collect();
+    let engine = Engine::start(move |seen, out, _| {
+        let stat = headers.iter().find(|(key, _)| seen.target.split(['?', '&']).any(|part| part == key)).map_or("", |(_, header)| header.as_str());
         let _ = out.write_all(format!("HTTP/1.1 200 OK\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Type: application/x-tar\r\nContent-Length: 0\r\n\r\n").as_bytes());
     });
-    for (path, at) in [("web:/bang", 0), ("web:/garbage", 4)] {
-        let out = client(&["-H", &engine.host(), "cp", path, "-"], b"");
-        assert_eq!(out.status.code(), Some(1));
-        assert_eq!(text(&out.stderr), format!("unable to get resource stat from response: unable to decode container path stat header: illegal base64 data at input byte {at}\n"));
+    for (name, _, error) in cases {
+        let out = client(&["-H", &engine.host(), "cp", &format!("web:/{name}"), "-"], b"");
+        let want = error.map_or((Some(0), String::new()), |e| (Some(1), format!("unable to get resource stat from response: unable to decode container path stat header: {e}\n")));
+        assert_eq!((out.status.code(), text(&out.stderr)), want, "{name}");
     }
 }
 

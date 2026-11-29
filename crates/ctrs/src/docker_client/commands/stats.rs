@@ -323,7 +323,7 @@ fn run_stats(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -
             query.push("all", "1");
         }
         let body = cli.api()?.get_body("/containers/json", &query, 64 << 20)?;
-        let list: Json = serde_json::from_slice(&body).map_err(|e| Failure::general(e.to_string()))?;
+        let list: Json = super::super::value::decode_serde(&body).map_err(Failure::general)?;
         for c in list.as_array().into_iter().flatten() {
             if let Some(id) = c.get("Id").and_then(Json::as_str)
                 && add(&shared, &mut collectors, &api, id, stream, Some(first_tx.clone()))

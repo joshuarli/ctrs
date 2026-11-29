@@ -787,14 +787,22 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
             return Ok(empty);
         }
     };
-    let value = match serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) {
-        Ok(value) => value,
+    let warn = |cli: &mut Cli, error: &str| cli.err(&format!("WARNING: Error parsing config file ({}): {error}\n", path.display()));
+    let value = match value::decode(&bytes) {
+        Ok((value::Value::Map(_), end)) => serde_json::from_slice::<serde_json::Value>(&bytes[..end]).unwrap_or(serde_json::Value::Null),
+        Ok((value::Value::Nil, _)) | Err(value::DecodeError::Eof) => return Ok(empty),
+        Ok((other, _)) => {
+            warn(cli, &format!("json: cannot unmarshal {} into Go value of type configfile.ConfigFile", other.json_kind()))?;
+            return Ok(empty);
+        }
         Err(e) => {
-            let text = format!("WARNING: Error parsing config file ({}): {e}\n", path.display());
-            cli.err(&text)?;
+            warn(cli, &e.text())?;
             return Ok(empty);
         }
     };
+    if let Some(error) = auth::undecodable(&value) {
+        warn(cli, &error)?;
+    }
     let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
     let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());

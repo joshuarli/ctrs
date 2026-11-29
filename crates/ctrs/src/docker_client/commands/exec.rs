@@ -13,6 +13,7 @@ use super::super::streams::Ended;
 use super::super::streams::OnTerminate;
 use super::super::streams::Signals;
 use super::super::transport::RequestBody;
+use super::super::value::decode_serde;
 use super::super::Arity;
 use super::super::Cli;
 use super::super::Failure;
@@ -80,7 +81,7 @@ fn run_exec(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) ->
     let id = super::trim_id("container", &container)?;
     let body = super::json_body(&create);
     let mut response = cli.api()?.request("POST", &format!("/containers/{id}/exec"), &Query::new(), RequestBody::Bytes { content_type: "application/json", data: &body })?;
-    let created: Value = serde_json::from_slice(&response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?).map_err(|e| Failure::general(e.to_string()))?;
+    let created: Value = decode_serde(&response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?).map_err(Failure::general)?;
     let exec_id = created.get("Id").and_then(Value::as_str).unwrap_or("").to_owned();
     if exec_id.is_empty() {
         return Err(Failure::general("exec ID empty"));
@@ -110,7 +111,7 @@ fn run_exec(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) ->
     signals.set_on_terminate(OnTerminate::ExitWithSignal);
     match cli.api()?.get_body(&format!("/exec/{exec_id}/json"), &Query::new(), 1 << 20) {
         Ok(body) => {
-            let inspect: Value = serde_json::from_slice(&body).map_err(|e| Failure::general(e.to_string()))?;
+            let inspect: Value = decode_serde(&body).map_err(Failure::general)?;
             lifecycle::exit_with(inspect.get("ExitCode").and_then(Value::as_i64).unwrap_or(0))
         }
         Err(ApiError::Connect(_)) => Err(Failure::new(255, "")),

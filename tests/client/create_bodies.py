@@ -41,6 +41,8 @@ CASES = [
     ("mounts", ["--mount", "type=bind,src=./m,dst=/m,readonly,bind-propagation=rslave", "--mount", "type=volume,source=v,target=/v,volume-nocopy,volume-label=a=b,volume-opt=o=1,volume-driver=local,volume-subpath=sub", "--mount", "type=tmpfs,dst=/tm,tmpfs-size=64k,tmpfs-mode=700"]),
     ("memory and cpu", ["-m", "256m", "--memory-reservation", "128m", "--memory-swap", "-1", "--memory-swappiness", "10", "--kernel-memory", "4m", "--cpus", "0.5", "-c", "100", "--cpu-period", "100000", "--cpu-quota", "50000", "--cpuset-cpus", "0-1", "--cpuset-mems", "0", "--cpu-rt-period", "1000", "--cpu-rt-runtime", "500"]),
     ("limits", ["--pids-limit", "-1", "--ulimit", "nofile=1024:2048", "--ulimit", "nproc=10", "--ulimit", "nofile=4096", "--shm-size", "1g", "--oom-kill-disable", "--oom-score-adj", "-500", "--blkio-weight", "300"]),
+    ("seccomp profile keeps its order", ["--security-opt", "seccomp={dir}/seccomp-order.json"]),
+    ("seccomp profile not json", ["--security-opt", "seccomp={dir}/seccomp-bad.json"]),
     ("security", ["--privileged", "--cap-add", "NET_ADMIN", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "label=disable", "--security-opt", "apparmor:unconfined", "--security-opt", "seccomp={dir}/seccomp.json", "--security-opt", "systempaths=unconfined", "--read-only"]),
     ("namespaces", ["--pid", "host", "--ipc", "shareable", "--uts", "host", "--userns", "host", "--cgroupns", "private", "--cgroup-parent", "/x", "--isolation", "default", "--runtime", "runc"]),
     ("network default options", ["--dns", "1.1.1.1", "--dns", " 8.8.8.8", "--dns-search", "example.com", "--dns-option", "ndots:2", "--dns-opt", "use-vc", "--add-host", "h:10.0.0.1", "--add-host", "g=host-gateway", "--mac-address", "92:d0:c6:0a:29:33"]),
@@ -175,6 +177,8 @@ def main() -> int:
     (work / "env").write_text("FILE_VAR=1\nFROM_CLIENT\n# comment\n")
     (work / "labels").write_text("lf=1\n")
     (work / "seccomp.json").write_text('{ "defaultAction": "SCMP_ACT_ALLOW" }\n')
+    (work / "seccomp-order.json").write_text('{\n "syscalls": [{"names": ["chmod"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1.0}],\n "defaultAction": "SCMP_ACT_ALLOW",\n "comment": "a<b & \\u00e9"\n}\n')
+    (work / "seccomp-bad.json").write_text('{"defaultAction": "SCMP_ACT_ALLOW",}\n')
     engine = Engine(str(work / "e.sock"))
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "DOCKER_CONFIG": str(work / "cfg"), "TZ": "UTC", "FROM_CLIENT": "c", "CTRS_SOCKET": "/nonexistent.sock"}
     failed = 0

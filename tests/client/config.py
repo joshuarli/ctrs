@@ -177,6 +177,8 @@ class FakeEngine:
 class Case:
     name: str
     args: list[str]
+    # A config.json: a JSON value written tab-indented, or bytes written as
+    # they are.
     config: object = None
     stdin: str = ""
     env: dict = field(default_factory=dict)
@@ -258,6 +260,24 @@ def cases() -> list[Case]:
         Case("run credsStore", ["run", "-d", "-q", ref], config={"credsStore": "c4stub"}, stores={"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
         Case("run default store", ["run", "-d", "-q", ref], stores={"osxkeychain" if sys.platform == "darwin" else "secretservice": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
     ]
+    for label, auth in (("base64", "!!!"), ("no colon", base64.b64encode(b"c7nocolon").decode()), ("empty user", base64.b64encode(b":c7").decode())):
+        c.append(Case(f"config auth {label} warns", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": auth}, "other.test": other}, "psFormat": "{{.ID}}"}))
+    for label, text in [
+        ("cut", b'{"auths": {'),
+        ("bad key", b"{bad"),
+        ("byte order mark", b'\xef\xbb\xbf{"psFormat": "{{.ID}}"}'),
+        ("escape", b'{"psFormat": "\\q"}'),
+        ("control character", b'{"psFormat": "a\tb"}'),
+        ("number", b'{"psFormat": 1.x}'),
+        ("not an object", b"[1]"),
+        ("null", b"null"),
+        ("only space", b" \n "),
+        ("trailing data", b'{"auths": {"' + REGISTRY.encode() + b'": {"auth": "' + good.encode() + b'"}}} {trailing'),
+        ("non-ASCII", '{"psFormat": \u00e9}'.encode()),
+    ]:
+        c.append(Case(f"config syntax {label}", ["pull", "-q", ref], config=text))
+    for label, value in [("cut", '{"auths":'), ("array", "[1]"), ("second object", '{"auths": {}} {}'), ("closing brace after", '{"auths": {}} }'), ("base64", '{"auths": {"x": {"auth": "!!"}}}'), ("escape", '{"auths": {"\\q": {}}}')]:
+        c.append(Case(f"DOCKER_AUTH_CONFIG {label}", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": good}}}, env={"DOCKER_AUTH_CONFIG": value}))
     ctx_env = {"DOCKER_HOST": "unix:///tmp/c4-config-host.sock"}
     for name, args, env, config in [
         ("context ls", ["context", "ls"], ctx_env, None),
@@ -312,7 +332,9 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
     config.mkdir(parents=True)
     if case.contexts:
         make_context(config, "c4ctx", "unix:///tmp/c4-config-ctx.sock")
-    if case.config is not None:
+    if isinstance(case.config, bytes):
+        (config / "config.json").write_bytes(case.config)
+    elif case.config is not None:
         (config / "config.json").write_text(json.dumps(case.config, indent="\t"))
     for f in list(stubs.glob("store-*.json")) + [stubs / "calls.log"]:
         f.unlink(missing_ok=True)
@@ -336,12 +358,20 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
         "exit": p.returncode,
         "stdout": norm(p.stdout),
         "stderr": norm(p.stderr),
-        "config": json.loads(cfg.read_text()) if cfg.exists() else None,
-        "config_text": cfg.read_text() if cfg.exists() else None,
+        "config": json_or_text(cfg.read_bytes()) if cfg.exists() else None,
+        "config_text": cfg.read_bytes().decode(errors="replace") if cfg.exists() else None,
         "helper calls": (stubs / "calls.log").read_text() if (stubs / "calls.log").exists() else "",
         "stores": stores,
         "engine saw": engine.seen[before:],
     }
+
+
+def json_or_text(data: bytes) -> object:
+    """A config.json as JSON, or as its text when it is not JSON."""
+    try:
+        return json.loads(data)
+    except ValueError:
+        return data.decode(errors="replace")
 
 
 def on_terminal(argv: list[str], env: dict, script: list) -> subprocess.CompletedProcess:

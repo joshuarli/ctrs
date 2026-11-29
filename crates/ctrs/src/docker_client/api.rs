@@ -359,7 +359,7 @@ impl Api {
             return Err(ApiError::Status { status, message: format!("request returned {status_text} for API route and version {url}, check if the server supports the requested API version") });
         }
         let message = if response.header("Content-Type") == Some("application/json") {
-            match serde_json::from_slice::<serde_json::Value>(&body) {
+            match super::value::unmarshal_serde(&body) {
                 Err(e) => return Err(ApiError::Status { status, message: format!("error reading JSON: {e}") }),
                 Ok(value) => match value.get("message").and_then(serde_json::Value::as_str).map(str::trim) {
                     Some(text) if !text.is_empty() => format!("Error response from daemon: {text}"),

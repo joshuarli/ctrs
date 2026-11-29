@@ -24,6 +24,7 @@ use super::super::streams::Signals;
 use super::super::transfer;
 use super::super::transfer::Tags;
 use super::super::transport::RequestBody;
+use super::super::value::decode_serde;
 use super::super::Arity;
 use super::super::Cli;
 use super::super::Failure;
@@ -225,7 +226,7 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
         }
         Err((_, f)) => return Err(f),
     };
-    let created: Value = serde_json::from_slice(&response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?).map_err(|e| Failure::general(e.to_string()))?;
+    let created: Value = decode_serde(&response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?).map_err(Failure::general)?;
     for warning in created.get("Warnings").and_then(Value::as_array).into_iter().flatten() {
         cli.err(&format!("WARNING: {}\n", warning.as_str().unwrap_or("")))?;
     }

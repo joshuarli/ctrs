@@ -168,7 +168,7 @@ pub fn json_body(value: &serde_json::Value) -> Vec<u8> {
 pub fn inspect(api: &mut Api, id: &str) -> Result<serde_json::Value, ApiError> {
     let id = trim_id("container", id)?;
     let body = api.get_body(&format!("/containers/{id}/json"), &super::api::Query::new(), 64 << 20)?;
-    serde_json::from_slice(&body).map_err(|e| ApiError::Protocol(e.to_string()))
+    super::value::decode_serde(&body).map_err(ApiError::Protocol)
 }
 
 /// A boolean at `path` in a JSON document; absent is false.

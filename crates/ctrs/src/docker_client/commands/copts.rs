@@ -689,8 +689,8 @@ fn security_opts(options: &[&str]) -> Result<(Vec<String>, Option<Vec<String>>),
         }
         if k == "seccomp" && v != "builtin" && v != "unconfined" {
             let profile = std::fs::read(v).map_err(|e| format!("opening seccomp profile ({v}) failed: open {v}: {}", super::super::errno_text(&e)))?;
-            let compact: Value = serde_json::from_slice(&profile).map_err(|e| format!("compacting json for seccomp profile ({v}) failed: {e}"))?;
-            out.push(format!("seccomp={}", super::super::value::compact(serde_json::to_string(&compact).unwrap_or_default().as_bytes()).iter().map(|b| *b as char).collect::<String>()));
+            super::super::value::parse_json(&profile).map_err(|e| format!("compacting json for seccomp profile ({v}) failed: {}", e.0))?;
+            out.push(format!("seccomp={}", String::from_utf8_lossy(&super::super::value::compact(&profile))));
             continue;
         }
         out.push((*opt).to_owned());

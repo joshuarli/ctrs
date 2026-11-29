@@ -1,6 +1,9 @@
 //! Base64 as Go's `encoding/base64` has it: padded encoding in the
 //! standard or URL-safe alphabet, and `StdEncoding.DecodeString`, which
-//! `config.json`'s `auth` and the engine's path-stat header are read with.
+//! `config.json`'s `auth` and the engine's path-stat header are read with,
+//! and the streaming decoder Docker reads that header through.
+
+use super::value::ReadEnd;
 
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -39,19 +42,29 @@ pub fn encode(data: &[u8], alphabet: Alphabet) -> String {
 /// skipped, and anything else outside the alphabet fails with the offset
 /// Go's `CorruptInputError` reports.
 pub fn decode(text: &str) -> Result<Vec<u8>, CorruptInput> {
-    let src = text.as_bytes();
+    match decode_partial(text.as_bytes()) {
+        (out, None) => Ok(out),
+        (_, Some(e)) => Err(e),
+    }
+}
+
+/// Go's `StdEncoding.Decode`: what it writes before it fails, and where.
+/// A quantum that fails writes nothing, except a padded one with data
+/// after it, which writes its bytes and then reports that data.
+fn decode_partial(src: &[u8]) -> (Vec<u8>, Option<CorruptInput>) {
     let mut out = Vec::with_capacity(src.len() / 4 * 3);
     let mut si = 0;
     loop {
         let mut quantum = [0u8; 4];
         let mut len = 4;
         let mut j = 0;
+        let mut trailing = None;
         while j < 4 {
             if si == src.len() {
                 if j == 0 {
-                    return Ok(out);
+                    return (out, None);
                 }
-                return Err(CorruptInput(si - j));
+                return (out, Some(CorruptInput(si - j)));
             }
             let c = src[si];
             si += 1;
@@ -64,21 +77,21 @@ pub fn decode(text: &str) -> Result<Vec<u8>, CorruptInput> {
                 continue;
             }
             if c != b'=' || j < 2 {
-                return Err(CorruptInput(si - 1));
+                return (out, Some(CorruptInput(si - 1)));
             }
             if j == 2 {
                 si = skip_newlines(src, si);
                 if si == src.len() {
-                    return Err(CorruptInput(src.len()));
+                    return (out, Some(CorruptInput(src.len())));
                 }
                 if src[si] != b'=' {
-                    return Err(CorruptInput(si - 1));
+                    return (out, Some(CorruptInput(si - 1)));
                 }
                 si += 1;
             }
             si = skip_newlines(src, si);
             if si < src.len() {
-                return Err(CorruptInput(si));
+                trailing = Some(CorruptInput(si));
             }
             len = j;
             break;
@@ -87,8 +100,66 @@ pub fn decode(text: &str) -> Result<Vec<u8>, CorruptInput> {
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
         out.extend_from_slice(&bytes[..len - 1]);
         if len < 4 {
-            return Ok(out);
+            return (out, trailing);
         }
+    }
+}
+
+/// `base64.NewDecoder(base64.StdEncoding, strings.NewReader(text))`, read
+/// as a `json.Decoder` reads it: each [`read`](Self::read) asks for up to
+/// as many bytes as Go's caller has room for, and gets what Go's decoder
+/// would hand back, so an error's offset counts from the chunk it is in.
+pub struct StreamDecoder {
+    src: Vec<u8>,
+    at: usize,
+    pending: Vec<u8>,
+    decoded: Vec<u8>,
+    failed: Option<ReadEnd>,
+    source_ended: bool,
+}
+
+impl StreamDecoder {
+    /// Go's reader drops newlines before the decoder sees the input.
+    pub fn new(text: &str) -> StreamDecoder {
+        let src = text.bytes().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
+        StreamDecoder { src, at: 0, pending: Vec::new(), decoded: Vec::new(), failed: None, source_ended: false }
+    }
+
+    /// `decoder.Read` into a buffer of `room` bytes.
+    pub fn read(&mut self, room: usize) -> (Vec<u8>, Option<ReadEnd>) {
+        if !self.decoded.is_empty() {
+            let n = room.min(self.decoded.len());
+            return (self.decoded.drain(..n).collect(), None);
+        }
+        if let Some(end) = &self.failed {
+            return (Vec::new(), Some(end.clone()));
+        }
+        while self.pending.len() < 4 && !self.source_ended {
+            let limit = (room / 3 * 4).clamp(4, 1024);
+            let want = limit.saturating_sub(self.pending.len());
+            if self.at == self.src.len() {
+                self.source_ended = true;
+                break;
+            }
+            let n = want.min(self.src.len() - self.at);
+            self.pending.extend_from_slice(&self.src[self.at..self.at + n]);
+            self.at += n;
+        }
+        if self.pending.len() < 4 {
+            let end = if self.pending.is_empty() { ReadEnd::Eof } else { ReadEnd::Failed("unexpected EOF".to_owned()) };
+            self.failed = Some(end.clone());
+            return (Vec::new(), Some(end));
+        }
+        let whole = self.pending.len() / 4 * 4;
+        let (mut out, error) = decode_partial(&self.pending[..whole]);
+        self.pending.drain(..whole);
+        if let Some(e) = error {
+            self.failed = Some(ReadEnd::Failed(e.to_string()));
+        }
+        if out.len() > room {
+            self.decoded = out.split_off(room);
+        }
+        (out, if error.is_some() { self.failed.clone() } else { None })
     }
 }
 

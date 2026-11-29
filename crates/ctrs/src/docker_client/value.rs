@@ -432,20 +432,240 @@ fn trim_fraction(text: &str) -> &str {
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { text }
 }
 
+impl Value {
+    /// The JSON kind Go's `UnmarshalTypeError` names for a decoded value.
+    pub fn json_kind(&self) -> &'static str {
+        match self {
+            Value::Map(_) | Value::Object(_) => "object",
+            Value::List(_) => "array",
+            Value::Str(_) => "string",
+            Value::Number(_) | Value::Int(_) | Value::Float(_) => "number",
+            Value::Bool(_) => "bool",
+            Value::Zeroed(inner) => inner.json_kind(),
+            Value::Unset | Value::Nil | Value::NilSlice | Value::NilMap => "null",
+        }
+    }
+}
+
 /// A JSON parse error with `encoding/json`'s wording.
 #[derive(Debug, PartialEq, Eq)]
 pub struct JsonError(pub String);
 
-/// Parses JSON into a [`Value`], keeping object order and number text.
+/// Parses JSON into a [`Value`], keeping object order and number text, as
+/// `json.Unmarshal` reads a whole document: nothing but space may follow
+/// the value, and input that ends inside it is `unexpected end of JSON
+/// input`.
 pub fn parse_json(input: &[u8]) -> Result<Value, JsonError> {
     let mut p = Parser { s: input, i: 0, depth: 0 };
     p.ws();
-    let v = p.value()?;
+    let v = p.value().map_err(|e| e.unmarshal())?;
     p.ws();
     if p.i < p.s.len() {
-        return Err(p.invalid("after top-level value"));
+        return Err(p.invalid("after top-level value").unmarshal());
     }
     Ok(v)
+}
+
+/// How a [`decode`] ended without a value.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Only space before the end: Go's `io.EOF`, which some callers ignore.
+    Eof,
+    /// A syntax error, or `unexpected EOF` for a value cut short.
+    Invalid(JsonError),
+}
+
+impl DecodeError {
+    pub fn text(&self) -> String {
+        match self {
+            DecodeError::Eof => "EOF".to_owned(),
+            DecodeError::Invalid(e) => e.0.clone(),
+        }
+    }
+}
+
+/// `json.NewDecoder(r).Decode(&v)` over all of `input`: the first value
+/// and where it ends. Whatever follows it is not read, so it cannot fail
+/// the decode.
+pub fn decode(input: &[u8]) -> Result<(Value, usize), DecodeError> {
+    match prefix(input) {
+        Prefix::Value(v, end) => Ok((v, end)),
+        Prefix::Space => Err(DecodeError::Eof),
+        Prefix::Cut => Err(DecodeError::Invalid(JsonError("unexpected EOF".to_owned()))),
+        Prefix::Invalid(e) => Err(DecodeError::Invalid(e)),
+    }
+}
+
+/// How a read ended, for [`decode_stream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadEnd {
+    /// Go's `io.EOF`.
+    Eof,
+    /// Any other error, as Go prints it.
+    Failed(String),
+}
+
+/// `json.NewDecoder(r).Decode(&v)` over a reader, for the first value:
+/// `read(room)` hands out up to `room` bytes and, with them or after, how
+/// the reader ended. The buffer grows as Go 1.27's `jsontext` decoder's
+/// does while a value is unfinished (64 bytes, doubled once three
+/// quarters are used), and a whole value is looked for after every read,
+/// before the read's error.
+pub fn decode_stream(mut read: impl FnMut(usize) -> (Vec<u8>, Option<ReadEnd>)) -> Result<Value, DecodeError> {
+    let mut buf = Vec::new();
+    let mut capacity = 0usize;
+    loop {
+        if capacity == 0 {
+            capacity = 64;
+        } else if buf.len() >= 3 * capacity / 4 {
+            capacity *= 2;
+        }
+        let (data, end) = read(capacity - buf.len());
+        buf.extend_from_slice(&data);
+        let at_eof = end == Some(ReadEnd::Eof);
+        match prefix(&buf) {
+            Prefix::Value(Value::Number(_), n) if n == buf.len() && !at_eof => {}
+            Prefix::Value(v, _) => return Ok(v),
+            Prefix::Invalid(e) => return Err(DecodeError::Invalid(e)),
+            Prefix::Space | Prefix::Cut => {}
+        }
+        match end {
+            None => {}
+            Some(ReadEnd::Eof) if buf.iter().all(|b| b" \t\r\n".contains(b)) => return Err(DecodeError::Eof),
+            Some(ReadEnd::Eof) => return Err(DecodeError::Invalid(JsonError("unexpected EOF".to_owned()))),
+            Some(ReadEnd::Failed(e)) => return Err(DecodeError::Invalid(JsonError(e))),
+        }
+    }
+}
+
+/// What the start of `input` holds.
+enum Prefix {
+    Value(Value, usize),
+    /// Nothing but space.
+    Space,
+    /// A value that the input ends inside.
+    Cut,
+    Invalid(JsonError),
+}
+
+fn prefix(input: &[u8]) -> Prefix {
+    let mut p = Parser { s: input, i: 0, depth: 0 };
+    p.ws();
+    if p.i == input.len() {
+        return Prefix::Space;
+    }
+    match p.value() {
+        Ok(v) => Prefix::Value(v, p.i),
+        Err(Fail::Eof) => Prefix::Cut,
+        Err(e) => Prefix::Invalid(e.unmarshal()),
+    }
+}
+
+/// [`decode`] into serde's value, for the paths that use it.
+pub fn decode_serde(input: &[u8]) -> Result<serde_json::Value, String> {
+    let (_, end) = decode(input).map_err(|e| e.text())?;
+    serde_json::from_slice(&input[..end]).map_err(|e| e.to_string())
+}
+
+/// [`parse_json`] into serde's value, for the paths that use it.
+pub fn unmarshal_serde(input: &[u8]) -> Result<serde_json::Value, String> {
+    parse_json(input).map_err(|e| e.0)?;
+    serde_json::from_slice(input).map_err(|e| e.to_string())
+}
+
+/// How Docker CLI 29.10.0's `encoding/json` (on `json/v2`) shows the
+/// character a syntax error stopped at: the UTF-8 rune there, quoted as
+/// `strconv.QuoteRune` would inside single quotes, or `'\xNN'` for a byte
+/// that starts no rune.
+fn quote_char(rest: &[u8]) -> String {
+    let len = utf8_len(rest);
+    let ch = std::str::from_utf8(&rest[..len]).ok().and_then(|t| t.chars().next());
+    match ch {
+        Some('\'') => "'\\''".to_owned(),
+        Some('"') => "'\"'".to_owned(),
+        Some(c) => format!("'{}'", go_escape(c).unwrap_or_else(|| c.to_string())),
+        None => format!("'\\x{:02x}'", rest[0]),
+    }
+}
+
+/// The length of the UTF-8 sequence `rest` starts with, 1 for a byte
+/// that starts none.
+fn utf8_len(rest: &[u8]) -> usize {
+    let want = match rest[0] {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    };
+    if want > 1 && rest.len() >= want && std::str::from_utf8(&rest[..want]).is_ok() { want } else { 1 }
+}
+
+/// `strconv`'s escape for a rune `unicode.IsPrint` refuses; `None` for one
+/// it prints as is. The non-ASCII runes refused are the controls, the
+/// separators and format characters of Latin-1 and General Punctuation,
+/// the byte-order mark and private use.
+fn go_escape(c: char) -> Option<String> {
+    let code = c as u32;
+    let named = match c {
+        '\u{7}' => Some("\\a"),
+        '\u{8}' => Some("\\b"),
+        '\u{c}' => Some("\\f"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        '\u{b}' => Some("\\v"),
+        '\\' => Some("\\\\"),
+        _ => None,
+    };
+    if let Some(text) = named {
+        return Some(text.to_owned());
+    }
+    if code < 0x20 || code == 0x7f {
+        return Some(format!("\\x{code:02x}"));
+    }
+    let refused = matches!(code, 0x80..=0xa0 | 0xad | 0x1680 | 0x2000..=0x200f | 0x2028..=0x202f | 0x205f..=0x206f | 0x3000 | 0xfeff | 0xfff9..=0xfffb | 0xfffe | 0xffff | 0xe000..=0xf8ff | 0xf0000..);
+    if !refused {
+        return None;
+    }
+    Some(if code < 0x10000 { format!("\\u{code:04x}") } else { format!("\\U{code:08x}") })
+}
+
+/// Go's `%#q` of bytes: backquoted when `strconv.CanBackquote` allows it,
+/// else `strconv.Quote`.
+fn go_backquote(bytes: &[u8]) -> String {
+    let text = std::str::from_utf8(bytes).ok();
+    let can = text.is_some_and(|t| t.chars().all(|c| (c >= ' ' || c == '\t') && c != '`' && c != '\u{7f}' && c != '\u{feff}'));
+    if let (true, Some(t)) = (can, text) {
+        return format!("`{t}`");
+    }
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < bytes.len() {
+        let len = utf8_len(&bytes[i..]);
+        match std::str::from_utf8(&bytes[i..i + len]).ok().and_then(|t| t.chars().next()) {
+            Some('"') => out.push_str("\\\""),
+            Some(c) => out.push_str(&go_escape(c).unwrap_or_else(|| c.to_string())),
+            None => out.push_str(&format!("\\x{:02x}", bytes[i])),
+        }
+        i += len;
+    }
+    out.push('"');
+    out
+}
+
+/// Where the parser stopped: the input ran out, or a syntax error.
+enum Fail {
+    Eof,
+    Syntax(String),
+}
+
+impl Fail {
+    fn unmarshal(self) -> JsonError {
+        match self {
+            Fail::Eof => JsonError("unexpected end of JSON input".to_owned()),
+            Fail::Syntax(text) => JsonError(text),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -461,17 +681,15 @@ impl Parser<'_> {
         }
     }
 
-    fn eof() -> JsonError {
-        JsonError("unexpected end of JSON input".to_owned())
+    fn eof() -> Fail {
+        Fail::Eof
     }
 
-    fn invalid(&self, context: &str) -> JsonError {
-        let c = self.s[self.i];
-        let shown = if c == b'\'' { "'\\''".to_owned() } else if c.is_ascii_graphic() || c == b' ' { format!("'{}'", c as char) } else { format!("'\\x{c:02x}'") };
-        JsonError(format!("invalid character {shown} {context}"))
+    fn invalid(&self, context: &str) -> Fail {
+        Fail::Syntax(format!("invalid character {} {context}", quote_char(&self.s[self.i..])))
     }
 
-    fn value(&mut self) -> Result<Value, JsonError> {
+    fn value(&mut self) -> Result<Value, Fail> {
         let Some(&c) = self.s.get(self.i) else { return Err(Self::eof()) };
         match c {
             b'{' => self.object(),
@@ -485,7 +703,7 @@ impl Parser<'_> {
         }
     }
 
-    fn literal(&mut self, word: &str, v: Value) -> Result<Value, JsonError> {
+    fn literal(&mut self, word: &str, v: Value) -> Result<Value, Fail> {
         for (k, expected) in word.bytes().enumerate() {
             match self.s.get(self.i) {
                 None => return Err(Self::eof()),
@@ -496,7 +714,7 @@ impl Parser<'_> {
         Ok(v)
     }
 
-    fn number(&mut self) -> Result<Value, JsonError> {
+    fn number(&mut self) -> Result<Value, Fail> {
         let start = self.i;
         if self.s[self.i] == b'-' {
             self.i += 1;
@@ -522,7 +740,7 @@ impl Parser<'_> {
                 return Err(Self::eof());
             }
             if digits(self) == 0 {
-                return Err(self.invalid("after decimal point in numeric literal"));
+                return Err(self.invalid("in numeric literal"));
             }
         }
         if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
@@ -534,13 +752,13 @@ impl Parser<'_> {
                 return Err(Self::eof());
             }
             if digits(self) == 0 {
-                return Err(self.invalid("in exponent of numeric literal"));
+                return Err(self.invalid("in numeric literal"));
             }
         }
         Ok(Value::Number(String::from_utf8_lossy(&self.s[start..self.i]).into_owned()))
     }
 
-    fn string(&mut self) -> Result<String, JsonError> {
+    fn string(&mut self) -> Result<String, Fail> {
         self.i += 1;
         let mut out = Vec::new();
         loop {
@@ -549,6 +767,7 @@ impl Parser<'_> {
             match c {
                 b'"' => return Ok(String::from_utf8_lossy(&out).into_owned()),
                 b'\\' => {
+                    let escape = self.i - 1;
                     let Some(&e) = self.s.get(self.i) else { return Err(Self::eof()) };
                     self.i += 1;
                     match e {
@@ -561,11 +780,11 @@ impl Parser<'_> {
                         b'r' => out.push(b'\r'),
                         b't' => out.push(b'\t'),
                         b'u' => {
-                            let mut code = self.hex4()?;
+                            let mut code = self.hex4(escape)?;
                             if (0xd800..0xdc00).contains(&code) && self.s.get(self.i) == Some(&b'\\') && self.s.get(self.i + 1) == Some(&b'u') {
                                 let save = self.i;
                                 self.i += 2;
-                                let low = self.hex4()?;
+                                let low = self.hex4(save)?;
                                 if (0xdc00..0xe000).contains(&low) {
                                     code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
                                 } else {
@@ -576,41 +795,46 @@ impl Parser<'_> {
                             let mut buf = [0; 4];
                             out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
-                        _ => {
-                            self.i -= 1;
-                            return Err(self.invalid("in string escape code"));
-                        }
+                        _ => return Err(Self::bad_escape(&self.s[escape..self.i])),
                     }
                 }
                 c if c < 0x20 => {
                     self.i -= 1;
-                    return Err(self.invalid("in string literal"));
+                    return Err(self.invalid("in string"));
                 }
                 c => out.push(c),
             }
         }
     }
 
-    fn hex4(&mut self) -> Result<u32, JsonError> {
-        let mut code = 0;
-        for _ in 0..4 {
-            let Some(&h) = self.s.get(self.i) else { return Err(Self::eof()) };
-            let Some(d) = (h as char).to_digit(16) else { return Err(self.invalid("in \\u hexadecimal character escape")) };
-            code = code * 16 + d;
-            self.i += 1;
+    fn bad_escape(sequence: &[u8]) -> Fail {
+        Fail::Syntax(format!("invalid escape sequence {} in string", go_backquote(sequence)))
+    }
+
+    /// Four hex digits after `\u`; a bad one fails with the escape that
+    /// begins at `escape` and the four bytes after its `\u`.
+    fn hex4(&mut self, escape: usize) -> Result<u32, Fail> {
+        let digits = &self.s[self.i..self.s.len().min(self.i + 4)];
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(Self::bad_escape(&self.s[escape..self.i + digits.len()]));
         }
+        if digits.len() < 4 {
+            return Err(Self::eof());
+        }
+        let code = digits.iter().fold(0, |code, h| code * 16 + (*h as char).to_digit(16).unwrap_or(0));
+        self.i += 4;
         Ok(code)
     }
 
-    fn nest(&mut self) -> Result<(), JsonError> {
+    fn nest(&mut self) -> Result<(), Fail> {
         self.depth += 1;
         if self.depth > 10_000 {
-            return Err(JsonError("exceeded max depth".to_owned()));
+            return Err(Fail::Syntax("exceeded max depth".to_owned()));
         }
         Ok(())
     }
 
-    fn object(&mut self) -> Result<Value, JsonError> {
+    fn object(&mut self) -> Result<Value, Fail> {
         self.nest()?;
         self.i += 1;
         let mut entries = Vec::new();
@@ -654,7 +878,7 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self) -> Result<Value, JsonError> {
+    fn array(&mut self) -> Result<Value, Fail> {
         self.nest()?;
         self.i += 1;
         let mut items = Vec::new();
@@ -796,6 +1020,59 @@ mod tests {
         assert_eq!(parse_json(b"{bad").unwrap_err().0, "invalid character 'b' looking for beginning of object key string");
         assert_eq!(parse_json(b"[1 2]").unwrap_err().0, "invalid character '2' after array element");
         assert_eq!(parse_json(b"{} x").unwrap_err().0, "invalid character 'x' after top-level value");
+        assert_eq!(parse_json(b"  ").unwrap_err().0, "unexpected end of JSON input");
+    }
+
+    /// What Docker CLI 29.10.0 printed for each document as `config.json`
+    /// (its `json/v2`-based `encoding/json`, through a decoder).
+    #[test]
+    fn json_syntax_errors_match_docker_29_10() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"{\"a\" 1}", "invalid character '1' after object key"),
+            (b"{\"a\":1 \"b\"}", "invalid character '\"' after object key:value pair"),
+            (b"{\"a\":\"\x01\"}", "invalid character '\\x01' in string"),
+            (b"{\"a\":\"x\n\"}", "invalid character '\\n' in string"),
+            (b"{\"a\":\"\\q\"}", "invalid escape sequence `\\q` in string"),
+            (b"{\"a\":\"\\u12g4\"}", "invalid escape sequence `\\u12g4` in string"),
+            (b"{\"a\":\"\\u12\"}", "invalid escape sequence `\\u12\"}` in string"),
+            (b"{\"a\":\"\\u\"}", "invalid escape sequence `\\u\"}` in string"),
+            (b"{\"a\":\"\\U0041\"}", "invalid escape sequence `\\U` in string"),
+            (b"{\"a\":\"\\\xc3\xa9\"}", "invalid escape sequence \"\\\\\\xc3\" in string"),
+            (b"{\"a\":-x}", "invalid character 'x' in numeric literal"),
+            (b"{\"a\":1.x}", "invalid character 'x' in numeric literal"),
+            (b"{\"a\":1ex}", "invalid character 'x' in numeric literal"),
+            (b"{\"a\":1.5e}", "invalid character '}' in numeric literal"),
+            (b"{\"a\":01}", "invalid character '1' after object key:value pair"),
+            (b"{\"a\":trux}", "invalid character 'x' in literal true (expecting 'e')"),
+            (b"{\"a\":tRue}", "invalid character 'R' in literal true (expecting 'r')"),
+            (b"{\"a\":nul}", "invalid character '}' in literal null (expecting 'l')"),
+            ("{\"a\":\u{e9}}".as_bytes(), "invalid character '\u{e9}' looking for beginning of value"),
+            ("{\"a\":\u{2192}}".as_bytes(), "invalid character '\u{2192}' looking for beginning of value"),
+            (b"{\"a\":\xc2\xa0}", "invalid character '\\u00a0' looking for beginning of value"),
+            (b"{\"a\":\xc2\x80}", "invalid character '\\u0080' looking for beginning of value"),
+            (b"\xef\xbb\xbf{}", "invalid character '\\ufeff' looking for beginning of value"),
+            (b"{\"a\":\xff}", "invalid character '\\xff' looking for beginning of value"),
+            (b"{\"a\":'x'}", "invalid character '\\'' looking for beginning of value"),
+            (b"{\"a\":\x0b}", "invalid character '\\v' looking for beginning of value"),
+            (b"{\"a\":\x7f}", "invalid character '\\x7f' looking for beginning of value"),
+            (b"{\"a\":\\}", "invalid character '\\\\' looking for beginning of value"),
+            (b"{,}", "invalid character ',' looking for beginning of object key string"),
+            (b"{\"a\":[1,]}", "invalid character ']' looking for beginning of value"),
+            (b"{\"a\":\"\\", "unexpected EOF"),
+            (b"{\"a\":\"\\u12", "unexpected EOF"),
+            (b"{\"a\":tr", "unexpected EOF"),
+            (b"{\"a\":1e+", "unexpected EOF"),
+            (b"{\"a\":1,", "unexpected EOF"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(decode(input).map(|_| ()), Err(DecodeError::Invalid(JsonError((*want).to_owned()))), "{}", String::from_utf8_lossy(input));
+        }
+        let deep = std::thread::Builder::new().stack_size(64 << 20).spawn(|| decode(&b"[".repeat(10_001)).map(|_| ())).unwrap().join().unwrap();
+        assert_eq!(deep, Err(DecodeError::Invalid(JsonError("exceeded max depth".to_owned()))));
+        assert_eq!(decode(b" \n ").map(|_| ()), Err(DecodeError::Eof), "only space is io.EOF");
+        let (value, end) = decode(b"{\"a\":1}} trailing").unwrap();
+        assert_eq!((value.to_json().as_str(), end), (r#"{"a":1}"#, 7), "what follows the value is not read");
+        assert!(decode(b"{\"a\":\"\xff\\uD800\"}").is_ok(), "bad UTF-8 and lone surrogates are kept");
     }
 
     #[test]
