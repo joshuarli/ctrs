@@ -617,7 +617,7 @@ if want init; then
   section "init"
   eq init-pid1 'docker-init|/sbin/docker-init -- sh -c cat /proc/1/comm; tr "\0" " " </proc/1/cmdline ' $D run --rm --init "$I" sh -c 'cat /proc/1/comm; tr "\0" " " </proc/1/cmdline'
   eq init-binary "/sbin/docker-init|executable" $D run --rm --init "$I" sh -c 'readlink /proc/1/exe; test -x /sbin/docker-init && echo executable'
-  eq init-program-own-group "parent 1, own group" $D run --rm --init "$I" sh -c 'set -- $(cat /proc/$$/stat); [ "$4" = 1 ] && [ "$5" = "$$" ] && echo "parent 1, own group"'
+  eq init-program-own-group "parent 1, own group" $D run --rm --init "$I" sh -c "set -- \$(cat /proc/\$\$/stat); [ \"\$4\" = 1 ] && [ \"\$5\" = \"\$\$\" ] && echo 'parent 1, own group'"
   eq init-user "1000|1000" $D run --rm --init -u 1000 "$I" sh -c 'grep ^Uid /proc/1/status | cut -f2; id -u'
   eq init-exit-code "3" sh -c "$D run --rm --init $I sh -c 'exit 3'; echo \$?"
   eq init-killed-status "137" sh -c "$D run --rm --init $I sh -c 'kill -KILL \$\$'; echo \$?"
@@ -654,11 +654,11 @@ if want volumes; then
   eq volume-bind-device-inspect "{\"device\":\"$vd\",\"o\":\"bind\",\"type\":\"none\"} local" $D volume inspect -f '{{json .Options}} {{.Driver}}' cs-vo-bind
   eq volume-bind-device-read "from-host|700" $D run --rm -v cs-vo-bind:/v "$I" sh -c 'cat /v/f; stat -c %a /v'
   $D run --rm -v cs-vo-bind:/v "$I" sh -c 'echo from-container > /v/g'
-  eq volume-bind-device-write "from-container|700" sh -c "cat '$vd/g'; python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o7777, \"o\"))' '$vd'"
+  eq volume-bind-device-write "from-container|700" sh -c "cat '$vd/g'; python3 '$H/file_mode.py' '$vd'"
   ve=$(mktemp -d "$TMPDIR/compat-voldev-empty.XXXXXX") || exit 1
   chmod 700 "$ve"
   $D volume create --opt type=none --opt o=bind --opt device="$ve" cs-vo-empty >/dev/null
-  eq volume-bind-device-empty-keeps-mode "700|700" sh -c "$D run --rm -v cs-vo-empty:/v $I stat -c %a /v; python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o7777, \"o\"))' '$ve'"
+  eq volume-bind-device-empty-keeps-mode "700|700" sh -c "$D run --rm -v cs-vo-empty:/v $I stat -c %a /v; python3 '$H/file_mode.py' '$ve'"
   $D volume create --opt type=none --opt o=bind,ro --opt device="$vd" cs-vo-ro >/dev/null
   eq volume-bind-device-ro "Read-only file system" $D run --rm -v cs-vo-ro:/v "$I" sh -c 'touch /v/x 2>&1 | sed "s/.*: //"'
   $D volume create --opt type=none --opt o=bind --opt device="$vd/nosuch" cs-vo-missing >/dev/null
@@ -678,7 +678,7 @@ fi
 if want logs; then
   section "logs"
   named cs-logs
-  $D run --name cs-logs "$I" sh -c 'for i in 1 2 3 4 5; do echo line$i; sleep 0.2; done; echo err1 >&2' >/dev/null 2>&1
+  $D run --name cs-logs "$I" sh -c "for i in 1 2 3 4 5; do echo line\$i; sleep 0.2; done; echo err1 >&2" >/dev/null 2>&1
   lq() { python3 "$H/log_query.py" "$SOCK" "$@"; }
   all="line1|line2|line3|line4|line5|err1"
   stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z'
@@ -719,7 +719,7 @@ if want logs; then
   done
   eq logs-follow-tail-zero "new" $D logs -f --tail 0 cs-logs-follow
   named cs-logs-ticks
-  $D run -d --name cs-logs-ticks "$I" sh -c 'i=0; while [ $i -lt 50 ]; do echo tick$i; i=$((i + 1)); sleep 0.2; done' >/dev/null
+  $D run -d --name cs-logs-ticks "$I" sh -c "i=0; while [ \$i -lt 50 ]; do echo tick\$i; i=\$((i + 1)); sleep 0.2; done" >/dev/null
   sleep 0.5
   eq logs-follow-until-future "True 0|true" sh -c "python3 '$H/log_query.py' '$SOCK' cs-logs-ticks follow-until 1.5; $D inspect -f '{{.State.Running}}' cs-logs-ticks"
   cleanup
@@ -754,7 +754,11 @@ if want import; then
   fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
   $D import -m "my message" "$imp/rootfs.tar" compat-import:msg >/dev/null
   eq import-message "my message||my message" sh -c "$D image inspect -f '{{.Comment}}' compat-import:msg; $D history --format '{{.CreatedBy}}|{{.Comment}}' compat-import:msg"
-  $D import -c 'CMD ["/bin/echo", "from-cmd"]' -c 'ENV A=1 B="two words"' -c 'ENV C three' -c 'WORKDIR /srv' -c 'WORKDIR sub' -c 'USER nobody' -c 'LABEL x=1 y="2 3"' -c 'EXPOSE 8080 53/udp' -c 'VOLUME /data' -c 'STOPSIGNAL SIGINT' -c 'HEALTHCHECK --interval=5s CMD true' -c 'ONBUILD RUN echo hi' -c 'ENTRYPOINT ["/bin/sh", "-c", "echo $A/$B/$C; pwd; id -un; exec \"$@\"", "--"]' "$imp/rootfs.tar" compat-import:changes >/dev/null
+  entrypoint=$(cat <<'EOF'
+ENTRYPOINT ["/bin/sh", "-c", "echo $A/$B/$C; pwd; id -un; exec \"$@\"", "--"]
+EOF
+)
+  $D import -c 'CMD ["/bin/echo", "from-cmd"]' -c 'ENV A=1 B="two words"' -c 'ENV C three' -c 'WORKDIR /srv' -c 'WORKDIR sub' -c 'USER nobody' -c 'LABEL x=1 y="2 3"' -c 'EXPOSE 8080 53/udp' -c 'VOLUME /data' -c 'STOPSIGNAL SIGINT' -c 'HEALTHCHECK --interval=5s CMD true' -c 'ONBUILD RUN echo hi' -c "$entrypoint" "$imp/rootfs.tar" compat-import:changes >/dev/null
   eq import-changes-run "1/two words/three|/srv/sub|nobody|from-cmd" $D run --rm compat-import:changes
   eq import-changes-config '["A=1","B=two words","C=three"] {"x":"1","y":"2 3"} {"53/udp":{},"8080/tcp":{}} {"/data":{}} SIGINT ["RUN echo hi"] {"Test":["CMD-SHELL","true"],"Interval":5000000000}' $D image inspect -f '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.ExposedPorts}} {{json .Config.Volumes}} {{.Config.StopSignal}} {{json .Config.OnBuild}} {{json .Config.Healthcheck}}' compat-import:changes
   named cs-imp-c
@@ -791,7 +795,18 @@ fi
 if want build; then
   section "classic builder"
   ctx=$(mktemp -d "$TMPDIR/compat-build.XXXXXX") || exit 1
-  printf 'FROM %s AS base\nARG GREETING=hi\nENV G=$GREETING\nRUN echo "$G" > /g\nCOPY . /ctx/\nLABEL stage=base\nFROM base\nWORKDIR /w\nCMD ["cat", "/g"]\nEXPOSE 9000\n' "$I" >"$ctx/Dockerfile"
+  printf 'FROM %s AS base\n' "$I" >"$ctx/Dockerfile"
+  cat >>"$ctx/Dockerfile" <<'EOF'
+ARG GREETING=hi
+ENV G=$GREETING
+RUN echo "$G" > /g
+COPY . /ctx/
+LABEL stage=base
+FROM base
+WORKDIR /w
+CMD ["cat", "/g"]
+EXPOSE 9000
+EOF
   printf 'FROM %s\nRUN echo building\nRUN exit 3\n' "$I" >"$ctx/Dockerfile.fail"
   printf 'FROM %s\nRUN ["sh", "-c", "exit 4"]\n' "$I" >"$ctx/Dockerfile.exec"
   printf 'FROM %s\nCMD ["echo", "other"]\n' "$I" >"$ctx/Dockerfile.other"
@@ -818,9 +833,7 @@ if want build; then
   eq classic-build-failure "3|The command '/bin/sh -c exit 3' returned a non-zero code: 3" classic_fails "$ctx/Dockerfile.fail"
   eq classic-build-failure-exec-form "4|The command 'sh -c exit 4' returned a non-zero code: 4" classic_fails "$ctx/Dockerfile.exec"
   tarball=$(mktemp "$TMPDIR/compat-build-ctx.XXXXXX") || exit 1
-  python3 -c 'import sys, tarfile
-with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
-    for n in sys.argv[3:]: t.add(sys.argv[2] + "/" + n, n)' "$tarball" "$ctx" Dockerfile Dockerfile.fail f.txt skip.txt .dockerignore
+  python3 "$H/context_tar.py" "$tarball" "$ctx" Dockerfile Dockerfile.fail f.txt skip.txt .dockerignore
   stream=$(curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?t=compat-classic:api")
   aux=$(printf '%s\n' "$stream" | tr -d '\r' | sed -n 's/^{"aux":{"ID":"\(sha256:[0-9a-f]*\)"}}$/\1/p' | tail -1)
   eq classic-build-api-id "$aux" $D image inspect -f '{{.Id}}' compat-classic:api
