@@ -3178,7 +3178,8 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if spec.auto_remove && spec.restart.name != "no" {
         return Err(Error::BadRequest("can't create 'AutoRemove' container with restart policy".into()));
     }
-    let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
+    let cwd = spec.cwd.clone();
+    let id = engine.create(req.query("name").map(str::to_owned), spec, &image, &|id| check_workdir(engine, id, &cwd))?;
     warnings.extend([volume_driver_warning, mac_warning, migrated, unbound_ports_warning].into_iter().flatten());
     Ok(json!({"Id": id, "Warnings": warnings}))
 }
@@ -4286,6 +4287,11 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
     if let Some(e) = super::builder::exec_session_gate(engine, key) {
         return Err(e);
     }
+    let user = body["User"].as_str().unwrap_or_default();
+    if !user.is_empty() {
+        let id = engine.resolve(key)?;
+        check_exec_user(engine, &id, user)?;
+    }
     let config = ExecConfig {
         console_size: console_size(&body["ConsoleSize"]),
         argv: strings(&body["Cmd"]).unwrap_or_default(),
@@ -4368,6 +4374,105 @@ fn exec_inspect(e: &super::engine::Exec) -> Value {
             "privileged": false,
         },
     })
+}
+
+/// moby's exec create looks its `User` up in the container's own
+/// /etc/passwd and /etc/group (a missing file names no one), before any
+/// client attaches: a name either lacks is refused in moby/sys/user's
+/// words. Numeric ids need no entry.
+fn check_exec_user(engine: &Engine, id: &str, user: &str) -> Result<(), Error> {
+    let (name, group) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for (kind, value, file) in [("user", Some(name), "/etc/passwd"), ("group", group, "/etc/group")] {
+        let Some(value) = value.filter(|v| !v.is_empty() && !numeric(v)) else { continue };
+        let Some(text) = container_file(engine, id, file) else { continue };
+        if !text.lines().any(|l| l.split(':').next() == Some(value)) {
+            return Err(Error::BadRequest(format!("unable to find {kind} {value}: no matching entries in {} file", file.trim_start_matches("/etc/"))));
+        }
+    }
+    Ok(())
+}
+
+/// A file of container `id`'s, read through the guest's `docker cp`;
+/// empty if it is not there, None if it cannot be read as a file or the
+/// guest cannot be asked, which leaves the lookup to the exec's start.
+fn container_file(engine: &Engine, id: &str, path: &str) -> Option<String> {
+    use std::io::Read;
+    let stream = engine.copy(id, ctrs_proto::copy_op::OUT, path, 0, CopyOwner::Archive).ok()?;
+    let mut f = std::fs::File::from(stream.fd.try_clone().ok()?);
+    let frame = guest_frame(&mut f).ok()?;
+    match ctrs_proto::decode(&frame).ok()? {
+        ctrs_proto::Msg::CopyStat { .. } => {}
+        ctrs_proto::Msg::Error(m) if m.starts_with("notfound: ") => return Some(String::new()),
+        _ => return None,
+    }
+    let mut tar = Vec::new();
+    f.take(8 << 20).read_to_end(&mut tar).ok()?;
+    tar_first_file(&tar).map(|b| String::from_utf8_lossy(b).into_owned())
+}
+
+/// The content of a tar's first regular file, past any PAX or GNU
+/// long-name headers before it.
+fn tar_first_file(tar: &[u8]) -> Option<&[u8]> {
+    let mut at = 0;
+    while let Some(h) = tar.get(at..at + 512) {
+        let field = std::str::from_utf8(&h[124..136]).ok()?.trim_matches(|c: char| c == '\0' || c == ' ');
+        let size = usize::from_str_radix(field, 8).ok()?;
+        let body = tar.get(at + 512..at + 512 + size)?;
+        match h[156] {
+            b'0' | 0 => return Some(body),
+            b'x' | b'g' | b'L' | b'K' => at += 512 + size.div_ceil(512) * 512,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// moby's create makes the container's working directory in its root
+/// filesystem: a path there that is a file, or under one, fails the
+/// create in its words. A missing one is made at start, and a link is
+/// followed then.
+fn check_workdir(engine: &Engine, id: &str, cwd: &str) -> Result<(), Error> {
+    if cwd.is_empty() || cwd == "/" {
+        return Ok(());
+    }
+    let not_dir = |mode: u32| !matches!(mode & 0o170000, 0o040000 | 0o120000);
+    match path_mode(engine, id, cwd) {
+        Some(PathMode::Mode(m)) if not_dir(m) => Err(Error::Io(io::Error::other(format!("Cannot mkdir: {cwd} is not a directory")))),
+        Some(PathMode::Missing) => {
+            let parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
+            for n in 1..parts.len() {
+                match path_mode(engine, id, &format!("/{}", parts[..n].join("/"))) {
+                    Some(PathMode::Mode(m)) if not_dir(m) => return Err(Error::Io(io::Error::other(format!("lstat /{}: not a directory", parts[..=n].join("/"))))),
+                    Some(PathMode::Mode(_)) => {}
+                    _ => break,
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a path in a container is, by the guest's `docker cp` stat.
+enum PathMode {
+    /// Its `st_mode` in the guest's Linux bits.
+    Mode(u32),
+    /// Not there, or under a file: `docker cp` tells the two apart no more
+    /// than its error does.
+    Missing,
+}
+
+/// What the guest finds at `path` in container `id`; None when the guest
+/// cannot be asked, which leaves the check to the start.
+fn path_mode(engine: &Engine, id: &str, path: &str) -> Option<PathMode> {
+    let stream = engine.copy(id, ctrs_proto::copy_op::STAT, path, 0, CopyOwner::Archive).ok()?;
+    let mut f = std::fs::File::from(stream.fd.try_clone().ok()?);
+    match ctrs_proto::decode(&guest_frame(&mut f).ok()?).ok()? {
+        ctrs_proto::Msg::CopyStat { entry, .. } => Some(PathMode::Mode(entry.mode)),
+        ctrs_proto::Msg::Error(m) if m.starts_with("notfound: ") => Some(PathMode::Missing),
+        _ => None,
+    }
 }
 
 fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
@@ -5294,6 +5399,28 @@ mod network_option_tests {
         assert_eq!(endpoint_address(&json!({})).unwrap(), (String::new(), String::new(), String::new()));
         assert!(endpoint_address(&json!({"IPAMConfig": {"IPv4Address": "10.5.0.300"}})).is_err());
         assert!(endpoint_address(&json!({"MacAddress": "02:42:0a"})).is_err());
+    }
+
+    #[test]
+    fn a_tars_first_file_is_found_past_pax_and_long_name_headers() {
+        let mut ar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_entry_type(tar::EntryType::XHeader);
+        ar.append(&h, &b"10 x\n"[..4]).unwrap();
+        let mut f = tar::Header::new_ustar();
+        f.set_size(9);
+        f.set_mode(0o644);
+        f.set_entry_type(tar::EntryType::Regular);
+        ar.append_data(&mut f, "passwd", &b"root:x:0:"[..]).unwrap();
+        let bytes = ar.into_inner().unwrap();
+        assert_eq!(tar_first_file(&bytes), Some(&b"root:x:0:"[..]));
+        let mut ar = tar::Builder::new(Vec::new());
+        let mut l = tar::Header::new_ustar();
+        l.set_entry_type(tar::EntryType::Symlink);
+        l.set_size(0);
+        ar.append_link(&mut l, "passwd", "/elsewhere").unwrap();
+        assert_eq!(tar_first_file(&ar.into_inner().unwrap()), None, "a link is no file to read");
     }
 
     #[test]

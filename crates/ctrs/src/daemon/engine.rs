@@ -2494,7 +2494,10 @@ impl Engine {
 
     /// Records a container and makes sure its layers are in the guest, so
     /// `start` has nothing left to do but run it.
-    pub fn create(&self, name: Option<String>, spec: Spec, image: &Image) -> Result<String, Error> {
+    ///
+    /// `check` runs once its record is there, before it is announced: an
+    /// error from it removes the record, from disk too.
+    pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
         self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
         let id = random_hex(32);
         let persist = !spec.auto_remove;
@@ -2556,6 +2559,13 @@ impl Engine {
             },
         );
         drop(st);
+        if let Err(e) = check(&id) {
+            self.lock().containers.remove(&id);
+            if persist {
+                self.save();
+            }
+            return Err(e);
+        }
         if persist {
             self.save();
         }

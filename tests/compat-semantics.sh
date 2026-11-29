@@ -1390,6 +1390,21 @@ if want programs; then
   # after Docker has made a missing one as root.
   eq run-workdir-only-root-enters "/root" $D run --rm -u nobody -w /root "$I" pwd
   eq run-workdir-made-under-root-only "/root/made|755 root" $D run --rm -u 1000 -w /root/made "$I" sh -c 'pwd; stat -c "%a %U" .'
+  # moby looks an exec's user and group up in the container at create,
+  # before a client attaches, and refuses a name its files lack; a number
+  # needs no entry.
+  exec_status() { said POST /containers/cs-prog/exec "$1" | cut -d' ' -f1; }
+  eq exec-unknown-user-at-create '400 {"message":"unable to find user cs-nosuchuser: no matching entries in passwd file"}' said POST /containers/cs-prog/exec '{"Cmd":["true"],"User":"cs-nosuchuser"}'
+  eq exec-unknown-group-at-create '400 {"message":"unable to find group cs-nosuchgroup: no matching entries in group file"}' said POST /containers/cs-prog/exec '{"Cmd":["true"],"User":"0:cs-nosuchgroup"}'
+  eq exec-numeric-user-at-create "201" exec_status '{"Cmd":["true"],"User":"4242:4242"}'
+  eq exec-unknown-user-before-attach "Error response from daemon: unable to find user cs-nosuchuser: no matching entries in passwd file|exit 1" exec_err -u cs-nosuchuser cs-prog true
+  # A working directory that is a file fails the create, in moby's words,
+  # and leaves no container.
+  named cs-prog-wd
+  eq create-workdir-is-a-file '500 {"message":"Cannot mkdir: /etc/passwd is not a directory"}' said POST '/containers/create?name=cs-prog-wd' "{\"Image\":\"$I\",\"WorkingDir\":\"/etc/passwd\"}"
+  eq create-workdir-is-a-file-leaves-nothing "" $D ps -aq --filter name=cs-prog-wd
+  fails run-workdir-is-a-file "docker: Error response from daemon: Cannot mkdir: /etc/hostname is not a directory" $D run --rm -w /etc/hostname "$I" true
+  matches create-workdir-under-a-file '^500 \{"message":"lstat .*/etc/hosts/x: not a directory"\}$' said POST '/containers/create?name=cs-prog-wd' "{\"Image\":\"$I\",\"WorkingDir\":\"/etc/hosts/x\"}"
   # A healthcheck whose program cannot start gets -1 and the reason.
   named cs-prog-health
   api POST "/containers/create?name=cs-prog-health" "{\"Image\":\"$I\",\"Cmd\":[\"sleep\",\"300\"],\"Healthcheck\":{\"Test\":[\"CMD\",\"/nope\"],\"Interval\":500000000,\"Retries\":1}}" >/dev/null
