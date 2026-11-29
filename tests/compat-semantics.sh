@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks events names order sizes rootfs info.
+# build networks events names order sizes rootfs copy info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -1344,6 +1344,25 @@ if want rootfs; then
   eq diff-own-changes-to-the-init-layer "A /data|A /etc/added|C /.dockerenv|C /etc|D /etc/mtab" sh -c "$D diff cs-root-own | sort"
   cleanup
   $D rmi compat-bare:1 >/dev/null 2>&1
+fi
+
+if want copy; then
+  section "copy"
+  # docker cp and export archive a hard link as a link to the name its
+  # inode went under first; cp unpacks each member's times, a directory's
+  # once everything in it is there, and keeps a zero time, as Docker does.
+  tm="$H/tar_members.py"
+  named cs-cp
+  $D run -d --name cs-cp "$I" sh -c 'mkdir -p /d && echo x > /d/a && ln /d/a /d/b && exec sleep 300' >/dev/null
+  eq cp-out-hard-link "f 644 2 d/a|h 644 0 d/b -> d/a" sh -c "$D cp cs-cp:/d - | python3 '$tm' list d/a d/b"
+  eq export-hard-link "f 644 2 d/a|h 644 0 d/b -> d/a" sh -c "$D export cs-cp | python3 '$tm' list d/a d/b"
+  $D exec cs-cp mkdir /in
+  python3 "$tm" write >"$TMPDIR/cs-cp.tar"
+  eq cp-in-accepted "200" api_archive cs-cp "$TMPDIR/cs-cp.tar" path=/in
+  rm -f "$TMPDIR/cs-cp.tar"
+  eq cp-in-times "/in/t 1000000000 1000000000|/in/t/sub 1100000000 1100000000|/in/t/zdir 0 0|/in/t/f 1200000000 1200000000|/in/t/l 1300000000 1300000000|/in/t/zero 0 0" $D exec cs-cp stat -c '%n %Y %X' /in/t /in/t/sub /in/t/zdir /in/t/f /in/t/l /in/t/zero
+  eq cp-in-hard-link "2 same" $D exec cs-cp sh -c '[ "$(stat -c %i /in/t/f)" = "$(stat -c %i /in/t/h)" ] && echo "$(stat -c %h /in/t/f) same"'
+  cleanup
 fi
 
 if want info; then

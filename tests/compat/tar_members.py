@@ -7,8 +7,12 @@
   tar_members.py times NAME...  each named member's mtime, in seconds
   tar_members.py strip NAME...  the archive without the named members and
                                 what is under them, written to stdout
+  tar_members.py write          writes, instead of reading, an archive of a
+                                directory t whose members have set times
+                                (TIMES), one a hard link and one a symlink
 """
 
+import io
 import sys
 import tarfile
 
@@ -24,12 +28,33 @@ KINDS = {
 }
 
 
+# The members `write` makes and their mtimes; t/h is a hard link to t/f.
+TIMES = {"t": 1000000000, "t/sub": 1100000000, "t/f": 1200000000, "t/l": 1300000000, "t/zero": 0, "t/zdir": 0}
+
+
 def name(member: tarfile.TarInfo) -> str:
     return member.name.rstrip("/")
 
 
+def write() -> None:
+    out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+    for path, kind in (("t", tarfile.DIRTYPE), ("t/sub", tarfile.DIRTYPE), ("t/zdir", tarfile.DIRTYPE), ("t/f", tarfile.REGTYPE), ("t/h", tarfile.LNKTYPE), ("t/l", tarfile.SYMTYPE), ("t/zero", tarfile.REGTYPE), ("t/sub/g", tarfile.REGTYPE)):
+        m = tarfile.TarInfo(path)
+        m.type = kind
+        m.mode = 0o755 if kind == tarfile.DIRTYPE else 0o644
+        m.mtime = TIMES.get(path, 1400000000)
+        m.linkname = {"t/h": "t/f", "t/l": "f"}.get(path, "")
+        data = b"x\n" if kind == tarfile.REGTYPE else b""
+        m.size = len(data)
+        out.addfile(m, io.BytesIO(data))
+    out.close()
+
+
 def main() -> int:
     command, wanted = sys.argv[1], sys.argv[2:]
+    if command == "write":
+        write()
+        return 0
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     if command == "strip":
         out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)

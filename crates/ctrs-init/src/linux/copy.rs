@@ -165,11 +165,15 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         archive.set_preserve_ownerships(spec.flags & copy_flags::KEEP_OWNERS != 0);
         archive.set_unpack_xattrs(false);
         archive.set_overwrite(true);
+        // A directory's times are set once everything in it is unpacked,
+        // which would change them again (Docker's `Unpack` does the same).
+        let mut dirs = Vec::new();
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
             let xattrs = super::layers::pax_xattrs(&mut entry)?;
             let target = checked_join(dest, &path)?;
+            let (kind, mtime) = (entry.header().entry_type(), entry.header().mtime()?);
             if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0
                 && let Ok(m) = fs::symlink_metadata(&target)
                 && m.is_dir() != entry.header().entry_type().is_dir()
@@ -187,6 +191,18 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
             for (key, value) in xattrs {
                 super::layers::set_pax_xattr(&target, &key, &value);
             }
+            // The destination itself (`.`) keeps its own, and a hard link
+            // has its target's.
+            if kind.is_dir() {
+                if target != dest {
+                    dirs.push((target, mtime));
+                }
+            } else if !kind.is_hard_link() {
+                set_times(&target, mtime)?;
+            }
+        }
+        for (dir, mtime) in &dirs {
+            set_times(dir, *mtime)?;
         }
     }
     // The archive's trailing padding: read it so the host's writes complete.
@@ -195,6 +211,21 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::CopyDone.encode(&mut out);
     conn.write_all(&out)
+}
+
+/// Sets `path`'s access and modification times to `mtime` seconds, a link's
+/// own rather than its target's, as Docker unpacks a member whose access
+/// time it does not have. tar-rs alone sets no directory's times and makes
+/// a zero time 1. Docker reads a time it cannot represent as zero.
+fn set_times(path: &std::path::Path, mtime: u64) -> io::Result<()> {
+    let at = libc::timespec { tv_sec: mtime.try_into().unwrap_or(0), tv_nsec: 0 };
+    let c = sys::cstr(path)?;
+    // SAFETY: a valid NUL-terminated path and an array of two timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [at, at].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("set times of {}: {e}", path.display())));
+    }
+    Ok(())
 }
 
 /// A `copy_flags::CHUNKED` archive: chunks of `len: u32 LE | bytes`, read
@@ -266,10 +297,11 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         b.follow_symlinks(false);
         // The root itself archives as its contents under ".".
         let top = if name == "/" { "." } else { name.as_str() };
+        let mut links = Links::default();
         if meta.is_dir() {
-            append_tree(&mut b, path, std::path::Path::new(top))?;
+            append_tree(&mut b, path, std::path::Path::new(top), &mut links)?;
         } else {
-            append_one(&mut b, path, std::path::Path::new(top), &meta)?;
+            append_one(&mut b, path, std::path::Path::new(top), &meta, &mut links)?;
         }
         b.finish()?;
     }
@@ -278,11 +310,11 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
 
 /// Like `append_dir_all`, but sockets (which tar cannot hold) are skipped,
 /// and the kernel's /proc and /sys archive as empty directories.
-fn append_tree(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path) -> io::Result<()> {
+fn append_tree(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path, links: &mut Links) -> io::Result<()> {
     let mut stack = vec![(src.to_path_buf(), name.to_path_buf())];
     while let Some((src, name)) = stack.pop() {
         let meta = fs::symlink_metadata(&src)?;
-        append_one(b, &src, &name, &meta)?;
+        append_one(b, &src, &name, &meta, links)?;
         if meta.is_dir() && src != std::path::Path::new("/proc") && src != std::path::Path::new("/sys") {
             let mut children: Vec<_> = fs::read_dir(&src)?.flatten().collect();
             children.sort_by_key(|e| e.file_name());
@@ -303,10 +335,28 @@ fn header(meta: &fs::Metadata) -> tar::Header {
     h
 }
 
-fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path, meta: &fs::Metadata) -> io::Result<()> {
+/// The archive name each hard-linked inode went under first, as Docker's
+/// archive keeps it (`SeenFiles`): later names of that inode are links to it.
+#[derive(Default)]
+struct Links(std::collections::HashMap<(u64, u64), PathBuf>);
+
+fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path, meta: &fs::Metadata, links: &mut Links) -> io::Result<()> {
     let ft = meta.file_type();
     if ft.is_socket() {
         return Ok(());
+    }
+    if !ft.is_dir() && meta.nlink() > 1 {
+        match links.0.entry((meta.dev(), meta.ino())) {
+            std::collections::hash_map::Entry::Occupied(first) => {
+                let mut h = header(meta);
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                return b.append_link(&mut h, name, first.get());
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(name.to_path_buf());
+            }
+        }
     }
     if ft.is_file() {
         let mut h = header(meta);
@@ -345,8 +395,9 @@ fn export(conn: &mut fs::File) -> io::Result<()> {
         b.follow_symlinks(false);
         let mut children: Vec<_> = fs::read_dir("/")?.flatten().collect();
         children.sort_by_key(|e| e.file_name());
+        let mut links = Links::default();
         for e in children {
-            append_tree(&mut b, &e.path(), std::path::Path::new(&e.file_name()))?;
+            append_tree(&mut b, &e.path(), std::path::Path::new(&e.file_name()), &mut links)?;
         }
         b.finish()?;
     }
@@ -430,13 +481,14 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
             h.set_mode(0o644);
             b.append_data(&mut h, name, io::empty())
         };
+        let mut links = Links::default();
         for (rel, m) in &entries {
             if is_whiteout(m) {
                 let name = format!(".wh.{}", rel.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
                 empty(&mut b, rel.with_file_name(name))?;
                 continue;
             }
-            append_one(&mut b, &upper.join(rel), rel, m)?;
+            append_one(&mut b, &upper.join(rel), rel, m, &mut links)?;
             if m.is_dir() && is_opaque(&upper.join(rel)) {
                 empty(&mut b, rel.join(".wh..wh..opq"))?;
             }
@@ -538,7 +590,7 @@ mod tests {
     fn archived(dir: &std::path::Path) -> Vec<(String, tar::EntryType, u32, Option<String>)> {
         let mut b = tar::Builder::new(Vec::new());
         b.follow_symlinks(false);
-        append_tree(&mut b, dir, std::path::Path::new("top")).unwrap();
+        append_tree(&mut b, dir, std::path::Path::new("top"), &mut Links::default()).unwrap();
         let bytes = b.into_inner().unwrap();
         let mut a = tar::Archive::new(&bytes[..]);
         a.entries()
@@ -563,6 +615,80 @@ mod tests {
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         let modes: Vec<(String, u32)> = archived(&d).into_iter().map(|(n, _, m, _)| (n, m)).collect();
         assert_eq!(modes, [("top".into(), 0o755), ("top/f".into(), 0o4750), ("top/l".into(), 0o777), ("top/sub".into(), 0o1777)]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_hard_link_is_archived_once_then_linked_to() {
+        let d = scratch("links");
+        fs::write(d.join("a"), "x").unwrap();
+        fs::hard_link(d.join("a"), d.join("b")).unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::hard_link(d.join("a"), d.join("sub/c")).unwrap();
+        let got: Vec<_> = archived(&d).into_iter().map(|(n, t, _, l)| (n, t, l)).collect();
+        assert_eq!(
+            got,
+            [
+                ("top".into(), tar::EntryType::Directory, None),
+                ("top/a".into(), tar::EntryType::Regular, None),
+                ("top/b".into(), tar::EntryType::Link, Some("top/a".into())),
+                ("top/sub".into(), tar::EntryType::Directory, None),
+                ("top/sub/c".into(), tar::EntryType::Link, Some("top/a".into())),
+            ]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Unpacks `archive` into `dest` as a `docker cp` into a container does.
+    fn copied_in(archive: &[u8], dest: &std::path::Path) {
+        let wire = dest.with_extension("wire");
+        fs::write(&wire, archive).unwrap();
+        let mut conn = fs::OpenOptions::new().read(true).write(true).open(&wire).unwrap();
+        let mut frame = Vec::new();
+        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), 0, &[] as &[&str]);
+        let Ok(Msg::Copy(spec)) = ctrs_proto::decode(&frame) else { panic!() };
+        copy_in(&mut conn, &spec).unwrap();
+        let _ = fs::remove_file(&wire);
+    }
+
+    #[test]
+    fn unpacked_members_keep_their_times_directories_too() {
+        use std::os::unix::fs::MetadataExt;
+        let d = scratch("times");
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, mtime: u64, link: Option<&str>| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            h.set_mtime(mtime);
+            h.set_size(0);
+            match link {
+                Some(to) => b.append_link(&mut h, name, to).unwrap(),
+                None => b.append_data(&mut h, name, io::empty()).unwrap(),
+            }
+        };
+        add(".", tar::EntryType::Directory, 900, None);
+        add("t", tar::EntryType::Directory, 1000, None);
+        add("t/sub", tar::EntryType::Directory, 1100, None);
+        add("t/zero", tar::EntryType::Regular, 0, None);
+        add("t/f", tar::EntryType::Regular, 1200, None);
+        add("t/h", tar::EntryType::Link, 1250, Some("t/f"));
+        add("t/l", tar::EntryType::Symlink, 1300, Some("f"));
+        add("t/sub/g", tar::EntryType::Regular, 1400, None);
+        let bytes = b.into_inner().unwrap();
+        let before = fs::metadata(&d).unwrap().mtime();
+        copied_in(&bytes, &d);
+        let times = |p: &str| {
+            let m = fs::symlink_metadata(d.join(p)).unwrap();
+            (m.mtime(), m.atime())
+        };
+        assert_eq!(times("t"), (1000, 1000));
+        assert_eq!(times("t/sub"), (1100, 1100));
+        assert_eq!(times("t/zero"), (0, 0));
+        assert_eq!(times("t/f"), (1200, 1200));
+        assert_eq!(times("t/l"), (1300, 1300));
+        assert_eq!(fs::metadata(d.join("t/h")).unwrap().ino(), fs::metadata(d.join("t/f")).unwrap().ino());
+        assert!(fs::metadata(&d).unwrap().mtime() >= before, "the destination keeps its own times");
         let _ = fs::remove_dir_all(&d);
     }
 
