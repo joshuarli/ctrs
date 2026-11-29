@@ -245,6 +245,15 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
     for root in index["manifests"].as_array().into_iter().flatten() {
         let digest = root["digest"].as_str().ok_or_else(|| invalid("index.json: a manifest without a digest"))?;
         let name = root["annotations"]["io.containerd.image.name"].as_str().and_then(|n| Reference::parse(n).ok()).map(|r| r.short());
+        // The descriptor's own annotations stay with the root; its names
+        // are the records'.
+        let kept: std::collections::BTreeMap<String, String> = root["annotations"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| *k != "io.containerd.image.name" && *k != "org.opencontainers.image.ref.name")
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect();
         if !store.blob_path(digest)?.is_file() {
             return Err(invalid(format!("archive is missing {digest}")));
         }
@@ -253,6 +262,7 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
             return Err(invalid(format!("index {digest} nests another index, which ctrs does not load")));
         }
         let image = store.root_image(String::new(), digest).map_err(|e| invalid(format!("archive root {digest}: {e}")))?;
+        store.annotate_root(digest, kept)?;
         roots.push(OciRoot { image, name });
     }
     Ok(roots)
@@ -350,17 +360,14 @@ struct Descriptor {
     annotations: std::collections::BTreeMap<String, String>,
 }
 
-/// index.json's entry for `image`'s root, annotated as containerd names
-/// an image: the full reference and its tag, and the config of a root
-/// that is a manifest.
+/// index.json's entry for `image`'s root, annotated as containerd writes
+/// an image's target: the annotations it was stored under, then the full
+/// reference and its tag.
 fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descriptor> {
     let content = store.read_manifest(root)?;
     let media_type = crate::store::media_type(&content, None);
     let size = std::fs::metadata(store.blob_path(root)?)?.len();
-    let mut annotations = std::collections::BTreeMap::new();
-    if let Some(c) = content["config"]["digest"].as_str() {
-        annotations.insert("config.digest".into(), c.to_owned());
-    }
+    let mut annotations = store.root_annotations(root)?;
     if let Some(r) = Reference::parse(&image.name).ok().filter(|r| !r.is_digest() && !image.is_dangling()) {
         annotations.insert("io.containerd.image.name".into(), format!("{}/{}:{}", r.registry, r.repository, r.reference));
         annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
@@ -918,6 +925,37 @@ mod tests {
             assert_eq!(blob_count(&dir), 0, "removing the image frees all its root holds");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A save writes a root's descriptor as it was stored, as Docker's
+    /// containerd store writes an image's target: a load's annotations
+    /// stay, and a root stored with none, as a pull stores one, has no
+    /// config.digest for its manifest.
+    #[test]
+    fn a_root_saves_the_annotations_it_was_stored_under() {
+        let saved_annotations = |store: &Store, name: &str| {
+            let image = store.find(name).unwrap().unwrap();
+            let mut tarball = Vec::new();
+            save(store, std::slice::from_ref(&image), &mut tarball).unwrap();
+            saved_index(&tarball)["manifests"][0]["annotations"].clone()
+        };
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let plain = l.image("arm64");
+        load(&store, l.tar(plain, Some("docker.io/library/plain:latest"), None).as_slice()).unwrap();
+        assert_eq!(saved_annotations(&store, "plain:latest"), json!({"io.containerd.image.name": "docker.io/library/plain:latest", "org.opencontainers.image.ref.name": "latest"}));
+
+        let mut l = Layout::new();
+        let mut built = l.image("amd64");
+        let config = serde_json::from_slice::<Value>(&l.files.iter().find(|(n, _)| n.ends_with(&built["digest"].as_str().unwrap()[7..])).unwrap().1).unwrap()["config"]["digest"].clone();
+        built["annotations"] = json!({"config.digest": config, "com.example.kept": "1", "io.containerd.image.name": "docker.io/library/built:latest", "org.opencontainers.image.ref.name": "latest"});
+        load(&store, l.tar(built, None, None).as_slice()).unwrap();
+        assert_eq!(saved_annotations(&store, "built:latest"), json!({"com.example.kept": "1", "config.digest": config, "io.containerd.image.name": "docker.io/library/built:latest", "org.opencontainers.image.ref.name": "latest"}));
+
+        store.remove_image("built:latest").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("annotations.json")).unwrap(), "{}", "a freed root's annotations go with it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

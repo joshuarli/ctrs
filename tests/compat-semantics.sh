@@ -2572,6 +2572,15 @@ for line in sys.stdin:
   }
   eq save-pulled-source '"containerd.io/distribution.source.localhost":"cs/source"' sources "$R/source:1"
   eq save-tag-keeps-source '"containerd.io/distribution.source.localhost":"cs/source"' sources compat-source:1
+  # A pull's root is written as its descriptor came, with no config.digest;
+  # Docker writes one only where BuildKit's exporter put it.
+  annotation_keys() {
+    $D save -o "$TMPDIR/cs-source.tar" "$1" || return 1
+    annotation_index=$(tar -xOf "$TMPDIR/cs-source.tar" index.json) || return 1
+    rm -f "$TMPDIR/cs-source.tar"
+    printf '%s' "$annotation_index" | python3 -c 'import json, sys; print(",".join(sorted(json.load(sys.stdin)["manifests"][0]["annotations"])))'
+  }
+  eq save-pulled-annotations "containerd.io/distribution.source.localhost,io.containerd.image.name,org.opencontainers.image.ref.name" annotation_keys "$R/source:1"
   $D tag "$R/source:1" "$R/copy:1"
   $A push -q "$R/copy:1" >/dev/null
   eq save-pushed-source '"containerd.io/distribution.source.localhost":"cs/copy,cs/source"' sources "$R/source:1"
@@ -2595,6 +2604,14 @@ for line in sys.stdin:
   eq history-size-commit-layer "$rw 0 $unpacked" history_sizes compat-hist:1
   $D rmi compat-hist:1 >/dev/null
   eq save-layout "d 755 octal blobs/|d 755 octal blobs/sha256/|f 444 octal blobs/sha256/*|f 644 octal index.json|f 644 octal manifest.json|f 444 octal oci-layout|index.json schemaVersion,mediaType,manifests mediaType,digest,size,annotations|manifest.json Config,RepoTags,Layers" sh -c "$D save $I | python3 '$tm' layout"
+  # BuildKit's exporter names the config of a manifest it makes, and the
+  # save writes it.
+  built_ctx=$(mktemp -d "$TMPDIR/compat-built.XXXXXX") || exit 1
+  printf 'FROM %s\nRUN echo built > /built\n' "$I" >"$built_ctx/Dockerfile"
+  $D build -q --provenance=false -t compat-saved:built "$built_ctx" >/dev/null 2>&1
+  eq save-built-annotations "config.digest,io.containerd.image.name,org.opencontainers.image.ref.name" annotation_keys compat-saved:built
+  $D rmi compat-saved:built >/dev/null 2>&1
+  rm -r "$built_ctx"
   cleanup
 fi
 

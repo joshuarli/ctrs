@@ -7,6 +7,7 @@
 //!                        image roots, exactly as the registry or BuildKit served them
 //! images.json            the image index
 //! sources.json           the repositories each manifest here came from or went to
+//! annotations.json       the annotations of the descriptor each root was stored under
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
 //!
@@ -263,6 +264,12 @@ static INDEX_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 /// Each manifest's sources: digest → registry host → repositories.
 type Sources = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
+/// Each root's descriptor annotations: digest → key → value.
+type Annotations = BTreeMap<String, BTreeMap<String, String>>;
+
+const SOURCES: &str = "sources.json";
+const ANNOTATIONS: &str = "annotations.json";
+
 /// A registry's host as containerd keys its source labels, the host of
 /// `dummy://REGISTRY`: without the port, and an IPv6 address without its
 /// brackets.
@@ -349,11 +356,18 @@ impl Store {
             freed_any = true;
         }
         if freed_any {
-            let mut sources = self.read_sources()?;
+            let here = |digest: &String| self.blob_path(digest).is_ok_and(|p| p.is_file());
+            let mut sources: Sources = self.read_doc(SOURCES)?;
             let labelled = sources.len();
-            sources.retain(|digest, _| self.blob_path(digest).is_ok_and(|p| p.is_file()));
+            sources.retain(|digest, _| here(digest));
             if sources.len() != labelled {
-                self.write_sources(&sources)?;
+                self.write_doc(SOURCES, &sources)?;
+            }
+            let mut annotations: Annotations = self.read_doc(ANNOTATIONS)?;
+            let annotated = annotations.len();
+            annotations.retain(|digest, _| here(digest));
+            if annotations.len() != annotated {
+                self.write_doc(ANNOTATIONS, &annotations)?;
             }
         }
         Ok(freed)
@@ -370,17 +384,17 @@ impl Store {
             return Ok(());
         }
         let host = source_host(&r.registry);
-        let mut sources = self.read_sources()?;
+        let mut sources: Sources = self.read_doc(SOURCES)?;
         for (digest, _) in manifests {
             sources.entry(digest).or_default().entry(host.clone()).or_default().insert(r.repository.clone());
         }
-        self.write_sources(&sources)
+        self.write_doc(SOURCES, &sources)
     }
 
     /// `digest`'s source labels as containerd keeps them: each host's key,
     /// and its repositories in order, joined by commas.
     pub fn source_labels(&self, digest: &str) -> io::Result<BTreeMap<String, String>> {
-        let mut sources = self.read_sources()?;
+        let mut sources: Sources = self.read_doc(SOURCES)?;
         Ok(sources
             .remove(digest)
             .unwrap_or_default()
@@ -389,21 +403,39 @@ impl Store {
             .collect())
     }
 
-    fn read_sources(&self) -> io::Result<Sources> {
-        match fs::read(self.root().join("sources.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("sources.json: {e}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Sources::new()),
+    /// Keeps `annotations` as those of the descriptor `root` was stored
+    /// under, as containerd keeps an image's target: a build's names the
+    /// config of a manifest root, a load keeps what its index.json said, a
+    /// pull's has none. Replaces what `root` had.
+    pub fn annotate_root(&self, root: &str, annotations: BTreeMap<String, String>) -> io::Result<()> {
+        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Annotations = self.read_doc(ANNOTATIONS)?;
+        let changed = if annotations.is_empty() { all.remove(root).is_some() } else { all.insert(root.to_owned(), annotations.clone()) != Some(annotations) };
+        if changed { self.write_doc(ANNOTATIONS, &all) } else { Ok(()) }
+    }
+
+    /// The annotations of the descriptor `root` was stored under.
+    pub fn root_annotations(&self, root: &str) -> io::Result<BTreeMap<String, String>> {
+        Ok(self.read_doc::<Annotations>(ANNOTATIONS)?.remove(root).unwrap_or_default())
+    }
+
+    /// One of the store's JSON documents beside the image index; absent
+    /// is empty.
+    fn read_doc<T: serde::de::DeserializeOwned + Default>(&self, name: &str) -> io::Result<T> {
+        match fs::read(self.root().join(name)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
             Err(e) => Err(e),
         }
     }
 
-    fn write_sources(&self, sources: &Sources) -> io::Result<()> {
-        let tmp = self.root().join("tmp/sources.json");
+    fn write_doc<T: serde::Serialize>(&self, name: &str, doc: &T) -> io::Result<()> {
+        let tmp = self.root().join("tmp").join(name);
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec(sources).map_err(io::Error::other)?)?;
+        f.write_all(&serde_json::to_vec(doc).map_err(io::Error::other)?)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, self.root().join("sources.json"))?;
+        fs::rename(&tmp, self.root().join(name))?;
         fs::File::open(self.root())?.sync_all()
     }
 

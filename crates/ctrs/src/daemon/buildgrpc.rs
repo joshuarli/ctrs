@@ -1106,6 +1106,18 @@ fn relay_c2b_run<R: Read>(
     r
 }
 
+/// BuildKit's image exporter names the config of a manifest it made, and
+/// Docker's containerd store keeps that on the image's target, so a save
+/// writes it; the classic builder's images have none.
+fn annotate_exported(engine: &Engine, images: &[ctrs_image::Image]) {
+    for image in images.iter().filter(|i| i.root.as_deref() == Some(i.digest.as_str())) {
+        let annotations = std::collections::BTreeMap::from([("config.digest".to_owned(), image.config_digest.clone())]);
+        if let Err(e) = engine.store.annotate_root(&image.digest, annotations) {
+            crate::diag::warn!("builder could not keep its image's annotations", error = e);
+        }
+    }
+}
+
 /// Tags what a successful rewritten solve pushed to the mirror and
 /// returns its response, with the stored image named in it, as the
 /// gRPC-framed bytes to relay. An image a tag held is forgotten, as
@@ -1114,7 +1126,10 @@ fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
     let mut config = None;
     for load in loads {
         match super::builder::retag_pushed_names(engine, &load.tags, &load.repo, ctrs_image::store::Previous::Forgotten) {
-            Ok(images) => config = config.or_else(|| images.first().map(|i| i.config_digest.clone())),
+            Ok(images) => {
+                config = config.or_else(|| images.first().map(|i| i.config_digest.clone()));
+                annotate_exported(engine, &images);
+            }
             Err(err) => crate::diag::warn!("builder retag failed", error = err),
         }
     }
