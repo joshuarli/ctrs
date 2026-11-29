@@ -47,6 +47,12 @@ pub fn header(columns: &[(&str, &str)]) -> Value {
 /// `formatter.Context.Write`: every row through the template, then, for a
 /// table format, the header and rows through a tabwriter.
 pub fn write(cli: &mut Cli, format: &str, header: &Value, rows: &[Value]) -> Result<(), Failure> {
+    let bytes = render(format, header, rows)?;
+    cli.out_bytes(&bytes)
+}
+
+/// What [`write`] prints, for a caller that frames it (`stats`).
+pub fn render(format: &str, header: &Value, rows: &[Value]) -> Result<Vec<u8>, Failure> {
     let tmpl = Template::parse("", &template_string(format)).map_err(|e| Failure::general(format!("template parsing error: {e}")))?;
     let mut buffer = String::new();
     for row in rows {
@@ -57,7 +63,7 @@ pub fn write(cli: &mut Cli, format: &str, header: &Value, rows: &[Value]) -> Res
         buffer.push('\n');
     }
     if !is_table(format) {
-        return cli.out(&buffer);
+        return Ok(buffer.into_bytes());
     }
     let head = match tmpl.execute(header, Options { missing_key_error: false, funcs: Funcs::Header }) {
         Ok(text) => text,
@@ -67,7 +73,7 @@ pub fn write(cli: &mut Cli, format: &str, header: &Value, rows: &[Value]) -> Res
     writer.write(&head);
     writer.write("\n");
     writer.write(&buffer);
-    cli.out_bytes(&writer.finish())
+    Ok(writer.finish())
 }
 
 /// A formatter context: zero-argument methods as fields, encoded by `json`

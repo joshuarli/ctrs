@@ -26,7 +26,6 @@ pub struct Request<'a, 'b> {
     pub body: RequestBody<'b>,
 }
 
-#[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
 pub enum RequestBody<'a> {
     Empty,
     /// Sent with `Content-Length`.
@@ -225,9 +224,14 @@ enum Framing {
 impl ResponseBody {
     /// The connection, for a protocol upgrade (`attach`, `exec`): bytes the
     /// server sent after the head stay buffered in the reader.
-    #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub fn into_connection(self) -> BufReader<UnixStream> {
         self.reader
+    }
+
+    /// The connection the body arrives on, for shutting it down from
+    /// another thread to end a read that would otherwise wait.
+    pub fn socket(&self) -> &UnixStream {
+        self.reader.get_ref()
     }
 
     /// Reads the whole body, failing past `limit` bytes.

@@ -125,7 +125,9 @@ fn escape_path(text: &str) -> String {
     out
 }
 
-/// An engine connection with a negotiated API version.
+/// An engine connection with a negotiated API version. A clone shares the
+/// negotiated version and headers, for a request made on another thread.
+#[derive(Clone)]
 pub struct Api {
     transport: Transport,
     host: String,
@@ -232,6 +234,45 @@ impl Api {
     /// escapes a URL path; a status of 400 or more becomes
     /// [`ApiError::Status`].
     pub fn request(&mut self, method: &str, path: &str, query: &Query, body: RequestBody<'_>) -> Result<Response, ApiError> {
+        let target = self.target(path, query);
+        let response = self.send_raw(method, &target, body, None)?;
+        self.check(response, method, &target)
+    }
+
+    pub fn get(&mut self, path: &str, query: &Query) -> Result<Response, ApiError> {
+        self.request("GET", path, query, RequestBody::Empty)
+    }
+
+    /// [`Api::request`] with more headers, such as `X-Registry-Auth`.
+    pub fn request_with(&mut self, method: &str, path: &str, query: &Query, extra: &[(String, String)], body: RequestBody<'_>) -> Result<Response, ApiError> {
+        let target = self.target(path, query);
+        let response = self.send_with(method, &target, extra, body, None)?;
+        self.check(response, method, &target)
+    }
+
+    /// A `POST` asking to upgrade the connection to a raw stream, as moby's
+    /// `postHijacked` sends it (`Connection: Upgrade`, `Upgrade: tcp`). The
+    /// answer is returned whatever its status: the caller wants `101`, and
+    /// Docker reports any other status by its number. An unreachable engine
+    /// fails with the hijack's own words.
+    pub fn upgrade(&mut self, path: &str, query: &Query, content_type: &str, body: &[u8]) -> Result<Response, ApiError> {
+        let target = self.target(path, query);
+        let extra = [("Connection".to_owned(), "Upgrade".to_owned()), ("Upgrade".to_owned(), "tcp".to_owned())];
+        let body = RequestBody::Bytes { content_type, data: body };
+        let mut headers = vec![("User-Agent".to_owned(), self.user_agent.clone())];
+        let mut custom = self.headers.clone();
+        custom.sort();
+        headers.extend(custom);
+        headers.extend(extra);
+        let request = Request { method: "POST", target: &target, headers, body };
+        self.transport.send(request, None).map_err(|e| match e {
+            TransportError::Connect(e) => ApiError::Connect(format!("cannot connect to the Docker daemon. Is 'docker daemon' running on this host?: dial unix {}: connect: {}", self.transport.socket().display(), super::errno_text(&e))),
+            e => self.transport_error(e, "POST", &target),
+        })
+    }
+
+    /// The negotiated `/v<version><path>?<query>`, escaped as Go escapes it.
+    fn target(&mut self, path: &str, query: &Query) -> String {
         if !self.pinged {
             self.negotiate(true);
         } else {
@@ -239,13 +280,7 @@ impl Api {
         }
         let encoded = query.encode();
         let path = escape_path(&format!("/v{}{path}", self.version));
-        let target = if encoded.is_empty() { path } else { format!("{path}?{encoded}") };
-        let response = self.send_raw(method, &target, body, None)?;
-        self.check(response, method, &target)
-    }
-
-    pub fn get(&mut self, path: &str, query: &Query) -> Result<Response, ApiError> {
-        self.request("GET", path, query, RequestBody::Empty)
+        if encoded.is_empty() { path } else { format!("{path}?{encoded}") }
     }
 
     /// A GET whose whole body is read.
@@ -255,10 +290,15 @@ impl Api {
     }
 
     fn send_raw(&self, method: &str, target: &str, body: RequestBody<'_>, deadline: Option<Duration>) -> Result<Response, ApiError> {
+        self.send_with(method, target, &[], body, deadline)
+    }
+
+    fn send_with(&self, method: &str, target: &str, extra: &[(String, String)], body: RequestBody<'_>, deadline: Option<Duration>) -> Result<Response, ApiError> {
         let mut headers = vec![("User-Agent".to_owned(), self.user_agent.clone())];
         let mut custom = self.headers.clone();
         custom.sort();
         headers.extend(custom);
+        headers.extend(extra.iter().cloned());
         let request = Request { method, target, headers, body };
         self.transport.send(request, deadline).map_err(|e| self.transport_error(e, method, target))
     }

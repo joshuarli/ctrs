@@ -225,7 +225,7 @@ fn flag_boundaries_keep_command_arguments() {
     let out = client(&["run", "alpine", "--help"], &[]);
     assert_exit(&out, 1);
     assert!(out.stdout.is_empty(), "run IMAGE --help must not print help");
-    assert_eq!(text(&out.stderr), "ctrs client: ctrs client run is not implemented yet; it does not fall back to Docker\n");
+    assert_eq!(text(&out.stderr), "failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock; check if the path is correct and if the daemon is running: dial unix /nonexistent/ctrs-default.sock: connect: no such file or directory\n", "--help after the image goes to the container, so the engine is asked");
     let out = client(&["--", "version", "--help"], &[]);
     assert_exit(&out, 0);
     assert!(text(&out.stdout).starts_with("Usage:  ctrs client version [OPTIONS]"));

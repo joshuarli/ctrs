@@ -14,21 +14,39 @@ pub enum Kind {
     Value(&'static str),
 }
 
+/// Checks a flag's value as pflag's `Value.Set` does while it parses; the
+/// error is the text after `invalid argument "V" for "FLAG" flag: `.
+pub type Check = fn(&str) -> Result<(), String>;
+
 /// One flag of a command.
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
     pub long: &'static str,
     pub short: Option<char>,
     pub kind: Kind,
+    pub check: Option<Check>,
 }
 
 impl Spec {
     pub const fn bool(long: &'static str, short: Option<char>) -> Self {
-        Spec { long, short, kind: Kind::Bool }
+        Spec { long, short, kind: Kind::Bool, check: None }
     }
 
     pub const fn value(long: &'static str, short: Option<char>, type_name: &'static str) -> Self {
-        Spec { long, short, kind: Kind::Value(type_name) }
+        Spec { long, short, kind: Kind::Value(type_name), check: None }
+    }
+
+    /// A value flag whose value is checked as it is parsed, so a bad one is
+    /// a usage error before any argument count is.
+    pub const fn checked(long: &'static str, short: Option<char>, type_name: &'static str, check: Check) -> Self {
+        Spec { long, short, kind: Kind::Value(type_name), check: Some(check) }
+    }
+
+    fn accept(&self, value: String) -> Result<String, String> {
+        match self.check.map(|check| check(&value)) {
+            Some(Err(e)) => Err(format!("invalid argument \"{value}\" for \"{}\" flag: {e}", self.display())),
+            _ => Ok(value),
+        }
     }
 
     /// `-a, --all` or `--all`, as pflag names a flag in errors.
@@ -116,11 +134,11 @@ pub fn parse(specs: &[Spec], args: &[String], interspersed: bool) -> Result<Pars
             let value = match (spec.kind, inline) {
                 (Kind::Bool, None) => "true".to_owned(),
                 (Kind::Bool, Some(v)) => bool_value(spec, v)?,
-                (Kind::Value(_), Some(v)) => v.to_owned(),
+                (Kind::Value(_), Some(v)) => spec.accept(v.to_owned())?,
                 (Kind::Value(_), None) => {
                     let Some(next) = args.get(i) else { return Err(format!("flag needs an argument: --{name}")) };
                     i += 1;
-                    next.clone()
+                    spec.accept(next.clone())?
                 }
             };
             parsed.flags.push((spec.long, value));
@@ -129,7 +147,7 @@ pub fn parse(specs: &[Spec], args: &[String], interspersed: bool) -> Result<Pars
         let shorts = &arg[1..];
         for (at, c) in shorts.char_indices() {
             let rest = &shorts[at + c.len_utf8()..];
-            if c == 'h' {
+            if c == 'h' && !specs.iter().any(|s| s.short == Some('h')) {
                 parsed.help = true;
                 parsed.short_help = true;
                 if let Some(v) = rest.strip_prefix('=') {
@@ -164,6 +182,7 @@ pub fn parse(specs: &[Spec], args: &[String], interspersed: bool) -> Result<Pars
                     } else {
                         return Err(format!("flag needs an argument: '{c}' in -{c}"));
                     };
+                    let value = spec.accept(value)?;
                     parsed.flags.push((spec.long, value));
                     break;
                 }
