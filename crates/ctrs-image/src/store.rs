@@ -951,6 +951,11 @@ impl Ingest<'_> {
         fs::rename(&self.tmp, self.lease.store.blob_path(&digest)?)?;
         Ok((digest, self.written))
     }
+
+    /// Keeps nothing of what was written, and returns its digest.
+    pub fn discard(mut self) -> String {
+        format!("sha256:{}", hex(&std::mem::take(&mut self.hasher).finalize()))
+    }
 }
 
 impl Drop for Ingest<'_> {

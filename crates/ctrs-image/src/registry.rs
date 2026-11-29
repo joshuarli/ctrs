@@ -32,6 +32,13 @@ pub enum Error {
     Manifest(String),
     /// No such image or tag, in the words `docker pull` uses.
     NotFound(String),
+    /// The registry did not resolve the reference for another reason, in
+    /// the words of Docker's containerd store.
+    Unresolved(String),
+    /// The registry asks for a password and there is none to give.
+    NoBasicCredentials,
+    /// The registry turned the password down.
+    CredentialsRefused,
     Io(io::Error),
     /// Stopped by its [`Cancel`]; nothing was recorded.
     Cancelled,
@@ -52,7 +59,9 @@ impl fmt::Display for Error {
                 write!(f, "no {wanted} image; available: {}", available.join(", "))
             }
             Error::Manifest(e) => write!(f, "unexpected manifest: {e}"),
-            Error::NotFound(e) => write!(f, "{e}"),
+            Error::NotFound(e) | Error::Unresolved(e) => write!(f, "{e}"),
+            Error::NoBasicCredentials => write!(f, "authorization failed: no basic auth credentials"),
+            Error::CredentialsRefused => write!(f, "unauthorized: incorrect username or password"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Cancelled => write!(f, "pull cancelled"),
         }
@@ -145,14 +154,18 @@ impl fmt::Display for Platform {
     }
 }
 
+/// A push's progress, for its layers alone: Docker shows no line for a
+/// config or a manifest.
 #[derive(Debug, Clone)]
 pub enum PushProgress {
     Exists { digest: String },
     Uploading { digest: String, size: u64 },
     Pushed { digest: String },
     /// The image's index lists content this engine does not have, so only
-    /// the image's own platform is pushed, as Docker's containerd store does.
-    OnePlatform,
+    /// the image's own platform is pushed, as Docker's containerd store
+    /// does: the index's descriptor and the manifest's, as the index lists
+    /// it. Said once the registry has answered, before any layer.
+    OnePlatform { index: serde_json::Value, manifest: serde_json::Value },
 }
 
 /// Docker layer media types, spelled the OCI way for an OCI manifest.
@@ -176,6 +189,8 @@ fn ok(resp: crate::transport::Response, url: &str) -> Result<crate::transport::R
 
 #[derive(Debug, Clone)]
 pub enum Progress {
+    /// The registry has the reference: its manifest or index is here.
+    Found,
     Resolved { layers: usize, bytes: u64, cached: usize },
     /// Each layer, once the manifest is read and before any downloads.
     Layer { digest: String, size: u64, cached: bool },
@@ -524,6 +539,7 @@ impl Client {
         if reference.is_digest() && sha256_digest(&bytes) != reference.reference {
             return Err(Error::Manifest("manifest failed digest check".into()));
         }
+        progress(Progress::Found);
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
 
         // An index lists one manifest per platform; pick ours and fetch it.
@@ -808,13 +824,19 @@ impl Client {
     ) -> Result<crate::transport::Response, Error> {
         let key = self.token_key(r, actions);
         let mut resp = None;
+        let mut basic = false;
         for attempt in 0..2 {
             let header = Self::cached_token(&key).or_else(|| {
                 self.credentials.as_ref().filter(|c| !c.registry_token.is_empty()).map(|c| format!("Bearer {}", c.registry_token))
             });
             let rsp = call(header.as_deref())?;
+            if rsp.status == 401 && basic {
+                rsp.discard();
+                return Err(Error::CredentialsRefused);
+            }
             if rsp.status == 401 && attempt == 0 {
                 let challenge = rsp.header("www-authenticate").unwrap_or_default().to_owned();
+                basic = challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic"));
                 rsp.discard();
                 let (answer, ttl) = self.answer(&challenge, &format!("repository:{}:{actions}", r.repository), &r.registry).map_err(|e| match e {
                     Error::Status { url, status, body } if url.is_empty() => Error::Status { url: r.api_base(), status, body },
@@ -836,11 +858,7 @@ impl Client {
     /// from `registry`, and how long it lasts.
     fn answer(&self, challenge: &str, default_scope: &str, registry: &str) -> Result<(String, Duration), Error> {
         if challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic")) {
-            let basic = self.credentials.as_ref().and_then(Credentials::basic).ok_or_else(|| Error::Status {
-                url: String::new(),
-                status: 401,
-                body: "unauthorized: authentication required (docker login)".into(),
-            })?;
+            let basic = self.credentials.as_ref().and_then(Credentials::basic).ok_or(Error::NoBasicCredentials)?;
             return Ok((basic, Duration::from_secs(300)));
         }
         let params = parse_challenge(challenge);
@@ -1017,24 +1035,34 @@ impl Client {
     pub fn push(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress)) -> Result<(String, u64), Error> {
         let base = target.api_base();
         let repo = &target.repository;
+        let mut note = None;
         let upload = match image.root.as_deref() {
             Some(root) => match root_upload(store, root)? {
                 Some(whole) => whole,
                 None => {
-                    progress(PushProgress::OnePlatform);
                     let (manifest, _) = store.root_identity(root, &image.config_digest);
+                    let index = store.read_manifest(root)?;
+                    let listed = index["manifests"].as_array().and_then(|m| m.iter().find(|e| e["digest"].as_str() == Some(manifest.as_str()))).cloned().unwrap_or(serde_json::Value::Null);
+                    let size = std::fs::metadata(store.blob_path(root)?)?.len();
+                    let original = serde_json::json!({"mediaType": crate::store::media_type(&index, None), "digest": root, "size": size});
+                    note = Some(PushProgress::OnePlatform { index: original, manifest: listed });
                     root_upload(store, &manifest)?.ok_or_else(|| Error::Manifest(format!("{}'s manifest {manifest} is not complete in this engine's store", image.name)))?
                 }
             },
             None => record_upload(store, image)?,
         };
-        let mut blobs: Vec<&(String, u64)> = Vec::new();
+        let mut blobs: Vec<&Blob> = Vec::new();
         for b in &upload.blobs {
-            if !blobs.iter().any(|(d, _)| *d == b.0) {
+            if !blobs.iter().any(|o| o.digest == b.digest) {
                 blobs.push(b);
             }
         }
-        for (digest, size) in blobs {
+        for Blob { digest, size, layer } in blobs {
+            let said = |p: PushProgress| {
+                if *layer {
+                    progress(p);
+                }
+            };
             let url = format!("{base}/v2/{repo}/blobs/{digest}");
             let head = self.authed(target, "pull,push", |auth| {
                 let mut req = Request { method: "HEAD", url: url.clone(), headers: Vec::new(), body: Body::Empty };
@@ -1043,11 +1071,14 @@ impl Client {
                 }
                 self.transport.send(req)
             })?;
+            if let Some(n) = note.take() {
+                progress(n);
+            }
             if head.status == 200 {
-                progress(PushProgress::Exists { digest: digest.clone() });
+                said(PushProgress::Exists { digest: digest.clone() });
                 continue;
             }
-            progress(PushProgress::Uploading { digest: digest.clone(), size: *size });
+            said(PushProgress::Uploading { digest: digest.clone(), size: *size });
             // Start an upload session, then send the blob in one PUT.
             let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
             let started = self.authed(target, "pull,push", |auth| {
@@ -1070,7 +1101,7 @@ impl Client {
                 self.transport.send(req)
             })?;
             ok(put, &put_url)?;
-            progress(PushProgress::Pushed { digest: digest.clone() });
+            said(PushProgress::Pushed { digest: digest.clone() });
         }
         let mut named = None;
         for (i, m) in upload.manifests.iter().enumerate() {
@@ -1104,8 +1135,15 @@ fn keep_manifest(lease: &crate::store::Lease, digest: &str, bytes: &[u8]) -> io:
 /// What a push sends: blobs first, then manifests in order, the last under
 /// the tag and the others by digest.
 struct Upload {
-    blobs: Vec<(String, u64)>,
+    blobs: Vec<Blob>,
     manifests: Vec<PushedManifest>,
+}
+
+struct Blob {
+    digest: String,
+    size: u64,
+    /// A layer, not a config.
+    layer: bool,
 }
 
 struct PushedManifest {
@@ -1116,7 +1154,12 @@ struct PushedManifest {
 /// A manifest made from an image record, for an image with no root.
 fn record_upload(store: &Store, image: &Image) -> Result<Upload, Error> {
     let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
-    let blobs = image.layers.iter().map(|l| (l.digest.clone(), l.size)).chain(std::iter::once((image.config_digest.clone(), config_size))).collect();
+    let blobs = image
+        .layers
+        .iter()
+        .map(|l| Blob { digest: l.digest.clone(), size: l.size, layer: true })
+        .chain(std::iter::once(Blob { digest: image.config_digest.clone(), size: config_size, layer: false }))
+        .collect();
     let bytes = record_manifest(store, image)?;
     Ok(Upload { blobs, manifests: vec![PushedManifest { media_type: OCI_MANIFEST.to_owned(), bytes }] })
 }
@@ -1162,14 +1205,15 @@ fn add_manifest(store: &Store, digest: &str, listed_as: Option<&str>, upload: &m
             }
         }
     }
-    for b in std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter(|b| !b.is_null()) {
+    let config = std::iter::once((&m["config"], false));
+    for (b, layer) in config.chain(m["layers"].as_array().into_iter().flatten().map(|l| (l, true))).filter(|(b, _)| !b.is_null()) {
         let (Some(d), Some(size)) = (b["digest"].as_str(), b["size"].as_u64()) else {
             return Err(Error::Manifest(format!("manifest {digest}: a blob without digest and size")));
         };
         if !store.has_blob(d, size) {
             return Ok(false);
         }
-        upload.blobs.push((d.to_owned(), size));
+        upload.blobs.push(Blob { digest: d.to_owned(), size, layer });
     }
     let media_type = crate::store::media_type(&m, listed_as);
     upload.manifests.push(PushedManifest { media_type, bytes });
@@ -1271,15 +1315,22 @@ struct ContainerConfig {
 
 /// A registry answers a name that doesn't exist with 401 (Docker Hub hides
 /// private repositories that way) and a missing tag with 404. Say it as
-/// `docker pull` does, not as the raw registry reply; a wrong password stays as it is.
+/// Docker's containerd store says it when it resolves `r`, not as the raw
+/// registry reply; a wrong token password stays as it is.
 fn not_found(e: Error, r: &Reference) -> Error {
+    let unresolved = |why: String| format!("failed to resolve reference {:?}: {why}", r.full());
     match e {
         Error::Status { status: 401 | 403, ref body, .. } if !body.contains("incorrect username or password") => {
             let short = r.short();
             let repo = short.rsplit_once(if r.is_digest() { '@' } else { ':' }).map_or(short.as_str(), |(n, _)| n);
             Error::NotFound(format!("pull access denied for {repo}, repository does not exist or may require 'docker login'"))
         }
-        Error::Status { status: 404, .. } => Error::NotFound(format!("manifest for {} not found: manifest unknown", r.short())),
+        Error::Status { status: 404, .. } => Error::NotFound(unresolved(format!("{}: not found", r.full()))),
+        Error::NoBasicCredentials => Error::Unresolved(unresolved(format!("pull access denied, repository does not exist or may require authorization: {e}"))),
+        Error::CredentialsRefused => Error::Unresolved(format!(
+            "unknown: {}",
+            unresolved(format!("unexpected status from HEAD request to {}/v2/{}/manifests/{}: 401 Unauthorized", r.api_base(), r.repository, r.reference))
+        )),
         e => e,
     }
 }
@@ -1365,7 +1416,16 @@ mod tests {
         let denied = Error::Status { url: "https://registry-1.docker.io/v2/library/gall/manifests/latest".into(), status: 401, body: r#"{"errors":[{"code":"UNAUTHORIZED"}]}"#.into() };
         assert_eq!(not_found(denied, &r).to_string(), "pull access denied for gall, repository does not exist or may require 'docker login'");
         let tag = Reference::parse("alpine:nope").unwrap();
-        assert_eq!(not_found(Error::Status { url: String::new(), status: 404, body: String::new() }, &tag).to_string(), "manifest for alpine:nope not found: manifest unknown");
+        assert_eq!(not_found(Error::Status { url: String::new(), status: 404, body: String::new() }, &tag).to_string(), "failed to resolve reference \"docker.io/library/alpine:nope\": docker.io/library/alpine:nope: not found");
+        let local = Reference::parse("localhost:5000/cs/app:1").unwrap();
+        assert_eq!(
+            not_found(Error::NoBasicCredentials, &local).to_string(),
+            "failed to resolve reference \"localhost:5000/cs/app:1\": pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials"
+        );
+        assert_eq!(
+            not_found(Error::CredentialsRefused, &local).to_string(),
+            "unknown: failed to resolve reference \"localhost:5000/cs/app:1\": unexpected status from HEAD request to http://localhost:5000/v2/cs/app/manifests/1: 401 Unauthorized"
+        );
         let wrong = Error::Status { url: String::new(), status: 401, body: "unauthorized: incorrect username or password".into() };
         assert!(matches!(not_found(wrong, &r), Error::Status { status: 401, .. }));
         assert!(matches!(not_found(Error::Status { url: String::new(), status: 500, body: String::new() }, &r), Error::Status { status: 500, .. }));
@@ -1954,10 +2014,10 @@ mod tests {
 
         let (host, server) = push_stub();
         let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
-        let one_platform = std::sync::atomic::AtomicBool::new(false);
+        let one_platform = Mutex::new(Vec::new());
         let said = |p: PushProgress| {
-            if matches!(p, PushProgress::OnePlatform) {
-                one_platform.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let PushProgress::OnePlatform { index, manifest } = p {
+                one_platform.lock().unwrap().push((index["digest"].clone(), index["size"].clone(), manifest["digest"].clone(), manifest["platform"]["architecture"].clone()));
             }
         };
         let (pushed, _) = test_client().push(&store, &image, &target, &said).unwrap();
@@ -1965,7 +2025,7 @@ mod tests {
         let puts = server.join().unwrap();
         assert_eq!(pushed, arm_digest, "the pulled platform's own manifest");
         assert_eq!(puts.iter().map(|(r, t, b)| (r.as_str(), t.as_str(), b.as_slice())).collect::<Vec<_>>(), vec![("v1", "application/vnd.oci.image.manifest.v1+json", arm.as_slice())]);
-        assert!(one_platform.load(std::sync::atomic::Ordering::Relaxed), "the push says it sent one platform");
+        assert_eq!(one_platform.into_inner().unwrap(), vec![(json!(index_digest), json!(index.len()), json!(arm_digest), json!("arm64"))], "the push names the index and the manifest it sent instead, once");
 
         store.remove_image(&image.name).unwrap();
         assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees its index and manifest too");
@@ -2066,7 +2126,7 @@ mod tests {
         let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
         let one_platform = std::sync::atomic::AtomicBool::new(false);
         let said = |p: PushProgress| {
-            if matches!(p, PushProgress::OnePlatform) {
+            if matches!(p, PushProgress::OnePlatform { .. }) {
                 one_platform.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };

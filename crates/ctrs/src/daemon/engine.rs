@@ -1930,6 +1930,20 @@ impl Engine {
         self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
+    /// What each of `image`'s layers takes unpacked, in order, as `du`
+    /// counts it: the sizes Docker's history reads from its snapshotter,
+    /// which has every layer of a pulled image unpacked. A layer the guest
+    /// has not unpacked yet is sent to it first. Wakes the VM.
+    pub fn layer_sizes(&self, image: &Image) -> Result<Vec<u64>, Error> {
+        self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
+        let unpacked = self.unpacked_sizes();
+        image
+            .layers
+            .iter()
+            .map(|l| unpacked.get(&l.digest).copied().ok_or_else(|| Error::Io(io::Error::other(format!("the VM did not say how much layer {} takes unpacked", l.digest)))))
+            .collect()
+    }
+
     /// Each container's SizeRw and SizeRootFs, by id: what its writable
     /// layer takes on disk, and that with its image's unpacked layers, as
     /// the guest's `du` counts them. A container whose writable layer is not

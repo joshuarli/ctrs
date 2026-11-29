@@ -18,10 +18,12 @@ use ctrs_image::Cancel;
 
 use super::http;
 
-/// What a follower is sent: a progress line, or the end.
+/// What a follower is sent: a progress line, a failure before any line,
+/// which Docker answers as the request's own error, or the end.
 #[derive(Debug)]
 pub enum Msg {
     Line(Value),
+    Fail { status: u16, message: String },
     End,
 }
 
@@ -37,6 +39,8 @@ struct State {
     /// What a client joining late is sent first: each line so far, a layer's
     /// latest only (keyed by `id`), in the order they came.
     seen: Vec<(String, Value)>,
+    /// A failure before any line, for a client joining after it.
+    failed: Option<(u16, String)>,
     followers: Vec<(u64, Sender<Msg>)>,
     next: u64,
     done: bool,
@@ -86,6 +90,9 @@ impl Job {
         for (_, v) in &st.seen {
             let _ = tx.send(Msg::Line(v.clone()));
         }
+        if let Some((status, message)) = &st.failed {
+            let _ = tx.send(Msg::Fail { status: *status, message: message.clone() });
+        }
         st.next += 1;
         let id = st.next;
         st.followers.push((id, tx));
@@ -101,6 +108,20 @@ impl Job {
             None => st.seen.push((id, v.clone())),
         }
         st.followers.retain(|(_, tx)| tx.send(Msg::Line(v.clone())).is_ok());
+    }
+
+    /// The pull failed: before any line, the request fails with `status`,
+    /// as dockerd fails a pull whose reference does not resolve; after
+    /// one, the stream ends with the error.
+    pub fn fail(&self, status: u16, message: String) {
+        let begun = !self.state.lock().unwrap_or_else(|e| e.into_inner()).seen.is_empty();
+        if begun {
+            self.send(serde_json::json!({"errorDetail": {"message": message}, "error": message}));
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.followers.retain(|(_, tx)| tx.send(Msg::Fail { status, message: message.clone() }).is_ok());
+        st.failed = Some((status, message));
     }
 
     /// The pull is over: followers get the end, and the next client asking
@@ -141,19 +162,36 @@ impl Follower {
     }
 
     /// Writes the pull's lines to the client until it ends, checking every
-    /// half second that the client is still there. A client that hangs up
-    /// leaves; Ok(false) then, and the connection is done.
+    /// half second that the client is still there; the response begins
+    /// with the first line, or is the failure that came before one. A
+    /// client that hangs up leaves; Ok(false) then, and the connection is done.
     pub fn stream(self, w: &mut UnixStream) -> io::Result<bool> {
+        let mut begun = false;
         loop {
             match self.next(Duration::from_millis(500)) {
                 Some(Msg::Line(v)) => {
                     let mut s = v.to_string();
                     s.push('\n');
-                    if http::chunk(w, s.as_bytes()).is_err() {
+                    let started = begun || http::begin_stream(w, 200, "application/json").is_ok();
+                    if !started || http::chunk(w, s.as_bytes()).is_err() {
+                        return Ok(false);
+                    }
+                    begun = true;
+                }
+                Some(Msg::Fail { status, message }) if !begun => {
+                    http::error(w, status, &message)?;
+                    return Ok(true);
+                }
+                Some(Msg::Fail { message, .. }) => {
+                    let line = format!("{}\n", serde_json::json!({"errorDetail": {"message": message}, "error": message}));
+                    if http::chunk(w, line.as_bytes()).is_err() {
                         return Ok(false);
                     }
                 }
                 Some(Msg::End) => {
+                    if !begun {
+                        http::begin_stream(w, 200, "application/json")?;
+                    }
                     http::end(w)?;
                     return Ok(true);
                 }
@@ -212,6 +250,28 @@ mod tests {
         // Over: the next client starts a new one.
         let (c, lead) = join(&k);
         assert!(lead && !Arc::ptr_eq(&c.job, &job));
+        c.job.finish();
+    }
+
+    #[test]
+    fn a_failure_before_any_line_fails_the_request_and_one_after_ends_the_stream() {
+        let k = key("test/fail:1", "", "");
+        let (a, _) = join(&k);
+        let (b, _) = join(&k);
+        a.job.fail(404, "not found".into());
+        for f in [&a, &b] {
+            assert!(matches!(f.next(Duration::from_millis(10)), Some(Msg::Fail { status: 404, ref message }) if message == "not found"));
+        }
+        let (late, lead) = join(&k);
+        assert!(!lead);
+        assert!(matches!(late.next(Duration::from_millis(10)), Some(Msg::Fail { status: 404, .. })), "a client joining after the failure gets it too");
+        a.job.finish();
+        let k = key("test/fail:2", "", "");
+        let (c, _) = join(&k);
+        c.job.send(json!({"status": "Pulling from test/fail", "id": "2"}));
+        c.job.fail(500, "broken".into());
+        let got = lines(&c);
+        assert_eq!(got[1], json!({"errorDetail": {"message": "broken"}, "error": "broken"}));
         c.job.finish();
     }
 

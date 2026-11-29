@@ -10,6 +10,11 @@
   tar_members.py write          writes, instead of reading, an archive of a
                                 directory t whose members have set times
                                 (TIMES), one a hard link and one a symlink
+  tar_members.py layout         `docker save`'s layout: each kind of member
+                                once (KIND MODE IDS NAME, a blob as *, IDS
+                                how the header writes its uid, gid and
+                                device fields), then the key order of
+                                index.json and manifest.json
   tar_members.py owned          writes an archive of a directory o whose
                                 members have set owners (OWNERS), one a
                                 set-uid file, one a hard link to it, one a
@@ -17,6 +22,7 @@
 """
 
 import io
+import json
 import sys
 import tarfile
 
@@ -77,8 +83,42 @@ def owned() -> None:
     out.close()
 
 
+def ids(header: bytes) -> str:
+    fields = [header[108:116], header[116:124], header[329:337], header[337:345]]
+    return "nul" if all(f == bytes(8) for f in fields) else "octal" if all(f == b"0000000\0" for f in fields) else "other"
+
+
+def keys(value: object) -> str:
+    return ",".join(value) if isinstance(value, dict) else ""
+
+
+def layout() -> None:
+    data = sys.stdin.buffer.read()
+    archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+    lines: list[str] = []
+    docs: dict[str, object] = {}
+    for m in archive:
+        raw = data[m.offset : m.offset + 512]
+        shown = raw[0:100].rstrip(b"\0").decode()
+        if shown.startswith("blobs/sha256/") and m.isreg():
+            shown = "blobs/sha256/*"
+        line = f"{KINDS.get(m.type, m.type)} {m.mode:o} {ids(raw)} {shown}"
+        if line not in lines:
+            lines.append(line)
+        if m.name in ("index.json", "manifest.json"):
+            docs[m.name] = json.loads(archive.extractfile(m).read(), object_pairs_hook=dict)
+    index = docs.get("index.json", {})
+    manifest = docs.get("manifest.json", [])
+    lines.append(f"index.json {keys(index)} {keys((index.get('manifests') or [{}])[0])}")
+    lines.append(f"manifest.json {keys((manifest or [{}])[0])}")
+    print("\n".join(lines))
+
+
 def main() -> int:
     command, wanted = sys.argv[1], sys.argv[2:]
+    if command == "layout":
+        layout()
+        return 0
     if command == "write":
         write()
         return 0

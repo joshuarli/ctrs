@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks events names order sizes rootfs terminal copy info.
+# build networks events names order sizes rootfs terminal copy info transfer.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -1173,6 +1173,9 @@ if want import; then
   $D import "$imp/rootfs.tar.bz2" compat-import:bz2 >/dev/null
   eq import-bzip2 "$release" $D run --rm compat-import:bz2 cat /etc/alpine-release
   fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
+  bad_layer=sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$imp/bad.tar")
+  fails import-not-a-tar-layer "Error response from daemon: failed to unpack image: apply layer error for \"docker.io/library/compat-import:bad\": failed to extract layer $bad_layer: " $D import "$imp/bad.tar" compat-import:bad
+  eq import-env-null "null" $D image inspect -f '{{json .Config.Env}}' compat-import:plain
   $D import -m "my message" "$imp/rootfs.tar" compat-import:msg >/dev/null
   eq import-message "my message||my message" sh -c "$D image inspect -f '{{.Comment}}' compat-import:msg; $D history --format '{{.CreatedBy}}|{{.Comment}}' compat-import:msg"
   entrypoint=$(cat <<'EOF'
@@ -1532,6 +1535,95 @@ if want networks; then
   fails network-prune-until-twice "more than one until filter specified" $D network prune -f --filter label=compat.net=none --filter until=1h --filter until=2h
   cleanup
   for n in cs-net-used cs-net-stopped cs-net-free cs-net-other; do $D network rm "$n" >/dev/null 2>&1; done
+fi
+
+if want transfer; then
+  section "pull and push"
+  # A registry with a password on the engine itself, so its images are
+  # localhost:PORT/cs/... on both engines. A pull that fails before the
+  # registry names the image fails the request; a push names the
+  # repository first, then fails in the stream.
+  reg=$(mktemp -d "$TMPDIR/compat-reg.XXXXXX") || exit 1
+  port=$(awk 'BEGIN { srand(); print 20000 + int(rand() * 20000) }')
+  R=localhost:$port/cs
+  $D run --rm public.ecr.aws/docker/library/httpd:2.4-alpine htpasswd -Bbn cs cspass >"$reg/htpasswd"
+  named cs-reg
+  $D run -d --name cs-reg -p "127.0.0.1:$port:5000" -v "$reg:/auth:ro" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=cs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd public.ecr.aws/docker/library/registry:2 >/dev/null
+  for _ in $(seq 50); do
+    $D logs cs-reg 2>&1 | grep -q 'listening on' && break
+    sleep 0.2
+  done
+  auth() { printf '%s' "$1" | base64 | tr -d '\n'; }
+  for c in good:cs:cspass wrong:cs:nope none:x:y; do
+    mkdir -p "$reg/${c%%:*}"
+    host=localhost:$port
+    [ "${c%%:*}" = none ] && host=other.invalid
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$host" "$(auth "${c#*:}")" >"$reg/${c%%:*}/config.json"
+  done
+  A="$D --config $reg/good"
+  N="$D --config $reg/none"
+  X="$D --config $reg/wrong"
+  # The command's output with digests, layer ids and sizes as D, L and N; its status.
+  norm() {
+    norm_out=$("$@" 2>&1)
+    norm_status=$?
+    printf '%s\n' "$norm_out" | sed -E 's/sha256:[0-9a-f]{64}/D/g; s/^[0-9a-f]{12}: /L: /; s/size: [0-9]+/size: N/'
+    return "$norm_status"
+  }
+  # fails_as NAME WANT COMMAND... : the command fails and its joined output is WANT.
+  fails_as() {
+    fails_as_name=$1 fails_as_want=$2
+    shift 2
+    fails_as_got=$(capture "$@")
+    fails_as_status=$?
+    if [ "$fails_as_status" != 0 ] && [ "$fails_as_got" = "$fails_as_want" ]; then pass; else fail "$fails_as_name" "failure with: $fails_as_want" "exit $fails_as_status: $fails_as_got"; fi
+  }
+  pull_status() { curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' -X POST -H "X-Registry-Auth: $(auth "{\"username\":\"$1\",\"password\":\"$2\"}")" "http://engine/v1.47/images/create?fromImage=$R/app&tag=$3"; }
+  $A tag "$I" "$R/app:1"
+  $A tag "$I" "$R/app:2"
+  note="| Info -> Not all multiplatform-content is present and only the available single-platform image was pushed|         D -> D"
+  eq push-single-platform "The push refers to repository [$R/app]|L: Pushed|1: digest: D size: N|$note" norm $A push "$R/app:1"
+  eq push-single-platform-aux '{"manifestPushedInsteadOfIndex": true, "originalIndex": "index", "selectedManifest": "manifest"}' sh -c "curl -sS --unix-socket '$SOCK' -X POST -H 'X-Registry-Auth: $(auth '{"username":"cs","password":"cspass"}')' 'http://engine/v1.47/images/$R/app/push?tag=1' | python3 -c '
+import json, sys
+for line in sys.stdin:
+    aux = json.loads(line).get(\"aux\")
+    if aux:
+        kinds = {k: (\"index\" if \"index\" in v[\"mediaType\"] else \"manifest\") if isinstance(v, dict) else v for k, v in aux.items()}
+        print(json.dumps(kinds, sort_keys=True))
+'"
+  eq push-all-tags-without-latest "The push refers to repository [$R/app]|L: Layer already exists|1: digest: D size: N|L: Layer already exists|2: digest: D size: N|$note|$note" norm $A push -a "$R/app"
+  eq push-all-tags-pushed '{"name":"cs/app","tags":["1","2"]}' $D exec cs-reg wget -qO- --header "Authorization: Basic $(auth cs:cspass)" http://127.0.0.1:5000/v2/cs/app/tags/list
+  fails_as push-missing-tag "The push refers to repository [$R/app]|tag does not exist: $R/app:nosuch" $A push "$R/app:nosuch"
+  fails_as push-all-tags-none "The push refers to repository [$R/none]|An image does not exist locally with the tag: $R/none" $A push -a "$R/none"
+  fails_as push-no-credentials "The push refers to repository [$R/app]|L: Unavailable|push access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials" norm $N push "$R/app:2"
+  fails_as pull-missing-tag "Error response from daemon: failed to resolve reference \"$R/app:nosuch\": $R/app:nosuch: not found" $A pull "$R/app:nosuch"
+  eq pull-missing-tag-status 404 pull_status cs cspass nosuch
+  fails_as pull-missing-repository "Error response from daemon: failed to resolve reference \"$R/nosuch:1\": $R/nosuch:1: not found" $A pull "$R/nosuch:1"
+  fails_as pull-no-credentials "Error response from daemon: failed to resolve reference \"$R/app:1\": pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials" $N pull "$R/app:1"
+  eq pull-no-credentials-status 500 pull_status "" "" 1
+  fails_as pull-wrong-credentials "Error response from daemon: unknown: failed to resolve reference \"$R/app:1\": unexpected status from HEAD request to http://localhost:$port/v2/cs/app/manifests/1: 401 Unauthorized" $X pull "$R/app:1"
+  eq pull-wrong-credentials-status 500 pull_status cs nope 1
+  cleanup
+  $D rmi "$R/app:1" "$R/app:2" >/dev/null 2>&1
+  rm -r "$reg"
+
+  section "history and save"
+  # History sizes are what each layer takes unpacked, as the snapshotter
+  # measures it: the image's unpacked size, and a commit's layer the
+  # container's SizeRw. A save is an OCI layout as Docker's containerd
+  # store writes it.
+  tm="$H/tar_members.py"
+  history_sizes() { api GET "/images/$1/history" | python3 -c 'import json, sys; print(" ".join(str(h["Size"]) for h in json.load(sys.stdin)))'; }
+  unpacked=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$I%22%5D%7D" | grep -oE '"Unpacked":[1-9][0-9]*' | cut -d: -f2)
+  eq history-size-unpacked "0 $unpacked" history_sizes "$I"
+  named cs-hist
+  $D run --name cs-hist "$I" sh -c 'dd if=/dev/zero of=/big bs=1024 count=300 2>/dev/null'
+  rw=$($D inspect -s -f '{{.SizeRw}}' cs-hist)
+  $D commit cs-hist compat-hist:1 >/dev/null
+  eq history-size-commit-layer "$rw 0 $unpacked" history_sizes compat-hist:1
+  $D rmi compat-hist:1 >/dev/null
+  eq save-layout "d 755 octal blobs/|d 755 octal blobs/sha256/|f 444 octal blobs/sha256/*|f 644 octal index.json|f 644 octal manifest.json|f 444 octal oci-layout|index.json schemaVersion,mediaType,manifests mediaType,digest,size,annotations|manifest.json Config,RepoTags,Layers" sh -c "$D save $I | python3 '$tm' layout"
+  cleanup
 fi
 
 if want events; then

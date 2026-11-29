@@ -489,19 +489,20 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"LayersSize": layers_size, "Images": image_rows, "Containers": containers, "Volumes": volumes, "BuildCache": super::builder::cache(engine)}))
 }
 
-/// `docker history`: the config's history, newest first, with each
-/// layer-making step's size.
+/// `docker history`: the config's history, newest first, with what each
+/// layer-making step's layer takes unpacked.
 fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
     let i = engine.image(name)?.ok_or_else(|| super::api::no_such_image(name))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
-    let mut layers = i.layers.iter();
+    let sizes = engine.layer_sizes(&i)?;
+    let mut layers = sizes.iter();
     let mut rows: Vec<Value> = cfg["history"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|h| {
             let empty = h["empty_layer"].as_bool().unwrap_or(false);
-            let size = if empty { 0 } else { layers.next().map_or(0, |l| l.size) };
+            let size = if empty { 0 } else { layers.next().copied().unwrap_or(0) };
             json!({
                 "Id": "<missing>",
                 "Created": time::parse_unix(h["created"].as_str().unwrap_or_default()),

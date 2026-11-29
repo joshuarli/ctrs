@@ -635,7 +635,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         // Docker's containerd store shows the last history entry's comment.
         "Comment": cfg["history"].as_array().and_then(|h| h.last()).and_then(|h| h["comment"].as_str()).unwrap_or_default(),
         "Config": {
-            "Env": i.config.env,
+            "Env": if c["Env"].is_array() { c["Env"].clone() } else { Value::Null },
             "Cmd": c["Cmd"],
             "Entrypoint": if i.config.entrypoint.is_empty() { Value::Null } else { json!(i.config.entrypoint) },
             "WorkingDir": i.config.working_dir,
@@ -753,34 +753,9 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
             None => Box::new(http::Body::new(req, r)),
             Some(u) => Box::new(Client::new().fetch_url(u).map_err(fetch_url_error)?),
         };
-        let unpack = |e: io::Error| Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")));
-        let lease = engine.store.lease();
-        let (digest, size) = ctrs_image::archive::ingest_tar(&lease, decompressed(body)?).map_err(unpack)?;
-        if size == 0 {
-            return Err(Error::BadRequest("import requires a tar archive on stdin".into()));
-        }
-        let now = time::rfc3339(std::time::SystemTime::now());
-        let message = req.query("message").filter(|m| !m.is_empty()).map_or_else(|| format!("Imported from {src}"), str::to_owned);
-        let mut cfg = json!({
-            "architecture": arch,
-            "os": "linux",
-            "created": now,
-            "config": {},
-            "rootfs": {"type": "layers", "diff_ids": [digest.clone()]},
-            "history": [{"created": now, "comment": message}],
-        });
-        if let Some(v) = variant {
-            cfg["variant"] = v.into();
-        }
-        super::changes::apply(&mut cfg, req.queries("changes"))?;
-        let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-        let mut cw = lease.ingest()?;
-        io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
-        let (config_digest, _) = cw.finish().map_err(Error::Io)?;
-        let layers = vec![ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
         let repo = req.query("repo").unwrap_or_default();
-        let name = if repo.is_empty() {
-            config_digest.clone()
+        let named = if repo.is_empty() {
+            None
         } else {
             // The CLI folds `name:tag` into `repo`; a separate `tag`
             // only joins a bare repository name.
@@ -789,8 +764,50 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
                 Some(t) if !repo.contains(':') => format!("{repo}:{t}"),
                 _ => repo.to_owned(),
             };
-            Reference::parse(&full).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?
+            Some(Reference::parse(&full).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?)
         };
+        let now = time::rfc3339(std::time::SystemTime::now());
+        let message = req.query("message").filter(|m| !m.is_empty()).map_or_else(|| format!("Imported from {src}"), str::to_owned);
+        let config = |digest: &str| -> Result<(Value, Vec<u8>), Error> {
+            let mut cfg = json!({
+                "architecture": arch,
+                "os": "linux",
+                "created": now,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [digest]},
+                "history": [{"created": now, "comment": message}],
+            });
+            if let Some(v) = &variant {
+                cfg["variant"] = v.as_str().into();
+            }
+            super::changes::apply(&mut cfg, req.queries("changes"))?;
+            let bytes = serde_json::to_vec(&cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
+            Ok((cfg, bytes))
+        };
+        let lease = engine.store.lease();
+        let (digest, size) = match ctrs_image::archive::ingest_tar(&lease, decompressed(body)?) {
+            Ok(layer) => layer,
+            Err(ctrs_image::archive::IngestError::Io(e)) => return Err(Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")))),
+            // As Docker's containerd store says it, without the path of
+            // the mount it unpacks in; an image with no name is named by
+            // its config, as Docker names one that would be dangling.
+            Err(ctrs_image::archive::IngestError::NotATar { digest, why }) => {
+                let image = match &named {
+                    Some(r) => r.full(),
+                    None => format!("moby-dangling@{}", ctrs_image::store::sha256_digest(&config(&digest)?.1)),
+                };
+                return Err(Error::Io(io::Error::new(why.kind(), format!("failed to unpack image: apply layer error for {image:?}: failed to extract layer {digest}: {why}"))));
+            }
+        };
+        if size == 0 {
+            return Err(Error::BadRequest("import requires a tar archive on stdin".into()));
+        }
+        let (cfg, bytes) = config(&digest)?;
+        let mut cw = lease.ingest()?;
+        io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
+        let (config_digest, _) = cw.finish().map_err(Error::Io)?;
+        let layers = vec![ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+        let name = named.map_or_else(|| config_digest.clone(), |r| r.short());
         let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &cfg, layers).map_err(Error::Io)?;
         engine.store.put_image(image).map_err(Error::Io)?;
         engine.emit_image("import", &config_digest, &name);
@@ -1041,15 +1058,20 @@ fn auth(req: &Request) -> Result<Value, Error> {
     }
 }
 
-/// `docker push`: progress as a JSON stream, like a pull.
+/// `docker push`: progress as a JSON stream, as Docker's containerd store
+/// sends it. The repository is named first, so every failure after that,
+/// a missing tag too, ends the stream. A name without a tag pushes every
+/// tag of the repository here, in name order (`docker push -a`).
 fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::Result<Next> {
     let tag = req.query("tag").unwrap_or_default();
     let full = if tag.is_empty() { name.to_owned() } else { format!("{name}:{tag}") };
-    let (image, target) = match (engine.image(&full), Reference::parse(&full)) {
-        (Ok(Some(i)), Ok(r)) => (i, r),
-        (Ok(None), _) => return reply(w, Err(Error::NotFound(format!("An image does not exist locally with the tag: {full}"))), 200),
-        (Err(e), _) => return reply(w, Err(Error::Io(e)), 200),
-        (_, Err(e)) => return reply(w, Err(Error::BadRequest(e.to_string())), 200),
+    let repository = match Reference::parse(&full) {
+        Ok(r) => r,
+        Err(e) => return reply(w, Err(Error::BadRequest(e.to_string())), 200),
+    };
+    let images = match engine.store.images() {
+        Ok(i) => i,
+        Err(e) => return reply(w, Err(Error::Io(e)), 200),
     };
     http::begin_stream(w, 200, "application/json")?;
     let out = Mutex::new(w.try_clone()?);
@@ -1058,13 +1080,63 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
         s.push('\n');
         let _ = http::chunk(&mut *out.lock().unwrap_or_else(|e| e.into_inner()), s.as_bytes());
     };
+    let failed = |message: String| line(json!({"errorDetail": {"message": message}, "error": message}));
+    let repo_name = if repository.registry == "docker.io" { format!("docker.io/{}", repository.repository) } else { format!("{}/{}", repository.registry, repository.repository) };
+    line(json!({"status": format!("The push refers to repository [{repo_name}]")}));
+    let targets: Vec<(ctrs_image::Image, Reference)> = if tag.is_empty() {
+        let mut all: Vec<(ctrs_image::Image, Reference)> = images
+            .into_iter()
+            .filter(|i| !i.is_dangling())
+            .filter_map(|i| Reference::parse(&i.name).ok().map(|r| (i, r)))
+            .filter(|(_, r)| !r.is_digest() && r.registry == repository.registry && r.repository == repository.repository)
+            .collect();
+        all.sort_by_key(|(_, r)| r.full());
+        if all.is_empty() {
+            let familiar = repository.short().rsplit_once(':').map_or_else(|| repository.short(), |(n, _)| n.to_owned());
+            failed(format!("An image does not exist locally with the tag: {familiar}"));
+        }
+        all
+    } else {
+        match engine.image(&full) {
+            Ok(Some(i)) => vec![(i, repository.clone())],
+            Err(e) => {
+                failed(e.to_string());
+                Vec::new()
+            }
+            Ok(None) => {
+                failed(format!("tag does not exist: {}", repository.short()));
+                Vec::new()
+            }
+        }
+    };
+    for (image, target) in targets {
+        if let Err(message) = push_one(req, engine, &image, &target, &line) {
+            failed(message);
+            break;
+        }
+    }
+    http::end(w)?;
+    Ok(Next::KeepAlive)
+}
+
+/// Pushes one tag, its lines going to `line`; Err is the failure, in
+/// Docker's words, after an `Unavailable` line for each layer it did not get to.
+fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &Reference, line: &dyn Fn(Value)) -> Result<(), String> {
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
-    line(json!({"status": format!("The push refers to repository [{}]", if target.registry == "docker.io" { format!("docker.io/{}", target.repository) } else { format!("{}/{}", target.registry, target.repository) })}));
-    let result = client_for(req).push(&engine.store, &image, &target, &|p| match p {
-        ctrs_image::PushProgress::Exists { digest } => line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)})),
-        ctrs_image::PushProgress::Uploading { digest, .. } => line(json!({"status": "Pushing", "progressDetail": {}, "id": short(&digest)})),
-        ctrs_image::PushProgress::Pushed { digest } => line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)})),
-        ctrs_image::PushProgress::OnePlatform => line(json!({"status": "Not all multiplatform-content is present and only the available single-platform image was pushed"})),
+    let done = Mutex::new(Vec::new());
+    let result = client_for(req).push(&engine.store, image, target, &|p| match p {
+        ctrs_image::PushProgress::Exists { digest } => {
+            line(json!({"status": "Layer already exists", "progressDetail": {}, "id": short(&digest)}));
+            done.lock().unwrap_or_else(|e| e.into_inner()).push(digest);
+        }
+        ctrs_image::PushProgress::Uploading { digest, size } => line(json!({"status": "Pushing", "progressDetail": {"total": size}, "id": short(&digest)})),
+        ctrs_image::PushProgress::Pushed { digest } => {
+            line(json!({"status": "Pushed", "progressDetail": {}, "id": short(&digest)}));
+            done.lock().unwrap_or_else(|e| e.into_inner()).push(digest);
+        }
+        ctrs_image::PushProgress::OnePlatform { index, manifest } => {
+            line(json!({"progressDetail": {}, "aux": {"manifestPushedInsteadOfIndex": true, "originalIndex": index, "selectedManifest": manifest}}));
+        }
     });
     match result {
         Ok((digest, size)) => {
@@ -1072,12 +1144,19 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
                 crate::diag::warn!("pushed digest not recorded", image = image.name, error = e);
             }
             line(json!({"status": format!("{}: digest: {digest} size: {size}", target.reference)}));
-            line(json!({"progressDetail": {}, "aux": {"Tag": target.reference, "Digest": digest, "Size": size}}));
+            Ok(())
         }
-        Err(e) => line(json!({"errorDetail": {"message": e.to_string()}, "error": e.to_string()})),
+        Err(e) => {
+            let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+            for l in image.layers.iter().filter(|l| !done.contains(&l.digest)) {
+                line(json!({"status": "Unavailable", "progressDetail": {}, "id": short(&l.digest)}));
+            }
+            Err(match e {
+                ctrs_image::registry::Error::NoBasicCredentials => format!("push access denied, repository does not exist or may require authorization: {e}"),
+                e => e.to_string(),
+            })
+        }
     }
-    http::end(w)?;
-    Ok(Next::KeepAlive)
 }
 
 /// `docker pull`, streamed as JSON progress lines like dockerd sends. A
@@ -1121,7 +1200,6 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
     } else {
         vec![reference.reference.clone()]
     };
-    http::begin_stream(w, 200, "application/json")?;
     let shown = if all_tags { from.to_owned() } else { reference.short() };
     let key = super::pulls::key(&shown, req.query("platform").unwrap_or_default(), req.header("x-registry-auth").unwrap_or_default());
     let (follower, lead) = super::pulls::join(&key);
@@ -1130,15 +1208,14 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
         return Ok(if follower.stream(w)? { Next::KeepAlive } else { Next::Close });
     }
     let job = follower.job.clone();
-    let failed = |message: String| job.send(json!({"errorDetail": {"message": message}, "error": message}));
     // This client follows on a thread of its own, as any other would, so
     // the pull carries on for the rest when it hangs up.
     std::thread::scope(|s| {
         let following = s.spawn(move || follower.stream(w));
         for tag in tags {
             let each = Reference { reference: tag, ..reference.clone() };
-            if let Err(message) = run_pull(req, engine, &each, &job) {
-                failed(if all_tags { format!("error pulling {}/{}:{}: {message}", each.registry, each.repository, each.reference) } else { message });
+            if let Err((status, message)) = run_pull(req, engine, &each, &job) {
+                job.fail(status, if all_tags { format!("error pulling {}/{}:{}: {message}", each.registry, each.repository, each.reference) } else { message });
                 break;
             }
             if job.cancel.is_cancelled() {
@@ -1156,14 +1233,16 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
 }
 
 /// The pull itself, its lines going to `job`'s followers; stops early when
-/// they have all gone. Err is the failure, in the words to send.
-fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::pulls::Job) -> Result<(), String> {
+/// they have all gone. Err is the failure: the status a request that
+/// failed before any line answers with, and the words to send.
+fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::pulls::Job) -> Result<(), (u16, String)> {
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
-    line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference}));
     let wanted = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux);
     let client = client_for(req);
     let on_progress = |p: Progress| match p {
+        // Docker says it once the registry has named the image.
+        Progress::Found => line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference})),
         Progress::Resolved { .. } | Progress::Layer { cached: true, .. } => {}
         // Docker's own lines, so `docker pull` draws its bars; `size` is
         // extra, for the window's overall bar, and the CLI ignores it.
@@ -1201,6 +1280,10 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             crate::diag::info!("image pull stopped", image = reference.short(), ms = began.elapsed().as_millis());
             Ok(())
         }
+        Err(e @ (ctrs_image::registry::Error::NotFound(_) | ctrs_image::registry::Error::Unresolved(_))) => {
+            crate::diag::warn!("image pull failed", image = reference.short(), error = e);
+            Err((if matches!(e, ctrs_image::registry::Error::NotFound(_)) { 404 } else { 500 }, e.to_string()))
+        }
         Err(e) => {
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
@@ -1211,7 +1294,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown().as_deref()) {
                 message = format!("{why} ({message})");
             }
-            Err(message)
+            Err((500, message))
         }
     }
 }

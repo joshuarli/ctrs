@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::reference::Reference;
 use crate::store::{Image, Layer, Lease, OCI_INDEX, RunConfig, Store};
@@ -42,11 +42,27 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
+/// Why [`ingest_tar`] kept no layer.
+#[derive(Debug)]
+pub enum IngestError {
+    /// Reading the input or writing the store failed.
+    Io(io::Error),
+    /// The input is not a whole tar: the digest of all of it, which Docker
+    /// names the layer by, and why.
+    NotATar { digest: String, why: io::Error },
+}
+
+impl From<io::Error> for IngestError {
+    fn from(e: io::Error) -> Self {
+        IngestError::Io(e)
+    }
+}
+
 /// Streams a layer tar into the store under `lease`, reading it as a tar
 /// on the way, as `docker import` unpacks it: an archive that is not one,
-/// or that ends early, is refused and nothing is kept. Returns the blob's
-/// digest (the layer's diff ID) and size.
-pub fn ingest_tar(lease: &Lease, src: impl Read) -> io::Result<(String, u64)> {
+/// or that ends early, is refused and no image may name it. Returns the
+/// blob's digest (the layer's diff ID) and size.
+pub fn ingest_tar(lease: &Lease, src: impl Read) -> Result<(String, u64), IngestError> {
     struct Tee<R, W> {
         src: R,
         out: W,
@@ -74,14 +90,16 @@ pub fn ingest_tar(lease: &Lease, src: impl Read) -> io::Result<(String, u64)> {
         Ok(())
     })();
     if let Err(e) = checked {
-        return Err(match (tee.broken, tee.ended) {
-            (true, _) => e,
+        let why = match (tee.broken, tee.ended) {
+            (true, _) => return Err(IngestError::Io(e)),
             (false, true) => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
             (false, false) => io::Error::new(io::ErrorKind::InvalidData, "invalid tar header"),
-        });
+        };
+        io::copy(&mut tee, &mut io::sink())?;
+        return Err(IngestError::NotATar { digest: tee.out.discard(), why });
     }
     io::copy(&mut tee, &mut io::sink())?;
-    tee.out.finish()
+    Ok(tee.out.finish()?)
 }
 
 /// Reads an archive into the store. Returns the images it named.
@@ -233,12 +251,9 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     for image in images {
         let Some(root) = image.root.as_deref() else { continue };
         for d in store.root_blobs(root) {
-            let path = store.blob_path(&d)?;
-            if written.contains(&d) || !path.is_file() {
-                continue;
+            if !written.contains(&d) && store.blob_path(&d)?.is_file() {
+                written.push(d);
             }
-            append_file(&mut tar, &blob(&d), &path)?;
-            written.push(d);
         }
         index.push(index_entry(store, image, root)?);
     }
@@ -252,64 +267,116 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     }
     for (image, tags) in &by_config {
         for d in std::iter::once(&image.config_digest).chain(image.layers.iter().map(|l| &l.digest)) {
-            if written.contains(d) {
-                continue;
+            if !written.contains(d) {
+                written.push(d.clone());
             }
-            append_file(&mut tar, &blob(d), &store.blob_path(d)?)?;
-            written.push(d.clone());
         }
-        manifest.push(json!({
-            "Config": blob(&image.config_digest),
-            "RepoTags": tags.iter().map(|t| tagged(t)).collect::<Vec<_>>(),
-            "Layers": image.layers.iter().map(|l| blob(&l.digest)).collect::<Vec<_>>(),
-        }));
+        manifest.push(SavedImage {
+            config: blob(&image.config_digest),
+            repo_tags: (!tags.is_empty()).then(|| tags.iter().map(|t| tagged(t)).collect()),
+            layers: image.layers.iter().map(|l| blob(&l.digest)).collect(),
+        });
     }
-    if !index.is_empty() {
-        let layout = json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": index});
-        append_bytes(&mut tar, "index.json", &serde_json::to_vec(&layout).map_err(io::Error::other)?)?;
+    // As containerd's exporter writes the layout: its directories, then
+    // every member in name order.
+    if !written.is_empty() {
+        append_dir(&mut tar, "blobs/")?;
+        append_dir(&mut tar, "blobs/sha256/")?;
     }
-    append_bytes(&mut tar, "manifest.json", &serde_json::to_vec(&manifest).map_err(io::Error::other)?)?;
-    if !index.is_empty() {
-        append_bytes(&mut tar, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#)?;
+    written.sort();
+    for d in &written {
+        append_file(&mut tar, &blob(d), &store.blob_path(d)?)?;
+    }
+    let layout = !index.is_empty();
+    if layout {
+        let index = Layout { schema_version: 2, media_type: OCI_INDEX, manifests: index };
+        append_bytes(&mut tar, "index.json", &serde_json::to_vec(&index).map_err(io::Error::other)?, 0o644)?;
+    }
+    append_bytes(&mut tar, "manifest.json", &serde_json::to_vec(&manifest).map_err(io::Error::other)?, 0o644)?;
+    if layout {
+        append_bytes(&mut tar, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#, 0o444)?;
     }
     tar.into_inner()?.flush()
+}
+
+/// One image of `manifest.json`, its fields in Docker's order.
+#[derive(serde::Serialize)]
+struct SavedImage {
+    #[serde(rename = "Config")]
+    config: String,
+    #[serde(rename = "RepoTags")]
+    repo_tags: Option<Vec<String>>,
+    #[serde(rename = "Layers")]
+    layers: Vec<String>,
+}
+
+/// `index.json`, its fields in the order of the OCI types Docker writes.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Layout {
+    schema_version: u32,
+    media_type: &'static str,
+    manifests: Vec<Descriptor>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Descriptor {
+    media_type: String,
+    digest: String,
+    size: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    annotations: std::collections::BTreeMap<String, String>,
 }
 
 /// index.json's entry for `image`'s root, annotated as containerd names
 /// an image: the full reference and its tag, and the config of a root
 /// that is a manifest.
-fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Value> {
+fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descriptor> {
     let content = store.read_manifest(root)?;
     let media_type = crate::store::media_type(&content, None);
     let size = std::fs::metadata(store.blob_path(root)?)?.len();
-    let mut annotations = serde_json::Map::new();
+    let mut annotations = std::collections::BTreeMap::new();
     if let Some(c) = content["config"]["digest"].as_str() {
-        annotations.insert("config.digest".into(), json!(c));
+        annotations.insert("config.digest".into(), c.to_owned());
     }
     if let Some(r) = Reference::parse(&image.name).ok().filter(|r| !r.is_digest() && !image.is_dangling()) {
-        annotations.insert("io.containerd.image.name".into(), json!(format!("{}/{}:{}", r.registry, r.repository, r.reference)));
-        annotations.insert("org.opencontainers.image.ref.name".into(), json!(r.reference));
+        annotations.insert("io.containerd.image.name".into(), format!("{}/{}:{}", r.registry, r.repository, r.reference));
+        annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
     }
-    Ok(json!({"mediaType": media_type, "digest": root, "size": size, "annotations": annotations}))
+    Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations })
 }
 
+/// A blob, read-only as containerd's content store keeps it.
 fn append_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, path: &std::path::Path) -> io::Result<()> {
     let mut f = std::fs::File::open(path)?;
-    let mut h = header(f.metadata()?.len());
+    let mut h = header(f.metadata()?.len(), 0o444, tar::EntryType::Regular);
     tar.append_data(&mut h, name, &mut f)
 }
 
-fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut h = header(bytes.len() as u64);
+fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut h = header(bytes.len() as u64, mode, tar::EntryType::Regular);
     tar.append_data(&mut h, name, bytes)
 }
 
-fn header(size: u64) -> tar::Header {
+fn append_dir<W: Write>(tar: &mut tar::Builder<W>, name: &str) -> io::Result<()> {
+    let mut h = header(0, 0o755, tar::EntryType::Directory);
+    tar.append_data(&mut h, name, io::empty())
+}
+
+/// A USTAR header as Go's archive/tar writes one for Docker: owner and
+/// device fields as octal zeros, time zero.
+fn header(size: u64, mode: u32, kind: tar::EntryType) -> tar::Header {
     let mut h = tar::Header::new_ustar();
     h.set_size(size);
-    h.set_mode(0o644);
+    h.set_mode(mode);
     h.set_mtime(0);
-    h.set_entry_type(tar::EntryType::Regular);
+    h.set_uid(0);
+    h.set_gid(0);
+    for set in [tar::Header::set_device_major, tar::Header::set_device_minor] {
+        let _ = set(&mut h, 0);
+    }
+    h.set_entry_type(kind);
     h
 }
 
@@ -373,6 +440,7 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn scratch() -> std::path::PathBuf {
         // Tests run in parallel: each gets its own directory.
@@ -397,12 +465,14 @@ mod tests {
         let lease = store.lease();
         let (digest, size) = ingest_tar(&lease, &whole[..]).unwrap();
         assert_eq!((digest, size), (crate::store::sha256_digest(&whole), whole.len() as u64));
+        let refused = |bad: &[u8]| match ingest_tar(&lease, bad) {
+            Err(IngestError::NotATar { digest, why }) => (digest, why.kind(), why.to_string()),
+            other => panic!("{other:?}"),
+        };
         for bad in [&b"not a tar archive\n"[..], &whole[..600]] {
-            let e = ingest_tar(&lease, bad).unwrap_err();
-            assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned()));
+            assert_eq!(refused(bad), (crate::store::sha256_digest(bad), io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned()), "named by the digest of all it was sent");
         }
-        let e = ingest_tar(&lease, &[7u8; 1024][..]).unwrap_err();
-        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::InvalidData, "invalid tar header".to_owned()));
+        assert_eq!(refused(&[7u8; 1024]), (crate::store::sha256_digest(&[7u8; 1024]), io::ErrorKind::InvalidData, "invalid tar header".to_owned()));
         let blobs = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
         assert_eq!(blobs, 1, "a refused layer leaves no blob");
         let _ = std::fs::remove_dir_all(&dir);
@@ -426,6 +496,26 @@ mod tests {
 
         let mut tarball = Vec::new();
         save(&store, std::slice::from_ref(&image), &mut tarball).unwrap();
+        let mut members = Vec::new();
+        for e in tar::Archive::new(tarball.as_slice()).entries().unwrap() {
+            let e = e.unwrap();
+            let h = e.header();
+            assert_eq!(&h.as_bytes()[108..124], b"0000000\x000000000\x00", "owners as octal zeros, as Go writes them");
+            members.push((String::from_utf8_lossy(&e.path_bytes()).into_owned(), h.entry_type(), h.mode().unwrap()));
+        }
+        let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap());
+        let mut blobs = [(blob(&cfg), tar::EntryType::Regular, 0o444), (blob(&layer), tar::EntryType::Regular, 0o444)];
+        blobs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut want = vec![("blobs/".to_owned(), tar::EntryType::Directory, 0o755), ("blobs/sha256/".to_owned(), tar::EntryType::Directory, 0o755)];
+        want.extend(blobs);
+        want.push(("manifest.json".into(), tar::EntryType::Regular, 0o644));
+        assert_eq!(members, want);
+        let manifest = tar::Archive::new(tarball.as_slice()).entries().unwrap().map(Result::unwrap).find(|e| e.path_bytes().as_ref() == b"manifest.json").map(|mut e| {
+            let mut s = String::new();
+            e.read_to_string(&mut s).unwrap();
+            s
+        });
+        assert_eq!(manifest.unwrap(), format!(r#"[{{"Config":"{}","RepoTags":["demo:1"],"Layers":["{}"]}}]"#, blob(&cfg), blob(&layer)));
 
         let other = Store::open(dir.join("other")).unwrap();
         let loaded = load(&other, tarball.as_slice()).unwrap();

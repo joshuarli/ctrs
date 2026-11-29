@@ -1009,9 +1009,7 @@ else
 fi
 t pull-auth "3." bash -c "$R rmi localhost:5055/team/alp:1 >/dev/null && $R pull -q localhost:5055/team/alp:1 >/dev/null && $R run --rm localhost:5055/team/alp:1 cat /etc/alpine-release"
 t pull-no-auth "pull access denied" bash -c "$R logout localhost:5055 >/dev/null; $R rmi localhost:5055/team/alp:1 >/dev/null; $R pull localhost:5055/team/alp:1 2>&1"
-PUSH_AUTH_ERROR='no basic auth credentials'
-if $CTRS_ENGINE; then PUSH_AUTH_ERROR='authentication required'; fi
-t push-no-auth "$PUSH_AUTH_ERROR" bash -c "$R tag alpine localhost:5055/team/alp:2 && $R push localhost:5055/team/alp:2 2>&1"
+t push-no-auth "no basic auth credentials" bash -c "$R tag alpine localhost:5055/team/alp:2 && $R push localhost:5055/team/alp:2 2>&1"
 # Not pushed, so the registry's digest is not recorded: the tag's repository
 # is named with the image's own index, as Docker's containerd store names
 # every name of an image with its target.
