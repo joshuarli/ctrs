@@ -9,7 +9,7 @@ struct Command {
 }
 
 const NATIVE: &[Command] = &[
-    Command { path: cli_daemon!(), usage: concat!("ctrs ", cli_daemon!()), description: "Run the engine in the foreground.", details: "Arguments are ignored.", example: concat!("ctrs ", cli_daemon!()) },
+    Command { path: cli_daemon!(), usage: concat!("ctrs ", cli_daemon!()), description: "Run the engine in the foreground.", details: "Arguments are ignored. CTRS_REGISTRY_MIRRORS is a comma-separated list of Docker Hub mirror URLs.", example: concat!("ctrs ", cli_daemon!()) },
     Command { path: cli_engine!(), usage: concat!("ctrs ", cli_engine!(), " COMMAND"), description: "Manage the engine.", details: "COMMAND is required: start, stop, status or restart.", example: concat!("ctrs ", cli_engine!(), " ", cli_status!()) },
     Command { path: concat!(cli_engine!(), " ", cli_start!()), usage: concat!("ctrs ", cli_engine!(), " ", cli_start!()), description: "Start the engine in the background.", details: "", example: concat!("ctrs ", cli_engine!(), " ", cli_start!()) },
     Command { path: concat!(cli_engine!(), " ", cli_stop!()), usage: concat!("ctrs ", cli_engine!(), " ", cli_stop!()), description: "Stop the engine.", details: "", example: concat!("ctrs ", cli_engine!(), " ", cli_stop!()) },

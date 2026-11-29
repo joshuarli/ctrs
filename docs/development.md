@@ -180,6 +180,13 @@ image names the checks use. Keep the cache directory between runs. Run
 Check that `python3 --version` resolves to Python 3.10 or newer before
 running the suite. The compatibility helpers use modern type annotations.
 
+To run the `mirrors` section, configure the engine under test with
+`CTRS_REGISTRY_MIRRORS=http://localhost:PORT` and set
+`CTRS_TEST_MIRROR_SOCKET` to the socket of the engine running the cache.
+`CTRS_TEST_MIRROR_IMAGE` selects a Docker Hub image not yet stored by the
+engine under test, so the cache log can prove that blobs were downloaded.
+The section stops and restarts the cache to check upstream fallback.
+
 For a Docker reference inside a devbox, relay the mirror port to its
 loopback address so the same reference reaches the mirror from both engines.
 The architecture pull, network probes and public seccomp profile still use

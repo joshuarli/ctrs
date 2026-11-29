@@ -1030,6 +1030,7 @@ pub enum LayerUnpack {
 
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
+    pub registry_mirrors: ctrs_image::registry::RegistryMirrors,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
     /// memory) when idle, and boots again on the next request.
     link: Mutex<Option<Arc<VmLink>>>,
@@ -1334,12 +1335,15 @@ impl Engine {
     /// Boots the guest, loads saved containers and restarts the ones whose
     /// restart policy says so.
     pub fn boot(store: Store) -> io::Result<Arc<Engine>> {
+        let configured_mirrors = crate::config::registry_mirrors()?;
+        let registry_mirrors = ctrs_image::registry::RegistryMirrors::parse(&configured_mirrors)?;
         let records = store.root().join("containers.json");
         let ceiling = memory_ceiling();
         let networks = Mutex::new(Networks::load(store.root())?);
         let volumes = Mutex::new(super::volumes::Volumes::load(store.root())?);
         let engine = Arc::new(Engine {
             volumes,
+            registry_mirrors,
             link: Mutex::new(None),
             #[cfg(target_os = "macos")]
             fs_events: OnceLock::new(),

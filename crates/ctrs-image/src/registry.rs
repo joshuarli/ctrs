@@ -281,6 +281,49 @@ impl Credentials {
 pub struct Client {
     transport: Transport,
     credentials: Option<Credentials>,
+    mirrors: RegistryMirrors,
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryMirrors(Vec<String>);
+
+impl RegistryMirrors {
+    pub fn parse(values: &[String]) -> io::Result<Self> {
+        let mut mirrors = Vec::new();
+        for value in values {
+            let Some((scheme, rest)) = value.split_once("://") else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid mirror: no scheme specified for {value:?}")));
+            };
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid mirror: unsupported scheme {scheme:?} in {value:?}")));
+            }
+            if rest.split('/').next().is_some_and(|authority| authority.contains('@')) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid mirror: username/password not allowed"));
+            }
+            let (without_fragment, fragment) = value.split_once('#').unwrap_or((value, ""));
+            let (without_query, query) = without_fragment.split_once('?').unwrap_or((without_fragment, ""));
+            if !query.is_empty() || !fragment.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid mirror: query or fragment in {value:?}")));
+            }
+            let bytes = value.as_bytes();
+            let invalid_escape = bytes.iter().enumerate().any(|(i, b)| {
+                *b == b'%' && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+            });
+            if invalid_escape || (!rest.is_empty() && without_query.parse::<http::Uri>().is_err()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid mirror: {value:?} is not a valid URI")));
+            }
+            let normalized = format!("{}/", value.strip_suffix('/').unwrap_or(value));
+            if !mirrors.contains(&normalized) {
+                mirrors.push(normalized);
+            }
+        }
+        Ok(Self(mirrors))
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
 }
 
 impl Default for Client {
@@ -455,7 +498,24 @@ fn stale(e: &Error) -> bool {
 
 impl Client {
     pub fn new() -> Client {
-        Client { transport: shared_transport(), credentials: None }
+        Client { transport: shared_transport(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+    }
+
+    pub fn with_mirrors(mut self, mirrors: RegistryMirrors) -> Client {
+        self.mirrors = mirrors;
+        self
+    }
+
+    fn api_base(&self, r: &Reference) -> String {
+        self.endpoint.as_ref().map(|s| s.strip_suffix('/').unwrap_or(s).to_owned()).unwrap_or_else(|| r.api_base())
+    }
+
+    fn registry_key<'a>(&'a self, r: &'a Reference) -> &'a str {
+        self.endpoint.as_deref().unwrap_or(&r.registry)
+    }
+
+    fn mirror_client(&self, mirror: &str) -> Client {
+        Client { transport: self.transport.clone(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
     }
 
     /// Who the tokens are for: a fingerprint of the credentials, so one
@@ -468,11 +528,11 @@ impl Client {
     }
 
     fn token_key(&self, r: &Reference, actions: &str) -> String {
-        format!("{}/{} {actions} {}", r.registry, r.repository, self.who())
+        format!("{}/{} {actions} {}", self.registry_key(r), r.repository, self.who())
     }
 
     fn manifest_key(&self, r: &Reference, reference: &str) -> String {
-        format!("{}/{}@{reference} {}", r.registry, r.repository, self.who())
+        format!("{}/{}@{reference} {}", self.registry_key(r), r.repository, self.who())
     }
 
     fn cached_token(key: &str) -> Option<String> {
@@ -507,8 +567,8 @@ impl Client {
         if self.credentials.as_ref().is_some_and(|c| !c.registry_token.is_empty()) || Self::cached_token(&key).is_some() {
             return Ok(());
         }
-        let known = CHALLENGES.lock().unwrap_or_else(|e| e.into_inner()).get(&r.registry).cloned();
-        let Some(challenge) = known.or_else(|| (r.registry == "docker.io").then(|| DOCKER_HUB_CHALLENGE.to_owned())) else { return Ok(()) };
+        let known = CHALLENGES.lock().unwrap_or_else(|e| e.into_inner()).get(self.registry_key(r)).cloned();
+        let Some(challenge) = known.or_else(|| (self.endpoint.is_none() && r.registry == "docker.io").then(|| DOCKER_HUB_CHALLENGE.to_owned())) else { return Ok(()) };
         // The token pre-fetch is all that pays off when connections cannot
         // be reused: a challenge already known lets the first request skip
         // the 401 round trip.
@@ -556,6 +616,28 @@ impl Client {
     /// ends with [`Error::Cancelled`], its downloads stopped and no image
     /// recorded. Layers it finished stay in the store, for the next pull.
     pub fn pull_with(
+        &self,
+        store: &Store,
+        reference: &Reference,
+        platform: &Platform,
+        progress: &(dyn Fn(Progress) + Sync),
+        cancel: &Cancel,
+    ) -> Result<Image, Error> {
+        if reference.registry == "docker.io" {
+            for mirror in self.mirrors.as_slice() {
+                let client = self.mirror_client(mirror);
+                match client.pull_from_endpoint(store, reference, platform, progress, cancel) {
+                    Ok(image) => return Ok(image),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
+                    Err(e) => eprintln!("ctrs: registry mirror {mirror} failed: {e}; trying the next endpoint"),
+                }
+            }
+        }
+        self.pull_from_endpoint(store, reference, platform, progress, cancel)
+    }
+
+    fn pull_from_endpoint(
         &self,
         store: &Store,
         reference: &Reference,
@@ -802,11 +884,11 @@ impl Client {
     /// referrers API, else, after any failure there, the `sha256-HEX` tag
     /// of the OCI fallback; None if that tag is not there either.
     fn referrers(&self, r: &Reference, digest: &str) -> Result<Option<Vec<u8>>, Error> {
-        let api = format!("{}/v2/{}/referrers/{digest}", r.api_base(), r.repository);
+        let api = format!("{}/v2/{}/referrers/{digest}", self.api_base(r), r.repository);
         if let Ok(resp) = self.get(r, &api, Some(OCI_INDEX)) {
             return Ok(Some(resp.bytes(4 << 20)?));
         }
-        let tag = format!("{}/v2/{}/manifests/{}", r.api_base(), r.repository, digest.replacen(':', "-", 1));
+        let tag = format!("{}/v2/{}/manifests/{}", self.api_base(r), r.repository, digest.replacen(':', "-", 1));
         match self.get(r, &tag, Some(OCI_INDEX)) {
             Ok(resp) => Ok(Some(resp.bytes(4 << 20)?)),
             Err(Error::Status { status: 404, .. }) => Ok(None),
@@ -820,7 +902,7 @@ impl Client {
         if by_digest && let Some(hit) = MANIFESTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(hit);
         }
-        let url = format!("{}/v2/{}/manifests/{reference}", r.api_base(), r.repository);
+        let url = format!("{}/v2/{}/manifests/{reference}", self.api_base(r), r.repository);
         let resp = self.get(r, &url, Some(ACCEPT))?;
         let media_type = resp.header("content-type").unwrap_or_default().to_owned();
         let bytes = resp.bytes(4 << 20)?;
@@ -844,7 +926,7 @@ impl Client {
     /// progress. Refuses bodies over `max` bytes, and stops (removing what
     /// it wrote) once `cancel` is.
     fn download_with(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, max: u64, on_bytes: &dyn Fn(u64), cancel: &Cancel) -> Result<u64, Error> {
-        let url = format!("{}/v2/{}/blobs/{digest}", r.api_base(), r.repository);
+        let url = format!("{}/v2/{}/blobs/{digest}", self.api_base(r), r.repository);
         let mut out = lease.blob_writer(digest)?;
         let mut buf = vec![0u8; 256 * 1024];
         let (mut got, mut told) = (0u64, 0u64);
@@ -959,12 +1041,12 @@ impl Client {
                 let challenge = rsp.header("www-authenticate").unwrap_or_default().to_owned();
                 basic = challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic"));
                 rsp.discard();
-                let (answer, ttl) = self.answer(&challenge, &format!("repository:{}:{actions}", r.repository), &r.registry).map_err(|e| match e {
-                    Error::Status { url, status, body } if url.is_empty() => Error::Status { url: r.api_base(), status, body },
+                let (answer, ttl) = self.answer(&challenge, &format!("repository:{}:{actions}", r.repository), self.registry_key(r)).map_err(|e| match e {
+                    Error::Status { url, status, body } if url.is_empty() => Error::Status { url: self.api_base(r), status, body },
                     e => e,
                 })?;
                 if let Some(c) = without_scope(&challenge) {
-                    CHALLENGES.lock().unwrap_or_else(|e| e.into_inner()).insert(r.registry.clone(), c);
+                    CHALLENGES.lock().unwrap_or_else(|e| e.into_inner()).insert(self.registry_key(r).to_owned(), c);
                 }
                 Self::remember_token(key.clone(), answer, ttl);
                 continue;
@@ -972,7 +1054,7 @@ impl Client {
             resp = Some(rsp);
             break;
         }
-        resp.ok_or_else(|| Error::Status { url: r.api_base(), status: 401, body: "unauthorized after token refresh".into() })
+        resp.ok_or_else(|| Error::Status { url: self.api_base(r), status: 401, body: "unauthorized after token refresh".into() })
     }
 
     /// The `Authorization` header that answers a `WWW-Authenticate` challenge
@@ -1081,6 +1163,14 @@ impl Client {
     /// out, as moby leaves it. A repository the registry does not know is
     /// [`Error::NotFound`], in Docker's words.
     pub fn all_tags(&self, r: &Reference) -> Result<Vec<String>, Error> {
+        if r.registry == "docker.io" {
+            for mirror in self.mirrors.as_slice() {
+                match self.mirror_client(mirror).all_tags(r) {
+                    Ok(tags) => return Ok(tags),
+                    Err(e) => eprintln!("ctrs: registry mirror {mirror} failed: {e}; trying the next endpoint"),
+                }
+            }
+        }
         // A registry that never ends its list is refused, not followed.
         const ALL_TAG_PAGES: usize = 100;
         let name = r.short().rsplit_once(':').map(|(n, _)| n.to_owned()).unwrap_or_else(|| r.short());
@@ -1103,7 +1193,7 @@ impl Client {
     /// Up to `pages` pages of `r`'s tag list, and whether the registry has
     /// more. Only a next page on the same registry is followed.
     fn tag_pages(&self, r: &Reference, pages: usize) -> Result<(Vec<String>, bool), Error> {
-        let base = r.api_base();
+        let base = self.api_base(r);
         let mut url = format!("{base}/v2/{}/tags/list?n=1000", r.repository);
         let mut tags: Vec<String> = Vec::new();
         for _ in 0..pages {
@@ -1618,9 +1708,9 @@ mod tests {
     #[test]
     fn tokens_are_kept_apart_by_who_asked() {
         let r = Reference::parse("alpine").unwrap();
-        let anon = Client { transport: shared_transport(), credentials: None };
-        let alice = Client { transport: shared_transport(), credentials: Some(Credentials { username: "alice".into(), password: "a".into(), ..Default::default() }) };
-        let other = Client { transport: shared_transport(), credentials: Some(Credentials { username: "alice".into(), password: "b".into(), ..Default::default() }) };
+        let anon = Client::new();
+        let alice = Client::new().with_credentials(Some(Credentials { username: "alice".into(), password: "a".into(), ..Default::default() }));
+        let other = Client::new().with_credentials(Some(Credentials { username: "alice".into(), password: "b".into(), ..Default::default() }));
         let keys = [anon.token_key(&r, "pull"), alice.token_key(&r, "pull"), other.token_key(&r, "pull"), alice.token_key(&r, "pull,push")];
         for (i, a) in keys.iter().enumerate() {
             for b in &keys[i + 1..] {
@@ -1724,7 +1814,7 @@ mod tests {
     }
 
     fn test_client() -> Client {
-        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), credentials: None }
+        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     fn blob() -> (Vec<u8>, String) {
@@ -1999,6 +2089,39 @@ mod tests {
         let index = json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": entries});
         routes[0].2 = serde_json::to_vec(&index).unwrap();
         routes
+    }
+
+    #[test]
+    fn mirrors_normalize_and_remove_duplicates() {
+        let values = ["http://localhost:5000", "http://localhost:5000/", "https://mirror.example/path/"];
+        let parsed = RegistryMirrors::parse(&values.map(str::to_owned)).unwrap();
+        assert_eq!(parsed.as_slice(), ["http://localhost:5000/", "https://mirror.example/path/"]);
+        for valid in ["HTTP://example.com", "http://", "http://example.com/?", "http://example.com/#", "http://mirror-1.example.com", "http://mirror-1.example.com/", "https://mirror-1.example.com", "https://mirror-1.example.com/", "http://localhost", "https://localhost", "http://localhost:5000", "https://localhost:5000", "http://127.0.0.1", "https://127.0.0.1", "http://127.0.0.1:5000", "https://127.0.0.1:5000", "http://mirror-1.example.com/v1/", "https://mirror-1.example.com/v1/"] {
+            let parsed = RegistryMirrors::parse(&[valid.to_owned()]).unwrap();
+            assert_eq!(parsed.as_slice(), [format!("{}/", valid.strip_suffix('/').unwrap_or(valid))]);
+        }
+        for invalid in ["!invalid!://%as%", "http://example.com/%zz", "mirror-1.example.com", "localhost:5000", "ftp://example.com", "http://user:pass@example.com", "https://example.com/?q=1", "https://example.com/#part", "http://mirror-1.example.com/v1/?q=foo#frag", "https://mirror-1.example.com?q"] {
+            assert!(RegistryMirrors::parse(&[invalid.to_owned()]).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn hub_pull_tries_mirrors_in_order_and_keeps_the_hub_name() {
+        let root = tmp_root("mirror-pull");
+        let store = Store::open(&root).unwrap();
+        let (first, first_server) = registry_stub(vec![]);
+        let routes = image_routes("linux", Some("arm64"), Some("arm64")).into_iter().map(|(path, ty, body)| (path.replace("/test/repo/", "/library/repo/"), ty, body)).collect();
+        let (second, second_server) = registry_stub(routes);
+        let mirrors = RegistryMirrors::parse(&[format!("http://{first}"), format!("http://{second}")]).unwrap();
+        let reference = Reference::parse("repo:latest").unwrap();
+        let image = test_client().with_mirrors(mirrors).pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|_| {}).unwrap();
+        assert_eq!(image.name, "repo:latest");
+        assert!(store.find("repo:latest").unwrap().is_some());
+        quit(&first);
+        quit(&second);
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

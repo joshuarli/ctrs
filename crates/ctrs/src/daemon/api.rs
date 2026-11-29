@@ -514,6 +514,10 @@ fn version() -> Value {
 /// published ports are its NAT, not a userland proxy.
 fn info(req: &Request, engine: &Engine) -> Value {
     let mut v = info_fields(engine);
+    if !engine.registry_mirrors.as_slice().is_empty() {
+        let mirrors = engine.registry_mirrors.as_slice();
+        v["RegistryConfig"] = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
+    }
     if req.api_at_least("1.49") {
         v["FirewallBackend"] = json!({"Driver": "nftables"});
     }
@@ -1632,7 +1636,7 @@ fn set_resources(req: &Request) -> Result<(), Error> {
     let max_mem = e::physical_memory_bytes() >> 20;
     let cpus = body["cpus"].as_u64().filter(|c| (1..=e::max_cpus() as u64).contains(c)).ok_or_else(|| Error::BadRequest(format!("cpus must be 1 to {}", e::max_cpus())))?;
     let mem = body["memory_mib"].as_u64().filter(|m| (1024..=max_mem).contains(m)).ok_or_else(|| Error::BadRequest(format!("memory_mib must be 1024 to {max_mem}")))?;
-    crate::config::Resources { cpus: Some(cpus), memory_mib: Some(mem) }.save().map_err(Error::Io)
+    crate::config::Resources { cpus: Some(cpus), memory_mib: Some(mem), registry_mirrors: crate::config::Resources::load().registry_mirrors }.save().map_err(Error::Io)
 }
 
 fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
@@ -1816,7 +1820,7 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
     // Every tag is listed first, so a repository the registry lacks fails
     // the request itself, as dockerd's does.
     let tags = if all_tags {
-        match client_for(req).all_tags(&reference) {
+        match client_for(req).with_mirrors(engine.registry_mirrors.clone()).all_tags(&reference) {
             Ok(tags) => tags,
             Err(e) => {
                 let status = if matches!(e, ctrs_image::registry::Error::NotFound(_)) { 404 } else { 500 };
@@ -1866,7 +1870,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     let wanted = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux);
-    let client = client_for(req);
+    let client = client_for(req).with_mirrors(engine.registry_mirrors.clone());
     let shown = Mutex::new(PullLayers::default());
     let shown = || shown.lock().unwrap_or_else(|e| e.into_inner());
     let began = std::time::Instant::now();

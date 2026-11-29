@@ -5,23 +5,19 @@
 //! it are read here and nowhere else. Network mode and policy have no
 //! configuration surface and are deliberately absent.
 //!
-//! The on-disk format is unchanged from what the settings writer produced:
-//! `vm.json` keeps its two optional keys; unknown keys are ignored on load
-//! and dropped on save (the JSON writer always rewrote exactly those two).
 
 use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// `~/.local/share/ctrs/vm.json`: `{"cpus": N, "memory_mib": N}`. Both optional;
-/// missing means "the default". Unknown fields are ignored on load and
-/// dropped on save, exactly as the JSON writer did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Resources {
     pub cpus: Option<u64>,
     pub memory_mib: Option<u64>,
+    #[serde(rename = "registry-mirrors", skip_serializing_if = "Option::is_none")]
+    pub registry_mirrors: Option<Vec<String>>,
 }
 
 impl Resources {
@@ -51,6 +47,22 @@ impl Resources {
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
         std::fs::rename(&tmp, &path)
+    }
+}
+
+pub fn registry_mirrors() -> io::Result<Vec<String>> {
+    match std::env::var("CTRS_REGISTRY_MIRRORS") {
+        Ok(value) if value.is_empty() => return Ok(Vec::new()),
+        Ok(value) => return Ok(value.split(',').map(|v| v.trim().to_owned()).collect()),
+        Err(std::env::VarError::NotPresent) => {}
+        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
+    }
+    let Some(value) = Resources::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        return Ok(Vec::new());
+    };
+    match value.get("registry-mirrors") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(mirrors) => serde_json::from_value(mirrors.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("registry-mirrors: {e}"))),
     }
 }
 
@@ -95,7 +107,7 @@ mod tests {
 
     #[test]
     fn vm_json_round_trip() {
-        let r = Resources { cpus: Some(4), memory_mib: Some(4096) };
+        let r = Resources { cpus: Some(4), memory_mib: Some(4096), registry_mirrors: None };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"cpus":4,"memory_mib":4096}"#);
         let back: Resources = serde_json::from_str(&json).unwrap();
@@ -112,5 +124,15 @@ mod tests {
     fn missing_file_is_defaults() {
         let back: Resources = serde_json::from_slice(b"").unwrap_or_default();
         assert_eq!(back, Resources::default());
+    }
+
+    #[test]
+    fn vm_json_preserves_registry_mirrors_with_resources() {
+        let mut settings: Resources = serde_json::from_str(r#"{"cpus":2,"registry-mirrors":["http://localhost:5000"]}"#).unwrap();
+        settings.cpus = Some(4);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: Resources = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.registry_mirrors, Some(vec!["http://localhost:5000".into()]));
+        assert_eq!(restored.cpus, Some(4));
     }
 }

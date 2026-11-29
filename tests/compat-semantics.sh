@@ -237,10 +237,16 @@ named() {
   NAMES="$NAMES $1"
 }
 cleanup() {
+  if [ "${MIRROR_STOPPED:-}" = 1 ]; then
+    mirror_docker start ctrs-test-mirror >/dev/null || printf 'could not restart test mirror\n' >&2
+    MIRROR_STOPPED=
+  fi
   for n in $NAMES; do $D rm -f "$n" >/dev/null 2>&1; done
   NAMES=
 }
 trap cleanup EXIT
+trap 'trap - INT; cleanup; kill -s INT $$' INT
+trap 'trap - TERM; cleanup; kill -s TERM $$' TERM
 
 setup_pull() {
   setup_image=$1
@@ -3203,6 +3209,48 @@ fi
 if named_section socket-streams; then
   section "socket streams"
   eq socket-copy-out-keeps-exec-responsive "exec answered and copy completed" python3 "$here/lib/socket_archive.py" "$ENGINE"
+fi
+
+if want mirrors && [ -z "${CTRS_TEST_MIRROR_SOCKET:-}" ]; then
+  if named_section mirrors; then fail mirrors 'CTRS_TEST_MIRROR_SOCKET set' 'unset'; else skip mirrors 'no test mirror engine'; fi
+fi
+
+if want mirrors && [ -n "${CTRS_TEST_MIRROR_SOCKET:-}" ]; then
+  section "mirrors"
+  mirror_docker() { $D -H "unix://$CTRS_TEST_MIRROR_SOCKET" "$@"; }
+  mirror_logs() { mirror_docker logs ctrs-test-mirror 2>&1; }
+  mirror_get_ok() {
+    awk -v first="$mirror_first_line" -v path="$1" 'NR >= first && index($0, "GET " path) && index($0, "\" 200 ") {found=1} END {if (found) print "200"; else exit 1}' "$TMPDIR/cs-mirror-after"
+  }
+  mirror_image=${CTRS_TEST_MIRROR_IMAGE:-httpd:2.4-alpine}
+  mirror_repo=${mirror_image%%:*}
+  mirror_url="http://${CTRS_TEST_MIRROR:?set CTRS_TEST_MIRROR}/"
+  eq mirror-info "$mirror_url" $D info --format '{{range .RegistryConfig.Mirrors}}{{.}}{{end}}'
+  $D image rm "$mirror_image" >/dev/null 2>&1 || :
+  mirror_logs >"$TMPDIR/cs-mirror-before" || fail mirror-log 'mirror log available' 'logs failed'
+  mirror_first_line=$(wc -l <"$TMPDIR/cs-mirror-before")
+  mirror_first_line=$((mirror_first_line + 1))
+  if $D pull "$mirror_image" >/dev/null 2>&1; then
+    mirror_logs >"$TMPDIR/cs-mirror-after" || fail mirror-log 'mirror log available' 'logs failed'
+    eq mirror-manifest 200 mirror_get_ok "/v2/library/$mirror_repo/manifests/"
+    eq mirror-blob 200 mirror_get_ok "/v2/library/$mirror_repo/blobs/"
+  else
+    fail mirror-pull 'docker.io pull succeeds' 'pull failed'
+  fi
+  mirror_logs >"$TMPDIR/cs-mirror-before"
+  if $D pull public.ecr.aws/docker/library/busybox:1.37.0 >/dev/null 2>&1; then
+    mirror_logs >"$TMPDIR/cs-mirror-after"
+    if cmp -s "$TMPDIR/cs-mirror-before" "$TMPDIR/cs-mirror-after"; then pass; else fail mirror-non-hub 'no mirror requests' 'mirror log changed'; fi
+  else
+    fail mirror-non-hub 'non-docker.io pull succeeds' 'pull failed'
+  fi
+  MIRROR_STOPPED=1
+  if mirror_docker stop ctrs-test-mirror >/dev/null; then
+    if $D pull hello-world:latest >/dev/null 2>&1; then pass; else fail mirror-fallback 'pull succeeds with mirror down' 'pull failed'; fi
+    if mirror_docker start ctrs-test-mirror >/dev/null; then MIRROR_STOPPED=; else fail mirror-restart 'mirror starts' 'start failed'; fi
+  else
+    fail mirror-stop 'mirror stops' 'stop failed'
+  fi
 fi
 
 if named_section engine; then

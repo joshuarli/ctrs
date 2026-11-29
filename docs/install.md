@@ -67,6 +67,17 @@ expansion before the disk changes; free space and retry. The sparse capacity
 does not reserve 1 TiB of host storage. Back up authoritative data before an
 upgrade. Host power-loss and full-disk recovery guarantees remain unqualified.
 
+### Docker Hub mirrors
+
+Set `CTRS_REGISTRY_MIRRORS` on the daemon to a comma-separated list of
+HTTP or HTTPS mirror URLs, for example `http://127.0.0.1:5000`. Alternatively,
+set `"registry-mirrors": ["http://127.0.0.1:5000"]` in `vm.json` under
+`CTRS_STATE_DIR` (default `~/.local/share/ctrs`). The environment variable
+overrides the file. Restart the daemon after changing either setting.
+Docker Hub pulls try the mirrors in order and then Docker Hub; pulls from
+other registries go directly to those registries. `docker info` shows the
+normalized mirror URLs.
+
 ### The ctrs-client link
 
 Docker CLI plugins (Compose, buildx) run their client again through the
