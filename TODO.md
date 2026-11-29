@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 127
+Next: 132
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -136,15 +136,6 @@ Next: 127
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-76 · P3 · ctrs client formatting gaps: images terminal view, struct printing, json re-encoding, image inspect --platform
-
-- **Area:** ctrs client · output
-- **Where:** crates/ctrs/src/docker_client/{images,template,value}.rs
-- **Problem:** images on a terminal lacks legend, colors and width; templates print structs in map form and json keeps engine key order; image inspect --platform is refused (C1 partials).
-- **Recommendation:** Model Docker output types for printing and json; add the terminal view; implement --platform with API 1.49.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
 
 - **Area:** tests · reference
@@ -199,21 +190,30 @@ Next: 127
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-123 · P3 · Missing buildx points fresh-install users at Docker docs
-
-- **Area:** ctrs client · plugins
-- **Where:** crates/ctrs/src/docker_client/plugins.rs
-- **Problem:** With buildx absent, build/bake print Docker text pointing to docs.docker.com/go/buildx; compose/buildx print unknown command. The roadmap requires the supported install not to send users back to Docker.
-- **Recommendation:** Keep Docker text, then add one line pointing to the ctrs install steps for the plugins (a declared difference).
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-124 · P3 · Endpoint options ifname and sysctls are kept but not applied
 
 - **Area:** ctrs · networks
 - **Where:** crates/ctrs/src/daemon/ networks; ctrs-init net
 - **Problem:** Docker applies com.docker.network.endpoint.ifname and .sysctls; ctrs keeps them unapplied, and the main network endpoint options at create are not kept (D15).
 - **Recommendation:** Apply or refuse each, matching the reference.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-127 · P3 · /info reports Swarm.LocalNodeState empty instead of inactive
+
+- **Area:** engine · info
+- **Where:** daemon /info handler
+- **Problem:** Docker reports Swarm.LocalNodeState "inactive"; ctrs returns an empty string, so docker info prints "Swarm:" with nothing after it (C8).
+- **Recommendation:** Report "inactive" like Docker when no swarm is configured.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-131 · P3 · Client template gaps against Go text/template on Docker types
+
+- **Area:** client · templates
+- **Where:** client template engine, gotypes.rs
+- **Problem:** Methods on Docker types (.Created.Unix) are not callable; zero durations and MAC addresses count as true; a nil pointer error names interface {}; {{json.State}} reports the wrong node in its error (C8).
+- **Recommendation:** Add method dispatch for the generated types and Go truthiness for those kinds; align error node reporting.
 - **Fix with:** reference-parity
 - **Effort:** M
 
@@ -334,15 +334,6 @@ Next: 127
 - **Fix with:** bug-report
 - **Effort:** S
 
-### CTRS-77 · P4 · ctrs client small gaps: config.json error wording, --debug/--log-level, ps size detection, --version revision
-
-- **Area:** ctrs client
-- **Where:** crates/ctrs/src/docker_client/
-- **Problem:** Go wording for config parse errors, logging output, ps --format size request from evaluated template, and the source revision in --version are not matched.
-- **Recommendation:** Close each against the pinned CLI.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-78 · P4 · fluentd option set differs: async-connect accepted, read-timeout refused
 
 - **Area:** ctrs · logging
@@ -451,15 +442,6 @@ Next: 127
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-119 · P4 · ctrs client gaps from C7: cp bzip2/zstd, corrupt gzip wording, config type warnings, unexpected EOF wording, info --format on engine failure, two CSV parsers
-
-- **Area:** ctrs client
-- **Where:** crates/ctrs/src/docker_client/
-- **Problem:** cp refuses bzip2/zstd (Docker decodes them); corrupt gzip and cut-body errors are worded differently; config.json field type errors are not warned; info --format exits 1 on engine failure where Docker prints and exits 0; opts::csv_record and copts::csv_fields duplicate CSV parsing.
-- **Recommendation:** Match each; give CSV parsing one owner.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-120 · P4 · container prune reports 0B; stats -a shows -- for stopped container names
 
 - **Area:** ctrs · api
@@ -485,5 +467,32 @@ Next: 127
 - **Problem:** Docker connects a container two networks in no set order, so the check fails about one run in four on the reference (D15).
 - **Recommendation:** Compare the connect events as a set.
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-128 · P4 · ctrs client --version omits the source revision
+
+- **Area:** client · build
+- **Where:** crates/ctrs client version command, xtask host
+- **Problem:** Docker prints its git commit in --version; the client has none because nothing embeds the revision at build time (rest of CTRS-77).
+- **Recommendation:** Set the revision from xtask (or a build script) into an env var read at compile time.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-129 · P4 · Client words too-long unix socket paths differently from Docker
+
+- **Area:** client · transport
+- **Where:** client -H and dial-stdio connect
+- **Problem:** Docker says Failed to initialize: unix socket path "…" is too long for -H and connect: invalid argument for dial-stdio; the client prints Rust SUN_LEN text. plugins.py needs a short TMPDIR because of it (C8).
+- **Recommendation:** Check the path length up front and emit Docker wording for each entry point.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-130 · P4 · Client reads config.json keys case-sensitively
+
+- **Area:** client · config
+- **Where:** client config.json loader
+- **Problem:** Go json decoding matches keys case-insensitively, so Docker applies "PSFORMAT"; the client ignores it (C8).
+- **Recommendation:** Match config.json field names case-insensitively as encoding/json does, first-exact then fold.
+- **Fix with:** reference-parity
 - **Effort:** S
 
