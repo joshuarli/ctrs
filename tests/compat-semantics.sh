@@ -495,7 +495,7 @@ if want logging; then
   # until_done NAME SECONDS: polls NAME's progress until done.
   until_done() {
     for _ in $(seq "$2"); do
-      [ "$(progress "$1")" = done ] && break
+      [ "$(progress "$1")" = "done" ] && break
       sleep 1
     done
     progress "$1"
@@ -509,11 +509,11 @@ if want logging; then
   has log-blocking-other-sink-flows other-sink-line got other-sink-line
   matches log-blocking-local-copy-readable '^L:blk:0+$' timeout 30 $D logs --tail 1 cs-blk
   $D exec cs-stall touch /tmp/go
-  eq log-blocking-resumes done until_done blk 120
+  eq log-blocking-resumes "done" until_done blk 120
   eq log-blocking-loses-no-line 50000 settle blk 120 50000
   $D exec cs-stall rm /tmp/go
   flood nbl --log-opt mode=non-blocking --log-opt max-buffer-size=64k
-  eq log-non-blocking-never-waits done until_done nbl 60
+  eq log-non-blocking-never-waits "done" until_done nbl 60
   $D exec cs-stall touch /tmp/go
   nbl=$(settle nbl 30)
   eq log-non-blocking-drops dropped sh -c "[ '$nbl' -lt 50000 ] && echo dropped || echo 'kept $nbl'"
