@@ -19,7 +19,9 @@ that bypasses the proxy fails to resolve. Its token realm is on
 127.0.0.1, which no proxy carries. The proxy maps `registry.c12.test` to
 127.0.0.1 and answers by mode: open, asking for the user c12user with
 the password `c12 pass`, refusing with 403, a 407 with no reason, closing
-without a word, or answering with something that is not HTTP. It serves
+without a word, or answering with something that is not HTTP; a case
+may also set the registry's mode (manifest_auth.py's), as the one whose
+registry answers a TLS handshake with neither TLS nor HTTP does. It serves
 plain HTTP and, on a second port, HTTPS with its own certificate. A third
 port speaks SOCKS5, which Go also takes from `socks5://` and `socks5h://`
 proxy URLs: open, asking for the same user, or refusing every target.
@@ -315,6 +317,7 @@ class Case:
     env: dict[str, str]
     mode: str = "open"
     config: dict = field(default_factory=dict)
+    registry_mode: str = ""
     setup: list[list[str]] = field(default_factory=list)
     stdin: str = ""
 
@@ -349,6 +352,7 @@ def cases() -> list[Case]:
         Case("no_proxy star", inspect, {**via, "NO_PROXY": "other.test, *"}),
         Case("no_proxy other names", inspect, {**via, "NO_PROXY": "c12.test.example,10.0.0.0/8,[::1]"}),
         Case("http proxy for plain http", ["manifest", "inspect", "--insecure", plain_app], both),
+        Case("https through a proxy to a registry that answers neither TLS nor HTTP", ["manifest", "inspect", "--insecure", plain_app], both, registry_mode="not http"),
         Case("http proxy with credentials", ["manifest", "inspect", "--insecure", plain_app], {k: "http://c12user:c12%20pass@127.0.0.1:{proxy}" for k in both}, mode="auth"),
         Case("http proxy in a cgi environment", ["manifest", "inspect", "--insecure", plain_app], {**both, "REQUEST_METHOD": "GET"}),
         Case("https proxy", inspect, {"HTTPS_PROXY": "https://127.0.0.1:{tls_proxy}"}),
@@ -385,7 +389,7 @@ def run_cell(argv: list[str], case: Case, cell: Path, registry: manifest_auth.Re
     for step in case.setup:
         subprocess.run([docker, *[expand(a, values) for a in step]], env=env, capture_output=True, check=True, timeout=60)
     proxy.reset(case.mode)
-    registry.reset("")
+    registry.reset(case.registry_mode)
     p = subprocess.run(argv + [expand(a, values) for a in case.args], env=env, input=case.stdin.encode(), capture_output=True, timeout=120, check=False)
     return {"exit": p.returncode, "stdout": neutral(p.stdout, cell), "stderr": neutral(p.stderr, cell), "proxy": list(proxy.log), "registry": list(registry.log)}
 

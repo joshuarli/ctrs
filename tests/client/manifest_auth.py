@@ -5,8 +5,14 @@ pinned Docker CLI, compared request by request (lane C10).
     tests/client/manifest_auth.py [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--case REGEX]
 
 The fake registry serves plain HTTP on 127.0.0.1, so every case passes
-`--insecure`; both clients first try HTTPS, which the server answers as an
-HTTP server does, and fall back to HTTP. Its `/v2/` challenges for a bearer
+`--insecure`; both clients first try HTTPS, which the server answers as
+Go's net/http server, and so a real registry, answers a TLS handshake on a
+plain port: with an HTTP 400 status line, whichever Python runs it. Both
+clients then fall back to HTTP. (Python's own http.server answers it with
+a status line from 3.13 on, but 3.12, Alpine's, as an HTTP/0.9 request
+with none, after which Go does not fall back: CTRS-174.) In the mode
+"not http" it answers with an error page and no status line, neither TLS
+nor HTTP. Its `/v2/` challenges for a bearer
 token from its `/token` realm, which hands out tokens to anonymous callers,
 to the user c10user with the password c10pass, and to a refresh token
 (identity token) through OAuth's POST; a request with any token it issued
@@ -103,6 +109,18 @@ def handler(registry: Registry, port: int) -> type:
 
         def log_message(self, *args: object) -> None:
             pass
+
+        def handle_one_request(self) -> None:
+            """A request, unless the connection begins with a TLS record:
+            that is answered by the registry's mode and closed."""
+            if self.rfile.peek(1)[:1] != b"\x16":
+                return super().handle_one_request()
+            self.close_connection = True
+            if registry.mode == "not http":
+                self.wfile.write(b"<!DOCTYPE HTML>\n<html><body>Bad request version</body></html>\n")
+            else:
+                self.wfile.write(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request")
+            return None
 
         def reply(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
