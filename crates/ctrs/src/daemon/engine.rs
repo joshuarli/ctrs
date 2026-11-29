@@ -465,10 +465,9 @@ impl DeviceIo {
 }
 
 impl Spec {
-    /// The guest's `opts` lines for a start or an exec. `net_host`: it runs
-    /// in the VM's (or host's) network namespace.
-    pub fn guest_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
-        let mut lines = super::hostopts::guest_lines(&self.host_opts, net_host).map_err(Error::BadRequest)?;
+    /// The guest's `opts` lines for a start or an exec.
+    pub fn guest_opts(&self) -> Result<Vec<String>, Error> {
+        let mut lines = super::hostopts::guest_lines(&self.host_opts).map_err(Error::BadRequest)?;
         if self.oom_score_adj != 0 {
             lines.push(format!("oom_score_adj\t{}", self.oom_score_adj));
         }
@@ -2552,7 +2551,8 @@ impl Engine {
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));
-        let mut host_opts = match spec.guest_opts(flags & run_flags::NET_HOST != 0 || joined_host) {
+        let host_netns_sysctl = (flags & run_flags::NET_HOST != 0 || joined_host).then(|| super::hostopts::net_sysctl(&spec.host_opts)).flatten();
+        let mut host_opts = match spec.guest_opts() {
             Ok(o) => o,
             Err(e) => {
                 self.fail_start(&id, &spec, &e, prior);
@@ -2625,6 +2625,13 @@ impl Engine {
         };
         if let Err(e) = connected {
             let e = Error::Io(io::Error::other(format!("failed to create task for container: failed to initialize logging driver: {e}")));
+            #[cfg(target_os = "macos")]
+            if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
+            self.fail_start(&id, &spec, &e, prior);
+            return Err(e);
+        }
+        if let Some(sysctl) = host_netns_sysctl {
+            let e = Error::Io(io::Error::other(format!("{RUNC_CREATE_FAILED}sysctl {sysctl:?} not allowed in host network namespace")));
             #[cfg(target_os = "macos")]
             if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
             self.fail_start(&id, &spec, &e, prior);
@@ -3771,7 +3778,7 @@ impl Engine {
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
             let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
-            let mut opts = st.containers.get(&container_id).map(|c| c.spec.guest_opts(false).unwrap_or_default()).unwrap_or_default();
+            let mut opts = st.containers.get(&container_id).map(|c| c.spec.guest_opts().unwrap_or_default()).unwrap_or_default();
             if let (true, Some(size)) = (config.tty, config.console_size) {
                 opts.push(super::hostopts::console_line(size));
             }
@@ -4009,6 +4016,8 @@ fn start_exit_code(err: &str) -> i32 {
 /// Docker's exit code for a start whose error it does not recognize; any
 /// other is the request's fault, which Docker answers with 400.
 const START_FAILED_UNKNOWN: i32 = 128;
+
+const RUNC_CREATE_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: ";
 
 /// An exec's command as Docker's exec events show it: the program, a space,
 /// then its arguments.

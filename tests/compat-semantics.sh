@@ -133,6 +133,12 @@ api_archive() {
   curl -sS --unix-socket "$SOCK" -X PUT -H 'Content-Type: application/x-tar' --data-binary "@$2" -w '%{http_code}' "http://engine/v1.47/containers/$1/archive?$3"
 }
 
+start_said() {
+  start_said_code=$(curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-start-said" -w '%{http_code}' -X POST "http://engine/v1.47/containers/$1/start")
+  printf '%s %s' "$start_said_code" "$(tr -d '\n' <"$TMPDIR/cs-start-said")"
+  rm -f "$TMPDIR/cs-start-said"
+}
+
 # Creates, starts, waits for and removes a container from a raw create body;
 # prints the create or start error, else the container's output.
 api_run() {
@@ -1890,6 +1896,12 @@ if want networks; then
   $D start cs-ns-extra-noexec >/dev/null 2>&1
   resolved() { for n in "$@"; do if $D exec cs-ns-probe nslookup "$n" >/dev/null 2>&1; then printf '%s ' "$n"; else printf 'no-%s ' "$n"; fi; done; }
   eq failed-start-names-gone "cs-ns-probe no-cs-ns-noexec no-cs-ns-noexec-alias no-cs-ns-nosysctl no-cs-ns-extra-noexec " resolved cs-ns-probe cs-ns-noexec cs-ns-noexec-alias cs-ns-nosysctl cs-ns-extra-noexec
+  # runc refuses a net.* sysctl in the engine host's network namespace when
+  # the container starts, so the create succeeds and it stays created.
+  named cs-ns-host-sysctl
+  $D create --name cs-ns-host-sysctl --network host --sysctl net.core.somaxconn=1024 "$I" true >/dev/null 2>&1
+  host_sysctl_start() { printf '%s|' "$(start_said cs-ns-host-sysctl)"; $D inspect -f '{{.State.Status}} {{.State.ExitCode}}' cs-ns-host-sysctl; }
+  eq host-network-sysctl-fails-start '500 {"message":"failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: sysctl \"net.core.somaxconn\" not allowed in host network namespace"}|created 128' host_sysctl_start
   cleanup
   for n in cs-ns-a cs-ns-b cs-ns-c cs-ns-later; do $D network rm "$n" >/dev/null 2>&1; done
 

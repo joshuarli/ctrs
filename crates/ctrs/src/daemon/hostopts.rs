@@ -70,15 +70,14 @@ pub fn check_device_requests(host: &Value) -> Result<(), String> {
     ))
 }
 
-/// The guest's lines for `opts` (from [`from_host`]), or Docker's error for
-/// the first bad setting. `net_host`: the container shares the host's (the
-/// VM's) network namespace, so `net.*` sysctls are not its own.
 /// The guest's line for a terminal's size (rows, columns) at its start.
 pub fn console_line((rows, cols): (u16, u16)) -> String {
     format!("console\t{rows}\t{cols}")
 }
 
-pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> {
+/// The guest's lines for `opts` (from [`from_host`]), or Docker's error for
+/// the first bad setting.
+pub fn guest_lines(opts: &Value) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut nofile = false;
     for u in opts["Ulimits"].as_array().into_iter().flatten() {
@@ -102,7 +101,7 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     if let Some(map) = opts["Sysctls"].as_object() {
         for (key, value) in map {
             let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-            let (ns, path) = sysctl(key, net_host)?;
+            let (ns, path) = sysctl(key)?;
             if value.contains(['\t', '\n']) {
                 return Err(format!("invalid value for sysctl {key:?}"));
             }
@@ -177,10 +176,14 @@ pub fn ipv6_disabled(opts: &Value, ifname: &str) -> bool {
     })
 }
 
+pub fn net_sysctl(opts: &Value) -> Option<String> {
+    opts["Sysctls"].as_object()?.keys().map(|k| k.replace('/', ".")).find(|name| name.starts_with("net."))
+}
+
 /// Which namespace a sysctl belongs to (`net`, `ipc` or `uts`) and its path
 /// under /proc/sys, or runc's error for one that is not namespaced: those
 /// would change the whole VM (or, on Linux, the host).
-fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
+fn sysctl(key: &str) -> Result<(&'static str, String), String> {
     let name = key.replace('/', ".");
     let path = if key.contains('/') { key.to_owned() } else { key.replace('.', "/") };
     if name.is_empty() || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b)) {
@@ -197,9 +200,6 @@ fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
         return Err(format!("sysctl {name:?} is not allowed as it conflicts with the OCI \"hostname\" field"));
     }
     if name.starts_with("net.") {
-        if net_host {
-            return Err(format!("sysctl {name:?} not allowed in host network namespace"));
-        }
         return Ok(("net", path));
     }
     Err(format!("sysctl {name:?} is not in a separate kernel namespace"))
@@ -211,19 +211,19 @@ mod tests {
 
     #[test]
     fn ulimits_and_the_nofile_default() {
-        let lines = guest_lines(&json!({}), false).unwrap();
+        let lines = guest_lines(&json!({})).unwrap();
         assert_eq!(lines, ["rlimit\t7\t1048576\t1048576"]);
         let opts = json!({"Ulimits": [{"Name": "nofile", "Soft": 65536, "Hard": 65536}, {"Name": "memlock", "Soft": -1, "Hard": -1}]});
-        assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t7\t65536\t65536", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
+        assert_eq!(guest_lines(&opts).unwrap(), ["rlimit\t7\t65536\t65536", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
         let opts = json!({"Ulimits": [{"Name": "nproc", "Soft": 10, "Hard": 20}]});
-        assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&json!({"Ulimits": [{"Name": "files", "Soft": 1, "Hard": 1}]}), false).unwrap_err(), "invalid ulimit type: files");
+        assert_eq!(guest_lines(&opts).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&json!({"Ulimits": [{"Name": "files", "Soft": 1, "Hard": 1}]})).unwrap_err(), "invalid ulimit type: files");
         assert_eq!(
-            guest_lines(&json!({"Ulimits": [{"Name": "nofile", "Soft": 10, "Hard": 5}]}), false).unwrap_err(),
+            guest_lines(&json!({"Ulimits": [{"Name": "nofile", "Soft": 10, "Hard": 5}]})).unwrap_err(),
             "ulimit soft limit must be less than or equal to hard limit: 10 > 5"
         );
         // -1 soft under a finite hard is above it.
-        assert!(guest_lines(&json!({"Ulimits": [{"Name": "core", "Soft": -1, "Hard": 5}]}), false).is_err());
+        assert!(guest_lines(&json!({"Ulimits": [{"Name": "core", "Soft": -1, "Hard": 5}]})).is_err());
     }
 
     #[test]
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn only_namespaced_sysctls() {
-        let ok = |k: &str| guest_lines(&json!({"Sysctls": {k: "1"}}), false).map(|l| l[1].clone());
+        let ok = |k: &str| guest_lines(&json!({"Sysctls": {k: "1"}})).map(|l| l[1].clone());
         assert_eq!(ok("net.core.somaxconn").unwrap(), "sysctl\tnet\tnet/core/somaxconn\t1");
         assert_eq!(ok("net.ipv4.ip_unprivileged_port_start").unwrap(), "sysctl\tnet\tnet/ipv4/ip_unprivileged_port_start\t1");
         assert_eq!(ok("kernel.shmmax").unwrap(), "sysctl\tipc\tkernel/shmmax\t1");
@@ -253,13 +253,11 @@ mod tests {
         assert!(ok("kernel.hostname").is_err());
         assert!(ok("net/../kernel/core_pattern").is_err());
         assert!(ok("net..core").is_err());
-        assert_eq!(
-            guest_lines(&json!({"Sysctls": {"net.core.somaxconn": "1024"}}), true).unwrap_err(),
-            "sysctl \"net.core.somaxconn\" not allowed in host network namespace"
-        );
+        assert_eq!(net_sysctl(&json!({"Sysctls": {"kernel.sem": "1", "net/core/somaxconn": "1024"}})).as_deref(), Some("net.core.somaxconn"));
+        assert_eq!(net_sysctl(&json!({"Sysctls": {"kernel.sem": "1"}})), None);
         // kernel.sem's value has spaces; numbers given as numbers still work.
-        assert_eq!(guest_lines(&json!({"Sysctls": {"kernel.sem": "250 32000 100 128"}}), false).unwrap()[1], "sysctl\tipc\tkernel/sem\t250 32000 100 128");
-        assert_eq!(guest_lines(&json!({"Sysctls": {"net.core.somaxconn": 1024}}), false).unwrap()[1], "sysctl\tnet\tnet/core/somaxconn\t1024");
+        assert_eq!(guest_lines(&json!({"Sysctls": {"kernel.sem": "250 32000 100 128"}})).unwrap()[1], "sysctl\tipc\tkernel/sem\t250 32000 100 128");
+        assert_eq!(guest_lines(&json!({"Sysctls": {"net.core.somaxconn": 1024}})).unwrap()[1], "sysctl\tnet\tnet/core/somaxconn\t1024");
     }
 
     #[test]
@@ -274,7 +272,7 @@ mod tests {
             "GroupAdd": ["video", "1234"],
         });
         assert_eq!(
-            guest_lines(&opts, false).unwrap()[1..],
+            guest_lines(&opts).unwrap()[1..],
             [
                 "device\t/dev/fuse\t/dev/fuse\trwm",
                 "device\t/dev/net/tun\t/dev/net/tun\trwm",
@@ -286,7 +284,7 @@ mod tests {
                 "group\t1234",
             ]
         );
-        let bad = |o: Value| guest_lines(&o, false).unwrap_err();
+        let bad = |o: Value| guest_lines(&o).unwrap_err();
         assert_eq!(bad(json!({"Devices": [{"PathOnHost": "/dev/fuse", "CgroupPermissions": "rwx"}]})), "invalid device mode: rwx");
         assert_eq!(bad(json!({"Devices": [{"PathOnHost": "dev/fuse"}]})), "dev/fuse is not an absolute path");
         assert_eq!(bad(json!({"Devices": [{"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/../etc/x"}]})), "invalid device path \"/dev/../etc/x\"");

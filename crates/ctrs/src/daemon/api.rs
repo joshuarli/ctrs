@@ -2288,7 +2288,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
     // refused now with Docker's error rather than at start.
     let host_opts = super::hostopts::from_host(host);
-    super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
+    super::hostopts::guest_lines(&host_opts).map_err(Error::BadRequest)?;
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
     if let Some(s) = body["StopSignal"].as_str().filter(|s| !s.is_empty()) {
         parse_signal(s).map_err(Error::BadRequest)?;
