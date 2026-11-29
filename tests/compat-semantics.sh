@@ -1398,6 +1398,15 @@ if want programs; then
   eq exec-unknown-group-at-create '400 {"message":"unable to find group cs-nosuchgroup: no matching entries in group file"}' said POST /containers/cs-prog/exec '{"Cmd":["true"],"User":"0:cs-nosuchgroup"}'
   eq exec-numeric-user-at-create "201" exec_status '{"Cmd":["true"],"User":"4242:4242"}'
   eq exec-unknown-user-before-attach "Error response from daemon: unable to find user cs-nosuchuser: no matching entries in passwd file|exit 1" exec_err -u cs-nosuchuser cs-prog true
+  # An exec's DetachKeys are read as moby/term reads them at create; ones
+  # it cannot read fail the create (500), and inspect shows them encoded.
+  eq exec-detach-keys-unreadable '500 {"message":"Invalid escape keys (bogus) provided"}' said POST /containers/cs-prog/exec '{"Cmd":["true"],"DetachKeys":"bogus"}'
+  exec_detach_keys() {
+    exec_dk_id=$(api POST /containers/cs-prog/exec "{\"Cmd\":[\"true\"],\"DetachKeys\":\"$1\"}" | sed -n 's/.*"Id":"\([0-9a-f]*\)".*/\1/p')
+    api GET "/exec/$exec_dk_id/json" | python3 "$H/json_get.py" value DetachKeys
+  }
+  eq exec-detach-keys-inspect '"AXg="' exec_detach_keys 'ctrl-a,x'
+  eq exec-detach-keys-default '""' exec_detach_keys ''
   # A working directory that is a file fails the create, in moby's words,
   # and leaves no container.
   named cs-prog-wd

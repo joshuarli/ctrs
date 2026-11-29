@@ -411,6 +411,22 @@ pub(crate) static EVENT: Shape = Shape::Struct(&[("Type", S), ("Action", S), ("A
 /// `jsonLogMessage`).
 pub(crate) static LOG_MESSAGE: Shape = Shape::Struct(&[("Line", S), ("Source", S), ("Timestamp", S), ("Attrs", S), ("MetaData", S), ("Error", S)]);
 
+static EXEC_PROCESS: Shape = Shape::Struct(&[("tty", S), ("entrypoint", S), ("arguments", S), ("privileged", S), ("user", S)]);
+/// `GET /exec/{id}/json` (`container.ExecInspectResponse`).
+pub(crate) static EXEC: Shape = Shape::Struct(&[
+    ("ID", S),
+    ("Running", S),
+    ("ExitCode", S),
+    ("ProcessConfig", &EXEC_PROCESS),
+    ("OpenStdin", S),
+    ("OpenStderr", S),
+    ("OpenStdout", S),
+    ("CanRemove", S),
+    ("ContainerID", S),
+    ("DetachKeys", S),
+    ("Pid", S),
+]);
+
 static IPAM_CONFIG: Shape = Shape::Struct(&[("Subnet", S), ("IPRange", S), ("Gateway", S), ("AuxiliaryAddresses", S)]);
 static IPAM_CONFIGS: Shape = Shape::Each(&IPAM_CONFIG);
 static IPAM: Shape = Shape::Struct(&[("Driver", S), ("Options", S), ("Config", &IPAM_CONFIGS)]);

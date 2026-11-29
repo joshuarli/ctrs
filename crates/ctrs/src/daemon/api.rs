@@ -379,7 +379,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         match (m, action) {
             ("POST", "start") => return exec_start(req, engine, id, w, r),
             ("POST", "resize") => return reply(w, resize(req, engine, id).map(|()| json!({})), 200),
-            ("GET", "json") => return reply(w, engine.with_exec(id, exec_inspect), 200),
+            ("GET", "json") => return reply_shaped(w, engine.with_exec(id, exec_inspect), 200),
             _ => {}
         }
     }
@@ -4287,6 +4287,8 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
     if let Some(e) = super::builder::exec_session_gate(engine, key) {
         return Err(e);
     }
+    let detach = body["DetachKeys"].as_str().unwrap_or_default();
+    let detach_keys = if detach.is_empty() { Vec::new() } else { detach_key_bytes(detach).ok_or_else(|| Error::Io(io::Error::other(format!("Invalid escape keys ({detach}) provided"))))? };
     let user = body["User"].as_str().unwrap_or_default();
     if !user.is_empty() {
         let id = engine.resolve(key)?;
@@ -4302,6 +4304,7 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
         stdin: body["AttachStdin"].as_bool().unwrap_or(false),
         privileged: body["Privileged"].as_bool().unwrap_or(false),
         internal: false,
+        detach_keys,
     };
     // An exec with no working directory or user inherits the container's.
     let config = engine.with(key, |c| ExecConfig {
@@ -4356,8 +4359,17 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     Ok(Next::Close)
 }
 
-fn exec_inspect(e: &super::engine::Exec) -> Value {
-    json!({
+fn exec_inspect(e: &super::engine::Exec) -> Shaped {
+    let mut process = json!({
+        "entrypoint": e.config.argv.first(),
+        "arguments": e.config.argv.iter().skip(1).collect::<Vec<_>>(),
+        "tty": e.config.tty,
+        "privileged": false,
+    });
+    if !e.config.user.is_empty() {
+        process["user"] = e.config.user.clone().into();
+    }
+    let value = json!({
         "ID": e.id,
         "ContainerID": e.container_id,
         "Running": e.running,
@@ -4366,14 +4378,24 @@ fn exec_inspect(e: &super::engine::Exec) -> Value {
         "OpenStdin": e.config.stdin,
         "OpenStdout": true,
         "OpenStderr": true,
-        "ProcessConfig": {
-            "entrypoint": e.config.argv.first(),
-            "arguments": e.config.argv.iter().skip(1).collect::<Vec<_>>(),
-            "tty": e.config.tty,
-            "user": e.config.user,
-            "privileged": false,
-        },
-    })
+        "CanRemove": false,
+        "DetachKeys": ctrs_image::b64::encode(&e.config.detach_keys),
+        "ProcessConfig": process,
+    });
+    Shaped { value, shape: &shape::EXEC }
+}
+
+/// moby's `term.ToBytes`: comma-separated keys, each one character,
+/// `ctrl-@` to `ctrl-_`, or `DEL`; None for any other.
+fn detach_key_bytes(keys: &str) -> Option<Vec<u8>> {
+    const CTRL: &str = "@abcdefghijklmnopqrstuvwxyz[\\]^_";
+    keys.split(',')
+        .map(|key| match key.as_bytes() {
+            [one] => Some(*one),
+            _ if key == "DEL" => Some(127),
+            _ => key.strip_prefix("ctrl-").filter(|c| c.len() == 1).and_then(|c| CTRL.find(c)).map(|i| i as u8),
+        })
+        .collect()
 }
 
 /// moby's exec create looks its `User` up in the container's own
@@ -5399,6 +5421,16 @@ mod network_option_tests {
         assert_eq!(endpoint_address(&json!({})).unwrap(), (String::new(), String::new(), String::new()));
         assert!(endpoint_address(&json!({"IPAMConfig": {"IPv4Address": "10.5.0.300"}})).is_err());
         assert!(endpoint_address(&json!({"MacAddress": "02:42:0a"})).is_err());
+    }
+
+    #[test]
+    fn detach_keys_read_as_moby_term_reads_them() {
+        assert_eq!(detach_key_bytes("ctrl-p,ctrl-q"), Some(vec![16, 17]));
+        assert_eq!(detach_key_bytes("x"), Some(vec![b'x']));
+        assert_eq!(detach_key_bytes("ctrl-@,ctrl-[,ctrl-\\,ctrl-_,DEL"), Some(vec![0, 27, 28, 31, 127]));
+        for bad in ["bogus", "ctrl-", "ctrl-~", "ctrl-a,,", "ctrl-P", "del"] {
+            assert_eq!(detach_key_bytes(bad), None, "Docker 29 refuses {bad:?}");
+        }
     }
 
     #[test]

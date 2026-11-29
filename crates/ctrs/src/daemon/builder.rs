@@ -1063,7 +1063,7 @@ pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
 }
 
 fn internal_exec(argv: &[String], stdin: bool, env: Vec<String>) -> ExecConfig {
-    ExecConfig { console_size: None, argv: argv.to_vec(), env, cwd: "/".into(), user: String::new(), tty: false, stdin, privileged: true, internal: true }
+    ExecConfig { console_size: None, argv: argv.to_vec(), env, cwd: "/".into(), user: String::new(), tty: false, stdin, privileged: true, internal: true, detach_keys: Vec::new() }
 }
 
 /// A tar archive, as `docker cp` takes it, from (path, contents) entries; a

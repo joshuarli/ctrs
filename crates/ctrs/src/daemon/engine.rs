@@ -922,6 +922,9 @@ pub struct ExecConfig {
     pub privileged: bool,
     /// ctrs's own (the Kubernetes service watcher): no events.
     pub internal: bool,
+    /// The keys that detach a client from it, as moby's `term.ToBytes`
+    /// reads `DetachKeys`; none for the default.
+    pub detach_keys: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -1492,6 +1495,7 @@ impl Engine {
             stdin: false,
             privileged: false,
             internal: true,
+            detach_keys: Vec::new(),
         };
         let id = self.exec_create(key, config)?;
         let (_, rx) = self.exec_start(&id)?;
@@ -4707,7 +4711,7 @@ impl Engine {
     /// the exit code (-1 when it could not run or timed out) and output.
     fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration) -> (i64, String) {
         use super::health::{OUTPUT_LIMIT, cap_output, go_duration};
-        let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false };
+        let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false, detach_keys: Vec::new() };
         let exec_id = match self.exec_create(id, config) {
             Ok(e) => e,
             Err(e) => return (-1, error_text(&e)),
