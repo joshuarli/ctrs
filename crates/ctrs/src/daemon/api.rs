@@ -990,7 +990,8 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         let (config_digest, _) = cw.finish().map_err(Error::Io)?;
         let layers = vec![ctrs_image::Layer { digest: layer, size, media_type: media_type.into() }];
         let name = named.map_or_else(|| config_digest.clone(), |r| r.short());
-        let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &cfg, layers).map_err(Error::Io)?;
+        let mut image = ctrs_image::archive::from_config(name.clone(), &config_digest, &cfg, layers).map_err(Error::Io)?;
+        ctrs_image::archive::put_made_manifest(&lease, &mut image, ctrs_image::archive::MadeManifest::Import).map_err(Error::Io)?;
         engine.store.put_image(image.clone()).map_err(Error::Io)?;
         // As moby's import unpacks what it made, and fails with the image
         // recorded when that fails.

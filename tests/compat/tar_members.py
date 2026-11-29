@@ -17,6 +17,10 @@
                                 how the header writes its uid, gid and
                                 device fields), then the key order of
                                 index.json and manifest.json
+  tar_members.py root           each manifest `docker save`'s index.json
+                                names: its media type, its key order, whether
+                                it is indented, its config's media type and
+                                its layers' media types
   tar_members.py layers         each layer `docker save`'s manifest.json
                                 names: how it is compressed, from its bytes
                                 (gzip, zstd or tar), its size and digest,
@@ -123,6 +127,20 @@ def layout() -> None:
     print("\n".join(lines))
 
 
+def root() -> None:
+    archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+    files = {m.name: archive.extractfile(m).read() for m in archive if m.isreg()}
+    if "index.json" not in files:
+        print("no index.json")
+        return
+    for entry in json.loads(files["index.json"])["manifests"]:
+        raw = files["blobs/sha256/" + entry["digest"].removeprefix("sha256:")]
+        manifest = json.loads(raw, object_pairs_hook=dict)
+        form = "indented" if raw.startswith(b"{\n") else "compact"
+        layer_types = ",".join(layer["mediaType"] for layer in manifest["layers"])
+        print(f"{entry['mediaType']} {keys(manifest)} {form} {manifest['config']['mediaType']} {layer_types}")
+
+
 def layers() -> None:
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     files = {m.name: archive.extractfile(m).read() for m in archive if m.isreg()}
@@ -145,6 +163,9 @@ def main() -> int:
         return 0
     if command == "layers":
         layers()
+        return 0
+    if command == "root":
+        root()
         return 0
     if command == "write":
         write()

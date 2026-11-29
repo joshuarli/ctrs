@@ -2606,13 +2606,31 @@ for line in sys.stdin:
   history_sizes() { api GET "/images/$1/history" | python3 -c 'import json, sys; print(" ".join(str(h["Size"]) for h in json.load(sys.stdin)))'; }
   unpacked=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22$I%22%5D%7D" | grep -oE '"Unpacked":[1-9][0-9]*' | cut -d: -f2)
   eq history-size-unpacked "0 $unpacked" history_sizes "$I"
+  layout="d 755 octal blobs/|d 755 octal blobs/sha256/|f 444 octal blobs/sha256/*|f 644 octal index.json|f 644 octal manifest.json|f 444 octal oci-layout|index.json schemaVersion,mediaType,manifests mediaType,digest,size,annotations|manifest.json Config,RepoTags,Layers"
   named cs-hist
   $D run --name cs-hist "$I" sh -c 'dd if=/dev/zero of=/big bs=1024 count=300 2>/dev/null'
   rw=$($D inspect -s -f '{{.SizeRw}}' cs-hist)
   $D commit cs-hist compat-hist:1 >/dev/null
   eq history-size-commit-layer "$rw 0 $unpacked" history_sizes compat-hist:1
+  # A commit's layer is gzipped. A commit and an import are each the
+  # manifest Docker's containerd store makes for them, as moby serializes
+  # each: their save is the full layout naming it, and RepoDigests name it.
+  saved_root() { $D save "$1" | python3 "$tm" root; }
+  root_digest() { $D save "$1" | tar -xOf - index.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["manifests"][0]["digest"])'; }
+  oci_layer=application/vnd.oci.image.layer.v1.tar+gzip
+  eq commit-layer-gzipped "gzip|gzip" sh -c "$D save compat-hist:1 | python3 '$tm' layers | cut -d' ' -f1"
+  eq save-commit-layout "$layout" sh -c "$D save compat-hist:1 | python3 '$tm' layout"
+  eq save-commit-root "application/vnd.oci.image.manifest.v1+json mediaType,schemaVersion,config,layers indented application/vnd.oci.image.config.v1+json $oci_layer,$oci_layer" saved_root compat-hist:1
+  eq commit-repo-digest "compat-hist@$(root_digest compat-hist:1)" $D image inspect -f '{{join .RepoDigests ","}}' compat-hist:1
   $D rmi compat-hist:1 >/dev/null
-  eq save-layout "d 755 octal blobs/|d 755 octal blobs/sha256/|f 444 octal blobs/sha256/*|f 644 octal index.json|f 644 octal manifest.json|f 444 octal oci-layout|index.json schemaVersion,mediaType,manifests mediaType,digest,size,annotations|manifest.json Config,RepoTags,Layers" sh -c "$D save $I | python3 '$tm' layout"
+  python3 "$tm" write >"$TMPDIR/cs-saved-import.tar"
+  $D import "$TMPDIR/cs-saved-import.tar" compat-saved:imported >/dev/null
+  rm -f "$TMPDIR/cs-saved-import.tar"
+  eq save-import-layout "$layout" sh -c "$D save compat-saved:imported | python3 '$tm' layout"
+  eq save-import-root "application/vnd.oci.image.manifest.v1+json schemaVersion,mediaType,config,layers compact application/vnd.oci.image.config.v1+json $oci_layer" saved_root compat-saved:imported
+  eq import-repo-digest "compat-saved@$(root_digest compat-saved:imported)" $D image inspect -f '{{join .RepoDigests ","}}' compat-saved:imported
+  $D rmi compat-saved:imported >/dev/null
+  eq save-layout "$layout" sh -c "$D save $I | python3 '$tm' layout"
   # BuildKit's exporter names the config of a manifest it makes, and the
   # save writes it.
   built_ctx=$(mktemp -d "$TMPDIR/compat-built.XXXXXX") || exit 1

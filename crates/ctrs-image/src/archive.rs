@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
-use crate::store::{Image, Layer, Lease, OCI_INDEX, RunConfig, Store};
+use crate::store::{Image, Layer, Lease, OCI_CONFIG, OCI_INDEX, OCI_MANIFEST, RunConfig, Store};
 
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
@@ -425,6 +425,70 @@ fn media_type_of(path: &std::path::Path) -> io::Result<&'static str> {
     })
 }
 
+/// Which way Docker's containerd store makes an image's manifest from its
+/// config and layers, each serialized as moby serializes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadeManifest {
+    /// `docker commit`, moby's `writeContentsForImage`: indented, its
+    /// media type first.
+    Commit,
+    /// `docker import`, moby's `ImportImage`: compact, its schema version
+    /// first.
+    Import,
+}
+
+/// Stores the OCI manifest Docker's containerd store makes for a commit or
+/// an import from `image`'s config and layers, and makes it the image's
+/// root and manifest, as Docker's image targets it: the image saves as an
+/// OCI layout naming it, and its repository digest is it.
+pub fn put_made_manifest(lease: &Lease, image: &mut Image, made: MadeManifest) -> io::Result<()> {
+    let config_size = std::fs::metadata(lease.store().blob_path(&image.config_digest)?)?.len();
+    let bytes = made_manifest(made, &image.config_digest, config_size, &image.layers)?;
+    let mut blob = lease.ingest()?;
+    blob.write_all(&bytes)?;
+    let (digest, _) = blob.finish()?;
+    image.digest = digest.clone();
+    image.root = Some(digest);
+    Ok(())
+}
+
+fn made_manifest(made: MadeManifest, config_digest: &str, config_size: u64, layers: &[Layer]) -> io::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Content<'a> {
+        media_type: &'a str,
+        digest: &'a str,
+        size: u64,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Committed<'a> {
+        media_type: &'static str,
+        schema_version: u32,
+        config: Content<'a>,
+        layers: Vec<Content<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Imported<'a> {
+        schema_version: u32,
+        media_type: &'static str,
+        config: Content<'a>,
+        layers: Vec<Content<'a>>,
+    }
+    let config = Content { media_type: OCI_CONFIG, digest: config_digest, size: config_size };
+    let layers = layers.iter().map(|l| Content { media_type: &l.media_type, digest: &l.digest, size: l.size }).collect();
+    let mut out = Vec::new();
+    match made {
+        MadeManifest::Commit => {
+            let mut json = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
+            serde::Serialize::serialize(&Committed { media_type: OCI_MANIFEST, schema_version: 2, config, layers }, &mut json).map_err(io::Error::other)?;
+        }
+        MadeManifest::Import => serde_json::to_writer(&mut out, &Imported { schema_version: 2, media_type: OCI_MANIFEST, config, layers }).map_err(io::Error::other)?,
+    }
+    Ok(out)
+}
+
 /// An image record from its config JSON. Platform metadata is validated:
 /// absent `os`/`architecture` are the documented legacy fallback (os
 /// `linux`, the host's architecture); present values must be nonempty
@@ -551,6 +615,62 @@ mod tests {
         assert_eq!(loaded[0].layers[0].digest, layer);
         assert!(loaded[0].layers[0].media_type.ends_with("gzip"));
         assert_eq!(other.find("demo:1").unwrap().unwrap().config_digest, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The manifests Docker Engine 29.5.2's containerd store made for a
+    /// commit and an import, byte for byte from the same config and layers.
+    #[test]
+    fn made_manifests_are_dockers_byte_for_byte() {
+        let gzipped = |digest: &str, size| Layer { digest: digest.into(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() };
+        let committed = made_manifest(
+            MadeManifest::Commit,
+            "sha256:fa859e864d7cde76071a712e6726cd46623726366d3ba4a9857fd918b183125d",
+            788,
+            &[gzipped("sha256:0aeae9e5c96856ad8a51ac2a81bf4ce73766c2199992b92fd9302dd7ec7a38de", 4190221), gzipped("sha256:a0b8de9ed5f8fbd798f878631cda0b24acf89bdfadcd3df3293d2b58df3dbb87", 99)],
+        )
+        .unwrap();
+        assert_eq!((crate::store::sha256_digest(&committed).as_str(), committed.len()), ("sha256:cd651d5102f7ae01e96f089463cae8e934ca8fcda826af166de7eef7d01c5487", 743));
+        let imported = made_manifest(
+            MadeManifest::Import,
+            "sha256:da153ea1283da50ec9565e7516df8721bcb4776e0c69f13a7d4d815d5e0f879a",
+            296,
+            &[gzipped("sha256:66c6d3188def326cbe5a367e8ee01f4221dab5a7d96b814f11f1893992442830", 352)],
+        )
+        .unwrap();
+        assert_eq!((crate::store::sha256_digest(&imported).as_str(), imported.len()), ("sha256:ad6e62255ea286058824a05b2272f4df580788f4404f19736dc0022ce992c994", 401));
+    }
+
+    /// A commit or an import is its manifest's image: it saves as an OCI
+    /// layout naming that manifest, and loads back with it as its root.
+    #[test]
+    fn a_made_manifest_saves_as_the_root_and_loads_back() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let config = json!({"os": "linux", "architecture": "arm64", "rootfs": {"type": "layers", "diff_ids": []}});
+        let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
+        let (layer, size) = put(b"\x1f\x8bnot really gzip");
+        let mut image = from_config("demo:1".into(), &cfg, &config, vec![Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]).unwrap();
+        put_made_manifest(&fixture, &mut image, MadeManifest::Import).unwrap();
+        let manifest = image.root.clone().unwrap();
+        assert_eq!(image.digest, manifest);
+        assert_eq!(store.read_manifest(&manifest).unwrap()["config"]["digest"], json!(cfg));
+        store.put_image(image.clone()).unwrap();
+        drop(fixture);
+
+        let mut tarball = Vec::new();
+        save(&store, std::slice::from_ref(&image), &mut tarball).unwrap();
+        let index = saved_index(&tarball);
+        assert_eq!(index["manifests"], json!([{"mediaType": OCI_MANIFEST, "digest": manifest, "size": store.blob_path(&manifest).unwrap().metadata().unwrap().len(), "annotations": {"io.containerd.image.name": "docker.io/library/demo:1", "org.opencontainers.image.ref.name": "1"}}]));
+        let other = Store::open(dir.join("other")).unwrap();
+        let loaded = load(&other, tarball.as_slice()).unwrap();
+        assert_eq!((loaded[0].root.as_deref(), loaded[0].digest.as_str(), loaded[0].config_digest.as_str()), (Some(manifest.as_str()), manifest.as_str(), cfg.as_str()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

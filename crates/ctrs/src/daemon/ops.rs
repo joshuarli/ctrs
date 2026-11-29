@@ -338,25 +338,32 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if pause {
         engine.pause(&id, true)?;
     }
-    let layer = (|| -> Result<(String, u64), Error> {
+    // Gzipped, as Docker's containerd store diffs a commit; the diff ID is
+    // the tar's digest.
+    let layer = (|| -> Result<(String, String, u64), Error> {
         let (_stream, mut f) = layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?;
         let mut w = lease.ingest()?;
-        io::copy(&mut f, &mut w)?;
-        Ok(w.finish()?)
+        let mut gz = flate2::write::GzEncoder::new(&mut w, flate2::Compression::default());
+        let diff_id = ctrs_image::archive::read_tar(&mut f, &mut gz).map_err(|e| match e {
+            ctrs_image::archive::IngestError::Io(e) => Error::Io(e),
+            ctrs_image::archive::IngestError::NotATar { why, .. } => Error::Io(why),
+        })?;
+        gz.finish()?;
+        let (digest, size) = w.finish()?;
+        Ok((diff_id, digest, size))
     })();
     if pause
         && let Err(e) = engine.resume(&id)
     {
         crate::diag::warn!("container not resumed after its commit", id = &id[..12], error = format!("{e:?}"));
     }
-    // An uncompressed layer: its digest is its diff id.
-    let (digest, size) = layer?;
-    let unchanged = digest == EMPTY_TAR_DIGEST;
+    let (diff_id, digest, size) = layer?;
+    let unchanged = diff_id == EMPTY_TAR_DIGEST;
     if !cfg["rootfs"]["diff_ids"].is_array() {
         cfg["rootfs"] = json!({"type": "layers", "diff_ids": []});
     }
     if !unchanged {
-        cfg["rootfs"]["diff_ids"].as_array_mut().expect("array").push(digest.clone().into());
+        cfg["rootfs"]["diff_ids"].as_array_mut().expect("array").push(diff_id.into());
     }
     let now = time::rfc3339(std::time::SystemTime::now());
     let comment = req.query("comment").unwrap_or_default();
@@ -377,10 +384,11 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let (config_digest, _) = w.finish()?;
     let mut layers = base.layers.clone();
     if !unchanged {
-        layers.push(ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() });
+        layers.push(ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() });
     }
     let name = target.unwrap_or_else(|| config_digest.clone());
-    let image = ctrs_image::archive::from_config(name, &config_digest, &cfg, layers).map_err(Error::Io)?;
+    let mut image = ctrs_image::archive::from_config(name, &config_digest, &cfg, layers).map_err(Error::Io)?;
+    ctrs_image::archive::put_made_manifest(&lease, &mut image, ctrs_image::archive::MadeManifest::Commit)?;
     engine.store.put_image(image)?;
     engine.emit_container("commit", &id, &[]);
     Ok(json!({"Id": config_digest}))
