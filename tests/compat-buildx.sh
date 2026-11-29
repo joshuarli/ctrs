@@ -541,6 +541,7 @@ case_auth() {
     printf '{"ServerURL":"%s","Username":"%s","Secret":"%s"}' "$host" "$AUTH_USER" "$AUTH_PASS" | "$SCRATCH/bin/docker-credential-compat" store
   done
   build -t "$AREG/compat/authbase:v1" --push
+  MADE_IMAGES="$MADE_IMAGES $AREG/compat/authbase:v1"
   check "push with credentials" "$RC" 0
   check "anonymous read refused" "$(registry_at "$CLIENT_AREG" "" compat/authbase v1 exists)" "missing (HTTP Error 401: Unauthorized)"
   check "pushed base" "$(registry_at "$CLIENT_AREG" "$AUTH_USER:$AUTH_PASS" compat/authbase v1 label)" "$CASE-$RUN"
@@ -606,7 +607,10 @@ DOCKERFILE
 
 case_cache_local() { cache "type=local,dest=$SCRATCH/cache,mode=max" "type=local,src=$SCRATCH/cache"; }
 case_cache_registry() { cache "type=registry,ref=$REG/compat/cache:buildcache,mode=max" "type=registry,ref=$REG/compat/cache:buildcache"; }
-case_cache_inline() { cache type=inline "type=registry,ref=$REG/compat/inline:v1" -t "$REG/compat/inline:v1" --push; }
+case_cache_inline() {
+  MADE_IMAGES="$MADE_IMAGES $REG/compat/inline:v1"
+  cache type=inline "type=registry,ref=$REG/compat/inline:v1" -t "$REG/compat/inline:v1" --push
+}
 
 # bake: two targets, one built on the other, from the context directory
 # (bake grants filesystem access below the working directory only).
