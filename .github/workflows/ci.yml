@@ -124,10 +124,20 @@ jobs:
           cache-from: type=gha,scope=ctrs-${{ matrix.target }}
       - name: Test in image
         run: |
+          export CTRS_GIT_COMMIT="$(git rev-parse --short HEAD)"
           docker run --rm --init \
+            --platform "${{ matrix.platform }}" \
+            -e CI -e CTRS_GIT_COMMIT \
+            -v "$GITHUB_WORKSPACE:/ctrs" \
+            -w /ctrs \
+            ctrs-builder:${{ matrix.target }} \
+            sh -ec 'cargo test --workspace --exclude ctrs-init --lib --tests --no-fail-fast'
+      - name: Test init in privileged image
+        run: |
+          docker run --rm --init --privileged --tmpfs /tmp:exec \
             --platform "${{ matrix.platform }}" \
             -e CI \
             -v "$GITHUB_WORKSPACE:/ctrs" \
             -w /ctrs \
             ctrs-builder:${{ matrix.target }} \
-            sh -ec 'cargo test --workspace --lib --tests --no-fail-fast'
+            sh -ec 'cargo test -p ctrs-init --tests --no-fail-fast'

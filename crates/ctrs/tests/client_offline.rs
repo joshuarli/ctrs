@@ -231,7 +231,7 @@ fn help_is_offline_and_reaches_the_right_stream() {
 #[test]
 fn version_names_the_source_revision_as_dockers_git_commit() {
     let git = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
-    let revision = if git.status.success() { text(&git.stdout).trim().to_owned() } else { String::new() };
+    let revision = std::env::var("CTRS_GIT_COMMIT").unwrap_or_else(|_| if git.status.success() { text(&git.stdout).trim().to_owned() } else { String::new() });
     for flag in ["--version", "-v"] {
         let out = client(&[flag], &[]);
         assert_exit(&out, 0);
