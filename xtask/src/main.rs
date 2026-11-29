@@ -5,8 +5,9 @@
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
 //!   host     build the `ctrs` binary, sign it with the virtualization entitlement,
 //!            and link `ctrs-client` to it beside it
-//!   linux    `ctrs` and `ctrs-init` for a Linux host, in target/linux/release
-//!            (built in a Linux container: needs a Docker engine, ctrs works)
+//!   linux    `ctrs` and `ctrs-init` for a Linux host, in target/linux/release,
+//!            and the `ctrs-client` link beside `ctrs` (built in a Linux
+//!            container: needs a Docker engine, ctrs works)
 //!   all      guest + host
 //!
 //! `--arch x86_64` (or `intel`) makes guest, kernel, host and linux do the
@@ -416,10 +417,13 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                 ]))?;
         }
     }
+    let release = root.join("target").join(out).join("release");
     for b in ["ctrs", "ctrs-init"] {
-        let p = root.join("target").join(out).join("release").join(b);
+        let p = release.join(b);
         println!("{} ({} KiB)", p.display(), fs::metadata(&p)?.len() / 1024);
     }
+    let link = link_client_entrypoint(&release.join("ctrs"))?;
+    println!("{} -> {}", link.display(), fs::read_link(&link)?.display());
     Ok(())
 }
 

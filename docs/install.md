@@ -64,7 +64,8 @@ that is `ctrs` itself: started by that name, ctrs is the native client.
 Without it, `ctrs client compose …`, `buildx …` and `build` fail and say
 how to make it; nothing else needs it.
 
-`cargo xtask host` makes it as a relative symlink, `ctrs-client -> ctrs`.
+`cargo xtask host` and `cargo xtask linux` make it as a relative symlink,
+`ctrs-client -> ctrs`, beside the binary they build.
 Copy only `ctrs` when you install, and make the link again where it goes:
 `cp` follows the link and would install a second copy, which the client
 refuses because it is not the running executable. A symlink, unlike a
@@ -90,7 +91,8 @@ No systemd requirement. The static binaries are built in a container:
 
 ```sh
 cargo xtask linux            # host arch (arm64 on Apple Silicon): target/linux/release/{ctrs,ctrs-init}
-cargo xtask linux --arch amd64
+                             # and target/linux/release/ctrs-client -> ctrs
+cargo xtask linux --arch amd64   # target/linux-x86_64/release, with the same link
 cargo xtask linux --arch arm64   # cross-compiled on the build platform (Linux hosts)
 ```
 
