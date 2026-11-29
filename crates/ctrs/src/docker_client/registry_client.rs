@@ -850,6 +850,48 @@ fn send_error_text(error: &SendError, url: &Url) -> String {
     }
 }
 
+/// Go's `tls.alert` text for an alert code.
+fn alert_text(code: u8) -> String {
+    let text = match code {
+        0 => "close notify",
+        10 => "unexpected message",
+        20 => "bad record MAC",
+        21 => "decryption failed",
+        22 => "record overflow",
+        30 => "decompression failure",
+        40 => "handshake failure",
+        42 => "bad certificate",
+        43 => "unsupported certificate",
+        44 => "revoked certificate",
+        45 => "expired certificate",
+        46 => "unknown certificate",
+        47 => "illegal parameter",
+        48 => "unknown certificate authority",
+        49 => "access denied",
+        50 => "error decoding message",
+        51 => "error decrypting message",
+        60 => "export restriction",
+        70 => "protocol version not supported",
+        71 => "insufficient security level",
+        80 => "internal error",
+        86 => "inappropriate fallback",
+        90 => "user canceled",
+        100 => "no renegotiation",
+        109 => "missing extension",
+        110 => "unsupported extension",
+        111 => "certificate unobtainable",
+        112 => "unrecognized name",
+        113 => "bad certificate status response",
+        114 => "bad certificate hash value",
+        115 => "unknown PSK identity",
+        116 => "certificate required",
+        120 => "no application protocol",
+        121 => "encrypted client hello required",
+        other => return format!("tls: alert({other})"),
+    };
+    format!("tls: {text}")
+}
+
 /// Go's words for a connection to `address` (`host` as named) that failed.
 fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
     match error {
@@ -862,6 +904,7 @@ fn dial_error_text(error: &SendError, host: &str, address: &str) -> String {
         }
         SendError::NotTls => "http: server gave HTTP response to HTTPS client".to_owned(),
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
+        SendError::RemoteAlert(code) => format!("remote error: {}", alert_text(*code)),
         SendError::Tls(text) => format!("tls: {text}"),
         SendError::Timeout => "context deadline exceeded (Client.Timeout exceeded while awaiting headers)".to_owned(),
         SendError::Other(text) => text.clone(),
@@ -1370,40 +1413,22 @@ fn exchange(transport: &Transport, mut authorizer: Option<&mut Authorizer>, requ
     }
 }
 
-/// An `APIEndpoint`: where a registry is reached.
+/// An `APIEndpoint`: where a registry is reached, and its `TLSConfig`'s
+/// certificates.
 #[derive(Clone, Debug)]
 struct Endpoint {
     scheme: &'static str,
     host: String,
     skip_verify: bool,
+    /// The registry's certificate directory as read for a secure
+    /// registry; empty for Docker Hub and an insecure registry.
+    certs: Rc<TlsSettings>,
 }
 
 impl Endpoint {
     fn base(&self) -> String {
         format!("{}://{}", self.scheme, self.host)
     }
-}
-
-/// `Service.Endpoints` with `--insecure` naming the registry an insecure
-/// one: HTTPS, and plain HTTP after it when the certificate is not
-/// checked. Docker Hub is HTTPS only.
-fn endpoints(domain: &str, insecure: bool) -> Vec<Endpoint> {
-    if domain == "docker.io" || domain == "index.docker.io" {
-        return vec![Endpoint { scheme: "https", host: DOCKER_HUB_V2.to_owned(), skip_verify: false }];
-    }
-    let mut list = vec![Endpoint { scheme: "https", host: domain.to_owned(), skip_verify: insecure }];
-    if insecure {
-        list.push(Endpoint { scheme: "http", host: domain.to_owned(), skip_verify: true });
-    }
-    list
-}
-
-/// `newDefaultRepositoryEndpoint`: the endpoint a push uses, HTTPS, with
-/// the certificate unchecked under `--insecure`.
-fn push_endpoint(domain: &str, insecure: bool) -> Endpoint {
-    let mut endpoint = endpoints(domain, false).remove(0);
-    endpoint.skip_verify = insecure;
-    endpoint
 }
 
 /// A repository on one endpoint, with its authorized transport.
@@ -1562,23 +1587,53 @@ pub struct RegistryClient {
     insecure: bool,
     user_agent: String,
     proxies: Proxies,
-    verified: Option<Rc<HttpClient>>,
-    unverified: Option<Rc<HttpClient>>,
+    certs_dir: std::path::PathBuf,
+    /// One HTTP client per certificate check and registry host.
+    clients: Vec<((bool, String), Rc<HttpClient>)>,
 }
 
 impl RegistryClient {
     pub fn new(insecure: bool, user_agent: String, env: &super::Environment) -> RegistryClient {
-        RegistryClient { insecure, user_agent, proxies: proxies_from_env(env), verified: None, unverified: None }
+        RegistryClient { insecure, user_agent, proxies: proxies_from_env(env), certs_dir: super::certs::certs_dir(env), clients: Vec::new() }
     }
 
-    fn http(&mut self, skip_verify: bool) -> Result<Rc<HttpClient>, String> {
-        let slot = if skip_verify { &mut self.unverified } else { &mut self.verified };
-        if let Some(client) = slot {
+    /// `Service.Endpoints`, with `--insecure` naming the registry an
+    /// insecure one: HTTPS, and plain HTTP after it when the certificate
+    /// is not checked. A secure registry's certificate directory is read
+    /// for both; Docker Hub is HTTPS only, with the platform's roots.
+    fn endpoints(&self, domain: &str, insecure: bool) -> Result<Vec<Endpoint>, String> {
+        if domain == "docker.io" || domain == "index.docker.io" {
+            return Ok(vec![Endpoint { scheme: "https", host: DOCKER_HUB_V2.to_owned(), skip_verify: false, certs: Rc::default() }]);
+        }
+        let mut certs = TlsSettings::default();
+        if !insecure {
+            super::certs::load(&self.certs_dir.join(domain), &mut certs)?;
+        }
+        let certs = Rc::new(certs);
+        let mut list = vec![Endpoint { scheme: "https", host: domain.to_owned(), skip_verify: insecure, certs: certs.clone() }];
+        if insecure {
+            list.push(Endpoint { scheme: "http", host: domain.to_owned(), skip_verify: true, certs });
+        }
+        Ok(list)
+    }
+
+    /// `newDefaultRepositoryEndpoint`: the endpoint a push uses, HTTPS
+    /// with the registry's certificates, unchecked under `--insecure`.
+    fn push_endpoint(&self, domain: &str) -> Result<Endpoint, String> {
+        let mut endpoint = self.endpoints(domain, false)?.remove(0);
+        endpoint.skip_verify = self.insecure;
+        Ok(endpoint)
+    }
+
+    fn http(&mut self, endpoint: &Endpoint) -> Result<Rc<HttpClient>, String> {
+        let key = (endpoint.skip_verify, endpoint.host.clone());
+        if let Some((_, client)) = self.clients.iter().find(|(k, _)| *k == key) {
             return Ok(client.clone());
         }
-        let verification = if skip_verify { TlsVerification::Skip } else { TlsVerification::System };
-        let client = Rc::new(HttpClient::new(&TlsSettings::new(verification), CONNECT_TIMEOUT, self.proxies.clone()).map_err(|e| format!("ctrs client: the HTTPS client could not be made: {e}"))?);
-        *slot = Some(client.clone());
+        let mut tls = (*endpoint.certs).clone();
+        tls.verification = if endpoint.skip_verify { TlsVerification::Skip } else { TlsVerification::System };
+        let client = Rc::new(HttpClient::new(&tls, CONNECT_TIMEOUT, self.proxies.clone()).map_err(|e| format!("ctrs client: the HTTPS client could not be made: {e}"))?);
+        self.clients.push((key, client.clone()));
         Ok(client)
     }
 
@@ -1586,7 +1641,7 @@ impl RegistryClient {
     /// registry's challenges, and the authorizer they choose.
     fn transport(&mut self, cli: &mut Cli, endpoint: &Endpoint, domain: &str, repo: &str, actions: &[&str]) -> Result<Repository, String> {
         let auth = auth::get(cli, domain).unwrap_or_default();
-        let transport = Transport { http: self.http(endpoint.skip_verify)?, user_agent: self.user_agent.clone() };
+        let transport = Transport { http: self.http(endpoint)?, user_agent: self.user_agent.clone() };
         let base = Url::parse(&endpoint.base()).expect("an endpoint is an absolute URL");
         let ping = Url { path: "/v2/".to_owned(), ..base.clone() };
         let pinged = exchange(&transport, None, Outgoing { method: "GET", url: ping, headers: Vec::new(), body: Vec::new() }, Some(CLIENT_TIMEOUT));
@@ -1626,7 +1681,7 @@ impl RegistryClient {
     pub fn login(&mut self, auth: &AuthConfig) -> Result<String, String> {
         let host = if auth.server_address.is_empty() { "index.docker.io".to_owned() } else { server_host(&auth.server_address) };
         let mut last = String::new();
-        for endpoint in endpoints(&host, false) {
+        for endpoint in self.endpoints(&host, false)? {
             match self.login_v2(auth, &endpoint) {
                 Ok(token) => return Ok(token),
                 Err(refused) if refused.unauthorized => return Err(refused.text),
@@ -1644,7 +1699,7 @@ impl RegistryClient {
     /// the credentials they ask for.
     fn login_v2(&mut self, auth: &AuthConfig, endpoint: &Endpoint) -> Result<String, LoginRefused> {
         let refused = |text: String| LoginRefused { text, unauthorized: false };
-        let transport = Transport { http: self.http(endpoint.skip_verify).map_err(refused)?, user_agent: self.user_agent.clone() };
+        let transport = Transport { http: self.http(endpoint).map_err(refused)?, user_agent: self.user_agent.clone() };
         let base = Url::parse(&endpoint.base()).expect("an endpoint is an absolute URL");
         let v2 = Url { path: "/v2/".to_owned(), ..base };
         let get = || Outgoing { method: "GET", url: v2.clone(), headers: Vec::new(), body: Vec::new() };
@@ -1673,7 +1728,7 @@ impl RegistryClient {
     /// `iterateEndpoints`.
     fn each_endpoint<T>(&mut self, cli: &mut Cli, named: &Named, mut fetch: impl FnMut(&mut Repository) -> Result<Option<T>, RegistryError>) -> Result<T, RegistryError> {
         let mut confirmed_tls: Vec<String> = Vec::new();
-        for mut endpoint in endpoints(&named.domain, self.insecure) {
+        for mut endpoint in self.endpoints(&named.domain, self.insecure).map_err(RegistryError::Other)? {
             if endpoint.scheme != "https" && confirmed_tls.contains(&endpoint.host) {
                 continue;
             }
@@ -1744,7 +1799,7 @@ impl RegistryClient {
     /// `MountBlob`: the blob `digest` of repository `from` into `target`'s
     /// repository.
     pub fn mount_blob(&mut self, cli: &mut Cli, from: &str, digest: &str, target: &Named) -> Result<Mounted, String> {
-        let mut endpoint = push_endpoint(&target.domain, self.insecure);
+        let mut endpoint = self.push_endpoint(&target.domain)?;
         let mut repo = match self.repository(cli, &mut endpoint, &target.domain, &target.path, &["pull", "push"]) {
             Ok(repo) => repo,
             Err(Unreachable::PlainHttp(e) | Unreachable::Failed(e)) => return Err(e),
@@ -1756,7 +1811,7 @@ impl RegistryClient {
     /// The payload's error is reported after the registry is reached, as
     /// in Docker.
     pub fn put_manifest(&mut self, cli: &mut Cli, target: &Named, payload: Result<(&str, &[u8]), String>) -> Result<String, String> {
-        let mut endpoint = push_endpoint(&target.domain, self.insecure);
+        let mut endpoint = self.push_endpoint(&target.domain)?;
         let mut repo = match self.repository(cli, &mut endpoint, &target.domain, &target.path, &["pull", "push"]) {
             Ok(repo) => repo,
             Err(Unreachable::PlainHttp(e) | Unreachable::Failed(e)) => return Err(e),

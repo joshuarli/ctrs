@@ -32,7 +32,7 @@ pub enum TlsVerification {
 
 /// What a client trusts and presents in a handshake, as Go's `tls.Config`
 /// holds it once a registry's certificate directory has been read.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TlsSettings {
     pub verification: TlsVerification,
     roots: Vec<CertificateDer<'static>>,
@@ -40,10 +40,6 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
-    pub fn new(verification: TlsVerification) -> TlsSettings {
-        TlsSettings { verification, roots: Vec::new(), identities: Vec::new() }
-    }
-
     /// `x509.CertPool.AppendCertsFromPEM` on the platform's pool: trusts
     /// every `CERTIFICATE` block of `pem` that parses, skipping the rest.
     pub fn append_roots_pem(&mut self, pem: &[u8]) {
@@ -625,6 +621,8 @@ pub enum SendError {
     NotTls,
     /// The certificate chain leads to no trusted root.
     UnknownAuthority,
+    /// The server ended the TLS session with this alert.
+    RemoteAlert(u8),
     /// Another TLS failure, in rustls's words.
     Tls(String),
     /// Writing the request or reading the response head took longer than
@@ -838,6 +836,7 @@ impl std::fmt::Display for SendError {
             SendError::Connect(e) => write!(f, "connection failed: {e}"),
             SendError::NotTls => f.write_str("the server answered TLS with something else"),
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
+            SendError::RemoteAlert(code) => write!(f, "the server sent TLS alert {code}"),
             SendError::Tls(text) => write!(f, "TLS failed: {text}"),
             SendError::Timeout => f.write_str("the request timed out"),
             SendError::ProxyConnect { host, port, cause } => write!(f, "the proxy {host}:{port} could not be reached: {cause}"),
@@ -1310,16 +1309,16 @@ impl Read for ProxiedBody {
 
 fn classify(error: h12tiny_client_sync::Error) -> SendError {
     use h12tiny_client_sync::ErrorKind;
+    if let Some(tls) = tls_error(&error) {
+        return classify_tls(tls);
+    }
     match error.kind() {
         ErrorKind::Timeout => SendError::Timeout,
         ErrorKind::Connect => match source_io(&error) {
             Some(io) => SendError::Connect(io::Error::new(io.kind(), io.to_string())),
             None => SendError::Other(error.to_string()),
         },
-        ErrorKind::Tls => match tls_error(&error) {
-            Some(tls) => classify_tls(tls),
-            None => SendError::Tls(error.to_string()),
-        },
+        ErrorKind::Tls => SendError::Tls(error.to_string()),
         _ => SendError::Other(error.to_string()),
     }
 }
@@ -1330,6 +1329,7 @@ fn classify_tls(error: &rustls::Error) -> SendError {
         // content type, which is how a plain HTTP answer arrives.
         rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => SendError::NotTls,
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => SendError::UnknownAuthority,
+        rustls::Error::AlertReceived(alert) => SendError::RemoteAlert(u8::from(*alert)),
         // rustls-platform-verifier reports Security.framework's
         // errSecNotTrusted (-67843) only as text ending in its code.
         rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) if other.to_string().ends_with(": -67843") => SendError::UnknownAuthority,
@@ -1437,6 +1437,39 @@ mod tests {
         assert_eq!(body(true), "to the end");
         assert_eq!(body(false), "short");
         server.join().unwrap();
+    }
+
+    const LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIBYTCCAQigAwIBAgIUH+jxldfkmaVTwTSQp6ubSzMEuk0wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLYzEyIHVuaXQgQ0EwHhcNMjYxMTI5MTgwNTM2WhcNMjYxMjAx
+MTgwNTM2WjAYMRYwFAYDVQQDDA1jMTIgdW5pdCBsZWFmMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEUhqWRINSgMu8I68n+Wec4h8vkK5EA7AwWwiFLBdLzNGaAYJL
+UTi9bL7shcA7byvHu1e4JEs+J7QOS1HFOAXLtqMyMDAwCQYDVR0TBAIwADAOBgNV
+HQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDRwAw
+RAIgcdde0Z1SWyOHlm9pqGHBNbu8zPYH0pZfx1gOB1EJVX0CIAdkwC0lYqq7Bez5
+d2Q7k4mXeS/igcav8W4ZE0ADLr6I
+-----END CERTIFICATE-----
+";
+    const LEAF_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgnR+xVId5stxyIlSd
+AWyk9ptKKK46REmG3wm8goXuyZGhRANCAARSGpZEg1KAy7wjryf5Z5ziHy+QrkQD
+sDBbCIUsF0vM0ZoBgktROL1svuyFwDtvK8e7V7gkSz4ntA5LUcU4Bcu2
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn client_certificates_are_chosen_as_go_chooses_them() {
+        let identity = ClientIdentity::from_pem(LEAF.as_bytes(), LEAF_KEY.as_bytes()).unwrap();
+        let issuer = issuer_name(identity.0.cert[0].as_ref()).unwrap().to_vec();
+        assert!(issuer.windows(11).any(|w| w == b"c12 unit CA"), "the issuer Name is the CA's");
+        let identities = Identities(vec![identity.0.clone()]);
+        let schemes = [SignatureScheme::ECDSA_NISTP256_SHA256];
+        assert!(identities.resolve(&[], &schemes).is_some(), "with no hints the first usable identity goes");
+        assert!(identities.resolve(&[issuer.as_slice()], &schemes).is_some());
+        assert!(identities.resolve(&[b"0\x00".as_slice()], &schemes).is_none(), "no identity an accepted authority issued");
+        assert!(identities.resolve(&[], &[SignatureScheme::ED25519]).is_none(), "no identity signs with an accepted scheme");
+        assert_eq!(ClientIdentity::from_pem(LEAF_KEY.as_bytes(), LEAF_KEY.as_bytes()).unwrap_err(), KeyPairError::KeyInCertificateInput);
+        assert_eq!(ClientIdentity::from_pem(LEAF.as_bytes(), LEAF.as_bytes()).unwrap_err(), KeyPairError::CertificateInKeyInput);
     }
 
     #[test]
