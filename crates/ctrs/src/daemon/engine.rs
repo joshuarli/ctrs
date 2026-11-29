@@ -306,6 +306,19 @@ pub struct Declared {
     pub stop_signal: String,
 }
 
+impl Declared {
+    /// `HostConfig.PortBindings` for bindings ctrs was given itself, as the
+    /// Docker CLI would have sent them: an unset host port is empty.
+    fn port_bindings_of(ports: &[super::ports::Binding]) -> BTreeMap<String, Vec<HostPort>> {
+        let mut out: BTreeMap<String, Vec<HostPort>> = BTreeMap::new();
+        for b in ports {
+            let host_port = if b.host_port == 0 { String::new() } else { b.host_port.to_string() };
+            out.entry(format!("{}/{}", b.container_port, b.proto)).or_default().push(HostPort { host_ip: b.host_ip.clone(), host_port });
+        }
+        out
+    }
+}
+
 /// One binding in `HostConfig.PortBindings`, its fields as given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPort {
@@ -2889,7 +2902,7 @@ impl Engine {
     /// If the new ones cannot be bound, the old ones are put back.
     pub fn set_ports(&self, key: &str, ports: Vec<super::ports::Binding>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let (old_ports, old_fw, running, target) = {
+        let (old_ports, old_declared, old_fw, running, target) = {
             let mut st = self.lock();
             let c = st.containers.get_mut(&id).expect("resolved");
             if c.spec.network_mode == "none" && !ports.is_empty() {
@@ -2900,7 +2913,8 @@ impl Engine {
             }
             let target = if c.spec.network_mode == "host" { Some([127, 0, 0, 1]) } else { c.ip };
             let old = std::mem::replace(&mut c.spec.ports, ports.clone());
-            (old, c.forwards.take(), c.status == Status::Running, target)
+            let old_declared = std::mem::replace(&mut c.spec.declared.port_bindings, Declared::port_bindings_of(&ports));
+            (old, old_declared, c.forwards.take(), c.status == Status::Running, target)
         };
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
@@ -2918,6 +2932,7 @@ impl Engine {
                     let back = super::ports::start(vm, &id, &old_ports, target).ok();
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.spec.ports = old_ports;
+                        c.spec.declared.port_bindings = old_declared;
                         c.forwards = back;
                     }
                     return Err(Error::Conflict(e.to_string()));
@@ -3815,6 +3830,15 @@ impl Engine {
 
 #[cfg(test)]
 mod net_opts_tests {
+    #[test]
+    fn ports_ctrs_is_given_inspect_as_the_cli_would_send_them() {
+        let bind = |container_port, proto: &str, host_ip: &str, host_port| super::super::ports::Binding { container_port, proto: proto.into(), host_ip: host_ip.into(), host_port };
+        let host = |host_ip: &str, host_port: &str| super::HostPort { host_ip: host_ip.into(), host_port: host_port.into() };
+        let shown = super::Declared::port_bindings_of(&[bind(80, "tcp", "", 0), bind(53, "udp", "", 53), bind(80, "tcp", "127.0.0.1", 8080)]);
+        let want = [("53/udp".to_owned(), vec![host("", "53")]), ("80/tcp".to_owned(), vec![host("", ""), host("127.0.0.1", "8080")])];
+        assert_eq!(shown, super::BTreeMap::from(want));
+    }
+
     #[test]
     fn dns_mac_and_joined_namespace_reach_the_guest() {
         let spec: super::Spec = serde_json::from_value(serde_json::json!({
