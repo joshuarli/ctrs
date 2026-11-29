@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 82
+Next: 99
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -26,6 +26,24 @@ Next: 82
 - **Problem:** After docker tag, inspect of either name shows only its own RepoTags; Docker shows every name of the image (C1 E3).
 - **Recommendation:** Aggregate names per image identity in list and inspect.
 - **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-82 · P2 · stop -s SIG is not honored
+
+- **Area:** ctrs · runtime
+- **Where:** crates/ctrs/src/daemon/ops.rs stop
+- **Problem:** docker stop -s SIGUSR1 on ctrs exits 137 where Docker sends the signal (reference exit 42 with a handler) (C3).
+- **Recommendation:** Send the requested stop signal before the timeout kill, with a compat-semantics case.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-86 · P2 · logs of a large output return a fraction of what the container wrote
+
+- **Area:** ctrs · logging
+- **Where:** crates/ctrs/src/daemon/logfile.rs
+- **Problem:** A container writing 268 MB had only 21 MB returned by docker logs; Docker returned all of it (C3 bounded-memory case). May be rotation defaults or a drop.
+- **Recommendation:** Root-cause against json-file defaults (no rotation by default in Docker) and fix.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -198,6 +216,105 @@ Next: 82
 - **Recommendation:** Owner: start dockerd on threadripper (or grant a rootless Docker there), then rerun the resources and update sections against it.
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-83 · P3 · Exec permission errors are worded so the CLI exits 125 instead of 126
+
+- **Area:** ctrs · runtime
+- **Where:** ctrs-init exec failure reporting
+- **Problem:** ctrs reports EACCES as Permission denied (os error 13); the Docker CLI maps Docker's permission denied wording to 126 (C3).
+- **Recommendation:** Report exec failures in runc wording.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-84 · P3 · Container inspect returns null PortBindings, ExposedPorts, Volumes and Tmpfs
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs container inspect
+- **Problem:** Docker returns {} or the set values; ctrs returns null (C3, with CTRS-59).
+- **Recommendation:** Return the stored values with Docker zero values.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-85 · P3 · cp archives drop hard links and extraction does not set directory times
+
+- **Area:** ctrs · archive
+- **Where:** ctrs-init archive and extract
+- **Problem:** docker cp from ctrs loses hard links and leaves extracted directory mtimes at now; Docker keeps both (C3).
+- **Recommendation:** Emit hard links in tar and set directory times after extraction.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-87 · P3 · events lack attach and order die before start
+
+- **Area:** ctrs · events
+- **Where:** crates/ctrs/src/daemon/events
+- **Problem:** Docker emits attach events and orders start before die; ctrs does not (C3); network events are absent entirely (C4 E28).
+- **Recommendation:** Emit Docker event set and order, including network events.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-88 · P3 · TTY container stty fails intermittently with stty: standard input
+
+- **Area:** ctrs · tty
+- **Where:** ctrs-init pty setup
+- **Problem:** About 1 in 10 runs of a TTY container, stty reports standard input not a tty, with both clients on ctrs (C3).
+- **Recommendation:** Root-cause the pty setup race.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-90 · P3 · Network engine gaps from C4: enable_icc refused, connect --driver-opt dropped, null DriverOpts/Aliases, rm in-use lists no endpoints
+
+- **Area:** ctrs · networks
+- **Where:** crates/ctrs/src/daemon/api.rs networks
+- **Problem:** C4 E11, E13, E14 differ from Docker 29.
+- **Recommendation:** Match each against the reference with compat cases.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-91 · P3 · Volume engine gaps from C4: Labels/Options {}, cluster options accepted silently, rm -f of missing volume fails
+
+- **Area:** ctrs · volumes
+- **Where:** crates/ctrs/src/daemon/volumes.rs
+- **Problem:** C4 E15, E16, E17 differ from Docker 29; E16 is a silent accept.
+- **Recommendation:** Refuse cluster-volume options on a non-swarm engine; match the rest.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-92 · P3 · Image transfer engine gaps from C4: pull errors in stream, push notes, history sizes, save layout, import Env, export modes
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs/src/daemon/api.rs images; ctrs-image archive
+- **Problem:** C4 E19 to E25 differ from Docker 29 (export misses .dockerenv, dev/*, resolv.conf and carries file-type bits in modes).
+- **Recommendation:** Match each, export first.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-93 · P3 · build-cache prune refuses the label filter, breaking system prune --filter label=
+
+- **Area:** ctrs · build
+- **Where:** crates/ctrs/src/daemon/api.rs build prune
+- **Problem:** C4 E27.
+- **Recommendation:** Accept label filters on build cache prune.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-95 · P3 · ctrs client run/create pulls ignore credential helpers
+
+- **Area:** ctrs client · auth
+- **Where:** crates/ctrs/src/docker_client/commands/run.rs
+- **Problem:** Pulls made by run and create send only inline auths; C4 has the helper path for pull and push.
+- **Recommendation:** Use C4 credential resolution in run/create pulls.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-96 · P3 · ctrs client refused or missing: manifest, context create/export/import/rm/update, Hub web login, container prune, search
+
+- **Area:** ctrs client
+- **Where:** crates/ctrs/src/docker_client/
+- **Problem:** manifest needs a client registry transport over HTTPS (no TLS dependency yet); the others are unimplemented.
+- **Recommendation:** Decide the client TLS dependency (architect), then implement manifest; implement the rest against the oracle.
+- **Fix with:** architect
+- **Effort:** L
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
@@ -376,6 +493,42 @@ Next: 82
 - **Where:** crates/ctrs/src/daemon/mirror.rs read path
 - **Problem:** A FROM of a local image that another build replaces at that moment can lose its blobs mid-build, since the mirror read path takes no lease (D10).
 - **Recommendation:** Hold a lease for the image root while serving its manifests and blobs.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-89 · P4 · Engine error wording uses IDs where Docker uses the given name
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs errors
+- **Problem:** Name conflict, kill, rm, cp, rename and in-use volume errors name IDs or differ in text from Docker (C3; C4 E18, E29, E32, E12, E23, E33).
+- **Recommendation:** Match Docker error text per endpoint.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-94 · P4 · Ping lacks Swarm header; top ignores ps options; diff shows resolv.conf; daemon logs malformed HTTP request after pulls
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs
+- **Problem:** C4 E10, E31, E30 (with CTRS-36), and an os error 22 log after every pull.
+- **Recommendation:** Fix each; root-cause the post-pull log.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-97 · P4 · ctrs client small gaps from C3/C4: run refused flags, compressed cp archives, stats show-all cell, terminal colors, pruneFilters cells
+
+- **Area:** ctrs client
+- **Where:** crates/ctrs/src/docker_client/
+- **Problem:** --gpus, --use-api-socket, device throttle flags and CDI names are refused; compressed cp archives are not decompressed; some paths have no cell.
+- **Recommendation:** Implement and add cells.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-98 · P4 · Client harness: C1 info case flaky on Go map order of Runtimes
+
+- **Area:** tests · client
+- **Where:** tests/client/cases.txt info
+- **Problem:** Docker prints Runtimes in Go map order, so the oracle output varies.
+- **Recommendation:** Declare Runtimes ordering unstable in the case normalization.
 - **Fix with:** root-cause
 - **Effort:** S
 
