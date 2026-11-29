@@ -141,6 +141,12 @@ cleanup() {
 
 cleanup
 
+# Host ports this run publishes, free when it starts, so suites run side by
+# side on one host do not meet on them.
+read -r PORT_PUB PORT_V6ONLY PORT_LO PORT_SHARED_ANY PORT_SHARED_LO PORT_UDP PORT_LO_UDP PORT_NETNS PORT_COMPOSE PORT_DNS PORT_REG PORT_REG_TAGS \
+  <<< "$(python3 "$(dirname "${BASH_SOURCE[0]}")/lib/free_ports.py" 12)"
+[[ -n ${PORT_REG_TAGS:-} ]] || { echo "e2e: no free host ports" >&2; exit 1; }
+
 section "engine"
 if $CTRS_ENGINE; then
   t version-server "Ctrs" $D version --format '{{.Server.Platform.Name}}'
@@ -413,7 +419,7 @@ t netns-hostname "$FIXED_HOST" $D run --rm --network container:fixed alpine host
 t netns-hosts "10.231.0.10" $D run --rm --network container:fixed alpine cat /etc/hosts
 t netns-mode "container:$FIXED_ID" bash -c "$D create --name side --network container:fixed alpine sleep 60 >/dev/null; $D inspect -f '{{.HostConfig.NetworkMode}}' side"
 t netns-settings "map[]" $D inspect -f '{{.NetworkSettings.Networks}}' side
-t netns-ports "conflicting options: port publishing and the container type network mode" $D run --rm -p 18190:80 --network container:fixed alpine true
+t netns-ports "conflicting options: port publishing and the container type network mode" $D run --rm -p "$PORT_NETNS:80" --network container:fixed alpine true
 t netns-hostname-refused "conflicting options: hostname and the network mode" $D run --rm -h x --network container:fixed alpine true
 t netns-missing "No such container" $D run --rm --network container:nope alpine true
 $D stop fixed >/dev/null
@@ -490,53 +496,53 @@ t ipv6-rm "v6sub" $D network rm v6sub
 $D network rm v6net >/dev/null
 
 section "published ports"
-$D run -d --name pub -p 18180:80 nginx:alpine >/dev/null; ready http://localhost:18180
-t port-curl "Welcome to nginx" curl -s -m 5 http://localhost:18180
-t port-ps "0.0.0.0:18180->80/tcp" $D ps --filter name=pub --format '{{.Ports}}'
-t port-cmd "18180" $D port pub
-t port-many "50" bash -c "for i in \$(seq 50); do curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://localhost:18180; done | grep -c 200"
-t port-parallel "20" bash -c "for i in \$(seq 20); do curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://localhost:18180 & done; wait"
-t port-big "10485760" bash -c "$D exec pub sh -c 'head -c 10485760 /dev/urandom > /usr/share/nginx/html/big.bin' && curl -s -m 30 -o /dev/null -w '%{size_download}' http://localhost:18180/big.bin"
-t port-clash "port is already allocated" $D run -d --name pub2 -p 18180:80 nginx:alpine
+$D run -d --name pub -p "$PORT_PUB:80" nginx:alpine >/dev/null; ready "http://localhost:$PORT_PUB"
+t port-curl "Welcome to nginx" curl -s -m 5 "http://localhost:$PORT_PUB"
+t port-ps "0.0.0.0:$PORT_PUB->80/tcp" $D ps --filter name=pub --format '{{.Ports}}'
+t port-cmd "$PORT_PUB" $D port pub
+t port-many "50" bash -c "for i in \$(seq 50); do curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB; done | grep -c 200"
+t port-parallel "20" bash -c "for i in \$(seq 20); do curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB & done; wait"
+t port-big "10485760" bash -c "$D exec pub sh -c 'head -c 10485760 /dev/urandom > /usr/share/nginx/html/big.bin' && curl -s -m 30 -o /dev/null -w '%{size_download}' http://localhost:$PORT_PUB/big.bin"
+t port-clash "port is already allocated" $D run -d --name pub2 -p "$PORT_PUB:80" nginx:alpine
 t port-publish-all "80/tcp ->" bash -c "$D run -d --name puball -P nginx:alpine >/dev/null; $D port puball"
-t port-ipv6-listed "[::]:18180" $D port pub 80
-t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 'http://[::1]:18180'
-t port-ipv6-only "[::1]:18183" bash -c "$D run -d --name pub6 -p '[::1]:18183:80' nginx:alpine >/dev/null; $D port pub6"
-t port-ipv6-only-curl "Welcome to nginx" bash -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:18183' && break; sleep 0.2; done"
-code port-ipv6-only-not-v4 7 curl -s -m 2 http://127.0.0.1:18183
+t port-ipv6-listed "[::]:$PORT_PUB" $D port pub 80
+t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 "http://[::1]:$PORT_PUB"
+t port-ipv6-only "[::1]:$PORT_V6ONLY" bash -c "$D run -d --name pub6 -p '[::1]:$PORT_V6ONLY:80' nginx:alpine >/dev/null; $D port pub6"
+t port-ipv6-only-curl "Welcome to nginx" bash -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:$PORT_V6ONLY' && break; sleep 0.2; done"
+code port-ipv6-only-not-v4 7 curl -s -m 2 "http://127.0.0.1:$PORT_V6ONLY"
 # From containers a port published on every address answers on the gateway
 # of any network, and the container serving it sees that gateway as the
 # peer, as with Docker's proxy. One published on loopback does not.
-t port-gateway "Welcome to nginx" $D run --rm alpine wget -qO- -T 5 "http://$BRIDGE_GW:18180"
+t port-gateway "Welcome to nginx" $D run --rm alpine wget -qO- -T 5 "http://$BRIDGE_GW:$PORT_PUB"
 $D network create pubnet >/dev/null
-t port-gateway-other-network "Welcome to nginx" $D run --rm --network pubnet alpine sh -c 'wget -qO- -T 5 "http://$(ip route | awk "/default/ {print \$3}"):18180"'
+t port-gateway-other-network "Welcome to nginx" $D run --rm --network pubnet alpine sh -c 'wget -qO- -T 5 "http://$(ip route | awk "/default/ {print \$3}"):'"$PORT_PUB"'"'
 t port-gateway-peer "$BRIDGE_GW - " bash -c "$D logs pub 2>/dev/null | grep 'GET / ' | tail -1"
-t port-gateway-self "Welcome to nginx" $D exec pub wget -qO- -T 5 "http://$BRIDGE_GW:18180"
+t port-gateway-self "Welcome to nginx" $D exec pub wget -qO- -T 5 "http://$BRIDGE_GW:$PORT_PUB"
 # The same for UDP: the server answers each datagram with the peer it saw.
 UDP_PONG_MOUNT="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)/udp_pong.py:/udp_pong.py:ro"
 udp_up() { for _ in $(seq 50); do $D exec "$1" python3 /udp_pong.py ask 127.0.0.1 5300 >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
-$D run -d --name pubudp -p 18187:5300/udp -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up pubudp
-t port-gateway-udp "pong $BRIDGE_GW" $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" 18187
-t port-gateway-udp-other-network "pong $BRIDGE_GW" $D run --rm --network pubnet -v "$UDP_PONG_MOUNT" python:3.13-alpine sh -c 'python3 /udp_pong.py ask "$(ip route | awk "/default/ {print \$3}")" 18187'
-t port-gateway-udp-self "pong $BRIDGE_GW" $D exec pubudp python3 /udp_pong.py ask "$BRIDGE_GW" 18187
-$D run -d --name publoudp -p 127.0.0.1:18188:5300/udp -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up publoudp
-code port-gateway-udp-not-loopback-binding 1 $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" 18188
-$D run -d --name publo -p 127.0.0.1:18184:80 nginx:alpine >/dev/null; nginx_up publo
-code port-gateway-not-loopback-binding 1 $D run --rm alpine wget -qO- -T 3 "http://$BRIDGE_GW:18184"
+$D run -d --name pubudp -p "$PORT_UDP:5300/udp" -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up pubudp
+t port-gateway-udp "pong $BRIDGE_GW" $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" "$PORT_UDP"
+t port-gateway-udp-other-network "pong $BRIDGE_GW" $D run --rm --network pubnet -v "$UDP_PONG_MOUNT" python:3.13-alpine sh -c 'python3 /udp_pong.py ask "$(ip route | awk "/default/ {print \$3}")" '"$PORT_UDP"
+t port-gateway-udp-self "pong $BRIDGE_GW" $D exec pubudp python3 /udp_pong.py ask "$BRIDGE_GW" "$PORT_UDP"
+$D run -d --name publoudp -p "127.0.0.1:$PORT_LO_UDP:5300/udp" -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up publoudp
+code port-gateway-udp-not-loopback-binding 1 $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" "$PORT_LO_UDP"
+$D run -d --name publo -p "127.0.0.1:$PORT_LO:80" nginx:alpine >/dev/null; nginx_up publo
+code port-gateway-not-loopback-binding 1 $D run --rm alpine wget -qO- -T 3 "http://$BRIDGE_GW:$PORT_LO"
 # Another program's listener on the other form of the address: macOS binds
 # a wildcard and an address side by side, and connections would split.
 SHARED_BY="port is already allocated"
 if $MAC_VM; then SHARED_BY="port is already allocated (in use by "; fi
 stand_in() { python3 "$(dirname "${BASH_SOURCE[0]}")/lib/stand_in_listener.py" "$@" & STAND_IN=$!; sleep 0.5; }
-stand_in 0.0.0.0 18185
-t port-shared-with-wildcard "$SHARED_BY" $D run -d --name pubshared -p 127.0.0.1:18185:80 nginx:alpine
+stand_in 0.0.0.0 "$PORT_SHARED_ANY"
+t port-shared-with-wildcard "$SHARED_BY" $D run -d --name pubshared -p "127.0.0.1:$PORT_SHARED_ANY:80" nginx:alpine
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
-stand_in 127.0.0.1 18186
-t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p 18186:80 nginx:alpine
+stand_in 127.0.0.1 "$PORT_SHARED_LO"
+t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p "$PORT_SHARED_LO:80" nginx:alpine
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 $D rm -f pub pub2 puball pub6 publo pubudp publoudp pubshared pubshared2 >/dev/null
 $D network rm pubnet >/dev/null
-code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
+code port-closed-after-stop 7 curl -s -m 2 "http://localhost:$PORT_PUB"
 
 section "host.docker.internal"
 HTTP_ADDR=$BRIDGE_GW
@@ -765,11 +771,11 @@ section "compose"
 # A container outside the project must not confuse Compose.
 $D run -d --name bystander nginx:alpine >/dev/null
 CP=$(scratch_dir)
-cat > "$CP/compose.yaml" <<'YAML'
+cat > "$CP/compose.yaml" <<YAML
 services:
   web:
     image: nginx:alpine
-    ports: ["18380:80"]
+    ports: ["${PORT_COMPOSE}:80"]
     volumes: ["./html:/usr/share/nginx/html:ro"]
     depends_on: [cache]
   cache:
@@ -780,8 +786,8 @@ volumes:
 YAML
 mkdir -p "$CP/html" && echo "compose on ctrs" > "$CP/html/index.html"
 t compose-up "Started" bash -c "cd $CP && $D compose -p ctrstest up -d 2>&1"
-ready http://localhost:18380
-t compose-port "compose on ctrs" curl -s -m 5 http://localhost:18380
+ready "http://localhost:$PORT_COMPOSE"
+t compose-port "compose on ctrs" curl -s -m 5 "http://localhost:$PORT_COMPOSE"
 t compose-dns "PONG" bash -c "cd $CP && $D compose -p ctrstest exec -T web sh -c 'apk add -q redis >/dev/null 2>&1; redis-cli -h cache ping || { cat /etc/resolv.conf; nslookup cache; ip addr show eth0; }'"
 t compose-ps "running" bash -c "cd $CP && $D compose -p ctrstest ps --format '{{.State}}'"
 t compose-down "Removed" bash -c "cd $CP && $D compose -p ctrstest down -v 2>&1"
@@ -998,8 +1004,8 @@ else:
 HELPER
 chmod +x "$REG/cfg/docker-credential-ctrsfile"
 $D run --rm httpd:2.4-alpine htpasswd -Bbn ctrsuser ctrspass > "$REG/htpasswd" 2>/dev/null
-$D run -d --name reg -p 5055:5000 -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=ctrs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
-ready http://localhost:5055/v2/
+$D run -d --name reg -p "$PORT_REG:5000" -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=ctrs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
+ready "http://localhost:$PORT_REG/v2/"
 # The registry's client: the scratch config and its credential helper, one
 # word wherever a check names it, so no PATH entry is split on its spaces.
 mkdir -p "$REG/bin"
@@ -1012,39 +1018,39 @@ export REG_CFG="$REG/cfg"
 REG_SAVED_PATH=$PATH
 export PATH="$REG/bin:$PATH"
 R=reg-docker
-t login-wrong "401 Unauthorized" bash -c "echo nope | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
-t login "Login Succeeded" bash -c "echo ctrspass | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
-t push "digest: sha256:" bash -c "$R tag alpine localhost:5055/team/alp:1 && $R push localhost:5055/team/alp:1 2>&1"
-t push-again "already exists" bash -c "$R push localhost:5055/team/alp:1 2>&1"
+t login-wrong "401 Unauthorized" bash -c "echo nope | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
+t login "Login Succeeded" bash -c "echo ctrspass | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
+t push "digest: sha256:" bash -c "$R tag alpine localhost:$PORT_REG/team/alp:1 && $R push localhost:$PORT_REG/team/alp:1 2>&1"
+t push-again "already exists" bash -c "$R push localhost:$PORT_REG/team/alp:1 2>&1"
 # Deploy tools pin to the RepoDigest after a push: it must be the manifest the
 # registry has, not the image ID or the index alpine was pulled from.
-PUSH_OUTPUT=$($R push localhost:5055/team/alp:1 2>&1)
+PUSH_OUTPUT=$($R push "localhost:$PORT_REG/team/alp:1" 2>&1)
 PUSH_DIGEST=$(printf '%s\n' "$PUSH_OUTPUT" | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p')
 if $CTRS_ENGINE; then
-  t push-repo-digest "localhost:5055/team/alp@${PUSH_DIGEST:-missing}" $R image inspect localhost:5055/team/alp:1 --format '{{range .RepoDigests}}{{println .}}{{end}}'
+  t push-repo-digest "localhost:$PORT_REG/team/alp@${PUSH_DIGEST:-missing}" $R image inspect "localhost:$PORT_REG/team/alp:1" --format '{{range .RepoDigests}}{{println .}}{{end}}'
 else
-  code push-repo-digest 0 $R pull "localhost:5055/team/alp@$PUSH_DIGEST"
+  code push-repo-digest 0 $R pull "localhost:$PORT_REG/team/alp@$PUSH_DIGEST"
 fi
-t pull-auth "3." bash -c "$R rmi localhost:5055/team/alp:1 >/dev/null && $R pull -q localhost:5055/team/alp:1 >/dev/null && $R run --rm localhost:5055/team/alp:1 cat /etc/alpine-release"
-t pull-no-auth "pull access denied" bash -c "$R logout localhost:5055 >/dev/null; $R rmi localhost:5055/team/alp:1 >/dev/null; $R pull localhost:5055/team/alp:1 2>&1"
-t push-no-auth "no basic auth credentials" bash -c "$R tag alpine localhost:5055/team/alp:2 && $R push localhost:5055/team/alp:2 2>&1"
+t pull-auth "3." bash -c "$R rmi localhost:$PORT_REG/team/alp:1 >/dev/null && $R pull -q localhost:$PORT_REG/team/alp:1 >/dev/null && $R run --rm localhost:$PORT_REG/team/alp:1 cat /etc/alpine-release"
+t pull-no-auth "pull access denied" bash -c "$R logout localhost:$PORT_REG >/dev/null; $R rmi localhost:$PORT_REG/team/alp:1 >/dev/null; $R pull localhost:$PORT_REG/team/alp:1 2>&1"
+t push-no-auth "no basic auth credentials" bash -c "$R tag alpine localhost:$PORT_REG/team/alp:2 && $R push localhost:$PORT_REG/team/alp:2 2>&1"
 # Not pushed, so the registry's digest is not recorded: the tag's repository
 # is named with the image's own index, as Docker's containerd store names
 # every name of an image with its target.
 if $CTRS_ENGINE; then
   ALP_INDEX=$($D image inspect alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^alpine@//p')
-  t push-failed-no-digest "localhost:5055/team/alp@${ALP_INDEX:-missing}" bash -c "$R image inspect localhost:5055/team/alp:2 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost:5055"
+  t push-failed-no-digest "localhost:$PORT_REG/team/alp@${ALP_INDEX:-missing}" bash -c "$R image inspect localhost:$PORT_REG/team/alp:2 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost:$PORT_REG"
 else
-  t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass http://localhost:5055/v2/team/alp/manifests/2
+  t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass "http://localhost:$PORT_REG/v2/team/alp/manifests/2"
 fi
-$D rmi localhost:5055/team/alp:2 >/dev/null 2>&1; $D rm -f reg >/dev/null
+$D rmi "localhost:$PORT_REG/team/alp:2" >/dev/null 2>&1; $D rm -f reg >/dev/null
 export PATH="$REG_SAVED_PATH"; unset REG_CFG
 scratch_remove "$REG"
 
 section "registry: every tag, and a tag that moved"
-$D run -d --name reg-tags -p 5056:5000 registry:2 >/dev/null
-ready http://localhost:5056/v2/
-RT=localhost:5056/ctrs-test
+$D run -d --name reg-tags -p "$PORT_REG_TAGS:5000" registry:2 >/dev/null
+ready "http://localhost:$PORT_REG_TAGS/v2/"
+RT=localhost:$PORT_REG_TAGS/ctrs-test
 # A commit of its own for each tag, pushed, then removed here.
 tag_commit() {
   $D run --name tags-src alpine sh -c "echo tagged-$2 > /tag" >/dev/null 2>&1
@@ -1241,15 +1247,15 @@ t shm-default "64.0M" $D run --rm alpine df -h /dev/shm
 t no-new-privs "NoNewPrivs:	1" $D run --rm --security-opt no-new-privileges alpine grep NoNewPrivs /proc/self/status
 
 section "UDP ports"
-$D run -d --name dns -p 15354:53/udp -p 15354:53/tcp alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/ctrs.test/10.9.8.7' >/dev/null
-for _ in $(seq 40); do dig +short +time=1 +tries=1 @127.0.0.1 -p 15354 ctrs.test 2>/dev/null | grep -q 10.9.8.7 && break; sleep 0.3; done
-t udp-dns "10.9.8.7" dig +short +time=2 +tries=1 @127.0.0.1 -p 15354 ctrs.test
-t udp-dns-tcp-same-port "10.9.8.7" dig +short +tcp +time=2 @127.0.0.1 -p 15354 ctrs.test
-t udp-many "20" bash -c "n=0; for i in \$(seq 20); do dig +short +time=2 +tries=1 @127.0.0.1 -p 15354 ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
-t udp-port-listed "53/udp -> 0.0.0.0:15354" $D port dns
+$D run -d --name dns -p "$PORT_DNS:53/udp" -p "$PORT_DNS:53/tcp" alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/ctrs.test/10.9.8.7' >/dev/null
+for _ in $(seq 40); do dig +short +time=1 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test 2>/dev/null | grep -q 10.9.8.7 && break; sleep 0.3; done
+t udp-dns "10.9.8.7" dig +short +time=2 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test
+t udp-dns-tcp-same-port "10.9.8.7" dig +short +tcp +time=2 @127.0.0.1 -p "$PORT_DNS" ctrs.test
+t udp-many "20" bash -c "n=0; for i in \$(seq 20); do dig +short +time=2 +tries=1 @127.0.0.1 -p $PORT_DNS ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
+t udp-port-listed "53/udp -> 0.0.0.0:$PORT_DNS" $D port dns
 t udp-inspect "53/udp" $D inspect -f '{{json .NetworkSettings.Ports}}' dns
 $D rm -f dns >/dev/null
-code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", 15354))'"
+code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", $PORT_DNS))'"
 
 section "stop signal"
 t stop-signal "got USR1" bash -c "$D run -d --name sig --stop-signal USR1 alpine sh -c 'trap \"echo got USR1; exit 0\" USR1; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig >/dev/null; $D logs sig; $D rm -f sig >/dev/null"
@@ -1326,7 +1332,7 @@ elif [ "${SOAK:-0}" -gt 0 ]; then
         fi
         ;;
       3) id=$(al $D run -d alpine sleep 30) && al $D exec "$id" true >/dev/null 2>&1 && al $D rm -f "$id" >/dev/null 2>&1 || failures=$((failures + 1)) ;;
-      4) al $D run --rm -p 18190:80 alpine true >/dev/null 2>&1 || failures=$((failures + 1)) ;;
+      4) al $D run --rm -p "$PORT_NETNS:80" alpine true >/dev/null 2>&1 || failures=$((failures + 1)) ;;
     esac
   done
   secs=$(($(date +%s) - t0))
