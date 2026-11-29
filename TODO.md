@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 47
+Next: 49
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -82,33 +82,6 @@ Next: 47
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-37 · P3 · UDP published ports and hairpin traffic do not answer at the bridge gateway
-
-- **Area:** ctrs-init · networking
-- **Where:** crates/ctrs-init/src/linux/agent.rs (VM-mode UDP Publish refused); netlink.rs create_veth (no hairpin mode)
-- **Problem:** Since CTRS-28, TCP ports published on all addresses answer from containers at the gateway, but UDP publishes do not, and a container cannot reach its own published port through the gateway; Docker answers both.
-- **Recommendation:** Accept VM-mode UDP Publish from the bridges and set hairpin mode on bridge ports, with gateway tests for both.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-42 · P3 · compose cancel cases hang on macOS when TMPDIR is longer than 59 bytes
-
-- **Area:** tests · compose
-- **Where:** tests/compose.py cancel-build-*, cancelup-*
-- **Problem:** The docker CLI passes SIGINT to plugins through $TMPDIR/docker_cli_<32 hex>; past the 104-byte macOS socket path limit it never forwards the first SIGINT, so the compose cancel cases wait instead of failing clearly (found in CTRS-41).
-- **Recommendation:** Apply the compat-buildx TMPDIR guard to the compose cancel cases.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-43 · P3 · docker run without --platform runs the platform pulled last, not the host platform
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs-image/src/store.rs image lookup; daemon create
-- **Problem:** With an image root holding several platforms, ctrs picks the last-pulled record; Docker 29 containerd store runs the host platform when the index has it.
-- **Recommendation:** Resolve an unqualified name to the host platform of its root when present, with a differential against the reference.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -151,6 +124,24 @@ Next: 47
 - **Where:** crates/ctrs-image/src/tags.rs:3
 - **Problem:** The [path] intra-doc link does not resolve.
 - **Recommendation:** Point it at the item it names or drop the brackets.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-47 · P4 · docker run of a non-host-only image prints no platform mismatch warning
+
+- **Area:** ctrs · create
+- **Where:** crates/ctrs/src/daemon/api.rs container create
+- **Problem:** With only linux/amd64 present, Docker 29 warns that the image platform does not match the detected host platform when no --platform was given; ctrs is silent.
+- **Recommendation:** Return Docker's warning in the create response Warnings when the resolved platform differs from the host and none was requested.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-48 · P4 · e2e registry wrapper breaks on a PATH entry containing a space
+
+- **Area:** tests · e2e
+- **Where:** tests/e2e.sh registry section (R="env ... PATH=$REG/cfg:$PATH $D")
+- **Problem:** Word splitting of the R command string splits a PATH entry with a space, causing 9 false failures.
+- **Recommendation:** Invoke env with quoted arguments (a function or array) instead of a command string.
 - **Fix with:** root-cause
 - **Effort:** S
 

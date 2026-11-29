@@ -36,13 +36,13 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | `tests/ecosystem/testcontainers.py` | 0 / 6 (defaults); 10 / 1 with `TESTCONTAINERS_HOST_OVERRIDE` | 11 / 0 |
 | `tests/ecosystem/devcontainer.py` | 1 / 1 | 12 / 0 |
 | `conformance/http/connection-close.py` | pass (D4 lane) | pass |
-| `tests/e2e.sh` (ctrs only, at `da6606a` with the 2026-11-28 `Image`) | 525 / 0 | — |
+| `tests/e2e.sh` (ctrs only, at `de3ba17` with the 2026-11-28 `Image`) | 531 / 0 | — |
 
 The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
-run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `da6606a` run.
+run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `de3ba17` run.
 
-**Rows:** 130 — verified 109, unqualified 8, refused 8, wrong 5. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 130 — verified 110, unqualified 8, refused 8, wrong 4. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -87,7 +87,7 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
 | LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*` | |
 | LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown` | a slow destination drops lines where Docker blocks (CTRS-34); TLS transports refused |
-| `platform` query | verified | e2e `rosetta-*`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta |
+| `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last; with only amd64 present ctrs prints no platform-mismatch warning (CTRS-47) |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
 
 ## Containers: operations
@@ -145,7 +145,7 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 | docker-container builder, every case above | verified | compat-buildx `container` | |
 | Secrets, SSH, registry auth, named contexts (directory and `docker-image://`), cache local/registry/inline, Bake | verified | compat-buildx `secret`, `ssh`, `auth`, `contexts`, `context-local-image`, `cache-*`, `bake` | both drivers |
 | Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart`; compat-buildx `engine-restart` | |
-| Build cancellation by the buildx client | verified | compat-buildx `cancel` on both drivers; compose `cancel-build-*` | on macOS the docker CLI forwards SIGINT to buildx only with a TMPDIR of at most 59 bytes, on any engine (CTRS-41; compose guard CTRS-42) |
+| Build cancellation by the buildx client | verified | compat-buildx `cancel` on both drivers; compose `cancel-build-*` | on macOS the docker CLI forwards SIGINT to buildx only with a TMPDIR of at most 59 bytes, on any engine (CTRS-41); compose's cases signal the process group and pass with any TMPDIR |
 | Builder restart | verified | compat-buildx `builder-restart` | |
 | Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
 | Local multi-platform index, explicit SBOM and provenance, `docker load` of a multi-platform archive | verified | compat-buildx `multiplatform-image`, `attest-image`, `load-multiplatform-oci`, `load-sbom-oci` | `--load` of these is still refused by buildx, since ctrs reports no containerd store |
@@ -165,7 +165,7 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 | Network connect, disconnect, aliases | verified | e2e `connect*`, `disconnect*` | |
 | Network prune | unqualified | `api.rs` `network_prune` | `until` refused |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
-| Published UDP port, or a container's own published port, via the gateway | wrong | D4 lane differential | Docker answers both; CTRS-37 |
+| Published UDP port, or a container's own published port, via the gateway | verified | e2e `port-gateway-self`, `port-gateway-udp`, `port-gateway-udp-other-network`, `port-gateway-udp-self`, `port-gateway-udp-not-loopback-binding` | UDP 53 at a container's own gateway stays the embedded DNS; bridge ports are in hairpin mode, so a container gets its own broadcasts back |
 | `host.docker.internal` when the macOS firewall has not allowed the ctrs binary | verified | `ports::tests::the_nat_relay_is_announced_only_after_the_probe_reaches_it`; e2e `host-internal*` | host traffic stays on vsock until a probe reaches the NAT relay; the allowed NAT path is not run end to end |
 | Fixed published port beside another program's listener in the other address form | verified | e2e `port-shared-with-wildcard`, `port-shared-with-address` | refused with the holder named, as Docker refuses it |
 | Volume create, inspect, list filters, remove, in-use refusal, prune | verified | e2e `vol-*`, `filter-volume-*` | |
