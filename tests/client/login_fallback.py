@@ -50,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import scratch
+import testca
 
 PINNED_DOCKER = "29.10.0"
 USER, PASSWORD = "c11user", "c11pass"
@@ -151,17 +152,9 @@ def handler(registry: Registry, realm: str) -> type:
 
 def make_certificates(d: Path) -> tuple[Path, Path, Path]:
     """A CA, and a certificate it signs for 127.0.0.1 and localhost."""
-    ca, ca_key, cert, key = d / "ca.crt", d / "ca.key", d / "server.crt", d / "server.key"
-    ext = d / "server.ext"
-    ext.write_text("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n")
-    ca_ext = d / "ca.ext"
-    ca_ext.write_text("[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
-    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-    quiet = {"check": True, "capture_output": True}
-    subprocess.run(["openssl", "req", "-x509", *ec, "-keyout", str(ca_key), "-out", str(ca), "-days", "2", "-subj", "/CN=c11 test CA", "-config", str(ca_ext), "-extensions", "ca"], **quiet)
-    subprocess.run(["openssl", "req", *ec, "-keyout", str(key), "-out", str(d / "server.csr"), "-subj", "/CN=127.0.0.1"], **quiet)
-    subprocess.run(["openssl", "x509", "-req", "-in", str(d / "server.csr"), "-CA", str(ca), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cert), "-days", "2", "-extfile", str(ext)], **quiet)
-    return ca, cert, key
+    ca = testca.authority(d, "c11 test CA")
+    cert, key = testca.issue(d, ca, "server", "127.0.0.1", "serverAuth", ["127.0.0.1", "localhost"])
+    return ca[0], cert, key
 
 
 GO_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request"

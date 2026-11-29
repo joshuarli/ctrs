@@ -830,7 +830,7 @@ fake bearer-token registry and compares every request it receives.
 | distribution's error bodies: errcode lists (a bare code ends the search, a code with detail moves on), HTML, a 500, several errors | — | verified | — | `manifest_auth.py` `inspect * error*` |
 | Connection errors | — | verified | — | `manifest inspect refused` (`dial tcp ADDRESS: connect: connection refused`, the first address resolved) |
 | Other TLS failures (a name mismatch, an expired certificate) | — | intentional | — | worded by rustls, after `tls: `; Docker words them as Go's `x509` package |
-| `HTTPS_PROXY`, `HTTP_PROXY` | — | refused | — | a request Go would send through a proxy (not loopback, no `NO_PROXY` match) is refused with a message: ctrs's HTTPS stack has no proxy support |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and their lowercase names) | — | verified | — | `proxy.py` 32 cases against the pinned CLI, every proxy and registry request compared (lane C12, CTRS-149): Go's `ProxyFromEnvironment` choice (never loopback or `localhost`, `NO_PROXY` names, suffixes, `*.` wildcards, ports, IPs, CIDRs and `*`; an empty value as unset; a value without a scheme as `http://`; an unparsable one as none; `HTTP_PROXY` refused under `REQUEST_METHOD`), an https URL through `CONNECT` and an http one in absolute form, `http`, `https` and `socks5`/`socks5h` proxies with their URL's credentials, and Go's words for a proxy that refuses, asks for credentials, closes or answers in something else. The ctrs-image unit tests cover the `NO_PROXY` matches no loopback case can reach |
 | `/etc/docker/certs.d/HOST` (a registry's CA and client certificates) | — | not implemented | — | not read; certificates are checked against the platform's trust store only. No cell: the pinned Docker CLI reads only that root-owned directory |
 
 ### Contexts
@@ -883,7 +883,6 @@ fake bearer-token registry and compares every request it receives.
 | A failed `context import` or `context export` | leaves the metadata read so far, or an empty archive file | leaves nothing |
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |
 | A `manifest` store write | `os.WriteFile` over the file, so a crash can leave part of one | the whole file written in the store's root, synced, then renamed into place |
-| `manifest` and the client-side `login` through an HTTP proxy | sent through `HTTPS_PROXY` or `HTTP_PROXY` | refused with a message (lanes C10, C11) |
 | `manifest` and client-side `login` TLS failures other than an unknown authority or a plain HTTP answer | Go's `x509` words | rustls's words |
 | A TLS handshake answered by bytes that are not TLS and do not begin `HTTP/` | `tls: first record does not look like a TLS handshake` | `http: server gave HTTP response to HTTPS client`, the words for an `HTTP/` answer (lane C11) |
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |

@@ -2,25 +2,566 @@
 //! their own: one request per call on a new connection, with no redirects,
 //! retries, authentication or cancellation registry. The backend and trust
 //! store are the pull transport's (h12tiny-client-sync over Graviola, with
-//! the platform's roots).
+//! the platform's roots). A request Go's `http.ProxyFromEnvironment` would
+//! send through a proxy goes through it: an https URL through a `CONNECT`
+//! tunnel, an http one in absolute form, both as Go's `net/http` sends them.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rustls::client::ResolvesClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer, ServerName, UnixTime};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
 /// How a client checks a server's certificate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsVerification {
     /// Against the platform's trust store, as pulls are checked.
+    #[default]
     System,
     /// Not at all: any chain and any name are accepted. The handshake
     /// signature is still checked against the certificate's key.
     Skip,
+}
+
+/// What a client trusts and presents in a handshake, as Go's `tls.Config`
+/// holds it once a registry's certificate directory has been read.
+#[derive(Debug, Default)]
+pub struct TlsSettings {
+    pub verification: TlsVerification,
+    roots: Vec<CertificateDer<'static>>,
+    identities: Vec<ClientIdentity>,
+}
+
+impl TlsSettings {
+    pub fn new(verification: TlsVerification) -> TlsSettings {
+        TlsSettings { verification, roots: Vec::new(), identities: Vec::new() }
+    }
+
+    /// `x509.CertPool.AppendCertsFromPEM` on the platform's pool: trusts
+    /// every `CERTIFICATE` block of `pem` that parses, skipping the rest.
+    pub fn append_roots_pem(&mut self, pem: &[u8]) {
+        for cert in CertificateDer::pem_slice_iter(pem).filter_map(Result::ok) {
+            if rustls::RootCertStore::empty().add(cert.clone()).is_ok() {
+                self.roots.push(cert);
+            }
+        }
+    }
+
+    /// Offers `identity` to servers that ask for a client certificate,
+    /// after those added before it.
+    pub fn add_identity(&mut self, identity: ClientIdentity) {
+        self.identities.push(identity);
+    }
+
+    fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+        let mut builder = h12tiny_client_sync::ClientTlsConfigBuilder::new();
+        if self.verification == TlsVerification::Skip {
+            builder = builder.root_certificates(rustls::RootCertStore::empty());
+        } else {
+            for root in &self.roots {
+                builder = builder.add_root_certificate(root.clone()).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut config = builder.build().map_err(|e| e.to_string())?;
+        if self.verification == TlsVerification::Skip {
+            let provider = config.crypto_provider().clone();
+            config.dangerous().set_certificate_verifier(Arc::new(AnyCertificate(provider)));
+        }
+        if !self.identities.is_empty() {
+            config.client_auth_cert_resolver = Arc::new(Identities(self.identities.iter().map(|i| i.0.clone()).collect()));
+        }
+        Ok(config)
+    }
+}
+
+/// A certificate chain and its private key, offered for client
+/// authentication.
+#[derive(Clone, Debug)]
+pub struct ClientIdentity(Arc<CertifiedKey>);
+
+/// Why `tls.X509KeyPair` refuses a certificate and key, by its checks in
+/// order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyPairError {
+    /// The certificate input holds no PEM block.
+    NoCertificatePem,
+    /// The certificate input holds only a private key.
+    KeyInCertificateInput,
+    /// The certificate input holds no `CERTIFICATE` block, only these.
+    NoCertificateBlock(Vec<String>),
+    /// The key input holds no PEM block.
+    NoKeyPem,
+    /// The key input holds only a certificate.
+    CertificateInKeyInput,
+    /// The key input holds no block whose type ends in `PRIVATE KEY`, only these.
+    NoKeyBlock(Vec<String>),
+    /// The first certificate does not parse.
+    MalformedCertificate,
+    /// The key is neither PKCS #1, PKCS #8 nor SEC 1, or of no supported kind.
+    UnparsableKey,
+    /// The key is of another algorithm than the certificate's public key.
+    KeyTypeMismatch,
+    /// The key is not the certificate's public key's.
+    KeyMismatch,
+}
+
+impl ClientIdentity {
+    /// `tls.X509KeyPair`: every `CERTIFICATE` block of `cert_pem` as the
+    /// chain, and the first block of `key_pem` whose type ends in
+    /// `PRIVATE KEY`, which must belong to the chain's first certificate.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyPairError`] names the check that failed.
+    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<ClientIdentity, KeyPairError> {
+        let mut chain = Vec::new();
+        let mut skipped = Vec::new();
+        for (kind, der) in pem_blocks(cert_pem) {
+            if kind == "CERTIFICATE" {
+                chain.push(CertificateDer::from(der));
+            } else {
+                skipped.push(kind);
+            }
+        }
+        if chain.is_empty() {
+            return Err(match skipped.as_slice() {
+                [] => KeyPairError::NoCertificatePem,
+                [only] if only.ends_with("PRIVATE KEY") => KeyPairError::KeyInCertificateInput,
+                _ => KeyPairError::NoCertificateBlock(skipped),
+            });
+        }
+        skipped.clear();
+        let mut key = None;
+        for (kind, der) in pem_blocks(key_pem) {
+            if kind == "PRIVATE KEY" || kind.ends_with(" PRIVATE KEY") {
+                key = Some(der);
+                break;
+            }
+            skipped.push(kind);
+        }
+        let Some(key) = key else {
+            return Err(match skipped.as_slice() {
+                [] => KeyPairError::NoKeyPem,
+                [only] if only == "CERTIFICATE" => KeyPairError::CertificateInKeyInput,
+                _ => KeyPairError::NoKeyBlock(skipped),
+            });
+        };
+        let leaf = rustls::server::ParsedCertificate::try_from(&chain[0]).map_err(|_| KeyPairError::MalformedCertificate)?.subject_public_key_info();
+        let provider = default_provider();
+        let candidates = [PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key.clone())), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone())), PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key))];
+        let signing = candidates.into_iter().find_map(|k| provider.key_provider.load_private_key(k).ok()).ok_or(KeyPairError::UnparsableKey)?;
+        let certified = CertifiedKey::new(chain, signing);
+        match certified.keys_match() {
+            Ok(()) => Ok(ClientIdentity(Arc::new(certified))),
+            Err(_) if certified.key.public_key().as_deref().and_then(spki_algorithm) != spki_algorithm(&leaf) => Err(KeyPairError::KeyTypeMismatch),
+            Err(_) => Err(KeyPairError::KeyMismatch),
+        }
+    }
+}
+
+/// `pem.Decode` repeated: each block's type and decoded bytes, skipping
+/// blocks whose body does not decode.
+fn pem_blocks(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let text = String::from_utf8_lossy(data);
+    let mut blocks = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let after = &rest[start + 11..];
+        let Some(type_end) = after.find("-----") else { break };
+        let kind = &after[..type_end];
+        let body_start = &after[type_end + 5..];
+        let end_marker = format!("-----END {kind}-----");
+        let Some(end) = body_start.find(&end_marker) else {
+            rest = body_start;
+            continue;
+        };
+        let body = &body_start[..end];
+        let encoded: String = if body.contains(':') { body.split_once("\n\n").or_else(|| body.split_once("\r\n\r\n")).map_or(body, |(_, b)| b) } else { body }.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(der) = crate::b64::decode(&encoded) {
+            blocks.push((kind.to_owned(), der));
+        }
+        rest = &body_start[end + end_marker.len()..];
+    }
+    blocks
+}
+
+/// The algorithm OID of a DER `SubjectPublicKeyInfo`.
+fn spki_algorithm(spki: &[u8]) -> Option<Vec<u8>> {
+    let (_, inner) = der_element(spki, 0x30)?;
+    let (_, algorithm) = der_element(inner, 0x30)?;
+    let (oid, _) = der_element(algorithm, 0x06)?;
+    Some(oid.to_vec())
+}
+
+/// The first DER element of `data`, which must have tag `tag`: the whole
+/// element and its contents.
+fn der_element(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    if *data.first()? != tag {
+        return None;
+    }
+    let first = *data.get(1)?;
+    let (length, header) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let length = data.get(2..2 + count)?.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        (length, 2 + count)
+    };
+    let end = header.checked_add(length)?;
+    Some((data.get(..end)?, data.get(header..end)?))
+}
+
+/// The DER `Name` a certificate names as its issuer.
+fn issuer_name(cert: &[u8]) -> Option<&[u8]> {
+    let (_, certificate) = der_element(cert, 0x30)?;
+    let (_, mut tbs) = der_element(certificate, 0x30)?;
+    if let Some((version, _)) = der_element(tbs, 0xa0) {
+        tbs = &tbs[version.len()..];
+    }
+    let (serial, _) = der_element(tbs, 0x02)?;
+    tbs = &tbs[serial.len()..];
+    let (signature, _) = der_element(tbs, 0x30)?;
+    tbs = &tbs[signature.len()..];
+    der_element(tbs, 0x30).map(|(name, _)| name)
+}
+
+/// Go's `getClientCertificate`: the first identity whose key can sign with
+/// a scheme the server accepts and, when the server names the authorities
+/// it accepts, one of whose certificates such an authority issued; none
+/// otherwise.
+#[derive(Debug)]
+struct Identities(Vec<Arc<CertifiedKey>>);
+
+impl ResolvesClientCert for Identities {
+    fn resolve(&self, root_hint_subjects: &[&[u8]], sigschemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .iter()
+            .find(|identity| {
+                identity.key.choose_scheme(sigschemes).is_some()
+                    && (root_hint_subjects.is_empty() || identity.cert.iter().any(|c| issuer_name(c).is_some_and(|issuer| root_hint_subjects.contains(&issuer))))
+            })
+            .cloned()
+    }
+
+    fn has_certs(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+fn default_provider() -> Arc<CryptoProvider> {
+    let config = h12tiny_client_sync::ClientTlsConfigBuilder::new().root_certificates(rustls::RootCertStore::empty()).build().expect("a configuration with explicit empty roots builds");
+    config.crypto_provider().clone()
+}
+
+/// A proxy URL as Go's `url.Parse` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyUrl {
+    scheme: String,
+    /// `URL.Host`: the name or bracketed address, and `:port` if given.
+    host: String,
+    user: Option<(String, String)>,
+}
+
+impl ProxyUrl {
+    /// `URL.Hostname`.
+    fn hostname(&self) -> &str {
+        let host = match self.host.rfind(':') {
+            Some(colon) if valid_optional_port(&self.host[colon..]) => &self.host[..colon],
+            _ => self.host.as_str(),
+        };
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+    }
+
+    /// `URL.Port`.
+    fn port(&self) -> &str {
+        match self.host.rfind(':') {
+            Some(colon) if valid_optional_port(&self.host[colon..]) && !self.host[colon..].contains(']') => &self.host[colon + 1..],
+            _ => "",
+        }
+    }
+
+    /// `net/http`'s `canonicalAddr`: where the proxy is dialed.
+    fn address(&self) -> (String, u16) {
+        let port = match self.port() {
+            "" => match self.scheme.as_str() {
+                "http" => 80,
+                "https" => 443,
+                "socks5" | "socks5h" => 1080,
+                _ => 0,
+            },
+            given => given.parse().unwrap_or(0),
+        };
+        (self.hostname().to_owned(), port)
+    }
+
+    /// `connectMethod.proxyAuth`: Basic credentials from the userinfo.
+    fn authorization(&self) -> Option<String> {
+        self.user.as_ref().map(|(user, password)| format!("Basic {}", crate::b64::encode(format!("{user}:{password}").as_bytes())))
+    }
+}
+
+fn valid_optional_port(port: &str) -> bool {
+    port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The subset of Go's `url.Parse` a proxy URL needs: scheme, userinfo and
+/// host, with Go's refusals of a control character, a bad scheme, a colon
+/// in a schemeless first segment, a bad userinfo, a bad escape in the
+/// userinfo, host, path or fragment, and a bad port.
+fn parse_url(text: &str) -> Result<ProxyUrl, ()> {
+    if text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(());
+    }
+    let (text, fragment) = text.split_once('#').unwrap_or((text, ""));
+    unescape(fragment)?;
+    let mut scheme = "";
+    let mut rest = text;
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' => {}
+            b'0'..=b'9' | b'+' | b'-' | b'.' if i > 0 => {}
+            b':' if i == 0 => return Err(()),
+            b':' => {
+                scheme = &text[..i];
+                rest = &text[i + 1..];
+                break;
+            }
+            _ => break,
+        }
+    }
+    let rest = rest.split('?').next().unwrap_or("");
+    if scheme.is_empty() && rest.split('/').next().unwrap_or("").contains(':') {
+        return Err(());
+    }
+    let mut url = ProxyUrl { scheme: scheme.to_ascii_lowercase(), host: String::new(), user: None };
+    if !scheme.is_empty() && !rest.starts_with('/') {
+        return Ok(url);
+    }
+    let Some(after) = rest.strip_prefix("//") else {
+        unescape(rest)?;
+        return Ok(url);
+    };
+    let (authority, path) = after.split_at(after.find('/').unwrap_or(after.len()));
+    unescape(path)?;
+    let host = match authority.rfind('@') {
+        Some(at) => {
+            let userinfo = &authority[..at];
+            if !userinfo.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b)) {
+                return Err(());
+            }
+            let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            url.user = Some((unescape(user)?, unescape(password)?));
+            &authority[at + 1..]
+        }
+        None => authority,
+    };
+    if host.starts_with('[') {
+        let close = host.rfind(']').ok_or(())?;
+        if !valid_optional_port(&host[close + 1..]) {
+            return Err(());
+        }
+    } else if let Some(colon) = host.rfind(':')
+        && !valid_optional_port(&host[colon..])
+    {
+        return Err(());
+    }
+    url.host = unescape(host)?;
+    Ok(url)
+}
+
+fn unescape(text: &str) -> Result<String, ()> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3).ok_or(())?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| ())?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+/// `httpproxy.parseProxy`: the URL, else the URL with `http://` before it,
+/// else none.
+fn parse_proxy(value: &str) -> Option<ProxyUrl> {
+    if value.is_empty() {
+        return None;
+    }
+    let first = parse_url(value);
+    if let Ok(url) = &first
+        && !url.scheme.is_empty()
+        && !url.host.is_empty()
+    {
+        return first.ok();
+    }
+    parse_url(&format!("http://{value}")).ok().or(first.ok())
+}
+
+#[derive(Clone, Debug)]
+enum IpMatcher {
+    Network(IpAddr, u32),
+    Address(IpAddr, String),
+}
+
+#[derive(Clone, Debug)]
+struct DomainMatcher {
+    suffix: String,
+    port: String,
+    match_host: bool,
+}
+
+/// Go's `httpproxy.Config` after `ProxyFunc`: the proxies `HTTP_PROXY` and
+/// `HTTPS_PROXY` name and the hosts `NO_PROXY` exempts.
+#[derive(Clone, Debug, Default)]
+pub struct Proxies {
+    http: Option<ProxyUrl>,
+    https: Option<ProxyUrl>,
+    cgi: bool,
+    ips: Vec<IpMatcher>,
+    domains: Vec<DomainMatcher>,
+    all: bool,
+}
+
+impl Proxies {
+    /// No proxy for anything.
+    pub fn none() -> Proxies {
+        Proxies::default()
+    }
+
+    /// The configuration `httpproxy.FromEnvironment` reads: the values of
+    /// `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (each else its lowercase
+    /// name, an empty value counting as unset), and whether
+    /// `REQUEST_METHOD` is set. A proxy value that does not parse is no
+    /// proxy, as in Go.
+    pub fn new(http_proxy: &str, https_proxy: &str, no_proxy: &str, cgi: bool) -> Proxies {
+        let mut proxies = Proxies { http: parse_proxy(http_proxy), https: parse_proxy(https_proxy), cgi, ..Proxies::default() };
+        for entry in no_proxy.split(',') {
+            let entry = entry.trim().to_ascii_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            if entry == "*" {
+                proxies.all = true;
+                return proxies;
+            }
+            if let Some((net, bits)) = parse_cidr(&entry) {
+                proxies.ips.push(IpMatcher::Network(net, bits));
+                continue;
+            }
+            let (mut host, port) = match split_host_port(&entry) {
+                Some((host, _)) if host.is_empty() => continue,
+                Some((host, port)) if host.starts_with('[') && host.ends_with(']') => (host[1..host.len() - 1].to_owned(), port),
+                Some((host, port)) => (host, port),
+                None => (entry.clone(), String::new()),
+            };
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                proxies.ips.push(IpMatcher::Address(ip, port));
+                continue;
+            }
+            if let Some(stripped) = host.strip_prefix("*.") {
+                host = format!(".{stripped}");
+            }
+            let match_host = !host.starts_with('.');
+            let suffix = if match_host { format!(".{host}") } else { host };
+            proxies.domains.push(DomainMatcher { suffix, port, match_host });
+        }
+        proxies
+    }
+
+    /// `proxyForURL`: the proxy a request to `scheme://host:port` goes
+    /// through, if any.
+    fn proxy_for(&self, scheme: &str, host: &str, port: u16) -> Result<Option<&ProxyUrl>, SendError> {
+        let proxy = match scheme {
+            "https" => self.https.as_ref(),
+            "http" => {
+                if self.http.is_some() && self.cgi {
+                    return Err(SendError::ProxyInCgi);
+                }
+                self.http.as_ref()
+            }
+            _ => None,
+        };
+        let Some(proxy) = proxy else { return Ok(None) };
+        Ok(self.use_proxy(host, &port.to_string()).then_some(proxy))
+    }
+
+    /// `useProxy`.
+    fn use_proxy(&self, host: &str, port: &str) -> bool {
+        if host == "localhost" {
+            return false;
+        }
+        let ip = host.parse::<IpAddr>().ok();
+        if ip.is_some_and(|ip| ip.is_loopback()) {
+            return false;
+        }
+        if self.all {
+            return false;
+        }
+        let host = host.trim().to_ascii_lowercase();
+        if let Some(ip) = ip {
+            let exempt = self.ips.iter().any(|m| match m {
+                IpMatcher::Network(net, bits) => in_network(ip, *net, *bits),
+                IpMatcher::Address(address, want) => *address == ip && (want.is_empty() || want == port),
+            });
+            if exempt {
+                return false;
+            }
+            return true;
+        }
+        !self.domains.iter().any(|m| (host.ends_with(&m.suffix) || (m.match_host && host == m.suffix[1..])) && (m.port.is_empty() || m.port == port))
+    }
+}
+
+/// `net.ParseCIDR`.
+fn parse_cidr(text: &str) -> Option<(IpAddr, u32)> {
+    let (net, bits) = text.split_once('/')?;
+    let net = net.parse::<IpAddr>().ok()?;
+    let width = if net.is_ipv4() { 32 } else { 128 };
+    let bits = bits.parse::<u32>().ok().filter(|b| *b <= width && !bits.starts_with('+'))?;
+    Some((net, bits))
+}
+
+/// `net.SplitHostPort`.
+fn split_host_port(text: &str) -> Option<(String, String)> {
+    if let Some(inner) = text.strip_prefix('[') {
+        let close = inner.find(']')?;
+        let port = inner[close + 1..].strip_prefix(':')?;
+        if port.contains([':', '[', ']']) || inner[..close].contains(['[', ']']) {
+            return None;
+        }
+        return Some((inner[..close].to_owned(), port.to_owned()));
+    }
+    let colon = text.rfind(':')?;
+    let host = &text[..colon];
+    if host.contains([':', '[', ']']) || text[colon + 1..].contains(['[', ']']) {
+        return None;
+    }
+    Some((host.to_owned(), text[colon + 1..].to_owned()))
+}
+
+fn in_network(ip: IpAddr, net: IpAddr, bits: u32) -> bool {
+    let (ip, net, width) = match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u128::from(u32::from(a)), u128::from(u32::from(b)), 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    let mask = if bits == 0 { 0 } else { (u128::MAX << (width - bits)) & (u128::MAX >> (128 - width)) };
+    ip & mask == net & mask
 }
 
 /// One request: a method, an absolute `http` or `https` URL, headers in
@@ -39,7 +580,12 @@ pub struct HttpResponse {
     /// The status line's reason phrase as `http` knows it ("" if none).
     pub reason: &'static str,
     pub headers: Vec<(String, String)>,
-    body: h12tiny_client_sync::ResponseBody,
+    body: Body,
+}
+
+enum Body {
+    Direct(h12tiny_client_sync::ResponseBody),
+    Proxied(ProxiedBody),
 }
 
 impl HttpResponse {
@@ -62,7 +608,10 @@ impl std::fmt::Debug for HttpResponse {
 
 impl Read for HttpResponse {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.body.read(output)
+        match &mut self.body {
+            Body::Direct(body) => body.read(output),
+            Body::Proxied(body) => body.read(output),
+        }
     }
 }
 
@@ -81,8 +630,206 @@ pub enum SendError {
     /// Writing the request or reading the response head took longer than
     /// the request's timeout.
     Timeout,
+    /// The proxy at `host:port` could not be reached: `cause` is why the
+    /// connection to it, or the TLS handshake with it, failed.
+    ProxyConnect { host: String, port: u16, cause: Box<SendError> },
+    /// The proxy refused the tunnel; the reason phrase of its status line,
+    /// none if it gave none.
+    ProxyRefused(Option<String>),
+    /// The proxy's answer to the tunnel request is not an HTTP response.
+    ProxyAnswer(AnswerError),
+    /// `REQUEST_METHOD` is set, so `HTTP_PROXY` may not be used.
+    ProxyInCgi,
+    /// The SOCKS5 handshake with the proxy at `proxy` (an address) for
+    /// `target` (`host:port`) failed.
+    Socks { proxy: String, target: String, failure: SocksFailure },
     /// Anything else, in h12tiny's words.
     Other(String),
+}
+
+/// How a response head read over a proxy connection is broken, as Go's
+/// `http.ReadResponse` sees it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnswerError {
+    /// The connection ended before the head did.
+    Truncated,
+    /// The status line has no space.
+    MalformedResponse(String),
+    /// The status code is not three digits.
+    MalformedStatusCode(String),
+    /// A header line has no colon.
+    MalformedHeader(String),
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnswerError::Truncated => f.write_str("the connection ended inside the response head"),
+            AnswerError::MalformedResponse(line) => write!(f, "malformed HTTP response {line:?}"),
+            AnswerError::MalformedStatusCode(code) => write!(f, "malformed HTTP status code {code:?}"),
+            AnswerError::MalformedHeader(line) => write!(f, "malformed MIME header line: {line}"),
+        }
+    }
+}
+
+/// Why a SOCKS5 handshake failed, in the words of Go's SOCKS client.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SocksFailure {
+    /// The proxy closed the connection before answering at all.
+    Eof,
+    /// The proxy closed the connection inside an answer.
+    UnexpectedEof,
+    Version(u8),
+    NoAcceptableMethods,
+    /// The user or password is empty or longer than 255 bytes.
+    InvalidCredentials,
+    AuthVersion,
+    AuthFailed,
+    UnsupportedAuth(u8),
+    FqdnTooLong,
+    /// The proxy's reply code to the connect request.
+    Reply(u8),
+    NonZeroReserved,
+    AddressType(u8),
+    /// Reading or writing the connection failed.
+    Io(String),
+}
+
+impl std::fmt::Display for SocksFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SocksFailure::Eof => f.write_str("EOF"),
+            SocksFailure::UnexpectedEof => f.write_str("unexpected EOF"),
+            SocksFailure::Version(v) => write!(f, "unexpected protocol version {v}"),
+            SocksFailure::NoAcceptableMethods => f.write_str("no acceptable authentication methods"),
+            SocksFailure::InvalidCredentials => f.write_str("invalid username/password"),
+            SocksFailure::AuthVersion => f.write_str("invalid username/password version"),
+            SocksFailure::AuthFailed => f.write_str("username/password authentication failed"),
+            SocksFailure::UnsupportedAuth(m) => write!(f, "unsupported authentication method {m}"),
+            SocksFailure::FqdnTooLong => f.write_str("FQDN too long"),
+            SocksFailure::Reply(code) => {
+                let text = match code {
+                    1 => "general SOCKS server failure".to_owned(),
+                    2 => "connection not allowed by ruleset".to_owned(),
+                    3 => "network unreachable".to_owned(),
+                    4 => "host unreachable".to_owned(),
+                    5 => "connection refused".to_owned(),
+                    6 => "TTL expired".to_owned(),
+                    7 => "command not supported".to_owned(),
+                    8 => "address type not supported".to_owned(),
+                    other => format!("unknown code: {other}"),
+                };
+                write!(f, "unknown error {text}")
+            }
+            SocksFailure::NonZeroReserved => f.write_str("non-zero reserved field"),
+            SocksFailure::AddressType(t) => write!(f, "unknown address type {t}"),
+            SocksFailure::Io(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Go's `socksDialer.connect` with the `CONNECT` command: offers no
+/// authentication, or username and password authentication too when
+/// `user` is given, then asks for `host:port`.
+fn socks_connect(stream: &mut Stream, user: Option<&(String, String)>, host: &str, port: u16) -> Result<(), SocksFailure> {
+    let io = |e: io::Error| match e.kind() {
+        io::ErrorKind::UnexpectedEof => SocksFailure::UnexpectedEof,
+        _ => SocksFailure::Io(e.to_string()),
+    };
+    let read_full = |stream: &mut Stream, buf: &mut [u8]| -> Result<(), SocksFailure> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match stream.read(&mut buf[filled..]).map_err(io)? {
+                0 if filled == 0 => return Err(SocksFailure::Eof),
+                0 => return Err(SocksFailure::UnexpectedEof),
+                n => filled += n,
+            }
+        }
+        Ok(())
+    };
+    let greeting: &[u8] = if user.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] };
+    stream.write_all(greeting).map_err(io)?;
+    let mut reply = [0u8; 2];
+    read_full(stream, &mut reply)?;
+    if reply[0] != 5 {
+        return Err(SocksFailure::Version(reply[0]));
+    }
+    if reply[1] == 0xff {
+        return Err(SocksFailure::NoAcceptableMethods);
+    }
+    if let Some((name, password)) = user {
+        match reply[1] {
+            0 => {}
+            2 => {
+                if name.is_empty() || name.len() > 255 || password.len() > 255 {
+                    return Err(SocksFailure::InvalidCredentials);
+                }
+                let mut auth = vec![1, name.len() as u8];
+                auth.extend_from_slice(name.as_bytes());
+                auth.push(password.len() as u8);
+                auth.extend_from_slice(password.as_bytes());
+                stream.write_all(&auth).map_err(io)?;
+                read_full(stream, &mut reply)?;
+                if reply[0] != 1 {
+                    return Err(SocksFailure::AuthVersion);
+                }
+                if reply[1] != 0 {
+                    return Err(SocksFailure::AuthFailed);
+                }
+            }
+            other => return Err(SocksFailure::UnsupportedAuth(other)),
+        }
+    }
+    let mut request = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            request.push(1);
+            request.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => {
+                request.push(1);
+                request.extend_from_slice(&v4.octets());
+            }
+            None => {
+                request.push(4);
+                request.extend_from_slice(&v6.octets());
+            }
+        },
+        Err(_) => {
+            if host.len() > 255 {
+                return Err(SocksFailure::FqdnTooLong);
+            }
+            request.push(3);
+            request.push(host.len() as u8);
+            request.extend_from_slice(host.as_bytes());
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).map_err(io)?;
+    let mut head = [0u8; 4];
+    read_full(stream, &mut head)?;
+    if head[0] != 5 {
+        return Err(SocksFailure::Version(head[0]));
+    }
+    if head[1] != 0 {
+        return Err(SocksFailure::Reply(head[1]));
+    }
+    if head[2] != 0 {
+        return Err(SocksFailure::NonZeroReserved);
+    }
+    let length = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut n = [0u8; 1];
+            read_full(stream, &mut n)?;
+            usize::from(n[0]) + 2
+        }
+        other => return Err(SocksFailure::AddressType(other)),
+    };
+    let mut bound = vec![0u8; length];
+    read_full(stream, &mut bound)
 }
 
 impl std::fmt::Display for SendError {
@@ -93,6 +840,12 @@ impl std::fmt::Display for SendError {
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
             SendError::Tls(text) => write!(f, "TLS failed: {text}"),
             SendError::Timeout => f.write_str("the request timed out"),
+            SendError::ProxyConnect { host, port, cause } => write!(f, "the proxy {host}:{port} could not be reached: {cause}"),
+            SendError::ProxyRefused(Some(reason)) => write!(f, "the proxy refused the tunnel: {reason}"),
+            SendError::ProxyRefused(None) => f.write_str("the proxy refused the tunnel with no reason"),
+            SendError::ProxyAnswer(e) => write!(f, "the proxy's answer is not HTTP: {e}"),
+            SendError::ProxyInCgi => f.write_str("HTTP_PROXY is not used while REQUEST_METHOD is set"),
+            SendError::Socks { proxy, target, failure } => write!(f, "socks connect tcp {proxy}->{target}: {failure}"),
             SendError::Other(text) => f.write_str(text),
         }
     }
@@ -102,7 +855,8 @@ impl std::error::Error for SendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             SendError::Connect(e) => Some(e),
-            SendError::NotTls | SendError::UnknownAuthority | SendError::Tls(_) | SendError::Timeout | SendError::Other(_) => None,
+            SendError::ProxyConnect { cause, .. } => Some(cause.as_ref()),
+            _ => None,
         }
     }
 }
@@ -110,6 +864,9 @@ impl std::error::Error for SendError {
 /// A blocking HTTP/1.1 client.
 pub struct HttpClient {
     client: h12tiny_client_sync::Client,
+    tls: Arc<rustls::ClientConfig>,
+    connect_timeout: Duration,
+    proxies: Proxies,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -120,25 +877,18 @@ impl std::fmt::Debug for HttpClient {
 
 impl HttpClient {
     /// A client whose connections, TLS handshakes included, must be made
-    /// within `connect_timeout`.
+    /// within `connect_timeout`, and which sends a request through the
+    /// proxy `proxies` chooses for its URL.
     ///
     /// # Errors
     ///
     /// With [`TlsVerification::System`] the platform's trust store is read
     /// now, and a store that cannot be read is an error; a zero
     /// `connect_timeout` is one too.
-    pub fn new(verification: TlsVerification, connect_timeout: Duration) -> Result<HttpClient, String> {
-        let tls = match verification {
-            TlsVerification::System => h12tiny_client_sync::ClientTlsConfigBuilder::new().build().map_err(|e| e.to_string())?,
-            TlsVerification::Skip => {
-                let mut config = h12tiny_client_sync::ClientTlsConfigBuilder::new().root_certificates(rustls::RootCertStore::empty()).build().map_err(|e| e.to_string())?;
-                let provider = config.crypto_provider().clone();
-                config.dangerous().set_certificate_verifier(Arc::new(AnyCertificate(provider)));
-                config
-            }
-        };
-        let client = h12tiny_client_sync::Client::builder().connect_timeout(connect_timeout).map_err(|e| e.to_string())?.tls_config(tls).build();
-        Ok(HttpClient { client })
+    pub fn new(tls: &TlsSettings, connect_timeout: Duration, proxies: Proxies) -> Result<HttpClient, String> {
+        let config = tls.client_config()?;
+        let client = h12tiny_client_sync::Client::builder().connect_timeout(connect_timeout).map_err(|e| e.to_string())?.tls_config(config.clone()).build();
+        Ok(HttpClient { client, tls: Arc::new(config), connect_timeout, proxies })
     }
 
     /// Sends one request. `timeout` bounds writing it and reading the
@@ -148,18 +898,413 @@ impl HttpClient {
     ///
     /// [`SendError`] says why no response arrived.
     pub fn send(&self, request: HttpRequest<'_>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
-        let method = http::Method::from_bytes(request.method.as_bytes()).map_err(|_| SendError::Other(format!("unsupported method {}", request.method)))?;
-        let mut builder = http::Request::builder().method(method).uri(request.url);
-        for (name, value) in request.headers {
-            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|e| SendError::Other(format!("header name {name}: {e}")))?;
-            let value = http::HeaderValue::from_str(value).map_err(|e| SendError::Other(format!("header {name}: {e}")))?;
-            builder = builder.header(name, value);
+        let built = build(&request)?;
+        let uri = built.uri().clone();
+        let scheme = uri.scheme_str().unwrap_or_default().to_ascii_lowercase();
+        let host = uri.host().unwrap_or_default();
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
+        match self.proxies.proxy_for(&scheme, host, port)? {
+            None => {
+                let response = self.client.request_with_timeout(built, timeout).map_err(classify)?;
+                let status = response.status();
+                let headers = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+                Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) })
+            }
+            Some(proxy) => self.send_proxied(proxy, built, &scheme, host, port, timeout),
         }
-        let built = builder.body(request.body.to_vec()).map_err(|e| SendError::Other(e.to_string()))?;
-        let response = self.client.request_with_timeout(built, timeout).map_err(classify)?;
-        let status = response.status();
-        let headers = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
-        Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: response.into_body() })
+    }
+
+    /// `Transport.dialConn` with a proxy, then the request on the
+    /// connection it made.
+    fn send_proxied(&self, proxy: &ProxyUrl, request: http::Request<Vec<u8>>, scheme: &str, host: &str, port: u16, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
+        let (proxy_host, proxy_port) = proxy.address();
+        let unreachable = |cause: SendError| SendError::ProxyConnect { host: proxy_host.clone(), port: proxy_port, cause: Box::new(cause) };
+        let tcp = connect_tcp(&proxy_host, proxy_port, self.connect_timeout).map_err(|e| unreachable(SendError::Connect(e)))?;
+        let mut stream = Stream::Tcp(tcp);
+        if proxy.scheme == "https" {
+            stream = self.handshake(stream, &proxy_host).map_err(unreachable)?;
+        }
+        if matches!(proxy.scheme.as_str(), "socks5" | "socks5h") {
+            let address = stream.socket().peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| join_host_port(&proxy_host, proxy_port));
+            stream.arm(Instant::now() + self.connect_timeout)?;
+            socks_connect(&mut stream, proxy.user.as_ref(), host, port).map_err(|failure| SendError::Socks { proxy: address, target: join_host_port(host, port), failure })?;
+            stream.disarm()?;
+            if scheme == "https" {
+                stream = self.handshake(stream, host)?;
+            }
+            return exchange(stream, request, Target::Origin, None, timeout);
+        }
+        let authorization = proxy.authorization();
+        if scheme == "https" {
+            let authority = join_host_port(host, port);
+            let mut connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: Go-http-client/1.1\r\n");
+            if let Some(value) = &authorization {
+                connect.push_str(&format!("Proxy-Authorization: {value}\r\n"));
+            }
+            connect.push_str("\r\n");
+            let deadline = Instant::now() + self.connect_timeout;
+            stream.write_all_by(connect.as_bytes(), deadline)?;
+            let head = read_head(&mut stream, &mut Vec::new(), deadline)?;
+            let (code, reason, _) = parse_head(&head).map_err(SendError::ProxyAnswer)?;
+            if code != 200 {
+                return Err(SendError::ProxyRefused(reason));
+            }
+            stream = self.handshake(stream, host)?;
+            exchange(stream, request, Target::Origin, None, timeout)
+        } else {
+            exchange(stream, request, Target::Absolute, authorization, timeout)
+        }
+    }
+
+    /// A TLS handshake over `stream` for `server`, within the connect
+    /// timeout.
+    fn handshake(&self, stream: Stream, server: &str) -> Result<Stream, SendError> {
+        let name = ServerName::try_from(server.to_owned()).map_err(|e| SendError::Tls(e.to_string()))?;
+        let mut session = rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| classify_tls(&e))?;
+        let mut stream = stream;
+        let deadline = Instant::now() + self.connect_timeout;
+        while session.is_handshaking() {
+            stream.arm(deadline)?;
+            session.complete_io(&mut stream).map_err(|e| match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+                Some(tls) => classify_tls(tls),
+                None if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => SendError::Timeout,
+                None => SendError::Tls(e.to_string()),
+            })?;
+        }
+        stream.disarm()?;
+        Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(session, stream))))
+    }
+}
+
+fn build(request: &HttpRequest<'_>) -> Result<http::Request<Vec<u8>>, SendError> {
+    let method = http::Method::from_bytes(request.method.as_bytes()).map_err(|_| SendError::Other(format!("unsupported method {}", request.method)))?;
+    let mut builder = http::Request::builder().method(method).uri(request.url);
+    for (name, value) in request.headers {
+        let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|e| SendError::Other(format!("header name {name}: {e}")))?;
+        let value = http::HeaderValue::from_str(value).map_err(|e| SendError::Other(format!("header {name}: {e}")))?;
+        builder = builder.header(name, value);
+    }
+    builder.body(request.body.to_vec()).map_err(|e| SendError::Other(e.to_string()))
+}
+
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = None;
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "could not resolve the proxy host to a socket address")))
+}
+
+/// A connection to a proxy, or a TLS session over one.
+enum Stream {
+    Tcp(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Stream>>),
+}
+
+impl Stream {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Stream::Tcp(tcp) => tcp,
+            Stream::Tls(tls) => tls.sock.socket(),
+        }
+    }
+
+    /// Bounds the next reads and writes by `deadline`.
+    fn arm(&self, deadline: Instant) -> Result<(), SendError> {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(SendError::Timeout)?;
+        let socket = self.socket();
+        socket.set_read_timeout(Some(left)).and_then(|()| socket.set_write_timeout(Some(left))).map_err(|e| SendError::Other(e.to_string()))
+    }
+
+    fn disarm(&self) -> Result<(), SendError> {
+        let socket = self.socket();
+        socket.set_read_timeout(None).and_then(|()| socket.set_write_timeout(None)).map_err(|e| SendError::Other(e.to_string()))
+    }
+
+    fn write_all_by(&mut self, data: &[u8], deadline: Instant) -> Result<(), SendError> {
+        self.arm(deadline)?;
+        self.write_all(data).and_then(|()| self.flush()).map_err(io_send_error)
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(tcp) => tcp.read(output),
+            Stream::Tls(tls) => tls.read(output),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(tcp) => tcp.write(input),
+            Stream::Tls(tls) => tls.write(input),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Tcp(tcp) => tcp.flush(),
+            Stream::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+fn io_send_error(error: io::Error) -> SendError {
+    if let Some(tls) = error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        return classify_tls(tls);
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => SendError::Timeout,
+        _ => SendError::Other(error.to_string()),
+    }
+}
+
+/// How the request target is written: in origin form inside a tunnel, in
+/// absolute form to a proxy that forwards it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Origin,
+    Absolute,
+}
+
+const MAX_HEAD: usize = 64 * 1024;
+
+/// One request and its response head on `stream`, with the headers
+/// h12tiny-client-sync adds on a direct connection (`Host`,
+/// `Content-Length`, `Connection: close`) and a proxy's credentials last.
+fn exchange(mut stream: Stream, request: http::Request<Vec<u8>>, target: Target, authorization: Option<String>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
+    let (mut parts, body) = request.into_parts();
+    let head_request = parts.method == http::Method::HEAD;
+    if !parts.headers.contains_key(http::header::HOST) {
+        let host = parts.uri.host().unwrap_or_default();
+        let default = if parts.uri.scheme_str() == Some("https") { 443 } else { 80 };
+        let value = match parts.uri.port_u16().filter(|p| *p != default) {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        parts.headers.insert(http::header::HOST, http::HeaderValue::from_str(&value).map_err(|e| SendError::Other(e.to_string()))?);
+    }
+    if !parts.headers.contains_key(http::header::CONTENT_LENGTH) && !parts.headers.contains_key(http::header::TRANSFER_ENCODING) {
+        parts.headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(body.len()));
+    }
+    if !parts.headers.contains_key(http::header::CONNECTION) {
+        parts.headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    let request_target = match target {
+        Target::Absolute => parts.uri.to_string(),
+        Target::Origin => parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned(),
+    };
+    let mut head = format!("{} {request_target} HTTP/1.1\r\n", parts.method).into_bytes();
+    for (name, value) in &parts.headers {
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    if let Some(value) = authorization {
+        head.extend_from_slice(format!("Proxy-Authorization: {value}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    head.extend_from_slice(&body);
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let far = Instant::now() + Duration::from_secs(24 * 3600);
+    stream.write_all_by(&head, deadline.unwrap_or(far))?;
+    let mut buffered = Vec::new();
+    loop {
+        let head = read_head(&mut stream, &mut buffered, deadline.unwrap_or(far))?;
+        let (status, _, headers) = parse_head(&head).map_err(SendError::ProxyAnswer)?;
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        stream.disarm()?;
+        let mode = body_mode(&headers, status, head_request)?;
+        let reason = http::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+        return Ok(HttpResponse { status, reason, headers, body: Body::Proxied(ProxiedBody { stream, buffered, mode }) });
+    }
+}
+
+/// Reads up to the blank line that ends a response head and returns the
+/// head, leaving what follows it in `buffered`. A status line Go's
+/// `http.ReadResponse` refuses fails as soon as it is read.
+fn read_head(stream: &mut Stream, buffered: &mut Vec<u8>, deadline: Instant) -> Result<Vec<u8>, SendError> {
+    loop {
+        if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+            let mut head: Vec<u8> = buffered.drain(..end + 4).collect();
+            head.truncate(end);
+            return Ok(head);
+        }
+        if let Some(end) = buffered.windows(2).position(|w| w == b"\r\n") {
+            status_line(&String::from_utf8_lossy(&buffered[..end])).map_err(SendError::ProxyAnswer)?;
+        }
+        if buffered.len() >= MAX_HEAD {
+            return Err(SendError::Other("HTTP response headers exceed the configured limit".to_owned()));
+        }
+        stream.arm(deadline)?;
+        let mut input = [0u8; 4096];
+        match stream.read(&mut input) {
+            Ok(0) => return Err(SendError::ProxyAnswer(AnswerError::Truncated)),
+            Ok(n) => buffered.extend_from_slice(&input[..n]),
+            Err(e) => return Err(io_send_error(e)),
+        }
+    }
+}
+
+type Head = (u16, Option<String>, Vec<(String, String)>);
+
+/// A status line's code and reason phrase, as `http.ReadResponse` reads them.
+fn status_line(line: &str) -> Result<(u16, Option<String>), AnswerError> {
+    let (_, status) = line.split_once(' ').ok_or_else(|| AnswerError::MalformedResponse(line.to_owned()))?;
+    let status = status.trim_start_matches(' ');
+    let (code, reason) = match status.split_once(' ') {
+        Some((code, reason)) => (code, Some(reason.to_owned())),
+        None => (status, None),
+    };
+    if code.len() != 3 {
+        return Err(AnswerError::MalformedStatusCode(code.to_owned()));
+    }
+    let code = code.parse::<u16>().map_err(|_| AnswerError::MalformedStatusCode(code.to_owned()))?;
+    Ok((code, reason))
+}
+
+/// `http.ReadResponse`'s reading of a status line and headers.
+fn parse_head(head: &[u8]) -> Result<Head, AnswerError> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let (code, reason) = status_line(lines.next().unwrap_or(""))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(|| AnswerError::MalformedHeader(line.to_owned()))?;
+        headers.push((name.to_owned(), value.trim().to_owned()));
+    }
+    Ok((code, reason, headers))
+}
+
+enum BodyMode {
+    Empty,
+    Length(u64),
+    Chunked { remaining: u64, separator_due: bool, done: bool },
+    Close,
+}
+
+/// h12tiny-client-sync's framing rules for a response body.
+fn body_mode(headers: &[(String, String)], status: u16, head_request: bool) -> Result<BodyMode, SendError> {
+    if head_request || (100..200).contains(&status) || status == 204 || status == 304 {
+        return Ok(BodyMode::Empty);
+    }
+    let codings: Vec<&str> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding")).flat_map(|(_, v)| v.split(',')).map(str::trim).filter(|v| !v.is_empty()).collect();
+    let lengths: Vec<&str> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length")).map(|(_, v)| v.trim()).collect();
+    if !codings.is_empty() {
+        if !lengths.is_empty() || codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
+            return Err(SendError::Other("HTTP response has unsupported or ambiguous transfer framing".to_owned()));
+        }
+        return Ok(BodyMode::Chunked { remaining: 0, separator_due: false, done: false });
+    }
+    let mut length = None;
+    for value in lengths {
+        let value = value.parse::<u64>().map_err(|_| SendError::Other("HTTP Content-Length was invalid".to_owned()))?;
+        if length.is_some_and(|l| l != value) {
+            return Err(SendError::Other("HTTP response has conflicting Content-Length values".to_owned()));
+        }
+        length = Some(value);
+    }
+    Ok(length.map_or(BodyMode::Close, BodyMode::Length))
+}
+
+/// A response body read from a proxied connection.
+struct ProxiedBody {
+    stream: Stream,
+    buffered: Vec<u8>,
+    mode: BodyMode,
+}
+
+impl ProxiedBody {
+    fn read_raw(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if !self.buffered.is_empty() {
+            let n = output.len().min(self.buffered.len());
+            output[..n].copy_from_slice(&self.buffered[..n]);
+            self.buffered.drain(..n);
+            return Ok(n);
+        }
+        self.stream.read(output)
+    }
+
+    fn read_line(&mut self) -> io::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if self.read_raw(&mut byte)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP response ended in a chunk line"));
+            }
+            if byte[0] == b'\n' {
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(line);
+            }
+            if line.len() >= 8 * 1024 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk line exceeds the configured limit"));
+            }
+            line.push(byte[0]);
+        }
+    }
+}
+
+impl Read for ProxiedBody {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.mode {
+                BodyMode::Empty | BodyMode::Chunked { done: true, .. } | BodyMode::Length(0) => return Ok(0),
+                BodyMode::Close => return self.read_raw(output),
+                BodyMode::Length(remaining) => {
+                    let wanted = output.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    let n = self.read_raw(&mut output[..wanted])?;
+                    if n == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP response ended before its Content-Length"));
+                    }
+                    self.mode = BodyMode::Length(remaining - n as u64);
+                    return Ok(n);
+                }
+                BodyMode::Chunked { remaining: 0, separator_due, .. } => {
+                    if separator_due && !self.read_line()?.is_empty() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk data was not followed by CRLF"));
+                    }
+                    let line = self.read_line()?;
+                    let size = String::from_utf8_lossy(&line);
+                    let size = size.split(';').next().unwrap_or("").trim();
+                    let size = u64::from_str_radix(size, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP chunk size"))?;
+                    if size == 0 {
+                        while !self.read_line()?.is_empty() {}
+                        self.mode = BodyMode::Chunked { remaining: 0, separator_due: false, done: true };
+                        return Ok(0);
+                    }
+                    self.mode = BodyMode::Chunked { remaining: size, separator_due: false, done: false };
+                }
+                BodyMode::Chunked { remaining, .. } => {
+                    let wanted = output.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    let n = self.read_raw(&mut output[..wanted])?;
+                    if n == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP response ended in a chunk"));
+                    }
+                    let left = remaining - n as u64;
+                    self.mode = BodyMode::Chunked { remaining: left, separator_due: left == 0, done: false };
+                    return Ok(n);
+                }
+            }
+        }
     }
 }
 
@@ -172,18 +1317,23 @@ fn classify(error: h12tiny_client_sync::Error) -> SendError {
             None => SendError::Other(error.to_string()),
         },
         ErrorKind::Tls => match tls_error(&error) {
-            // rustls refuses any record whose first byte is not a TLS
-            // content type, which is how a plain HTTP answer arrives.
-            Some(rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType)) => SendError::NotTls,
-            Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => SendError::UnknownAuthority,
-            // rustls-platform-verifier reports Security.framework's
-            // errSecNotTrusted (-67843) only as text ending in its code.
-            Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) if other.to_string().ends_with(": -67843") => SendError::UnknownAuthority,
-            Some(other) => SendError::Tls(other.to_string()),
+            Some(tls) => classify_tls(tls),
             None => SendError::Tls(error.to_string()),
         },
-        ErrorKind::AbsoluteUriRequired | ErrorKind::InvalidPort | ErrorKind::UnsupportedScheme | ErrorKind::TlsUnavailable | ErrorKind::Alpn | ErrorKind::UnsupportedVersion | ErrorKind::UnsupportedUpgrade | ErrorKind::SendRequest | ErrorKind::Response | ErrorKind::InvalidTimeout => SendError::Other(error.to_string()),
         _ => SendError::Other(error.to_string()),
+    }
+}
+
+fn classify_tls(error: &rustls::Error) -> SendError {
+    match error {
+        // rustls refuses any record whose first byte is not a TLS
+        // content type, which is how a plain HTTP answer arrives.
+        rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => SendError::NotTls,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => SendError::UnknownAuthority,
+        // rustls-platform-verifier reports Security.framework's
+        // errSecNotTrusted (-67843) only as text ending in its code.
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) if other.to_string().ends_with(": -67843") => SendError::UnknownAuthority,
+        other => SendError::Tls(other.to_string()),
     }
 }
 
@@ -217,5 +1367,84 @@ impl ServerCertVerifier for AnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn via(p: &Proxies, scheme: &str, host: &str, port: u16) -> Option<String> {
+        p.proxy_for(scheme, host, port).unwrap().map(|u| format!("{}://{}", u.scheme, u.host))
+    }
+
+    #[test]
+    fn proxies_are_chosen_as_gos_proxy_func_chooses_them() {
+        let p = Proxies::new("", "http://proxy:3128", "internal.example, 10.0.0.0/8,.corp,*.wild,192.168.1.1:5000,registry.port:443,[::2]:80,::3,[::4]", false);
+        assert_eq!(via(&p, "https", "registry.example", 443).as_deref(), Some("http://proxy:3128"));
+        assert_eq!(via(&p, "http", "registry.example", 80), None, "HTTP_PROXY is not set");
+        for (host, port) in [("localhost", 5000), ("127.0.0.1", 5000), ("::1", 443), ("internal.example", 443), ("a.internal.example", 443), ("10.1.2.3", 5000), ("r.corp", 443), ("x.wild", 443), ("192.168.1.1", 5000), ("registry.port", 443), ("::2", 80), ("::3", 443)] {
+            assert_eq!(via(&p, "https", host, port), None, "{host}:{port} is exempt");
+        }
+        for (host, port) in [("notinternal.example", 443), ("corp", 443), ("wild", 443), ("192.168.1.1", 443), ("registry.port", 5000), ("::2", 443), ("::4", 443), ("11.0.0.1", 443)] {
+            assert!(via(&p, "https", host, port).is_some(), "{host}:{port} is proxied");
+        }
+        assert_eq!(via(&Proxies::new("", "http://p", "a.test,*,b.test", false), "https", "r.example", 443), None);
+        assert_eq!(via(&Proxies::new("http://p", "", "", false), "http", "r.example", 80).as_deref(), Some("http://p"));
+        assert!(matches!(Proxies::new("http://p", "", "r.example", true).proxy_for("http", "r.example", 80), Err(SendError::ProxyInCgi)), "the CGI refusal comes before NO_PROXY");
+        assert_eq!(via(&Proxies::new("", "", "", true), "http", "r.example", 80), None);
+    }
+
+    #[test]
+    fn proxy_urls_parse_as_gos_url_parse_reads_them() {
+        let parsed = |v: &str| parse_proxy(v).map(|u| (u.scheme.clone(), u.address(), u.authorization()));
+        assert_eq!(parsed("http://u:p%20w@proxy:3128/x"), Some(("http".to_owned(), ("proxy".to_owned(), 3128), Some(format!("Basic {}", crate::b64::encode(b"u:p w"))))));
+        assert_eq!(parsed("127.0.0.1:3128"), Some(("http".to_owned(), ("127.0.0.1".to_owned(), 3128), None)));
+        assert_eq!(parsed("proxy.example"), Some(("http".to_owned(), ("proxy.example".to_owned(), 80), None)));
+        assert_eq!(parsed("HTTPS://[::1]"), Some(("https".to_owned(), ("::1".to_owned(), 443), None)));
+        assert_eq!(parsed("socks5h://@s"), Some(("socks5h".to_owned(), ("s".to_owned(), 1080), Some(format!("Basic {}", crate::b64::encode(b":"))))));
+        assert_eq!(parsed("http://[::1").map(|p| p.1), Some(("http".to_owned(), 80)), "the http:// retry reads `http:` as the host");
+        assert_eq!(parsed("http://p:x").map(|p| p.1), Some(("http".to_owned(), 80)));
+        assert_eq!(parsed("http://u%zz@p"), None, "the retry's path holds a bad escape");
+        assert_eq!(parsed("http://p/%zz"), None);
+        assert_eq!(parsed("http://p\n"), None);
+        assert_eq!(parsed(""), None);
+    }
+
+    #[test]
+    fn proxied_bodies_follow_their_framing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for answer in [&b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nT: v\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwxyzTRAILING", b"HTTP/1.1 200 OK\r\n\r\nto the end", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let _ = conn.read(&mut request).unwrap();
+                conn.write_all(answer).unwrap();
+            }
+        });
+        let body = |expect_ok: bool| {
+            let stream = Stream::Tcp(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            let request = http::Request::builder().uri(format!("http://127.0.0.1:{port}/")).body(Vec::new()).unwrap();
+            let mut response = exchange(stream, request, Target::Origin, None, Some(Duration::from_secs(5))).unwrap();
+            let mut text = Vec::new();
+            let read = response.read_to_end(&mut text);
+            assert_eq!(read.is_ok(), expect_ok);
+            String::from_utf8(text).unwrap()
+        };
+        assert_eq!(body(true), "abcde");
+        assert_eq!(body(true), "wxyz");
+        assert_eq!(body(true), "to the end");
+        assert_eq!(body(false), "short");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn status_lines_are_refused_as_go_refuses_them() {
+        assert_eq!(status_line("HTTP/1.1 407 Proxy Authentication Required"), Ok((407, Some("Proxy Authentication Required".to_owned()))));
+        assert_eq!(status_line("HTTP/1.1 407"), Ok((407, None)));
+        assert_eq!(status_line("SSH-2.0-x"), Err(AnswerError::MalformedResponse("SSH-2.0-x".to_owned())));
+        assert_eq!(status_line("HTTP/1.1 20 OK"), Err(AnswerError::MalformedStatusCode("20".to_owned())));
+        assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\nbad").map(|h| h.0), Err(AnswerError::MalformedHeader("bad".to_owned())));
     }
 }
