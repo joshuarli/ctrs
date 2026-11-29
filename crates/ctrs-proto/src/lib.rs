@@ -460,6 +460,12 @@ pub mod net_opts {
     /// container's bridge port is isolated, so it reaches no other
     /// container on the network, only the bridge and what is beyond it.
     pub const ISOLATED: &str = "isolated";
+    /// `hostloopback=init`: TCP connections that processes in the named
+    /// child of the container's cgroup make to 127.0.0.0/8 reach the engine
+    /// host's loopback instead of the container's: the Mac's 127.0.0.1, or
+    /// a Linux host's own. The guest makes that cgroup before the container
+    /// starts; the container's other processes keep their own loopback.
+    pub const HOST_LOOPBACK: &str = "hostloopback";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {

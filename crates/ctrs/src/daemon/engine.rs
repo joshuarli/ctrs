@@ -3746,6 +3746,9 @@ fn net_opts(spec: &Spec, joined: Option<&str>, domainname: &str) -> Vec<String> 
     if !domainname.is_empty() {
         opts.push(format!("{}={domainname}", k::DOMAINNAME));
     }
+    if let Some(group) = super::builder::host_loopback_cgroup(&spec.labels) {
+        opts.push(format!("{}={group}", k::HOST_LOOPBACK));
+    }
     opts
 }
 
@@ -4230,6 +4233,20 @@ mod net_opts_tests {
         }))
         .unwrap();
         assert!(super::net_opts(&old, None, "").is_empty());
+    }
+
+    #[test]
+    fn only_the_builders_buildkitd_reaches_the_engine_hosts_loopback() {
+        let spec = |labels| -> super::Spec {
+            serde_json::from_value(serde_json::json!({
+                "image": "moby/buildkit", "image_id": "sha256:x", "entrypoint": [], "cmd": [], "env": [], "cwd": "", "user": "",
+                "auto_remove": false, "network_mode": "bridge", "labels": labels,
+            }))
+            .unwrap()
+        };
+        assert_eq!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "1"})), None, ""), ["hostloopback=init"]);
+        assert!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "0"})), None, "").is_empty());
+        assert!(super::net_opts(&spec(serde_json::json!({})), None, "").is_empty());
     }
 }
 

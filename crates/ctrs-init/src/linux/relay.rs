@@ -583,6 +583,16 @@ fn connect(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
 /// The reverse direction, for `host.docker.internal`: TCP connections a
 /// container makes to the reserved host address are redirected here.
 pub fn listen_host_bound(port: u16) -> io::Result<OwnedFd> {
+    listen_tcp([0; 4], port)
+}
+
+/// Where a container's `hostloopback` redirect lands: 127.0.0.1:`port` in
+/// its network namespace `netns`.
+pub fn listen_loopback_in(netns: &std::fs::File, port: u16) -> io::Result<OwnedFd> {
+    super::netlink::in_netns(netns, || listen_tcp([127, 0, 0, 1], port))
+}
+
+fn listen_tcp(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
     // SAFETY: plain socket setup; the fd is owned immediately.
     unsafe {
         let fd = sys::check(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "socket")?;
@@ -592,6 +602,7 @@ pub fn listen_host_bound(port: u16) -> io::Result<OwnedFd> {
         let mut a: libc::sockaddr_in = std::mem::zeroed();
         a.sin_family = libc::AF_INET as libc::sa_family_t;
         a.sin_port = port.to_be();
+        a.sin_addr.s_addr = u32::from_ne_bytes(ip);
         sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) as _, "bind")?;
         sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "listen")?;
         Ok(sock)
@@ -666,6 +677,33 @@ pub fn dial_leg(nat: &NatRelay, id: u16) -> Option<Relay> {
 }
 
 pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], nat: Option<&NatRelay>) -> Option<Relay> {
+    match accept_redirected(listener)? {
+        (client, Some(dst)) if dst.ip().octets() == host_addr => Some(to_mac_loopback(client, dst.port(), nat)),
+        (client, _) => Some(Relay::dead_one(client)),
+    }
+}
+
+/// One connection a container's `hostloopback` redirect sent to `listener`
+/// (see [`listen_loopback_in`]): relayed to the port it was made to on the
+/// engine host's loopback, the Mac's from the VM, a Linux host's own from
+/// its agent. A connection made to the listener itself is closed.
+pub fn accept_loopback(listener: &OwnedFd, nat: Option<&NatRelay>) -> Option<Relay> {
+    let (client, dst) = accept_redirected(listener)?;
+    let Some(dst) = dst.filter(|d| d.ip().is_loopback() && Some(d.port()) != local_port(listener)) else {
+        return Some(Relay::dead_one(client));
+    };
+    let (ip, port) = (dst.ip().octets(), dst.port());
+    if !super::transport::is_host_process() {
+        return Some(to_mac_loopback(client, port, nat));
+    }
+    match connect(ip, port) {
+        Ok(target) => Some(Relay { host: client, target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None }),
+        Err(_) => Some(Relay::dead_one(client)),
+    }
+}
+
+/// Accepts one connection and reads where it was going before a redirect.
+fn accept_redirected(listener: &OwnedFd) -> Option<(OwnedFd, Option<std::net::SocketAddrV4>)> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
@@ -673,36 +711,45 @@ pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], nat: Option<&Na
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let client = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: SO_ORIGINAL_DST fills a sockaddr_in with the pre-redirect destination.
-    let port = unsafe {
-        let mut dst: libc::sockaddr_in = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
-        const SO_ORIGINAL_DST: libc::c_int = 80;
-        if libc::getsockopt(client.as_raw_fd(), libc::SOL_IP, SO_ORIGINAL_DST, (&mut dst as *mut libc::sockaddr_in).cast(), &mut len) != 0 {
-            return Some(Relay::dead_one(client));
-        }
-        if dst.sin_addr.s_addr != u32::from_ne_bytes(host_addr) {
-            return Some(Relay::dead_one(client));
-        }
-        u16::from_be(dst.sin_port)
-    };
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    // SAFETY: sockaddr_in is plain data; all-zero is valid.
+    let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
+    // SAFETY: SO_ORIGINAL_DST fills a sockaddr_in of the stated length with the pre-redirect destination.
+    if unsafe { libc::getsockopt(client.as_raw_fd(), libc::SOL_IP, SO_ORIGINAL_DST, (&mut dst as *mut libc::sockaddr_in).cast(), &mut len) } != 0 {
+        return Some((client, None));
+    }
+    Some((client, Some(std::net::SocketAddrV4::new(dst.sin_addr.s_addr.to_ne_bytes().into(), u16::from_be(dst.sin_port)))))
+}
+
+fn local_port(sock: &OwnedFd) -> Option<u16> {
+    // SAFETY: sockaddr_in is plain data; all-zero is valid.
+    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
+    // SAFETY: getsockname into a sockaddr_in of the stated length.
+    if unsafe { libc::getsockname(sock.as_raw_fd(), (&mut a as *mut libc::sockaddr_in).cast(), &mut len) } != 0 {
+        return None;
+    }
+    Some(u16::from_be(a.sin_port))
+}
+
+/// Relays `client` to `port` on the Mac's loopback: over the NAT relay
+/// when there is one, else over vsock.
+fn to_mac_loopback(client: OwnedFd, port: u16, nat: Option<&NatRelay>) -> Relay {
     let mut target = [127, 0, 0, 1, 0, 0];
     target[4..].copy_from_slice(&port.to_be_bytes());
     if let Some(host) = nat.and_then(|nat| dial_nat(nat, NAT_HOST_BOUND, target)) {
-        return Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None });
+        return Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None };
     }
-    let Ok(host) = dial_host(HOST_FRAMED_VSOCK_PORT) else { return Some(Relay::dead_one(client)) };
-    // The Mac connects to its own loopback: services bound to 127.0.0.1 work.
-    let mut header = [127, 0, 0, 1, 0, 0];
-    header[4..].copy_from_slice(&port.to_be_bytes());
+    let Ok(host) = dial_host(HOST_FRAMED_VSOCK_PORT) else { return Relay::dead_one(client) };
     // SAFETY: a 6-byte write to a just-connected stream; the socket buffer is empty.
-    if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), 6) } != 6 {
-        return Some(Relay::dead_one(client));
+    if unsafe { libc::write(host.as_raw_fd(), target.as_ptr().cast(), 6) } != 6 {
+        return Relay::dead_one(client);
     }
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
-        return Some(Relay::dead_one(client));
+        return Relay::dead_one(client);
     }
-    Some(Relay {
+    Relay {
         host,
         target: Some(client),
         connected: true,
@@ -717,7 +764,7 @@ pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], nat: Option<&Na
         leg_id: 0,
         up_src: None,
         attach: None,
-    })
+    }
 }
 
 fn dial_host(port: u32) -> io::Result<OwnedFd> {
@@ -948,5 +995,55 @@ mod tests {
         fds.clear();
         relay.interest(&mut fds);
         assert_ne!(fds[0].events & libc::POLLIN, 0);
+    }
+
+    /// A fresh network namespace on its own thread, with loopback up.
+    fn scratch_netns() -> std::fs::File {
+        std::thread::spawn(|| {
+            // SAFETY: unshare with a valid flag; only this short-lived thread changes namespace.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "{}", std::io::Error::last_os_error());
+            let ns = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+            let mut nl = super::super::netlink::Netlink::open(libc::NETLINK_ROUTE).unwrap();
+            super::super::netlink::set_up(&mut nl, 1).unwrap();
+            ns
+        })
+        .join()
+        .unwrap()
+    }
+
+    fn connect_in(ns: &std::fs::File, port: u16) -> std::io::Result<std::net::TcpStream> {
+        super::super::netlink::in_netns(ns, || std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_secs(2)))
+    }
+
+    /// Needs root (a network namespace, nf_tables and cgroup2).
+    #[test]
+    fn only_the_named_cgroups_loopback_connections_are_redirected() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap().to_owned();
+        let port = 1026;
+        let ns = scratch_netns();
+        super::super::netlink::install_host_loopback(&ns, &own, port).unwrap();
+        let listener = super::listen_loopback_in(&ns, port).unwrap();
+        let _client = connect_in(&ns, 5555).expect("redirected to the listener");
+        let (_conn, dst) = super::accept_redirected(&listener).expect("accepted");
+        assert_eq!(dst, Some(std::net::SocketAddrV4::new([127, 0, 0, 1].into(), 5555)), "the original destination");
+        let _direct = connect_in(&ns, port).unwrap();
+        let relay = super::accept_loopback(&listener, None).expect("accepted");
+        assert!(relay.dead, "a connection to the listener itself is closed");
+
+        let other = format!("/sys/fs/cgroup/ctrs-loopback-test-{}", std::process::id());
+        std::fs::create_dir(&other).unwrap();
+        let ns = scratch_netns();
+        let installed = super::super::netlink::install_host_loopback(&ns, other.strip_prefix("/sys/fs/cgroup").unwrap(), port);
+        let _listener = super::listen_loopback_in(&ns, port).unwrap();
+        let refused = connect_in(&ns, 5555);
+        std::fs::remove_dir(&other).unwrap();
+        installed.unwrap();
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused, "another cgroup keeps its own loopback");
     }
 }

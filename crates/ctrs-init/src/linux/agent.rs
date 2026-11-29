@@ -375,6 +375,9 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             r.interest(&mut fds);
         }
         let mut hung = false;
+        for l in procs.values().filter_map(|p| p.run.loopback.as_ref()) {
+            fds.push(libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
         for p in procs.values() {
             // A hung-up pty polls as ready all the time; skip it a moment.
             if p.tty_hup.is_some_and(|t| t.elapsed() < TTY_HUP_WAIT) {
@@ -553,6 +556,12 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             }
             if let Some(l) = host_bound.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
                 while let Some(r) = super::relay::accept_host_bound(l, super::net::HOST_ADDR, nat_relay.as_ref()) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = procs.values().filter_map(|p| p.run.loopback.as_ref()).find(|l| l.as_raw_fd() == pfd.fd) {
+                while let Some(r) = super::relay::accept_loopback(l, nat_relay.as_ref()) {
                     relays.push(r);
                 }
                 continue;

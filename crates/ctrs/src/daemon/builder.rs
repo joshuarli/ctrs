@@ -93,6 +93,13 @@ fn emulator_version_of(image_id: &str) -> &'static str {
 /// Marks the container as ctrs's builder. It stays in `docker ps`, as
 /// buildx's does on any engine.
 const LABEL: &str = "dev.ctrs.builder";
+/// The cgroup the pinned BuildKit image moves buildkitd into at start
+/// (`BUILDKIT_SETUP_CGROUPV2_ROOT=1`); its build steps run in others.
+const BUILDKITD_CGROUP: &str = "init";
+
+pub fn host_loopback_cgroup(labels: &Value) -> Option<&'static str> {
+    labels.get(LABEL).is_some_and(|v| v == "1").then_some(BUILDKITD_CGROUP)
+}
 /// Per build: the context and registry logins, in the builder's own /tmp.
 const WORK: &str = "/tmp/ctrs-build";
 /// Largest bare Dockerfile (a body that isn't an archive) read into memory.
@@ -143,10 +150,6 @@ pub struct BuilderSnapshot {
     /// buildkitd was started with the TCP listener the h2c endpoints
     /// need (containers predating it only serve buildctl over exec).
     pub tcp: bool,
-    /// `localhost` in buildkitd also reaches the host's loopback, where
-    /// published ports are, as it does for dockerd building with the
-    /// docker driver: `FROM` and `--push` to `localhost:PORT` work.
-    pub host_localhost: bool,
     pub created: SystemTime,
 }
 
@@ -165,7 +168,6 @@ fn snapshot(c: &super::engine::Container) -> BuilderSnapshot {
             .iter()
             .any(|a| a.contains("0.0.0.0:1234"))
             && c.spec.cmd.iter().any(|a| a.contains("buildkitd.sock")),
-        host_localhost: c.spec.extra_hosts.iter().any(|h| *h == format!("{}\tlocalhost", super::ports::HOST_ADDR)),
         created: c.created,
     }
 }
@@ -247,7 +249,7 @@ fn classify(snap: Option<&BuilderSnapshot>) -> Assessment {
     if !s.owned {
         return Assessment::Foreign;
     }
-    if s.image_id == managed().config && s.tcp && s.host_localhost {
+    if s.image_id == managed().config && s.tcp {
         return Assessment::Matching;
     }
     // A paused container is never in the replaceable set, whatever its
@@ -620,9 +622,6 @@ fn create_body() -> Value {
         "Labels": {LABEL: "1"},
         "HostConfig": {
             "Privileged": true,
-            // Go's dialer tries each address of a name in /etc/hosts order:
-            // buildkitd's own loopback first, then the host's.
-            "ExtraHosts": ["localhost:host-gateway"],
             "Mounts": [{"Type": "volume", "Source": volume_name(), "Target": "/var/lib/buildkit"}],
             "RestartPolicy": {"Name": "no"},
         },
@@ -1784,7 +1783,6 @@ mod tests {
             image_id: image_id.into(),
             owned,
             tcp: true,
-            host_localhost: true,
             created: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         }
     }
@@ -1826,11 +1824,6 @@ mod tests {
 
         assert_eq!(classify(Some(&snap(false, Status::Running, false, m.config))), Assessment::Foreign);
         assert_eq!(classify(Some(&snap(false, Status::Exited, false, &stale))), Assessment::Foreign);
-        // A pinned builder made before localhost reached the host is
-        // replaced like a stale image, so localhost registries work.
-        let without_alias = |status| BuilderSnapshot { host_localhost: false, ..snap(true, status, false, m.config) };
-        assert_eq!(classify(Some(&without_alias(Status::Exited))), Assessment::StaleStopped);
-        assert_eq!(classify(Some(&without_alias(Status::Running))), Assessment::StaleRunning);
     }
 
     #[test]

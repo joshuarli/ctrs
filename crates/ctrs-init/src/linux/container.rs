@@ -86,6 +86,8 @@ pub struct Process {
     /// the host's and for execs. Says whether a namespace outlives this
     /// container (see `teardown`).
     pub netns: u64,
+    /// Where its `hostloopback` redirect lands.
+    pub loopback: Option<OwnedFd>,
     /// A container sharing another PID namespace (`--pid host` or
     /// `container:`) is not that namespace's init, so its other processes
     /// do not die with its main one: they are killed then, as runc does.
@@ -492,6 +494,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         }
     };
     let mut veths = Vec::new();
+    let mut loopback = None;
     // Not bridged, but with sysctls to write: no network to wait for.
     if let Some(go) = go.take_if(|_| !bridged) {
         drop(prepared.net_ready.take());
@@ -536,6 +539,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             let servers: Vec<[u8; 4]> = net_opts::values(spec.net.opts, net_opts::NAMESERVER).filter_map(net::parse_ip).collect();
             net.dns.set_upstream(spec.net.ip, servers);
         }
+        if let Some(group) = net_opts::values(spec.net.opts, net_opts::HOST_LOOPBACK).next() {
+            loopback = Some(host_loopback(pid, &cgroup, group).map_err(|e| kill_child(io::Error::new(e.kind(), format!("network: host loopback: {e}"))))?);
+        }
         super::hostopts::apply_sysctls(pid, &host.sysctls).map_err(kill_child)?;
         // SAFETY: one byte to a pipe we own: "your network is ready".
         unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
@@ -557,9 +563,25 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         dns_entries: (bridged && embedded_dns).then(|| (spec.net.bridge.to_owned(), spec.net.ip)).into_iter().collect(),
         veths,
         netns,
+        loopback,
         shares_pid_ns,
         teardown: Some(Teardown { base, rootfs, cgroup, remove, kill_rest: shares_pid_ns }),
     })
+}
+
+fn host_loopback(pid: libc::pid_t, cgroup: &Path, group: &str) -> io::Result<OwnedFd> {
+    if group.is_empty() || group == "." || group == ".." || group.contains('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{group:?} is not a cgroup name")));
+    }
+    let dir = cgroup.join(group);
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let path = dir.strip_prefix(CGROUP_ROOT).ok().and_then(Path::to_str).ok_or_else(|| io::Error::other(format!("{} is outside {CGROUP_ROOT}", dir.display())))?;
+    let netns = fs::File::open(format!("/proc/{pid}/ns/net"))?;
+    super::netlink::install_host_loopback(&netns, &format!("/{path}"), net::HOST_RELAY_PORT)?;
+    super::relay::listen_loopback_in(&netns, net::HOST_RELAY_PORT)
 }
 
 /// The container's own seccomp profile, compiled for this kernel.
@@ -770,6 +792,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         dns_entries: Vec::new(),
         veths: Vec::new(),
         netns: 0,
+        loopback: None,
         shares_pid_ns: false,
         teardown: None,
     })

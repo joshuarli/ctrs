@@ -813,6 +813,57 @@ fn host_relay_guard(port: u16) -> Msg {
     rule
 }
 
+/// `struct xt_cgroup_info_v2` (revision 2 of xt_cgroup): four flag bytes,
+/// a 512-byte path, then a kernel pointer aligned to 8.
+const XT_CGROUP_V2_SIZE: usize = 528;
+const XT_CGROUP_PATH_MAX: usize = 512;
+
+/// The path is resolved from the cgroup namespace root of the process that adds the rule.
+fn cgroup_match_info(cgroup: &str) -> io::Result<[u8; XT_CGROUP_V2_SIZE]> {
+    if cgroup.len() >= XT_CGROUP_PATH_MAX || cgroup.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("cgroup path {cgroup:?} does not fit xt_cgroup")));
+    }
+    let mut info = [0u8; XT_CGROUP_V2_SIZE];
+    info[0] = 1; // has_path
+    info[4..4 + cgroup.len()].copy_from_slice(cgroup.as_bytes());
+    Ok(info)
+}
+
+fn host_loopback_table(cgroup: &str, port: u16) -> io::Result<Vec<Msg>> {
+    let info = cgroup_match_info(cgroup)?;
+    let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
+    begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut table = nft(NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+    table.attr_str(1, "ctrs");
+    let chain = nat_chain("output", 3, -100);
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "output");
+    rule.nest(4);
+    // payload daddr => reg 1; reg 1 &= 255.0.0.0; cmp eq 127.0.0.0
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &[255, 0, 0, 0]).end().nest(5).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[127, 0, 0, 0]).end().end().end();
+    // meta l4proto => reg 1; cmp eq tcp
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_TCP as u8]).end().end().end();
+    rule.nest(1).attr_str(1, "match").nest(2).attr_str(1, "cgroup").attr_be32(2, 2).attr(3, &info).end().end();
+    // immediate reg 1 = port; redir to it
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "redir").nest(2).attr_be32(1, 1).end().end();
+    rule.end();
+    let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
+    end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    Ok(vec![begin, table, chain, rule, end])
+}
+
+/// The cgroup must exist: the kernel resolves the path when the rule is added.
+pub fn install_host_loopback(netns: &std::fs::File, cgroup: &str, port: u16) -> io::Result<()> {
+    let mut msgs = host_loopback_table(cgroup, port)?;
+    let mut nl = in_netns(netns, || Netlink::open(libc::NETLINK_NETFILTER))?;
+    nl.request(&mut msgs)
+}
+
 /// A published port's DNAT rules: one, or with `local` (a kernel without
 /// nft_fib_ipv4, so no `fib daddr type local`) one per address of this
 /// machine for a port published on every address.

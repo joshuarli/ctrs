@@ -32,8 +32,8 @@ usage() {
   exit 2
 }
 
-CASES_DEFAULT="tagged provenance-default untagged load push output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
-CASES_CONTAINER="tagged untagged load push push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
+CASES_DEFAULT="tagged provenance-default untagged load push push-loopback loopback-steps output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
+CASES_CONTAINER="tagged untagged load push push-loopback loopback-steps push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
 
 CASES_EXTRA="engine-restart"
 
@@ -275,6 +275,42 @@ case_push() {
   else
     check "image ls after push" "$(listed "$REG/compat/$CASE:v1")" absent
   fi
+}
+
+# push-loopback: --push to the registry by its published address on the
+# engine host's loopback. The default driver pushes from the engine host,
+# where 127.0.0.1 is that host's; a docker-container builder dials its own
+# loopback, where nothing listens.
+case_push_loopback() {
+  build -t "$CLIENT_REG/compat/$CASE:v1" --push
+  if [ "$DRIVER" = default ]; then
+    check "build exit" "$RC" 0
+    check "registry label" "$(registry "compat/$CASE" v1 label)" "$CASE-$RUN"
+    expect_image "$CLIENT_REG/compat/$CASE:v1"
+  else
+    check "build exit" "$RC" 1
+    contains "push error" "$(cat "$LOG")" "connection refused"
+    check "registry after the failed push" "$(registry "compat/$CASE" v1 exists | cut -c1-7)" missing
+  fi
+}
+
+# loopback-steps: a build step's loopback is its own on both drivers. It
+# reaches what it serves there itself, and the registry's published port
+# at 127.0.0.1 is not the engine host's.
+case_loopback_steps() {
+  cat > "$CTX/Dockerfile.loopback" <<'DOCKERFILE'
+FROM alpine:3.22 AS probe
+ARG MSG
+ARG PORT
+RUN (nc -l -p 5999 -s 127.0.0.1 > /own &) ; sleep 1; echo "$MSG" | nc 127.0.0.1 5999; sleep 1; \
+    wget -q -T 3 -O /registry "http://127.0.0.1:$PORT/v2/" || echo unreachable > /registry
+FROM scratch
+COPY --from=probe /own /registry /
+DOCKERFILE
+  build -f "$CTX/Dockerfile.loopback" --build-arg "PORT=$PORT" -o "type=local,dest=$SCRATCH/$CASE"
+  check "build exit" "$RC" 0
+  check "the step's own loopback" "$(cat "$SCRATCH/$CASE/own" 2>&1)" "$CASE-$RUN"
+  check "the registry at the step's 127.0.0.1" "$(cat "$SCRATCH/$CASE/registry" 2>&1)" unreachable
 }
 
 case_output_image() {
