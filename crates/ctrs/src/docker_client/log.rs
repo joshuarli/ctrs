@@ -64,6 +64,10 @@ pub fn debug(message: &str, fields: &[(&str, &str)]) {
     log(Level::Debug, message, fields);
 }
 
+pub fn info(message: &str, fields: &[(&str, &str)]) {
+    log(Level::Info, message, fields);
+}
+
 pub fn warn(message: &str, fields: &[(&str, &str)]) {
     log(Level::Warning, message, fields);
 }

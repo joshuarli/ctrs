@@ -2,9 +2,10 @@
 //! `internal/registryclient` and `internal/registry` endpoints over the
 //! registry client of `docker/distribution` v2.8.3 (its ping, challenges,
 //! token and basic authentication, manifest and blob requests, and error
-//! decoding), with their error text. Requests go over the engine's HTTP(S)
-//! stack, `ctrs_image::http_client`, one connection each, as Docker's
-//! transport disables keep-alives.
+//! decoding), with their error text; and the client-side login `login`
+//! falls back to without an engine (`internal/registry` `Service.Auth`).
+//! Requests go over the engine's HTTP(S) stack, `ctrs_image::http_client`,
+//! one connection each, as Docker's transport disables keep-alives.
 
 use std::io::Read;
 use std::rc::Rc;
@@ -23,6 +24,8 @@ use super::auth;
 use super::auth::AuthConfig;
 use super::base64;
 use super::base64::Alphabet;
+use super::gotype;
+use super::log;
 use super::manifest::Descriptor;
 use super::manifest::ImageManifest;
 use super::manifest::Platform;
@@ -1058,7 +1061,30 @@ fn decode_errors(body: &[u8]) -> Result<Vec<RegistryError>, String> {
 #[derive(Debug)]
 enum Handlers {
     RegistryToken(String),
-    Credentials { auth: AuthConfig, scopes: Vec<String>, cached: Option<(String, SystemTime)> },
+    Credentials { auth: AuthConfig, scopes: Vec<String>, cached: Option<(String, SystemTime)>, client: TokenClient },
+}
+
+/// Whose token handler asks, which decides the options distribution's
+/// `TokenHandlerOptions` get and what its credential store does with a
+/// refresh token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenClient {
+    /// `manifest`'s: distribution's default client ID, and a store that
+    /// drops refresh tokens (`staticCredentialStore`).
+    Manifest,
+    /// The client-side login's: `OfflineAccess`, the client ID `docker`,
+    /// and a store that keeps a refresh token as the identity token
+    /// (`loginCredentialStore`).
+    Login,
+}
+
+impl TokenClient {
+    fn id(self) -> &'static str {
+        match self {
+            TokenClient::Manifest => "registry-client",
+            TokenClient::Login => "docker",
+        }
+    }
 }
 
 /// `auth.NewAuthorizer`: the challenges the ping found, and the handlers.
@@ -1069,7 +1095,7 @@ struct Authorizer {
 }
 
 impl Authorizer {
-    fn authorize(&mut self, transport: &Transport, url: &Url, headers: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn authorize(&mut self, transport: &Transport, url: &Url, headers: &mut Vec<(String, String)>) -> Result<(), RegistryError> {
         let ping_path = match (url.path.find("/v2/"), url.path.find("/v1/")) {
             (Some(i), _) => url.path[..i + 4].to_owned(),
             (None, Some(i)) => format!("{}/v2/", &url.path[..i]),
@@ -1083,14 +1109,14 @@ impl Authorizer {
                     set_header(headers, "Authorization", format!("Bearer {token}"));
                 }
             }
-            Handlers::Credentials { auth, scopes, cached } => {
+            Handlers::Credentials { auth, scopes, cached, client } => {
                 for c in challenges.iter().filter(|c| c.scheme == "bearer") {
-                    let token = bearer_token(transport, auth, scopes, cached, c, url)?;
+                    let token = bearer_token(transport, auth, *client, scopes, cached, c, url)?;
                     set_header(headers, "Authorization", format!("Bearer {token}"));
                 }
                 for _ in challenges.iter().filter(|c| c.scheme == "basic") {
                     if auth.username.is_empty() || auth.password.is_empty() {
-                        return Err("no basic auth credentials".to_owned());
+                        return Err(RegistryError::Other("no basic auth credentials".to_owned()));
                     }
                     set_header(headers, "Authorization", basic_header(&auth.username, &auth.password));
                 }
@@ -1106,8 +1132,9 @@ fn basic_header(user: &str, password: &str) -> String {
 
 /// `tokenHandler.AuthorizeRequest`'s token: the cached one while it
 /// lasts, else a fresh one; a blob mount's `from` repository adds a pull
-/// scope and is never cached.
-fn bearer_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], cached: &mut Option<(String, SystemTime)>, challenge: &Challenge, url: &Url) -> Result<String, String> {
+/// scope and is never cached. The login's store keeps a refresh token the
+/// token service hands out as the identity token.
+fn bearer_token(transport: &Transport, auth: &mut AuthConfig, client: TokenClient, scopes: &[String], cached: &mut Option<(String, SystemTime)>, challenge: &Challenge, url: &Url) -> Result<String, RegistryError> {
     let mut wanted = scopes.to_vec();
     let mut added = false;
     if let Some(from) = url.query_value("from").filter(|f| !f.is_empty()) {
@@ -1123,16 +1150,27 @@ fn bearer_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], cac
     {
         return Ok(token.clone());
     }
-    let (token, expires) = fetch_token(transport, auth, &wanted, challenge)?;
-    if !added {
-        *cached = Some((token.clone(), expires));
+    let grant = fetch_token(transport, auth, client, &wanted, challenge)?;
+    if let Some(refresh) = grant.refresh.filter(|_| client == TokenClient::Login) {
+        auth.identity_token = refresh;
     }
-    Ok(token)
+    if !added {
+        *cached = Some((grant.token.clone(), grant.expires));
+    }
+    Ok(grant.token)
+}
+
+/// A token service's answer: the token, when it expires, and a refresh
+/// token when it handed one out.
+struct Grant {
+    token: String,
+    expires: SystemTime,
+    refresh: Option<String>,
 }
 
 /// `tokenHandler.fetchToken`.
-fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], challenge: &Challenge) -> Result<(String, SystemTime), String> {
-    let Some(realm) = challenge.param("realm") else { return Err("no realm specified for token auth challenge".to_owned()) };
+fn fetch_token(transport: &Transport, auth: &AuthConfig, client: TokenClient, scopes: &[String], challenge: &Challenge) -> Result<Grant, RegistryError> {
+    let Some(realm) = challenge.param("realm") else { return Err(RegistryError::Other("no realm specified for token auth challenge".to_owned())) };
     let realm = Url::parse(realm).unwrap_or(Url { scheme: String::new(), authority: String::new(), path: realm.to_owned(), query: String::new() });
     let service = challenge.param("service").unwrap_or("").to_owned();
     let ((response, _), oauth) = if auth.identity_token.is_empty() {
@@ -1143,27 +1181,32 @@ fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], chal
         for scope in scopes {
             pairs.push(("scope".to_owned(), scope.clone()));
         }
+        if client == TokenClient::Login {
+            pairs.push(("offline_token".to_owned(), "true".to_owned()));
+            pairs.push(("client_id".to_owned(), client.id().to_owned()));
+        }
         let mut headers = Vec::new();
         if !auth.username.is_empty() && !auth.password.is_empty() {
             pairs.push(("account".to_owned(), auth.username.clone()));
             headers.push(("Authorization".to_owned(), basic_header(&auth.username, &auth.password)));
         }
         let url = Url { query: encode_query(&pairs), ..realm };
-        (exchange(transport, None, Outgoing { method: "GET", url, headers, body: Vec::new() }, Some(CLIENT_TIMEOUT))?, false)
+        (exchange(transport, None, Outgoing { method: "GET", url, headers, body: Vec::new() }, Some(CLIENT_TIMEOUT)).map_err(Unanswered::into_error)?, false)
     } else {
-        let form = vec![("scope".to_owned(), scopes.join(" ")), ("service".to_owned(), service), ("client_id".to_owned(), "registry-client".to_owned()), ("grant_type".to_owned(), "refresh_token".to_owned()), ("refresh_token".to_owned(), auth.identity_token.clone())];
+        let form = vec![("scope".to_owned(), scopes.join(" ")), ("service".to_owned(), service), ("client_id".to_owned(), client.id().to_owned()), ("grant_type".to_owned(), "refresh_token".to_owned()), ("refresh_token".to_owned(), auth.identity_token.clone())];
         let headers = vec![("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
-        (exchange(transport, None, Outgoing { method: "POST", url: realm, headers, body: encode_query(&form).into_bytes() }, Some(CLIENT_TIMEOUT))?, true)
+        (exchange(transport, None, Outgoing { method: "POST", url: realm, headers, body: encode_query(&form).into_bytes() }, Some(CLIENT_TIMEOUT)).map_err(Unanswered::into_error)?, true)
     };
     if !(200..=399).contains(&response.status) {
-        return Err(handle_error_response(response).to_string());
+        return Err(handle_error_response(response));
     }
     let body = read_all(response)?;
-    let undecodable = |e: String| format!("unable to decode token response: {e}");
+    let undecodable = |e: String| RegistryError::Other(format!("unable to decode token response: {e}"));
     let (doc, _) = value::decode_members(&body).map_err(|e| undecodable(e.text()))?;
     let g = GoDecoder::new(if oauth { "auth.postTokenResponse" } else { "auth.getTokenResponse" });
     let mut token = String::new();
     let mut access = String::new();
+    let mut refresh = String::new();
     let mut expires_in = 0i64;
     let mut issued = None;
     for (key, v) in g.object(&doc).map_err(undecodable)? {
@@ -1171,6 +1214,8 @@ fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], chal
             token = g.string(v, "token", &token).map_err(undecodable)?;
         } else if folds(key, "access_token") {
             access = g.string(v, "access_token", &access).map_err(undecodable)?;
+        } else if folds(key, "refresh_token") {
+            refresh = g.string(v, "refresh_token", &refresh).map_err(undecodable)?;
         } else if folds(key, "expires_in") {
             expires_in = g.int(v, "expires_in", "int", expires_in).map_err(undecodable)?;
         } else if folds(key, "issued_at") {
@@ -1181,6 +1226,7 @@ fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], chal
             };
         }
     }
+    let refresh = (!refresh.is_empty() && !(oauth && refresh == auth.identity_token)).then_some(refresh);
     if oauth {
         token = access;
     } else {
@@ -1188,12 +1234,12 @@ fn fetch_token(transport: &Transport, auth: &AuthConfig, scopes: &[String], chal
             token = access;
         }
         if token.is_empty() {
-            return Err("authorization server did not include a token in the response".to_owned());
+            return Err(RegistryError::Other("authorization server did not include a token in the response".to_owned()));
         }
     }
     let lifetime = u64::try_from(expires_in).unwrap_or(0).max(MINIMUM_TOKEN_LIFETIME);
     let issued = issued.unwrap_or_else(SystemTime::now);
-    Ok((token, issued + Duration::from_secs(lifetime)))
+    Ok(Grant { token, expires: issued + Duration::from_secs(lifetime), refresh })
 }
 
 /// `time.Parse(time.RFC3339, …)`, as Unix time.
@@ -1323,10 +1369,29 @@ struct Outgoing {
     body: Vec<u8>,
 }
 
+/// A request that got no answer: Go's `*url.Error` text, and the
+/// authorizer's own error when it was the authorizer that failed, which
+/// `translateV2AuthError` looks into.
+#[derive(Debug)]
+struct Unanswered {
+    text: String,
+    authorizer: Option<RegistryError>,
+}
+
+impl Unanswered {
+    fn transport(text: String) -> Unanswered {
+        Unanswered { text, authorizer: None }
+    }
+
+    fn into_error(self) -> RegistryError {
+        RegistryError::Other(self.text)
+    }
+}
+
 /// One request through Docker's registry transport: the `User-Agent`, the
 /// authorizer when there is one, on each hop; Go's redirect rules.
 /// Returns the response and the URL of the request that got it.
-fn exchange(transport: &Transport, mut authorizer: Option<&mut Authorizer>, request: Outgoing, timeout: Option<Duration>) -> Result<(HttpResponse, Url), String> {
+fn exchange(transport: &Transport, mut authorizer: Option<&mut Authorizer>, request: Outgoing, timeout: Option<Duration>) -> Result<(HttpResponse, Url), Unanswered> {
     let Outgoing { method: first_method, mut url, headers: mut base, mut body } = request;
     let mut method = first_method;
     let origin = url.canonical_host();
@@ -1334,19 +1399,21 @@ fn exchange(transport: &Transport, mut authorizer: Option<&mut Authorizer>, requ
     loop {
         let mut hop = base.clone();
         set_header(&mut hop, "User-Agent", transport.user_agent.clone());
-        if let Some(a) = authorizer.as_deref_mut() {
-            a.authorize(transport, &url, &mut hop).map_err(|e| url_error(first_method, &url.text(), &e))?;
+        if let Some(a) = authorizer.as_deref_mut()
+            && let Err(e) = a.authorize(transport, &url, &mut hop)
+        {
+            return Err(Unanswered { text: url_error(first_method, &url.text(), &e.to_string()), authorizer: Some(e) });
         }
         if let Some(variable) = transport.proxies.proxy_for(&url) {
-            return Err(format!("ctrs client: {variable} names an HTTP proxy for {}, and ctrs client sends registry requests through no proxy; it does not fall back to Docker", url.text()));
+            return Err(Unanswered::transport(format!("ctrs client: {variable} names an HTTP proxy for {}, and ctrs client sends registry requests through no proxy; it does not fall back to Docker", url.text())));
         }
         let text = url.text();
-        let response = transport.http.send(HttpRequest { method, url: &text, headers: &hop, body: &body }, timeout).map_err(|e| url_error(first_method, &text, &send_error_text(&e, &url)))?;
+        let response = transport.http.send(HttpRequest { method, url: &text, headers: &hop, body: &body }, timeout).map_err(|e| Unanswered::transport(url_error(first_method, &text, &send_error_text(&e, &url))))?;
         let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
         let Some(location) = response.header("Location").filter(|_| redirect).map(str::to_owned) else { return Ok((response, url)) };
         let next = url.resolve(&location);
         if redirects == MAX_REDIRECTS {
-            return Err(url_error(first_method, &next.text(), "stopped after 10 redirects"));
+            return Err(Unanswered::transport(url_error(first_method, &next.text(), "stopped after 10 redirects")));
         }
         redirects += 1;
         if matches!(response.status, 301..=303) && method != "GET" && method != "HEAD" {
@@ -1419,7 +1486,7 @@ impl Repository {
     }
 
     fn send(&mut self, method: &'static str, url: &Url, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<HttpResponse, RegistryError> {
-        exchange(&self.transport, Some(&mut self.authorizer), Outgoing { method, url: url.clone(), headers, body }, None).map(|(r, _)| r).map_err(RegistryError::Other)
+        exchange(&self.transport, Some(&mut self.authorizer), Outgoing { method, url: url.clone(), headers, body }, None).map(|(r, _)| r).map_err(Unanswered::into_error)
     }
 
     /// `manifests.Get` by tag or digest.
@@ -1501,6 +1568,40 @@ impl Repository {
 
 /// What a blob mount did.
 #[derive(Debug, PartialEq, Eq)]
+/// Why one endpoint refused a login, and whether it was the credentials
+/// (`errdefs.IsUnauthorized`), which ends the login there.
+struct LoginRefused {
+    text: String,
+    unauthorized: bool,
+}
+
+/// The host a login's server address names: `url.Parse` of it, with
+/// `https://` first when it has no scheme of its own.
+fn server_host(address: &str) -> String {
+    let url = if address.starts_with("https://") || address.starts_with("http://") { address.to_owned() } else { format!("https://{address}") };
+    let authority = Url::parse(&url).map(|u| u.authority).unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or("").to_owned()
+}
+
+/// containerd's `errhttp.ToNative` of a status, as the error a failed
+/// login wraps.
+fn native_status_error(status: u16) -> String {
+    match status {
+        304 => "not modified".to_owned(),
+        400 => "invalid argument".to_owned(),
+        401 => "unauthorized".to_owned(),
+        403 => "permission denied".to_owned(),
+        404 => "not found".to_owned(),
+        409 => "conflict".to_owned(),
+        412 => "failed precondition".to_owned(),
+        429 => "resource exhausted".to_owned(),
+        500 => "internal".to_owned(),
+        501 => "not implemented".to_owned(),
+        503 => "unavailable".to_owned(),
+        other => format!("unexpected status {other}"),
+    }
+}
+
 pub enum Mounted {
     Mounted,
     /// The registry opened an upload instead (`ErrBlobCreated`).
@@ -1540,13 +1641,13 @@ impl RegistryClient {
         let base = Url::parse(&endpoint.base()).expect("an endpoint is an absolute URL");
         let ping = Url { path: "/v2/".to_owned(), ..base.clone() };
         let pinged = exchange(&transport, None, Outgoing { method: "GET", url: ping, headers: Vec::new(), body: Vec::new() }, Some(CLIENT_TIMEOUT));
-        let (response, at) = pinged.map_err(|e| format!("failed to configure transport: error pinging v2 registry: {e}"))?;
+        let (response, at) = pinged.map_err(|e| format!("failed to configure transport: error pinging v2 registry: {}", e.text))?;
         let challenges = response_challenges(&response);
         drop(response);
         let key = format!("{}://{}{}", at.scheme, at.canonical_host(), at.path);
         let handlers = if auth.registry_token.is_empty() {
             let actions = if actions.is_empty() { "pull".to_owned() } else { actions.join(",") };
-            Handlers::Credentials { auth, scopes: vec![format!("repository:{repo}:{actions}")], cached: None }
+            Handlers::Credentials { auth, scopes: vec![format!("repository:{repo}:{actions}")], cached: None, client: TokenClient::Manifest }
         } else {
             Handlers::RegistryToken(auth.registry_token)
         };
@@ -1567,6 +1668,57 @@ impl RegistryClient {
                 self.transport(cli, endpoint, domain, repo, actions).map_err(Unreachable::Failed)
             }
         }
+    }
+
+    /// `Service.Auth` with no service options, as `loginClientSide` makes
+    /// it: no registry is insecure, so each is tried over HTTPS with its
+    /// certificate checked. Returns the identity token the token service
+    /// handed out, else an empty one.
+    pub fn login(&mut self, auth: &AuthConfig) -> Result<String, String> {
+        let host = if auth.server_address.is_empty() { "index.docker.io".to_owned() } else { server_host(&auth.server_address) };
+        let mut last = String::new();
+        for endpoint in endpoints(&host, false) {
+            match self.login_v2(auth, &endpoint) {
+                Ok(token) => return Ok(token),
+                Err(refused) if refused.unauthorized => return Err(refused.text),
+                Err(refused) => {
+                    let shown = format!("{{{} {}}}", endpoint.base(), gotype::ADDRESS);
+                    log::info("Error logging in to endpoint, trying next endpoint", &[("endpoint", &shown), ("error", &refused.text)]);
+                    last = refused.text;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// `loginV2`: a ping for the endpoint's challenges, then `/v2/` with
+    /// the credentials they ask for.
+    fn login_v2(&mut self, auth: &AuthConfig, endpoint: &Endpoint) -> Result<String, LoginRefused> {
+        let refused = |text: String| LoginRefused { text, unauthorized: false };
+        let transport = Transport { http: self.http(endpoint.skip_verify).map_err(refused)?, user_agent: self.user_agent.clone(), proxies: self.proxies.clone() };
+        let base = Url::parse(&endpoint.base()).expect("an endpoint is an absolute URL");
+        let v2 = Url { path: "/v2/".to_owned(), ..base };
+        let get = || Outgoing { method: "GET", url: v2.clone(), headers: Vec::new(), body: Vec::new() };
+        let (response, at) = exchange(&transport, None, get(), Some(CLIENT_TIMEOUT)).map_err(|e| refused(e.text))?;
+        let challenges = response_challenges(&response);
+        drop(response);
+        let key = format!("{}://{}{}", at.scheme, at.canonical_host(), at.path);
+        let handlers = Handlers::Credentials { auth: auth.clone(), scopes: Vec::new(), cached: None, client: TokenClient::Login };
+        let mut authorizer = Authorizer { challenges: vec![(key, challenges)], handlers };
+        let response = match exchange(&transport, Some(&mut authorizer), get(), Some(CLIENT_TIMEOUT)) {
+            Ok((response, _)) => response,
+            Err(e) => {
+                let unauthorized = matches!(e.authorizer, Some(RegistryError::Error { code: "UNAUTHORIZED", .. }));
+                return Err(LoginRefused { text: e.text, unauthorized });
+            }
+        };
+        let status = response.status;
+        if status != 200 {
+            let text = format!("login attempt to {} failed with status: {status} {}: {}", v2.text(), super::api::status_reason(status), native_status_error(status));
+            return Err(LoginRefused { text, unauthorized: status == 401 });
+        }
+        let Handlers::Credentials { auth, .. } = authorizer.handlers else { unreachable!("the login's handlers are credentials") };
+        Ok(auth.identity_token)
     }
 
     /// `iterateEndpoints`.

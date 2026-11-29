@@ -1,11 +1,12 @@
 //! `login` and `logout`: Docker's `cli/command/registry/login.go` and
-//! `logout.go`. The engine checks the credentials (`POST /auth`); they are
-//! stored as [`super::auth`] stores them, and only that entry changes.
+//! `logout.go`. The engine checks the credentials (`POST /auth`), or, when
+//! a new login gets no answer from the engine, the client checks them with
+//! the registry itself, as `loginClientSide` does; they are stored as
+//! [`super::auth`] stores them, and only that entry changes.
 //!
 //! Not implemented: Docker Hub's web-based (device code) login, which
-//! Docker uses when no username is given for Docker Hub, the revocation
-//! of its OAuth refresh token at logout, and the client-side login Docker
-//! falls back to when the engine cannot be reached.
+//! Docker uses when no username is given for Docker Hub, and the
+//! revocation of its OAuth refresh token at logout.
 
 use std::io::BufRead;
 use std::io::Read;
@@ -15,6 +16,7 @@ use super::api::Query;
 use super::auth;
 use super::auth::AuthConfig;
 use super::flags::Spec;
+use super::registry_client::RegistryClient;
 use super::transport::RequestBody;
 use super::value::parse_json;
 use super::Arity;
@@ -158,7 +160,7 @@ fn login_with_stored(cli: &mut Cli, mut stored: AuthConfig) -> Result<Result<Str
     text.push_str(&super::tui::Output::new(super::streams::STDERR, &cli.env).note(&format!("To login with a different account, run '{program} logout' followed by '{program} login'")));
     text.push_str("\n\n");
     cli.err(&text)?;
-    let response = registry_login(cli, &stored);
+    let response = registry_login(cli, &stored)?;
     let (status, token, failed) = match response {
         Ok((status, token)) => (status, token, false),
         Err(e) => {
@@ -188,7 +190,11 @@ fn login_user(cli: &mut Cli, user: &mut String, password: &mut String, default_u
     }
     prompt_for_credentials(cli, user, password, default_user, server_address)?;
     let mut auth = AuthConfig { username: user.clone(), password: password.clone(), server_address: server_address.to_owned(), ..AuthConfig::default() };
-    let (status, token) = registry_login(cli, &auth).map_err(Failure::from)?;
+    let (status, token) = match registry_login(cli, &auth)? {
+        Ok(answer) => answer,
+        Err(e) if e.is_connection_failure() => login_client_side(cli, &auth)?,
+        Err(e) => return Err(e.into()),
+    };
     if !token.is_empty() {
         auth.password.clear();
         auth.identity_token = token;
@@ -283,15 +289,26 @@ impl Drop for EchoOff {
     }
 }
 
-/// `POST /auth`: the engine's status line and any identity token.
-fn registry_login(cli: &mut Cli, auth: &AuthConfig) -> Result<(String, String), ApiError> {
+/// `POST /auth`: the engine's status line and any identity token. The
+/// outer error is the client's own, before any request.
+fn registry_login(cli: &mut Cli, auth: &AuthConfig) -> Result<Result<(String, String), ApiError>, Failure> {
     let body = auth.json();
-    let api = cli.api().map_err(|f| ApiError::Connect(f.message))?;
-    let mut response = api.request("POST", "/auth", &Query::new(), RequestBody::Bytes { content_type: "application/json", data: body.as_bytes() })?;
-    let bytes = response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?;
-    let value = parse_json(&bytes).map_err(|e| ApiError::Protocol(e.0))?;
-    let text = |key: &str| value.get(key).map(|v| v.text().to_owned()).unwrap_or_default();
-    Ok((text("Status"), text("IdentityToken")))
+    let api = cli.api()?;
+    let answer = (|| {
+        let mut response = api.request("POST", "/auth", &Query::new(), RequestBody::Bytes { content_type: "application/json", data: body.as_bytes() })?;
+        let bytes = response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?;
+        let value = parse_json(&bytes).map_err(|e| ApiError::Protocol(e.0))?;
+        let text = |key: &str| value.get(key).map(|v| v.text().to_owned()).unwrap_or_default();
+        Ok((text("Status"), text("IdentityToken")))
+    })();
+    Ok(answer)
+}
+
+/// `loginClientSide`: the registry checks the credentials, and Docker's
+/// own status line stands for the engine's.
+fn login_client_side(cli: &mut Cli, auth: &AuthConfig) -> Result<(String, String), Failure> {
+    let token = RegistryClient::new(false, super::api::user_agent(), &cli.env).login(auth).map_err(Failure::general)?;
+    Ok(("Login Succeeded".to_owned(), token))
 }
 
 pub fn logout(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {

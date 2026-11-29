@@ -42,18 +42,26 @@ pub struct Ping {
 pub enum ApiError {
     /// The engine could not be reached.
     Connect(String),
+    /// The answer was not HTTP, or the exchange broke off before its
+    /// headers ended.
+    Exchange(String),
     /// The engine answered with status 400 or above.
     Status { status: u16, message: String },
-    /// The answer was not HTTP or broke off.
+    /// The answer's body broke off or did not decode.
     Protocol(String),
 }
 
 impl ApiError {
     pub fn message(&self) -> &str {
         match self {
-            ApiError::Connect(m) | ApiError::Protocol(m) => m,
+            ApiError::Connect(m) | ApiError::Exchange(m) | ApiError::Protocol(m) => m,
             ApiError::Status { message, .. } => message,
         }
+    }
+
+    /// moby's `IsErrConnectionFailed`: the request got no answer.
+    pub fn is_connection_failure(&self) -> bool {
+        matches!(self, ApiError::Connect(_) | ApiError::Exchange(_))
     }
 
     pub fn is_not_found(&self) -> bool {
@@ -325,12 +333,12 @@ impl Api {
             TransportError::Malformed(detail) => {
                 let message = format!("{op} \"{}\": {detail}", self.url(target));
                 if detail.contains("malformed HTTP response") {
-                    ApiError::Protocol(format!("{message}.\n* Are you trying to connect to a TLS-enabled daemon without TLS?"))
+                    ApiError::Exchange(format!("{message}.\n* Are you trying to connect to a TLS-enabled daemon without TLS?"))
                 } else {
-                    ApiError::Protocol(format!("error during connect: {message}"))
+                    ApiError::Exchange(format!("error during connect: {message}"))
                 }
             }
-            TransportError::Io(e) => ApiError::Protocol(format!("error during connect: {op} \"{}\": {}", self.url(target), super::errno_text(&e))),
+            TransportError::Io(e) => ApiError::Exchange(format!("error during connect: {op} \"{}\": {}", self.url(target), super::errno_text(&e))),
         }
     }
 

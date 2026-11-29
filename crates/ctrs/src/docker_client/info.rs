@@ -107,7 +107,7 @@ fn fetch(cli: &mut Cli) -> Result<Value, InfoError> {
     let api = cli.api().map_err(|f| InfoError::Connection(f.message))?;
     let mut response = match api.get("/info", &Query::new()) {
         Ok(response) => response,
-        Err(e @ (ApiError::Connect(_) | ApiError::Protocol(_))) => return Err(InfoError::Connection(e.message().to_owned())),
+        Err(e @ (ApiError::Connect(_) | ApiError::Exchange(_) | ApiError::Protocol(_))) => return Err(InfoError::Connection(e.message().to_owned())),
         Err(e @ ApiError::Status { .. }) => return Err(InfoError::Server(e.message().to_owned())),
     };
     let unusable = |e: &dyn std::fmt::Display| InfoError::Server(format!("Error reading remote info: {e}"));
