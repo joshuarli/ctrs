@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: `a409f3f` (D16 lane head, rebased as `507d4c4`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/0, buildx default 177/177, container 134/134, compat-semantics 625/1 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D15 head `85a81b2`, was 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); D16's new sections passed 117/117 on the reference. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: `dc8d8e1` (D17 lane head, rebased as `ffda686`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/0, buildx default 180/180, container 138/138, compat-semantics 662/1 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D15 head `85a81b2`, was 566/1, its miss the order-dependent `events-network-stopped` (CTRS-126); D16's and D17's new sections passed on the reference. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -106,7 +106,7 @@ not establish native-client support.
 
 | Operation | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| start, stop, restart, kill | verified | e2e lifecycle section; compat-semantics `start-*`, `kill-*` | start of a running or restarting container answers 304, paused 409; only SIGKILL or the stop signal calls off a restart |
+| start, stop, restart, kill | verified | e2e lifecycle section; compat-semantics `start-*`, `kill-*`, `start-failure-*` | a failed first start stays `created` with zero times, a later one stays `exited` with its last run's times, both with `State.Error`; start of a running or restarting container answers 304, paused 409; only SIGKILL or the stop signal calls off a restart |
 | wait (`not-running`) | verified | e2e `wait`; compose `exit-code-from` | `next-exit`, `removed` unqualified |
 | attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code` | `/attach/ws` refused (not routed) |
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex` | |
@@ -123,7 +123,7 @@ not establish native-client support.
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
 | prune (label filter) | verified | e2e `container-prune`, `pruned-gone` | |
 | list filters | verified | e2e `filter-*` | |
-| run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs` | start errors carry a `run ID:` prefix instead of Docker's containerd chain (CTRS-62) |
+| run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs` | start errors use runc's wording as Docker does; guest `/mnt/mac` paths and the classic `q=1` aux line differ (CTRS-62) |
 | `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
 | `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*`, `rootfs-adds-the-init-layer` | |
@@ -164,6 +164,8 @@ not establish native-client support.
 | docker-container builder, every case above | verified | compat-buildx `container` | |
 | Secrets, SSH, registry auth, named contexts (directory and `docker-image://`), cache local/registry/inline, Bake | verified | compat-buildx `secret`, `ssh`, `auth`, `contexts`, `context-local-image`, `cache-*`, `bake` | both drivers |
 | Build cache survives engine restart | verified | compose `build-cache-survives-engine-restart`; compat-buildx `engine-restart` | |
+| BuildKit API reachable only through the engine | verified | compat-buildx `builder-unreachable`, both drivers and the Linux engine | buildkitd listens on its unix socket only and the engine reaches it with `buildctl dial-stdio`, as buildx's docker-container driver does; a fresh context upload is about 16% slower |
+| Build cache prune filters | verified | compat-semantics `build-prune-*` | `label`/`label!` accepted and ignored as moby does; a filter with two values is refused |
 | Build cancellation by the buildx client | verified | compat-buildx `cancel` on both drivers; compose `cancel-build-*` | on macOS the docker CLI forwards SIGINT to buildx only with a TMPDIR of at most 59 bytes, on any engine (CTRS-41); compose's cases signal the process group and pass with any TMPDIR |
 | Builder restart | verified | compat-buildx `builder-restart` | |
 | Build error propagation | verified | e2e `build-fails`; compose `build-error-propagates` | |
@@ -179,9 +181,10 @@ not establish native-client support.
 | --- | --- | --- | --- |
 | Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*` | |
 | Network drivers other than bridge | refused | `api.rs` `network_create` | |
-| Network driver options (bridge) | verified; refused | compat-semantics `bridge-*`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | `gateway_mode_*` `routed`/`nat-unprotected` and non-empty `trusted_host_interfaces` are refused: nothing outside the VM can route to container addresses; in the VM a non-bridge `bridge.name` is refused at the network's first start, not at create; an existing bridge ctrs did not make is refused, not adopted; bridges appear with the network's first container; `host_ipv4`/`host_ipv6` kept but not applied |
+| Network driver options (bridge) | verified; refused | compat-semantics `bridge-*`, `bridge-host-ipv*`, `bridge-refused-host_ipv*`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | `gateway_mode_*` `routed`/`nat-unprotected` and non-empty `trusted_host_interfaces` are refused: nothing outside the VM can route to container addresses; in the VM a non-bridge `bridge.name` is refused at the network's first start, not at create; an existing bridge ctrs did not make is refused, not adopted; bridges appear with the network's first container; `host_ipv4`/`host_ipv6` get Docker's parse error and are otherwise refused: the VM masquerades every network to its one address |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |
-| Network connect, disconnect, aliases, endpoint `ifname`/`sysctls` | verified | e2e `connect*`, `disconnect*`; compat-semantics `endpoint-*` | interfaces numbered as the lowest free `ethN`; create-time endpoint `DriverOpts` kept; Docker's stray veth on a taken connect name and its silent network drop after a failed start are not copied |
+| Network connect, disconnect, aliases, endpoint `ifname`/`sysctls` | verified | e2e `connect*`, `disconnect*`; compat-semantics `endpoint-*`, `sysctl-*` | a top-level `eth0` sysctl moves to the first endpoint as moby's `handleSysctlBC` does; interfaces numbered as the lowest free `ethN`; create-time endpoint `DriverOpts` kept; Docker's stray veth on a taken connect name is not copied |
+| Missing network at create and start; extra networks at start | verified | compat-semantics `network-missing-*`, `network-extra-*` | create succeeds and start fails with `failed to set up container networking: network X not found`; extra networks connect before the program runs and a failed attach fails the start; on a second start Docker words it `could not find a network matching network mode X…` |
 | Network prune | verified | compat-semantics `network-prune-*` | |
 | Published TCP port from inside a container via the bridge gateway | verified | e2e `port-gateway`, `port-gateway-other-network`, `port-gateway-peer`, `port-gateway-not-loopback-binding` | the published container sees its own gateway as the peer |
 | Published UDP port, or a container's own published port, via the gateway | verified | e2e `port-gateway-self`, `port-gateway-udp`, `port-gateway-udp-other-network`, `port-gateway-udp-self`, `port-gateway-udp-not-loopback-binding` | UDP 53 at a container's own gateway stays the embedded DNS; bridge ports are in hairpin mode, so a container gets its own broadcasts back |

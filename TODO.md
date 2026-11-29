@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 137
+Next: 142
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,15 +18,6 @@ Next: 137
 - **Recommendation:** Owner decided 2026-11-29: follow it as Docker does (docs/decisions.md). Implement resolveContextName's order and update the C7 config cases.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-132 · P2 · Default-bridge containers can reach the managed builder buildkitd API
-
-- **Area:** security · builder
-- **Where:** managed builder container, buildkitd TCP listener on 172.17.0.x:1234
-- **Problem:** Any container on the default bridge can connect to the privileged buildkitd API of the managed builder (confirmed by D16). Docker docker-container builders expose no TCP listener, so a container can run privileged builds it should not reach.
-- **Recommendation:** Serve buildkitd on a unix socket or bind it only where the engine host relay reaches it; add a test that a bridge container cannot connect.
-- **Fix with:** root-cause
-- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -154,15 +145,6 @@ Next: 137
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-93 · P3 · build-cache prune refuses the label filter, breaking system prune --filter label=
-
-- **Area:** ctrs · build
-- **Where:** crates/ctrs/src/daemon/api.rs build prune
-- **Problem:** C4 E27.
-- **Recommendation:** Accept label filters on build cache prune.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-96 · P3 · ctrs client refused or missing: manifest, context create/export/import/rm/update, Hub web login, container prune, search
 
 - **Area:** ctrs client
@@ -199,14 +181,14 @@ Next: 137
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-134 · P3 · Start failures: state, wording and extra-network attach errors differ
+### CTRS-137 · P3 · aarch64 musl clippy fails on deprecated libc::time_t in the ctrs crate
 
-- **Area:** engine · lifecycle
-- **Where:** container start path
-- **Problem:** A failed first start shows exited with StartedAt set (Docker keeps created, StartedAt zero); start errors carry a run <id>: prefix; an extra network failing to attach at start is only logged where Docker fails the start (D16).
-- **Recommendation:** Match Docker state and wording, and fail the start on attach errors.
-- **Fix with:** reference-parity
-- **Effort:** M
+- **Area:** build · lint
+- **Where:** daemon/time.rs, daemon/logfile/remote.rs, docker_client/{commands/tar,format,units}.rs
+- **Problem:** clippy -D warnings for the aarch64 musl target fails on 6 deprecated libc::time_t uses in the ctrs crate (D17, pre-existing at 28c2a4e); AGENTS.md says that target lints clean.
+- **Recommendation:** Replace the time_t uses with the types libc now recommends, then keep the aarch64 clippy run in lane proof.
+- **Fix with:** root-cause
+- **Effort:** S
 
 ### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
 
@@ -271,11 +253,11 @@ Next: 137
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-62 · P4 · Start errors carry a run <id>: prefix and guest paths; classic q=1 emits an extra aux line
+### CTRS-62 · P4 · Start errors show guest paths; classic q=1 emits an extra aux line
 
 - **Area:** ctrs · api
 - **Where:** crates/ctrs/src/daemon/engine.rs start errors; builder.rs
-- **Problem:** Error text differs from Docker in prefix and paths (/mnt/mac); classic build with q=1 sends an extra aux message.
+- **Problem:** Error text shows guest paths (/mnt/mac) where Docker shows host paths; classic build with q=1 sends an extra aux message. D17 removed the run <id>: prefix.
 - **Recommendation:** Match Docker text and drop the aux line.
 - **Fix with:** reference-parity
 - **Effort:** S
@@ -460,24 +442,6 @@ Next: 137
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-133 · P4 · create with a missing network answers 404, so the CLI pulls again
-
-- **Area:** engine · networks
-- **Where:** container create network validation
-- **Problem:** ctrs returns 404 at create for an unknown network, which makes the Docker CLI treat it as a missing image and pull again before failing. Docker accepts create and fails at start with failed to set up container networking: network X not found (D16).
-- **Recommendation:** Defer the missing-network error to start with Docker wording.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-135 · P4 · Network option leftovers: eth0 sysctl migration and host_ipv4/host_ipv6
-
-- **Area:** engine · networks
-- **Where:** create sysctls, bridge options
-- **Problem:** A top-level --sysctl net.ipv4.conf.eth0.* is not migrated to endpoint sysctls as moby handleSysctlBC does; bridge options com.docker.network.host_ipv4 and host_ipv6 are kept but not applied (D16).
-- **Recommendation:** Port handleSysctlBC; apply or refuse host_ipv4/host_ipv6.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-136 · P4 · save index.json lacks containerd distribution.source annotations
 
 - **Area:** engine · images
@@ -485,5 +449,41 @@ Next: 137
 - **Problem:** Docker writes containerd.io/distribution.source.* annotations into the saved index.json; ctrs omits them (D16).
 - **Recommendation:** Record the pull source per image and write the annotations.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-138 · P4 · tests/e2e.sh registry env breaks when PATH contains a space
+
+- **Area:** tests · e2e
+- **Where:** tests/e2e.sh R="env … PATH=$REG/cfg:$PATH $D"
+- **Problem:** The unquoted expansion splits PATH on spaces (D17).
+- **Recommendation:** Build the command as an array.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-139 · P4 · Start edge wording: host-network net.* sysctl and second-start missing network
+
+- **Area:** engine · lifecycle
+- **Where:** create validation, start network setup
+- **Problem:** With --network host a net.* sysctl is refused at create; Docker creates it and fails the start in runc words, leaving created. On a second start of a container whose network is gone Docker says could not find a network matching network mode X (D17).
+- **Recommendation:** Defer the sysctl refusal to start; match the second-start wording.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
+
+- **Area:** perf · builder
+- **Where:** daemon builder::dial
+- **Problem:** CTRS-132 moved buildkitd off TCP; the engine now reaches it by exec of buildctl dial-stdio, and a fresh 256 MiB context upload takes a median 3.27 s against 2.81 s (3 runs, loaded host, indicative).
+- **Recommendation:** A guest relay from vsock to the container unix socket would restore the speed; it needs a wire change, so do it with the next protocol bump.
+- **Fix with:** make-it-fast
+- **Effort:** M
+
+### CTRS-141 · P4 · Failed start after DNS registration leaves the main network registration
+
+- **Area:** engine · networks
+- **Where:** start failure cleanup
+- **Problem:** A start that fails after the main network DNS entry was registered leaves it registered (pre-existing; found by D17).
+- **Recommendation:** Unregister on every start failure path; add a check that a failed start leaves no name resolving.
+- **Fix with:** root-cause
 - **Effort:** S
 
