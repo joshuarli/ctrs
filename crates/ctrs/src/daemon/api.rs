@@ -2177,7 +2177,9 @@ fn check_platform_fields(h: &Value) -> Result<(), Error> {
 }
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let mut body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let migrated = migrate_interface_sysctls(&mut body, req.api_at_least("1.44"))?;
+    let body = body;
     let image_name = body["Image"].as_str().unwrap_or_default();
     if image_name.is_empty() {
         return Err(Error::BadRequest("no image specified".into()));
@@ -2255,7 +2257,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let ip = if ip == "host-gateway" { super::ports::HOST_ADDR } else { ip };
         extra_hosts.push(format!("{ip}\t{name}"));
     }
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = migrated.into_iter().collect();
     check_platform_fields(host)?;
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
     let privileged = host["Privileged"].as_bool().unwrap_or(false);
@@ -2408,6 +2410,65 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
     Ok(json!({"Id": id, "Warnings": warnings}))
+}
+
+/// moby's `handleSysctlBC`: a top-level `--sysctl net.X.Y.eth0.Z=V` names
+/// the container's first interface, which exists only once its network is
+/// connected, so it moves to that endpoint's sysctls as
+/// `net.X.Y.IFNAME.Z=V`, ahead of the endpoint's own, with Docker's warning.
+/// Another interface's is refused.
+fn migrate_interface_sysctls(body: &mut Value, several_endpoints: bool) -> Result<Option<String>, Error> {
+    let mode = match body["HostConfig"]["NetworkMode"].as_str().unwrap_or("") {
+        "" => "default".to_owned(),
+        m => m.to_owned(),
+    };
+    if mode == "host" || mode.starts_with("container:") {
+        return Ok(None);
+    }
+    let Some(sysctls) = body["HostConfig"]["Sysctls"].as_object() else { return Ok(None) };
+    let mut endpoint: Option<String> = None;
+    let (mut moved, mut lines) = (Vec::new(), Vec::new());
+    for (k, v) in sysctls {
+        let parts: Vec<&str> = k.splitn(5, '.').collect();
+        let Some(v) = v.as_str().filter(|_| parts.len() == 5 && parts[0] == "net" && parts[3].starts_with("eth")) else { continue };
+        if endpoint.is_none() {
+            let eps = body["NetworkingConfig"]["EndpointsConfig"].as_object().filter(|e| !e.is_empty());
+            endpoint = Some(match eps {
+                None => mode.clone(),
+                Some(eps) if !several_endpoints => eps.keys().next().cloned().unwrap_or_default(),
+                Some(eps) if eps.contains_key(&mode) => mode.clone(),
+                Some(_) => return Err(Error::BadRequest(format!("unable to find a network for sysctl {k}: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks"))),
+            });
+        }
+        if parts[3] != "eth0" {
+            return Err(Error::BadRequest(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS)));
+        }
+        moved.push(k.clone());
+        lines.push(format!("net.{}.{}.IFNAME.{}={v}", parts[1], parts[2], parts[4]));
+    }
+    let Some(endpoint) = endpoint else { return Ok(None) };
+    let migrated = lines.join(",");
+    let warning = format!(
+        "Migrated sysctl {} to DriverOpts{{{}:{}}}.",
+        Value::from(moved.join(",")),
+        Value::from(super::engine::ENDPOINT_SYSCTLS),
+        Value::from(migrated.as_str())
+    );
+    let opts = &mut body["NetworkingConfig"]["EndpointsConfig"][endpoint.as_str()]["DriverOpts"];
+    let joined = match opts[super::engine::ENDPOINT_SYSCTLS].as_str() {
+        Some(own) => format!("{migrated},{own}"),
+        None => migrated,
+    };
+    opts[super::engine::ENDPOINT_SYSCTLS] = joined.into();
+    if let Some(sysctls) = body["HostConfig"]["Sysctls"].as_object_mut() {
+        for k in &moved {
+            sysctls.remove(k);
+        }
+        if sysctls.is_empty() {
+            body["HostConfig"]["Sysctls"] = Value::Null;
+        }
+    }
+    Ok(Some(warning))
 }
 
 /// A container a create body names that is not there: a bad request, as
@@ -4052,6 +4113,32 @@ mod network_option_tests {
             Err(Error::BadRequest(m)) => m,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn interface_sysctls_move_to_the_first_endpoint_as_moby_moves_them() {
+        let migrate = |body: Value, several: bool| {
+            let mut body = body;
+            migrate_interface_sysctls(&mut body, several).map(|w| (w, body["HostConfig"]["Sysctls"].clone(), body["NetworkingConfig"]["EndpointsConfig"].clone()))
+        };
+        let (warning, left, eps) = migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1", "net.ipv4.ip_unprivileged_port_start": "80"}}}), true).unwrap();
+        assert_eq!(warning.as_deref(), Some(r#"Migrated sysctl "net.ipv4.conf.eth0.log_martians" to DriverOpts{"com.docker.network.endpoint.sysctls":"net.ipv4.conf.IFNAME.log_martians=1"}."#));
+        assert_eq!((left, eps), (json!({"net.ipv4.ip_unprivileged_port_start": "80"}), json!({"default": {"DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.log_martians=1"}}})));
+        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "default", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"default": {"Aliases": ["a"]}}}}), true).unwrap();
+        assert_eq!(eps, json!({"default": {"Aliases": ["a"], "DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.log_martians=1"}}}), "the CLI names the default network's endpoint as its NetworkMode does");
+        let own = json!({"bridge": {"DriverOpts": {"com.docker.network.endpoint.sysctls": "net.ipv4.conf.IFNAME.forwarding=0"}}});
+        let (_, left, eps) = migrate(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": own}}), true).unwrap();
+        assert_eq!((left, &eps["bridge"]["DriverOpts"]["com.docker.network.endpoint.sysctls"]), (Value::Null, &json!("net.ipv4.conf.IFNAME.log_martians=1,net.ipv4.conf.IFNAME.forwarding=0")));
+        let (_, _, eps) = migrate(json!({"HostConfig": {"NetworkMode": "web", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}}), false).unwrap();
+        assert_eq!(eps["other"]["DriverOpts"]["com.docker.network.endpoint.sysctls"], "net.ipv4.conf.IFNAME.log_martians=1", "before API 1.44 the one endpoint is the container's");
+        let refused = |body: Value| match migrate(body, true) {
+            Err(Error::BadRequest(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth1.log_martians": "1"}}})), "unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls");
+        assert_eq!(refused(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}})), "unable to find a network for sysctl net.ipv4.conf.eth0.log_martians: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks");
+        let host = json!({"HostConfig": {"NetworkMode": "host", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}});
+        assert_eq!(migrate(host.clone(), true).unwrap(), (None, host["HostConfig"]["Sysctls"].clone(), Value::Null));
     }
 
     #[test]

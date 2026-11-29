@@ -600,11 +600,16 @@ const GATEWAY_MODE_IPV4: &str = "com.docker.network.bridge.gateway_mode_ipv4";
 const GATEWAY_MODE_IPV6: &str = "com.docker.network.bridge.gateway_mode_ipv6";
 const CONTAINER_IFACE_PREFIX: &str = "com.docker.network.container_iface_prefix";
 const TRUSTED_HOST_INTERFACES: &str = "com.docker.network.bridge.trusted_host_interfaces";
+const HOST_IPV4: &str = "com.docker.network.host_ipv4";
+const HOST_IPV6: &str = "com.docker.network.host_ipv6";
 /// The kernel's limit on an interface name, NUL excluded.
 const MAX_IFNAME: usize = 15;
 /// Why the options that open containers' addresses to other machines are
 /// refused: nothing outside the engine routes to them.
 const NOT_ROUTED: &str = "nothing outside the engine can route to its containers' addresses";
+/// Why `host_ipv4` and `host_ipv6`, the address a network's outgoing
+/// traffic is translated to, are refused.
+const ONE_SOURCE: &str = "a network's outgoing traffic leaves from the engine host's own address";
 
 /// Why a network may not name its bridge `name`: an interface the engine
 /// host has that is not a bridge ctrs made. Only a Linux host's daemon
@@ -657,6 +662,10 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool, int
             }
             HOST_BINDING_IPV4 => {
                 value.parse::<std::net::IpAddr>().map_err(|_| parse_error("nil ip"))?;
+            }
+            HOST_IPV4 | HOST_IPV6 => {
+                value.parse::<std::net::IpAddr>().map_err(|_| parse_error("nil ip"))?;
+                return Err(refused(ONE_SOURCE));
             }
             GATEWAY_MODE_IPV4 | GATEWAY_MODE_IPV6 => match value {
                 "nat" => {}
@@ -1066,6 +1075,8 @@ mod tests {
             ("com.docker.network.driver.mtu", "65536", "invalid argument"),
             ("com.docker.network.bridge.enable_icc", "maybe", "failed to parse com.docker.network.bridge.enable_icc value: maybe (strconv.ParseBool: parsing \"maybe\": invalid syntax)"),
             ("com.docker.network.bridge.host_binding_ipv4", "nope", "failed to parse com.docker.network.bridge.host_binding_ipv4 value: nope (nil ip)"),
+            ("com.docker.network.host_ipv4", "bogus", "failed to parse com.docker.network.host_ipv4 value: bogus (nil ip)"),
+            ("com.docker.network.host_ipv6", "", "failed to parse com.docker.network.host_ipv6 value:  (nil ip)"),
             ("com.docker.network.bridge.gateway_mode_ipv4", "bogus", "failed to parse com.docker.network.bridge.gateway_mode_ipv4 value: bogus (unknown gateway mode bogus)"),
         ] {
             assert_eq!(create(serde_json::json!({ key: value })).unwrap_err(), error, "{key}={value}");
@@ -1074,6 +1085,8 @@ mod tests {
             ("com.docker.network.bridge.gateway_mode_ipv4", "routed", super::NOT_ROUTED),
             ("com.docker.network.bridge.gateway_mode_ipv6", "nat-unprotected", super::NOT_ROUTED),
             ("com.docker.network.bridge.trusted_host_interfaces", "eth1:eth2", super::NOT_ROUTED),
+            ("com.docker.network.host_ipv4", "10.9.9.9", super::ONE_SOURCE),
+            ("com.docker.network.host_ipv6", "fd00::1", super::ONE_SOURCE),
         ] {
             let e = create(serde_json::json!({ key: value })).unwrap_err();
             assert_eq!(e, format!("ctrs does not support network option {key}={value}: {why}"), "{key}={value}");

@@ -619,7 +619,7 @@ struct Iface {
 }
 
 const ENDPOINT_IFNAME: &str = "com.docker.network.endpoint.ifname";
-const ENDPOINT_SYSCTLS: &str = "com.docker.network.endpoint.sysctls";
+pub(super) const ENDPOINT_SYSCTLS: &str = "com.docker.network.endpoint.sysctls";
 
 impl Iface {
     /// libnetwork's choice: the name the endpoint's options ask for, else

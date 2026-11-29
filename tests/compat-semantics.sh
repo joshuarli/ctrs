@@ -1818,6 +1818,16 @@ if want networks; then
     fi
     $D network rm cs-bo-open >/dev/null 2>&1
   done
+  fails bridge-host-ipv4-parsed "failed to parse com.docker.network.host_ipv4 value: bogus (nil ip)" $D network create -o com.docker.network.host_ipv4=bogus cs-bo-open
+  fails bridge-host-ipv6-parsed "failed to parse com.docker.network.host_ipv6 value: bogus (nil ip)" $D network create -o com.docker.network.host_ipv6=bogus cs-bo-open
+  for opt in com.docker.network.host_ipv4=10.9.9.9 com.docker.network.host_ipv6=fd00::1; do
+    if [ "$ENGINE" = Ctrs ]; then
+      fails "bridge-refused-${opt#com.docker.network.}" "ctrs does not support network option $opt: a network's outgoing traffic leaves from the engine host's own address" $D network create -o "$opt" cs-bo-open
+    else
+      eq "bridge-refused-${opt#com.docker.network.}" "${opt#*=}" sh -c "$D network create -o '$opt' cs-bo-open >/dev/null && $D network inspect -f '{{index .Options \"${opt%%=*}\"}}' cs-bo-open"
+    fi
+    $D network rm cs-bo-open >/dev/null 2>&1
+  done
   cleanup
   for n in cs-bo-name cs-bo-dup cs-bo-masq cs-bo-nat cs-bo-bind cs-bo-inh cs-bo-iso cs-bo-iso6 cs-bo-pfx cs-bo-plain cs-bo-open; do $D network rm "$n" >/dev/null 2>&1; done
 
@@ -1868,6 +1878,26 @@ if want networks; then
   eq network-extra-missing-stays "created 128 cs-ns-a cs-ns-c " $D inspect -f "{{.State.Status}} {{.State.ExitCode}} $nets_of" cs-ns-gone
   cleanup
   for n in cs-ns-a cs-ns-b cs-ns-c cs-ns-later; do $D network rm "$n" >/dev/null 2>&1; done
+
+  section "interface sysctls"
+  # moby's handleSysctlBC, for API 1.47 and older: a top-level sysctl of
+  # eth0 moves to the first endpoint's sysctls, ahead of its own, with
+  # Docker's warning; one of another interface, or for an endpoint
+  # NetworkMode does not name, is refused.
+  api_create() { api POST "/containers/create?name=$1" "$2"; }
+  moved='Migrated sysctl \"net.ipv4.conf.eth0.log_martians\" to DriverOpts{\"com.docker.network.endpoint.sysctls\":\"net.ipv4.conf.IFNAME.log_martians=1\"}.'
+  sysctl_body() { printf '{"Image":"%s","Cmd":["cat","/proc/sys/net/ipv4/conf/eth0/log_martians"],"HostConfig":{%s"Sysctls":{%s}}%s}' "$I" "$1" "$2" "$3"; }
+  named cs-sy-a
+  has sysctl-eth0-moved-warns "$moved" api_create cs-sy-a "$(sysctl_body '' '"net.ipv4.conf.eth0.log_martians":"1","net.ipv4.ip_unprivileged_port_start":"80"' '')"
+  eq sysctl-eth0-moved-and-applied '{"net.ipv4.ip_unprivileged_port_start":"80"} {"com.docker.network.endpoint.sysctls":"net.ipv4.conf.IFNAME.log_martians=1"}|1' sh -c "$D inspect -f '{{json .HostConfig.Sysctls}} {{json .NetworkSettings.Networks.bridge.DriverOpts}}' cs-sy-a && $D start -a cs-sy-a"
+  named cs-sy-b
+  api_create cs-sy-b "$(sysctl_body '"NetworkMode":"bridge",' '"net.ipv4.conf.eth0.log_martians":"1"' ',"NetworkingConfig":{"EndpointsConfig":{"bridge":{"DriverOpts":{"com.docker.network.endpoint.sysctls":"net.ipv4.conf.IFNAME.forwarding=0"}}}}')" >/dev/null
+  eq sysctl-eth0-ahead-of-endpoints 'null {"com.docker.network.endpoint.sysctls":"net.ipv4.conf.IFNAME.log_martians=1,net.ipv4.conf.IFNAME.forwarding=0"}' $D inspect -f '{{json .HostConfig.Sysctls}} {{json .NetworkSettings.Networks.bridge.DriverOpts}}' cs-sy-b
+  named cs-sy-c
+  has sysctl-eth1-refused "unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls" api_create cs-sy-c "$(sysctl_body '' '"net.ipv4.conf.eth1.log_martians":"1"' '')"
+  has sysctl-endpoint-unnamed-refused "unable to find a network for sysctl net.ipv4.conf.eth0.log_martians: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks" api_create cs-sy-c "$(sysctl_body '"NetworkMode":"bridge",' '"net.ipv4.conf.eth0.log_martians":"1"' ',"NetworkingConfig":{"EndpointsConfig":{"other":{}}}')"
+  eq sysctl-eth0-cli-warns "WARNING: Migrated sysctl \"net.ipv4.conf.eth0.log_martians\" to DriverOpts{\"com.docker.network.endpoint.sysctls\":\"net.ipv4.conf.IFNAME.log_martians=1\"}.|1" env DOCKER_API_VERSION=1.47 $D run --rm --sysctl net.ipv4.conf.eth0.log_martians=1 "$I" cat /proc/sys/net/ipv4/conf/eth0/log_martians
+  cleanup
 fi
 
 if want transfer; then
