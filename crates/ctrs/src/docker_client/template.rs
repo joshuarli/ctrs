@@ -1175,7 +1175,11 @@ fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
                         let i = k.as_i64().ok_or_else(|| format!("cannot index slice/array with type {}", k.type_name()))?;
                         l.get(usize::try_from(i).map_err(|_| format!("index out of range: {i}"))?).cloned().ok_or_else(|| format!("index out of range: {i}"))?
                     }
-                    (Value::Map(m), Value::Str(k)) => m.iter().find(|(name, _)| name == k).map_or(Value::Nil, |(_, v)| v.plain().clone()),
+                    (Value::Map(m), Value::Str(k)) => match m.iter().find(|(name, _)| name == k) {
+                        Some((_, v)) => v.plain().clone(),
+                        None if m.iter().all(|(_, v)| matches!(v.plain(), Value::Str(_))) => Value::str(""),
+                        None => Value::Nil,
+                    },
                     (Value::Map(_), k) => return Err(format!("value has type {}; should be string", k.type_name())),
                     (Value::NilMap, _) => Value::Nil,
                     (Value::NilSlice, k) => return Err(format!("index out of range: {}", k.sprint())),

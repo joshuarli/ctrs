@@ -537,3 +537,43 @@ fn help_names_plugins_and_hides_hidden_commands() {
     assert!(!text(&out.stdout).contains("dial-stdio"), "a hidden command stays out of group help: {}", text(&out.stdout));
     let _ = std::fs::remove_dir_all(&config);
 }
+
+#[test]
+fn custom_headers_come_from_the_environment_or_config_json() {
+    let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));
+    let config = scratch("headers");
+    std::fs::write(config.join("config.json"), r#"{"HttpHeaders":{"x-from-config":"a"}}"#).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let header_of = |seen: &Seen, name: &str| seen.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_exit(&client(&["-H", &engine.host(), "version"], &[("DOCKER_CONFIG", &dir)]), 0);
+    assert_exit(&client(&["-H", &engine.host(), "version"], &[("DOCKER_CONFIG", &dir), ("DOCKER_CUSTOM_HEADERS", "x-test=1,foo-bar=two")]), 0);
+    let seen = engine.seen();
+    assert!(seen[..2].iter().all(|s| header_of(s, "X-From-Config").as_deref() == Some("a")));
+    assert!(seen[2..].iter().all(|s| header_of(s, "X-Test").as_deref() == Some("1") && header_of(s, "Foo-Bar").as_deref() == Some("two") && header_of(s, "X-From-Config").is_none()), "the variable replaces HttpHeaders, as in Docker");
+    let out = client(&["-H", &engine.host(), "version"], &[("DOCKER_CUSTOM_HEADERS", "novalue")]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "Failed to initialize: failed to set custom headers from DOCKER_CUSTOM_HEADERS environment variable: missing \"=\" in key=value pair: 'novalue'\n");
+    let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn config_json_formats_apply_unless_overridden() {
+    let engine = fixture_engine();
+    let config = scratch("formats");
+    std::fs::write(config.join("config.json"), r#"{"psFormat":"{{.Names}}","imagesFormat":"{{.Repository}}:{{.Tag}}"}"#).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let host = engine.host();
+    let run = |args: &[&str]| {
+        let mut argv = vec!["-H", host.as_str()];
+        argv.extend_from_slice(args);
+        let out = client(&argv, &[("DOCKER_CONFIG", &dir)]);
+        assert_exit(&out, 0);
+        text(&out.stdout)
+    };
+    assert_eq!(run(&["ps", "-a"]), "web\ndb\n");
+    assert_eq!(run(&["ps", "-a", "-q"]), "8dfafdbc3a40\n2b1d6e09a7c4\n", "--quiet wins over psFormat");
+    assert_eq!(run(&["ps", "-a", "--format", "{{.State}}"]), "running\nexited\n");
+    assert_eq!(run(&["images"]), "nginx:1.27\nnginx:latest\nlocalhost:5000/pg:16\npostgres:<none>\n", "a repository with only a digest lists as <none>, as in images-fields");
+    assert!(run(&["images", "--tree"]).starts_with("IMAGE "), "--tree wins over imagesFormat");
+    let _ = std::fs::remove_dir_all(&config);
+}

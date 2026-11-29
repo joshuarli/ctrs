@@ -167,6 +167,8 @@ pub struct ConfigFile {
     /// The plugin settings: the directory, `cliPluginsExtraDirs` and
     /// `aliases`.
     pub plugins: plugins::Config,
+    /// `HttpHeaders`, sent with every request.
+    pub http_headers: Vec<(String, String)>,
 }
 
 /// One invocation: options, environment, configuration, and the engine
@@ -198,7 +200,12 @@ impl Cli {
     pub fn api(&mut self) -> Result<&mut Api, Failure> {
         if self.api.is_none() {
             let endpoint = self.endpoint()?.clone();
-            let api = Api::new(&endpoint, self.env.get("DOCKER_API_VERSION"))?;
+            let mut api = Api::new(&endpoint, self.env.get("DOCKER_API_VERSION"))?;
+            let headers = match self.env.get("DOCKER_CUSTOM_HEADERS") {
+                Some(value) => custom_headers(value).map_err(|e| Failure::general(format!("Failed to initialize: {e}")))?,
+                None => self.config.http_headers.clone(),
+            };
+            api.set_headers(headers);
             self.api = Some(api);
         }
         Ok(self.api.as_mut().expect("connected above"))
@@ -740,7 +747,36 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
             empty.plugins.clone()
         }
     };
-    Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()), plugins })
+    let http_headers = match value.get("HttpHeaders") {
+        Some(serde_json::Value::Object(map)) => map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect(),
+        _ => Vec::new(),
+    };
+    Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()), plugins, http_headers })
+}
+
+/// `DOCKER_CUSTOM_HEADERS`: comma-separated `key=value` pairs, which
+/// replace `HttpHeaders`. Quoted CSV fields are not read.
+fn custom_headers(value: &str) -> Result<Vec<(String, String)>, String> {
+    const VAR: &str = "DOCKER_CUSTOM_HEADERS";
+    if value.contains('"') {
+        return Err(format!("failed to parse custom headers from {VAR} environment variable: value must be formatted as comma-separated key=value pairs"));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for kv in value.split(',') {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(format!("failed to set custom headers from {VAR} environment variable: missing \"=\" in key=value pair: '{kv}'"));
+        };
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(format!("failed to set custom headers from {VAR} environment variable: value contains a key=value pair with an empty key: '{kv}'"));
+        }
+        let key = api::canonical_header(k);
+        match out.iter_mut().find(|(name, _)| *name == key) {
+            Some(entry) => entry.1 = v.to_owned(),
+            None => out.push((key, v.to_owned())),
+        }
+    }
+    Ok(out)
 }
 
 /// Standard base64, as `config.json` stores `auth`.
