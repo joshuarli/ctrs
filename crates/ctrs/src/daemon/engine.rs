@@ -813,6 +813,10 @@ pub struct Container {
     /// networks as (network, ip). Only networks with IPv6 give one.
     pub ip6: Option<[u8; 16]>,
     pub extra_ip6s: Vec<(String, [u8; 16])>,
+    /// The network each of its endpoints joined at its last start, by
+    /// name: moby keeps an endpoint's NetworkID once the container ran,
+    /// and finds the network by it at the next start.
+    pub endpoint_networks: BTreeMap<String, String>,
     /// True while the guest has the process. Until then, input is held here:
     /// `docker run -i` attaches and sends stdin before it starts the container.
     live: bool,
@@ -924,6 +928,8 @@ struct Saved {
     fail_streak: u32,
     #[serde(default)]
     health: Option<super::health::Health>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    endpoint_networks: BTreeMap<String, String>,
 }
 
 /// A container's healthcheck while it has one: its `State.Health`, and
@@ -1658,6 +1664,7 @@ impl Engine {
                 ifaces: Vec::new(),
                 ip6: None,
                 extra_ip6s: Vec::new(),
+                endpoint_networks: s.endpoint_networks,
                     log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
                     attached: Vec::new(),
                     spec: s.spec,
@@ -1737,6 +1744,7 @@ impl Engine {
                     restart_count: c.restart_count,
                     fail_streak: c.fail_streak,
                     health: st.health.get(&c.id).map(|h| h.health.clone()),
+                    endpoint_networks: c.endpoint_networks.clone(),
                 })
                 .collect();
             serde_json::to_vec(&saved)
@@ -2432,6 +2440,7 @@ impl Engine {
                 ifaces: Vec::new(),
                 ip6: None,
                 extra_ip6s: Vec::new(),
+                endpoint_networks: BTreeMap::new(),
                 log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
                 attached: Vec::new(),
             },
@@ -2529,7 +2538,13 @@ impl Engine {
             None => None,
         };
         let mut flags = 0;
-        let net = self.lock_networks().find(&spec.network_mode).cloned();
+        let main_key = self.endpoint_network(&id, &spec.network_mode);
+        let net = self.lock_networks().find(&main_key).cloned();
+        if let Some(n) = &net
+            && let Some(c) = self.lock().containers.get_mut(&id)
+        {
+            c.endpoint_networks.insert(n.name.clone(), n.id.clone());
+        }
         let links = match net.as_ref().map(|n| self.link_hosts(&id, &spec, n)).transpose() {
             Ok(l) => l.unwrap_or_default(),
             Err(e) => {
@@ -2599,7 +2614,7 @@ impl Engine {
             }
             None if joined.is_some() => (String::new(), [0; 4], 0, [0; 4]),
             None => {
-                let e = Error::NotFound(format!("failed to set up container networking: network {} not found", spec.network_mode));
+                let e = Error::NotFound(format!("failed to set up container networking: network {main_key} not found"));
                 self.fail_start(&id, &spec, &e, prior);
                 return Err(e);
             }
@@ -3269,7 +3284,8 @@ impl Engine {
     /// The endpoint of the container `id` on the extra network `extra`, as
     /// `iface`, with its addresses taken.
     fn extra_endpoint(&self, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<ExtraEndpoint, Error> {
-        let net = self.lock_networks().find(&extra.name).cloned().ok_or_else(|| Error::NotFound(format!("network {} not found", extra.name)))?;
+        let key = self.endpoint_network(id, &extra.name);
+        let net = self.lock_networks().find(&key).cloned().ok_or_else(|| Error::NotFound(format!("network {key} not found")))?;
         if net.driver != "bridge" {
             return Err(Error::BadRequest(format!("only bridge networks can be connected, not {}", net.driver)));
         }
@@ -3298,7 +3314,16 @@ impl Engine {
         }
         opts.extend(bridge_opts(&net));
         opts.extend(iface.opts(extra.driver_opts.as_ref()));
+        if let Some(c) = self.lock().containers.get_mut(id) {
+            c.endpoint_networks.insert(net.name.clone(), net.id.clone());
+        }
         Ok(ExtraEndpoint { net, ip, ip6, names, opts })
+    }
+
+    /// How a container's start finds the network `name`: by the ID its
+    /// endpoint had there at the last start, else by the name.
+    fn endpoint_network(&self, id: &str, name: &str) -> String {
+        self.lock().containers.get(id).and_then(|c| c.endpoint_networks.get(name).cloned()).unwrap_or_else(|| name.to_owned())
     }
 
     /// Plugs a running container into one more network as `iface`.
@@ -3390,6 +3415,7 @@ impl Engine {
                 return Err(Error::Io(io::Error::other(format!("container {id} is not connected to {the}network {}", net.name))));
             };
             c.spec.extra_networks.remove(pos);
+            c.endpoint_networks.remove(&net.name);
             let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
             if let Some(i) = c.extra_ip6s.iter().position(|(x, _)| *x == net.name) {
                 let (_, a) = c.extra_ip6s.remove(i);

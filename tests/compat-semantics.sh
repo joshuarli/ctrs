@@ -1878,6 +1878,28 @@ if want networks; then
   cleanup
   $D network rm cs-dn-net >/dev/null 2>&1
 
+  section "an endpoint's network ID"
+  # moby keeps an endpoint's NetworkID once the container has run there and
+  # finds the network by it: empty before the first start, kept when the
+  # network goes, and named in the next start's error, even when a network
+  # of the same name has come back.
+  named cs-lost
+  $D network rm cs-lost-net >/dev/null 2>&1
+  lost_net=$($D network create cs-lost-net)
+  $D create --name cs-lost --network cs-lost-net "$I" true >/dev/null
+  lost_id() { $D inspect -f '{{(index .NetworkSettings.Networks "cs-lost-net").NetworkID}}' cs-lost; }
+  lost_story() {
+    printf 'created=%s\n' "$(lost_id)"
+    $D start -a cs-lost >/dev/null
+    $D network rm cs-lost-net >/dev/null
+    [ "$(lost_id)" = "$lost_net" ] && echo kept
+    $D network create cs-lost-net >/dev/null
+    said POST /containers/cs-lost/start
+  }
+  eq network-lost-keeps-its-id "created=|kept|404 {\"message\":\"failed to set up container networking: network $lost_net not found\"}" lost_story
+  cleanup
+  $D network rm cs-lost-net >/dev/null 2>&1
+
   section "network prune"
   nets() { $D network ls --filter label=compat.net --format '{{.Name}}' | sort | tr '\n' ' '; }
   prune() { $D network prune -f --filter label=compat.net=1 "$@" >/dev/null; }

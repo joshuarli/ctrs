@@ -2812,7 +2812,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
                 "MacAddress": "",
                 "DriverOpts": driver_opts.map_or(Value::Null, |o| json!(o)),
-                "NetworkID": net.map(|n| n.id.clone()).unwrap_or_default(),
+                "NetworkID": c.endpoint_networks.get(name).cloned().unwrap_or_default(),
                 "EndpointID": if running { c.id.as_str() } else { "" },
                 "Gateway": gateway,
                 "IPAddress": ip.map(super::network::ip_str).unwrap_or_default(),
