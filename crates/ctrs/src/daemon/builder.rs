@@ -753,7 +753,7 @@ fn write_config(engine: &Engine, id: &str) -> Result<(), Error> {
             }
         }
     }
-    if ctrs_vmm::rosetta_installed() {
+    if ctrs_vmm::rosetta_enabled() {
         hide_amd64_qemu(engine, id);
     }
     Ok(())

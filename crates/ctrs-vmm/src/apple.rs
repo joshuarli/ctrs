@@ -353,6 +353,27 @@ pub fn rosetta_installed() -> bool {
     availability == VZLinuxRosettaAvailability::Installed
 }
 
+/// Whether the VM gets Rosetta: installed, and not turned off with
+/// `CTRS_ROSETTA=off`. Without it the guest registers no x86-64 handler,
+/// so amd64 binaries fail to execute as on a Linux host without emulation.
+pub fn rosetta_enabled() -> bool {
+    rosetta_wanted(std::env::var("CTRS_ROSETTA").ok().as_deref()) && rosetta_installed()
+}
+
+fn rosetta_wanted(setting: Option<&str>) -> bool {
+    setting != Some("off")
+}
+
+#[cfg(test)]
+mod rosetta_tests {
+    #[test]
+    fn only_off_turns_rosetta_off() {
+        assert!(super::rosetta_wanted(None));
+        assert!(super::rosetta_wanted(Some("on")));
+        assert!(!super::rosetta_wanted(Some("off")));
+    }
+}
+
 /// An Intel Mac has no Rosetta for Linux (the framework only has it on
 /// Apple Silicon); its guest is x86-64, so amd64 images run natively.
 #[cfg(not(target_arch = "aarch64"))]
@@ -444,7 +465,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
         }
         // Rosetta for Linux exists only on Apple Silicon.
         #[cfg(target_arch = "aarch64")]
-        if let Some(tag) = cfg.rosetta_tag.as_ref().filter(|_| rosetta_installed()) {
+        if let Some(tag) = cfg.rosetta_tag.as_ref().filter(|_| rosetta_enabled()) {
             match VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc()) {
                 Ok(rosetta) => {
                     let fs = VZVirtioFileSystemDeviceConfiguration::initWithTag(VZVirtioFileSystemDeviceConfiguration::alloc(), &NSString::from_str(tag));

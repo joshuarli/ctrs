@@ -1959,7 +1959,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
         if let Err(ctrs_image::registry::Error::NoPlatform { available, .. }) = &result {
             let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
-            if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && ctrs_vmm::rosetta_installed() {
+            if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && ctrs_vmm::rosetta_enabled() {
                 line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
                 result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &job.cancel);
             }

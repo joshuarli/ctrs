@@ -59,6 +59,10 @@ pub fn rosetta_installed() -> bool {
     false
 }
 
+pub fn rosetta_enabled() -> bool {
+    false
+}
+
 impl Vm {
     /// Containers need root on a Linux host (namespaces, cgroups, netlink).
     pub fn is_supported() -> bool {

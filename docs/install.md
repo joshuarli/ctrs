@@ -53,7 +53,9 @@ Requirements and notes:
   x86_64`, kernel via `cargo xtask kernel --arch x86_64`); x86-64 is
   smoke-tested only on Intel hardware and is not qualified (N-3).
 - Rosetta support (running amd64 containers) is shared into the guest
-  automatically when Rosetta is installed.
+  automatically when Rosetta is installed. Set `CTRS_ROSETTA=off` before `ctrs engine start`
+  to leave it out, so the guest runs no x86-64 binaries, as a Linux host
+  without emulation does.
 - The engine never creates a docker context. `DOCKER_HOST=unix://…` (or
   `ctrs run …`, which sets it) is the whole integration.
 - To run at login, see `docs/launchd.md` for an optional user agent
