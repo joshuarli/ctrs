@@ -154,11 +154,10 @@ mod tests {
     fn caught_signals_arrive_in_order_and_the_end_follows_the_handlers() {
         let (handlers, mut notes) = Handlers::install(&[libc::SIGUSR1, libc::SIGUSR2]).unwrap();
         assert_eq!(notes.try_next(), None);
-        // SAFETY: both signals have this module's handler, which only writes a byte.
-        unsafe {
-            libc::raise(libc::SIGUSR2);
-            libc::raise(libc::SIGUSR1);
-        }
+        // SAFETY: SIGUSR2 has this module's handler, which only writes a byte.
+        unsafe { libc::raise(libc::SIGUSR2) };
+        // SAFETY: as for SIGUSR2.
+        unsafe { libc::raise(libc::SIGUSR1) };
         assert_eq!((notes.next(), notes.try_next(), notes.try_next()), (Some(libc::SIGUSR2), Some(libc::SIGUSR1), None));
         drop(handlers);
         assert_eq!(notes.next(), None);

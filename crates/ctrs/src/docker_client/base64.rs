@@ -109,6 +109,8 @@ impl std::fmt::Display for CorruptInput {
     }
 }
 
+impl std::error::Error for CorruptInput {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
