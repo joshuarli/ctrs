@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 64
+Next: 69
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -9,6 +9,15 @@ Next: 64
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
+
+### CTRS-66 · P2 · Installs must ship the ctrs-client link beside ctrs
+
+- **Area:** ctrs · packaging
+- **Where:** xtask host; install docs and scripts
+- **Problem:** Plugins re-enter through DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND, which needs an executable named ctrs-client that is ctrs; cargo xtask host and installs do not create it, so plugin commands under ctrs client fail with instructions.
+- **Recommendation:** Create the link in xtask host and every install path (C5), with a clean-install check.
+- **Fix with:** root-cause
+- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -136,6 +145,15 @@ Next: 64
 - **Fix with:** root-cause
 - **Effort:** S
 
+### CTRS-64 · P3 · ctrs client info and --help do not list plugins
+
+- **Area:** ctrs client · plugins
+- **Where:** crates/ctrs/src/docker_client/plugins.rs; info and help rendering
+- **Problem:** Docker lists discovered plugins (with shadowed paths and errors) in docker info and docker --help; ctrs client lists none.
+- **Recommendation:** Add a plugin listing to plugins.rs and render it in info and help (C4), checked against Docker CLI 29.10.
+- **Fix with:** reference-parity
+- **Effort:** S
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -242,5 +260,32 @@ Next: 64
 - **Problem:** Error text differs from Docker in prefix and paths (/mnt/mac); classic build with q=1 sends an extra aux message.
 - **Recommendation:** Match Docker text and drop the aux line.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-65 · P4 · ctrs client does not run plugin hooks (features.hooks)
+
+- **Area:** ctrs client · plugins
+- **Where:** crates/ctrs/src/docker_client/plugins.rs
+- **Problem:** Docker CLI 29.10 runs plugin hooks configured under features.hooks after commands; ctrs client ignores them.
+- **Recommendation:** Implement the hook protocol from cli-plugins/hooks with oracle cases.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-67 · P4 · Plugins over non-unix endpoints
+
+- **Area:** ctrs client · endpoints
+- **Where:** crates/ctrs/src/docker_client/endpoint.rs
+- **Problem:** ctrs client refuses non-unix endpoints, so plugins cannot reach tcp or ssh engines as under Docker.
+- **Recommendation:** Decide the transport scope for the client before adding tcp/ssh; keep the refusal explicit until then.
+- **Fix with:** architect
+- **Effort:** M
+
+### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
+
+- **Area:** upstream · docker cli
+- **Where:** docker/cli cli-plugins/socket/socket.go (v29.10.0)
+- **Problem:** Past the 104-byte sun_path limit the CLI runs plugins without DOCKER_CLI_PLUGIN_SOCKET, ignores the first SIGINT and orphans buildx when it dies. ctrs client falls back to the per-user temp dir (C2).
+- **Recommendation:** Keep as an internal upstream draft in a laputa-systems fork per owned-tools; do not post upstream without consent.
+- **Fix with:** bug-report
 - **Effort:** S
 
