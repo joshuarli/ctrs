@@ -63,6 +63,21 @@ PINS = {
         'docker-buildx': '0190e4b9c85510974290f9a597e86c4d8200be782aeaa3df7d756ab4423d6b2d',
         'docker-compose': '6777710e5a5db5709e5f4b5985844e74b73cc1a6123e3a6690b6ababf2deaf51',
     },
+    ('Linux', 'aarch64'): {
+        'docker-buildx': '722cdcdfdd6f3fb943fa1ba75102d057feb18ba72aab93b1b0a8cf2b2b48a25f',
+        'docker-compose': 'ff42489f5a9b879d5d117c5ffea6defc27390b3286da8ad52cbc9c6ab5df590e',
+    },
+}
+# The release assets PINS names, by platform.
+RELEASES = {
+    ('Darwin', 'arm64'): {
+        'docker-buildx': 'https://github.com/docker/buildx/releases/download/v0.39.0/buildx-v0.39.0.darwin-arm64',
+        'docker-compose': 'https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-darwin-aarch64',
+    },
+    ('Linux', 'aarch64'): {
+        'docker-buildx': 'https://github.com/docker/buildx/releases/download/v0.39.0/buildx-v0.39.0.linux-arm64',
+        'docker-compose': 'https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-linux-aarch64',
+    },
 }
 
 SENTINEL = '''#!/bin/sh
