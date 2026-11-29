@@ -104,6 +104,8 @@ pty() {
   fi
 }
 export HOST_OS
+# Checks run their subshells with "$BASH", this interpreter: the bash first
+# on PATH may be a wrapper that drops exported functions.
 export -f pty
 # Waits up to 10 s for a URL to answer, as you would for any freshly started server.
 ready() { for _ in $(seq 50); do curl -s -m 1 -o /dev/null "$1" && return 0; sleep 0.2; done; return 1; }
@@ -154,7 +156,7 @@ if $CTRS_ENGINE; then
   t info-os "Ctrs" $D info --format '{{.OperatingSystem}}'
 else
   t version-server "Docker Engine" $D version --format '{{.Server.Platform.Name}}'
-  code version-api 0 bash -c '[[ $(docker version --format "{{.Server.APIVersion}}") =~ ^[0-9]+\.[0-9]+$ ]]'
+  code version-api 0 "$BASH" -c '[[ $(docker version --format "{{.Server.APIVersion}}") =~ ^[0-9]+\.[0-9]+$ ]]'
   t info-os "linux" $D info --format '{{.OSType}}'
 fi
 t info-cgroup "2" $D info --format '{{.CgroupVersion}}'
@@ -179,8 +181,8 @@ code exit-42 42 $D run --rm alpine sh -c 'exit 42'
 code exit-127-missing 127 $D run --rm alpine no-such-binary
 t missing-msg "executable file not found" $D run --rm alpine no-such-binary
 t stderr "to-err" $D run --rm alpine sh -c 'echo to-err >&2'
-t big-output "100000" bash -c "$D run --rm alpine sh -c 'seq 1 100000' | tail -1"
-t output-bytes "5488895" bash -c "$D run --rm alpine sh -c 'seq 1 800000' | wc -c | tr -d ' '"
+t big-output "100000" "$BASH" -c "$D run --rm alpine sh -c 'seq 1 100000' | tail -1"
+t output-bytes "5488895" "$BASH" -c "$D run --rm alpine sh -c 'seq 1 800000' | wc -c | tr -d ' '"
 t killed-by-signal "137" $D run --rm alpine sh -c 'sh -c "kill -9 \$\$"; echo $?'
 
 section "run: config"
@@ -201,8 +203,8 @@ t dev-null "ok" $D run --rm alpine sh -c 'echo x > /dev/null && echo ok'
 t dev-null-nonroot "ok" $D run --rm -u 1000 alpine sh -c 'echo x > /dev/null && head -c 1 /dev/urandom >/dev/null && echo ok'
 # A non-root user can reopen its own stdio by path, as php-fpm and nginx
 # open their logs; the pipes are the user's, as runc makes them.
-t stdio-reopen-nonroot "in-ok" bash -c "echo in | $D run -i --rm -u 1000 alpine sh -c 'read x < /proc/self/fd/0 && : > /dev/stdout && : > /dev/stderr && : > /proc/self/fd/2 && echo \$x-ok'"
-t stdio-reopen-exec "ok" bash -c "$D run -d --name stdioexec alpine sleep 60 >/dev/null && $D exec -u 1000 stdioexec sh -c 'echo ok > /dev/stderr'; $D rm -f stdioexec >/dev/null"
+t stdio-reopen-nonroot "in-ok" "$BASH" -c "echo in | $D run -i --rm -u 1000 alpine sh -c 'read x < /proc/self/fd/0 && : > /dev/stdout && : > /dev/stderr && : > /proc/self/fd/2 && echo \$x-ok'"
+t stdio-reopen-exec "ok" "$BASH" -c "$D run -d --name stdioexec alpine sleep 60 >/dev/null && $D exec -u 1000 stdioexec sh -c 'echo ok > /dev/stderr'; $D rm -f stdioexec >/dev/null"
 # Without -i, stdin is /dev/null, which stays root's and 0666.
 t stdio-dev-null-kept "0:0:666 0:0:666" $D run --rm -u 1000 alpine sh -c 'stat -L -c %u:%g:%a /proc/self/fd/0 /dev/null | tr "\n" " "'
 t dev-modes "crw-rw-rw-" $D run --rm alpine ls -l /dev/null
@@ -216,14 +218,14 @@ t node "v22" $D run --rm --platform "$ENGINE_OS/$ENGINE_ARCH" node:22-alpine nod
 t debian-image "Valkey server" $D run --rm valkey/valkey valkey-server --version
 
 section "stdin and terminals"
-t stdin-pipe "3" bash -c "printf 'a\nb\nc\n' | $D run -i --rm alpine wc -l"
-t stdin-cat "round trip" bash -c "echo 'round trip' | $D run -i --rm alpine cat"
-t stdin-large "1000000" bash -c "head -c 1000000 /dev/zero | $D run -i --rm alpine wc -c"
-t tty-is-pty "/dev/pts/0" bash -c "pty $D run -it --rm alpine tty < /dev/null"
-t tty-term "xterm" bash -c "pty $D run -it --rm alpine sh -c 'echo \$TERM' < /dev/null"
+t stdin-pipe "3" "$BASH" -c "printf 'a\nb\nc\n' | $D run -i --rm alpine wc -l"
+t stdin-cat "round trip" "$BASH" -c "echo 'round trip' | $D run -i --rm alpine cat"
+t stdin-large "1000000" "$BASH" -c "head -c 1000000 /dev/zero | $D run -i --rm alpine wc -c"
+t tty-is-pty "/dev/pts/0" "$BASH" -c "pty $D run -it --rm alpine tty < /dev/null"
+t tty-term "xterm" "$BASH" -c "pty $D run -it --rm alpine sh -c 'echo \$TERM' < /dev/null"
 # Type after the shell is up: an interactive shell discards input typed before its first prompt.
-t tty-shell "typed-42" bash -c "(sleep 1; printf 'echo typed-\$((6*7))\nexit\n') | pty $D run -it --rm alpine sh"
-code tty-exit-code 5 bash -c "(sleep 1; printf 'exit 5\n') | pty $D run -it --rm alpine sh"
+t tty-shell "typed-42" "$BASH" -c "(sleep 1; printf 'echo typed-\$((6*7))\nexit\n') | pty $D run -it --rm alpine sh"
+code tty-exit-code 5 "$BASH" -c "(sleep 1; printf 'exit 5\n') | pty $D run -it --rm alpine sh"
 # The client half-closes right behind its input, and the process must see the end.
 # A Mac can lose that on the daemon's socket, 1 to 5 runs in 100, hence the many
 # runs. The hang is timed here: an alarm does not stop a docker client. Each run
@@ -259,15 +261,15 @@ code exec-exit 3 $D exec web sh -c 'exit 3'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
 t exec-user "nginx" $D exec -u nginx web id -un
 t exec-workdir "/etc" $D exec -w /etc web pwd
-t exec-stdin "into exec" bash -c "echo 'into exec' | $D exec -i web cat"
-t exec-tty "/dev/pts" bash -c "pty $D exec -it web tty < /dev/null"
+t exec-stdin "into exec" "$BASH" -c "echo 'into exec' | $D exec -i web cat"
+t exec-tty "/dev/pts" "$BASH" -c "pty $D exec -it web tty < /dev/null"
 t exec-sees-pid1 "nginx" $D exec web sh -c 'cat /proc/1/comm'
 # Each container and each exec leads a session of its own, as with runc, so a
 # program that signals its whole process group (Apache prefork's stop does)
 # can't reach the engine's own processes (#191).
 t session-own "SID=1" $D run --rm alpine sh -c 'echo SID=$(cut -d" " -f6 /proc/1/stat)'
 t exec-session-own "own" $D exec web sh -c 's=$(cut -d" " -f6 /proc/$$/stat); [ "$s" = "$$" ] && echo own || echo "session $s, pid $$"'
-t exec-same-fs "shared" bash -c "$D exec web sh -c 'echo shared > /tmp/x' && $D exec web cat /tmp/x"
+t exec-same-fs "shared" "$BASH" -c "$D exec web sh -c 'echo shared > /tmp/x' && $D exec web cat /tmp/x"
 t stop "web" $D stop web
 t stopped-status "Exited" $D ps -a --format '{{.Status}}' --filter name=web
 code exec-stopped 1 $D exec web true
@@ -276,20 +278,20 @@ t restarted-running "true" $D inspect -f '{{.State.Running}}' web
 t restart "web" $D restart web
 t kill "web" $D kill web
 t killed-code "137" $D inspect -f '{{.State.ExitCode}}' web
-code rm-running-refused 1 bash -c "$D start web >/dev/null && $D rm web"
+code rm-running-refused 1 "$BASH" -c "$D start web >/dev/null && $D rm web"
 t rm-force "web" $D rm -f web
 code gone 1 $D inspect web
-t create-then-start "created" bash -c "$D create --name c1 alpine echo hi >/dev/null && $D ps -a --filter name=c1 --format '{{.State}}'"
+t create-then-start "created" "$BASH" -c "$D create --name c1 alpine echo hi >/dev/null && $D ps -a --filter name=c1 --format '{{.State}}'"
 t start-attach "hi" $D start -a c1
-t wait "0" bash -c "$D run -d --name w1 alpine sleep 0.3 >/dev/null; $D wait w1"
-t name-conflict "already in use" bash -c "$D run -d --name dup alpine sleep 5 >/dev/null; $D run -d --name dup alpine sleep 5"
+t wait "0" "$BASH" -c "$D run -d --name w1 alpine sleep 0.3 >/dev/null; $D wait w1"
+t name-conflict "already in use" "$BASH" -c "$D run -d --name dup alpine sleep 5 >/dev/null; $D run -d --name dup alpine sleep 5"
 code inspect-missing 1 $D inspect no-such-container
-t prefix-id "true" bash -c "id=\$($D run -d alpine sleep 5); $D inspect -f '{{.State.Running}}' \${id:0:6}"
+t prefix-id "true" "$BASH" -c "id=\$($D run -d alpine sleep 5); $D inspect -f '{{.State.Running}}' \${id:0:6}"
 
 section "restart policies and persistence"
-t on-failure "2" bash -c "$D run -d --name flaky --restart on-failure:2 alpine sh -c 'exit 1' >/dev/null; sleep 2; $D inspect -f '{{.RestartCount}}' flaky"
-t always "true" bash -c "$D run -d --name alw --restart always alpine sh -c 'sleep 0.2' >/dev/null; sleep 1.5; $D inspect -f '{{gt .RestartCount 0}}' alw"
-t stop-ends-always "Exited" bash -c "$D stop alw >/dev/null; sleep 1; $D ps -a --filter name=alw --format '{{.Status}}'"
+t on-failure "2" "$BASH" -c "$D run -d --name flaky --restart on-failure:2 alpine sh -c 'exit 1' >/dev/null; sleep 2; $D inspect -f '{{.RestartCount}}' flaky"
+t always "true" "$BASH" -c "$D run -d --name alw --restart always alpine sh -c 'sleep 0.2' >/dev/null; sleep 1.5; $D inspect -f '{{gt .RestartCount 0}}' alw"
+t stop-ends-always "Exited" "$BASH" -c "$D stop alw >/dev/null; sleep 1; $D ps -a --filter name=alw --format '{{.Status}}'"
 code rm-with-restart-refused 125 $D run --rm --restart always alpine true
 # A stopped container whose image layer the guest lost (it deletes an
 # unpacked layer that isn't whole at boot) starts again with its own data
@@ -297,7 +299,7 @@ code rm-with-restart-refused 125 $D run --rm --restart always alpine true
 # the layer is sent again, not "layer ... is not unpacked". busybox's single
 # layer is the one with bin/busybox and no alpine-release.
 if $MAC_VM; then
-  t start-restores-layer "KEPT AGAIN" bash -c "$D rm -f relayer >/dev/null 2>&1; $D run --name relayer busybox:1.36 sh -c '[ -e /kept ] && echo AGAIN >> /kept || echo KEPT > /kept' && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/bin/busybox ] && [ ! -e \$d/etc/alpine-release ] && find \$d ! -type d -exec unlink {} \\; && find \$d -depth -type d -exec rmdir {} \\; && unlink \${d%/}.done 2>/dev/null || :; done; umount /m' && $D start -a relayer >/dev/null && $D cp relayer:/kept - | tar -xO | tr '\\n' ' '; $D rm -f relayer >/dev/null"
+  t start-restores-layer "KEPT AGAIN" "$BASH" -c "$D rm -f relayer >/dev/null 2>&1; $D run --name relayer busybox:1.36 sh -c '[ -e /kept ] && echo AGAIN >> /kept || echo KEPT > /kept' && $D run --rm --privileged alpine sh -c 'mkdir -p /m && mount -t ext4 /dev/vda /m && for d in /m/layers/*/; do [ -e \$d/bin/busybox ] && [ ! -e \$d/etc/alpine-release ] && find \$d ! -type d -exec unlink {} \\; && find \$d -depth -type d -exec rmdir {} \\; && unlink \${d%/}.done 2>/dev/null || :; done; umount /m' && $D start -a relayer >/dev/null && $D cp relayer:/kept - | tar -xO | tr '\\n' ' '; $D rm -f relayer >/dev/null"
 else
   skip start-restores-layer 'requires the macOS Ctrs VM data disk'
 fi
@@ -305,7 +307,7 @@ fi
 section "networking"
 BRIDGE_GW=$($D network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
 BRIDGE_SUBNET=$($D network inspect bridge -f '{{(index .IPAM.Config 0).Subnet}}')
-t default-ip "address in bridge subnet" bash -o pipefail -c "$D run --rm alpine ip -o -4 addr show eth0 | python3 -c 'import ipaddress as ip, sys; addr = ip.ip_interface(sys.stdin.read().split()[3]); net = ip.ip_network(sys.argv[1]); assert addr.network == net; print(\"address in bridge subnet\")' \"\$1\"" _ "$BRIDGE_SUBNET"
+t default-ip "address in bridge subnet" "$BASH" -o pipefail -c "$D run --rm alpine ip -o -4 addr show eth0 | python3 -c 'import ipaddress as ip, sys; addr = ip.ip_interface(sys.stdin.read().split()[3]); net = ip.ip_network(sys.argv[1]); assert addr.network == net; print(\"address in bridge subnet\")' \"\$1\"" _ "$BRIDGE_SUBNET"
 t default-route "default via ${BRIDGE_GW:?no default bridge gateway}" $D run --rm alpine ip route
 t lo "127.0.0.1" $D run --rm alpine sh -c 'ip -4 addr show lo'
 t internet-http "Example Domain" $D run --rm alpine wget -qO- http://example.com
@@ -323,10 +325,10 @@ t internet-https "200" $D run --rm curlimages/curl:latest -s -o /dev/null -w '%{
 # broke mid-TLS or stalled while the old one's veth lingered, and one that
 # keeps running lost its gateway whenever the bridge's MAC moved.
 APKIDX=https://dl-cdn.alpinelinux.org/alpine/v3.22/main/$APK_ARCH/APKINDEX.tar.gz
-t first-download-x8 "8" bash -c "n=0; for i in \$(seq 8); do $D run --rm curlimages/curl:latest -s -m 20 -o /dev/null -w '%{exitcode}' $APKIDX | grep -qx 0 && n=\$((n+1)); done; echo \$n"
+t first-download-x8 "8" "$BASH" -c "n=0; for i in \$(seq 8); do $D run --rm curlimages/curl:latest -s -m 20 -o /dev/null -w '%{exitcode}' $APKIDX | grep -qx 0 && n=\$((n+1)); done; echo \$n"
 $D run -d --name dl curlimages/curl:latest sh -c "while true; do curl -s -m 10 -o /dev/null -w '%{exitcode}\\n' $APKIDX; done" >/dev/null
 for _ in $(seq 6); do $D run --rm alpine true; sleep 1; done
-code download-while-others-start 0 bash -c '
+code download-while-others-start 0 "$BASH" -c '
   for _ in $(seq 50); do
     out=$("$1" logs dl 2>&1) || { printf "%s\n" "$out"; exit 1; }
     if [[ -n $out ]]; then
@@ -355,7 +357,7 @@ t container-to-container "Welcome to nginx" $D run --rm alpine wget -qO- "http:/
 t default-bridge-no-names "bad address" $D run --rm alpine wget -qO- -T 2 http://peer
 t network-create "" $D network create appnet
 t network-ls "appnet" $D network ls
-t network-subnet "IPv4 subnet" bash -o pipefail -c "$D network inspect appnet -f '{{(index .IPAM.Config 0).Subnet}}' | python3 -c 'import ipaddress as ip, sys; ip.IPv4Network(sys.stdin.read().strip()); print(\"IPv4 subnet\")'"
+t network-subnet "IPv4 subnet" "$BASH" -o pipefail -c "$D network inspect appnet -f '{{(index .IPAM.Config 0).Subnet}}' | python3 -c 'import ipaddress as ip, sys; ip.IPv4Network(sys.stdin.read().strip()); print(\"IPv4 subnet\")'"
 $D run -d --name db --network appnet --network-alias database redis:7-alpine >/dev/null
 $D run -d --name svc --network appnet nginx:alpine >/dev/null
 sleep 0.5
@@ -409,7 +411,7 @@ DEFAULT_STATIC_ERROR='user-defined networks only'
 if $CTRS_ENGINE; then DEFAULT_STATIC_ERROR='user defined networks only'; fi
 t static-default-bridge "$DEFAULT_STATIC_ERROR" $D run --rm --ip "$BRIDGE_GW" alpine true
 $D network create --subnet 10.233.0.0/24 ipamnet4 >/dev/null
-t static-connect "10.233.0.77" bash -c "$D network connect --ip 10.233.0.77 ipamnet4 fixed && $D exec fixed ip -4 addr show eth1"
+t static-connect "10.233.0.77" "$BASH" -c "$D network connect --ip 10.233.0.77 ipamnet4 fixed && $D exec fixed ip -4 addr show eth1"
 # --network container: (Compose network_mode: service:x).
 t netns-shared-ip "10.231.0.10" $D run --rm --network container:fixed alpine ip -4 addr show eth0
 t netns-localhost "Welcome to nginx" $D run --rm --network container:fixed alpine wget -qO- http://127.0.0.1
@@ -417,7 +419,7 @@ FIXED_ID=$($D inspect -f '{{.Id}}' fixed)
 FIXED_HOST=$($D inspect -f '{{.Config.Hostname}}' fixed)
 t netns-hostname "$FIXED_HOST" $D run --rm --network container:fixed alpine hostname
 t netns-hosts "10.231.0.10" $D run --rm --network container:fixed alpine cat /etc/hosts
-t netns-mode "container:$FIXED_ID" bash -c "$D create --name side --network container:fixed alpine sleep 60 >/dev/null; $D inspect -f '{{.HostConfig.NetworkMode}}' side"
+t netns-mode "container:$FIXED_ID" "$BASH" -c "$D create --name side --network container:fixed alpine sleep 60 >/dev/null; $D inspect -f '{{.HostConfig.NetworkMode}}' side"
 t netns-settings "map[]" $D inspect -f '{{.NetworkSettings.Networks}}' side
 t netns-ports "conflicting options: port publishing and the container type network mode" $D run --rm -p "$PORT_NETNS:80" --network container:fixed alpine true
 t netns-hostname-refused "conflicting options: hostname and the network mode" $D run --rm -h x --network container:fixed alpine true
@@ -434,7 +436,7 @@ t dns-options "options ndots:2" $D run --rm --dns-option ndots:2 alpine cat /etc
 t dns-user-net "nameserver 127.0.0.11" $D run --rm --network ipamnet --dns 9.9.9.9 alpine cat /etc/resolv.conf
 code dns-user-net-forwards 0 $D run --rm --network ipamnet --dns 9.9.9.9 alpine nslookup example.com
 t dns-user-net-names "10.231.0.10" $D run --rm --network ipamnet --dns 9.9.9.9 alpine nslookup fixed
-t dns-inspect "[9.9.9.9]" bash -c "$D create --name dnsc --dns 9.9.9.9 alpine true >/dev/null; $D inspect -f '{{.HostConfig.Dns}}' dnsc; $D rm dnsc >/dev/null"
+t dns-inspect "[9.9.9.9]" "$BASH" -c "$D create --name dnsc --dns 9.9.9.9 alpine true >/dev/null; $D inspect -f '{{.HostConfig.Dns}}' dnsc; $D rm dnsc >/dev/null"
 t domainname "web.example.com" $D run --rm -h web --domainname example.com alpine sh -c 'hostname -f 2>/dev/null || cat /etc/hosts'
 t domainname-uts "example.com" $D run --rm --domainname example.com alpine cat /proc/sys/kernel/domainname
 # --link on the default bridge, which has no DNS.
@@ -443,7 +445,7 @@ nginx_up linked
 t link-alias "Welcome to nginx" $D run --rm --link linked:webby alpine wget -qO- http://webby
 t link-name "Welcome to nginx" $D run --rm --link linked alpine wget -qO- http://linked
 t link-hosts "webby" $D run --rm --link linked:webby alpine cat /etc/hosts
-t link-inspect "/linked:/" bash -c "$D create --name linker --link linked:webby alpine true >/dev/null; $D inspect -f '{{.HostConfig.Links}}' linker; $D rm linker >/dev/null"
+t link-inspect "/linked:/" "$BASH" -c "$D create --name linker --link linked:webby alpine true >/dev/null; $D inspect -f '{{.HostConfig.Links}}' linker; $D rm linker >/dev/null"
 t link-missing "could not get container for nope" $D run --rm --link nope:x alpine true
 $D rm -f fixed linked >/dev/null
 $D network rm ipamnet ipamnet4 >/dev/null
@@ -455,11 +457,11 @@ t ipv6-enabled "true" $D network inspect v6net -f '{{.EnableIPv6}}'
 t ipv6-pool "/64" $D network inspect v6net -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
 t ipv6-pool-ula " fd" $D network inspect v6net -f '{{range .IPAM.Config}} {{.Subnet}}{{end}}'
 # A chosen subnet and gateway, as kind and Compose's ipam ask.
-t ipv6-subnet "fd00:db8:7::/64 fd00:db8:7::fe" bash -c "$D network create --ipv6 --subnet fd00:db8:7::/64 --gateway fd00:db8:7::fe v6sub >/dev/null && $D network inspect v6sub -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}} {{end}}'"
+t ipv6-subnet "fd00:db8:7::/64 fd00:db8:7::fe" "$BASH" -c "$D network create --ipv6 --subnet fd00:db8:7::/64 --gateway fd00:db8:7::fe v6sub >/dev/null && $D network inspect v6sub -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}} {{end}}'"
 t ipv6-overlap "Pool overlaps" $D network create --ipv6 --subnet fd00:db8:7::/80 v6dup
 # IPv6-only (--ipv4=false), as Docker 28 has: no IPv4 address on eth0.
 # The host docker CLI may predate --ipv4 (27.x): drive the API directly.
-t ipv6-only-create "False" bash -c "curl -s --unix-socket '$SOCK' -X POST -H 'Content-Type: application/json' -d '{\"Name\":\"v6only\",\"EnableIPv6\":true,\"EnableIPv4\":false}' http://d/networks/create -o /dev/null && curl -s --unix-socket '$SOCK' http://d/networks/v6only | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"EnableIPv4\"])'"
+t ipv6-only-create "False" "$BASH" -c "curl -s --unix-socket '$SOCK' -X POST -H 'Content-Type: application/json' -d '{\"Name\":\"v6only\",\"EnableIPv6\":true,\"EnableIPv4\":false}' http://d/networks/create -o /dev/null && curl -s --unix-socket '$SOCK' http://d/networks/v6only | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"EnableIPv4\"])'"
 t ipv6-only-no-v4 "inet6 0" $D run --rm --network v6only alpine sh -c 'echo $(ip -6 addr show eth0 scope global | grep -o inet6 | head -1) $(ip -4 addr show eth0 | grep -c inet)'
 $D network rm v6only >/dev/null
 $D run -d --name v6a --network v6sub --network-alias v6web nginx:alpine >/dev/null
@@ -478,19 +480,19 @@ t ipv6-wget "Welcome to nginx" $D run --rm --network v6sub alpine wget -qO- -T 5
 t ipv6-aaaa "$V6A" $D run --rm --network v6sub alpine nslookup -type=AAAA v6web
 t ipv6-a-still "Address" $D run --rm --network v6sub alpine nslookup -type=A v6a
 # Fixed addresses (--ip6, Compose ipv6_address).
-t ipv6-static "fd00:db8:7::99" bash -c "$D run -d --name v6fixed --network v6sub --ip6 fd00:db8:7::99 alpine sleep 60 >/dev/null; $D inspect -f '{{.NetworkSettings.Networks.v6sub.GlobalIPv6Address}} {{.NetworkSettings.Networks.v6sub.IPAMConfig.IPv6Address}}' v6fixed"
+t ipv6-static "fd00:db8:7::99" "$BASH" -c "$D run -d --name v6fixed --network v6sub --ip6 fd00:db8:7::99 alpine sleep 60 >/dev/null; $D inspect -f '{{.NetworkSettings.Networks.v6sub.GlobalIPv6Address}} {{.NetworkSettings.Networks.v6sub.IPAMConfig.IPv6Address}}' v6fixed"
 t ipv6-static-in-use "Address already in use" $D run --rm --network v6sub --ip6 fd00:db8:7::99 alpine true
 t ipv6-static-outside "no configured subnet" $D run --rm --network v6sub --ip6 fd00:9::9 alpine true
 # On an automatically allocated subnet too, as with Docker 29 (moby#51569).
-t ipv6-static-pool "ok" bash -c "p=\$($D network inspect v6net -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | grep -o '[0-9a-f:]*::/64' | sed 's|::/64||'); $D run --rm --network v6net --ip6 \${p}::9 alpine ip -6 addr show eth0 | grep -q \${p}::9/64 && echo ok"
+t ipv6-static-pool "ok" "$BASH" -c "p=\$($D network inspect v6net -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | grep -o '[0-9a-f:]*::/64' | sed 's|::/64||'); $D run --rm --network v6net --ip6 \${p}::9 alpine ip -6 addr show eth0 | grep -q \${p}::9/64 && echo ok"
 $D network create v4only >/dev/null
 code ipv6-static-v4-net 125 $D run --rm --network v4only --ip6 fd00::9 alpine true
 $D network rm v4only >/dev/null
-t ipv6-connect "inet6 fd00:db8:7::" bash -c "$D run -d --name v6late alpine sleep 60 >/dev/null && $D network connect v6sub v6late && $D exec v6late ip -6 addr show eth1"
+t ipv6-connect "inet6 fd00:db8:7::" "$BASH" -c "$D run -d --name v6late alpine sleep 60 >/dev/null && $D network connect v6sub v6late && $D exec v6late ip -6 addr show eth1"
 # Egress: reaches IPv6 sites when the host has IPv6, fails fast otherwise.
-code ipv6-egress-no-hang 0 bash -c "$D run --rm --network v6sub alpine sh -c 'wget -qO- -T 5 http://ipv6.google.com >/dev/null 2>&1; true'"
+code ipv6-egress-no-hang 0 "$BASH" -c "$D run --rm --network v6sub alpine sh -c 'wget -qO- -T 5 http://ipv6.google.com >/dev/null 2>&1; true'"
 # The default bridge stays IPv4-only.
-t ipv6-default-bridge "0" bash -c "$D run --rm alpine ip -6 addr show scope global | grep -c inet6"
+t ipv6-default-bridge "0" "$BASH" -c "$D run --rm alpine ip -6 addr show scope global | grep -c inet6"
 $D rm -f v6a v6fixed v6late >/dev/null
 t ipv6-rm "v6sub" $D network rm v6sub
 $D network rm v6net >/dev/null
@@ -500,15 +502,15 @@ $D run -d --name pub -p "$PORT_PUB:80" nginx:alpine >/dev/null; ready "http://lo
 t port-curl "Welcome to nginx" curl -s -m 5 "http://localhost:$PORT_PUB"
 t port-ps "0.0.0.0:$PORT_PUB->80/tcp" $D ps --filter name=pub --format '{{.Ports}}'
 t port-cmd "$PORT_PUB" $D port pub
-t port-many "50" bash -c "for i in \$(seq 50); do curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB; done | grep -c 200"
-t port-parallel "20" bash -c "for i in \$(seq 20); do curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB & done; wait"
-t port-big "10485760" bash -c "$D exec pub sh -c 'head -c 10485760 /dev/urandom > /usr/share/nginx/html/big.bin' && curl -s -m 30 -o /dev/null -w '%{size_download}' http://localhost:$PORT_PUB/big.bin"
+t port-many "50" "$BASH" -c "for i in \$(seq 50); do curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB; done | grep -c 200"
+t port-parallel "20" "$BASH" -c "for i in \$(seq 20); do curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://localhost:$PORT_PUB & done; wait"
+t port-big "10485760" "$BASH" -c "$D exec pub sh -c 'head -c 10485760 /dev/urandom > /usr/share/nginx/html/big.bin' && curl -s -m 30 -o /dev/null -w '%{size_download}' http://localhost:$PORT_PUB/big.bin"
 t port-clash "port is already allocated" $D run -d --name pub2 -p "$PORT_PUB:80" nginx:alpine
-t port-publish-all "80/tcp ->" bash -c "$D run -d --name puball -P nginx:alpine >/dev/null; $D port puball"
+t port-publish-all "80/tcp ->" "$BASH" -c "$D run -d --name puball -P nginx:alpine >/dev/null; $D port puball"
 t port-ipv6-listed "[::]:$PORT_PUB" $D port pub 80
 t port-ipv6-curl "Welcome to nginx" curl -sg -m 5 "http://[::1]:$PORT_PUB"
-t port-ipv6-only "[::1]:$PORT_V6ONLY" bash -c "$D run -d --name pub6 -p '[::1]:$PORT_V6ONLY:80' nginx:alpine >/dev/null; $D port pub6"
-t port-ipv6-only-curl "Welcome to nginx" bash -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:$PORT_V6ONLY' && break; sleep 0.2; done"
+t port-ipv6-only "[::1]:$PORT_V6ONLY" "$BASH" -c "$D run -d --name pub6 -p '[::1]:$PORT_V6ONLY:80' nginx:alpine >/dev/null; $D port pub6"
+t port-ipv6-only-curl "Welcome to nginx" "$BASH" -c "for i in \$(seq 50); do curl -sg -m 1 'http://[::1]:$PORT_V6ONLY' && break; sleep 0.2; done"
 code port-ipv6-only-not-v4 7 curl -s -m 2 "http://127.0.0.1:$PORT_V6ONLY"
 # From containers a port published on every address answers on the gateway
 # of any network, and the container serving it sees that gateway as the
@@ -516,7 +518,7 @@ code port-ipv6-only-not-v4 7 curl -s -m 2 "http://127.0.0.1:$PORT_V6ONLY"
 t port-gateway "Welcome to nginx" $D run --rm alpine wget -qO- -T 5 "http://$BRIDGE_GW:$PORT_PUB"
 $D network create pubnet >/dev/null
 t port-gateway-other-network "Welcome to nginx" $D run --rm --network pubnet alpine sh -c 'wget -qO- -T 5 "http://$(ip route | awk "/default/ {print \$3}"):'"$PORT_PUB"'"'
-t port-gateway-peer "$BRIDGE_GW - " bash -c "$D logs pub 2>/dev/null | grep 'GET / ' | tail -1"
+t port-gateway-peer "$BRIDGE_GW - " "$BASH" -c "$D logs pub 2>/dev/null | grep 'GET / ' | tail -1"
 t port-gateway-self "Welcome to nginx" $D exec pub wget -qO- -T 5 "http://$BRIDGE_GW:$PORT_PUB"
 # The same for UDP: the server answers each datagram with the peer it saw.
 UDP_PONG_MOUNT="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)/udp_pong.py:/udp_pong.py:ro"
@@ -594,14 +596,14 @@ fi
 section "volumes and bind mounts"
 BIND=$(scratch_dir); echo "from the mac" > "$BIND/hello.txt"
 t bind-read "from the mac" $D run --rm -v "$BIND:/data" alpine cat /data/hello.txt
-t bind-write "from the container" bash -c "$D run --rm -v $BIND:/data alpine sh -c 'echo from the container > /data/out.txt' && cat $BIND/out.txt"
+t bind-write "from the container" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'echo from the container > /data/out.txt' && cat $BIND/out.txt"
 # A new file without owner read (Node's fs.cpSync creates with 0200) is made
 # and ends with that mode (guest/kernel/patches/0003).
-t bind-create-0200 "200 hi" bash -c "$D run --rm -v $BIND:/data alpine sh -c 'umask 577; echo hi > /data/w0200' && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/w0200 && $D run --rm -v $BIND:/data alpine sh -c 'chmod u+r /data/w0200 && cat /data/w0200'"
+t bind-create-0200 "200 hi" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'umask 577; echo hi > /data/w0200' && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/w0200 && $D run --rm -v $BIND:/data alpine sh -c 'chmod u+r /data/w0200 && cat /data/w0200'"
 t bind-ro "Read-only file system" $D run --rm -v "$BIND:/data:ro" alpine sh -c 'echo x > /data/nope'
 t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,target=/m" alpine cat /m/hello.txt
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
-t bind-v-creates "made" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
+t bind-v-creates "made" "$BASH" -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 if $MAC_VM; then
 # Mac-side edits under a bind mount reach container inotify watchers
@@ -629,7 +631,7 @@ t bind-inotify-content "two" $D exec e2e-inotify cat /w/saved
 # (guest/kernel/patches/0012): here a stat right after the write.
 $D exec e2e-inotify sh -c 'echo own > /w/own; stat /w/own >/dev/null'
 sleep 2
-t bind-inotify-no-echo "no echo" bash -c "$D logs e2e-inotify 2>&1 | grep -qE '^[my].*/w.own' && echo echoed || echo no echo"
+t bind-inotify-no-echo "no echo" "$BASH" -c "$D logs e2e-inotify 2>&1 | grep -qE '^[my].*/w.own' && echo echoed || echo no echo"
 $D rm -f e2e-inotify >/dev/null
 # The guest caches missing names for a second (guest/kernel/patches/0007);
 # a Mac-side create must still show at once to a container that keeps probing.
@@ -693,7 +695,7 @@ else
     bind-inotify-content bind-inotify-no-echo bind-negative-create bind-made-here-mac-create \
     bind-mixed-writer bind-root-churn bind-burst bind-rescan-keeps-mounts bind-root-renamed
 fi
-t vol-persist "kept" bash -c "$D run --rm -v tvol:/v alpine sh -c 'echo kept > /v/f' && $D run --rm -v tvol:/v alpine cat /v/f"
+t vol-persist "kept" "$BASH" -c "$D run --rm -v tvol:/v alpine sh -c 'echo kept > /v/f' && $D run --rm -v tvol:/v alpine cat /v/f"
 t vol-ls "tvol" $D volume ls
 VOLUME_ROOT=/var/lib/ctrs
 if ! $CTRS_ENGINE; then VOLUME_ROOT=$($D info -f '{{.DockerRootDir}}'); fi
@@ -702,31 +704,31 @@ t vol-copyup "index.html" $D run --rm -v thtml:/usr/share/nginx/html nginx:alpin
 t vol-nocopy-empty "0" $D run --rm --mount type=volume,source=tempty,target=/usr/share/nginx/html,volume-nocopy nginx:alpine sh -c 'ls /usr/share/nginx/html | wc -l'
 # A new volume takes the image directory's owner, mode and files, as Docker
 # does; redis runs as user redis and must be able to write /data.
-t vol-copyup-owner "same:redis:redis 755" bash -c "i=\$($D run --rm redis:7-alpine stat -c '%U:%G %a' /data); v=\$($D run --rm -v towner:/data redis:7-alpine stat -c '%U:%G %a' /data); [ \"\$i\" = \"\$v\" ] && echo same:\$v || echo image \$i volume \$v"
-t vol-copyup-tree "same" bash -c "i=\$($D run --rm alpine sh -c 'cd /etc/apk && { find . -exec stat -c \"%n %A %u %g\" {} +; find . -type f -exec md5sum {} +; } | sort | md5sum'); v=\$($D run --rm -v tapk:/etc/apk alpine sh -c 'cd /etc/apk && { find . -exec stat -c \"%n %A %u %g\" {} +; find . -type f -exec md5sum {} +; } | sort | md5sum'); [ \"\$i\" = \"\$v\" ] && echo same"
-t vol-copyup-not-over "1 mine" bash -c "$D run --rm -v tkeep:/usr/share/nginx/html nginx:alpine sh -c 'rm /usr/share/nginx/html/*; echo mine > /usr/share/nginx/html/mine' && $D run --rm -v tkeep:/usr/share/nginx/html nginx:alpine sh -c 'echo \$(ls /usr/share/nginx/html | wc -l) \$(cat /usr/share/nginx/html/mine)'"
-t redis-volume "PONG OK running" bash -c "$D run -d --name rv -v tredis:/data redis:7-alpine >/dev/null; for i in \$(seq 50); do $D exec rv redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 0.2; done; p=\$($D exec rv redis-cli ping); s=\$($D exec rv redis-cli save); sleep 1; echo \$p \$s \$($D inspect -f '{{.State.Status}}' rv)"
+t vol-copyup-owner "same:redis:redis 755" "$BASH" -c "i=\$($D run --rm redis:7-alpine stat -c '%U:%G %a' /data); v=\$($D run --rm -v towner:/data redis:7-alpine stat -c '%U:%G %a' /data); [ \"\$i\" = \"\$v\" ] && echo same:\$v || echo image \$i volume \$v"
+t vol-copyup-tree "same" "$BASH" -c "i=\$($D run --rm alpine sh -c 'cd /etc/apk && { find . -exec stat -c \"%n %A %u %g\" {} +; find . -type f -exec md5sum {} +; } | sort | md5sum'); v=\$($D run --rm -v tapk:/etc/apk alpine sh -c 'cd /etc/apk && { find . -exec stat -c \"%n %A %u %g\" {} +; find . -type f -exec md5sum {} +; } | sort | md5sum'); [ \"\$i\" = \"\$v\" ] && echo same"
+t vol-copyup-not-over "1 mine" "$BASH" -c "$D run --rm -v tkeep:/usr/share/nginx/html nginx:alpine sh -c 'rm /usr/share/nginx/html/*; echo mine > /usr/share/nginx/html/mine' && $D run --rm -v tkeep:/usr/share/nginx/html nginx:alpine sh -c 'echo \$(ls /usr/share/nginx/html | wc -l) \$(cat /usr/share/nginx/html/mine)'"
+t redis-volume "PONG OK running" "$BASH" -c "$D run -d --name rv -v tredis:/data redis:7-alpine >/dev/null; for i in \$(seq 50); do $D exec rv redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 0.2; done; p=\$($D exec rv redis-cli ping); s=\$($D exec rv redis-cli save); sleep 1; echo \$p \$s \$($D inspect -f '{{.State.Status}}' rv)"
 # A volume over part of a bind (`./:/app` and `/app/node_modules`) is filled
 # from the image, as Docker does, never from the host's folder under it.
-t vol-copyup-under-bind "index.html" bash -c "h=\$(scratch_dir); mkdir \$h/html; echo mac > \$h/html/from-host.txt; $D run --rm -v \$h:/usr/share/nginx -v /usr/share/nginx/html nginx:alpine sh -c 'cd /usr/share/nginx/html; [ -e from-host.txt ] && echo from the host || ls'; scratch_remove \"\$h\""
+t vol-copyup-under-bind "index.html" "$BASH" -c "h=\$(scratch_dir); mkdir \$h/html; echo mac > \$h/html/from-host.txt; $D run --rm -v \$h:/usr/share/nginx -v /usr/share/nginx/html nginx:alpine sh -c 'cd /usr/share/nginx/html; [ -e from-host.txt ] && echo from the host || ls'; scratch_remove \"\$h\""
 $D rm -f rv >/dev/null 2>&1; $D volume rm towner tapk tkeep tredis >/dev/null 2>&1
-t vol-in-use "in use" bash -c "$D run -d --name vu -v tvol:/v alpine sleep 30 >/dev/null; $D volume rm tvol"
+t vol-in-use "in use" "$BASH" -c "$D run -d --name vu -v tvol:/v alpine sleep 30 >/dev/null; $D volume rm tvol"
 $D rm -f vu >/dev/null
 t vol-rm "tvol" $D volume rm tvol thtml tempty
 t vol-create "made-vol" $D volume create made-vol
 t tmpfs "size=10240k" $D run --rm --tmpfs /scratch:size=10m alpine sh -c 'mount | grep scratch'
 t tmpfs-mount "tmpfs on /t" $D run --rm --mount type=tmpfs,target=/t alpine sh -c 'mount | grep " /t "'
-t anon-from-image "volume:/var/lib/postgresql/data" bash -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
+t anon-from-image "volume:/var/lib/postgresql/data" "$BASH" -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to
 # initialise, which also answers, and then restarts.
-t postgres-works "42" bash -c "for i in \$(seq 60); do $D logs pgv 2>&1 | grep -q 'init process complete' && $D exec pgv psql -U postgres -tAc 'select 1' >/dev/null 2>&1 && break; sleep 0.5; done; $D exec pgv psql -U postgres -tAc 'select 42'"
-t rm-v-anon "gone" bash -c "n=\$($D volume ls -q | wc -l); $D rm -f -v pgv >/dev/null; m=\$($D volume ls -q | wc -l); [ \$m -lt \$n ] && echo gone"
+t postgres-works "42" "$BASH" -c "for i in \$(seq 60); do $D logs pgv 2>&1 | grep -q 'init process complete' && $D exec pgv psql -U postgres -tAc 'select 1' >/dev/null 2>&1 && break; sleep 0.5; done; $D exec pgv psql -U postgres -tAc 'select 42'"
+t rm-v-anon "gone" "$BASH" -c "n=\$($D volume ls -q | wc -l); $D rm -f -v pgv >/dev/null; m=\$($D volume ls -q | wc -l); [ \$m -lt \$n ] && echo gone"
 PGK_VOL=$(scratch_file)
-t rm-anon-default-kept "kept" bash -c "$D run -d --name pgk -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Name}}{{end}}' pgk > $PGK_VOL; n=\$($D volume ls -q | wc -l); $D rm -f pgk >/dev/null; m=\$($D volume ls -q | wc -l); [ \$m -eq \$n ] && echo kept"
+t rm-anon-default-kept "kept" "$BASH" -c "$D run -d --name pgk -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Name}}{{end}}' pgk > $PGK_VOL; n=\$($D volume ls -q | wc -l); $D rm -f pgk >/dev/null; m=\$($D volume ls -q | wc -l); [ \$m -eq \$n ] && echo kept"
 $D volume rm "$(cat $PGK_VOL 2>/dev/null)" >/dev/null 2>&1; unlink "$PGK_VOL"
 # Prune only what this suite labels: never the user's own volumes.
-t vol-prune "prunev" bash -c "$D volume create --label ctrs-e2e=1 prunev >/dev/null; $D volume prune -af --filter label=ctrs-e2e=1"
+t vol-prune "prunev" "$BASH" -c "$D volume create --label ctrs-e2e=1 prunev >/dev/null; $D volume prune -af --filter label=ctrs-e2e=1"
 $D volume rm made-vol >/dev/null 2>&1
 scratch_remove "$BIND"
 
@@ -735,20 +737,20 @@ $D run -d --name fa --label team=a --label tier=web alpine sleep 60 >/dev/null
 $D run -d --name fb --label team=b alpine sleep 60 >/dev/null
 $D run --name fx alpine sh -c 'exit 3' >/dev/null 2>&1
 t filter-label "fa" $D ps --filter label=team=a --format '{{.Names}}'
-t filter-label-none "0" bash -c "$D ps -q --filter label=team=zzz | wc -l | tr -d ' '"
-t filter-label-and "1" bash -c "$D ps -q --filter label=team=a --filter label=tier=web | wc -l | tr -d ' '"
-t filter-label-key "2" bash -c "$D ps -q --filter label=team | wc -l | tr -d ' '"
+t filter-label-none "0" "$BASH" -c "$D ps -q --filter label=team=zzz | wc -l | tr -d ' '"
+t filter-label-and "1" "$BASH" -c "$D ps -q --filter label=team=a --filter label=tier=web | wc -l | tr -d ' '"
+t filter-label-key "2" "$BASH" -c "$D ps -q --filter label=team | wc -l | tr -d ' '"
 t filter-name "fb" $D ps --filter name=fb --format '{{.Names}}'
 t filter-status-exited "fx" $D ps --filter status=exited --format '{{.Names}}'
 t filter-exited-code "fx" $D ps -a --filter exited=3 --format '{{.Names}}'
-t filter-ancestor "2" bash -c "$D ps -q --filter ancestor=alpine | wc -l | tr -d ' '"
-t filter-network "2" bash -c "$D ps -q --filter network=bridge --filter label=team | wc -l | tr -d ' '"
-t filter-network-other "0" bash -c "$D ps -q --filter network=none --filter label=team | wc -l | tr -d ' '"
-t filter-id "fa" bash -c "$D ps --filter id=\$($D inspect -f '{{.Id}}' fa | cut -c1-12) --format '{{.Names}}'"
+t filter-ancestor "2" "$BASH" -c "$D ps -q --filter ancestor=alpine | wc -l | tr -d ' '"
+t filter-network "2" "$BASH" -c "$D ps -q --filter network=bridge --filter label=team | wc -l | tr -d ' '"
+t filter-network-other "0" "$BASH" -c "$D ps -q --filter network=none --filter label=team | wc -l | tr -d ' '"
+t filter-id "fa" "$BASH" -c "$D ps --filter id=\$($D inspect -f '{{.Id}}' fa | cut -c1-12) --format '{{.Names}}'"
 code filter-invalid 1 $D ps --filter bogus=1
 t filter-images-ref "alpine" $D images --filter reference=alpine --format '{{.Repository}}'
-t filter-images-ref-miss "0" bash -c "$D images -q --filter reference=nosuchimage | wc -l | tr -d ' '"
-code filter-images-dangling 0 bash -c '
+t filter-images-ref-miss "0" "$BASH" -c "$D images -q --filter reference=nosuchimage | wc -l | tr -d ' '"
+code filter-images-dangling 0 "$BASH" -c '
   id=$("$1" images -q alpine:latest) && [[ -n $id ]] &&
   out=$("$1" images -q --filter dangling=true) &&
   ! grep -qFx "$id" <<< "$out"' _ "$D"
@@ -760,7 +762,7 @@ $D network rm fnet >/dev/null
 $D volume create --label team=a fvol >/dev/null
 $D volume create fvol2 >/dev/null
 t filter-volume-label "fvol" $D volume ls --filter label=team=a --format '{{.Name}}'
-t filter-volume-label-only "1" bash -c "$D volume ls -q --filter label=team=a | wc -l | tr -d ' '"
+t filter-volume-label-only "1" "$BASH" -c "$D volume ls -q --filter label=team=a | wc -l | tr -d ' '"
 t filter-volume-dangling "fvol2" $D volume ls --filter dangling=true --format '{{.Name}}'
 t filter-volume-prune-all "fvol" $D volume prune -af --filter label=team=a
 t filter-volume-prune-label-only "fvol2" $D volume ls --format '{{.Name}}'
@@ -785,13 +787,13 @@ volumes:
   cachedata: {}
 YAML
 mkdir -p "$CP/html" && echo "compose on ctrs" > "$CP/html/index.html"
-t compose-up "Started" bash -c "cd $CP && $D compose -p ctrstest up -d 2>&1"
+t compose-up "Started" "$BASH" -c "cd $CP && $D compose -p ctrstest up -d 2>&1"
 ready "http://localhost:$PORT_COMPOSE"
 t compose-port "compose on ctrs" curl -s -m 5 "http://localhost:$PORT_COMPOSE"
-t compose-dns "PONG" bash -c "cd $CP && $D compose -p ctrstest exec -T web sh -c 'apk add -q redis >/dev/null 2>&1; redis-cli -h cache ping || { cat /etc/resolv.conf; nslookup cache; ip addr show eth0; }'"
-t compose-ps "running" bash -c "cd $CP && $D compose -p ctrstest ps --format '{{.State}}'"
-t compose-down "Removed" bash -c "cd $CP && $D compose -p ctrstest down -v 2>&1"
-t compose-clean "0" bash -c "$D ps -aq --filter label=com.docker.compose.project=ctrstest | wc -l | tr -d ' '"
+t compose-dns "PONG" "$BASH" -c "cd $CP && $D compose -p ctrstest exec -T web sh -c 'apk add -q redis >/dev/null 2>&1; redis-cli -h cache ping || { cat /etc/resolv.conf; nslookup cache; ip addr show eth0; }'"
+t compose-ps "running" "$BASH" -c "cd $CP && $D compose -p ctrstest ps --format '{{.State}}'"
+t compose-down "Removed" "$BASH" -c "cd $CP && $D compose -p ctrstest down -v 2>&1"
+t compose-clean "0" "$BASH" -c "$D ps -aq --filter label=com.docker.compose.project=ctrstest | wc -l | tr -d ' '"
 t compose-bystander "bystander" $D ps --format '{{.Names}}'
 $D rm -f bystander >/dev/null
 scratch_remove "$CP"
@@ -799,22 +801,22 @@ scratch_remove "$CP"
 section "docker cp"
 CPD=$(scratch_dir); mkdir -p "$CPD/dir/sub"; echo one > "$CPD/a.txt"; echo two > "$CPD/dir/sub/b.txt"
 $D run -d --name cpc alpine sleep 120 >/dev/null
-t cp-in-file "one" bash -c "$D cp $CPD/a.txt cpc:/tmp/ && $D exec cpc cat /tmp/a.txt"
-t cp-in-dir "two" bash -c "$D cp $CPD/dir cpc:/tmp/ && $D exec cpc cat /tmp/dir/sub/b.txt"
-t cp-in-rename "one" bash -c "$D cp $CPD/a.txt cpc:/tmp/renamed.txt && $D exec cpc cat /tmp/renamed.txt"
+t cp-in-file "one" "$BASH" -c "$D cp $CPD/a.txt cpc:/tmp/ && $D exec cpc cat /tmp/a.txt"
+t cp-in-dir "two" "$BASH" -c "$D cp $CPD/dir cpc:/tmp/ && $D exec cpc cat /tmp/dir/sub/b.txt"
+t cp-in-rename "one" "$BASH" -c "$D cp $CPD/a.txt cpc:/tmp/renamed.txt && $D exec cpc cat /tmp/renamed.txt"
 # Docker keeps the archive's owners, so the file is the local user's.
-t cp-in-keeps-owner "$(id -u) $(id -g)" bash -c "$D exec cpc stat -c '%u %g' /tmp/a.txt"
-t cp-out-file "fromctr" bash -c "$D exec cpc sh -c 'echo fromctr > /etc/motd2' && $D cp cpc:/etc/motd2 $CPD/ && cat $CPD/motd2"
-t cp-out-dir "deep" bash -c "$D exec cpc sh -c 'mkdir -p /opt/x/y; echo deep > /opt/x/y/z' && $D cp cpc:/opt/x $CPD/xx && cat $CPD/xx/y/z"
-t cp-out-dir-contents "z" bash -c "mkdir $CPD/contents && $D cp cpc:/opt/x/y/. $CPD/contents && ls $CPD/contents"
-t cp-out-stdout "alpine-release" bash -c "$D cp cpc:/etc/alpine-release - | tar -t"
-t cp-out-symlink "-> " bash -c "$D exec cpc ln -sf /etc/alpine-release /tmp/rel && $D cp cpc:/tmp/rel - | tar -tv"
-t cp-big "match" bash -c "head -c 30000000 /dev/urandom > $CPD/big && $D cp $CPD/big cpc:/tmp/big && a=\$(shasum -a 256 $CPD/big | cut -c1-64); b=\$($D exec cpc sha256sum /tmp/big | cut -c1-64); [ \$a = \$b ] && echo match"
+t cp-in-keeps-owner "$(id -u) $(id -g)" "$BASH" -c "$D exec cpc stat -c '%u %g' /tmp/a.txt"
+t cp-out-file "fromctr" "$BASH" -c "$D exec cpc sh -c 'echo fromctr > /etc/motd2' && $D cp cpc:/etc/motd2 $CPD/ && cat $CPD/motd2"
+t cp-out-dir "deep" "$BASH" -c "$D exec cpc sh -c 'mkdir -p /opt/x/y; echo deep > /opt/x/y/z' && $D cp cpc:/opt/x $CPD/xx && cat $CPD/xx/y/z"
+t cp-out-dir-contents "z" "$BASH" -c "mkdir $CPD/contents && $D cp cpc:/opt/x/y/. $CPD/contents && ls $CPD/contents"
+t cp-out-stdout "alpine-release" "$BASH" -c "$D cp cpc:/etc/alpine-release - | tar -t"
+t cp-out-symlink "-> " "$BASH" -c "$D exec cpc ln -sf /etc/alpine-release /tmp/rel && $D cp cpc:/tmp/rel - | tar -tv"
+t cp-big "match" "$BASH" -c "head -c 30000000 /dev/urandom > $CPD/big && $D cp $CPD/big cpc:/tmp/big && a=\$(shasum -a 256 $CPD/big | cut -c1-64); b=\$($D exec cpc sha256sum /tmp/big | cut -c1-64); [ \$a = \$b ] && echo match"
 code cp-missing 1 $D cp cpc:/nope "$CPD/"
 code cp-into-missing-dir 1 $D cp "$CPD/a.txt" cpc:/nodir/
 $D create --name cpcreated alpine cat /tmp/a.txt >/dev/null
-t cp-into-created "one" bash -c "$D cp $CPD/a.txt cpcreated:/tmp/ && $D start -a cpcreated"
-t cp-from-stopped "a.txt" bash -c "$D cp cpcreated:/tmp/a.txt - | tar -t"
+t cp-into-created "one" "$BASH" -c "$D cp $CPD/a.txt cpcreated:/tmp/ && $D start -a cpcreated"
+t cp-from-stopped "a.txt" "$BASH" -c "$D cp cpcreated:/tmp/a.txt - | tar -t"
 $D rm -f cpc cpcreated >/dev/null; scratch_remove "$CPD"
 
 section "privileged"
@@ -823,7 +825,7 @@ t priv-mount "mounted" $D run --rm --privileged alpine sh -c 'mount -t tmpfs t /
 t priv-devices "fuse" $D run --rm --privileged alpine ls /dev
 t priv-cgroup-rw "ok" $D run --rm --privileged alpine sh -c 'mkdir /sys/fs/cgroup/sub && echo ok'
 t unpriv-no-mount "denied" $D run --rm alpine sh -c 'mount -t tmpfs t /mnt 2>/dev/null || echo denied'
-t priv-inspect "true" bash -c "$D run -d --name pv --privileged alpine sleep 30 >/dev/null; $D inspect -f '{{.HostConfig.Privileged}}' pv"
+t priv-inspect "true" "$BASH" -c "$D run -d --name pv --privileged alpine sleep 30 >/dev/null; $D inspect -f '{{.HostConfig.Privileged}}' pv"
 t priv-exec-caps "000001ffffffffff" $D exec pv grep CapEff /proc/self/status
 $D rm -f pv >/dev/null
 
@@ -834,21 +836,21 @@ section "kernel: netfilter, tc and interfaces"
 KFEAT=$(perl -e 'alarm 180; exec @ARGV' $D run --rm --privileged -v "$(cd "$(dirname "$0")" && pwd)/kernel-features.sh:/k.sh:ro" alpine:3.22 sh /k.sh 2>&1 | tr -d '\r')
 # One check per line; the line itself is what shows when it fails.
 for name in $(printf '%s\n' "$KFEAT" | grep -E '^[a-z0-9-]+ (ok|FAIL)' | cut -d' ' -f1); do
-  t "kernel-$name" "$name ok" bash -c 'printf "%s\n" "$1" | grep -E "^$2 (ok|FAIL)"' _ "$KFEAT" "$name"
+  t "kernel-$name" "$name ok" "$BASH" -c 'printf "%s\n" "$1" | grep -E "^$2 (ok|FAIL)"' _ "$KFEAT" "$name"
 done
 printf '%s\n' "$KFEAT" | grep -qE '^[a-z0-9-]+ (ok|FAIL)' || t kernel-features "ok" printf '%s\n' "$KFEAT"
 
 section "images: tag, save, load"
 IMD=$(scratch_dir)
-t tag "ctrs-test/alp:v1" bash -c "$D tag alpine ctrs-test/alp:v1 && $D images --format '{{.Repository}}:{{.Tag}}'"
-t tag-same-id "same" bash -c "[ \"\$($D images -q alpine:latest)\" = \"\$($D images -q ctrs-test/alp:v1)\" ] && echo same"
-t save "manifest.json" bash -c "$D save -o $IMD/a.tar ctrs-test/alp:v1 && tar -tf $IMD/a.tar"
+t tag "ctrs-test/alp:v1" "$BASH" -c "$D tag alpine ctrs-test/alp:v1 && $D images --format '{{.Repository}}:{{.Tag}}'"
+t tag-same-id "same" "$BASH" -c "[ \"\$($D images -q alpine:latest)\" = \"\$($D images -q ctrs-test/alp:v1)\" ] && echo same"
+t save "manifest.json" "$BASH" -c "$D save -o $IMD/a.tar ctrs-test/alp:v1 && tar -tf $IMD/a.tar"
 t rmi-tag-only "Untagged" $D rmi ctrs-test/alp:v1
 t alpine-still-there "alpine" $D images --format '{{.Repository}}'
 t load "Loaded image: ctrs-test/alp:v1" $D load -i "$IMD/a.tar"
 t load-runs "3." $D run --rm ctrs-test/alp:v1 cat /etc/alpine-release
-t load-stdin "Loaded image" bash -c "$D rmi ctrs-test/alp:v1 >/dev/null; $D load < $IMD/a.tar"
-code load-garbage 1 bash -c "echo nope | $D load"
+t load-stdin "Loaded image" "$BASH" -c "$D rmi ctrs-test/alp:v1 >/dev/null; $D load < $IMD/a.tar"
+code load-garbage 1 "$BASH" -c "echo nope | $D load"
 $D rmi ctrs-test/alp:v1 >/dev/null 2>&1; scratch_remove "$IMD"
 
 section "images: dangling"
@@ -869,15 +871,15 @@ dangling_commit() {
 DANG_A=$(dangling_commit ctrs-test/dang:v1 a)
 $D tag alpine ctrs-test/dang:v1
 t dangling-after-tag "$DANG_A" $DANG_LS
-t dangling-listed-untagged "<none>:<none> $DANG_A" bash -c "$D images -a --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}'"
+t dangling-listed-untagged "<none>:<none> $DANG_A" "$BASH" -c "$D images -a --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}'"
 t dangling-inspect-by-id "[] []" $D image inspect -f '{{json .RepoTags}} {{json .RepoDigests}}' "$DANG_A"
 t dangling-runs-by-id "dangling-a" $D run --rm "$DANG_A" cat /dang
-code dangling-rmi-by-id 0 bash -c 'out=$("$1" rmi "$2" 2>&1) && [[ $out == "Deleted: $2" ]]' _ "$D" "$DANG_A"
+code dangling-rmi-by-id 0 "$BASH" -c 'out=$("$1" rmi "$2" 2>&1) && [[ $out == "Deleted: $2" ]]' _ "$D" "$DANG_A"
 t dangling-rmi-by-id-gone "No such image" $D image inspect "$DANG_A"
 DANG_B=$(dangling_commit ctrs-test/dang:v2 b)
 $D tag ctrs-test/dang:v2 ctrs-test/dang:keep
 $D tag alpine ctrs-test/dang:v2
-code dangling-not-while-named 0 bash -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_B"
+code dangling-not-while-named 0 "$BASH" -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_B"
 DANG_C=$(dangling_commit ctrs-test/dang:v3 c)
 $D save -o "$DSD/c.tar" ctrs-test/dang:v3
 DANG_D=$(dangling_commit ctrs-test/dang:v3 d)
@@ -887,17 +889,17 @@ $D load -q -i "$DSD/c.tar" >/dev/null
 t dangling-after-load "$DANG_D" $DANG_LS
 t dangling-load-took-name "dangling-c" $D run --rm ctrs-test/dang:v3 cat /dang
 t dangling-prune "$DANG_D" $DANG_PRUNE
-code dangling-pruned 0 bash -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_D"
-t dangling-prune-keeps-names "ctrs-test/dang:keep" bash -c "$D images --format '{{.Repository}}:{{.Tag}}' ctrs-test/dang"
+code dangling-pruned 0 "$BASH" -c 'out=$($1) && ! grep -qFx "$2" <<< "$out"' _ "$DANG_LS" "$DANG_D"
+t dangling-prune-keeps-names "ctrs-test/dang:keep" "$BASH" -c "$D images --format '{{.Repository}}:{{.Tag}}' ctrs-test/dang"
 DANG_E=$(dangling_commit ctrs-test/dang:inuse e)
 $D create --name dang-user ctrs-test/dang:inuse >/dev/null
 t dangling-rmi-in-use "must be forced" $D rmi ctrs-test/dang:inuse
 t dangling-rmi-force-untags "Untagged: ctrs-test/dang:inuse" $D rmi -f ctrs-test/dang:inuse
 t dangling-after-rmi-force "$DANG_E" $DANG_LS
-t dangling-prune-keeps-in-use "$DANG_E" bash -c "$DANG_PRUNE >/dev/null; $DANG_LS"
+t dangling-prune-keeps-in-use "$DANG_E" "$BASH" -c "$DANG_PRUNE >/dev/null; $DANG_LS"
 t dangling-rmi-id-in-use "image is being used by stopped container" $D rmi "$DANG_E"
 $D rm dang-user >/dev/null
-code dangling-pruned-after-container 0 bash -c '$1 >/dev/null && out=$($2) && ! grep -qFx "$3" <<< "$out"' _ "$DANG_PRUNE" "$DANG_LS" "$DANG_E"
+code dangling-pruned-after-container 0 "$BASH" -c '$1 >/dev/null && out=$($2) && ! grep -qFx "$3" <<< "$out"' _ "$DANG_PRUNE" "$DANG_LS" "$DANG_E"
 $D rmi ctrs-test/dang:v1 ctrs-test/dang:v2 ctrs-test/dang:v3 ctrs-test/dang:keep >/dev/null 2>&1
 $DANG_PRUNE >/dev/null 2>&1; scratch_remove "$DSD"
 
@@ -921,7 +923,7 @@ if [[ $CTRS_ENGINE == true && -d ${CTRS_DATA_DIR:-}/blobs/sha256 ]]; then
   RB_STEADY=$(rebuilt_blobs)
   rebuild 3 && rebuild 4 && rebuild 5
   RB_AFTER=$(rebuilt_blobs)
-  code rebuild-store-bounded 0 bash -c '[[ $1 == "$2" ]] || { echo "$3 blobs after two builds, $4 after five; added: $(tr '"'"'\n'"'"' ";" <<< "$5")"; exit 1; }' _ "$(wc -l <<< "$RB_AFTER")" "$(wc -l <<< "$RB_STEADY")" "$(wc -l <<< "$RB_STEADY" | tr -d ' ')" "$(wc -l <<< "$RB_AFTER" | tr -d ' ')" "$(rebuilt_added "$RB_STEADY" "$RB_AFTER")"
+  code rebuild-store-bounded 0 "$BASH" -c '[[ $1 == "$2" ]] || { echo "$3 blobs after two builds, $4 after five; added: $(tr '"'"'\n'"'"' ";" <<< "$5")"; exit 1; }' _ "$(wc -l <<< "$RB_AFTER")" "$(wc -l <<< "$RB_STEADY")" "$(wc -l <<< "$RB_STEADY" | tr -d ' ')" "$(wc -l <<< "$RB_AFTER" | tr -d ' ')" "$(rebuilt_added "$RB_STEADY" "$RB_AFTER")"
   t rebuild-runs-the-last "5" $D run --rm ctrs-test/rebuilt cat /n
   $D rmi ctrs-test/rebuilt >/dev/null 2>&1; scratch_remove "$RBD"
 else
@@ -944,23 +946,23 @@ echo "from context" > "$BD/data.txt"
 code build 0 env BUILDX_BUILDER="$BX" $D build --build-arg MSG=hello -t ctrs-test/built "$BD"
 t build-runs "from context" $D run --rm ctrs-test/built
 t build-arg "hello" $D run --rm ctrs-test/built
-t build-cached "CACHED" bash -c "cd $BD && BUILDX_BUILDER=$BX $D build --progress plain --build-arg MSG=hello -t ctrs-test/built . 2>&1"
-t build-network "curl" bash -c "cd $BD && printf 'FROM alpine\nRUN apk add --no-cache curl\n' > Dockerfile.net && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.net -t ctrs-test/net . >/dev/null 2>&1 && $D run --rm ctrs-test/net curl --version"
+t build-cached "CACHED" "$BASH" -c "cd $BD && BUILDX_BUILDER=$BX $D build --progress plain --build-arg MSG=hello -t ctrs-test/built . 2>&1"
+t build-network "curl" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN apk add --no-cache curl\n' > Dockerfile.net && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.net -t ctrs-test/net . >/dev/null 2>&1 && $D run --rm ctrs-test/net curl --version"
 # Build steps keep Ctrs's resolver (and with it the Mac's): no 8.8.8.8.
 if $MAC_VM; then
   printf 'FROM alpine\nRUN cat /etc/resolv.conf\n' > "$BD/Dockerfile.dns"
   BUILD_DNS=$(BUILDX_BUILDER="$BX" perl -e 'alarm 60; exec @ARGV' $D build --no-cache --progress plain -f "$BD/Dockerfile.dns" "$BD" 2>&1)
   BUILD_DNS_STATUS=$?
   t build-resolvconf "nameserver $BRIDGE_GW" printf '%s\n' "$BUILD_DNS"
-  code build-no-public-resolver 0 bash -c '[[ $1 == 0 && $2 != *"nameserver 8.8.8.8"* ]]' _ "$BUILD_DNS_STATUS" "$BUILD_DNS"
+  code build-no-public-resolver 0 "$BASH" -c '[[ $1 == 0 && $2 != *"nameserver 8.8.8.8"* ]]' _ "$BUILD_DNS_STATUS" "$BUILD_DNS"
 else
   skip_cases 'checks the macOS Ctrs BuildKit DNS relay' build-resolvconf build-no-public-resolver
 fi
-t build-dns "Address" bash -c "cd $BD && printf 'FROM alpine\nRUN nslookup example.com\n' > Dockerfile.lookup && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lookup . 2>&1"
-t build-fails "exit code: 3" bash -c "cd $BD && printf 'FROM alpine\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
+t build-dns "Address" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN nslookup example.com\n' > Dockerfile.lookup && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lookup . 2>&1"
+t build-fails "exit code: 3" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
 printf 'FROM alpine\nENTRYPOINT ["/bin/echo"]\nCMD ["hello-from-image"]\n' > "$BD/Dockerfile.ep"
 code build-ep-cmd 0 env BUILDX_BUILDER="$BX" $D build -f "$BD/Dockerfile.ep" -t ctrs-test/ep-cmd "$BD"
-t create-empty-cmd "hello-from-image" bash -c "cid=\$(curl -s --unix-socket $SOCK -X POST -H 'Content-Type: application/json' -d '{\"Image\":\"ctrs-test/ep-cmd\",\"Cmd\":[]}' http://x/containers/create | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"Id\"])') && curl -s --unix-socket $SOCK -X POST \"http://x/containers/\$cid/start\" -o /dev/null && sleep 1 && out=\$(curl -s --unix-socket $SOCK \"http://x/containers/\$cid/logs?stdout=true\") && echo \"\$out\" | grep -o hello-from-image; curl -s --unix-socket $SOCK -X DELETE \"http://x/containers/\$cid?force=true\" -o /dev/null"
+t create-empty-cmd "hello-from-image" "$BASH" -c "cid=\$(curl -s --unix-socket $SOCK -X POST -H 'Content-Type: application/json' -d '{\"Image\":\"ctrs-test/ep-cmd\",\"Cmd\":[]}' http://x/containers/create | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"Id\"])') && curl -s --unix-socket $SOCK -X POST \"http://x/containers/\$cid/start\" -o /dev/null && sleep 1 && out=\$(curl -s --unix-socket $SOCK \"http://x/containers/\$cid/logs?stdout=true\") && echo \"\$out\" | grep -o hello-from-image; curl -s --unix-socket $SOCK -X DELETE \"http://x/containers/\$cid?force=true\" -o /dev/null"
 $D rmi ctrs-test/built ctrs-test/net ctrs-test/ep-cmd >/dev/null 2>&1; scratch_remove "$BD"
 docker buildx rm -f "$BX" >/dev/null 2>&1
 
@@ -1018,10 +1020,10 @@ export REG_CFG="$REG/cfg"
 REG_SAVED_PATH=$PATH
 export PATH="$REG/bin:$PATH"
 R=reg-docker
-t login-wrong "401 Unauthorized" bash -c "echo nope | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
-t login "Login Succeeded" bash -c "echo ctrspass | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
-t push "digest: sha256:" bash -c "$R tag alpine localhost:$PORT_REG/team/alp:1 && $R push localhost:$PORT_REG/team/alp:1 2>&1"
-t push-again "already exists" bash -c "$R push localhost:$PORT_REG/team/alp:1 2>&1"
+t login-wrong "401 Unauthorized" "$BASH" -c "echo nope | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
+t login "Login Succeeded" "$BASH" -c "echo ctrspass | $R login localhost:$PORT_REG -u ctrsuser --password-stdin 2>&1"
+t push "digest: sha256:" "$BASH" -c "$R tag alpine localhost:$PORT_REG/team/alp:1 && $R push localhost:$PORT_REG/team/alp:1 2>&1"
+t push-again "already exists" "$BASH" -c "$R push localhost:$PORT_REG/team/alp:1 2>&1"
 # Deploy tools pin to the RepoDigest after a push: it must be the manifest the
 # registry has, not the image ID or the index alpine was pulled from.
 PUSH_OUTPUT=$($R push "localhost:$PORT_REG/team/alp:1" 2>&1)
@@ -1031,15 +1033,15 @@ if $CTRS_ENGINE; then
 else
   code push-repo-digest 0 $R pull "localhost:$PORT_REG/team/alp@$PUSH_DIGEST"
 fi
-t pull-auth "3." bash -c "$R rmi localhost:$PORT_REG/team/alp:1 >/dev/null && $R pull -q localhost:$PORT_REG/team/alp:1 >/dev/null && $R run --rm localhost:$PORT_REG/team/alp:1 cat /etc/alpine-release"
-t pull-no-auth "pull access denied" bash -c "$R logout localhost:$PORT_REG >/dev/null; $R rmi localhost:$PORT_REG/team/alp:1 >/dev/null; $R pull localhost:$PORT_REG/team/alp:1 2>&1"
-t push-no-auth "no basic auth credentials" bash -c "$R tag alpine localhost:$PORT_REG/team/alp:2 && $R push localhost:$PORT_REG/team/alp:2 2>&1"
+t pull-auth "3." "$BASH" -c "$R rmi localhost:$PORT_REG/team/alp:1 >/dev/null && $R pull -q localhost:$PORT_REG/team/alp:1 >/dev/null && $R run --rm localhost:$PORT_REG/team/alp:1 cat /etc/alpine-release"
+t pull-no-auth "pull access denied" "$BASH" -c "$R logout localhost:$PORT_REG >/dev/null; $R rmi localhost:$PORT_REG/team/alp:1 >/dev/null; $R pull localhost:$PORT_REG/team/alp:1 2>&1"
+t push-no-auth "no basic auth credentials" "$BASH" -c "$R tag alpine localhost:$PORT_REG/team/alp:2 && $R push localhost:$PORT_REG/team/alp:2 2>&1"
 # Not pushed, so the registry's digest is not recorded: the tag's repository
 # is named with the image's own index, as Docker's containerd store names
 # every name of an image with its target.
 if $CTRS_ENGINE; then
   ALP_INDEX=$($D image inspect alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | sed -n 's/^alpine@//p')
-  t push-failed-no-digest "localhost:$PORT_REG/team/alp@${ALP_INDEX:-missing}" bash -c "$R image inspect localhost:$PORT_REG/team/alp:2 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost:$PORT_REG"
+  t push-failed-no-digest "localhost:$PORT_REG/team/alp@${ALP_INDEX:-missing}" "$BASH" -c "$R image inspect localhost:$PORT_REG/team/alp:2 --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep localhost:$PORT_REG"
 else
   t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass "http://localhost:$PORT_REG/v2/team/alp/manifests/2"
 fi
@@ -1063,7 +1065,7 @@ for tag in a b latest; do
   $D rmi "$RT/multi:$tag" >/dev/null 2>&1
 done
 t pull-all-tags "Downloaded newer image for $RT/multi:a" $D pull --all-tags "$RT/multi"
-t pull-all-tags-each "a b latest" bash -c "$D images --format '{{.Repository}} {{.Tag}}' | awk -v r=$RT/multi '\$1 == r {print \$2}' | sort | paste -sd ' ' -"
+t pull-all-tags-each "a b latest" "$BASH" -c "$D images --format '{{.Repository}} {{.Tag}}' | awk -v r=$RT/multi '\$1 == r {print \$2}' | sort | paste -sd ' ' -"
 t pull-all-tags-content "tagged-b" $D run --rm --pull never "$RT/multi:b" cat /tag
 t pull-all-tags-missing "repository $RT/nothing-here not found" $D pull --all-tags "$RT/nothing-here"
 # The registry's tag moves from X to Y; the pull that follows leaves X,
@@ -1077,7 +1079,7 @@ $D tag ctrs-test/moved-y "$RT/moved:v1"
 $D push -q "$RT/moved:v1" >/dev/null 2>&1
 $D tag ctrs-test/moved-x "$RT/moved:v1"
 $D rmi ctrs-test/moved-x >/dev/null
-t pull-moved-tag "tagged-y" bash -c "$D pull -q $RT/moved:v1 >/dev/null && $D run --rm $RT/moved:v1 cat /tag"
+t pull-moved-tag "tagged-y" "$BASH" -c "$D pull -q $RT/moved:v1 >/dev/null && $D run --rm $RT/moved:v1 cat /tag"
 t pull-moved-tag-dangling "$MOVED_X" $D images -a -q --no-trunc --filter dangling=true
 $D rmi "$MOVED_X" "$RT/moved:v1" ctrs-test/moved-y "$RT/multi:a" "$RT/multi:b" "$RT/multi:latest" >/dev/null 2>&1
 $D rm -f reg-tags >/dev/null
@@ -1090,81 +1092,81 @@ t limit-pids "50" $D exec lim cat /sys/fs/cgroup/pids.max
 if $CTRS_ENGINE; then
   t limit-shares "59" $D exec lim cat /sys/fs/cgroup/cpu.weight
 else
-  code limit-shares 0 bash -c "low=\$($D exec lim cat /sys/fs/cgroup/cpu.weight) && base=\$($D run --rm --cpu-shares 1024 alpine cat /sys/fs/cgroup/cpu.weight) && [[ \$low =~ ^[0-9]+$ && \$base =~ ^[0-9]+$ ]] && ((low > 0 && low < base))"
+  code limit-shares 0 "$BASH" -c "low=\$($D exec lim cat /sys/fs/cgroup/cpu.weight) && base=\$($D run --rm --cpu-shares 1024 alpine cat /sys/fs/cgroup/cpu.weight) && [[ \$low =~ ^[0-9]+$ && \$base =~ ^[0-9]+$ ]] && ((low > 0 && low < base))"
 fi
 t limit-inspect "134217728 500000000 50" $D inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' lim
-t oom-kill "137" bash -c "$D run --rm --memory 32m alpine sh -c 'tail /dev/zero' >/dev/null 2>&1; echo \$?"
+t oom-kill "137" "$BASH" -c "$D run --rm --memory 32m alpine sh -c 'tail /dev/zero' >/dev/null 2>&1; echo \$?"
 t stats "128MiB" $D stats --no-stream --format '{{.MemUsage}}' lim
 t stats-pids "PIDS" $D stats --no-stream lim
-t stats-stream "lim" bash -c "perl -e 'alarm 3; exec @ARGV' $D stats --format '{{.Name}}' lim 2>/dev/null | head -1"
+t stats-stream "lim" "$BASH" -c "perl -e 'alarm 3; exec @ARGV' $D stats --format '{{.Name}}' lim 2>/dev/null | head -1"
 t top "nginx: master process" $D top lim
 t top-ps-titles "PPID" $D top lim
-t pause "paused" bash -c "$D pause lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
+t pause "paused" "$BASH" -c "$D pause lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
 t pause-ps "(Paused)" $D ps --filter name=lim --format '{{.Status}}'
 t pause-exec-refused "is paused" $D exec lim true
 t pause-filter "lim" $D ps --filter status=paused --format '{{.Names}}'
-t unpause "running" bash -c "$D unpause lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
+t unpause "running" "$BASH" -c "$D unpause lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
 t unpause-works "Welcome" $D exec lim wget -qO- http://127.0.0.1
-t update-memory "268435456" bash -c "$D update --memory 256m lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
-t update-cpus "200000 100000" bash -c "$D update --cpus 2 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/cpu.max"
-t update-kept "268435456" bash -c "$D restart -t 1 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
-t update-restart-policy "always" bash -c "$D update --restart always lim >/dev/null && $D inspect -f '{{.HostConfig.RestartPolicy.Name}}' lim"
-t stop-paused "exited" bash -c "$D pause lim >/dev/null; $D stop -t 2 lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
+t update-memory "268435456" "$BASH" -c "$D update --memory 256m lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
+t update-cpus "200000 100000" "$BASH" -c "$D update --cpus 2 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/cpu.max"
+t update-kept "268435456" "$BASH" -c "$D restart -t 1 lim >/dev/null && $D exec lim cat /sys/fs/cgroup/memory.max"
+t update-restart-policy "always" "$BASH" -c "$D update --restart always lim >/dev/null && $D inspect -f '{{.HostConfig.RestartPolicy.Name}}' lim"
+t stop-paused "exited" "$BASH" -c "$D pause lim >/dev/null; $D stop -t 2 lim >/dev/null && $D inspect -f '{{.State.Status}}' lim"
 $D rm -f lim >/dev/null
 
 section "rename, diff, export, commit, history"
 $D run -d --name ren alpine sleep 120 >/dev/null
-t rename "ren2" bash -c "$D rename ren ren2 && $D ps --format '{{.Names}}' --filter name=ren2"
-code rename-taken 1 bash -c "$D run -d --name ren3 alpine sleep 60 >/dev/null; $D rename ren2 ren3"
+t rename "ren2" "$BASH" -c "$D rename ren ren2 && $D ps --format '{{.Names}}' --filter name=ren2"
+code rename-taken 1 "$BASH" -c "$D run -d --name ren3 alpine sleep 60 >/dev/null; $D rename ren2 ren3"
 $D rm -f ren3 >/dev/null
-t diff-added "A /added" bash -c "$D exec ren2 sh -c 'echo hi > /added; rm /etc/motd; echo c >> /etc/profile' && $D diff ren2"
+t diff-added "A /added" "$BASH" -c "$D exec ren2 sh -c 'echo hi > /added; rm /etc/motd; echo c >> /etc/profile' && $D diff ren2"
 t diff-deleted "D /etc/motd" $D diff ren2
 t diff-changed "C /etc/profile" $D diff ren2
-t export "bin/busybox" bash -c "$D export ren2 | tar -t | grep -x bin/busybox"
-t export-has-change "added" bash -c "$D export ren2 | tar -t | grep -x added"
+t export "bin/busybox" "$BASH" -c "$D export ren2 | tar -t | grep -x bin/busybox"
+t export-has-change "added" "$BASH" -c "$D export ren2 | tar -t | grep -x added"
 t commit "sha256:" $D commit -c 'CMD ["cat","/added"]' -c 'ENV CTRS=1' ren2 ctrs-test/committed:1
 t commit-runs "hi" $D run --rm ctrs-test/committed:1
 t commit-env "CTRS=1" $D run --rm ctrs-test/committed:1 env
-t commit-whiteout "gone" bash -c "$D run --rm ctrs-test/committed:1 sh -c 'test -e /etc/motd || echo gone'"
+t commit-whiteout "gone" "$BASH" -c "$D run --rm ctrs-test/committed:1 sh -c 'test -e /etc/motd || echo gone'"
 if $CTRS_ENGINE; then
   t history "sleep 120" $D history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1
 else
-  code history 0 bash -c "id=\$($D image inspect -f '{{.Id}}' ctrs-test/committed:1) && top=\$($D history -q --no-trunc ctrs-test/committed:1 | head -1) && [[ -n \$id && \$top == \$id ]]"
+  code history 0 "$BASH" -c "id=\$($D image inspect -f '{{.Id}}' ctrs-test/committed:1) && top=\$($D history -q --no-trunc ctrs-test/committed:1 | head -1) && [[ -n \$id && \$top == \$id ]]"
 fi
 t history-base "<missing>" $D history ctrs-test/committed:1
-t commit-stopped "sha256:" bash -c "$D stop -t 1 ren2 >/dev/null && $D commit ren2 ctrs-test/committed:2"
+t commit-stopped "sha256:" "$BASH" -c "$D stop -t 1 ren2 >/dev/null && $D commit ren2 ctrs-test/committed:2"
 $D rm -f ren2 >/dev/null; $D rmi ctrs-test/committed:1 ctrs-test/committed:2 >/dev/null 2>&1
 
 section "network connect and disconnect"
 $D network create na >/dev/null; $D network create nb >/dev/null
 $D run -d --name multi --network na nginx:alpine >/dev/null; sleep 0.3
-t connect "eth1" bash -c "$D network connect --alias web2 nb multi && $D exec multi ip -o link"
+t connect "eth1" "$BASH" -c "$D network connect --alias web2 nb multi && $D exec multi ip -o link"
 t connect-dns-alias "Welcome" $D run --rm --network nb alpine wget -qO- -T 3 http://web2
 t connect-dns-name "Welcome" $D run --rm --network nb alpine wget -qO- -T 3 http://multi
-t connect-inspect "na nb" bash -c "$D inspect -f '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}' multi"
+t connect-inspect "na nb" "$BASH" -c "$D inspect -f '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}' multi"
 t connect-members "multi" $D network inspect nb -f '{{range .Containers}}{{.Name}}{{end}}'
-t connect-survives-restart "eth1" bash -c "$D restart -t 1 multi >/dev/null && $D exec multi ip -o link"
+t connect-survives-restart "eth1" "$BASH" -c "$D restart -t 1 multi >/dev/null && $D exec multi ip -o link"
 code connect-twice 1 $D network connect nb multi
-code disconnect 0 bash -c "addr=\$($D inspect -f '{{.NetworkSettings.Networks.nb.IPAddress}}' multi) && [[ -n \$addr ]] && before=\$($D exec multi ip -o -4 addr show) && [[ \$before == *\" \$addr/\"* ]] && $D network disconnect nb multi && after=\$($D exec multi ip -o -4 addr show) && [[ \$after != *\" \$addr/\"* ]]"
+code disconnect 0 "$BASH" -c "addr=\$($D inspect -f '{{.NetworkSettings.Networks.nb.IPAddress}}' multi) && [[ -n \$addr ]] && before=\$($D exec multi ip -o -4 addr show) && [[ \$before == *\" \$addr/\"* ]] && $D network disconnect nb multi && after=\$($D exec multi ip -o -4 addr show) && [[ \$after != *\" \$addr/\"* ]]"
 t disconnect-dns-gone "bad address" $D run --rm --network nb alpine wget -qO- -T 2 http://web2
-t compose-multi-net "PONG" bash -c "d=\$(scratch_dir); printf 'services:\n  db:\n    image: redis:7-alpine\n    networks: [back]\n  app:\n    image: redis:7-alpine\n    command: sh -c \"sleep 1; redis-cli -h db ping; sleep 30\"\n    networks: [front, back]\nnetworks:\n  front: {}\n  back: {}\n' > \$d/compose.yaml; cd \$d && $D compose -p ctrsnet up -d >/dev/null 2>&1; sleep 3; $D compose -p ctrsnet logs app; $D compose -p ctrsnet down >/dev/null 2>&1; scratch_remove \"\$d\""
+t compose-multi-net "PONG" "$BASH" -c "d=\$(scratch_dir); printf 'services:\n  db:\n    image: redis:7-alpine\n    networks: [back]\n  app:\n    image: redis:7-alpine\n    command: sh -c \"sleep 1; redis-cli -h db ping; sleep 30\"\n    networks: [front, back]\nnetworks:\n  front: {}\n  back: {}\n' > \$d/compose.yaml; cd \$d && $D compose -p ctrsnet up -d >/dev/null 2>&1; sleep 3; $D compose -p ctrsnet logs app; $D compose -p ctrsnet down >/dev/null 2>&1; scratch_remove \"\$d\""
 $D rm -f multi >/dev/null; $D network rm na nb >/dev/null
 
 section "events, prune, system df, search"
-t events "start" bash -c "($D events --filter container=evt --format '{{.Action}}' & p=\$!; sleep 0.5; $D run --name evt alpine true >/dev/null; sleep 0.5; kill \$p) 2>/dev/null"
+t events "start" "$BASH" -c "($D events --filter container=evt --format '{{.Action}}' & p=\$!; sleep 0.5; $D run --name evt alpine true >/dev/null; sleep 0.5; kill \$p) 2>/dev/null"
 # The CLI rounds --since/--until durations to whole seconds; -1s is "a second from now".
-t events-since "die" bash -c "$D events --since 30s --until=-1s --filter container=evt --format '{{.Action}} {{.Actor.Attributes.exitCode}}'"
-t events-type "destroy" bash -c "$D rm evt >/dev/null; $D events --since 30s --until=-1s --filter type=container --filter event=destroy --format '{{.Action}}'"
-t events-json "timeNano" bash -c "$D events --since 30s --until=-1s --format '{{json .}}' | head -1"
+t events-since "die" "$BASH" -c "$D events --since 30s --until=-1s --filter container=evt --format '{{.Action}} {{.Actor.Attributes.exitCode}}'"
+t events-type "destroy" "$BASH" -c "$D rm evt >/dev/null; $D events --since 30s --until=-1s --filter type=container --filter event=destroy --format '{{.Action}}'"
+t events-json "timeNano" "$BASH" -c "$D events --since 30s --until=-1s --format '{{json .}}' | head -1"
 # Prune only what this suite labels: never the user's stopped containers.
-t container-prune "Total reclaimed space" bash -c "$D create --name prunable --label ctrs-e2e=1 alpine >/dev/null; $D container prune -f --filter label=ctrs-e2e=1"
+t container-prune "Total reclaimed space" "$BASH" -c "$D create --name prunable --label ctrs-e2e=1 alpine >/dev/null; $D container prune -f --filter label=ctrs-e2e=1"
 code pruned-gone 1 $D inspect prunable
 t system-df "Images" $D system df
 t system-df-v "VOLUME NAME" $D system df -v
 # Real sizes, measured on the engine's disk: a volume and a container that
 # each hold 20 MiB (it once reported every volume as unknown, every
 # container as 0 and images at their download size).
-t system-df-sizes "SIZES-OK" bash -c "$D rm -f e2e-dfc >/dev/null 2>&1; $D volume rm e2e-dfv >/dev/null 2>&1; $D run --rm -v e2e-dfv:/d alpine sh -c 'head -c 20971520 /dev/urandom > /d/f' && $D run --name e2e-dfc alpine sh -c 'head -c 20971520 /dev/urandom > /f' && curl -s --unix-socket $(printf %q "$SOCK") http://ctrs/system/df | python3 -c 'import json,sys; d=json.load(sys.stdin); v=[x[\"UsageData\"][\"Size\"] for x in d[\"Volumes\"] if x[\"Name\"]==\"e2e-dfv\"]; c=[x[\"SizeRw\"] for x in d[\"Containers\"] if \"/e2e-dfc\" in x[\"Names\"]]; i=[x for x in d[\"Images\"] if x[\"Size\"]<=0]; print(\"SIZES-OK\" if v and v[0]>=20971520 and c and c[0]>=20971520 and not i and d[\"LayersSize\"]>0 else (v, c, len(i)))'; $D rm -f e2e-dfc >/dev/null; $D volume rm e2e-dfv >/dev/null"
+t system-df-sizes "SIZES-OK" "$BASH" -c "$D rm -f e2e-dfc >/dev/null 2>&1; $D volume rm e2e-dfv >/dev/null 2>&1; $D run --rm -v e2e-dfv:/d alpine sh -c 'head -c 20971520 /dev/urandom > /d/f' && $D run --name e2e-dfc alpine sh -c 'head -c 20971520 /dev/urandom > /f' && curl -s --unix-socket $(printf %q "$SOCK") http://ctrs/system/df | python3 -c 'import json,sys; d=json.load(sys.stdin); v=[x[\"UsageData\"][\"Size\"] for x in d[\"Volumes\"] if x[\"Name\"]==\"e2e-dfv\"]; c=[x[\"SizeRw\"] for x in d[\"Containers\"] if \"/e2e-dfc\" in x[\"Names\"]]; i=[x for x in d[\"Images\"] if x[\"Size\"]<=0]; print(\"SIZES-OK\" if v and v[0]>=20971520 and c and c[0]>=20971520 and not i and d[\"LayersSize\"]>0 else (v, c, len(i)))'; $D rm -f e2e-dfc >/dev/null; $D volume rm e2e-dfv >/dev/null"
 t search "alpine" $D search alpine --limit 3
 t search-official "[OK]" $D search --filter is-official=true alpine --limit 3
 
@@ -1174,14 +1176,14 @@ NATIVE_ALPINE=ctrs-test/native-alpine:$$
 NATIVE_NODE=ctrs-test/native-node:$$
 if $D tag alpine:latest "$NATIVE_ALPINE" && $D tag node:22-alpine "$NATIVE_NODE"; then
 t rosetta-uname "x86_64" $D run --rm --platform linux/amd64 alpine uname -m
-t rosetta-binary "x86-64" bash -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
+t rosetta-binary "x86-64" "$BASH" -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
 # A name runs the host platform when its index has it here, whichever was
 # pulled last, as Docker's containerd store resolves it.
 t rosetta-inspect "linux/$ENGINE_ARCH" $D image inspect -f '{{.Os}}/{{.Architecture}}' alpine
 t rosetta-run-default "$ENGINE_UNAME" $D run --rm alpine uname -m
 t rosetta-amd64-only-repo "x86_64" $D run --rm amd64/alpine:3.22 uname -m
 t rosetta-node "v22" $D run --rm --platform linux/amd64 node:22-alpine node --version
-t native-again "native images restored" bash -c "
+t native-again "native images restored" "$BASH" -c "
   $D tag '$NATIVE_ALPINE' alpine:latest; a=\$?
   $D tag '$NATIVE_NODE' node:22-alpine; n=\$?
   [[ \$a == 0 && \$n == 0 ]] &&
@@ -1210,7 +1212,7 @@ if ! $MAC_VM; then HOST_PORT_START=$(cat /proc/sys/net/ipv4/ip_unprivileged_port
 t unpriv-port-host-net "${HOST_PORT_START:?no host port sysctl}" $D run --rm --network host alpine cat /proc/sys/net/ipv4/ip_unprivileged_port_start
 t seccomp-on "Seccomp:	2" $D run --rm alpine grep Seccomp: /proc/self/status
 t seccomp-userns "not permitted" $D run --rm alpine unshare -U true
-t seccomp-keyctl "not permitted" bash -c "$D run --rm alpine sh -c 'apk add -q keyutils >/dev/null 2>&1; keyctl show 2>&1'"
+t seccomp-keyctl "not permitted" "$BASH" -c "$D run --rm alpine sh -c 'apk add -q keyutils >/dev/null 2>&1; keyctl show 2>&1'"
 t seccomp-unconfined "userns-ok" $D run --rm --security-opt seccomp=unconfined alpine unshare -U echo userns-ok
 if $CTRS_ENGINE; then
   t seccomp-privileged-boundary "Seccomp:	2" $D run --rm --privileged alpine grep Seccomp: /proc/self/status
@@ -1220,11 +1222,11 @@ else
   t seccomp-privileged-boundary "Seccomp:	0" $D run --rm --privileged alpine grep Seccomp: /proc/self/status
   skip_cases 'checks the Ctrs vsock boundary filter' vsock-unconfined vsock-privileged
 fi
-t seccomp-exec "Seccomp:	2" bash -c "$D run -d --name sec alpine sleep 30 >/dev/null; $D exec sec grep Seccomp: /proc/self/status"
+t seccomp-exec "Seccomp:	2" "$BASH" -c "$D run -d --name sec alpine sleep 30 >/dev/null; $D exec sec grep Seccomp: /proc/self/status"
 $D rm -f sec >/dev/null
 t seccomp-threads "threads ok" $D run --rm python:3.13-alpine python -c 'import threading; t=threading.Thread(target=print,args=("threads ok",)); t.start(); t.join()'
-t stdin-200mb "200000000" bash -c "head -c 200000000 /dev/zero | $D run --rm -i alpine wc -c"
-t stdin-slow-reader "30000000" bash -c "head -c 30000000 /dev/zero | $D run --rm -i alpine sh -c 'sleep 2; wc -c'"
+t stdin-200mb "200000000" "$BASH" -c "head -c 200000000 /dev/zero | $D run --rm -i alpine wc -c"
+t stdin-slow-reader "30000000" "$BASH" -c "head -c 30000000 /dev/zero | $D run --rm -i alpine sh -c 'sleep 2; wc -c'"
 t seccomp-fork "node ok" $D run --rm node:22-alpine node -e 'require("child_process").execSync("true"); console.log("node ok")'
 t cap-default "00000000a80425fb" $D run --rm alpine grep CapEff /proc/self/status
 t cap-default-permitted "00000000a80425fb" $D run --rm alpine grep CapPrm /proc/self/status
@@ -1235,13 +1237,13 @@ t cap-drop-all "0000000000000000" $D run --rm --cap-drop ALL alpine grep CapEff 
 # to every group, as on Docker. Without them, dropping NET_RAW stops it.
 t cap-drop-net-raw-ping "round-trip" $D run --rm --cap-drop NET_RAW alpine ping -c1 -W1 127.0.0.1
 t cap-drop-net-raw "permission denied" $D run --rm --cap-drop NET_RAW --sysctl net.ipv4.ping_group_range="1 0" alpine ping -c1 -W1 127.0.0.1
-t cap-add-net-admin "ok" bash -c "$D run --rm --cap-add NET_ADMIN alpine sh -c 'ip link set lo mtu 1400 && echo ok'"
+t cap-add-net-admin "ok" "$BASH" -c "$D run --rm --cap-add NET_ADMIN alpine sh -c 'ip link set lo mtu 1400 && echo ok'"
 t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
-t cap-inspect "NET_ADMIN]" bash -c "$D create --name capi --cap-add NET_ADMIN alpine >/dev/null; $D inspect -f '{{.HostConfig.CapAdd}}' capi; $D rm capi >/dev/null"
+t cap-inspect "NET_ADMIN]" "$BASH" -c "$D create --name capi --cap-add NET_ADMIN alpine >/dev/null; $D inspect -f '{{.HostConfig.CapAdd}}' capi; $D rm capi >/dev/null"
 code cap-unknown 125 $D run --rm --cap-add NOPE alpine true
 t read-only "Read-only file system" $D run --rm --read-only alpine touch /x
-t read-only-tmpfs "ok" bash -c "$D run --rm --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x && echo ok'"
-t read-only-volume "ok" bash -c "$D run --rm --read-only -v rovol:/data alpine sh -c 'touch /data/x && echo ok'; $D volume rm rovol >/dev/null"
+t read-only-tmpfs "ok" "$BASH" -c "$D run --rm --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x && echo ok'"
+t read-only-volume "ok" "$BASH" -c "$D run --rm --read-only -v rovol:/data alpine sh -c 'touch /data/x && echo ok'; $D volume rm rovol >/dev/null"
 t shm-size "256.0M" $D run --rm --shm-size 256m alpine df -h /dev/shm
 t shm-default "64.0M" $D run --rm alpine df -h /dev/shm
 t no-new-privs "NoNewPrivs:	1" $D run --rm --security-opt no-new-privileges alpine grep NoNewPrivs /proc/self/status
@@ -1251,15 +1253,15 @@ $D run -d --name dns -p "$PORT_DNS:53/udp" -p "$PORT_DNS:53/tcp" alpine sh -c 'a
 for _ in $(seq 40); do dig +short +time=1 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test 2>/dev/null | grep -q 10.9.8.7 && break; sleep 0.3; done
 t udp-dns "10.9.8.7" dig +short +time=2 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test
 t udp-dns-tcp-same-port "10.9.8.7" dig +short +tcp +time=2 @127.0.0.1 -p "$PORT_DNS" ctrs.test
-t udp-many "20" bash -c "n=0; for i in \$(seq 20); do dig +short +time=2 +tries=1 @127.0.0.1 -p $PORT_DNS ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
+t udp-many "20" "$BASH" -c "n=0; for i in \$(seq 20); do dig +short +time=2 +tries=1 @127.0.0.1 -p $PORT_DNS ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
 t udp-port-listed "53/udp -> 0.0.0.0:$PORT_DNS" $D port dns
 t udp-inspect "53/udp" $D inspect -f '{{json .NetworkSettings.Ports}}' dns
 $D rm -f dns >/dev/null
-code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", $PORT_DNS))'"
+code udp-port-free-after 0 "$BASH" -c "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", $PORT_DNS))'"
 
 section "stop signal"
-t stop-signal "got USR1" bash -c "$D run -d --name sig --stop-signal USR1 alpine sh -c 'trap \"echo got USR1; exit 0\" USR1; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig >/dev/null; $D logs sig; $D rm -f sig >/dev/null"
-t stop-signal-inspect "exited (0)" bash -c "$D run -d --name sig2 --stop-signal SIGRTMIN+3 alpine sh -c 'trap \"exit 0\" 37; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig2 >/dev/null; $D ps -a --filter name=sig2 --format '{{.Status}}' | tr A-Z a-z | cut -c1-10; $D rm -f sig2 >/dev/null"
+t stop-signal "got USR1" "$BASH" -c "$D run -d --name sig --stop-signal USR1 alpine sh -c 'trap \"echo got USR1; exit 0\" USR1; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig >/dev/null; $D logs sig; $D rm -f sig >/dev/null"
+t stop-signal-inspect "exited (0)" "$BASH" -c "$D run -d --name sig2 --stop-signal SIGRTMIN+3 alpine sh -c 'trap \"exit 0\" 37; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig2 >/dev/null; $D ps -a --filter name=sig2 --format '{{.Status}}' | tr A-Z a-z | cut -c1-10; $D rm -f sig2 >/dev/null"
 
 
 section "errors"
@@ -1286,7 +1288,7 @@ elif [ -x "$CTRS" ]; then
   ki stop ci-dispatch-a >/dev/null 2>&1
   t dispatch-stop-container "exited" $D inspect -f '{{.State.Status}}' ci-dispatch-a
   t dispatch-engine-alive "ci-dispatch-b" $D ps --format '{{.Names}}' --filter name=ci-dispatch-b
-  t dispatch-engine-responds "OK" bash -c "printf 'GET /_ping HTTP/1.0\r\n\r\n' | curl -s --unix-socket '$SOCK' http://d/_ping"
+  t dispatch-engine-responds "OK" "$BASH" -c "printf 'GET /_ping HTTP/1.0\r\n\r\n' | curl -s --unix-socket '$SOCK' http://d/_ping"
   ki start ci-dispatch-a >/dev/null 2>&1
   t dispatch-restart-container "running" $D inspect -f '{{.State.Status}}' ci-dispatch-a
   code dispatch-bare-stop-refused 1 env CTRS_SOCKET="$SOCK" "$CTRS" stop
@@ -1345,12 +1347,12 @@ elif [ "${SOAK:-0}" -gt 0 ]; then
   t soak-container-dirs "$c0" echo "$c1"
   t soak-cgroups "$g0" echo "$g1"
   # veths from just before the soak may still be on their way out; never more.
-  t soak-veths "ok" bash -c "[ $v1 -le $v0 ] && echo ok || echo 'veths $v0 -> $v1'"
+  t soak-veths "ok" "$BASH" -c "[ $v1 -le $v0 ] && echo ok || echo 'veths $v0 -> $v1'"
   t soak-run-dirs "$r0" echo "$r1"
   # Allow some slack for kernel caches; a leak of a few hundred containers
   # would show as far more than 16 extra fds or 32 MB.
-  t soak-fds "ok" bash -c "[ $f1 -le $((f0 + 16)) ] && echo ok || echo 'fds $f0 -> $f1'"
-  t soak-guest-memory "ok" bash -c "[ $m1 -le $((m0 + 32768)) ] && echo ok || echo 'guest used $m0 -> $m1 kB'"
+  t soak-fds "ok" "$BASH" -c "[ $f1 -le $((f0 + 16)) ] && echo ok || echo 'fds $f0 -> $f1'"
+  t soak-guest-memory "ok" "$BASH" -c "[ $m1 -le $((m0 + 32768)) ] && echo ok || echo 'guest used $m0 -> $m1 kB'"
 fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
