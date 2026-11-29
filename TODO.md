@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 132
+Next: 137
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 132
 - **Recommendation:** Owner chooses: follow it as Docker does, ignore it (current), or follow it only when ctrs itself wrote it.
 - **Fix with:** architect
 - **Effort:** S
+
+### CTRS-132 · P2 · Default-bridge containers can reach the managed builder buildkitd API
+
+- **Area:** security · builder
+- **Where:** managed builder container, buildkitd TCP listener on 172.17.0.x:1234
+- **Problem:** Any container on the default bridge can connect to the privileged buildkitd API of the managed builder (confirmed by D16). Docker docker-container builders expose no TCP listener, so a container can run privileged builds it should not reach.
+- **Recommendation:** Serve buildkitd on a unix socket or bind it only where the engine host relay reaches it; add a test that a bridge container cannot connect.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -172,33 +181,6 @@ Next: 132
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-121 · P3 · Default-driver build --push to a 127.0.0.1:PORT registry dials the builder loopback
-
-- **Area:** ctrs · build
-- **Where:** crates/ctrs/src/daemon/builder.rs host mapping
-- **Problem:** On the macOS engine, --push to 127.0.0.1:PORT (a ctrs published port) fails with connection refused because BuildKit dials its own loopback; localhost:PORT works since the builder maps localhost to the host gateway. Docker CLI with buildx fails the same way on ctrs (C5a).
-- **Recommendation:** Route the builder loopback registry addresses to the engine host as Docker Desktop does, with a compat-buildx case.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-122 · P3 · Linux engine: build --push to localhost:PORT dials BuildKit loopback
-
-- **Area:** ctrs · build
-- **Where:** crates/ctrs/src/daemon/builder.rs builder /etc/hosts
-- **Problem:** The builder /etc/hosts lists 127.0.0.1 and ::1 for localhost before the engine-added 172.18.0.1 localhost, so BuildKit dials its own loopback (C5a).
-- **Recommendation:** Write the gateway mapping so it wins, as on macOS.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-124 · P3 · Endpoint options ifname and sysctls are kept but not applied
-
-- **Area:** ctrs · networks
-- **Where:** crates/ctrs/src/daemon/ networks; ctrs-init net
-- **Problem:** Docker applies com.docker.network.endpoint.ifname and .sysctls; ctrs keeps them unapplied, and the main network endpoint options at create are not kept (D15).
-- **Recommendation:** Apply or refuse each, matching the reference.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-127 · P3 · /info reports Swarm.LocalNodeState empty instead of inactive
 
 - **Area:** engine · info
@@ -217,23 +199,14 @@ Next: 132
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-39 · P4 · Bridge options other than MTU are refused instead of applied
+### CTRS-134 · P3 · Start failures: state, wording and extra-network attach errors differ
 
-- **Area:** daemon · network
-- **Where:** crates/ctrs/src/daemon/network.rs check_driver_options; engine.rs; ctrs-init netlink.rs
-- **Problem:** bridge.name, enable_icc=false, enable_ip_masquerade=false and host_binding_ipv4 are refused when not default; Docker applies them.
-- **Recommendation:** Apply each through the network attach options and the guest firewall, with differential tests.
+- **Area:** engine · lifecycle
+- **Where:** container start path
+- **Problem:** A failed first start shows exited with StartedAt set (Docker keeps created, StartedAt zero); start errors carry a run <id>: prefix; an extra network failing to attach at start is only logged where Docker fails the start (D16).
+- **Recommendation:** Match Docker state and wording, and fail the start on attach errors.
 - **Fix with:** reference-parity
 - **Effort:** M
-
-### CTRS-44 · P4 · Pull does not fetch the platform attestation manifest
-
-- **Area:** ctrs-image · pull
-- **Where:** crates/ctrs-image/src/registry.rs pull
-- **Problem:** Docker 29 pulls the attestation manifest for the pulled platform, visible in docker save; ctrs keeps only the platform manifest.
-- **Recommendation:** Fetch the attestation manifest that references the pulled platform and keep it under the root.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
 
@@ -433,15 +406,6 @@ Next: 132
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-117 · P4 · SizeRootFs leaves out the init layer; restart backoff start/kill edges; volume Mountpoint path
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/
-- **Problem:** SizeRootFs is about 20 KiB under Docker (init layer not counted, needs a guest usage line kind); start on a restarting container answers 204 not 304; kill -s of a non-stop signal calls off the restart where Docker keeps it; volume Mountpoint is /var/lib/ctrs/volumes (D14).
-- **Recommendation:** Match each; the usage line needs a ctrs-proto vocabulary addition.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-120 · P4 · container prune reports 0B; stats -a shows -- for stopped container names
 
 - **Area:** ctrs · api
@@ -493,6 +457,33 @@ Next: 132
 - **Where:** client config.json loader
 - **Problem:** Go json decoding matches keys case-insensitively, so Docker applies "PSFORMAT"; the client ignores it (C8).
 - **Recommendation:** Match config.json field names case-insensitively as encoding/json does, first-exact then fold.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-133 · P4 · create with a missing network answers 404, so the CLI pulls again
+
+- **Area:** engine · networks
+- **Where:** container create network validation
+- **Problem:** ctrs returns 404 at create for an unknown network, which makes the Docker CLI treat it as a missing image and pull again before failing. Docker accepts create and fails at start with failed to set up container networking: network X not found (D16).
+- **Recommendation:** Defer the missing-network error to start with Docker wording.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-135 · P4 · Network option leftovers: eth0 sysctl migration and host_ipv4/host_ipv6
+
+- **Area:** engine · networks
+- **Where:** create sysctls, bridge options
+- **Problem:** A top-level --sysctl net.ipv4.conf.eth0.* is not migrated to endpoint sysctls as moby handleSysctlBC does; bridge options com.docker.network.host_ipv4 and host_ipv6 are kept but not applied (D16).
+- **Recommendation:** Port handleSysctlBC; apply or refuse host_ipv4/host_ipv6.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-136 · P4 · save index.json lacks containerd distribution.source annotations
+
+- **Area:** engine · images
+- **Where:** docker save OCI index.json
+- **Problem:** Docker writes containerd.io/distribution.source.* annotations into the saved index.json; ctrs omits them (D16).
+- **Recommendation:** Record the pull source per image and write the annotations.
 - **Fix with:** reference-parity
 - **Effort:** S
 
