@@ -40,7 +40,10 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                     ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
                     ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
                     ("POST", "update") => reply(w, update(req, engine, id), 200),
-                    ("GET", "changes") => reply(w, changes(engine, id), 200),
+                    ("GET", "changes") => match changes(engine, id) {
+                        Ok(list) => http::json(w, 200, &list.to_string()).map(|()| Next::KeepAlive),
+                        Err(e) => reply(w, Err(e), 200),
+                    },
                     ("GET", "export") => export(engine, id, w),
                     _ => return None,
                 });
@@ -208,6 +211,10 @@ fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
     Ok(Next::KeepAlive)
 }
 
+/// The diff id of a tar archive with no entries: a writable layer in which
+/// nothing changed, which Docker leaves out of a commit.
+const EMPTY_TAR_DIGEST: &str = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+
 /// `docker commit`: the container's writable layer on top of its image.
 fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
@@ -252,14 +259,21 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     // An uncompressed layer: its digest is its diff id.
     let (digest, size) = layer?;
+    let unchanged = digest == EMPTY_TAR_DIGEST;
     if !cfg["rootfs"]["diff_ids"].is_array() {
         cfg["rootfs"] = json!({"type": "layers", "diff_ids": []});
     }
-    cfg["rootfs"]["diff_ids"].as_array_mut().expect("array").push(digest.clone().into());
+    if !unchanged {
+        cfg["rootfs"]["diff_ids"].as_array_mut().expect("array").push(digest.clone().into());
+    }
     let now = time::rfc3339(std::time::SystemTime::now());
     let comment = req.query("comment").unwrap_or_default();
     let mut hist = cfg["history"].as_array().cloned().unwrap_or_default();
-    hist.push(json!({"created": now, "created_by": format!("docker commit {}", &id[..12]), "comment": comment}));
+    let mut step = json!({"created": now, "created_by": format!("docker commit {}", &id[..12]), "comment": comment});
+    if unchanged {
+        step["empty_layer"] = true.into();
+    }
+    hist.push(step);
     cfg["history"] = hist.into();
     cfg["created"] = now.into();
     if let Some(a) = req.query("author").filter(|a| !a.is_empty()) {
@@ -270,7 +284,9 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     io::Write::write_all(&mut w, &bytes)?;
     let (config_digest, _) = w.finish()?;
     let mut layers = base.layers.clone();
-    layers.push(ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() });
+    if !unchanged {
+        layers.push(ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() });
+    }
     let repo = req.query("repo").unwrap_or_default();
     let name = if repo.is_empty() {
         config_digest.clone()

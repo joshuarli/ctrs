@@ -378,36 +378,8 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
             (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         })
         .collect();
-    // A running container writes its upper layer while we walk it, and could
-    // swap a directory for a link to `/` between our look and our read
-    // (`docker diff`, `commit --pause=false`). Inside a chroot of the layer
-    // that link leads back into the layer, as `enter` does for the others.
-    let c = sys::cstr(paths.containers.join(spec.id).join("upper"))?;
-    // SAFETY: valid NUL-terminated paths.
-    unsafe {
-        sys::check(libc::chroot(c.as_ptr()) as _, "chroot")?;
-        sys::check(libc::chdir(c"/".as_ptr()) as _, "chdir")?;
-    }
     let upper = std::path::PathBuf::from("/");
-    // Every path in the writable layer, parents first.
-    let mut entries: Vec<(std::path::PathBuf, fs::Metadata)> = Vec::new();
-    let mut stack = vec![std::path::PathBuf::new()];
-    while let Some(rel) = stack.pop() {
-        let dir = upper.join(&rel);
-        let Ok(list) = fs::read_dir(&dir) else { continue };
-        let mut names: Vec<_> = list.flatten().collect();
-        names.sort_by_key(|e| e.file_name());
-        for e in names.into_iter().rev() {
-            let r = rel.join(e.file_name());
-            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
-            if m.is_dir() {
-                stack.push(r.clone());
-            }
-            entries.push((r, m));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
+    let entries = writable_layer(&paths.containers.join(spec.id).join("upper"))?;
     done(conn)?;
     if spec.op == copy_op::DIFF {
         let in_lower = |rel: &std::path::Path| {
@@ -463,6 +435,45 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         b.finish()?;
     }
     w.flush()
+}
+
+/// Every path in the writable layer at `dir`, sorted, from inside a chroot
+/// of it.
+fn writable_layer(dir: &std::path::Path) -> io::Result<Vec<(std::path::PathBuf, fs::Metadata)>> {
+    let never_started = fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if never_started {
+        return Ok(Vec::new());
+    }
+    // A running container writes its upper layer while we walk it, and could
+    // swap a directory for a link to `/` between our look and our read
+    // (`docker diff`, `commit --pause=false`). Inside a chroot of the layer
+    // that link leads back into the layer, as `enter` does for the others.
+    let c = sys::cstr(dir)?;
+    // SAFETY: valid NUL-terminated paths.
+    unsafe {
+        sys::check(libc::chroot(c.as_ptr()) as _, "chroot")?;
+        sys::check(libc::chdir(c"/".as_ptr()) as _, "chdir")?;
+    }
+    let upper = std::path::PathBuf::from("/");
+    let mut entries: Vec<(std::path::PathBuf, fs::Metadata)> = Vec::new();
+    let mut stack = vec![std::path::PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = upper.join(&rel);
+        let Ok(list) = fs::read_dir(&dir) else { continue };
+        let mut names: Vec<_> = list.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for e in names.into_iter().rev() {
+            let r = rel.join(e.file_name());
+            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+            if m.is_dir() {
+                stack.push(r.clone());
+            }
+            entries.push((r, m));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
+    Ok(entries)
 }
 
 fn reply_error(conn: &mut fs::File, msg: &str) -> io::Result<()> {

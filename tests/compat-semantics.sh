@@ -7,8 +7,8 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init stop programs volumes logs import build networks
-# names order sizes rootfs info.
+# commit images limits devices init stop programs volumes logs import build
+# networks names order sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -676,6 +676,30 @@ if want fields; then
   cleanup
   $D rmi compat-declared:1 >/dev/null 2>&1
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1
+fi
+
+if want commit; then
+  section "commit"
+  for t in new cp; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
+  # A container that never started commits as Docker commits it: its
+  # filesystem is the image's, so the image gains no layer and an empty
+  # history entry, and what `docker cp` put there is kept.
+  layers='{{json .RootFS.Layers}}'
+  base_layers=$($D image inspect -f "$layers" "$I")
+  named cs-commit-new
+  $D create --name cs-commit-new "$I" sh -c 'echo from-created' >/dev/null
+  eq diff-never-started "" $D diff cs-commit-new
+  eq commit-never-started "from-created" sh -c "$D commit cs-commit-new compat-commit:new >/dev/null && $D run --rm compat-commit:new"
+  eq commit-never-started-adds-no-layer "$base_layers" $D image inspect -f "$layers" compat-commit:new
+  eq commit-never-started-history "0B" sh -c "$D history --format '{{.Size}}' compat-commit:new | head -n 1"
+  named cs-commit-cp
+  $D create --name cs-commit-cp "$I" cat /copied >/dev/null
+  printf 'copied-in\n' >"$TMPDIR/cs-commit-copied"
+  $D cp "$TMPDIR/cs-commit-copied" cs-commit-cp:/copied
+  rm -f "$TMPDIR/cs-commit-copied"
+  eq commit-never-started-copied "copied-in" sh -c "$D commit cs-commit-cp compat-commit:cp >/dev/null && $D run --rm compat-commit:cp"
+  cleanup
+  for t in new cp; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
 fi
 
 if want images; then
