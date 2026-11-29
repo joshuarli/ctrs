@@ -374,6 +374,17 @@ fn contexts_resolve_from_the_selected_config_directory() {
     let _ = std::fs::remove_dir_all(Path::new(&config));
 }
 
+#[test]
+fn use_api_socket_is_refused_before_any_request() {
+    let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));
+    for command in ["run", "create"] {
+        let out = client(&["-H", &engine.host(), command, "--use-api-socket", "alpine:3.22", "true"], &[]);
+        assert_exit(&out, 125);
+        assert!(text(&out.stderr).starts_with(&format!("ctrs client: {command} --use-api-socket is refused: ")), "{}", text(&out.stderr));
+    }
+    assert!(engine.targets().iter().all(|t| !t.contains("/containers/create")), "nothing is created: {:?}", engine.targets());
+}
+
 /// The fixture engine of `tests/client/`: answers from `routes.txt`, as
 /// `fake_engine.py` does for the oracle capture.
 fn fixture_engine() -> FakeEngine {

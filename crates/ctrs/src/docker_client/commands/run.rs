@@ -153,7 +153,7 @@ fn prepare(cli: &mut Cli, parsed: &mut Parsed, command: &str) -> Result<(copts::
     let pull = pull_option(cli, command, parsed.last("pull").unwrap_or("missing"))?;
     for flag in copts::REFUSED {
         if parsed.is_set(flag) {
-            return Err(Failure::new(125, format!("{}: {} --{flag} is not implemented yet; it does not fall back to Docker", cli.program, command)));
+            return Err(Failure::new(125, format!("{}: {} --{flag} is refused: it bind-mounts the engine host's /var/run/docker.sock, which on a ctrs engine is another engine's socket, and copies every stored credential into the container; it does not fall back to Docker", cli.program, command)));
         }
     }
     let lifecycle_note = |cli: &mut Cli, flag: &str, note: &str| lifecycle::deprecated(cli, parsed, flag, note);

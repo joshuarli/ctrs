@@ -22,7 +22,7 @@ pub const COMMON: &[Spec] = &[
     Spec::value("annotation", None, "map"),
     Spec::checked("attach", Some('a'), "list", check_attach),
     Spec::checked("blkio-weight", None, "uint16", units::check_uint16),
-    Spec::value("blkio-weight-device", None, "list"),
+    Spec::checked("blkio-weight-device", None, "list", check_weight_device),
     Spec::value("cap-add", None, "list"),
     Spec::value("cap-drop", None, "list"),
     Spec::value("cgroup-parent", None, "string"),
@@ -40,10 +40,10 @@ pub const COMMON: &[Spec] = &[
     Spec::value("cpuset-mems", None, "string"),
     Spec::value("device", None, "list"),
     Spec::checked("device-cgroup-rule", None, "list", check_device_cgroup_rule),
-    Spec::value("device-read-bps", None, "list"),
-    Spec::value("device-read-iops", None, "list"),
-    Spec::value("device-write-bps", None, "list"),
-    Spec::value("device-write-iops", None, "list"),
+    Spec::checked("device-read-bps", None, "list", check_bps_device),
+    Spec::checked("device-read-iops", None, "list", check_iops_device),
+    Spec::checked("device-write-bps", None, "list", check_bps_device),
+    Spec::checked("device-write-iops", None, "list", check_iops_device),
     Spec::value("disable-content-trust", None, "bool"),
     Spec::checked("dns", None, "list", check_ip),
     Spec::value("dns-opt", None, "list"),
@@ -54,7 +54,7 @@ pub const COMMON: &[Spec] = &[
     Spec::checked("env", Some('e'), "list", check_env),
     Spec::value("env-file", None, "list"),
     Spec::value("expose", None, "list"),
-    Spec::value("gpus", None, "gpu"),
+    Spec::checked("gpus", None, "gpu", check_gpus),
     Spec::value("group-add", None, "list"),
     Spec::value("health-cmd", None, "string"),
     Spec::checked("health-interval", None, "duration", units::check_duration),
@@ -124,9 +124,12 @@ pub const COMMON: &[Spec] = &[
     Spec::value("workdir", Some('w'), "string"),
 ];
 
-/// Options this client does not carry yet. Each fails explicitly; Docker
-/// would send it to the engine.
-pub const REFUSED: &[&str] = &["gpus", "use-api-socket", "blkio-weight-device", "device-read-bps", "device-read-iops", "device-write-bps", "device-write-iops"];
+/// Options this client refuses; each fails explicitly. Docker's
+/// `--use-api-socket` (an experimental option) bind-mounts the engine
+/// host's `/var/run/docker.sock`, a fixed path, which on a ctrs engine
+/// names another engine's socket, and copies every stored credential
+/// into the container.
+pub const REFUSED: &[&str] = &["use-api-socket"];
 
 /// A container's request: what `ContainerCreate` sends, and the options
 /// that steer the client.
@@ -223,11 +226,17 @@ pub fn parse(parsed: &Parsed, env: &Environment, os_type: &str, cwd: &Path) -> R
     };
     let (exposed, bindings) = publish(&values(parsed, "publish"), &values(parsed, "expose"))?;
     let mut devices = Vec::new();
+    let mut cdi_devices = Vec::new();
     for device in values(parsed, "device") {
         if is_cdi_name(device) {
-            return Err(format!("CDI device {device}: ctrs client does not request CDI devices yet; it does not fall back to Docker"));
+            cdi_devices.push(device.to_owned());
+            continue;
         }
         devices.push(linux_device(device, os_type)?);
+    }
+    let mut device_requests: Vec<Value> = values(parsed, "gpus").into_iter().map(gpu_request).collect::<Result<_, _>>()?;
+    if !cdi_devices.is_empty() {
+        device_requests.push(json!({"Driver": "cdi", "Count": 0, "DeviceIDs": cdi_devices, "Capabilities": null, "Options": null}));
     }
     let env_vars = read_kv_env(&values(parsed, "env-file"), &values(parsed, "env"), env).map_err(|e| format!("--env-file: {e}"))?;
     let labels = read_kv(&values(parsed, "label-file"), &values(parsed, "label")).map_err(|e| format!("--label-file: {e}"))?;
@@ -343,6 +352,10 @@ pub fn parse(parsed: &Parsed, env: &Environment, os_type: &str, cwd: &Path) -> R
     put(&mut host, "Isolation", json!(text("isolation")));
     put(&mut host, "CgroupParent", json!(text("cgroup-parent")));
     put(&mut host, "BlkioWeight", json!(parsed.last("blkio-weight").map_or(0, |v| units::parse_uint(v, 16).unwrap_or(0))));
+    put(&mut host, "BlkioWeightDevice", Value::Array(values(parsed, "blkio-weight-device").into_iter().map(weight_device).collect::<Result<_, _>>()?));
+    for (flag, key, rate) in [("device-read-bps", "BlkioDeviceReadBps", bps_device as fn(&str) -> Result<Value, String>), ("device-write-bps", "BlkioDeviceWriteBps", bps_device), ("device-read-iops", "BlkioDeviceReadIOps", iops_device), ("device-write-iops", "BlkioDeviceWriteIOps", iops_device)] {
+        put(&mut host, key, Value::Array(values(parsed, flag).into_iter().map(rate).collect::<Result<_, _>>()?));
+    }
     put(&mut host, "CpuShares", json!(int("cpu-shares")));
     put(&mut host, "Memory", json!(bytes(parsed, "memory")));
     put(&mut host, "NanoCpus", json!(parsed.last("cpus").map_or(0, |v| units::nano_cpus(v).unwrap_or(0))));
@@ -354,6 +367,7 @@ pub fn parse(parsed: &Parsed, env: &Environment, os_type: &str, cwd: &Path) -> R
     put(&mut host, "CpusetMems", json!(text("cpuset-mems")));
     put(&mut host, "Devices", json!(devices));
     put(&mut host, "DeviceCgroupRules", list_or_null(&values(parsed, "device-cgroup-rule")));
+    put(&mut host, "DeviceRequests", if device_requests.is_empty() { Value::Null } else { Value::Array(device_requests) });
     put(&mut host, "MemoryReservation", json!(bytes(parsed, "memory-reservation")));
     put(&mut host, "MemorySwap", json!(parsed.last("memory-swap").map_or(0, |v| units::memory_swap(v).unwrap_or(0))));
     put(&mut host, "MemorySwappiness", json!(swappiness));
@@ -596,10 +610,118 @@ fn normalize_ip(ip: &str) -> String {
     ip.parse::<std::net::IpAddr>().map_or_else(|_| ip.to_owned(), |a| a.to_string())
 }
 
+/// The CDI parser's `IsQualifiedName`: `vendor/class=name`, each part of
+/// its allowed characters.
 fn is_cdi_name(device: &str) -> bool {
-    let Some((kind, name)) = device.split_once('=') else { return false };
-    let Some((vendor, class)) = kind.split_once('/') else { return false };
-    !vendor.is_empty() && !class.is_empty() && !name.is_empty() && vendor.contains('.') && !device.contains(':')
+    fn vendor_or_class(name: &str) -> bool {
+        let b = name.as_bytes();
+        b[0].is_ascii_alphabetic() && (b.len() == 1 || (b[1..b.len() - 1].iter().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(c)) && b[b.len() - 1].is_ascii_alphanumeric()))
+    }
+    fn device_name(name: &str) -> bool {
+        let b = name.as_bytes();
+        b[0].is_ascii_alphanumeric() && (b.len() == 1 || (b[1..b.len() - 1].iter().all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(c)) && b[b.len() - 1].is_ascii_alphanumeric()))
+    }
+    if device.starts_with('/') {
+        return false;
+    }
+    let Some((qualifier, name)) = device.split_once('=') else { return false };
+    let Some((vendor, class)) = qualifier.split_once('/') else { return false };
+    !vendor.is_empty() && !class.is_empty() && !name.is_empty() && vendor_or_class(vendor) && vendor_or_class(class) && device_name(name)
+}
+
+/// `path:value` with a `/dev/` path, as Docker's blkio validators split it.
+fn device_value<'a>(value: &'a str) -> Result<(&'a str, &'a str), String> {
+    match value.split_once(':') {
+        Some((path, _)) if path.is_empty() => Err(format!("bad format: {value}")),
+        None => Err(format!("bad format: {value}")),
+        Some((path, _)) if !path.starts_with("/dev/") => Err(format!("bad format for device path: {value}")),
+        Some(split) => Ok(split),
+    }
+}
+
+/// `opts.ValidateWeightDevice`.
+fn weight_device(value: &str) -> Result<Value, String> {
+    let (path, weight) = device_value(value)?;
+    let weight = units::parse_uint(weight, 16).ok().filter(|w| *w == 0 || (10..=1000).contains(w)).ok_or_else(|| format!("invalid weight for device: {value}"))?;
+    Ok(json!({"Path": path, "Weight": weight}))
+}
+
+/// `opts.ValidateThrottleBpsDevice`.
+fn bps_device(value: &str) -> Result<Value, String> {
+    let (path, rate) = device_value(value)?;
+    let rate = units::ram_in_bytes(rate).ok().filter(|r| *r >= 0).ok_or_else(|| format!("invalid rate for device: {value}. The correct format is <device-path>:<number>[<unit>]. Number must be a positive integer. Unit is optional and can be kb, mb, or gb"))?;
+    Ok(json!({"Path": path, "Rate": rate}))
+}
+
+/// `opts.ValidateThrottleIOpsDevice`.
+fn iops_device(value: &str) -> Result<Value, String> {
+    let (path, rate) = device_value(value)?;
+    let rate = units::parse_uint(rate, 64).map_err(|_| format!("invalid rate for device: {value}. The correct format is <device-path>:<number>. Number must be a positive integer"))?;
+    Ok(json!({"Path": path, "Rate": rate}))
+}
+
+fn check_weight_device(value: &str) -> Result<(), String> {
+    weight_device(value).map(|_| ())
+}
+
+fn check_bps_device(value: &str) -> Result<(), String> {
+    bps_device(value).map(|_| ())
+}
+
+fn check_iops_device(value: &str) -> Result<(), String> {
+    iops_device(value).map(|_| ())
+}
+
+/// `opts.GpuOpts.Set`: a CSV record of `count`, `driver`, `device`,
+/// `capabilities` and `options`, a bare value being the count.
+fn gpu_request(value: &str) -> Result<Value, String> {
+    if value.is_empty() {
+        return Err("EOF".to_owned());
+    }
+    let mut request = Map::new();
+    let mut seen: Vec<String> = Vec::new();
+    let (mut count, mut device_ids, mut capabilities, mut options) = (None, Value::Null, None, None);
+    let mut driver = String::new();
+    for field in super::super::opts::csv_record(value)? {
+        let (key, val) = match field.split_once('=') {
+            Some((k, v)) => (k.to_owned(), v.to_owned()),
+            None => ("count".to_owned(), field.clone()),
+        };
+        if seen.contains(&key) {
+            return Err(format!("gpu request key '{key}' can be specified only once"));
+        }
+        seen.push(key.clone());
+        match key.as_str() {
+            "driver" => driver = val,
+            "count" if val == "all" => count = Some(-1),
+            "count" => count = Some(val.parse::<i64>().map_err(|_| format!("invalid count ({val}): value must be either \"all\" or an integer: {}", go_atoi_error(&val)))?),
+            "device" => device_ids = json!(val.split(',').collect::<Vec<_>>()),
+            "capabilities" => capabilities = Some(json!([val.split(',').chain(["gpu"]).collect::<Vec<_>>()])),
+            "options" => {
+                let read = if val.is_empty() { Err("EOF".to_owned()) } else { super::super::opts::csv_record(&val) };
+                let fields = read.map_err(|e| format!("failed to read gpu options: {e}"))?;
+                options = Some(Value::Object(fields.iter().map(|f| f.split_once('=').map_or((f.clone(), String::new()), |(k, v)| (k.to_owned(), v.to_owned()))).map(|(k, v)| (k, Value::String(v))).collect()));
+            }
+            _ => return Err(format!("unexpected key '{key}' in '{field}'")),
+        }
+    }
+    let count = count.unwrap_or(if device_ids.is_null() { 1 } else { 0 });
+    request.insert("Driver".to_owned(), json!(driver));
+    request.insert("Count".to_owned(), json!(count));
+    request.insert("DeviceIDs".to_owned(), device_ids);
+    request.insert("Capabilities".to_owned(), capabilities.unwrap_or_else(|| json!([["gpu"]])));
+    request.insert("Options".to_owned(), options.unwrap_or_else(|| json!({})));
+    Ok(Value::Object(request))
+}
+
+/// The `strconv.Atoi` error `parseCount` wraps: its `NumError` cause.
+fn go_atoi_error(text: &str) -> &'static str {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) { "value out of range" } else { "invalid syntax" }
+}
+
+fn check_gpus(value: &str) -> Result<(), String> {
+    gpu_request(value).map(|_| ())
 }
 
 fn valid_device_mode(mode: &str) -> bool {
