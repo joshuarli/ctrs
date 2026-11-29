@@ -180,3 +180,11 @@ c12-info-client-errors-type	info --format '{{.ClientErrors.X}}'
 c12-info-plugins-type	info --format '{{.ClientInfo.Plugins.Name}}'
 c12-info-warnings-type	info --format '{{.ClientInfo.Warnings.X}}'
 c12-info-plugins-json	info --format '{{json .ClientInfo.Plugins}}|{{len .ClientInfo.Plugins}}'
+c12-printf-types	inspect --format '{{printf "%T|%T|%T|%T|%T|%T|%T|%T|%T|%T" .Created .State.Pid .Config.Labels .NetworkSettings.Networks .HostConfig.Memory .State 1 "a" .Config.Env nil}}' web	routes=routes-c9.txt
+c12-printf-mac	inspect --format '{{range .NetworkSettings.Networks}}{{len .MacAddress}} {{printf "%d|%x|%s|%v|%T|%X|% x|%q" .MacAddress .MacAddress .MacAddress .MacAddress .MacAddress .MacAddress .MacAddress .MacAddress}};{{end}}' web	routes=routes-c9.txt
+c12-printf-integers	inspect --format '{{printf "%d|%b|%o|%O|%x|%v|%s|%T|%U|%#o" .HostConfig.Memory .State.Pid .State.Pid .State.Pid .State.Pid .State.Pid .State.Pid .State.ExitCode .State.Pid .State.Pid}}' web	routes=routes-c9.txt
+c12-printf-bad-verbs	inspect --format '{{printf "%z %d" .State.Pid}} {{printf "%d" .Name}} {{printf "%s" .State.Pid}} {{printf "%v %v" .Name}} {{printf "%v" .Name 1}}' web	routes=routes-c9.txt
+c12-len-int	info --format '{{len .Containers}}'	routes=routes-c9.txt
+c12-len-raw-retry	inspect --format '{{len .State.Pid}}' web	routes=routes-c9.txt
+c12-month	network inspect --format '{{printf "%d|%v|%x|%T|%q|%s|%5d|%-9v|%z|" .Created.Month .Created.Month .Created.Month .Created.Month .Created.Month .Created.Month .Created.Month .Created.Month .Created.Month}} {{printf "%d|%v|%T" .Created.Weekday .Created.Weekday .Created.Weekday}}' c9net	routes=routes-c9.txt
+c12-eq-typed	network inspect --format '{{eq .Created.Month 3}} {{eq .Created.Month .Created.Month}} {{lt .Created.Month 13}} {{ne .Created.Weekday 9}} {{eq .Created.Month 1 2 3 11}} {{range .IPAM.Config}}{{eq .Gateway .Gateway}} {{printf "%T|%v|%s" .Gateway .Gateway .Subnet}}{{end}}' c9net	routes=routes-c9.txt

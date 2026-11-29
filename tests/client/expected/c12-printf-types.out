@@ -1,0 +1,1 @@
+string|int|map[string]string|map[string]*network.EndpointSettings|int64|*container.State|int|string|[]string|<nil>

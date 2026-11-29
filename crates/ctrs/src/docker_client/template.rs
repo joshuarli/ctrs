@@ -891,6 +891,12 @@ impl Held {
         }
     }
 
+    /// What `reflect.TypeOf` names for the value handed to a function as an
+    /// `interface {}`: what an interface holds, else the static type.
+    fn dynamic_type(&self) -> String {
+        if self.is_interface() { self.value.type_name() } else { self.type_name() }
+    }
+
     /// The type is `interface {}`, the one interface `evalPipeline`
     /// looks inside: a nil `error` stays a nil `error`.
     fn is_interface(&self) -> bool {
@@ -1503,11 +1509,12 @@ impl Exec<'_> {
         held.extend(last);
         let indexed = (name == "index").then(|| held.first().cloned()).flatten();
         let keys = held.len().saturating_sub(1);
+        let types: Vec<String> = held.iter().map(Held::dynamic_type).collect();
         let values: Vec<Value> = held.into_iter().map(|h| h.value).collect();
         if name == "json" && let Some((watched, _)) = self.watch && values.iter().any(|v| matches!(v, Value::Object(o) if o.type_name == watched)) {
             self.seen = true;
         }
-        call(name, &values, self.options.funcs).map(|value| match &indexed {
+        call(name, &values, &types, self.options.funcs).map(|value| match &indexed {
             Some(container) if keys > 0 => {
                 let ty = index_static(container, keys, &value);
                 let value = match (&value, ty) {
@@ -1597,7 +1604,8 @@ fn int_arg(v: &Value) -> Result<i64, String> {
     }
 }
 
-fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
+/// A builtin or Docker function on `values`, whose Go types are `types`.
+fn call(name: &str, values: &[Value], types: &[String], funcs: Funcs) -> Result<Value, String> {
     if funcs == Funcs::Header && matches!(name, "json" | "split" | "join" | "title" | "lower" | "upper" | "truncate") {
         let n = match name {
             "json" | "title" | "lower" | "upper" => 1,
@@ -1613,13 +1621,18 @@ fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
         }
         "len" => {
             want(name, values, 1)?;
+            let ty = types.first().map_or("", String::as_str);
             match &values[0] {
-                Value::Str(s) | Value::Number(s) => Ok(Value::Int(s.len() as i64)),
+                Value::Number(s) if ty == "json.Number" => Ok(Value::Int(s.len() as i64)),
+                Value::Number(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) => Err(format!("len of type {ty}")),
+                Value::Go(g) if let super::gotype::Go::Text(t) = &**g && let super::gotype::Data::Mac(b) | super::gotype::Data::Bytes(b) = &t.data => Ok(Value::Int(b.as_ref().map_or(0, Vec::len) as i64)),
+                Value::Go(g) if let super::gotype::Go::Ptr(_, None) = &**g => Err("len of nil pointer".to_owned()),
+                Value::Str(s) => Ok(Value::Int(s.len() as i64)),
                 Value::List(l) => Ok(Value::Int(l.len() as i64)),
                 Value::NilSlice | Value::NilMap => Ok(Value::Int(0)),
                 Value::Map(m) => Ok(Value::Int(m.len() as i64)),
                 Value::Go(g) if let super::gotype::Go::Keyed(_, m) = &**g => Ok(Value::Int(m.len() as i64)),
-                other => Err(format!("len of type {}", other.type_name())),
+                _ => Err(format!("len of type {}", ty.trim_start_matches('*'))),
             }
         }
         "index" => {
@@ -1683,7 +1696,7 @@ fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
         "println" => Ok(Value::Str(format!("{}\n", values.iter().map(Value::sprint).collect::<Vec<_>>().join(" ")))),
         "printf" => {
             let Some((format, rest)) = values.split_first() else { return Err("wrong number of args for printf: want at least 1 got 0".to_owned()) };
-            Ok(Value::Str(sprintf(&string_arg(format)?, rest)))
+            Ok(Value::Str(sprintf(&string_arg(format)?, rest, types.get(1..).unwrap_or_default())))
         }
         "eq" | "ne" | "lt" | "le" | "gt" | "ge" => compare(name, values),
         "html" => Ok(Value::Str(html_escape(&sprint(values)))),
@@ -1762,7 +1775,8 @@ fn sprint(values: &[Value]) -> String {
 
 /// Go's `fmt.Sprintf` for the verbs templates use: `%v %s %d %q %x %X %t
 /// %f %e %g %c %%`, with flags, width and precision.
-fn sprintf(format: &str, args: &[Value]) -> String {
+/// Go's `fmt.Sprintf` over `args`, whose Go types are `types`.
+fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
     let mut out = String::new();
     let mut next = 0;
     let mut chars = format.chars().peekable();
@@ -1803,8 +1817,9 @@ fn sprintf(format: &str, args: &[Value]) -> String {
             let _ = write!(out, "%!{verb}(MISSING)");
             continue;
         };
+        let ty = types.get(next).map_or("", String::as_str);
         next += 1;
-        let body = format_verb(verb, arg, &flags, precision);
+        let body = if verb == 'T' { ty.to_owned() } else { format_verb(verb, arg, ty, &flags, precision) };
         let width: usize = width.parse().unwrap_or(0);
         let len = body.chars().count();
         if len >= width {
@@ -1822,20 +1837,48 @@ fn sprintf(format: &str, args: &[Value]) -> String {
     }
     if next < args.len() {
         out.push_str("%!(EXTRA ");
-        let extra: Vec<String> = args[next..].iter().map(|a| format!("{}={}", a.type_name(), a.sprint())).collect();
+        let extra: Vec<String> = args[next..].iter().zip(&types[next.min(types.len())..]).map(|(a, ty)| format!("{ty}={}", a.sprint())).collect();
         out.push_str(&extra.join(", "));
         out.push(')');
     }
     out
 }
 
-fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -> String {
+/// One verb of `fmt` on an argument of Go type `ty`: a `Stringer`'s text for
+/// `%v %s %q %x %X` (`handleMethods`), else by the value's kind.
+fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option<usize>) -> String {
+    use super::gotype::{Data, Go};
+    let shown = match arg {
+        Value::Go(g) if let Go::Text(t) = &**g => match &t.data {
+            Data::Month(n) | Data::Weekday(n) | Data::Mode(n) => n.to_string(),
+            Data::Duration(ns) => ns.to_string(),
+            _ => arg.sprint(),
+        },
+        _ => arg.sprint(),
+    };
+    let bad = || format!("%!{verb}({ty}={shown})");
     let typed = match arg {
         Value::Number(n) => n.parse::<i64>().map(Value::Int).or_else(|_| n.parse::<f64>().map(Value::Float)).unwrap_or_else(|_| arg.clone()),
+        Value::Go(g) if let Go::Text(t) = &**g => match &t.data {
+            _ if matches!(verb, 'v' | 's' | 'q' | 'x' | 'X') && !matches!(t.data, Data::Bytes(_)) => Value::Str(t.display.clone()),
+            Data::Month(n) | Data::Weekday(n) | Data::Mode(n) => Value::Int(i64::from(*n)),
+            Data::Duration(ns) => Value::Int(*ns),
+            Data::Mac(bytes) | Data::Bytes(bytes) => {
+                let bytes = bytes.as_deref().unwrap_or_default();
+                return match verb {
+                    's' => String::from_utf8_lossy(bytes).into_owned(),
+                    'q' => go_quote(&String::from_utf8_lossy(bytes)),
+                    'x' => bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
+                    'X' => bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
+                    'v' | 'd' => format!("[{}]", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(" ")),
+                    _ => format!("[{}]", bytes.iter().map(|b| format_verb(verb, &Value::Int(i64::from(*b)), "uint8", flags, precision)).collect::<Vec<_>>().join(" ")),
+                };
+            }
+            _ => return bad(),
+        },
         other => other.clone(),
     };
     let arg = &typed;
-    let bad = || format!("%!{verb}({}={})", arg.type_name(), arg.sprint());
     let number = |v: &Value| -> Option<f64> {
         match v {
             Value::Int(i) => Some(*i as f64),
@@ -1861,6 +1904,19 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
             }
             _ => bad(),
         },
+        'b' | 'o' | 'O' | 'U' => match arg {
+            Value::Int(i) => {
+                let (sign, n) = if *i < 0 { ("-", i.unsigned_abs()) } else { ("", *i as u64) };
+                match verb {
+                    'b' => format!("{sign}{n:b}"),
+                    'o' if flags.contains('#') => format!("{sign}0{n:o}"),
+                    'o' => format!("{sign}{n:o}"),
+                    'O' => format!("{sign}0o{n:o}"),
+                    _ => format!("U+{:04X}", *i),
+                }
+            }
+            _ => bad(),
+        },
         'q' => match arg {
             Value::Str(s) => go_quote(s),
             Value::Int(i) => char::from_u32(*i as u32).map_or_else(bad, |c| format!("'{c}'")),
@@ -1869,7 +1925,7 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
         'x' | 'X' => {
             let text = match arg {
                 Value::Int(i) => format!("{i:x}"),
-                Value::Str(s) => s.bytes().map(|b| format!("{b:02x}")).collect(),
+                Value::Str(s) => s.bytes().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
                 _ => return bad(),
             };
             if verb == 'X' { text.to_uppercase() } else { text }
@@ -1987,7 +2043,13 @@ enum Basic {
 }
 
 fn basic(v: &Value) -> Option<Basic> {
+    use super::gotype::{Data, Go};
     match v {
+        Value::Go(g) if let Go::Text(t) = &**g => match t.data {
+            Data::Month(n) | Data::Weekday(n) | Data::Mode(n) => Some(Basic::Int(i64::from(n))),
+            Data::Duration(ns) => Some(Basic::Int(ns)),
+            _ => None,
+        },
         Value::Bool(b) => Some(Basic::Bool(*b)),
         Value::Int(i) => Some(Basic::Int(*i)),
         Value::Float(f) => Some(Basic::Float(*f)),
@@ -2013,6 +2075,12 @@ fn compare(name: &str, values: &[Value]) -> Result<Value, String> {
             }
             (None, None) => match (a, b) {
                 (Value::Nil | Value::Unset, Value::Nil | Value::Unset) => Ok(true),
+                (Value::Go(x), Value::Go(y)) if let (super::gotype::Go::Text(x), super::gotype::Go::Text(y)) = (&**x, &**y) && !matches!(x.data, super::gotype::Data::Mac(_) | super::gotype::Data::Bytes(_)) => {
+                    if x.type_name != y.type_name {
+                        return Err(format!("non-comparable types {}: {}, {}: {}", x.display, x.type_name, y.type_name, y.display));
+                    }
+                    Ok(x.display == y.display)
+                }
                 (Value::Nil | Value::Unset, _) | (_, Value::Nil | Value::Unset) => Ok(false),
                 _ => Err(format!("non-comparable type {}", a.type_name())),
             },
