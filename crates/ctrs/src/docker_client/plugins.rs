@@ -9,7 +9,6 @@
 //! again (`DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND`) gets the `ctrs-client`
 //! entrypoint, which is the native client by its own name.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
@@ -21,6 +20,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 
 use serde_json::Value;
+
+use super::endpoint::Source;
+use super::{Cli, Environment, Failure, errno_text};
 
 /// The file-name prefix of every plugin executable.
 pub const NAME_PREFIX: &str = "docker-";
@@ -37,13 +39,6 @@ const NAME_FORMAT: &str = "^[a-z][a-z0-9]*$";
 /// Searched after the configuration's own directories, on every Unix.
 const SYSTEM_DIRS: [&str; 4] = ["/usr/local/lib/docker/cli-plugins", "/usr/local/libexec/docker/cli-plugins", "/usr/lib/docker/cli-plugins", "/usr/libexec/docker/cli-plugins"];
 
-/// The Docker CLI's own top-level commands: a plugin with one of these names
-/// is invalid, and the command never runs a plugin.
-const BUILTIN_COMMANDS: [&str; 56] = [
-    "attach", "bake", "build", "builder", "checkpoint", "commit", "config", "container", "context", "cp", "create", "diff", "events", "exec", "export", "history", "image", "images", "import", "info", "inspect", "kill", "load", "login", "logout", "logs", "manifest", "network", "node", "pause", "plugin", "port", "ps", "pull", "push", "rename", "restart", "rm", "rmi", "run", "save", "search", "secret", "service", "stack", "start", "stats", "stop", "swarm", "system", "tag", "top", "unpause", "update", "version", "volume",
-];
-const BUILTIN_WAIT: &str = "wait";
-
 const BUILDX_MISSING_WARNING: &str = "DEPRECATED: The legacy builder is deprecated and will be removed in a future release.
             Install the buildx component to build images with BuildKit:
             https://docs.docker.com/go/buildx/";
@@ -57,8 +52,10 @@ const BAKE_MISSING_ERROR: &str = "ERROR: docker bake requires the buildx compone
        Install the buildx component to use bake:
        https://docs.docker.com/go/buildx/";
 
+/// A Docker CLI top-level command: a plugin of that name is invalid, and
+/// the command never runs a plugin.
 fn is_builtin(name: &str) -> bool {
-    name == BUILTIN_WAIT || BUILTIN_COMMANDS.contains(&name)
+    super::find(super::COMMANDS, name).is_some()
 }
 
 fn is_valid_name(name: &str) -> bool {
@@ -149,17 +146,6 @@ pub struct Plugin {
     pub metadata: Metadata,
     /// Why this candidate is not a usable plugin, in the Docker CLI's words.
     pub error: Option<String>,
-    /// Candidates of the same name later in the search path.
-    pub shadowed: Vec<PathBuf>,
-}
-
-/// Whether a candidate named after a builtin command is invalid: true where
-/// the Docker CLI checks against its command tree, false where a plugin
-/// (Compose) looks up a sibling with an empty one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Builtins {
-    Conflict,
-    Ignore,
 }
 
 /// Every plugin name with its candidate paths, highest priority first. A
@@ -188,14 +174,14 @@ fn candidates(dirs: &[PathBuf], debug: bool) -> BTreeMap<String, Vec<PathBuf>> {
 
 /// A candidate checked as the Docker CLI checks one: its name, its
 /// metadata, which it is run to print, and the metadata's schema and vendor.
-fn validate(path: &Path, builtins: Builtins) -> Plugin {
+fn validate(path: &Path) -> Plugin {
     let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(NAME_PREFIX)).unwrap_or_default().to_owned();
-    let mut plugin = Plugin { name, path: path.to_owned(), metadata: Metadata::default(), error: None, shadowed: Vec::new() };
+    let mut plugin = Plugin { name, path: path.to_owned(), metadata: Metadata::default(), error: None };
     if !is_valid_name(&plugin.name) {
         plugin.error = Some(format!("plugin candidate {:?} did not match {NAME_FORMAT:?}", plugin.name));
         return plugin;
     }
-    if builtins == Builtins::Conflict && is_builtin(&plugin.name) {
+    if is_builtin(&plugin.name) {
         plugin.error = Some(format!("plugin {:?} duplicates builtin command", plugin.name));
         return plugin;
     }
@@ -229,14 +215,6 @@ fn fetch_metadata(path: &Path) -> Result<Vec<u8>, String> {
     } else {
         Err(exit_text(out.status))
     }
-}
-
-/// An OS error as Go prints one: "permission denied", not "Permission denied (os error 13)".
-fn errno_text(e: &io::Error) -> String {
-    let text = e.to_string();
-    let text = text.rsplit_once(" (os error ").map_or(text.as_str(), |(t, _)| t);
-    let mut chars = text.chars();
-    chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }
 
 fn exit_text(status: ExitStatus) -> String {
@@ -293,35 +271,13 @@ fn check_schema_version(version: &str) -> Result<(), String> {
     }
 }
 
-/// Every plugin candidate, sorted by name, each checked (`docker info`'s
-/// plugin list).
-pub fn list(config: &Config, debug: bool) -> Vec<Plugin> {
-    let found = candidates(&config.plugin_dirs(), debug);
-    let mut plugins: Vec<Plugin> = std::thread::scope(|s| {
-        let checks: Vec<_> = found
-            .values()
-            .map(|paths| {
-                s.spawn(move || {
-                    let mut p = validate(&paths[0], Builtins::Conflict);
-                    p.shadowed = paths[1..].to_vec();
-                    p
-                })
-            })
-            .collect();
-        checks.into_iter().map(|c| c.join().expect("a plugin check panicked")).collect()
-    });
-    plugins.sort_by(|a, b| natural_order(&a.name, &b.name));
-    plugins
-}
-
-/// The plugin a name refers to, valid or not, as Compose and the builder
-/// check look one up; `None` when there is no candidate at all.
-pub fn get(config: &Config, name: &str, builtins: Builtins) -> Option<Plugin> {
-    let mut found = candidates(&config.plugin_dirs(), false);
+/// The plugin a name refers to, valid or not, as the builder check looks
+/// one up; `None` when there is no candidate at all. `debug` (`-D`,
+/// `DEBUG`) keeps a broken link as a candidate.
+pub fn get(config: &Config, name: &str, debug: bool) -> Option<Plugin> {
+    let mut found = candidates(&config.plugin_dirs(), debug);
     let paths = found.remove(name)?;
-    let mut p = validate(&paths[0], builtins);
-    p.shadowed = paths[1..].to_vec();
-    Some(p)
+    Some(validate(&paths[0]))
 }
 
 /// The plugin a command runs: the first file of that name on the search
@@ -336,101 +292,115 @@ pub fn find(config: &Config, name: &str) -> Option<Plugin> {
         if std::fs::metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             continue;
         }
-        let plugin = validate(&path, Builtins::Conflict);
+        let plugin = validate(&path);
         return plugin.error.is_none().then_some(plugin);
     }
     None
 }
 
-/// Runs of digits compare by value, everything else byte by byte.
-fn natural_order(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
-            let (si, sj) = (i, j);
-            while i < a.len() && a[i].is_ascii_digit() {
-                i += 1;
-            }
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            let (x, y) = (trim_zeros(&a[si..i]), trim_zeros(&b[sj..j]));
-            match x.len().cmp(&y.len()).then_with(|| x.cmp(y)) {
-                Ordering::Equal => {}
-                o => return o,
-            }
-        } else {
-            match a[i].cmp(&b[j]) {
-                Ordering::Equal => {}
-                o => return o,
-            }
-            i += 1;
-            j += 1;
-        }
-    }
-    (a.len() - i).cmp(&(b.len() - j))
-}
-
-fn trim_zeros(digits: &[u8]) -> &[u8] {
-    let zeros = digits.iter().take_while(|&&d| d == b'0').count();
-    &digits[zeros.min(digits.len().saturating_sub(1))..]
-}
-
-/// One client command line, as the plugin host needs it.
-pub struct Invocation<'a> {
-    /// Everything after `ctrs client`, or after the entrypoint's own name.
-    pub args: &'a [String],
-    /// Where the command starts in `args`, after the global options.
-    pub command: usize,
-    pub config: &'a Config,
-    /// The current context's name, as `docker context show` prints it.
-    pub context: &'a str,
-    /// The engine socket the global options and environment select.
-    pub endpoint: &'a Path,
-    /// `DOCKER_HOST` for plugins when nothing selected an endpoint and the
-    /// client chose ctrs's socket by default; `None` leaves the user's
-    /// options, variables and contexts to select it for the plugin too.
-    pub default_host: Option<&'a str>,
-}
-
-/// What [`dispatch`] did with a command line.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Dispatch {
-    /// It ran a plugin or `system dial-stdio`; exit with this status.
-    Exit(u8),
-    /// Not a plugin's: a builtin command, or no plugin of that name.
-    NotPlugin,
-}
-
-/// Runs a command line's plugin, if it has one. Before any command, as
-/// the Docker CLI does, checks `aliases` and `DOCKER_BUILDKIT` and hands
-/// `build`, `image build`, `builder` and `bake` to the builder plugin.
-/// An `Err` is the message to print as is, and exit 1.
-pub fn dispatch(inv: &Invocation) -> io::Result<Dispatch> {
-    check_aliases(&inv.config.aliases)?;
-    let buildkit = buildkit_env()?;
-    let command = &inv.args[inv.command..];
-    if command == ["system", "dial-stdio"] {
-        dial_stdio(inv.endpoint)?;
-        return Ok(Dispatch::Exit(0));
-    }
-    let (args, env, command_path) = match forward_to_builder(inv, buildkit)? {
-        Some(f) => f,
-        None => {
-            let Some(name) = command.first() else { return Ok(Dispatch::NotPlugin) };
-            if is_builtin(name) {
-                return Ok(Dispatch::NotPlugin);
-            }
-            (inv.args.to_vec(), Vec::new(), format!("docker {name}"))
-        }
+/// The plugin a top-level command that is not a Docker command names, run;
+/// `None` when there is none, which leaves the command unknown.
+pub fn run_named(cli: &mut Cli, name: &str) -> Option<Result<(), Failure>> {
+    let config = match before_any_command(cli) {
+        Ok(config) => config,
+        Err(failure) => return Some(Err(failure)),
     };
-    let Some(plugin) = find(inv.config, &args[inv.command]) else { return Ok(Dispatch::NotPlugin) };
-    let mut env = env;
-    if let Some(host) = inv.default_host {
-        env.push(("DOCKER_HOST".into(), host.to_owned()));
+    let plugin = find(&config, name)?;
+    let args = cli.argv.clone();
+    Some(launch(cli, &plugin, &args, Vec::new(), &format!("docker {name}")))
+}
+
+/// `build`: `buildx build`, or the builder alias.
+pub fn build(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    forward(cli, &["build"], args)
+}
+
+/// `image build`: `buildx build`.
+pub fn image_build(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    forward(cli, &["image", "build"], args)
+}
+
+/// `builder`: `buildx`, so `builder prune` is `buildx prune`.
+pub fn builder(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    forward(cli, &["builder"], args)
+}
+
+/// `bake`: `buildx bake`.
+pub fn bake(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    forward(cli, &["bake"], args)
+}
+
+/// `system dial-stdio`.
+pub fn dial_stdio_command(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    if !args.is_empty() {
+        let path = format!("{} system dial-stdio", cli.program);
+        return Err(Failure::general(format!("{}: '{path}' accepts no arguments\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));
     }
-    run(&plugin, &args, &env, &command_path).map(Dispatch::Exit)
+    let socket = cli.endpoint()?.socket.clone();
+    dial_stdio(&socket).map_err(|e| Failure::general(e.to_string()))
+}
+
+/// What the Docker CLI checks before it runs any command: only a `builder`
+/// alias, and a `DOCKER_BUILDKIT` that is a boolean. Gives the plugin
+/// configuration. A configuration the client could not read was reported
+/// as a warning already, and counts as empty, as Docker counts it.
+fn before_any_command(cli: &mut Cli) -> Result<Config, Failure> {
+    let config = match Config::load(cli.config_dir.clone()) {
+        Ok(config) => config,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let path = cli.config_dir.join("config.json");
+            if serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap_or_default()).is_ok() {
+                cli.err(&format!("WARNING: Error loading config file: {e}\n"))?;
+            }
+            Config { dir: cli.config_dir.clone(), ..Config::default() }
+        }
+        Err(_) => Config { dir: cli.config_dir.clone(), ..Config::default() },
+    };
+    check_aliases(&config.aliases).map_err(|e| Failure::general(e.to_string()))?;
+    buildkit_env(&cli.env).map_err(|e| Failure::general(e.to_string()))?;
+    Ok(config)
+}
+
+/// A build command handed to the builder plugin, as the Docker CLI hands
+/// it; `words` are the command's own, before `args`. Where the Docker CLI
+/// would use its legacy builder instead, this client fails: it has none.
+fn forward(cli: &mut Cli, words: &[&str], args: &[String]) -> Result<(), Failure> {
+    let config = before_any_command(cli)?;
+    let buildkit = buildkit_env(&cli.env).map_err(|e| Failure::general(e.to_string()))?;
+    let at = cli.argv.len() - args.len() - words.len();
+    let command = cli.argv[at..].to_vec();
+    let debug = cli.globals.debug || cli.env.get_os("DEBUG").is_some();
+    let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, debug).map_err(|e| Failure::general(e.to_string()))? else {
+        return Err(Failure::general(format!("{p}: {p} {} with the legacy builder is not implemented; it does not fall back to Docker", words.join(" "), p = cli.program)));
+    };
+    let mut env = Vec::new();
+    if forwarded.builder_env {
+        env.push(("BUILDX_BUILDER".to_owned(), cli.endpoint()?.context.clone()));
+    }
+    let mut argv = cli.argv[..at].to_vec();
+    argv.extend(forwarded.command);
+    let Some(plugin) = find(&config, &argv[at]) else {
+        return Err(Failure::general(format!("{p}: unknown command: {p} {}\n\nRun '{p} --help' for more information", argv[at], p = cli.program)));
+    };
+    launch(cli, &plugin, &argv, env, forwarded.command_path)
+}
+
+/// Runs a plugin for the client: `DOCKER_HOST` names the ctrs socket when
+/// the client chose it because nothing else was selected, so the plugin
+/// reaches the same engine, and `-D` is `DEBUG=1`, as the Docker CLI sets it.
+fn launch(cli: &mut Cli, plugin: &Plugin, args: &[String], mut env: Vec<(String, String)>, command_path: &str) -> Result<(), Failure> {
+    let endpoint = cli.endpoint()?;
+    if endpoint.source == Source::CtrsDefault {
+        env.push(("DOCKER_HOST".to_owned(), endpoint.host.clone()));
+    }
+    if cli.globals.debug {
+        env.push(("DEBUG".to_owned(), "1".to_owned()));
+    }
+    match run(plugin, args, &env, command_path, &cli.env) {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(Failure::new(code, "")),
+        Err(e) => Err(Failure::general(e.to_string())),
+    }
 }
 
 /// Only `builder` may be aliased, and not to a builtin command.
@@ -447,14 +417,13 @@ fn check_aliases(aliases: &BTreeMap<String, String>) -> io::Result<()> {
 }
 
 /// `DOCKER_BUILDKIT`, read as Go's `strconv.ParseBool` reads it.
-fn buildkit_env() -> io::Result<Option<bool>> {
-    match std::env::var("DOCKER_BUILDKIT") {
-        Ok(v) if v.is_empty() => Ok(None),
-        Ok(v) => parse_bool(&v)
-            .map(Some)
-            .ok_or_else(|| io::Error::other(format!("DOCKER_BUILDKIT environment variable expects boolean value: strconv.ParseBool: parsing {v:?}: invalid syntax"))),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::other("DOCKER_BUILDKIT environment variable expects boolean value")),
+fn buildkit_env(env: &Environment) -> io::Result<Option<bool>> {
+    match env.get_os("DOCKER_BUILDKIT") {
+        None => Ok(None),
+        Some(v) => {
+            let v = v.to_string_lossy();
+            parse_bool(&v).map(Some).ok_or_else(|| io::Error::other(format!("DOCKER_BUILDKIT environment variable expects boolean value: strconv.ParseBool: parsing {v:?}: invalid syntax")))
+        }
     }
 }
 
@@ -466,19 +435,25 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-type Forwarded = (Vec<String>, Vec<(String, String)>, String);
+/// A build command as the builder plugin's command.
+#[derive(Debug, PartialEq, Eq)]
+struct Forwarded {
+    command: Vec<String>,
+    /// Whether to name the current context's builder in `BUILDX_BUILDER`.
+    builder_env: bool,
+    /// The command path the Docker CLI's telemetry names.
+    command_path: &'static str,
+}
 
-/// A build command handed to the builder plugin: its arguments, the
-/// environment it adds and the command path its telemetry names. `None`
-/// leaves the command to the builtin (legacy) builder.
-fn forward_to_builder(inv: &Invocation, buildkit: Option<bool>) -> io::Result<Option<Forwarded>> {
-    let command = &inv.args[inv.command..];
+/// Where a build command goes: to the builder plugin (`buildx`, or the
+/// `builder` alias), or, as `None`, to the legacy builder.
+fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool>, env: &Environment, debug: bool) -> io::Result<Option<Forwarded>> {
     let mut disabled = buildkit == Some(false);
     let mut use_builder = buildkit == Some(true);
     if disabled && command.first().is_some_and(|c| c == "bake") {
         disabled = false;
     }
-    let alias = inv.config.aliases.get("builder");
+    let alias = config.aliases.get("builder");
     let use_alias = alias.is_some();
     use_builder |= use_alias;
     let alias = alias.map_or("buildx", String::as_str);
@@ -487,7 +462,7 @@ fn forward_to_builder(inv: &Invocation, buildkit: Option<bool>) -> io::Result<Op
         eprint!("{BUILDKIT_DISABLED_WARNING}\n\n");
         return Ok(None);
     }
-    let problem = match get(inv.config, alias, Builtins::Conflict) {
+    let problem = match get(config, alias, debug) {
         None => Some(None),
         Some(p) => p.error.map(Some),
     };
@@ -505,13 +480,8 @@ fn forward_to_builder(inv: &Invocation, buildkit: Option<bool>) -> io::Result<Op
         eprint!("{}\n\n", with_cause(BUILDX_MISSING_WARNING));
         return Ok(None);
     }
-    let mut env = Vec::new();
-    if !use_alias && !names_builder(command, std::env::var("BUILDX_BUILDER").ok().as_deref()) {
-        env.push(("BUILDX_BUILDER".to_owned(), inv.context.to_owned()));
-    }
-    let mut args = inv.args[..inv.command].to_vec();
-    args.extend(replacement);
-    Ok(Some((args, env, command_path.to_owned())))
+    let builder_env = !use_alias && !names_builder(command, env.get("BUILDX_BUILDER"));
+    Ok(Some(Forwarded { command: replacement, builder_env, command_path }))
 }
 
 /// The command a build command becomes, and the command path the Docker
@@ -858,7 +828,7 @@ fn random_hex() -> io::Result<String> {
 }
 
 /// `OTEL_RESOURCE_ATTRIBUTES` with the command path added, as W3C baggage.
-fn resource_attributes(command_path: &str) -> String {
+fn resource_attributes(command_path: &str, theirs: Option<&str>) -> String {
     let mut value = String::new();
     for b in command_path.bytes() {
         if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) && b != b'%' {
@@ -868,8 +838,8 @@ fn resource_attributes(command_path: &str) -> String {
         }
     }
     let ours = format!("docker.cli.cobra.command_path={value}");
-    match std::env::var(RESOURCE_ATTRIBUTES_ENV).map(|v| v.trim().to_owned()) {
-        Ok(theirs) if !theirs.is_empty() => format!("{theirs},{ours}"),
+    match theirs.map(str::trim) {
+        Some(theirs) if !theirs.is_empty() => format!("{theirs},{ours}"),
         _ => ours,
     }
 }
@@ -883,7 +853,7 @@ fn resource_attributes(command_path: &str) -> String {
 /// whose signals reach the plugin from the kernel; a third one kills the
 /// plugin. The plugin's exit status is the client's, 255 if a signal ended
 /// it, and 1 if the client killed it.
-pub fn run(plugin: &Plugin, args: &[String], env: &[(String, String)], command_path: &str) -> io::Result<u8> {
+pub fn run(plugin: &Plugin, args: &[String], env: &[(String, String)], command_path: &str, client_env: &Environment) -> io::Result<u8> {
     let reentry = reentry_executable()?;
     let (signals, signal_writer) = UnixStream::pair()?;
     signals.set_nonblocking(true)?;
@@ -891,7 +861,7 @@ pub fn run(plugin: &Plugin, args: &[String], env: &[(String, String)], command_p
     let _notes = SignalNotes::install(signal_writer.as_raw_fd())?;
     let mut socket = CancelSocket::open()?;
     let mut cmd = Command::new(&plugin.path);
-    cmd.args(args).env(REEXEC_ENV, &reentry).env(RESOURCE_ATTRIBUTES_ENV, resource_attributes(command_path)).env(SOCKET_ENV, &socket.address).envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.args(args).env(REEXEC_ENV, &reentry).env(RESOURCE_ATTRIBUTES_ENV, resource_attributes(command_path, client_env.get(RESOURCE_ATTRIBUTES_ENV))).env(SOCKET_ENV, &socket.address).envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("fork/exec {}: {}", plugin.path.display(), errno_text(&e))))?;
     let mut watch = Watch { terminal: io::stdout().is_terminal(), terminations: 0, killed: false };
     let status = match watch.until_exit(&mut child, &signals, &mut socket) {
@@ -993,13 +963,10 @@ mod tests {
         let d = scratch("order");
         let cfg = config(&d);
         let ours = plugin(&d.join("extra"), "probe", r#"{"SchemaVersion":"0.1.0","Vendor":"extra"}"#);
-        let theirs = plugin(&d.join("cfg/cli-plugins"), "probe", r#"{"SchemaVersion":"0.1.0","Vendor":"cfg"}"#);
+        plugin(&d.join("cfg/cli-plugins"), "probe", r#"{"SchemaVersion":"0.1.0","Vendor":"cfg"}"#);
         let found = find(&cfg, "probe").unwrap();
         assert_eq!((found.path.as_path(), found.metadata.vendor.as_str()), (ours.as_path(), "extra"));
-        let listed = list(&cfg, false);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].shadowed, vec![theirs.clone()]);
-        assert_eq!(get(&cfg, "probe", Builtins::Conflict).unwrap().shadowed, vec![theirs]);
+        assert_eq!(get(&cfg, "probe", false).unwrap().path, ours);
         assert_eq!(cfg.plugin_dirs()[..2], [d.join("extra"), d.join("cfg/cli-plugins")]);
         assert_eq!(cfg.plugin_dirs()[2..], SYSTEM_DIRS.map(PathBuf::from));
     }
@@ -1011,19 +978,22 @@ mod tests {
         plugin(&d.join("extra"), "probe", r#"{"SchemaVersion":"0.1.0"}"#);
         plugin(&d.join("cfg/cli-plugins"), "probe", GOOD);
         assert_eq!(find(&cfg, "probe"), None);
-        assert_eq!(get(&cfg, "probe", Builtins::Conflict).unwrap().error.as_deref(), Some("plugin metadata does not define a vendor"));
+        assert_eq!(get(&cfg, "probe", false).unwrap().error.as_deref(), Some("plugin metadata does not define a vendor"));
     }
 
     #[test]
-    fn a_broken_link_is_passed_over_for_the_next_candidate() {
+    fn a_broken_link_is_passed_over_unless_debugging() {
         let d = scratch("broken");
         let cfg = config(&d);
         std::fs::create_dir_all(d.join("extra")).unwrap();
-        std::os::unix::fs::symlink(d.join("nowhere"), d.join("extra/docker-probe")).unwrap();
+        let link = d.join("extra/docker-probe");
+        std::os::unix::fs::symlink(d.join("nowhere"), &link).unwrap();
         let good = plugin(&d.join("cfg/cli-plugins"), "probe", GOOD);
         assert_eq!(find(&cfg, "probe").unwrap().path, good);
-        assert_eq!(list(&cfg, false)[0].shadowed, Vec::<PathBuf>::new());
-        assert_eq!(list(&cfg, true)[0].path, d.join("extra/docker-probe"), "debug lists the broken link first");
+        assert_eq!(get(&cfg, "probe", false).unwrap().path, good);
+        let debugged = get(&cfg, "probe", true).unwrap();
+        assert_eq!(debugged.path, link);
+        assert_eq!(debugged.error.as_deref(), Some(format!("failed to fetch metadata: fork/exec {}: no such file or directory", link.display()).as_str()));
     }
 
     #[test]
@@ -1052,23 +1022,17 @@ mod tests {
         let failing = dir.join("docker-fails");
         std::fs::write(&failing, "#!/bin/sh\nexit 3\n").unwrap();
         std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let listed: BTreeMap<_, _> = list(&cfg, false).into_iter().map(|p| (p.name.clone(), p)).collect();
+        let error = |name: &str| get(&cfg, name, false).unwrap().error;
         for (name, _, want) in cases {
-            assert_eq!(listed[*name].error.as_deref(), *want, "{name}");
+            assert_eq!(error(name).as_deref(), *want, "{name}");
             assert_eq!(find(&cfg, name).is_some(), want.is_none(), "{name} runs only when valid");
         }
-        assert_eq!(listed["Upper"].error.as_deref(), Some(r#"plugin candidate "Upper" did not match "^[a-z][a-z0-9]*$""#));
-        assert_eq!(listed["noexec"].error.as_deref(), Some(format!("failed to fetch metadata: fork/exec {}: permission denied", dir.join("docker-noexec").display()).as_str()));
-        assert_eq!(listed["fails"].error.as_deref(), Some("failed to fetch metadata: exit status 3"));
-        assert_eq!(listed["lower"].metadata.vendor, "t");
-        assert!(get(&cfg, "build", Builtins::Ignore).unwrap().error.is_none(), "a plugin's own lookup has no builtins");
-    }
-
-    #[test]
-    fn plugins_sort_with_numbers_in_order() {
-        let mut names = vec!["b10", "b9", "a", "b09x", "b"];
-        names.sort_by(|a, b| natural_order(a, b));
-        assert_eq!(names, ["a", "b", "b9", "b09x", "b10"]);
+        assert_eq!(error("Upper").as_deref(), Some(r#"plugin candidate "Upper" did not match "^[a-z][a-z0-9]*$""#));
+        assert_eq!(find(&cfg, "Upper"), None);
+        assert_eq!(error("noexec").as_deref(), Some(format!("failed to fetch metadata: fork/exec {}: permission denied", dir.join("docker-noexec").display()).as_str()));
+        assert_eq!(error("fails").as_deref(), Some("failed to fetch metadata: exit status 3"));
+        assert_eq!(get(&cfg, "lower", false).unwrap().metadata.vendor, "t");
+        assert_eq!(get(&cfg, "absent", false), None);
     }
 
     #[test]
@@ -1127,8 +1091,8 @@ mod tests {
 
     #[test]
     fn resource_attributes_escape_as_baggage() {
-        assert!(resource_attributes("docker compose").ends_with("docker.cli.cobra.command_path=docker%20compose"));
-        assert!(resource_attributes("a,b;c%").ends_with("=a%2Cb%3Bc%25"));
+        assert_eq!(resource_attributes("docker compose", None), "docker.cli.cobra.command_path=docker%20compose");
+        assert_eq!(resource_attributes("a,b;c%", Some(" x=y ")), "x=y,docker.cli.cobra.command_path=a%2Cb%3Bc%25");
     }
 
     #[test]

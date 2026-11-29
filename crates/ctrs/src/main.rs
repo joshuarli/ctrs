@@ -57,6 +57,10 @@ Procedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/inst
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
+    if std::env::args_os().next().is_some_and(|a| std::path::Path::new(&a).file_name() == Some(std::ffi::OsStr::new(docker_client::plugins::ENTRYPOINT))) {
+        return docker_client::finish(docker_client::run(docker_client::plugins::ENTRYPOINT, &args, docker_client::Environment::capture()));
+    }
+    #[cfg(unix)]
     if args.first().map(String::as_str) == Some(cli_client!()) {
         return docker_client::main(&args[1..]);
     }

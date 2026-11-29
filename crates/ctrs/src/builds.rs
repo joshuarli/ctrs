@@ -22,7 +22,7 @@ pub fn ensure_builder() {
 
 pub fn builder() -> io::Result<bool> {
     let config = plugins::Config::from_env()?;
-    let buildx = match plugins::get(&config, "buildx", plugins::Builtins::Conflict) {
+    let buildx = match plugins::get(&config, "buildx", false) {
         Some(p) if p.error.is_none() => p,
         found => {
             let why = found.and_then(|p| p.error.map(|e| format!(" ({e})"))).unwrap_or_default();
