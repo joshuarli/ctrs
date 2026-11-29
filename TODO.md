@@ -154,15 +154,6 @@ Next: 206
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-201 · P3 · Engine has no registry-mirrors setting
-
-- **Area:** engine · pull
-- **Where:** daemon configuration, ctrs-image registry transport
-- **Problem:** Docker daemon.json registry-mirrors sends docker.io pulls through a mirror; ctrs has no equivalent, so users behind a mirror or anonymous rate limits cannot configure one, and test lanes keep hitting Docker Hub 429s (found while scoping CTRS-181).
-- **Recommendation:** Add registry-mirrors with Docker semantics (docker.io only, fall back to the upstream on mirror failure, shown in /info RegistryConfig.Mirrors), configurable by env or config file; test against a local pull-through registry and the reference.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-203 · P3 · Upstream draft: VZ vsock device stalls all connections on one full host socket
 
 - **Area:** upstream · Apple
@@ -269,15 +260,6 @@ Next: 206
 - **Problem:** flagValue for repeated flags and run/create flags differs; printf of *time.Location internals and per-value width padding differ (C13).
 - **Recommendation:** Match Docker for each.
 - **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-190 · P4 · daemon::ports test a_port_held_in_the_other_address_form_is_refused is flaky
-
-- **Area:** tests · engine
-- **Where:** crates/ctrs/src/daemon/ports.rs tests
-- **Problem:** Failed once in C13 runs. D26b ran it 200 consecutive times under concurrent CPU load without a failure; no cause found yet.
-- **Recommendation:** Root-cause the race before deciding on a fix.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-192 · P4 · docker-driver builds with --output type=docker|oci|tar|local keep BuildKit 0.31 defaults
