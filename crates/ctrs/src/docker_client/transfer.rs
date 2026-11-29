@@ -52,25 +52,38 @@ fn run_pull(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Fa
             cli.out("Using default tag: latest\n")?;
         }
     }
-    let platform = match parsed.last("platform").map(str::to_owned).or_else(|| cli.env.get("DOCKER_DEFAULT_PLATFORM").map(str::to_owned)) {
-        Some(p) if !p.is_empty() => Some(Platform::parse(&p).map_err(Failure::general)?),
-        _ => None,
-    };
+    let platform = opts::platform_flag(cli, &parsed).map_err(Failure::general)?;
+    let tags = if all { Tags::All } else { Tags::One };
+    pull_image(cli, &named, tags, platform.as_ref(), if quiet { &Out::Discard } else { &Out::Stdout })?;
+    cli.out(&format!("{}\n", named.full()))
+}
+
+/// Which tags a pull asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tags {
+    /// The reference's tag or digest, or `latest`.
+    One,
+    /// Every tag of the repository (`--all-tags`).
+    All,
+}
+
+/// moby's `ImagePull` as the CLI's `pull`, `create` and `run` make it:
+/// `POST /images/create` for `named` with the selected store's
+/// credentials for its registry, and the progress shown on `out`.
+pub fn pull_image(cli: &mut Cli, named: &Named, tags: Tags, platform: Option<&Platform>, out: &Out) -> Result<(), Failure> {
     let registry_auth = auth::header_for_domain(cli, &named.domain)?;
     let mut query = Query::new();
     query.push("fromImage", named.name());
-    if !all {
+    if tags == Tags::One {
         query.push("tag", named.api_tag());
     }
-    if let Some(p) = &platform {
+    if let Some(p) = platform {
         query.push("platform", p.path());
     }
     let headers = [("X-Registry-Auth".to_owned(), registry_auth)];
     let api = cli.api()?;
     let response = api.request_with("POST", "/images/create", &query, &headers, RequestBody::Empty)?;
-    let out = if quiet { Out::Discard } else { Out::Stdout };
-    progress::display(cli, response.body, &out, |_| {})?;
-    cli.out(&format!("{}\n", named.full()))
+    progress::display(cli, response.body, out, |_| {})
 }
 
 pub fn push(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {

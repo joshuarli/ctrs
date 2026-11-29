@@ -1,9 +1,8 @@
 //! `create` and `run`: Docker's `cli/command/container/{create,run}.go`, the
-//! image pull they make for a missing image (moby `ImagePull` and the
-//! `jsonmessage` display), and the attach, wait and start sequence of
-//! `runContainer`.
+//! image pull they make for a missing image (`pull`'s own, with its
+//! credentials and progress on stderr), and the attach, wait and start
+//! sequence of `runContainer`.
 
-use std::io::Write as _;
 use std::sync::mpsc;
 
 use serde_json::json;
@@ -13,7 +12,8 @@ use super::super::api::ApiError;
 use super::super::api::Query;
 use super::super::flags::Parsed;
 use super::super::flags::Spec;
-use super::super::format;
+use super::super::opts;
+use super::super::opts::Out;
 use super::super::reference;
 use super::super::reference::Named;
 use super::super::streams;
@@ -21,6 +21,8 @@ use super::super::streams::Attached;
 use super::super::streams::Ended;
 use super::super::streams::OnTerminate;
 use super::super::streams::Signals;
+use super::super::transfer;
+use super::super::transfer::Tags;
 use super::super::transport::RequestBody;
 use super::super::Arity;
 use super::super::Cli;
@@ -30,7 +32,6 @@ use super::help;
 use super::lifecycle;
 use super::lifecycle::ExitWait;
 use super::specs;
-use super::super::units;
 use super::CidFile;
 use super::Needs;
 
@@ -185,16 +186,18 @@ fn run_create(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) 
 /// a missing image for `--pull missing`; prints the engine's warnings and
 /// writes `--cidfile`.
 fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container, pull: Pull) -> Result<String, Failure> {
-    let platform = parsed.last("platform").unwrap_or("").to_owned();
-    if !platform.is_empty() {
-        normalize_platform(&platform).map_err(Failure::general)?;
-    }
+    let platform = opts::platform_flag(cli, parsed).map_err(Failure::general)?;
     let mut cid = CidFile::create(parsed.last("cidfile").unwrap_or("")).map_err(Failure::general)?;
     let image = parsed.args[0].clone();
     let named = reference::parse_any(&image).map_err(Failure::general)?;
     let quiet = parsed.bool("quiet");
+    let progress = if quiet { Out::Discard } else { Out::Stderr };
+    let pull_image = |cli: &mut Cli| {
+        let named = Named::parse(&image).map_err(Failure::general)?;
+        transfer::pull_image(cli, &named, Tags::One, platform.as_ref(), &progress)
+    };
     if pull == Pull::Always {
-        pull_image(cli, &image, &platform, quiet)?;
+        pull_image(cli)?;
     }
     let mut body = json!(container.config);
     let mut host = container.host_config.clone();
@@ -207,8 +210,8 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
     if let Some(name) = parsed.last("name").filter(|n| !n.is_empty()) {
         query.push("name", name);
     }
-    if !platform.is_empty() {
-        query.push("platform", normalize_platform(&platform).map_err(Failure::general)?);
+    if let Some(p) = &platform {
+        query.push("platform", p.path());
     }
     let send = |cli: &mut Cli| cli.api().map_err(|f| (false, f))?.request("POST", "/containers/create", &query, RequestBody::Bytes { content_type: "application/json", data: &bytes }).map_err(|e| (e.is_not_found(), Failure::from(e)));
     let mut response = match send(cli) {
@@ -217,7 +220,7 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
             if !quiet {
                 cli.err(&format!("Unable to find image '{}' locally\n", named.clone().tag_name_only().familiar_string()))?;
             }
-            pull_image(cli, &image, &platform, quiet)?;
+            pull_image(cli)?;
             send(cli).map_err(|(_, f)| f)?
         }
         Err((_, f)) => return Err(f),
@@ -229,205 +232,6 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
     let id = created.get("Id").and_then(Value::as_str).unwrap_or("").to_owned();
     cid.write(&id).map_err(Failure::general)?;
     Ok(id)
-}
-
-/// `platforms.Parse` and `FormatAll`: `os[/arch[/variant]]`, normalized.
-fn normalize_platform(platform: &str) -> Result<String, String> {
-    let parts: Vec<&str> = platform.split('/').collect();
-    let lower = |s: &str| s.to_ascii_lowercase();
-    let bad = || format!("\"{platform}\": unknown operating system or architecture: invalid argument");
-    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("\"{platform}\": invalid platform specifier"));
-    }
-    let os = lower(parts[0]);
-    let known_os = ["linux", "windows", "darwin", "freebsd", "netbsd", "openbsd", "solaris", "illumos", "aix", "android", "dragonfly", "ios", "js", "plan9", "wasip1", "zos"];
-    if !known_os.contains(&os.as_str()) {
-        return Err(bad());
-    }
-    let mut arch = parts.get(1).map(|a| lower(a)).unwrap_or_else(|| if cfg!(target_arch = "aarch64") { "arm64".to_owned() } else { "amd64".to_owned() });
-    let mut variant = parts.get(2).map(|v| lower(v));
-    match arch.as_str() {
-        "aarch64" => arch = "arm64".to_owned(),
-        "x86_64" | "x86-64" => arch = "amd64".to_owned(),
-        "armhf" => {
-            arch = "arm".to_owned();
-            variant = Some("v7".to_owned());
-        }
-        "armel" => {
-            arch = "arm".to_owned();
-            variant = Some("v6".to_owned());
-        }
-        _ => {}
-    }
-    if arch == "arm64" && variant.as_deref() == Some("v8") {
-        variant = None;
-    }
-    Ok(match variant {
-        Some(v) => format!("{os}/{arch}/{v}"),
-        None => format!("{os}/{arch}"),
-    })
-}
-
-/// `pullImage`: `POST /images/create` and its progress on stderr, or on
-/// nothing with `--quiet`.
-fn pull_image(cli: &mut Cli, image: &str, platform: &str, quiet: bool) -> Result<(), Failure> {
-    let named = Named::parse(image).map_err(Failure::general)?;
-    let mut query = Query::new();
-    query.push("fromImage", named.familiar_name());
-    query.push("tag", named.digest.clone().or_else(|| named.tag.clone()).unwrap_or_else(|| "latest".to_owned()));
-    if !platform.is_empty() {
-        query.push("platform", normalize_platform(platform).map_err(Failure::general)?);
-    }
-    let auth = registry_auth(cli, &named);
-    let headers: Vec<(String, String)> = auth.into_iter().map(|a| ("X-Registry-Auth".to_owned(), a)).collect();
-    let response = cli.api()?.request_with("POST", "/images/create", &query, &headers, RequestBody::Empty)?;
-    let out = if quiet { None } else { Some(streams::STDERR) };
-    display_messages(response.body, out)
-}
-
-/// The credentials `config.json` stores inline for the image's registry,
-/// as `X-Registry-Auth` carries them; none means an anonymous pull.
-fn registry_auth(cli: &Cli, named: &Named) -> Option<String> {
-    let config = client_config(cli);
-    let key = if named.domain == "docker.io" { "https://index.docker.io/v1/".to_owned() } else { named.domain.clone() };
-    let entry = config.get("auths")?.get(&key)?;
-    let auth = entry.get("auth").and_then(Value::as_str)?;
-    let (user, pass) = super::super::auth::decode_auth(auth)?;
-    let json = serde_json::to_vec(&json!({"username": user, "password": pass, "serveraddress": key})).ok()?;
-    Some(super::super::base64::encode(&json, super::super::base64::Alphabet::UrlSafe))
-}
-
-/// moby's `DisplayJSONMessagesStream`: each message on its own line, or on
-/// a terminal, each layer's progress on its own line, updated in place.
-pub fn display_messages(body: impl std::io::Read, out: Option<streams::Fd>) -> Result<(), Failure> {
-    let terminal = out.is_some_and(streams::Fd::is_terminal);
-    let width = match out {
-        Some(fd) if terminal => match fd.size() {
-            (0, 0) => 200,
-            (_, cols) => cols,
-        },
-        _ => 200,
-    };
-    let mut ids: Vec<String> = Vec::new();
-    let mut reader = std::io::BufReader::new(body);
-    let mut sink = out;
-    let mut emit = |text: &str| -> Result<(), Failure> {
-        if let Some(fd) = sink.as_mut() {
-            fd.write_all(text.as_bytes()).map_err(|e| Failure::from(streams::CopyError::Write(e)))?;
-        }
-        Ok(())
-    };
-    let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut buffer).map_err(|e| Failure::general(super::super::errno_text(&e)))?;
-        if n == 0 {
-            return Ok(());
-        }
-        let line = String::from_utf8_lossy(&buffer);
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let jm: Value = serde_json::from_str(line).map_err(|e| Failure::general(e.to_string()))?;
-        if jm.get("aux").is_some_and(|a| !a.is_null()) {
-            continue;
-        }
-        let id = jm.get("id").and_then(Value::as_str).unwrap_or("");
-        let progress = jm.get("progressDetail").filter(|p| p.is_object());
-        let mut diff = 0;
-        if !id.is_empty() && progress.is_some() {
-            let line_no = match ids.iter().position(|i| i == id) {
-                Some(n) => n,
-                None => {
-                    ids.push(id.to_owned());
-                    if terminal {
-                        emit("\n")?;
-                    }
-                    ids.len() - 1
-                }
-            };
-            diff = ids.len() - line_no;
-            if terminal && diff > 0 {
-                emit(&format!("\x1b[{diff}A"))?;
-            }
-        } else {
-            ids.clear();
-        }
-        if let Some(error) = jm.get("errorDetail").filter(|e| e.is_object()) {
-            let message = error.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
-            return Err(Failure::general(message));
-        }
-        let status = jm.get("status").and_then(Value::as_str).unwrap_or("");
-        let stream = jm.get("stream").and_then(Value::as_str).unwrap_or("");
-        let num = |key: &str| progress.and_then(|p| p.get(key)).and_then(Value::as_i64).unwrap_or(0);
-        let (current, total) = (num("current"), num("total"));
-        let mut text = String::new();
-        let mut endl = "";
-        if terminal && stream.is_empty() && progress.is_some() {
-            text.push_str("\x1b[2K\r");
-            endl = "\r";
-        } else if progress.is_some() && (current > 0 || total > 0) {
-            if !id.is_empty() && terminal && diff > 0 {
-                emit(&format!("\x1b[{diff}B"))?;
-            }
-            continue;
-        }
-        if !id.is_empty() {
-            text.push_str(&format!("{id}: "));
-        }
-        if let Some(p) = progress.filter(|_| terminal) {
-            text.push_str(&format!("{status} {}{endl}", tui_progress(p, width)));
-        } else if !stream.is_empty() {
-            text.push_str(&format!("{stream}{endl}"));
-        } else {
-            text.push_str(&format!("{status}{endl}\n"));
-        }
-        emit(&text)?;
-        if !id.is_empty() && terminal && diff > 0 {
-            emit(&format!("\x1b[{diff}B"))?;
-        }
-    }
-}
-
-/// `RenderTUIProgress`.
-fn tui_progress(p: &Value, width: u16) -> String {
-    let num = |key: &str| p.get(key).and_then(Value::as_i64).unwrap_or(0);
-    let (current, total, start) = (num("current"), num("total"), num("start"));
-    let unit = p.get("units").and_then(Value::as_str).unwrap_or("");
-    let hide = p.get("hidecounts").and_then(Value::as_bool).unwrap_or(false);
-    if current <= 0 && total <= 0 {
-        return String::new();
-    }
-    if total <= 0 {
-        return if unit.is_empty() { format!("{:>8}", format::human_size_precision(current as f64, 4)) } else { format!("{current} {unit}") };
-    }
-    let percentage = (((current as f64 / total as f64) * 100.0) as i64 / 2).min(50);
-    let mut bar = String::new();
-    if width > 110 {
-        let spaces = (50 - percentage).max(0) as usize;
-        bar = format!("[{}>{}] ", "=".repeat(percentage.max(0) as usize), " ".repeat(spaces));
-    }
-    let numbers = if hide {
-        String::new()
-    } else if unit.is_empty() {
-        let c = format::human_size_precision(current as f64, 4);
-        if current > total { format!("{c:>8}") } else { format!("{c:>8}/{}", format::human_size_precision(total as f64, 4)) }
-    } else if current > total {
-        format!("{current} {unit}")
-    } else {
-        format!("{current}/{total} {unit}")
-    };
-    let mut left = String::new();
-    if width > 50 && current > 0 && start > 0 && percentage < 50 {
-        let now = units::now_nanos();
-        let from_start = now - i128::from(start) * 1_000_000_000;
-        let per = from_start / i128::from(current);
-        let remaining = i128::from(total - current) * per;
-        let rounded = ((remaining + 500_000_000).div_euclid(1_000_000_000)) * 1_000_000_000;
-        left = format!(" {}", units::duration_string(rounded as i64));
-    }
-    format!("{bar}{numbers}{left}")
 }
 
 fn run_run(cli: &mut Cli, spec: &super::super::CommandSpec, args: &[String]) -> Result<(), Failure> {

@@ -465,6 +465,7 @@ pub const WARNING: &str = " Warn -> ";
 /// Writes to a stream that may be discarded (`--quiet`).
 pub enum Out {
     Stdout,
+    Stderr,
     Discard,
 }
 
@@ -472,12 +473,31 @@ impl Out {
     pub fn write(&self, cli: &mut Cli, text: &str) -> Result<(), Failure> {
         match self {
             Out::Stdout => cli.out(text),
+            Out::Stderr => cli.err(text),
             Out::Discard => Ok(()),
         }
     }
 
+    /// The file descriptor written to, when one is.
+    pub fn fd(&self) -> Option<i32> {
+        match self {
+            Out::Stdout => Some(1),
+            Out::Stderr => Some(2),
+            Out::Discard => None,
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Out::Stdout) && is_terminal(1)
+        self.fd().is_some_and(is_terminal)
+    }
+}
+
+/// The platform a `--platform` flag names, else `DOCKER_DEFAULT_PLATFORM`,
+/// the flag's default in the Docker CLI; `None` when neither names one.
+pub fn platform_flag(cli: &Cli, parsed: &super::flags::Parsed) -> Result<Option<Platform>, String> {
+    match parsed.last("platform").or_else(|| cli.env.get("DOCKER_DEFAULT_PLATFORM")) {
+        Some(p) if !p.is_empty() => Platform::parse(p).map(Some),
+        _ => Ok(None),
     }
 }
 

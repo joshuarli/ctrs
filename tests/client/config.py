@@ -8,8 +8,10 @@ Each case runs once with each client, from the same starting config.json
 in its own config directory, against a fake engine on a Unix socket. The
 fake engine answers `/_ping`, `POST /auth` (the password `good` logs in,
 `token` also returns an identity token, anything else is refused with
-401), and the pull and push routes, and records each request's decoded
-`X-Registry-Auth` header and `/auth` body. Credential helpers are stubs
+401), the pull and push routes, and `create` and `run -d`, whose first
+`POST /containers/create` finds no image until a pull, and records each
+request's decoded `X-Registry-Auth` header, `/auth` body, and the query
+of pulls and creates. Credential helpers are stubs
 that keep a JSON store and log their calls; PATH holds only them and the
 system directories, so no case reaches a real credential store, and the
 run refuses to start if a real helper is on that PATH.
@@ -35,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -78,6 +81,7 @@ class FakeEngine:
     def __init__(self, path: Path):
         self.path = path
         self.seen: list[dict] = []
+        self.pulled = False
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(path))
         self.listener.listen(16)
@@ -121,15 +125,18 @@ class FakeEngine:
                         record["auth"] = raw
                 if path == "/auth":
                     record["body"] = json.loads(body or b"{}")
+                if path in ("/images/create", "/containers/create"):
+                    record["query"] = sorted(urllib.parse.parse_qsl(target.split("?", 1)[1] if "?" in target else ""))
                 if path != "/_ping":
                     self.seen.append(record)
                 conn.sendall(self.answer(method, path, record))
                 if path != "/_ping":
                     return
 
-    @staticmethod
-    def answer(method: str, path: str, record: dict) -> bytes:
+    def answer(self, method: str, path: str, record: dict) -> bytes:
         head = "Api-Version: 1.54\r\nOstype: linux\r\n"
+        if path != "/_ping":
+            head += "Connection: close\r\n"
         if path == "/_ping":
             body = b"" if method == "HEAD" else b"OK"
             return f"HTTP/1.1 200 OK\r\n{head}Content-Length: 2\r\n\r\n".encode() + body
@@ -143,6 +150,20 @@ class FakeEngine:
                 return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
             data = json.dumps({"message": "Get \"https://registry.c4.test:5000/v2/\": unauthorized: incorrect username or password"}).encode()
             return f"HTTP/1.1 401 Unauthorized\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        if path == "/containers/create":
+            if not self.pulled:
+                data = json.dumps({"message": "No such image: c4/app:1"}).encode()
+                return f"HTTP/1.1 404 Not Found\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+            self.pulled = False
+            data = json.dumps({"Id": "c4" * 32, "Warnings": []}).encode()
+            return f"HTTP/1.1 201 Created\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        if path.endswith("/start"):
+            return f"HTTP/1.1 204 No Content\r\n{head}\r\n".encode()
+        if path.endswith("/wait"):
+            data = b'{"StatusCode":0}'
+            return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        if path == "/images/create":
+            self.pulled = True
         if path == "/images/create" or path.endswith("/push"):
             lines = [{"status": "c4 transfer"}, {"status": "Digest: sha256:" + "a" * 64}]
             data = b"".join(json.dumps(l).encode() + b"\r\n" for l in lines)
@@ -209,7 +230,7 @@ def cases() -> list[Case]:
         Case("logout docker hub helper", ["logout"], config={"credsStore": "c4stub"}, stores={"c4stub": {hub: {"ServerURL": hub, "Username": "c4user", "Secret": "good"}}}),
         Case("logout DOCKER_AUTH_CONFIG", ["logout", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env={"DOCKER_AUTH_CONFIG": json.dumps({"auths": {REGISTRY: {"auth": good}}})}),
     ]
-    for verb, ref in (("pull", f"{REGISTRY}/c4/app:1"), ("push", f"{REGISTRY}/c4/app:1")):
+    for verb, ref in (("pull", f"{REGISTRY}/c4/app:1"), ("push", f"{REGISTRY}/c4/app:1"), ("create", f"{REGISTRY}/c4/app:1")):
         c += [
             Case(f"{verb} no credentials", [verb, "-q", ref], config={}),
             Case(f"{verb} auths", [verb, "-q", ref], config={"auths": {REGISTRY: {"auth": good}}}),
@@ -226,6 +247,16 @@ def cases() -> list[Case]:
             Case(f"{verb} bad DOCKER_AUTH_CONFIG", [verb, "-q", ref], config={"auths": {REGISTRY: {"auth": good}}}, env={"DOCKER_AUTH_CONFIG": '{"auths": {"x": {"auth": ""}}}'}),
             Case(f"{verb} docker hub", [verb, "-q", "c4/app:1"], config={"auths": {hub: {"auth": good}}}),
         ]
+    ref = f"{REGISTRY}/c4/app:1"
+    c += [
+        Case("create pull progress", ["create", ref], config={"auths": {REGISTRY: {"auth": good}}}),
+        Case("create pull always", ["create", "-q", "--pull", "always", ref], config={"credsStore": "c4stub"}, stores={"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
+        Case("create platform", ["create", "-q", "--platform", "linux/arm64/v8", ref], config={}),
+        Case("create DOCKER_DEFAULT_PLATFORM", ["create", "-q", ref], config={}, env={"DOCKER_DEFAULT_PLATFORM": "linux/amd64"}),
+        Case("create short digest is a name", ["create", "-q", "sha256:" + "f" * 40], config={"auths": {hub: {"auth": good}}}),
+        Case("run credsStore", ["run", "-d", "-q", ref], config={"credsStore": "c4stub"}, stores={"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
+        Case("run default store", ["run", "-d", "-q", ref], stores={"osxkeychain" if sys.platform == "darwin" else "secretservice": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
+    ]
     ctx_env = {"DOCKER_HOST": "unix:///tmp/c4-config-host.sock"}
     for name, args, env, config in [
         ("context ls", ["context", "ls"], ctx_env, None),
@@ -292,6 +323,7 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
         full += ["-H", f"unix://{engine.path}"]
     full += case.args
     before = len(engine.seen)
+    engine.pulled = False
     if case.tty:
         p = on_terminal(full, env, case.tty)
     else:

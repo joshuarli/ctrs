@@ -396,10 +396,7 @@ fn run_import(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), 
         let file = File::open(&source_name).map_err(|e| Failure::general(format!("open {source_name}: {}", super::errno_text(&e))))?;
         (Some(Box::new(file)), "-".to_owned())
     };
-    let platform = match parsed.last("platform").map(str::to_owned).or_else(|| cli.env.get("DOCKER_DEFAULT_PLATFORM").map(str::to_owned)) {
-        Some(p) if !p.is_empty() => Some(Platform::parse(&p).map_err(Failure::general)?),
-        _ => None,
-    };
+    let platform = opts::platform_flag(cli, &parsed).map_err(Failure::general)?;
     if !reference.is_empty() {
         Named::parse(&reference).map_err(Failure::general)?;
     }
