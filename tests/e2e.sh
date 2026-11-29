@@ -844,6 +844,56 @@ t load-stdin "Loaded image" bash -c "$D rmi ctrs-test/alp:v1 >/dev/null; $D load
 code load-garbage 1 bash -c "echo nope | $D load"
 $D rmi ctrs-test/alp:v1 >/dev/null 2>&1; scratch_remove "$IMD"
 
+section "images: dangling"
+# An image that loses its last name to a tag, a commit or a load, or to
+# `rmi -f` while a container uses it, stays as <none>:<none>: dangling=true
+# lists it, its ID finds and removes it, and image prune removes it once no
+# container uses it. Each image is a commit of its own, so no other name
+# keeps it, and none is the parent of another.
+DSD=$(scratch_dir)
+DANG_LS="$D images -a -q --no-trunc --filter dangling=true --filter label=ctrs-e2e=dangling"
+DANG_PRUNE="$D image prune -f --filter label=ctrs-e2e=dangling"
+dangling_commit() {
+  $D run --name dang-src alpine sh -c "echo dangling-$2 > /dang" >/dev/null 2>&1
+  $D commit -c 'LABEL ctrs-e2e=dangling' dang-src "$1" >/dev/null
+  $D rm dang-src >/dev/null
+  $D image inspect -f '{{.Id}}' "$1"
+}
+DANG_A=$(dangling_commit ctrs-test/dang:v1 a)
+$D tag alpine ctrs-test/dang:v1
+t dangling-after-tag "$DANG_A" $DANG_LS
+t dangling-listed-untagged "<none>:<none> $DANG_A" bash -c "$D images -a --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}'"
+t dangling-inspect-by-id "[] []" $D image inspect -f '{{json .RepoTags}} {{json .RepoDigests}}' "$DANG_A"
+t dangling-runs-by-id "dangling-a" $D run --rm "$DANG_A" cat /dang
+code dangling-rmi-by-id 0 bash -c 'out=$("$1" rmi "$2" 2>&1) && [[ $out == "Deleted: $2" ]]' _ "$D" "$DANG_A"
+code dangling-rmi-by-id-gone 1 $D image inspect "$DANG_A"
+DANG_B=$(dangling_commit ctrs-test/dang:v2 b)
+$D tag ctrs-test/dang:v2 ctrs-test/dang:keep
+$D tag alpine ctrs-test/dang:v2
+code dangling-not-while-named 1 bash -c "$DANG_LS | grep -qF $DANG_B"
+DANG_C=$(dangling_commit ctrs-test/dang:v3 c)
+$D save -o "$DSD/c.tar" ctrs-test/dang:v3
+DANG_D=$(dangling_commit ctrs-test/dang:v3 d)
+t dangling-after-commit "$DANG_C" $DANG_LS
+$D rmi "$DANG_C" >/dev/null
+$D load -q -i "$DSD/c.tar" >/dev/null
+t dangling-after-load "$DANG_D" $DANG_LS
+t dangling-load-took-name "dangling-c" $D run --rm ctrs-test/dang:v3 cat /dang
+t dangling-prune "$DANG_D" $DANG_PRUNE
+code dangling-pruned 1 bash -c "$DANG_LS | grep -qF $DANG_D"
+t dangling-prune-keeps-names "ctrs-test/dang:keep" bash -c "$D images --format '{{.Repository}}:{{.Tag}}' ctrs-test/dang"
+DANG_E=$(dangling_commit ctrs-test/dang:inuse e)
+$D create --name dang-user ctrs-test/dang:inuse >/dev/null
+t dangling-rmi-in-use "must be forced" $D rmi ctrs-test/dang:inuse
+t dangling-rmi-force-untags "Untagged: ctrs-test/dang:inuse" $D rmi -f ctrs-test/dang:inuse
+t dangling-after-rmi-force "$DANG_E" $DANG_LS
+t dangling-prune-keeps-in-use "$DANG_E" bash -c "$DANG_PRUNE >/dev/null; $DANG_LS"
+t dangling-rmi-id-in-use "image is being used by stopped container" $D rmi "$DANG_E"
+$D rm dang-user >/dev/null
+code dangling-pruned-after-container 1 bash -c "$DANG_PRUNE >/dev/null; $DANG_LS | grep -qF $DANG_E"
+$D rmi ctrs-test/dang:v1 ctrs-test/dang:v2 ctrs-test/dang:v3 ctrs-test/dang:keep >/dev/null 2>&1
+$DANG_PRUNE >/dev/null 2>&1; scratch_remove "$DSD"
+
 section "docker build (BuildKit)"
 BD=$(scratch_dir)
 # BuildKit builder for the engine under test, addressed by its endpoint,
@@ -950,6 +1000,32 @@ else
   t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass http://localhost:5055/v2/team/alp/manifests/2
 fi
 $D rmi localhost:5055/team/alp:2 >/dev/null 2>&1; $D rm -f reg >/dev/null; scratch_remove "$REG"
+
+section "registry: a tag that moved"
+$D run -d --name reg-tags -p 5056:5000 registry:2 >/dev/null
+ready http://localhost:5056/v2/
+RT=localhost:5056/ctrs-test
+# A commit of its own, to push.
+tag_commit() {
+  $D run --name tags-src alpine sh -c "echo tagged-$2 > /tag" >/dev/null 2>&1
+  $D commit tags-src "$1" >/dev/null
+  $D rm tags-src >/dev/null
+}
+# The registry's tag moves from X to Y; the pull that follows leaves X,
+# whose last name it was, untagged.
+tag_commit "$RT/moved:v1" x
+$D tag "$RT/moved:v1" ctrs-test/moved-x
+$D push -q "$RT/moved:v1" >/dev/null 2>&1
+MOVED_X=$($D image inspect -f '{{.Id}}' "$RT/moved:v1")
+tag_commit ctrs-test/moved-y y
+$D tag ctrs-test/moved-y "$RT/moved:v1"
+$D push -q "$RT/moved:v1" >/dev/null 2>&1
+$D tag ctrs-test/moved-x "$RT/moved:v1"
+$D rmi ctrs-test/moved-x >/dev/null
+t pull-moved-tag "tagged-y" bash -c "$D pull -q $RT/moved:v1 >/dev/null && $D run --rm $RT/moved:v1 cat /tag"
+t pull-moved-tag-dangling "$MOVED_X" $D images -a -q --no-trunc --filter dangling=true
+$D rmi "$MOVED_X" "$RT/moved:v1" ctrs-test/moved-y >/dev/null 2>&1
+$D rm -f reg-tags >/dev/null
 
 section "limits, stats, top, pause, update"
 $D run -d --name lim --memory 128m --cpus 0.5 --pids-limit 50 --cpu-shares 512 nginx:alpine >/dev/null; sleep 0.5

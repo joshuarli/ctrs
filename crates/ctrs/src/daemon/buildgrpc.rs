@@ -1110,11 +1110,12 @@ fn relay_c2b_run<R: Read>(
 
 /// Tags what a successful rewritten solve pushed to the mirror and
 /// returns its response, with the stored image named in it, as the
-/// gRPC-framed bytes to relay.
+/// gRPC-framed bytes to relay. An image a tag held is forgotten, as
+/// dockerd's BuildKit exporter forgets it.
 fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
     let mut config = None;
     for load in loads {
-        match super::builder::retag_pushed_names(engine, &load.tags, &load.repo) {
+        match super::builder::retag_pushed_names(engine, &load.tags, &load.repo, ctrs_image::store::Previous::Forgotten) {
             Ok(images) => config = config.or_else(|| images.first().map(|i| i.config_digest.clone())),
             Err(err) => crate::diag::warn!("builder retag failed", error = err),
         }

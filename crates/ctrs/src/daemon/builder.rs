@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use ctrs_image::store::Previous;
 use ctrs_image::{Client, Reference};
 use ctrs_proto::Stream;
 
@@ -1368,7 +1369,7 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
             } else {
                 out.stream(&format!("Successfully built {short}\n"));
             }
-            for i in images.iter().filter(|i| !i.name.starts_with("sha256:")) {
+            for i in images.iter().filter(|i| !i.is_dangling()) {
                 engine.emit_image("tag", &i.config_digest, &i.name);
                 if !o.quiet {
                     out.stream(&format!("Successfully tagged {}\n", i.name));
@@ -1555,9 +1556,11 @@ fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<Str
 
 /// A push build's images sit in the store under the mirror's temp repo
 /// names; give them the user's tags (or the config id, untagged) and
-/// drop the temp records and unselected platform/attestation images.
+/// drop the temp records and unselected platform/attestation images. This
+/// is the classic builder API, whose tags leave the images they held
+/// dangling, as Docker's classic builder does.
 fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_image::Image>, String> {
-    retag_pushed_names(engine, &o.tags, repo)
+    retag_pushed_names(engine, &o.tags, repo, Previous::Dangles)
 }
 
 /// `retag_pushed` with the tag list spelled out: the h2c path learns
@@ -1566,7 +1569,8 @@ fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_ima
 /// which is how buildx names a docker-driver build's image, and the root
 /// itself with every platform and attestation in it. The temporary records
 /// go only once the kept ones name the root, which keeps their blobs.
-pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -> Result<Vec<ctrs_image::Image>, String> {
+/// `previous` says what becomes of an image a tag held.
+pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, previous: Previous) -> Result<Vec<ctrs_image::Image>, String> {
     let pushed = super::mirror::take_pushed(repo);
     let root = pushed.root.clone().filter(|r| engine.store.blob_path(r).is_ok_and(|p| p.is_file()));
     let mut out = Vec::new();
@@ -1581,7 +1585,7 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str) -
                 tagged.index_digest = pushed.root.clone().filter(|r| *r != manifest);
                 tagged.root = root.clone();
             }
-            engine.store.put_image(tagged.clone()).map_err(|e| e.to_string())?;
+            engine.store.name_image(tagged.clone(), previous).map_err(|e| e.to_string())?;
             out.push(tagged);
         }
         temporary.push(name);

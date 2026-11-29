@@ -243,7 +243,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 return reply(w, image_tag(req, engine, name).map(|()| Value::Null), 201);
             }
         } else if m == "DELETE" {
-            return reply(w, image_remove(engine, rest), 200);
+            return reply(w, image_remove(req, engine, rest), 200);
         }
     }
     if let Some(rest) = p.strip_prefix("/containers/") {
@@ -474,7 +474,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(Value::Array(
         list.iter()
             .map(|i| (i, image_labels(engine, i)))
-            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels) && f.bool("dangling").is_none_or(|d| d == untagged(i)))
+            .filter(|(i, labels)| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(labels) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()))
             .map(|(i, labels)| {
                 json!({
                     "Id": i.config_digest,
@@ -495,15 +495,9 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     ))
 }
 
-/// An untagged image (a build without `-t`, a load of an untagged archive)
-/// is kept under its id.
-fn untagged(i: &ctrs_image::Image) -> bool {
-    i.name.starts_with("sha256:")
-}
-
-/// `RepoTags`: none for an untagged image, which the CLI shows as `<none>`.
+/// `RepoTags`: none for a dangling image, which the CLI shows as `<none>`.
 fn repo_tags(i: &ctrs_image::Image) -> Value {
-    if untagged(i) { json!([]) } else { json!([i.name]) }
+    if i.is_dangling() { json!([]) } else { json!([i.name]) }
 }
 
 /// An image's labels, from its config: an object, or null with none.
@@ -552,24 +546,46 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
     Ok(json!({"Type": "layers", "Layers": diff_ids}))
 }
 
-fn image_remove(engine: &Engine, name: &str) -> Result<Value, Error> {
+/// `docker rmi`, in the words of Docker's containerd store. A name whose
+/// image a container uses goes only with `force`, and the image stays
+/// dangling. An image named by its id goes only when no container uses it,
+/// `force` or not, where Docker deletes it under a stopped container: ctrs
+/// commits a container from its image.
+fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let force = req.flag("force");
     let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     // With another tag on the same image, removing this one only untags it.
     let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| c.short_id().to_owned())) };
-    if let Some(c) = in_use.first() {
-        return Err(Error::Conflict(format!(
-            "conflict: unable to remove repository reference \"{name}\" (must force) - container {c} is using its referenced image"
-        )));
+    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status == Status::Running))) };
+    if let Some((c, running)) = in_use.first() {
+        let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
+        let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
+        return match (by_name, *running, force) {
+            (true, _, false) => Err(Error::Conflict(format!("conflict: unable to delete {} (must be forced) - container {c} is using its referenced image {id}", i.name))),
+            (true, _, true) => {
+                engine.store.untag_image(&i.name)?;
+                engine.emit_image("untag", &i.config_digest, &i.name);
+                Ok(json!([{"Untagged": i.name}]))
+            }
+            (false, true, _) => Err(Error::Conflict(format!("conflict: unable to delete {id} (cannot be forced) - image is being used by running container {c}"))),
+            (false, false, false) => Err(Error::Conflict(format!("conflict: unable to delete {id} (must be forced) - image is being used by stopped container {c}"))),
+            (false, false, true) => Err(Error::Conflict(format!(
+                "conflict: unable to delete {id} (cannot be forced) - image is being used by stopped container {c}: ctrs keeps an image a container uses; remove the container first"
+            ))),
+        };
     }
     engine.store.remove_image(&i.name)?;
-    engine.emit_image("untag", &i.config_digest, &i.name);
-    if other_tags {
-        return Ok(json!([{"Untagged": i.name}]));
+    let mut out = Vec::new();
+    if !i.is_dangling() {
+        engine.emit_image("untag", &i.config_digest, &i.name);
+        out.push(json!({"Untagged": i.name}));
     }
-    engine.emit_image("delete", &i.config_digest, &i.name);
-    Ok(json!([{"Untagged": i.name}, {"Deleted": i.config_digest}]))
+    if !other_tags {
+        engine.emit_image("delete", &i.config_digest, &i.name);
+        out.push(json!({"Deleted": i.config_digest}));
+    }
+    Ok(Value::Array(out))
 }
 
 /// `docker tag SOURCE TARGET`: another name for the same image.
@@ -595,7 +611,7 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn ht
             http::begin_stream(w, 200, "application/json")?;
             for i in &images {
                 engine.emit_image("load", &i.config_digest, &i.name);
-                let line = if i.name.starts_with("sha256:") { format!("Loaded image ID: {}\n", i.name) } else { format!("Loaded image: {}\n", i.name) };
+                let line = if i.is_dangling() { format!("Loaded image ID: {}\n", i.name) } else { format!("Loaded image: {}\n", i.name) };
                 http::chunk(w, format!("{}\n", json!({"stream": line})).as_bytes())?;
             }
             http::end(w)?;

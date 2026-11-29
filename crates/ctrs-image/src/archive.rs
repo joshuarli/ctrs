@@ -226,7 +226,7 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     for i in images {
         match by_config.iter_mut().find(|(first, _)| first.config_digest == i.config_digest) {
             Some((_, tags)) => tags.push(i.name.clone()),
-            None => by_config.push((i, if i.name.starts_with("sha256:") { vec![] } else { vec![i.name.clone()] })),
+            None => by_config.push((i, if i.is_dangling() { vec![] } else { vec![i.name.clone()] })),
         }
     }
     for (image, tags) in &by_config {
@@ -265,7 +265,7 @@ fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Value> {
     if let Some(c) = content["config"]["digest"].as_str() {
         annotations.insert("config.digest".into(), json!(c));
     }
-    if let Some(r) = Reference::parse(&image.name).ok().filter(|r| !r.is_digest() && !image.name.starts_with("sha256:")) {
+    if let Some(r) = Reference::parse(&image.name).ok().filter(|r| !r.is_digest() && !image.is_dangling()) {
         annotations.insert("io.containerd.image.name".into(), json!(format!("{}/{}:{}", r.registry, r.repository, r.reference)));
         annotations.insert("org.opencontainers.image.ref.name".into(), json!(r.reference));
     }

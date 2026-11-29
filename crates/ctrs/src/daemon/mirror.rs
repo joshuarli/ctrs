@@ -734,7 +734,7 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
         format!("{repo}:{reference}")
     };
     let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &config, layers)?;
-    engine.store.put_image(image)?;
+    engine.store.put_record(image)?;
     image_manifests().lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), digest);
     push_images().lock().unwrap_or_else(|e| e.into_inner()).entry(repo.to_owned()).or_default().push(name);
     Ok(())

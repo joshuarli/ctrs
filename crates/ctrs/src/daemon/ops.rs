@@ -375,14 +375,14 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
-    // Without `-a` only untagged images go; ctrs keeps none of those around.
+    // Without `-a` only dangling images go.
     let dangling_only = f.bool("dangling").unwrap_or(true);
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let mut deleted = Vec::new();
     let mut reclaimed = 0u64;
     for i in engine.store.images()? {
         let held = engine.store.blobs_of(&i);
-        if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.name.starts_with("sha256:")) {
+        if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.is_dangling()) {
             continue;
         }
         let created = std::time::UNIX_EPOCH + Duration::from_secs(time::parse_unix(&i.created).max(0) as u64);
