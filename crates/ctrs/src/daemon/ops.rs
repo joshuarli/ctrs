@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::api::{Next, copy_error, error, filters, guest_frame, reply};
-use super::engine::{Engine, Error, Status};
+use super::engine::{CopyOwner, Engine, Error, Status};
 use super::http::{self, Request};
 use super::time;
 
@@ -161,7 +161,7 @@ fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
 
 /// Starts a copy-service job and checks it accepted: `CopyDone` first.
 fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<(ctrs_vmm::VsockStream, std::fs::File), Error> {
-    let stream = engine.copy(key, op, "/", 0)?;
+    let stream = engine.copy(key, op, "/", 0, CopyOwner::Archive)?;
     let mut f = std::fs::File::from(stream.fd.try_clone()?);
     let frame = guest_frame(&mut f)?;
     match ctrs_proto::decode(&frame) {

@@ -150,6 +150,15 @@ fn restarting(id: &str) -> Error {
     Error::Conflict(format!("Container {id} is restarting, wait until the container is running"))
 }
 
+/// Who owns the members a `docker cp` into a container unpacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOwner {
+    /// Whoever the request's flags say: the archive's headers, or root.
+    Archive,
+    /// The container's user, if it has one, as `copyUIDGID` (`docker cp -a`) asks.
+    ContainerUser,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartPolicy {
     /// `no`, `always`, `unless-stopped` or `on-failure`.
@@ -2702,17 +2711,22 @@ impl Engine {
 
     /// Opens a `docker cp` session with the guest for a container, running
     /// or not: the request frame is sent, the caller does the rest.
-    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32) -> Result<ctrs_vmm::VsockStream, Error> {
-        let (id, layers) = {
+    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
+        let (id, layers, user) = {
             let st = self.lock();
             let id = resolve(&st, key)?;
-            let layers = st.containers.get(&id).map(|c| c.layers.clone()).unwrap_or_default();
-            (id, layers)
+            let c = st.containers.get(&id);
+            let layers = c.map(|c| c.layers.clone()).unwrap_or_default();
+            let user = match owner {
+                CopyOwner::Archive => String::new(),
+                CopyOwner::ContainerUser => c.map(|c| c.spec.user.clone()).unwrap_or_default(),
+            };
+            (id, layers, user)
         };
         let vm = self.vm()?;
         let stream = vm.connect(ctrs_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers);
+        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(stream)
     }

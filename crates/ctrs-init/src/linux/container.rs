@@ -1976,8 +1976,6 @@ fn hide_system_paths(paths: &super::hostopts::SystemPaths) -> io::Result<()> {
     Ok(())
 }
 
-/// `""`, `root`, `1000`, `1000:1000`, `redis`, `redis:redis`: looked up in
-/// the container's /etc/passwd and /etc/group when not numeric.
 /// The home directory /etc/passwd gives `uid`.
 fn home_of(uid: u32) -> Option<String> {
     let text = fs::read_to_string("/etc/passwd").ok()?;
@@ -2036,33 +2034,84 @@ fn chown_refused(e: &io::Error) -> bool {
 }
 
 fn resolve_user(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
+    user_ids(user).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("unknown {} {user}", e.kind.word())))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdKind {
+    User,
+    Group,
+}
+
+impl IdKind {
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            IdKind::User => "user",
+            IdKind::Group => "group",
+        }
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            IdKind::User => "/etc/passwd",
+            IdKind::Group => "/etc/group",
+        }
+    }
+}
+
+/// A user or group name that the container's /etc/passwd or /etc/group
+/// does not give.
+#[derive(Debug)]
+pub(super) struct UnknownId {
+    pub kind: IdKind,
+    pub name: String,
+    /// Why the file could not be read; `None` when it has no such entry.
+    pub unreadable: Option<io::Error>,
+}
+
+impl UnknownId {
+    /// Why, in the words of Go's moby/sys/user: `no matching entries in
+    /// passwd file`, or `open /etc/passwd: no such file or directory`.
+    pub(super) fn reason(&self) -> String {
+        match &self.unreadable {
+            Some(e) => format!("open {}: {}", self.kind.file(), super::hostopts::errno_text(e)),
+            None => format!("no matching entries in {} file", self.kind.file().trim_start_matches("/etc/")),
+        }
+    }
+}
+
+/// `""`, `root`, `1000`, `1000:1000`, `redis`, `redis:redis` as a uid and
+/// gid, looked up in the container's /etc/passwd and /etc/group when not
+/// numeric. A uid /etc/passwd does not name is in group 0, as with runc.
+pub(super) fn user_ids(user: &str) -> Result<(libc::uid_t, libc::gid_t), UnknownId> {
     if user.is_empty() {
         return Ok((0, 0));
     }
     let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
-    let lookup = |file: &str, name: &str| -> Option<(u32, u32)> {
-        let text = fs::read_to_string(file).ok()?;
-        text.lines().find_map(|l| {
-            let mut f = l.split(':');
-            if f.next()? != name {
-                return None;
-            }
-            let id = f.nth(1)?.parse().ok()?;
-            let gid = f.next().and_then(|g| g.parse().ok()).unwrap_or(id);
-            Some((id, gid))
-        })
+    let lookup = |kind: IdKind, name: &str| -> Result<(u32, u32), UnknownId> {
+        let unknown = |unreadable| UnknownId { kind, name: name.to_owned(), unreadable };
+        let text = fs::read_to_string(kind.file()).map_err(|e| unknown(Some(e)))?;
+        text.lines()
+            .find_map(|l| {
+                let mut f = l.split(':');
+                if f.next()? != name {
+                    return None;
+                }
+                let id = f.nth(1)?.parse().ok()?;
+                let gid = f.next().and_then(|g| g.parse().ok()).unwrap_or(id);
+                Some((id, gid))
+            })
+            .ok_or_else(|| unknown(None))
     };
-    let not_found = |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("unknown {what} {user}"));
     let (uid, primary_gid) = match u.parse::<u32>() {
-        // A uid /etc/passwd does not name runs in group 0, as with runc.
         Ok(id) => (id, lookup_gid_for_uid(id).unwrap_or(0)),
-        Err(_) => lookup("/etc/passwd", u).ok_or_else(|| not_found("user"))?,
+        Err(_) => lookup(IdKind::User, u)?,
     };
     let gid = match g {
         None => primary_gid,
         Some(g) => match g.parse::<u32>() {
             Ok(id) => id,
-            Err(_) => lookup("/etc/group", g).map(|(id, _)| id).ok_or_else(|| not_found("group"))?,
+            Err(_) => lookup(IdKind::Group, g)?.0,
         },
     };
     Ok((uid, gid))

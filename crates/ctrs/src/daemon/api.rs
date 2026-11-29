@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use ctrs_image::{Client, Platform, Progress, Reference};
 use ctrs_proto::Stream;
 
-use super::engine::{Container, Declared, Engine, Error, ExecConfig, HostPort, RestartPolicy, Spec, Status};
+use super::engine::{Container, CopyOwner, Declared, Engine, Error, ExecConfig, HostPort, RestartPolicy, Spec, Status};
 use super::filters::Filters;
 use super::http::{self, Request};
 use super::time;
@@ -3379,7 +3379,7 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
     use std::io::Read;
     let path = req.query("path").unwrap_or("/");
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
-    let stream = match engine.copy(id, op, path, 0) {
+    let stream = match engine.copy(id, op, path, 0, CopyOwner::Archive) {
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
@@ -3457,10 +3457,10 @@ fn upload_reader<'a>(head: Vec<u8>, rest: impl io::Read + 'a) -> Result<Box<dyn 
 fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
     use ctrs_proto::copy_flags;
     let path = req.query("path").unwrap_or("/");
-    let mut flags = copy_flags::CHUNKED;
-    if req.flag("copyUIDGID") {
-        flags |= copy_flags::KEEP_OWNERS;
-    }
+    // Docker unpacks each member as its header owns it; copyUIDGID gives
+    // them all to the container's user instead, when it has one.
+    let mut flags = copy_flags::CHUNKED | copy_flags::KEEP_OWNERS;
+    let owner = if req.flag("copyUIDGID") { CopyOwner::ContainerUser } else { CopyOwner::Archive };
     if req.flag("noOverwriteDirNonDir") {
         flags |= copy_flags::NO_OVERWRITE_DIR_NON_DIR;
     }
@@ -3477,7 +3477,7 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
             return Ok(Next::Close);
         }
     };
-    let stream = match engine.copy(id, ctrs_proto::copy_op::IN, path, flags) {
+    let stream = match engine.copy(id, ctrs_proto::copy_op::IN, path, flags, owner) {
         Ok(s) => s,
         Err(e) => {
             reply(w, Err(e), 200)?;

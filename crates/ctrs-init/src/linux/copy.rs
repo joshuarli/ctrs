@@ -144,6 +144,62 @@ fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<Pa
     Ok(out)
 }
 
+/// Who owns the members `copy_in` unpacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owners {
+    /// Root, whatever the archive says.
+    Root,
+    /// Each member's header.
+    Archive,
+    /// One uid and gid for every member.
+    Fixed(libc::uid_t, libc::gid_t),
+}
+
+impl Owners {
+    /// From the request, inside the container's root: Docker resolves a
+    /// `docker cp -a` user in the container's own files before it reads
+    /// the archive.
+    fn of(spec: &CopySpec<'_>) -> io::Result<Owners> {
+        if !spec.owner.is_empty() {
+            let (uid, gid) = container::user_ids(spec.owner).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("failed to look up {} {:?} in container: {}", e.kind.word(), e.name, e.reason())))?;
+            return Ok(Owners::Fixed(uid, gid));
+        }
+        Ok(if spec.flags & copy_flags::KEEP_OWNERS != 0 { Owners::Archive } else { Owners::Root })
+    }
+
+    fn ids(self, header: &tar::Header) -> io::Result<Option<(libc::uid_t, libc::gid_t)>> {
+        let id = |v: u64| libc::uid_t::try_from(v).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("owner id {v} is too large")));
+        Ok(match self {
+            Owners::Root => None,
+            Owners::Archive => Some((id(header.uid()?)?, id(header.gid()?)?)),
+            Owners::Fixed(uid, gid) => Some((uid, gid)),
+        })
+    }
+}
+
+/// Gives an unpacked member its owner as Docker's `createTarFile` does:
+/// `lchown` on every kind, a hard link included, so the inode it shares
+/// takes the link's owner; then the mode again for anything but a link,
+/// since a change of owner clears the set-user-ID and set-group-ID bits.
+fn own(target: &std::path::Path, header: &tar::Header, (uid, gid): (libc::uid_t, libc::gid_t)) -> io::Result<()> {
+    let c = sys::cstr(target)?;
+    // SAFETY: a valid NUL-terminated path.
+    if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("failed to Lchown {:?} for UID {uid}, GID {gid}: {}", target.display().to_string(), super::hostopts::errno_text(&e))));
+    }
+    let kind = header.entry_type();
+    if kind.is_symlink() || kind.is_hard_link() {
+        return Ok(());
+    }
+    let mode = header.mode()? & 0o7777;
+    if mode & 0o6000 != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 /// Unpacks the archive that follows into `spec.path`, a directory.
 fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     let dest = std::path::Path::new(spec.path);
@@ -152,6 +208,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("notdir: extraction point is not a directory: {}", spec.path))),
         Err(_) => return Err(io::Error::new(io::ErrorKind::NotFound, format!("notfound: Could not find the file {} in container {}", spec.path, spec.id))),
     }
+    let owners = Owners::of(spec)?;
     let source: Box<dyn Read + '_> = if spec.flags & copy_flags::CHUNKED != 0 { Box::new(Chunks::new(&mut *conn)) } else { Box::new(&mut *conn) };
     // The host decompresses before it sends, so this bounds the tar's total
     // size, every member included: a buggy or compromised host cannot make
@@ -162,7 +219,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         let mut archive = tar::Archive::new(&mut reader);
         archive.set_preserve_permissions(true);
         archive.set_preserve_mtime(true);
-        archive.set_preserve_ownerships(spec.flags & copy_flags::KEEP_OWNERS != 0);
+        archive.set_preserve_ownerships(false);
         archive.set_unpack_xattrs(false);
         archive.set_overwrite(true);
         // A directory's times are set once everything in it is unpacked,
@@ -187,6 +244,13 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
             // refuse them loudly too, rather than record a short copy.
             if !entry.unpack_in(dest)? {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("archive member {} escapes the destination", path.display())));
+            }
+            // Before the xattrs, as Docker's order is: a change of owner
+            // drops a file's capabilities.
+            if target != dest
+                && let Some(ids) = owners.ids(entry.header())?
+            {
+                own(&target, entry.header(), ids)?;
             }
             for (key, value) in xattrs {
                 super::layers::set_pax_xattr(&target, &key, &value);
@@ -641,14 +705,83 @@ mod tests {
 
     /// Unpacks `archive` into `dest` as a `docker cp` into a container does.
     fn copied_in(archive: &[u8], dest: &std::path::Path) {
+        copied_in_as(archive, dest, 0, "").unwrap();
+    }
+
+    fn copied_in_as(archive: &[u8], dest: &std::path::Path, flags: u32, owner: &str) -> io::Result<()> {
         let wire = dest.with_extension("wire");
         fs::write(&wire, archive).unwrap();
         let mut conn = fs::OpenOptions::new().read(true).write(true).open(&wire).unwrap();
         let mut frame = Vec::new();
-        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), 0, &[] as &[&str]);
+        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), flags, &[] as &[&str], owner);
         let Ok(Msg::Copy(spec)) = ctrs_proto::decode(&frame) else { panic!() };
-        copy_in(&mut conn, &spec).unwrap();
+        let result = copy_in(&mut conn, &spec);
         let _ = fs::remove_file(&wire);
+        result
+    }
+
+    /// An archive whose members name owners: a set-user-ID file, a hard
+    /// link to it with owners of its own, a symlink, and ids only PAX holds.
+    fn owned_archive() -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, (uid, gid): (u64, u64), mode: u32, link: Option<&str>| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_mode(mode);
+            h.set_size(0);
+            h.set_mtime(1000);
+            if uid > 0o7777777 {
+                let pax = [("uid", uid.to_string()), ("gid", gid.to_string())];
+                b.append_pax_extensions(pax.iter().map(|(k, v)| (*k, v.as_bytes()))).unwrap();
+            } else {
+                h.set_uid(uid);
+                h.set_gid(gid);
+            }
+            match link {
+                Some(to) => b.append_link(&mut h, name, to).unwrap(),
+                None => b.append_data(&mut h, name, io::empty()).unwrap(),
+            }
+        };
+        add("o", tar::EntryType::Directory, (502, 20), 0o755, None);
+        add("o/f", tar::EntryType::Regular, (1001, 1002), 0o4755, None);
+        add("o/l", tar::EntryType::Symlink, (1003, 1004), 0o777, Some("f"));
+        add("o/h", tar::EntryType::Link, (1005, 1006), 0o644, Some("o/f"));
+        add("o/big", tar::EntryType::Regular, (3_000_000, 3_000_001), 0o2644, None);
+        b.into_inner().unwrap()
+    }
+
+    fn owners(d: &std::path::Path) -> Vec<(String, u32, u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        ["o", "o/f", "o/l", "o/h", "o/big"]
+            .iter()
+            .map(|p| {
+                let m = fs::symlink_metadata(d.join(p)).unwrap();
+                (p.to_string(), m.uid(), m.gid(), m.mode() & 0o7777)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unpacked_members_are_owned_as_their_headers_or_the_copy_user_say() {
+        let o = |rows: [(&str, u32, u32, u32); 5]| rows.map(|(p, u, g, m)| (p.to_string(), u, g, m)).to_vec();
+        let d = scratch("owners");
+        copied_in_as(&owned_archive(), &d, copy_flags::KEEP_OWNERS, "").unwrap();
+        // The hard link's header owns the inode it shares, and the change
+        // of owner drops its set-user-ID bit, as on Docker.
+        assert_eq!(owners(&d), o([("o", 502, 20, 0o755), ("o/f", 1005, 1006, 0o755), ("o/l", 1003, 1004, 0o777), ("o/h", 1005, 1006, 0o755), ("o/big", 3_000_000, 3_000_001, 0o2644)]));
+        let _ = fs::remove_dir_all(&d);
+        let d = scratch("owners-user");
+        copied_in_as(&owned_archive(), &d, copy_flags::KEEP_OWNERS, "1234:5678").unwrap();
+        assert_eq!(owners(&d), o([("o", 1234, 5678, 0o755), ("o/f", 1234, 5678, 0o755), ("o/l", 1234, 5678, 0o777), ("o/h", 1234, 5678, 0o755), ("o/big", 1234, 5678, 0o2644)]));
+        let _ = fs::remove_dir_all(&d);
+        let d = scratch("owners-root");
+        copied_in_as(&owned_archive(), &d, 0, "").unwrap();
+        assert_eq!(owners(&d), o([("o", 0, 0, 0o755), ("o/f", 0, 0, 0o4755), ("o/l", 0, 0, 0o777), ("o/h", 0, 0, 0o4755), ("o/big", 0, 0, 0o2644)]));
+        let err = copied_in_as(&owned_archive(), &d, copy_flags::KEEP_OWNERS, "ctrs-no-such-user:1").unwrap_err();
+        assert_eq!(err.to_string(), "failed to look up user \"ctrs-no-such-user\" in container: no matching entries in passwd file");
+        let err = copied_in_as(&owned_archive(), &d, copy_flags::KEEP_OWNERS, "1:ctrs-no-such-group").unwrap_err();
+        assert_eq!(err.to_string(), "failed to look up group \"ctrs-no-such-group\" in container: no matching entries in group file");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

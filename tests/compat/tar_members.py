@@ -10,6 +10,10 @@
   tar_members.py write          writes, instead of reading, an archive of a
                                 directory t whose members have set times
                                 (TIMES), one a hard link and one a symlink
+  tar_members.py owned          writes an archive of a directory o whose
+                                members have set owners (OWNERS), one a
+                                set-uid file, one a hard link to it, one a
+                                symlink, and one with ids only PAX can hold
 """
 
 import io
@@ -32,6 +36,16 @@ KINDS = {
 TIMES = {"t": 1000000000, "t/sub": 1100000000, "t/f": 1200000000, "t/l": 1300000000, "t/zero": 0, "t/zdir": 0}
 
 
+# The members `owned` makes: kind, uid, gid and mode; o/h is a hard link to o/f.
+OWNERS = {
+    "o": (tarfile.DIRTYPE, 502, 20, 0o755),
+    "o/f": (tarfile.REGTYPE, 1001, 1002, 0o4755),
+    "o/l": (tarfile.SYMTYPE, 1003, 1004, 0o777),
+    "o/h": (tarfile.LNKTYPE, 1005, 1006, 0o644),
+    "o/big": (tarfile.REGTYPE, 3000000, 3000001, 0o2644),
+}
+
+
 def name(member: tarfile.TarInfo) -> str:
     return member.name.rstrip("/")
 
@@ -50,10 +64,26 @@ def write() -> None:
     out.close()
 
 
+def owned() -> None:
+    out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+    for path, (kind, uid, gid, mode) in OWNERS.items():
+        m = tarfile.TarInfo(path)
+        m.type, m.uid, m.gid, m.mode, m.mtime = kind, uid, gid, mode, 1000000000
+        m.uname, m.gname = "someone", "somegroup"
+        m.linkname = {"o/h": "o/f", "o/l": "f"}.get(path, "")
+        data = b"x\n" if kind == tarfile.REGTYPE else b""
+        m.size = len(data)
+        out.addfile(m, io.BytesIO(data))
+    out.close()
+
+
 def main() -> int:
     command, wanted = sys.argv[1], sys.argv[2:]
     if command == "write":
         write()
+        return 0
+    if command == "owned":
+        owned()
         return 0
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     if command == "strip":

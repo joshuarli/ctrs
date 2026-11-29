@@ -1411,6 +1411,69 @@ if want copy; then
   eq cp-in-times "/in/t 1000000000 1000000000|/in/t/sub 1100000000 1100000000|/in/t/zdir 0 0|/in/t/f 1200000000 1200000000|/in/t/l 1300000000 1300000000|/in/t/zero 0 0" $D exec cs-cp stat -c '%n %Y %X' /in/t /in/t/sub /in/t/zdir /in/t/f /in/t/l /in/t/zero
   eq cp-in-hard-link "2 same" $D exec cs-cp sh -c '[ "$(stat -c %i /in/t/f)" = "$(stat -c %i /in/t/h)" ] && echo "$(stat -c %h /in/t/f) same"'
   cleanup
+
+  section "copy owners"
+  # Each unpacked member is owned as its header says, with or without
+  # copyUIDGID, as Docker unpacks it; a hard link's header owns the inode
+  # it shares, which drops its set-uid bit. With copyUIDGID and a
+  # container user, every member is that user's, looked up in the
+  # container's own /etc/passwd and /etc/group, running or not.
+  python3 "$tm" owned >"$TMPDIR/cs-own.tar"
+  owners() { $D exec "$1" sh -c "cd $2 && stat -c '%n %u:%g %a' o o/f o/l o/h o/big" | tr '\n' ' '; }
+  status_of() { "$@" | tail -c 3; }
+  named cs-own
+  $D run -d --name cs-own "$I" sh -c 'mkdir /a && exec sleep 300' >/dev/null
+  eq cp-in-owners-accepted "200" api_archive cs-own "$TMPDIR/cs-own.tar" path=/tmp
+  eq cp-in-archive-owners "o 502:20 755 o/f 1005:1006 755 o/l 1003:1004 777 o/h 1005:1006 755 o/big 3000000:3000001 2644 " owners cs-own /tmp
+  api_archive cs-own "$TMPDIR/cs-own.tar" path=/a\&copyUIDGID=1 >/dev/null
+  eq cp-in-copyuidgid-without-user "o 502:20 755 o/f 1005:1006 755 o/l 1003:1004 777 o/h 1005:1006 755 o/big 3000000:3000001 2644 " owners cs-own /a
+  echo local >"$TMPDIR/cs-own-local"
+  $D cp "$TMPDIR/cs-own-local" cs-own:/tmp/local
+  eq cp-cli-keeps-local-owner "$(id -u):$(id -g)" $D exec cs-own stat -c '%u:%g' /tmp/local
+  named cs-own-src
+  $D run --name cs-own-src "$I" sh -c 'sed -i "s/^nobody:x:65534:65534:/nobody:x:7777:7778:/" /etc/passwd && addgroup -g 8765 cpgrp && adduser -D -u 4321 -G cpgrp cpuser && addgroup -g 9999 extra && addgroup cpuser extra'
+  $D commit -c 'USER cpuser' cs-own-src compat-cp-users:1 >/dev/null
+  for case in nobody:7777:7778 cpuser@extra:4321:9999 4321:4321:8765 1234:1234:0 1234@5678:1234:5678 image:4321:8765; do
+    user=$(printf '%s' "${case%%:*}" | tr @ :)
+    ids=${case#*:}
+    for state in running created; do
+      named cs-own-u
+      set -- -u "$user"
+      [ "$user" = image ] && set --
+      if [ "$state" = running ]; then $D run -d --name cs-own-u "$@" compat-cp-users:1 sleep 300 >/dev/null; else $D create --name cs-own-u "$@" compat-cp-users:1 sleep 300 >/dev/null; fi
+      api_archive cs-own-u "$TMPDIR/cs-own.tar" path=/tmp\&copyUIDGID=1 >/dev/null
+      [ "$state" = created ] && $D start cs-own-u >/dev/null
+      eq "cp-a-user-$user-$state" "o $ids 755 o/f $ids 755 o/l $ids 777 o/h $ids 755 o/big $ids 2644 " owners cs-own-u /tmp
+      $D rm -f cs-own-u >/dev/null
+    done
+  done
+  for case in 'nosuch|user "nosuch" in container: no matching entries in passwd file' 'nobody:nosuch|group "nosuch" in container: no matching entries in group file' 'nosuch:1|user "nosuch" in container: no matching entries in passwd file'; do
+    named cs-own-bad
+    $D create --name cs-own-bad -u "${case%%|*}" compat-cp-users:1 >/dev/null
+    fails "cp-a-unknown-${case%%|*}" "Error response from daemon: failed to look up ${case#*|}" $D cp -a "$TMPDIR/cs-own-local" cs-own-bad:/tmp/local
+    eq "cp-a-unknown-${case%%|*}-status" "400" status_of api_archive cs-own-bad "$TMPDIR/cs-own.tar" path=/tmp\&copyUIDGID=1
+    $D rm -f cs-own-bad >/dev/null
+  done
+  named cs-own-nopw-src
+  $D create --name cs-own-nopw-src "$I" true >/dev/null
+  $D export cs-own-nopw-src | python3 "$tm" strip etc/passwd >"$TMPDIR/cs-own-nopw.tar"
+  $D import "$TMPDIR/cs-own-nopw.tar" compat-cp-nopw:1 >/dev/null
+  rm -f "$TMPDIR/cs-own-nopw.tar"
+  for case in '1000|1000:0' '1000:wheel|1000:10' 'who|failed to look up user "who" in container: open /etc/passwd: no such file or directory'; do
+    named cs-own-nopw
+    $D create --name cs-own-nopw -u "${case%%|*}" compat-cp-nopw:1 sleep 300 >/dev/null
+    case ${case#*|} in
+      failed*) fails "cp-a-no-passwd-${case%%|*}" "Error response from daemon: ${case#*|}" $D cp -a "$TMPDIR/cs-own-local" cs-own-nopw:/tmp/local ;;
+      *)
+        $D cp -a "$TMPDIR/cs-own-local" cs-own-nopw:/tmp/local
+        eq "cp-a-no-passwd-${case%%|*}" "${case#*|}" sh -c "$D start cs-own-nopw >/dev/null && $D exec cs-own-nopw stat -c '%u:%g' /tmp/local"
+        ;;
+    esac
+    $D rm -f cs-own-nopw >/dev/null
+  done
+  cleanup
+  $D rmi compat-cp-users:1 compat-cp-nopw:1 >/dev/null 2>&1
+  rm -f "$TMPDIR/cs-own.tar" "$TMPDIR/cs-own-local"
 fi
 
 if want info; then
