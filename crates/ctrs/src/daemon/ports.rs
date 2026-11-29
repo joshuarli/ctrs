@@ -308,6 +308,12 @@ fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
     }
     // SAFETY: `fd` is fresh and ours.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    // macOS has no SOCK_CLOEXEC: without this, every process the daemon
+    // starts holds the published port open.
+    // SAFETY: fcntl on a descriptor we own.
+    if unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let one: libc::c_int = 1;
     let set = |level, opt| {
         // SAFETY: setsockopt with an int of the stated size.
@@ -1923,6 +1929,8 @@ mod tests {
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         // SAFETY: `fd` is fresh and ours.
         let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: fcntl on a descriptor we own; tests elsewhere in this process start children.
+        assert_eq!(unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
         let (storage, len) = super::sockaddr_of(addr);
         // SAFETY: the sockaddr storage is filled for `addr`'s family and sized to match.
         let bound = unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) };
@@ -1976,6 +1984,17 @@ mod tests {
             let loopback6 = stand_in("::1");
             let p = loopback6.local_addr().unwrap().port();
             assert_eq!(refusal(&[tcp("::", p)]), format!("Bind for [::]:{p} failed: port is already allocated"));
+        }
+    }
+
+    #[test]
+    fn published_port_sockets_are_not_inherited_by_children() {
+        use std::os::fd::AsRawFd;
+        for udp in [false, true] {
+            let sock = super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), udp).unwrap();
+            // SAFETY: fcntl F_GETFD on a descriptor we own.
+            let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "udp={udp}");
         }
     }
 
