@@ -228,7 +228,7 @@ fn int(v: &Value, key: &str) -> i64 {
 }
 
 /// A `ContainerContext` for one container summary.
-fn container_context(c: &Value, trunc: bool) -> Value {
+pub fn container_context(c: &Value, trunc: bool) -> Value {
     let id = text(c, "Id");
     let names: Vec<String> = c.get("Names").map(Value::as_list).unwrap_or_default().iter().map(|n| n.text().to_owned()).collect();
     let labels: Vec<(String, String)> = match c.get("Labels") {

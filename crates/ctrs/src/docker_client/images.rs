@@ -163,7 +163,7 @@ fn list_dangling(img: &Value) -> bool {
 }
 
 /// `formatter/image.go`'s `isDangling`.
-fn format_dangling(img: &Value) -> bool {
+pub fn format_dangling(img: &Value) -> bool {
     let repo_tags = tags(img, "RepoTags");
     let repo_digests = tags(img, "RepoDigests");
     (repo_tags.is_empty() && repo_digests.is_empty()) || (repo_tags == ["<none>:<none>"] && repo_digests == ["<none>@<none>"])
@@ -199,7 +199,7 @@ fn image_format(source: &str, quiet: bool, digest: bool) -> String {
     format
 }
 
-fn header() -> Value {
+pub fn header() -> Value {
     format::header(&[
         ("ID", "IMAGE ID"),
         ("Repository", "REPOSITORY"),
@@ -275,7 +275,7 @@ fn int(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn image_context(img: &Value, trunc: bool, repo: &str, tag: &str, digest: &str) -> Value {
+pub fn image_context(img: &Value, trunc: bool, repo: &str, tag: &str, digest: &str) -> Value {
     let id = img.get("Id").map(|v| v.text().to_owned()).unwrap_or_default();
     let created = int(img, "Created");
     let size = int(img, "Size");

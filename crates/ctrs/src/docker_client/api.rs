@@ -33,6 +33,8 @@ pub struct Ping {
     pub os_type: Option<String>,
     pub experimental: bool,
     pub builder_version: Option<String>,
+    /// The `Swarm` header: `STATE` or `STATE/ROLE`.
+    pub swarm: Option<String>,
 }
 
 /// An API call that failed. The message is Docker's text.
@@ -232,6 +234,12 @@ impl Api {
     /// escapes a URL path; a status of 400 or more becomes
     /// [`ApiError::Status`].
     pub fn request(&mut self, method: &str, path: &str, query: &Query, body: RequestBody<'_>) -> Result<Response, ApiError> {
+        self.request_with_headers(method, path, query, Vec::new(), body)
+    }
+
+    /// [`Api::request`] with headers of its own, such as `X-Registry-Auth`,
+    /// sent after the client's.
+    pub fn request_with_headers(&mut self, method: &str, path: &str, query: &Query, headers: Vec<(String, String)>, body: RequestBody<'_>) -> Result<Response, ApiError> {
         if !self.pinged {
             self.negotiate(true);
         } else {
@@ -240,7 +248,7 @@ impl Api {
         let encoded = query.encode();
         let path = escape_path(&format!("/v{}{path}", self.version));
         let target = if encoded.is_empty() { path } else { format!("{path}?{encoded}") };
-        let response = self.send_raw(method, &target, body, None)?;
+        let response = self.send_raw_with(method, &target, headers, body, None)?;
         self.check(response, method, &target)
     }
 
@@ -255,10 +263,15 @@ impl Api {
     }
 
     fn send_raw(&self, method: &str, target: &str, body: RequestBody<'_>, deadline: Option<Duration>) -> Result<Response, ApiError> {
+        self.send_raw_with(method, target, Vec::new(), body, deadline)
+    }
+
+    fn send_raw_with(&self, method: &str, target: &str, extra: Vec<(String, String)>, body: RequestBody<'_>, deadline: Option<Duration>) -> Result<Response, ApiError> {
         let mut headers = vec![("User-Agent".to_owned(), self.user_agent.clone())];
         let mut custom = self.headers.clone();
         custom.sort();
         headers.extend(custom);
+        headers.extend(extra);
         let request = Request { method, target, headers, body };
         self.transport.send(request, deadline).map_err(|e| self.transport_error(e, method, target))
     }
@@ -338,6 +351,7 @@ fn ping_of(response: &Response) -> Ping {
         os_type: header("Ostype"),
         experimental: response.header("Docker-Experimental") == Some("true"),
         builder_version: header("Builder-Version"),
+        swarm: header("Swarm"),
     }
 }
 
