@@ -68,7 +68,6 @@ PINS = {
         'docker-compose': 'ff42489f5a9b879d5d117c5ffea6defc27390b3286da8ad52cbc9c6ab5df590e',
     },
 }
-# The release assets PINS names, by platform.
 RELEASES = {
     ('Darwin', 'arm64'): {
         'docker-buildx': 'https://github.com/docker/buildx/releases/download/v0.39.0/buildx-v0.39.0.darwin-arm64',

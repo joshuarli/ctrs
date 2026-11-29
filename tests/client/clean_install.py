@@ -88,7 +88,6 @@ HERE = Path(__file__).resolve().parent
 IMAGE = 'public.ecr.aws/docker/library/alpine:3.22'
 REGISTRY_IMAGE = 'public.ecr.aws/docker/library/registry:2'
 REGISTRY_USER, REGISTRY_PASSWORD = 'ci', 'ci-throwaway-pw'
-# bcrypt of REGISTRY_PASSWORD, from `htpasswd -nbB`.
 HTPASSWD = 'ci:$2y$05$OPXJnU7aKg/WKCUQy53Quu/4mzB9wkpEKbcRgZWatnS4BWoDMPuWK\n'
 HELPER = 'cistub'
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
@@ -100,8 +99,8 @@ echo "docker sentinel: no docker executable may run here" >&2
 exit 127
 '''
 
-# Builtins only, so the helper runs nothing; Docker's helper protocol: the
-# action is the argument, the request is stdin, the answer is stdout.
+# docker-credential-helpers' protocol: the action is the argument, the
+# request is stdin, the answer is stdout. Builtins only, so it runs nothing.
 STUB_HELPER = '''#!{shell}
 printf '%s %s %s\\n' "$$" "$PPID" "$1" >> "{log}"
 input=
@@ -257,6 +256,7 @@ class World:
         for f in (self.sentinel_log, self.helper_log, self.helper_store):
             f.write_text('')
         self.launches: list[Launch] = []
+        self.background: list[Background] = []
         self.created: list[tuple[str, str]] = []
         self.profile = self.root / 'candidate.sb'
         self.traces = self.root / 'traces'
@@ -275,6 +275,13 @@ class World:
         self.created.append((kind, name))
 
     def close(self) -> None:
+        for b in self.background:
+            if b.p.poll() is None:
+                b.finish(0)
+        try:
+            self.created += [('containers', c['Id']) for c in self.api.containers(f'com.docker.compose.project={self.names["proj"]}')]
+        except OSError as e:
+            print(f'cleanup: listing the project\'s containers: {e}', file=sys.stderr)
         for kind, name in reversed(self.created):
             try:
                 self.api.remove(kind, name)
@@ -427,9 +434,12 @@ def run(w: World, args: list[str], cwd: Path | None = None, stdin: bytes | None 
     try:
         out, err = p.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        p.kill()
+        stop(p)
         p.communicate()
         raise Fail(f'{label}: still running after {timeout} s')
+    except BaseException:
+        stop(p)
+        raise
     return Result(p.returncode, out.decode(errors='replace'), err.decode(errors='replace'))
 
 
@@ -447,6 +457,7 @@ class Background:
         argv, trace = wrap(w, argv_of(w, args, 'ctrs'))
         self.p = subprocess.Popen(argv, cwd=cwd or w.work, env=env(w), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         w.launches.append(Launch(self.p.pid, ' '.join(['client', *args]), trace))
+        w.background.append(self)
         self.out = b''
         self.reader = threading.Thread(target=self.read)
         self.reader.start()
@@ -480,15 +491,20 @@ class Background:
             code = self.p.wait(seconds)
         except subprocess.TimeoutExpired:
             code = None
-            for pid in descendants(self.p.pid):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            self.p.kill()
-            self.p.wait()
+            stop(self.p)
         self.reader.join()
         return code
+
+
+def stop(p: subprocess.Popen) -> None:
+    """Kills a candidate and everything it started, before strace can leave its
+    tracees running."""
+    for pid in [*descendants(p.pid), p.pid]:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    p.wait()
 
 
 def table() -> list[tuple[int, int]]:
@@ -1154,12 +1170,12 @@ def main() -> int:
             return 2
     selected = args or list(STEPS)
     w = World(Path(os.environ['CTRS_BIN']).resolve(), Path(engine_url[len('unix://'):]))
-    v = w.api.version()
-    print(f'engine: {v.get("Platform", {}).get("Name")} {v.get("Version")} (API {v.get("ApiVersion")}, {v.get("Os")}/{v.get("Arch")}) at {engine_url}')
-    print(f'platform: {key[0]} {key[1]}; scratch {w.root}')
     failed: list[str] = []
     problems: list[str] = []
     try:
+        v = w.api.version()
+        print(f'engine: {v.get("Platform", {}).get("Name")} {v.get("Version")} (API {v.get("ApiVersion")}, {v.get("Os")}/{v.get("Arch")}) at {engine_url}')
+        print(f'platform: {key[0]} {key[1]}; scratch {w.root}')
         try:
             install(w)
             arm(w)
@@ -1183,5 +1199,22 @@ def main() -> int:
     return 1 if failed or problems else 0
 
 
+class Interrupted(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def interrupted(signum: int, frame: object) -> None:
+    raise Interrupted(signum)
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        sys.exit(main())
+    except Interrupted as e:
+        print(f'clean_install.py: stopped by {signal.Signals(e.signum).name}; its candidates, objects and scratch are removed', file=sys.stderr)
+        signal.signal(e.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), e.signum)
