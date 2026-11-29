@@ -310,7 +310,7 @@ pub fn reformat_date(text: &str) -> String {
     parse_rfc3339(text).map_or_else(|| text.to_owned(), |t| {
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        let weekday = (days_from_civil(t.year, t.month, t.day) + 4).rem_euclid(7) as usize;
+        let weekday = (super::units::days_from_civil(t.year, i64::from(t.month), i64::from(t.day)) + 4).rem_euclid(7) as usize;
         format!("{} {} {:>2} {:02}:{:02}:{:02} {}", DAYS[weekday], MONTHS[t.month as usize - 1], t.day, t.hour, t.minute, t.second, t.year)
     })
 }
@@ -342,17 +342,6 @@ fn parse_rfc3339(text: &str) -> Option<Civil> {
     let zone_ok = rest == "Z" || rest == "z" || (rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':');
     let valid = zone_ok && (1..=12).contains(&civil.month) && (1..=31).contains(&civil.day) && civil.hour < 24 && civil.minute < 60 && civil.second < 60;
     valid.then_some(civil)
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's algorithm).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

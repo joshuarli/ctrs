@@ -320,19 +320,19 @@ fn run_update(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), 
     let bytes = |cli: &Cli, long: &str, swap: bool| -> Result<i64, Failure> {
         match parsed.last(long) {
             Some("-1") if swap => Ok(-1),
-            Some(v) => opts::ram_in_bytes(v).map_err(|e| bad(cli, long, v, &e)),
+            Some(v) => super::units::ram_in_bytes(v).map_err(|e| bad(cli, long, v, &e)),
             None => Ok(0),
         }
     };
     let blkio = match parsed.last("blkio-weight") {
-        Some(v) => v.parse::<u16>().map_err(|_| bad(cli, "blkio-weight", v, &uint_error(v)))?,
+        Some(v) => super::units::parse_uint(v, 16).map_err(|e| bad(cli, "blkio-weight", v, &e))? as u16,
         None => 0,
     };
     let (cpu_period, cpu_quota, rt_period, rt_runtime, shares, pids) = (int(cli, "cpu-period")?, int(cli, "cpu-quota")?, int(cli, "cpu-rt-period")?, int(cli, "cpu-rt-runtime")?, int(cli, "cpu-shares")?, int(cli, "pids-limit")?);
     let (memory, reservation, swap) = (bytes(cli, "memory", false)?, bytes(cli, "memory-reservation", false)?, bytes(cli, "memory-swap", true)?);
     bytes(cli, "kernel-memory", false)?;
     let cpus = match parsed.last("cpus") {
-        Some(v) => opts::parse_cpus(v).map_err(|e| bad(cli, "cpus", v, &e))?,
+        Some(v) => super::units::nano_cpus(v).map_err(|e| bad(cli, "cpus", v, &e))?,
         None => 0,
     };
     if parsed.is_set("kernel-memory") {
@@ -403,12 +403,6 @@ fn update_one(cli: &mut Cli, name: &str, body: &str) -> Result<Vec<String>, ApiE
     let answer = response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?;
     let value = parse_json(&answer).map_err(|e| ApiError::Protocol(e.0))?;
     Ok(value.get("Warnings").map(Value::as_list).unwrap_or_default().iter().map(|w| w.text().to_owned()).collect())
-}
-
-/// `strconv.ParseUint(v, 0, 16)`'s error, as pflag's `uint16` reports it.
-fn uint_error(v: &str) -> String {
-    let range = v.bytes().all(|b| b.is_ascii_digit()) && !v.is_empty();
-    format!("strconv.ParseUint: parsing {}: {}", opts::go_quote(v), if range { "value out of range" } else { "invalid syntax" })
 }
 
 const COMMIT_HELP: &str = "Create a new image from a container's changes

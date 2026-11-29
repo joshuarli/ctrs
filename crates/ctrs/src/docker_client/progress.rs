@@ -7,6 +7,7 @@ use std::io::Read;
 
 use super::format;
 use super::opts::Out;
+use super::units;
 use super::Cli;
 use super::Failure;
 
@@ -143,26 +144,10 @@ fn render(p: &Progress, width: u16) -> String {
         let elapsed = now - i128::from(p.start) * 1_000_000_000;
         let per_entry = elapsed / i128::from(p.current);
         let remaining = i128::from(p.total - p.current) * per_entry;
-        left = format!(" {}", go_duration((remaining + 500_000_000).div_euclid(1_000_000_000)));
+        let rounded = (remaining + 500_000_000).div_euclid(1_000_000_000) * 1_000_000_000;
+        left = format!(" {}", units::duration_string(rounded as i64));
     }
     format!("{bar}{numbers}{left}")
-}
-
-/// Go's `time.Duration.String` for a whole number of seconds.
-fn go_duration(seconds: i128) -> String {
-    if seconds == 0 {
-        return "0s".to_owned();
-    }
-    let sign = if seconds < 0 { "-" } else { "" };
-    let s = seconds.abs();
-    let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);
-    if h > 0 {
-        format!("{sign}{h}h{m}m{sec}s")
-    } else if m > 0 {
-        format!("{sign}{m}m{sec}s")
-    } else {
-        format!("{sign}{sec}s")
-    }
 }
 
 fn decode_error(e: &serde_json::Error) -> String {
@@ -199,7 +184,5 @@ mod tests {
         assert!(render(&p, 200).starts_with("[============>                                      ] "));
         let p = Progress { current: 3, total: 0, start: 0, hide_counts: false, units: "items".to_owned() };
         assert_eq!(render(&p, 80), "3 items");
-        assert_eq!(go_duration(95), "1m35s");
-        assert_eq!(go_duration(3600), "1h0m0s");
     }
 }

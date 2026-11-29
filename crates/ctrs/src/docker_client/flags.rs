@@ -211,29 +211,7 @@ pub fn parse_bool(v: &str) -> Option<bool> {
 /// Go's `strconv.ParseInt(v, 0, 64)` as pflag's `int` flags use it, with
 /// its error text.
 pub fn parse_int(spec: &Spec, v: &str) -> Result<i64, String> {
-    let invalid = |what: &str| format!("invalid argument \"{v}\" for \"{}\" flag: strconv.ParseInt: parsing \"{v}\": {what}", spec.display());
-    let (negative, digits) = match v.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, v.strip_prefix('+').unwrap_or(v)),
-    };
-    let (radix, digits) = if let Some(d) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
-        (16, d)
-    } else if let Some(d) = digits.strip_prefix("0b").or_else(|| digits.strip_prefix("0B")) {
-        (2, d)
-    } else if let Some(d) = digits.strip_prefix("0o").or_else(|| digits.strip_prefix("0O")) {
-        (8, d)
-    } else if digits.len() > 1 && digits.starts_with('0') {
-        (8, &digits[1..])
-    } else {
-        (10, digits)
-    };
-    let cleaned: String = digits.chars().filter(|c| *c != '_').collect();
-    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_digit(radix)) {
-        return Err(invalid("invalid syntax"));
-    }
-    let magnitude = u128::from_str_radix(&cleaned, radix).map_err(|_| invalid("value out of range"))?;
-    let value = if negative { -(magnitude as i128) } else { magnitude as i128 };
-    i64::try_from(value).map_err(|_| invalid("value out of range"))
+    super::units::parse_int(v, 64).map_err(|e| format!("invalid argument \"{v}\" for \"{}\" flag: {e}", spec.display()))
 }
 
 #[cfg(test)]

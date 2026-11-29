@@ -12,7 +12,7 @@ use super::super::Cli;
 use super::super::Failure;
 use super::help;
 use super::specs;
-use super::units;
+use super::super::units;
 
 const FLAGS: &[Spec] = &[
     Spec::bool("details", None),

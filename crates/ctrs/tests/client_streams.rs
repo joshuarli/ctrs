@@ -455,3 +455,24 @@ fn a_path_stat_header_that_is_not_base64_fails_at_gos_offset() {
         assert_eq!(text(&out.stderr), format!("unable to get resource stat from response: unable to decode container path stat header: illegal base64 data at input byte {at}\n"));
     }
 }
+
+#[test]
+fn logs_since_and_until_fail_with_gos_time_errors() {
+    let engine = Engine::start(|seen, out, _| match path(seen).as_str() {
+        "/containers/web/json" => json(out, "200 OK", INSPECT),
+        _ => {
+            let _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    for (flag, value, error) in [
+        ("--since", "c4-bogus", "parsing time \"c4-bogus\" as \"2006-01-02\": cannot parse \"c4-bogus\" as \"2006\""),
+        ("--since", "2026-13-45", "parsing time \"2026-13-45\": month out of range"),
+        ("--until", "2013-01-02T25:00", "parsing time \"2013-01-02T25:00\": hour out of range"),
+        ("--since", "2013-01-02 13:00", "parsing time \"2013-01-02 13:00\": extra text: \" 13:00\""),
+        ("--since", "1.5x", "failed to parse value as time or duration: \"1.5x\""),
+    ] {
+        let out = client(&["-H", &engine.host(), "logs", flag, value, "web"], b"");
+        assert_eq!(out.status.code(), Some(1), "{value}");
+        assert_eq!(text(&out.stderr), format!("invalid value for \"{}\": {error}\n", &flag[2..]));
+    }
+}

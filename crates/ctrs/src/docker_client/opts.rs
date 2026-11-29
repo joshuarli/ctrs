@@ -1,6 +1,6 @@
 //! Option values the C4 commands share, parsed as the Docker CLI's `opts`
-//! package, `containerd/platforms`, `go-units` and pflag's slice flags
-//! parse them, with their error text.
+//! package, `containerd/platforms` and pflag's slice flags parse them, with
+//! their error text. Sizes, CPUs, integers and times are `units`'.
 
 use std::io;
 use std::io::BufRead;
@@ -362,76 +362,6 @@ pub fn go_quote(text: &str) -> String {
     super::template::go_quote(text)
 }
 
-/// `units.RAMInBytes`, with its error text.
-pub fn ram_in_bytes(text: &str) -> Result<i64, String> {
-    let Some(sep) = text.rfind(|c: char| c.is_ascii_digit() || c == '.' || c == ' ') else {
-        return Err(format!("invalid size: '{text}'"));
-    };
-    let (num, suffix) = if text.as_bytes()[sep] == b' ' { (&text[..sep], &text[sep + 1..]) } else { (&text[..=sep], &text[sep + 1..]) };
-    let size = parse_float(num)?;
-    if size < 0.0 {
-        return Err(format!("invalid size: '{text}'"));
-    }
-    if suffix.is_empty() {
-        return Ok(size as i64);
-    }
-    let bad = |s: &str| Err(format!("invalid suffix: '{s}'"));
-    if suffix.len() > 3 {
-        return bad(&suffix.to_lowercase());
-    }
-    let sfx = suffix.to_lowercase();
-    let first = sfx.as_bytes()[0];
-    if first == b'b' {
-        return if sfx.len() > 1 { bad(&sfx) } else { Ok(size as i64) };
-    }
-    let mul: f64 = match first {
-        b'k' => 1024.0,
-        b'm' => 1024.0 * 1024.0,
-        b'g' => 1024.0 * 1024.0 * 1024.0,
-        b't' => 1024f64.powi(4),
-        b'p' => 1024f64.powi(5),
-        _ => return bad(&sfx),
-    };
-    if (sfx.len() == 2 && &sfx[1..] != "b") || (sfx.len() == 3 && &sfx[1..] != "ib") {
-        return bad(&sfx);
-    }
-    Ok((size * mul) as i64)
-}
-
-/// Go's `strconv.ParseFloat(s, 64)` for the decimal forms sizes use.
-fn parse_float(text: &str) -> Result<f64, String> {
-    let valid = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'.') && text.bytes().any(|b| b.is_ascii_digit()) && text.matches('.').count() <= 1;
-    if !valid {
-        return Err(format!("strconv.ParseFloat: parsing {}: invalid syntax", go_quote(text)));
-    }
-    text.parse::<f64>().map_err(|_| format!("strconv.ParseFloat: parsing {}: invalid syntax", go_quote(text)))
-}
-
-/// `opts.ParseCPUs`: a rational number of CPUs, in units of 1e-9.
-pub fn parse_cpus(text: &str) -> Result<i64, String> {
-    let fail = || format!("failed to parse {text} as a rational number");
-    let (negative, body) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (int_part, frac_part) = body.split_once('.').unwrap_or((body, ""));
-    if (int_part.is_empty() && frac_part.is_empty()) || !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(fail());
-    }
-    let frac = frac_part.trim_end_matches('0');
-    if frac.len() > 9 {
-        return Err("value is too precise".to_owned());
-    }
-    let whole: i128 = if int_part.is_empty() { 0 } else { int_part.parse().map_err(|_| fail())? };
-    let mut nanos: i128 = whole * 1_000_000_000;
-    if !frac.is_empty() {
-        let scaled: i128 = frac.parse::<i128>().map_err(|_| fail())? * 10i128.pow(9 - frac.len() as u32);
-        nanos += scaled;
-    }
-    let nanos = if negative { -nanos } else { nanos };
-    Ok(nanos as i64)
-}
-
 /// `opts.ParseRestartPolicy`: `(name, maximum retry count)`.
 pub fn restart_policy(policy: &str) -> Result<(String, i64), String> {
     let (name, count) = policy.split_once(':').unwrap_or((policy, ""));
@@ -667,16 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_cpus_and_slices_parse_as_docker_does() {
-        assert_eq!(ram_in_bytes("64m"), Ok(64 << 20));
-        assert_eq!(ram_in_bytes("1.5g"), Ok(1610612736));
-        assert_eq!(ram_in_bytes("10"), Ok(10));
-        assert_eq!(ram_in_bytes("10 KiB"), Ok(10240));
-        assert_eq!(ram_in_bytes("abc"), Err("invalid size: 'abc'".to_owned()));
-        assert_eq!(ram_in_bytes("10x"), Err("invalid suffix: 'x'".to_owned()));
-        assert_eq!(parse_cpus("1.5"), Ok(1_500_000_000));
-        assert_eq!(parse_cpus("0.0000000001"), Err("value is too precise".to_owned()));
-        assert_eq!(parse_cpus("x"), Err("failed to parse x as a rational number".to_owned()));
+    fn slices_and_restart_policies_parse_as_docker_does() {
         assert_eq!(string_slice(&["a,b", "\"c,d\",e"]).unwrap(), vec!["a", "b", "c,d", "e"]);
         assert_eq!(restart_policy("on-failure:3"), Ok(("on-failure".to_owned(), 3)));
         assert!(restart_policy(":3").is_err());

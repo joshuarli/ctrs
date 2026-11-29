@@ -232,7 +232,7 @@ pub fn create(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let mut sizes = [0i64; 2];
     for (i, long) in ["required-bytes", "limit-bytes"].into_iter().enumerate() {
         if let Some(v) = parsed.last(long) {
-            sizes[i] = opts::ram_in_bytes(v).map_err(|e| bad(cli, long, v, &e))?;
+            sizes[i] = super::units::ram_in_bytes(v).map_err(|e| bad(cli, long, v, &e))?;
         }
     }
     let mut name = parsed.last("name").unwrap_or("").to_owned();

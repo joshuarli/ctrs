@@ -67,6 +67,14 @@ CASES = [
     ("bad pid mode", ["--pid", "bogus"]),
     ("windows-only flag", ["--cpu-count", "2"]),
     ("umask above the api", ["--umask", "022"]),
+    ("size exponent and suffix case", ["-m", "1e3k", "--shm-size", "10Kb"]),
+    ("bad size suffix", ["-m", "10X"]),
+    ("bad long size suffix", ["--memory-reservation", "10XXXX"]),
+    ("size out of range", ["-m", "1e400"]),
+    ("cpus as a fraction", ["--cpus", "1/2"]),
+    ("cpus with an exponent", ["--cpus", "1e-1"]),
+    ("cpus with trailing zeros", ["--cpus", "0.5000000000000000000000000000000000"]),
+    ("blkio weight in hex", ["--blkio-weight", "0x10"]),
 ]
 
 

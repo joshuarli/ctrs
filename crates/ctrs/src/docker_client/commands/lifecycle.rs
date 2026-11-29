@@ -16,7 +16,7 @@ use super::super::Cli;
 use super::super::Failure;
 use super::help;
 use super::specs;
-use super::units;
+use super::super::units;
 use super::Needs;
 
 const START_FLAGS: &[Spec] = &[Spec::bool("attach", Some('a')), Spec::value("checkpoint", None, "string"), Spec::value("checkpoint-dir", None, "string"), Spec::value("detach-keys", None, "string"), Spec::bool("interactive", Some('i'))];
@@ -144,7 +144,7 @@ pub fn log_error(message: &str) {
 fn rfc3339_now() -> String {
     let secs = units::now_nanos().div_euclid(1_000_000_000) as i64;
     let offset = units::local_offset(secs);
-    let t = (secs + i64::from(offset)) as libc::time_t;
+    let t = (secs + offset) as libc::time_t;
     // SAFETY: tm is a plain C struct; all zeroes is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: gmtime_r reads one time_t and writes one tm, both live here.

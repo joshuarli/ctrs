@@ -13,7 +13,6 @@ mod logs;
 mod run;
 mod stats;
 mod tar;
-mod units;
 
 pub use attach::attach;
 pub use attach::container_attach;
