@@ -131,7 +131,7 @@ fn list(cli: &mut Cli, spec: &CommandSpec, args: &[String], called_as_images: bo
         }
     }
     let count = if use_tree {
-        let text = tree_view(&images, tree);
+        let text = tree_view(&images, tree, Look::stdout(cli));
         cli.out(&text)?;
         tree_rows(&images, tree)
     } else {
@@ -306,7 +306,8 @@ struct Details {
 struct TopImage {
     names: Vec<String>,
     details: Details,
-    children: Vec<(String, Details)>,
+    /// `(platform, available, details)`.
+    children: Vec<(String, bool, Details)>,
 }
 
 fn build_tree(images: &[Value], expanded: bool) -> (Vec<TopImage>, bool) {
@@ -331,8 +332,10 @@ fn build_tree(images: &[Value], expanded: bool) -> (Vec<TopImage>, bool) {
             let field = |k: &str| platform.and_then(|p| p.get(k)).map(|v| v.text().to_owned()).unwrap_or_default();
             let parts: Vec<String> = [field("os"), field("architecture"), field("variant")].into_iter().filter(|s| !s.is_empty()).collect();
             let size = m.get("Size");
+            let available = m.get("Available").is_none_or(Value::truthy);
             children.push((
                 parts.join("/"),
+                available,
                 Details {
                     id: m.get("ID").map(|v| v.text().to_owned()).unwrap_or_default(),
                     disk_usage: format::human_size_precision(size.map_or(0, |s| int(s, "Total")) as f64, 3),
@@ -376,68 +379,196 @@ fn tree_rows(images: &[Value], expanded: bool) -> usize {
     build_tree(images, expanded).0.len()
 }
 
-fn pad_left(s: &str, width: usize, ellipsis: bool) -> String {
-    let w = display_width(s);
-    if w > width {
-        return if ellipsis { format::ellipsis(s, width) } else { s.to_owned() };
-    }
-    format!("{s}{}", " ".repeat(width - w))
+/// How the tree is drawn: `tui.Output` for stdout and its width.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub terminal: bool,
+    pub color: bool,
+    pub width: usize,
 }
 
-fn pad_right(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w > width {
-        return format::ellipsis(s, width);
+impl Look {
+    fn stdout(cli: &Cli) -> Look {
+        let out = super::streams::STDOUT;
+        let terminal = out.is_terminal();
+        Look { terminal, color: terminal && cli.env.get_os("NO_COLOR").is_none(), width: usize::from(out.size().1) }
     }
-    format!("{}{s}", " ".repeat(width - w))
 }
 
-/// `printImageTree` for an output that is not a terminal: no legend, no
-/// colors, no width limit.
-fn tree_view(images: &[Value], expanded: bool) -> String {
+const RESET: &str = "\x1b[0m";
+
+/// An `aec` color, or `ColorNone`.
+fn paint(color: Option<&str>, text: &str) -> String {
+    match color {
+        Some(sgr) => format!("{sgr}{text}{RESET}"),
+        None => text.to_owned(),
+    }
+}
+
+/// `tui.Ellipsis` on uncolored text: cut to `length` characters, the last
+/// one `…`.
+fn tui_ellipsis(text: &str, length: usize) -> String {
+    let mut out: String = text.chars().take(length.saturating_sub(1)).collect();
+    if text.chars().count() >= length {
+        out.push('\u{2026}');
+    } else {
+        out = text.to_owned();
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Id,
+    DiskUsage,
+    ContentSize,
+    Extra,
+}
+
+struct Column {
+    title: &'static str,
+    width: usize,
+    align: Align,
+    field: Field,
+}
+
+impl Column {
+    /// `imgColumn.Print`: padded to the column, cut with an ellipsis
+    /// except in the name column.
+    fn print(&self, color: Option<&str>, text: &str) -> String {
+        let width = display_width(&strip_ansi(text));
+        if width > self.width {
+            if self.field == Field::Name {
+                return paint(color, text);
+            }
+            return paint(color, &tui_ellipsis(text, self.width));
+        }
+        let fill = " ".repeat(self.width - width);
+        match self.align {
+            Align::Left => format!("{}{fill}", paint(color, text)),
+            Align::Right => format!("{fill}{}", paint(color, text)),
+        }
+    }
+}
+
+/// `cleanANSI`: text without its escape sequences.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        match rest[at..].find('m') {
+            Some(end) => rest = &rest[at + end + 1..],
+            None => {
+                rest = &rest[at..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `printImageTree`: the legend on a terminal of known width, the columns
+/// fitted to that width, colors unless `NO_COLOR`, and the in-use chip.
+fn tree_view(images: &[Value], expanded: bool, look: Look) -> String {
     let (view, spacing) = build_tree(images, expanded);
-    let any_in_use = view.iter().any(|i| i.details.in_use || i.children.iter().any(|(_, d)| d.in_use));
-    let extra_width = 5;
-    let mut name_width = "Image".len();
+    let color = |sgr: &'static str| look.color.then_some(sgr);
+    let (top_name, normal, untagged, title, faint) = (color("\x1b[34m\x1b[1m"), color("\x1b[39m"), color("\x1b[39m\x1b[2m"), color("\x1b[39m\x1b[1m"), color("\x1b[39m\x1b[2m"));
+    let limit_width = look.width == 0;
+    let width = if look.terminal && look.width < 20 { 20 } else { look.width };
+    let chip = if look.color { "\x1b[38;5;0m\x1b[48;5;14m U \x1b[0m" } else { "U" };
+    let placeholder = if look.color { "   " } else { " " };
+    let in_use_shown = view.iter().any(|i| i.details.in_use || i.children.iter().any(|(_, _, d)| d.in_use));
+    let mut out = String::new();
+    if !limit_width {
+        let header = if look.color { "\x1b[1m\x1b[106m\x1b[30mi\x1b[0m\x1b[0m \x1b[96mInfo \u{2192} \x1b[0m\x1b[0m" } else { " Info -> " };
+        let legend = format!("{header} {chip} In Use");
+        let pad = width.saturating_sub(display_width(&strip_ansi(&legend)));
+        out.push_str(&format!("{}{legend}\n", " ".repeat(pad)));
+    }
+    let extra_width = if in_use_shown { display_width(&strip_ansi(chip)).max(5) } else { 5 };
+    let mut columns = vec![
+        Column { title: "Image", width: 0, align: Align::Left, field: Field::Name },
+        Column { title: "ID", width: 12, align: Align::Left, field: Field::Id },
+        Column { title: "Disk usage", width: 10, align: Align::Right, field: Field::DiskUsage },
+        Column { title: "Content size", width: 12, align: Align::Right, field: Field::ContentSize },
+        Column { title: "Extra", width: extra_width, align: Align::Left, field: Field::Extra },
+    ];
+    let mut name_width = width as isize;
+    if name_width > 0 {
+        for idx in 1..columns.len() {
+            let d = (columns[idx].width + 3) as isize;
+            if name_width - d < 12 {
+                columns.truncate(idx);
+                break;
+            }
+            name_width -= d;
+        }
+    }
+    let mut widest = "Image".len();
     for img in &view {
         if img.names.is_empty() {
-            name_width = name_width.max("<untagged>".len());
+            widest = widest.max("<untagged>".len());
         }
         for n in &img.names {
-            name_width = name_width.max(n.len());
+            widest = widest.max(n.len());
         }
-        for (platform, _) in &img.children {
-            name_width = name_width.max(platform.len() + "└─ ".len());
+        for (platform, _, _) in &img.children {
+            widest = widest.max(platform.len() + "└─ ".len());
         }
     }
-    let details_line = |d: &Details| -> String {
-        let chips = if any_in_use { if d.in_use { "U" } else { " " } } else { "" };
-        format!("   {}   {}   {}   {}", pad_left(&format::truncate_id(&d.id), 12, true), pad_right(&d.disk_usage, 10), pad_right(&d.content_size, 12), pad_left(chips, extra_width, true))
+    columns[0].width = if width == 0 || name_width > widest as isize { widest } else { name_width.max(0) as usize };
+    let value = |field: Field, d: &Details| match field {
+        Field::Name => String::new(),
+        Field::Id => format::truncate_id(&d.id),
+        Field::DiskUsage => d.disk_usage.clone(),
+        Field::ContentSize => d.content_size.clone(),
+        Field::Extra if in_use_shown => (if d.in_use { chip } else { placeholder }).to_owned(),
+        Field::Extra => String::new(),
     };
-    let mut out = format!("{}   {}   {}   {}   {}\n", pad_left("IMAGE", name_width, false), pad_left("ID", 12, true), pad_right("DISK USAGE", 10), pad_right("CONTENT SIZE", 12), pad_left("EXTRA", extra_width, true));
+    let details = |out: &mut String, clr: Option<&str>, d: &Details| {
+        for column in &columns[1..] {
+            out.push_str("   ");
+            let clr = if column.field == Field::Extra { None } else { clr };
+            out.push_str(&column.print(clr, &value(column.field, d)));
+        }
+    };
+    let heads: Vec<String> = columns.iter().map(|c| c.print(title, &c.title.to_uppercase())).collect();
+    out.push_str(&heads.join("   "));
+    out.push('\n');
+    let first = &columns[0];
     for img in &view {
         if img.names.is_empty() {
-            out.push_str(&pad_left("<untagged>", name_width, false));
+            out.push_str(&first.print(untagged, "<untagged>"));
         }
         for (i, name) in img.names.iter().enumerate() {
             let last = i + 1 == img.names.len();
-            let multiline = display_width(name) > name_width;
-            out.push_str(&pad_left(name, name_width, false));
+            let multiline = display_width(name) > first.width;
+            out.push_str(&first.print(top_name, name));
             if !last || multiline {
                 out.push('\n');
             }
             if multiline && last {
-                out.push_str(&" ".repeat(name_width));
+                out.push_str(&" ".repeat(first.width));
             }
         }
-        out.push_str(&details_line(&img.details));
+        details(&mut out, normal, &img.details);
         if !img.children.is_empty() || spacing {
             out.push('\n');
         }
-        for (i, (platform, details)) in img.children.iter().enumerate() {
+        for (i, (platform, available, d)) in img.children.iter().enumerate() {
+            let clr = if *available { normal } else { faint };
             let prefix = if i + 1 == img.children.len() { "└─ " } else { "├─ " };
-            out.push_str(&pad_left(&format!("{prefix}{platform}"), name_width, false));
-            out.push_str(&details_line(details));
+            out.push_str(&first.print(clr, &format!("{prefix}{platform}")));
+            details(&mut out, clr, d);
             out.push('\n');
         }
         out.push('\n');

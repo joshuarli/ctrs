@@ -164,6 +164,9 @@ class FakeEngine:
         if path.endswith("/wait"):
             data = b'{"StatusCode":0}'
             return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        if path == "/images/json":
+            data = (FIXTURES / "images.json").read_bytes()
+            return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
         if path == "/images/search":
             data = json.dumps([{"name": "c4/app", "description": "c7 search", "star_count": 1, "is_official": False}]).encode()
             return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
@@ -199,6 +202,8 @@ class Case:
     tty: list = field(default_factory=list)
     # Run on a terminal with no prompts to answer.
     terminal: bool = False
+    # The terminal's width in columns; 0 leaves it unset (0 x 0).
+    columns: int = 0
     # Docker CLI commands run in the cell before the case, as the oracle,
     # with the cell's configuration and working directory.
     setup: list = field(default_factory=list)
@@ -284,6 +289,15 @@ def cases() -> list[Case]:
         c.append(Case(f"search {label}", ["search", term], config=config, stores=stores))
     c.append(Case("search DOCKER_AUTH_CONFIG", ["search", "c4/app"], config={}, env={"DOCKER_AUTH_CONFIG": json.dumps({"auths": {hub: {"auth": good}}})}))
     color = {"NO_COLOR": ""}
+    for label, args, env, columns in [
+        ("in color", ["images"], color, 120),
+        ("NO_COLOR", ["images"], {"NO_COLOR": "1"}, 120),
+        ("narrow", ["images"], color, 50),
+        ("very narrow", ["images"], color, 30),
+        ("unknown size", ["images"], color, 0),
+        ("expanded", ["images", "--tree"], color, 100),
+    ]:
+        c.append(Case(f"images tree on a terminal {label}", args, env=env, terminal=True, columns=columns))
     c += [
         Case("login note in color", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env=color, terminal=True),
         Case("login note NO_COLOR", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": good}}}, env={"NO_COLOR": "1"}, terminal=True),
@@ -633,7 +647,7 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
     engine.pulled = False
     stdin = (archives / case.stdin[len("@archives/"):]).read_bytes() if case.stdin.startswith("@archives/") else case.stdin.encode()
     if case.tty or case.terminal:
-        p = on_terminal(full, env, case.tty)
+        p = on_terminal(full, env, case.tty, case.columns)
     else:
         p = subprocess.run(full, env=env, input=stdin, capture_output=True, timeout=60, check=False, cwd=cwd)
     norm = lambda t: program_name(t.decode(errors="replace")).replace(str(cell), "{cell}")
@@ -662,14 +676,19 @@ def json_or_text(data: bytes) -> object:
         return data.decode(errors="replace")
 
 
-def on_terminal(argv: list[str], env: dict, script: list) -> subprocess.CompletedProcess:
+def on_terminal(argv: list[str], env: dict, script: list, columns: int = 0) -> subprocess.CompletedProcess:
     """Runs argv with a pseudo-terminal as stdin, stdout and stderr, and
     answers each prompt once it has appeared."""
+    import fcntl
     import pty
     import select
+    import struct
+    import termios
     import time
 
     master, slave = pty.openpty()
+    if columns:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
     proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
     transcript = b""
