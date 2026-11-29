@@ -124,7 +124,7 @@ enum Target {
 
 fn open_output(output: &str, context: &str) -> Result<Target, Failure> {
     if output.is_empty() {
-        if opts::is_terminal(1) {
+        if super::streams::STDOUT.is_terminal() {
             return Err(Failure::general("cowardly refusing to save to a terminal. Use the -o flag or redirect"));
         }
         return Ok(Target::Stdout);
@@ -350,7 +350,7 @@ fn run_load(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Fa
     opts::require_version(cli, parsed.is_set("platform"), "platform", "1.48")?;
     let input = parsed.last("input").unwrap_or("").to_owned();
     let mut source: Box<dyn Read> = if input.is_empty() {
-        if opts::is_terminal(0) {
+        if super::streams::STDIN.is_terminal() {
             return Err(Failure::general("requested load from stdin, but stdin is empty"));
         }
         Box::new(io::stdin())
@@ -358,7 +358,7 @@ fn run_load(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Fa
         Box::new(File::open(&input).map_err(|e| Failure::general(format!("open {input}: {}", super::errno_text(&e))))?)
     };
     let mut query = Query::new();
-    query.push("quiet", if parsed.bool("quiet") || !opts::is_terminal(1) { "1" } else { "0" });
+    query.push("quiet", if parsed.bool("quiet") || !super::streams::STDOUT.is_terminal() { "1" } else { "0" });
     let platforms = platform_values(&platforms)?;
     if !platforms.is_empty() {
         let api = cli.api()?;

@@ -7,6 +7,8 @@ use std::io::BufRead;
 use std::net::IpAddr;
 
 use super::api;
+use super::streams;
+use super::streams::Fd;
 use super::flags::Spec;
 use super::Cli;
 use super::CommandSpec;
@@ -423,12 +425,6 @@ pub fn cidr_network(prefix: (IpAddr, u8)) -> String {
     }
 }
 
-/// Whether a file descriptor is a terminal.
-pub fn is_terminal(fd: i32) -> bool {
-    // SAFETY: isatty only inspects the descriptor and touches no memory.
-    unsafe { libc::isatty(fd) == 1 }
-}
-
 /// `prompt.Confirm`: writes `message [y/N] ` to stdout and reads one line
 /// of stdin; only `y` or `Y` (around spaces) confirms. End of input
 /// declines.
@@ -479,16 +475,16 @@ impl Out {
     }
 
     /// The file descriptor written to, when one is.
-    pub fn fd(&self) -> Option<i32> {
+    pub fn fd(&self) -> Option<Fd> {
         match self {
-            Out::Stdout => Some(1),
-            Out::Stderr => Some(2),
+            Out::Stdout => Some(streams::STDOUT),
+            Out::Stderr => Some(streams::STDERR),
             Out::Discard => None,
         }
     }
 
     pub fn is_terminal(&self) -> bool {
-        self.fd().is_some_and(is_terminal)
+        self.fd().is_some_and(Fd::is_terminal)
     }
 }
 

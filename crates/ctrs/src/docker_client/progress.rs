@@ -55,8 +55,8 @@ impl Message {
 /// each auxiliary message instead of it being printed.
 pub fn display(cli: &mut Cli, body: impl Read, out: &Out, mut aux: impl FnMut(&serde_json::Value)) -> Result<(), Failure> {
     let terminal = out.is_terminal();
-    let width = match out.fd() {
-        Some(fd) if terminal => terminal_width(fd).unwrap_or(200),
+    let width = match out.fd().map(|fd| fd.size().1) {
+        Some(cols) if terminal && cols > 0 => cols,
         _ => 200,
     };
     let mut ids: Vec<String> = Vec::new();
@@ -168,15 +168,6 @@ pub fn stream_error(e: serde_json::Error) -> String {
         Some(at) => text[..at].to_owned(),
         None => text,
     }
-}
-
-fn terminal_width(fd: i32) -> Option<u16> {
-    // SAFETY: `winsize` is plain integers, for which all-zero bits are valid.
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    // SAFETY: TIOCGWINSZ writes one `winsize` through the pointer, which
-    // points at a live, exclusively borrowed local.
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) };
-    (rc == 0 && size.ws_col > 0).then_some(size.ws_col)
 }
 
 #[cfg(test)]

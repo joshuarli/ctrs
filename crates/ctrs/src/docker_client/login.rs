@@ -181,7 +181,7 @@ fn login_with_stored(cli: &mut Cli, mut stored: AuthConfig) -> Result<Result<Str
 
 /// `loginUser` and `loginWithUsernameAndPassword`.
 fn login_user(cli: &mut Cli, user: &mut String, password: &mut String, default_user: &str, server_address: &str) -> Result<String, Failure> {
-    if (user.is_empty() || password.is_empty()) && !opts::is_terminal(0) {
+    if (user.is_empty() || password.is_empty()) && !super::streams::STDIN.is_terminal() {
         return Err(Failure::general("error: cannot perform an interactive login from a non-TTY device"));
     }
     if server_address == auth::INDEX_SERVER && user.is_empty() && password.is_empty() {
