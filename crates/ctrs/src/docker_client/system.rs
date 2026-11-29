@@ -369,7 +369,7 @@ fn run_events(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), 
     let reader: Box<dyn Read> = if json_seq { Box::new(RecordSeparators(response.body)) } else { Box::new(response.body) };
     let stream = serde_json::Deserializer::from_reader(BufReader::new(reader)).into_iter::<serde_json::Value>();
     for item in stream {
-        let value = item.map_err(|e| Failure::general(if e.is_eof() { "unexpected EOF".to_owned() } else { e.to_string() }))?;
+        let value = item.map_err(|e| Failure::general(if e.is_eof() || e.io_error_kind() == Some(std::io::ErrorKind::UnexpectedEof) { "unexpected EOF".to_owned() } else { e.to_string() }))?;
         let event = parse_json(value.to_string().as_bytes()).map_err(|e| Failure::general(e.0))?;
         let line = match &template {
             None => pretty_event(&event),

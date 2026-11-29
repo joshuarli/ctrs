@@ -316,6 +316,10 @@ fn malformed_truncated_and_error_answers_fail_like_docker() {
     let out = client(&["-H", &truncated.host(), "version"], &[]);
     assert_exit(&out, 1);
     assert_eq!(text(&out.stderr), "unexpected EOF\n");
+    let cut_events = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"Type\":\"container\",\"Action\":\"create\"}\n{\"Type\":"));
+    let out = client(&["-H", &cut_events.host(), "events"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!((text(&out.stdout).as_str(), text(&out.stderr).as_str()), ("container create \n", "unexpected EOF\n"));
     let bad_chunk = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"));
     let out = client(&["-H", &bad_chunk.host(), "version"], &[]);
     assert_exit(&out, 1);
