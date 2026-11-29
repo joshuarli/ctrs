@@ -15,8 +15,8 @@ Next: 137
 - **Area:** ctrs client · endpoints
 - **Where:** crates/ctrs/src/docker_client/endpoint.rs; docs/decisions.md C7 entry
 - **Problem:** Docker follows currentContext. The OrbStack installer sets currentContext to orbstack on this Mac, so following it would make a plain ctrs client command target OrbStack instead of ctrs. ctrs client ignores it for endpoint selection while context ls/show still report it, a visible mismatch.
-- **Recommendation:** Owner chooses: follow it as Docker does, ignore it (current), or follow it only when ctrs itself wrote it.
-- **Fix with:** architect
+- **Recommendation:** Owner decided 2026-11-29: follow it as Docker does (docs/decisions.md). Implement resolveContextName's order and update the C7 config cases.
+- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-132 · P2 · Default-bridge containers can reach the managed builder buildkitd API
@@ -168,8 +168,8 @@ Next: 137
 - **Area:** ctrs client
 - **Where:** crates/ctrs/src/docker_client/
 - **Problem:** manifest needs a client registry transport over HTTPS (no TLS dependency yet); the others are unimplemented.
-- **Recommendation:** Decide the client TLS dependency (architect), then implement manifest; implement the rest against the oracle.
-- **Fix with:** architect
+- **Recommendation:** Owner decided 2026-11-29: reuse the HTTPS client ctrs already ships (docs/decisions.md). Implement manifest and the remaining refusals against the oracle.
+- **Fix with:** reference-parity
 - **Effort:** L
 
 ### CTRS-99 · P3 · Layers unpack at first use, so an unused image lists no unpacked size
