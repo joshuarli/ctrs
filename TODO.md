@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 118
+Next: 121
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 118
 - **Recommendation:** Keep archive owners on extract now; design the copyUIDGID owner field with a wire bump.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-118 · P2 · Owner decision: should ctrs client follow config.json currentContext?
+
+- **Area:** ctrs client · endpoints
+- **Where:** crates/ctrs/src/docker_client/endpoint.rs; docs/decisions.md C7 entry
+- **Problem:** Docker follows currentContext. The OrbStack installer sets currentContext to orbstack on this Mac, so following it would make a plain ctrs client command target OrbStack instead of ctrs. ctrs client ignores it for endpoint selection while context ls/show still report it, a visible mismatch.
+- **Recommendation:** Owner chooses: follow it as Docker does, ignore it (current), or follow it only when ctrs itself wrote it.
+- **Fix with:** architect
+- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -199,15 +208,6 @@ Next: 118
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-108 · P3 · ctrs-client link missing from xtask linux output and install paths
-
-- **Area:** ctrs · packaging
-- **Where:** xtask linux; install docs
-- **Problem:** C6 made cargo xtask host create target/release/ctrs-client -> ctrs; xtask linux output and installers do not, so plugin commands fail there (rest of CTRS-66).
-- **Recommendation:** Create the link in every build and install path (C5).
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-113 · P3 · No volume mount/unmount events
 
 - **Area:** ctrs · events
@@ -388,15 +388,6 @@ Next: 118
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-97 · P4 · ctrs client small gaps from C3/C4: run refused flags, compressed cp archives, stats show-all cell, terminal colors, pruneFilters cells
-
-- **Area:** ctrs client
-- **Where:** crates/ctrs/src/docker_client/
-- **Problem:** --gpus, --use-api-socket, device throttle flags and CDI names are refused; compressed cp archives are not decompressed; some paths have no cell.
-- **Recommendation:** Implement and add cells.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-98 · P4 · Client harness: C1 info case flaky on Go map order of Runtimes
 
 - **Area:** tests · client
@@ -433,24 +424,6 @@ Next: 118
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-109 · P4 · ctrs client error wording: undecodable config auth silent, JSON syntax errors, unpadded path-stat header
-
-- **Area:** ctrs client
-- **Where:** crates/ctrs/src/docker_client/
-- **Problem:** Docker warns on an undecodable config.json auth (ctrs treats it as none); Go JSON syntax errors print as serde text; an unpadded path-stat header gets the wrong unexpected EOF text and trailing bytes are not ignored (C6).
-- **Recommendation:** Match each against Docker CLI 29.10.0.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-110 · P4 · Client harness scratch: plugins.py needs a short socket root; run.py hardcodes /tmp
-
-- **Area:** tests · client
-- **Where:** tests/client/plugins.py, tests/client/run.py
-- **Problem:** Socket paths under a worktree .work exceed 104 bytes; run.py writes scratch to /tmp instead of the checkout .work.
-- **Recommendation:** Use a short per-run socket dir and TMPDIR-respecting scratch.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-114 · P4 · State and commit details: FinishedAt cleared on restart, commit history text, Env order, prune reclaimed 0
 
 - **Area:** ctrs · api
@@ -475,6 +448,24 @@ Next: 118
 - **Where:** crates/ctrs/src/daemon/
 - **Problem:** SizeRootFs is about 20 KiB under Docker (init layer not counted, needs a guest usage line kind); start on a restarting container answers 204 not 304; kill -s of a non-stop signal calls off the restart where Docker keeps it; volume Mountpoint is /var/lib/ctrs/volumes (D14).
 - **Recommendation:** Match each; the usage line needs a ctrs-proto vocabulary addition.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-119 · P4 · ctrs client gaps from C7: cp bzip2/zstd, corrupt gzip wording, config type warnings, unexpected EOF wording, info --format on engine failure, two CSV parsers
+
+- **Area:** ctrs client
+- **Where:** crates/ctrs/src/docker_client/
+- **Problem:** cp refuses bzip2/zstd (Docker decodes them); corrupt gzip and cut-body errors are worded differently; config.json field type errors are not warned; info --format exits 1 on engine failure where Docker prints and exits 0; opts::csv_record and copts::csv_fields duplicate CSV parsing.
+- **Recommendation:** Match each; give CSV parsing one owner.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-120 · P4 · container prune reports 0B; stats -a shows -- for stopped container names
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs
+- **Problem:** C7 E43 and E44 differ from Docker 29.
+- **Recommendation:** Report reclaimed space and names as Docker does.
 - **Fix with:** reference-parity
 - **Effort:** S
 
