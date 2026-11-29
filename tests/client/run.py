@@ -4,6 +4,7 @@
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
         [--registry HOST:PORT --registry-reset CMD [--tls-registry HOST:PORT]] \
+        [--env KEY=VALUE]... [--client-env KEY=VALUE]... [--path DIR]... \
         [--group c1|c3|c4|c7|c8|c9|c10|c12|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
@@ -72,6 +73,16 @@ Lane C9 cases (c9_cases) call methods of Docker's Go types, name the
 types errors report, and read config.json keys as Go matches them.
 Lane C12 cases (c12_cases) read config.json's detachKeys on a terminal
 in attach, start, exec and run.
+
+Endpoints may be unix://, tcp:// or ssh:// hosts (lane C13). `--env`
+adds a variable to every process the run starts, the setup and probes
+included (DOCKER_TLS_VERIFY and DOCKER_CERT_PATH for a TLS endpoint);
+`--client-env` adds one to the ctrs client cells only, after `--env`
+(such as which remote `docker` an ssh wrapper logs in to); `--path`
+puts a directory first on every PATH after the stub helpers (such as an
+`ssh` wrapper that names a private ssh configuration). With
+DOCKER_CERT_PATH set, the c1ctx context the cases may name carries that
+directory's ca.pem, cert.pem and key.pem as its TLS material.
 """
 
 import argparse
@@ -887,11 +898,17 @@ def setup(docker: str, host: str, env: dict[str, str], port: int = 18080) -> Non
     d("run", "--name", "c1-exited", "--label", "c1.role=job", IMAGE, "true")
 
 
-def make_context(config_dir: Path, host: str) -> None:
+def make_context(config_dir: Path, host: str, cert_path: str = "") -> None:
     name = "c1ctx"
     meta = config_dir / "contexts" / "meta" / hashlib.sha256(name.encode()).hexdigest()
     meta.mkdir(parents=True, exist_ok=True)
     (meta / "meta.json").write_text(json.dumps({"Name": name, "Metadata": {}, "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": False}}}))
+    tls = config_dir / "contexts" / "tls" / hashlib.sha256(name.encode()).hexdigest()
+    shutil.rmtree(tls, ignore_errors=True)
+    if cert_path and host.startswith("tcp://"):
+        (tls / "docker").mkdir(parents=True)
+        for file in ("ca.pem", "cert.pem", "key.pem"):
+            shutil.copy(Path(cert_path) / file, tls / "docker" / file)
 
 
 def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
@@ -1006,8 +1023,8 @@ def stdin_bytes(stdin: bytes | str | None, values: dict[str, str]) -> bytes | No
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--reference", required=True, help="unix:// endpoint of the reference Docker Engine")
-    parser.add_argument("--ctrs", required=True, help="unix:// endpoint of the ctrs engine")
+    parser.add_argument("--reference", required=True, help="unix://, tcp:// or ssh:// endpoint of the reference Docker Engine")
+    parser.add_argument("--ctrs", required=True, help="unix://, tcp:// or ssh:// endpoint of the ctrs engine")
     parser.add_argument("--docker", default="/opt/homebrew/bin/docker")
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
@@ -1020,11 +1037,25 @@ def main() -> int:
     parser.add_argument("--tls-registry", default="", help="host:port of a second throwaway htpasswd registry, over TLS with a self-signed certificate and the same user, for the manifest cases")
     parser.add_argument("--registry-reset", default="", help="shell command that empties the registry, run before each registry cell")
     parser.add_argument("--plugins", default="", help="directory holding the pinned docker-buildx, for the plugin credential cases")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="a variable every process the run starts gets")
+    parser.add_argument("--client-env", action="append", default=[], metavar="KEY=VALUE", help="a variable the ctrs client cells get, after --env")
+    parser.add_argument("--path", action="append", default=[], metavar="DIR", help="a directory put first on PATH, after the stub helpers")
     args = parser.parse_args()
 
     for host in (args.reference, args.ctrs):
-        if not host.startswith("unix://"):
-            raise SystemExit(f"run.py: {host}: only unix:// endpoints are qualified")
+        if not host.startswith(("unix://", "tcp://", "ssh://")):
+            raise SystemExit(f"run.py: {host}: only unix://, tcp:// and ssh:// endpoints are qualified")
+    def assignments(flag: str, given: list[str]) -> dict[str, str]:
+        pairs = {}
+        for item in given:
+            key, sep, value = item.partition("=")
+            if not key or not sep:
+                parser.error(f"{flag} {item}: expected KEY=VALUE")
+            pairs[key] = value
+        return pairs
+
+    extra_env = assignments("--env", args.env)
+    client_env = assignments("--client-env", args.client_env)
     if args.plugins:
         refuse_without_entrypoint(Path(args.client).resolve())
         args.plugins = str(Path(args.plugins).resolve())
@@ -1043,7 +1074,8 @@ def main() -> int:
         (config_dir / "cli-plugins").mkdir()
         (config_dir / "cli-plugins" / "docker-buildx").symlink_to((Path(args.plugins) / "docker-buildx").resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "CTRS_SOCKET"))}
-    env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(short.path / "tmp"), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
+    env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(short.path / "tmp"), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), *(str(Path(d).resolve()) for d in args.path), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
+    env.update(extra_env)
     refuse_real_helpers(env["PATH"], stubs)
 
     version = run([args.docker, "--version"], env)
@@ -1053,6 +1085,8 @@ def main() -> int:
     rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=False).stdout.strip()
     identity = {
+        "env": extra_env,
+        "client_env": client_env,
         "docker_cli": version.out.strip(),
         "docker_cli_sha256": sha256(os.path.realpath(args.docker)),
         "client": client,
@@ -1093,7 +1127,7 @@ def main() -> int:
             continue
         results: dict[str, Run] = {}
         for label, host in engines.items():
-            make_context(config_dir, host)
+            make_context(config_dir, host, extra_env.get("DOCKER_CERT_PATH", ""))
             values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "tls_registry": args.tls_registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins}
             if case.once:
                 values["since"] = str(int(time.time()) - 1)
@@ -1114,24 +1148,26 @@ def main() -> int:
                 for f in stubs.glob("store-*.json"):
                     f.unlink()
                 (stubs / "calls.log").unlink(missing_ok=True)
-                cell_env = dict(env, DOCKER_CONFIG=str(cell_config), **{k: expand([v], values)[0] for k, v in case.env.items()})
+                case_env = {k: expand([v], values)[0] for k, v in case.env.items()}
+                oracle_env = dict(env, DOCKER_CONFIG=str(cell_config), **case_env)
+                cell_env = dict(env, **(client_env if who == "client" else {}), DOCKER_CONFIG=str(cell_config), **case_env)
                 if case.registry and args.registry_reset:
                     subprocess.run(args.registry_reset, shell=True, capture_output=True, check=False)
                 for command in case.setup:
-                    r = oracle(args.docker, host, expand(command, values), dict(cell_env, DOCKER_CONFIG=str(oracle_config)))
+                    r = oracle(args.docker, host, expand(command, values), dict(oracle_env, DOCKER_CONFIG=str(oracle_config)))
                     if r.code != 0 and command[:1] != ["-"]:
                         print(f"  setup on {label}: {' '.join(command)}: {r.err.strip()}", file=sys.stderr)
                 uses_host = not any(a in ("-H", "--context") for a in case.args) and "DOCKER_CONTEXT" not in case.env
                 full = argv + (["-H", host] if uses_host else []) + expand(case.args, values)
                 if case.before or case.after or case.local is not None or case.pty is not None or case.signals:
-                    r = stream_cases.run_cell(case, full, cell_env, args.docker, host, work, Run, run)
+                    r = stream_cases.run_cell(case, full, cell_env, args.docker, host, work, Run, run, oracle_env)
                 else:
                     r = run(full, cell_env, stdin=stdin_bytes(case.stdin, values), timeout=600)
                     if case.stdout_tar:
                         r.out = stream_cases.tar_listing(r.raw, case.tar_times)
                 extra = []
                 for probe in case.probes:
-                    pr = oracle(args.docker, host, expand(probe, values), dict(cell_env, DOCKER_CONFIG=str(oracle_config)))
+                    pr = oracle(args.docker, host, expand(probe, values), dict(oracle_env, DOCKER_CONFIG=str(oracle_config)))
                     extra.append(f"probe {' '.join(probe)}: {pr.code}\n{pr.out}{pr.err}")
                 for path in case.tars:
                     target = Path(expand([path], values)[0])
@@ -1148,7 +1184,7 @@ def main() -> int:
                 r.effects += "".join(extra).replace(str(cell), "{tmp}")
                 r.out, r.err = r.out.replace(str(cell), "{tmp}"), r.err.replace(str(cell), "{tmp}")
                 for command in case.cleanup:
-                    oracle(args.docker, host, expand(command, values), dict(cell_env, DOCKER_CONFIG=str(oracle_config)))
+                    oracle(args.docker, host, expand(command, values), dict(oracle_env, DOCKER_CONFIG=str(oracle_config)))
                 results[f"{who}-{label}"] = r
                 slug = re.sub(r"[^a-z0-9]+", "-", case.name.lower()).strip("-")
                 for stream, text in (("out", r.out), ("err", r.err), ("effects", r.effects)):

@@ -454,7 +454,10 @@ def run_pty(argv: list[str], env: dict[str, str], steps: list[tuple], timeout: f
     return p.wait(), transcript.decode(errors="replace").replace("\r\n", "\n"), before == after, failure
 
 
-def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, host: str, work: Path, Run: "type[Run]", run: Callable[..., "Run"]) -> "Run":
+def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, host: str, work: Path, Run: "type[Run]", run: Callable[..., "Run"], oracle_env: dict[str, str] | None = None) -> "Run":
+    """One cell of a stream case: `argv` with `env`; the Docker CLI steps
+    before and after it with `oracle_env`, else `env`."""
+    oracle_env = env if oracle_env is None else oracle_env
     slug = re.sub(r"[^a-z0-9]+", "-", case.name.lower()).strip("-")
     local = work / "local" / f"{slug}-{len(list((work / 'local').glob(slug + '-*'))) if (work / 'local').exists() else 0}"
     local.mkdir(parents=True, exist_ok=True)
@@ -471,7 +474,7 @@ def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, ho
             if command is case.before[0]:
                 t0 = int(time.time())
             continue
-        r = run([docker, "-H", host, *substitute(command, str(local), t0)], env, timeout=600)
+        r = run([docker, "-H", host, *substitute(command, str(local), t0)], oracle_env, timeout=600)
         if r.code != 0 and command[:2] != ["rm", "-f"]:
             effects.append(f"before {' '.join(command[:3])}: exit {r.code}: {r.err.strip()[-300:]}")
     full = substitute(argv, str(local), t0)
@@ -489,7 +492,7 @@ def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, ho
             text = f"{len(out)} bytes, sha256 {hashlib.sha256(out).hexdigest()}\n"
         result = Run(code, text, err.decode(errors="replace"), rss=rss)
     for command in case.after:
-        r = run([docker, "-H", host, *substitute(command, str(local), t0)], env, timeout=600)
+        r = run([docker, "-H", host, *substitute(command, str(local), t0)], oracle_env, timeout=600)
         effects.append(f"{' '.join(command[:2])}: exit {r.code}\n{r.out}{r.err}")
     if case.local is not None:
         effects.append(tree(local).replace(str(local), "{local}"))
