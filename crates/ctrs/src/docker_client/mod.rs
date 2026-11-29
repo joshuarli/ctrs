@@ -164,6 +164,9 @@ pub struct ConfigFile {
     /// The Docker Hub user name `info` prints, from the `auths` entry for
     /// `https://index.docker.io/v1/`.
     pub index_username: Option<String>,
+    /// The plugin settings: the directory, `cliPluginsExtraDirs` and
+    /// `aliases`.
+    pub plugins: plugins::Config,
 }
 
 /// One invocation: options, environment, configuration, and the engine
@@ -490,10 +493,11 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
             None => home_dir(&env).join(".docker"),
         },
     };
+    let prefix: Vec<String> = args[..args.len() - rest.len()].iter().filter(|a| !matches!(a.as_str(), "--help" | "-h")).cloned().collect();
     let mut cli = Cli { program: program.to_owned(), argv: args.to_vec(), globals, env, config_dir, config: ConfigFile::default(), endpoint: None, api: None };
     cli.config = load_config(&mut cli)?;
     if cli.globals.help {
-        return help_for(&mut cli, &rest);
+        return help_for(&mut cli, &prefix, &rest, HelpAsked::Flag);
     }
     let Some((name, args)) = rest.split_first() else {
         if cli.globals.version {
@@ -504,12 +508,23 @@ pub fn run(program: &str, args: &[String], env: Environment) -> Result<(), Failu
         return cli.err(&text);
     };
     if name == "help" {
-        return help_for(&mut cli, args);
+        return help_for(&mut cli, &prefix, args, HelpAsked::Command);
     }
     dispatch(&mut cli, COMMANDS, &[], name, args)
 }
 
+/// How help was asked for: `--help` before the command, or the `help`
+/// command, which fails on a topic that is neither a command nor a plugin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelpAsked {
+    Flag,
+    Command,
+}
+
 fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, args: &[String]) -> Result<(), Failure> {
+    if parents.is_empty() {
+        plugins::before_any_command(cli)?;
+    }
     let path = command_path(&cli.program, parents);
     let Some(command) = find(commands, name) else {
         if parents.is_empty() {
@@ -550,12 +565,21 @@ fn command_path(program: &str, parents: &[&str]) -> String {
     path
 }
 
-fn help_for(cli: &mut Cli, topic: &[String]) -> Result<(), Failure> {
+fn help_for(cli: &mut Cli, prefix: &[String], topic: &[String], asked: HelpAsked) -> Result<(), Failure> {
     let mut commands = COMMANDS;
     let mut parents: Vec<&str> = Vec::new();
     let mut found: Option<&Command> = None;
     for word in topic {
         let Some(command) = find(commands, word) else {
+            if found.is_none()
+                && let Some(result) = plugins::run_named(cli, word)
+            {
+                return result;
+            }
+            if asked == HelpAsked::Flag {
+                let text = top_help(&cli.program);
+                return cli.out(&text);
+            }
             return Err(Failure::general(format!("unknown help topic: {}", topic.join(" "))));
         };
         if let Some(previous) = found {
@@ -575,6 +599,11 @@ fn help_for(cli: &mut Cli, topic: &[String]) -> Result<(), Failure> {
                 group_help(&cli.program, &parents, command)
             }
             Serve::Native(handler) => {
+                let mut argv = prefix.to_vec();
+                argv.extend(parents.iter().map(|p| (*p).to_owned()));
+                argv.push(command.name.to_owned());
+                argv.push("--help".to_owned());
+                cli.argv = argv;
                 let args = vec!["--help".to_owned()];
                 return handler(cli, &args);
             }
@@ -636,7 +665,7 @@ fn group_help(program: &str, path: &[&str], command: &Command) -> String {
     let mut out = format!("Usage:  {path} COMMAND\n\n{}\n\nCommands:\n", command.summary);
     let Serve::Group(children) = command.serve else { return out };
     let mut missing = Vec::new();
-    for child in children {
+    for child in children.iter().filter(|c| c.section != Section::Hidden) {
         if has_native(child) {
             out.push_str(&format!("  {:<11} {}\n", child.name, child.summary));
         } else {
@@ -678,32 +707,40 @@ fn home_dir(env: &Environment) -> PathBuf {
 /// and leaves the defaults.
 fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
     let path = cli.config_dir.join("config.json");
+    let empty = ConfigFile { plugins: plugins::Config { dir: cli.config_dir.clone(), ..plugins::Config::default() }, ..ConfigFile::default() };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ConfigFile::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty),
         Err(e) => {
             let text = format!("WARNING: Error loading config file: open {}: {}\n", path.display(), errno_text(&e));
             cli.err(&text)?;
-            return Ok(ConfigFile::default());
+            return Ok(empty);
         }
     };
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(value) => {
-            let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
-            let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
-            let index_username = match field("auth") {
-                Some(auth) => base64_decode(auth).and_then(|bytes| String::from_utf8(bytes).ok()).map(|text| text.split(':').next().unwrap_or("").to_owned()),
-                None => field("username").map(str::to_owned),
-            };
-            Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()) })
-        }
+    let value = match serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) {
+        Ok(value) => value,
         Err(e) => {
             let text = format!("WARNING: Error parsing config file ({}): {e}\n", path.display());
             cli.err(&text)?;
-            Ok(ConfigFile::default())
+            return Ok(empty);
         }
-    }
+    };
+    let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
+    let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+    let index_username = match field("auth") {
+        Some(auth) => base64_decode(auth).and_then(|bytes| String::from_utf8(bytes).ok()).map(|text| text.split(':').next().unwrap_or("").to_owned()),
+        None => field("username").map(str::to_owned),
+    };
+    let plugins = match plugins::Config::from_value(cli.config_dir.clone(), &value) {
+        Ok(plugins) => plugins,
+        Err(e) => {
+            let text = format!("WARNING: Error loading config file: {}: {e}\n", path.display());
+            cli.err(&text)?;
+            empty.plugins.clone()
+        }
+    };
+    Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()), plugins })
 }
 
 /// Standard base64, as `config.json` stores `auth`.

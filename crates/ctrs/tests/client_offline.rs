@@ -168,8 +168,12 @@ fn ping(api: &str) -> Answer {
 
 /// Runs `ctrs client ARGS` with an empty environment plus `env`.
 fn client(args: &[&str], env: &[(&str, &str)]) -> Output {
+    client_from(Path::new(env!("CARGO_BIN_EXE_ctrs")), args, env)
+}
+
+fn client_from(binary: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let home = scratch("home");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctrs"));
+    let mut cmd = Command::new(binary);
     cmd.arg("client").args(args).env_clear().env("HOME", &home).env("CTRS_SOCKET", "/nonexistent/ctrs-default.sock").env("DOCKER_CONFIG", home.join("docker-config"));
     for (k, v) in env {
         cmd.env(k, v);
@@ -504,4 +508,32 @@ fn fixture_cases_match_the_pinned_docker_cli() {
     }
     assert!(count >= 25, "cases.txt lists {count} cases");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn help_names_plugins_and_hides_hidden_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = scratch("help-plugins");
+    let plugins = config.join("cli-plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let stub = plugins.join("docker-hello");
+    std::fs::write(&stub, "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"Test\",\"Version\":\"1\",\"ShortDescription\":\"Say hello\"}'; exit 0; fi\necho \"hello plugin: $*\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = config.to_string_lossy().into_owned();
+    let bin = config.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_ctrs"), bin.join("ctrs")).unwrap();
+    std::os::unix::fs::symlink("ctrs", bin.join("ctrs-client")).unwrap();
+    for (args, want) in [(&["help", "hello"][..], "hello plugin: help hello\n"), (&["--help", "hello"][..], "hello plugin: --help hello\n")] {
+        let out = client_from(&bin.join("ctrs"), args, &[("DOCKER_CONFIG", &dir)]);
+        assert_exit(&out, 0);
+        assert_eq!(text(&out.stdout), want, "{args:?} runs the plugin, as the Docker CLI does");
+    }
+    let out = client(&["--help", "c1-nosuch"], &[("DOCKER_CONFIG", &dir)]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).starts_with("Usage:  ctrs client [OPTIONS] COMMAND"), "--help with an unknown topic prints the top-level help");
+    let out = client(&["system", "--help"], &[]);
+    assert_exit(&out, 0);
+    assert!(!text(&out.stdout).contains("dial-stdio"), "a hidden command stays out of group help: {}", text(&out.stdout));
+    let _ = std::fs::remove_dir_all(&config);
 }

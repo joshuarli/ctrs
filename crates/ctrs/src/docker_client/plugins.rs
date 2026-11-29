@@ -348,20 +348,9 @@ pub fn dial_stdio_command(cli: &mut Cli, args: &[String]) -> Result<(), Failure>
 
 /// What the Docker CLI checks before it runs any command: only a `builder`
 /// alias, and a `DOCKER_BUILDKIT` that is a boolean. Gives the plugin
-/// configuration. A configuration the client could not read was reported
-/// as a warning already, and counts as empty, as Docker counts it.
-fn before_any_command(cli: &mut Cli) -> Result<Config, Failure> {
-    let config = match Config::load(cli.config_dir.clone()) {
-        Ok(config) => config,
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            let path = cli.config_dir.join("config.json");
-            if serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap_or_default()).is_ok() {
-                cli.err(&format!("WARNING: Error loading config file: {e}\n"))?;
-            }
-            Config { dir: cli.config_dir.clone(), ..Config::default() }
-        }
-        Err(_) => Config { dir: cli.config_dir.clone(), ..Config::default() },
-    };
+/// configuration, as the client read it from `config.json`.
+pub fn before_any_command(cli: &mut Cli) -> Result<Config, Failure> {
+    let config = cli.config.plugins.clone();
     check_aliases(&config.aliases).map_err(|e| Failure::general(e.to_string()))?;
     buildkit_env(&cli.env).map_err(|e| Failure::general(e.to_string()))?;
     Ok(config)
