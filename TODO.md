@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 165
+Next: 170
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -73,33 +73,6 @@ Next: 165
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-52 · P3 · images reference filter treats a registry port as a tag
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs/src/daemon/api.rs reference_matches
-- **Problem:** docker images localhost:5056/filt/x lists nothing on ctrs; Docker 29 lists the image.
-- **Recommendation:** Parse the filter with the reference parser so a host:port prefix is not read as a tag.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-53 · P3 · rmi by ID of an image with two tags removes one name
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs/src/daemon/api.rs image delete
-- **Problem:** Docker 29 refuses rmi <id> without -f when the image is referenced in multiple repositories, and removes every name with -f; ctrs removes one name.
-- **Recommendation:** Match the reference: refuse without force, untag all with force.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-57 · P3 · import refuses bzip2, xz and zstd archives
-
-- **Area:** ctrs · import
-- **Where:** crates/ctrs-image/src/archive.rs import decoding
-- **Problem:** Docker decodes bzip2 and zstd itself and xz with the xz binary; ctrs refuses them (compat-semantics import-bzip2 fails).
-- **Recommendation:** Decide on a vetted decoder dependency (ruzstd is already in ctrs-init) or the guest xz/bzip2 tools, then pass import-bzip2 and add xz/zstd cases.
-- **Fix with:** architect
-- **Effort:** M
-
 ### CTRS-58 · P3 · A failed start leaves the container exited 126/127 without State.Error
 
 - **Area:** ctrs · runtime
@@ -145,15 +118,6 @@ Next: 165
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-99 · P3 · Layers unpack at first use, so an unused image lists no unpacked size
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs-image store; guest layer expansion
-- **Problem:** Docker unpacks at pull, so images Size includes unpacked layers immediately; ctrs unpacks at first container use (busybox 1.9MB vs 6.14MB). Unpacking at pull changes pull latency and wakes the VM.
-- **Recommendation:** Owner decision: unpack at pull, or report the would-be unpacked size from layer metadata.
-- **Fix with:** architect
-- **Effort:** M
-
 ### CTRS-127 · P3 · /info reports Swarm.LocalNodeState empty instead of inactive
 
 - **Area:** engine · info
@@ -185,7 +149,7 @@ Next: 165
 
 - **Area:** engine · images
 - **Where:** e2e rebuild-store-bounded; blob GC
-- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it.
+- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it. D20 tried seven more setups (fresh engine, a second full e2e pass, D18's run without Compose, the rebuild loop by hand on three long-lived engines, one hosting the devbox): each rebuild added and freed six blobs.
 - **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
 - **Fix with:** root-cause
 - **Effort:** S
@@ -199,40 +163,22 @@ Next: 165
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-163 · P3 · Build mirror PUSH_MANIFESTS is never cleared
+### CTRS-166 · P3 · Pull progress lacks Download complete/Extracting and unpack is not overlapped
 
-- **Area:** engine · builder
-- **Where:** crates/ctrs/src/daemon/mirror.rs PUSH_MANIFESTS
-- **Problem:** Every build pushed manifests stay in memory for the daemon lifetime (D19), an unbounded growth.
-- **Recommendation:** Drop entries when the build that pushed them ends; add a bound test.
-- **Fix with:** root-cause
-- **Effort:** S
+- **Area:** engine · pull
+- **Where:** pull progress, Engine::unpack
+- **Problem:** Since CTRS-99 a pull unpacks before completing: postgres:17-alpine pull went 255 to 1,122 ms (pull plus first run unchanged). Progress has no Download complete or Extracting lines, Pull complete comes before the unpack, and the unpack starts only after every layer downloads (D20).
+- **Recommendation:** Unpack each layer as it finishes downloading and emit Docker progress lines in its order; measure against the D20 numbers.
+- **Fix with:** make-it-fast
+- **Effort:** M
 
-### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
+### CTRS-168 · P3 · cp into a container refuses bzip2, xz and zstd uploads
 
-- **Area:** tests · buildx
-- **Where:** tests/compat-buildx.sh inline and authbase cases
-- **Problem:** localhost:PORT/compat/inline:v1 and localhost:PORT/compat/authbase:v1 stay after the suite.
-- **Recommendation:** Remove them in the cases cleanup.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-46 · P4 · Broken rustdoc link in ctrs-image tags.rs
-
-- **Area:** ctrs-image · docs
-- **Where:** crates/ctrs-image/src/tags.rs:3
-- **Problem:** The [path] intra-doc link does not resolve.
-- **Recommendation:** Point it at the item it names or drop the brackets.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-47 · P4 · docker run of a non-host-only image prints no platform mismatch warning
-
-- **Area:** ctrs · create
-- **Where:** crates/ctrs/src/daemon/api.rs container create
-- **Problem:** With only linux/amd64 present, Docker 29 warns that the image platform does not match the detected host platform when no --platform was given; ctrs is silent.
-- **Recommendation:** Return Docker's warning in the create response Warnings when the resolved platform differs from the host and none was requested.
-- **Fix with:** reference-parity
+- **Area:** engine · archive
+- **Where:** daemon archive PUT; docker_client commands/tar.rs
+- **Problem:** Docker decodes compressed uploads; ctrs refuses them. Import now decodes them with host programs (D20), and the client has its own decoder for cp out.
+- **Recommendation:** Share one decoder between import and cp, and merge the client tar.rs decoder with it.
+- **Fix with:** deduplicate
 - **Effort:** S
 
 ### CTRS-48 · P4 · e2e registry wrapper breaks on a PATH entry containing a space
@@ -242,24 +188,6 @@ Next: 165
 - **Problem:** Word splitting of the R command string splits a PATH entry with a space, causing 9 false failures.
 - **Recommendation:** Invoke env with quoted arguments (a function or array) instead of a command string.
 - **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-55 · P4 · pull of an unchanged image says Downloaded newer image
-
-- **Area:** ctrs · pull
-- **Where:** crates/ctrs/src/daemon/api.rs pull status
-- **Problem:** Docker 29 prints Image is up to date for an unchanged pull; ctrs prints Downloaded newer image.
-- **Recommendation:** Compare the stored digest before the final status line.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-56 · P4 · image prune reclaimed space counts shared layers
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs/src/daemon/api.rs image prune
-- **Problem:** SpaceReclaimed includes layers other images still use.
-- **Recommendation:** Count only blobs actually freed.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-61 · P4 · Log timestamps have microsecond resolution
@@ -316,20 +244,11 @@ Next: 165
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-80 · P4 · Build mirror pull-through reads hold no blob lease
-
-- **Area:** ctrs · build mirror
-- **Where:** crates/ctrs/src/daemon/mirror.rs read path
-- **Problem:** A FROM of a local image that another build replaces at that moment can lose its blobs mid-build, since the mirror read path takes no lease (D10).
-- **Recommendation:** Hold a lease for the image root while serving its manifests and blobs.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-102 · P4 · Lanes collide on fixed test ports and share Docker Hub anonymous pull limits
 
 - **Area:** tests
 - **Where:** tests/client/run.py (18080), tests/e2e.sh (5055/5056)
-- **Problem:** Parallel lanes failed on port conflicts and Docker Hub 429s.
+- **Problem:** Parallel lanes failed on port conflicts and Docker Hub 429s. D20: lanes now also hit public.ecr.aws 429s.
 - **Recommendation:** Pick free ports per run and pull fixtures from the ECR Public mirror.
 - **Fix with:** root-cause
 - **Effort:** S
@@ -341,15 +260,6 @@ Next: 165
 - **Problem:** docker create run from sh -c reports Ulimits [] while from zsh reports null, failing both engines the same way (D13).
 - **Recommendation:** Make the cases independent of the invoking shell environment.
 - **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-136 · P4 · save index.json lacks containerd distribution.source annotations
-
-- **Area:** engine · images
-- **Where:** docker save OCI index.json
-- **Problem:** Docker writes containerd.io/distribution.source.* annotations into the saved index.json; ctrs omits them (D16).
-- **Recommendation:** Record the pull source per image and write the annotations.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-138 · P4 · tests/e2e.sh registry env breaks when PATH contains a space
@@ -439,6 +349,33 @@ Next: 165
 - **Where:** archive handler; builder.rs, buildgrpc.rs
 - **Problem:** docker cp C:/ names members / and /.dockerenv where ctrs names ./; build tag errors do not use moby sanitizeRepoAndTags wording (D19).
 - **Recommendation:** Match both.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-165 · P4 · save writes a config.digest annotation Docker omits
+
+- **Area:** engine · images
+- **Where:** docker save index.json
+- **Problem:** For a pulled or committed manifest root ctrs writes a config.digest annotation; Docker writes none there (D20).
+- **Recommendation:** Drop it to match.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-167 · P4 · Container ancestor filter treats a registry port as a tag
+
+- **Area:** engine · filters
+- **Where:** container list ancestor filter
+- **Problem:** D20 fixed the images reference filter with a Go path.Match port; the container ancestor filter still uses the old matcher.
+- **Recommendation:** Use the same matcher.
+- **Fix with:** deduplicate
+- **Effort:** S
+
+### CTRS-169 · P4 · Import stores layers uncompressed where Docker stores gzip
+
+- **Area:** engine · images
+- **Where:** import
+- **Problem:** Docker stores imported layers gzip-compressed (zstd kept); ctrs stores uncompressed tar, so listed sizes differ (D20).
+- **Recommendation:** Store as Docker does.
 - **Fix with:** reference-parity
 - **Effort:** S
 

@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D19 lane head `eb69479` (wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/560 with Compose v5.5.0, buildx default 180/180, container 138/138, compat-semantics 763/764 on ctrs, the one failure `import-bzip2` (CTRS-57). The reference's last full compat-semantics run, at the D19 head, was 762/764 from the Mac; its two misses read host paths through the devbox share, and those sections pass 103/103 with the devbox's own CLI. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D20 lane head `e51ad03` (rebased as `32e7034`; wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/560 with Compose v5.5.0, buildx default 180/180, container 138/138, compat-semantics 780/781 on ctrs, the one miss a public.ecr.aws 429 on a setup pull whose section then passed 36/36. The reference's last full compat-semantics run, at the D19 head, was 762/764 from the Mac; its two misses read host paths through the devbox share, and those sections pass 103/103 with the devbox's own CLI. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -99,7 +99,7 @@ not establish native-client support.
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
 | LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*`, `log-json-file-keeps-everything`, `log-local-keeps-20m-by-5`, `log-max-size-negative` | rotation defaults match Docker (json-file unbounded unless `max-size`; `local` 20 MiB × 5); lines up to 16 KiB stay whole; option values are checked when the logger starts, in Docker's words; rotated files are gzipped when `compress=true`; `LogPath` shows only for json-file after its first start |
 | LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown`, `log-blocking-*`, `log-non-blocking-*` | in blocking mode a slow destination holds back only its own container, as on Docker; after a kill ctrs delivers every held line where Docker drops them; TLS transports refused |
-| `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last; with only amd64 present ctrs prints no platform-mismatch warning (CTRS-47) |
+| `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform`; compat-semantics `create-platform-mismatch-warns` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
 
 ## Containers: operations
@@ -133,21 +133,21 @@ not establish native-client support.
 
 | Operation | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth`; compat-semantics `image-size-attestation-here`; `pull-other-architecture`, `image-pull-*` | the selected platform's attestation manifest, config and statements are fetched |
+| pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth`; compat-semantics `image-size-attestation-here`; `pull-other-architecture`, `image-pull-*`; `pull-moved-target`, `pull-unchanged-is-up-to-date` | the selected platform's attestation manifest, config and statements are fetched; an unchanged pull says `Image is up to date` with no layer lines; a pull unpacks its layers before it completes |
 | pull `--all-tags` | verified | e2e `pull-all-tags*` | registry names that are not valid tags are skipped, as moby skips them |
 | push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms, as a pull's does, pushes the one present, with Docker's message; after that push RepoDigests name the pushed manifest, where Docker 29 names the index |
-| tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*`; compat-semantics `image-tag-*`, `image-rm-name-invalid` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image removes one name (CTRS-53) |
-| save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; `index.json` lacks Docker's `containerd.io/distribution.source.*` annotations (CTRS-136) |
+| tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*`; compat-semantics `image-tag-*`, `image-rm-name-invalid`; `rmi-id-*` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image is refused unless forced, then untags every name |
+| save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks; compat-semantics `save-pulled-source`, `save-tag-keeps-source`, `save-pushed-source` | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; `index.json` carries Docker's `containerd.io/distribution.source.*` annotations |
 | import (tar and gzip; file, stdin, URL; `--change`, `--platform`, `--message`) | verified | compat-semantics `import-*`; `import-empty-file` | |
-| import of bzip2, xz and zstd archives | refused | compat-semantics `import-bzip2` (fails) | Docker decodes them; CTRS-57 |
+| import of bzip2, xz and zstd archives | verified | compat-semantics `import-bzip2`, `import-xz`, `import-xz-cut`, `import-zstd` | decoded by the engine host's `bzip2`, `xz` and `zstd` programs from PATH (macOS ships only `bzip2`); a corrupt bzip2 or zstd stream is worded by that program, not Go's decoder |
 | history, inspect | verified | e2e `history*`, `image-inspect-*`; compat-semantics `image-name-*`, `image-path-*` | |
 | search | verified | e2e `search*` | |
-| image list `Size`, `Manifests`, `Containers` at API 1.47 | verified | compat-semantics `image-size-*` | an image no container used counts no unpacked size (layers unpack at first use, CTRS-99) |
+| image list `Size`, `Manifests`, `Containers` at API 1.47 | verified | compat-semantics `image-size-*`; `image-size-unpacked-at-pull` | an image no container used counts no unpacked size |
 | missing-image errors (`x:latest`, platform wording) | verified | compat-semantics `no-such-image-*` | |
-| list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*` | a `reference` with a registry port matches nothing (CTRS-52) |
+| list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*`; compat-semantics `images-reference-*` | `reference` matches as Go's `path.Match` does, registry ports included |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
 | dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are collected (e2e `rebuild-store-bounded`) |
-| prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images` | |
+| prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images`; `image-prune-reclaims-only-freed-blobs` | |
 | distribution inspect | refused | not routed | |
 
 ## Build
