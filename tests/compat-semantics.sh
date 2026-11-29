@@ -3200,6 +3200,11 @@ if want api; then
   $D rmi cs-api-rm:1 >/dev/null 2>&1
 fi
 
+if named_section socket-streams; then
+  section "socket streams"
+  eq socket-copy-out-keeps-exec-responsive "exec answered and copy completed" python3 "$here/lib/socket_archive.py"
+fi
+
 if named_section engine; then
   section "engine restart"
   # moby's restore restarts, at daemon start, each container that has run
