@@ -20,10 +20,13 @@ Deleted in CTRS-06/07: `ctrs-win`, `ctrs-share-proto`, `crates/ctrs/src/ui/`, `w
 `ctrs daemon`, `ctrs build-with [docker|ctrs]`, `ctrs diag …`, plus Docker's commands delegated to the external `docker` CLI against the daemon socket (`DOCKER_HOST=unix://…`, `DOCKER_CONTEXT` stripped). Nothing elsewhere creates a docker context.
 
 The accepted [native client campaign](roadmap.md#campaign-native-docker-compatible-client)
-adds `ctrs client` as an independent consumer of public Docker protocols,
-qualified against Docker's CLI and reference engine. It is not implemented
-yet. Existing routes keep delegating until their native replacements pass;
-the new path must not fall back to Docker. Upstream Compose/buildx remain
+adds `ctrs client` (`crates/ctrs/src/docker_client/`) as an independent
+consumer of public Docker protocols, qualified against Docker's CLI and
+reference engine. It serves `version`, `info`, `ps`, `images` and `inspect`
+(with their `container`, `image` and `system` forms) and hosts plugins;
+every other Docker command fails explicitly. [client-compatibility.md](client-compatibility.md)
+holds its results. Existing routes keep delegating until their native
+replacements pass; the new path must not fall back to Docker. Upstream Compose/buildx remain
 plugin binaries, with native plugin hosting and provisioning qualified on
 an installation without a Docker executable. The delegation audit below
 describes the current implementation, not a requirement to retain it.
@@ -88,6 +91,7 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Engine round-trip | `conformance/smoke.sh` |
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
+| Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |
 | Linux host proof | `tests/linux-host.sh` — needs Linux (N-1) |
 | Firewall | netns fixtures in `conformance/fixtures/` (CTRS-11/13) — needs the guest VM or Linux root |
 | Guest kernel options | `guest::kernel_option_tests`, xtask `page_size_*`; `tests/guest-memory.sh` (huge pages, hugetlbfs, NUMA) and `tests/sched-fifo-progress.sh` in a container — need an engine |
