@@ -1,0 +1,5 @@
+# Lane C9: values of Docker's Go types whose methods templates call.
+GET /containers/web/json 200 container-c9.json
+GET /networks/c9net 200 network-c9.json
+GET /info 200 info.json
+GET /version 200 version.json

@@ -19,6 +19,8 @@ mod context_store;
 pub mod endpoint;
 pub mod flags;
 pub mod format;
+mod gomethod;
+mod gotime;
 mod gotype;
 mod gotypes;
 mod image;

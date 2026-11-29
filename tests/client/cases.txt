@@ -145,3 +145,32 @@ create-network-csv	create --network 'name="n1,alias=a' alpine
 debug-info	-D info --format '{{.ClientInfo.Debug}}'
 log-level-bad	--log-level bogus ps
 log-level-upper	-l DEBUG ps -q
+# Lane C9: methods of Docker's Go types, the types errors name, and the
+# node an error is reported at.
+c9-time-methods	network inspect --format '{{.Created.Unix}} {{.Created.UnixMilli}} {{.Created.UnixNano}} {{.Created.Year}} {{.Created.Month}} {{.Created.Day}} {{.Created.Weekday}} {{.Created.YearDay}} {{.Created.Hour}}:{{.Created.Minute}}:{{.Created.Second}} {{.Created.Nanosecond}} {{.Created.IsZero}} [{{.Created.Location}}] {{.Created.UTC}} | {{.Created}}' c9net	routes=routes-c9.txt
+c9-time-format	network inspect --format '{{.Created.Format "Mon Jan _2 15:04:05.000 MST -07:00 Z0700 2006 pm"}} | {{.Created.UTC.Format "2006-01-02T15:04:05Z07:00"}} | {{.Created.GoString}} | {{.Created.MarshalJSON}}' c9net	routes=routes-c9.txt
+c9-time-arguments	network inspect --format '{{.Created.Add 3600000000000}} | {{.Created.AddDate 0 1 -1}} | {{.Created.Truncate 3600000000000}} | {{.Created.Round 60000000000}} | {{.Created.After .Created}} {{.Created.Equal .Created}} {{.Created.Compare .Created}} {{.Created.Sub .Created}} | {{.Created.In .Created.UTC.Location}}' c9net	routes=routes-c9.txt
+c9-address-methods	network inspect --format '{{range .IPAM.Config}}{{.Subnet}} {{.Subnet.Bits}} {{.Subnet.Addr}} {{.Subnet.Masked}} {{.Subnet.IsSingleIP}} {{.Subnet.Contains .Gateway}} {{.Gateway.Is4}} {{.Gateway.Is6}} {{.Gateway.IsPrivate}} {{.Gateway.IsGlobalUnicast}} {{.Gateway.Next}} {{.Gateway.Prev}} {{.Gateway.BitLen}} {{.Gateway.StringExpanded}} {{.Gateway.AsSlice}}; {{end}}' c9net	routes=routes-c9.txt
+c9-endpoint-methods	network inspect --format '{{range .Containers}}{{.Name}}: {{if .MacAddress}}mac{{else}}nomac{{end}} [{{.MacAddress.String}}] {{.IPv4Address.Addr}} {{.IPv4Address.Bits}} {{.IPv6Address.IsValid}} {{.IPv6Address}}; {{end}}' c9net	routes=routes-c9.txt
+c9-container-methods	inspect --type container --format '{{.HostConfig.NetworkMode.IsUserDefined}} {{.HostConfig.NetworkMode.NetworkName}} {{.HostConfig.NetworkMode.UserDefined}} {{.HostConfig.RestartPolicy.IsOnFailure}} {{.HostConfig.RestartPolicy.IsSame .HostConfig.RestartPolicy}} {{.HostConfig.IpcMode.IsPrivate}} {{.HostConfig.PidMode.IsHost}} {{.HostConfig.UTSMode.Valid}} {{.HostConfig.CgroupnsMode.IsEmpty}} {{.HostConfig.Isolation.IsDefault}} {{range .HostConfig.Ulimits}}{{.String}} {{.GetRlimit}}{{end}}' web	routes=routes-c9.txt
+c9-port-duration-methods	inspect --type container --format '{{range $p, $b := .NetworkSettings.Ports}}{{$p.Num}} {{$p.Proto}} {{$p.Port}} {{$p.Range}} {{range $b}}{{.HostIP.Is4}} {{.HostIP.IsUnspecified}} {{.HostIP.Unmap}}; {{end}}{{end}}| {{.Config.Healthcheck.Interval}} {{if .Config.Healthcheck.Interval}}t{{else}}f{{end}} {{.Config.Healthcheck.Timeout.Seconds}} {{.Config.Healthcheck.StartPeriod.Microseconds}} {{.Config.Healthcheck.Timeout.Round 60000000000}} {{range .NetworkSettings.Networks}}{{if .MacAddress}}t{{else}}f{{end}}{{end}}' web	routes=routes-c9.txt
+c9-method-argument-count	info --format '{{range .DefaultAddressPools}}{{.Base.Bits 1}}{{end}}'	routes=routes-c9.txt
+c9-method-argument-type	info --format '{{range .DefaultAddressPools}}{{.Base.Contains .Size}}{{end}}'	routes=routes-c9.txt
+c9-method-argument-constant	info --format '{{range .DefaultAddressPools}}{{.Base.Addr.Prefix "8"}}{{end}}'	routes=routes-c9.txt
+c9-method-error	info --format '{{range .DefaultAddressPools}}{{.Base.Addr.Prefix 40}}{{end}}'	routes=routes-c9.txt
+c9-method-results	info --format '{{range .DefaultAddressPools}}{{(.Base.Addr.Prefix 8).Bits}} {{.Base.Overlaps .Base}} {{.Base.MarshalText}} {{.Base.Addr.As16}}{{end}}'	routes=routes-c9.txt
+c9-method-of-a-result	info --format '{{range .DefaultAddressPools}}{{.Base.Addr.UnmarshalText nil}}{{end}}'	routes=routes-c9.txt
+c9-error-node-chained-function	info --format '{{json.Name}}'	routes=routes-c9.txt
+c9-error-node-parenthesized	info --format '{{(index .RegistryConfig.IndexConfigs "docker.io").Bogus}}'	routes=routes-c9.txt
+c9-error-node-function	info --format '{{json .Name .ID}}'	routes=routes-c9.txt
+c9-error-node-variable	info --format '{{$x := .Swarm}}{{$x.Bogus}}'	routes=routes-c9.txt
+c9-type-int	info --format '{{.NCPU.X}}'	routes=routes-c9.txt
+c9-type-int64	info --format '{{.MemTotal.X}}'	routes=routes-c9.txt
+c9-type-string-slice	info --format '{{.Warnings.X}}'	routes=routes-c9.txt
+c9-type-named-string	info --format '{{.Isolation.Bogus}}'	routes=routes-c9.txt
+c9-type-named-string-argument	info --format '{{lower .Isolation}}'	routes=routes-c9.txt
+c9-type-raw-interface	inspect --type container --format '{{.Created.Bogus}}' web	routes=routes-c9.txt
+c9-type-map-element	info --format '{{range .Runtimes}}{{.Bogus}}{{end}}'	routes=routes-c9.txt
+c9-nil-map	info --format '{{.Runtimes.runc.Path}}'	routes=routes-failing.txt
+c9-index-zero-value	info --format '[{{index .Runtimes "x"}}] [{{index .RegistryConfig.IndexConfigs "x"}}]'	routes=routes-c9.txt
+c9-index-at-length	info --format '{{index .Labels 0}}'	routes=routes-c9.txt

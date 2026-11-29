@@ -554,13 +554,14 @@ the E7 gap.
 | A whole struct of `inspect`, `container`, `image`, `network` and `volume inspect` and `info` | Go's struct form, `{running true …}` | the same since lane C8 (`gotype.rs` over the moby types `tests/client/gotypes` reads); a pointer inside a struct prints `0xc000010000` where Go prints its address. Whole formatter contexts (`ps`, `images`, … `--format '{{.}}'`) still print their fields, not Go's private ones |
 | `{{json X}}` of engine data | re-encoded through Docker's types: struct order, zero values for missing fields, unknown fields dropped | the same since lane C8 for the types above |
 | A field Docker's type has but the engine left out | the type's zero value | the same since lane C8 for the types above |
-| A method of Docker's types, such as `.Created.Unix` or `.HostIP.Is4` | called | `can't evaluate field` |
-| The truth of a zero `time.Duration` or empty `HardwareAddr` | false | true |
-| `index` of a missing key | the map element's zero value | `""` in maps of strings, `<nil>` in other maps |
+| A method of Docker's types, such as `.Created.Unix`, `.HostIP.Is4` or `.HostConfig.NetworkMode.IsHost` | called | called since lane C9 (`gomethod.rs`), over the method sets `tests/client/gotypes` reads by reflection, with Go's argument conversion, counts, result rules and errors, and pointer methods only on an addressable value. Refused with `ctrs client does not support calling TYPE.METHOD in a template`: the methods that hash (`digest.Algorithm`'s `FromString`, `Digester`, …), encode in a binary form (`Time.MarshalBinary`, `GobEncode`), change their receiver (`UnmarshalText`, `GobDecode`, `Set`), return an iterator (`PortRange.All`) or a verifier (`Digest.Verifier`) |
+| `index` of a missing key | the map element's zero value | the same since lane C9 for Docker's typed maps and decoded JSON; `""` in the maps of strings `ctrs client` builds itself, `<nil>` in its other maps |
 | `define`, `template`, `block`, `call` | supported | refused when parsed |
 | `printf` verbs | all of `fmt` | `%v %s %d %q %x %X %t %f %e %g %c %%` with flags, width and precision; others print `%!verb(…)` |
 | Integer kinds | `int`, `int64`, `uint` differ | one integer kind |
-| Error text | Go's messages | Go's for unknown fields, missing keys, nil pointers and argument counts; other messages may be worded differently |
+| Error text | Go's messages | Go's for unknown fields, missing keys, nil pointers, argument counts and types, and method results, at the node Go's execution last stood on (`{{json.State}}` at `<json>`); since lane C9 types are named as `reflect` names them (`int64`, `[]string`, `container.Isolation`, `interface {}` for a member of `inspect`'s raw pass), except the lists `version` and `info` build themselves (`.Server.Components`, `.ServerErrors`, `.ClientInfo.Plugins`), which read `[]interface {}`; other messages may be worded differently |
+| A member of decoded JSON that is `null`, as an action | `<no value>` | the same since lane C9 (C8 printed `<nil>`) |
+| `len`, `printf` verbs, `%T` and `eq` on Docker's typed values | Go's (`len` of a `HardwareAddr` is its bytes, `%d` of a `time.Month` its number, `%x` of a Stringer its text in hex) | `len` of a `HardwareAddr` counts its text, `%d`, `%x` and `%T` print `%!verb(…)`, `eq` refuses a `time.Month` |
 
 ## Intentional differences
 

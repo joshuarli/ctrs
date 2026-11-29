@@ -1,0 +1,1 @@
+template parsing error: template: :1:10: executing "" at <.Created.Bogus>: can't evaluate field Bogus in type interface {}

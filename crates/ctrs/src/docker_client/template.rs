@@ -1,6 +1,7 @@
 //! Go's `text/template` for `--format`, with the Docker CLI's functions
 //! (`templates/templates.go`). Supported: text and trim markers, comments,
-//! pipelines, fields and chains, variables (`:=`, `=`), parenthesized
+//! pipelines, fields and chains, the methods of Docker's Go types
+//! ([`super::gomethod`]), variables (`:=`, `=`), parenthesized
 //! pipelines, `if`/`else if`/`else`, `range` (lists, maps, integers, with
 //! `break`/`continue`), `with`/`else with`, the built-in functions except
 //! `call`, and Docker's `json`, `split`, `join`, `title`, `lower`, `upper`,
@@ -11,6 +12,11 @@
 use std::fmt::Write;
 use std::rc::Rc;
 
+use super::gotype::Go;
+use super::gotype::Kind;
+use super::gotype::Method;
+use super::gotypes::RESULT_METHODS;
+use super::gotypes::TYPES;
 use super::value::Missing;
 use super::value::Value;
 
@@ -63,11 +69,14 @@ enum Tok {
     Text(String),
     Left,
     Right,
-    Field(Vec<String>),
+    /// The names and where the first one starts; the token's position is
+    /// Go's `FieldNode` position, the second name's when there are two.
+    Field(Vec<String>, usize),
     Dot,
     Var(String),
     Ident(String),
-    Str(String),
+    /// The value and the quoted source, as Go's `StringNode` keeps it.
+    Str(String, String),
     Number(String),
     Char(char),
     Bool(bool),
@@ -185,12 +194,12 @@ fn lex(text: &str) -> Result<Vec<Item>, (usize, String)> {
                             ch => out.push(ch),
                         }
                     }
-                    items.push(Item { tok: Tok::Str(out), pos: start });
+                    items.push(Item { tok: Tok::Str(out, text[start..i].to_owned()), pos: start });
                 }
                 '`' => {
                     i += 1;
                     let Some(end) = text[i..].find('`') else { return Err((start, "unterminated raw quoted string".to_owned())) };
-                    items.push(Item { tok: Tok::Str(text[i..i + end].replace('\r', "")), pos: start });
+                    items.push(Item { tok: Tok::Str(text[i..i + end].replace('\r', ""), text[start..i + end + 1].to_owned()), pos: start });
                     i += end + 1;
                 }
                 '\'' => {
@@ -243,7 +252,7 @@ fn lex(text: &str) -> Result<Vec<Item>, (usize, String)> {
                         i += 1;
                         items.push(Item { tok: Tok::Dot, pos: start });
                     } else {
-                        items.push(Item { tok: Tok::Field(names), pos: second });
+                        items.push(Item { tok: Tok::Field(names, start), pos: second });
                     }
                 }
                 '+' | '-' | '0'..='9' => {
@@ -358,6 +367,10 @@ struct Cmd {
 #[derive(Clone, Debug)]
 struct Arg {
     pos: usize,
+    /// Where the fields chained after a variable, function or
+    /// parenthesized pipeline start: Go's `ChainNode` and `VariableNode`
+    /// position. `pos` when there are none.
+    chain: usize,
     kind: ArgKind,
 }
 
@@ -367,7 +380,8 @@ enum ArgKind {
     Dot,
     Var(String, Vec<String>),
     Ident(String, Vec<String>),
-    Str(String),
+    /// The value and its quoted source.
+    Str(String, String),
     Number(String),
     Char(char),
     Bool(bool),
@@ -382,7 +396,7 @@ impl Arg {
             ArgKind::Dot => ".".to_owned(),
             ArgKind::Var(v, names) => format!("{v}{}", names.iter().map(|n| format!(".{n}")).collect::<String>()),
             ArgKind::Ident(name, names) => format!("{name}{}", names.iter().map(|n| format!(".{n}")).collect::<String>()),
-            ArgKind::Str(s) => format!("{s:?}"),
+            ArgKind::Str(_, quoted) => quoted.clone(),
             ArgKind::Number(n) => n.clone(),
             ArgKind::Char(c) => format!("{c:?}"),
             ArgKind::Bool(b) => b.to_string(),
@@ -682,13 +696,16 @@ impl ParseState<'_> {
 
     fn operand(&mut self) -> Result<Arg, String> {
         let item = self.next();
+        let mut chain_start = item.pos;
+        let mut chained = |state: &mut Self| {
+            let (fields, start) = state.chain();
+            chain_start = start;
+            fields
+        };
         let kind = match item.tok {
-            Tok::Field(names) => ArgKind::Field(names),
+            Tok::Field(names, _) => ArgKind::Field(names),
             Tok::Dot => ArgKind::Dot,
-            Tok::Var(v) => {
-                let fields = self.chain();
-                ArgKind::Var(v, fields)
-            }
+            Tok::Var(v) => ArgKind::Var(v, chained(self)),
             Tok::Ident(name) => {
                 if !FUNCTIONS.contains(&name.as_str()) {
                     return Err(self.error(item.pos, &format!("function {name:?} not defined")));
@@ -696,10 +713,9 @@ impl ParseState<'_> {
                 if name == "call" {
                     return Err(format!("template: {}:{}: ctrs client does not support the call function", self.name, self.line(item.pos)));
                 }
-                let fields = self.chain();
-                ArgKind::Ident(name, fields)
+                ArgKind::Ident(name, chained(self))
             }
-            Tok::Str(s) => ArgKind::Str(s),
+            Tok::Str(s, quoted) => ArgKind::Str(s, quoted),
             Tok::Number(n) => {
                 if parse_number(&n).is_none() {
                     return Err(self.error(item.pos, &format!("bad number syntax: {n:?}")));
@@ -711,21 +727,29 @@ impl ParseState<'_> {
             Tok::Nil => ArgKind::Nil,
             Tok::LParen => {
                 let pipe = self.pipeline("parenthesized pipeline")?;
-                let fields = self.chain();
-                ArgKind::Pipe(pipe, fields)
+                ArgKind::Pipe(pipe, chained(self))
             }
             other => return Err(self.error(item.pos, &format!("unexpected {} in operand", describe(&other)))),
         };
-        Ok(Arg { pos: item.pos, kind })
+        let chain = match &kind {
+            ArgKind::Var(_, names) | ArgKind::Ident(_, names) | ArgKind::Pipe(_, names) if !names.is_empty() => chain_start,
+            _ => item.pos,
+        };
+        Ok(Arg { pos: item.pos, chain, kind })
     }
 
-    fn chain(&mut self) -> Vec<String> {
+    /// The fields chained after a term, and where they start.
+    fn chain(&mut self) -> (Vec<String>, usize) {
         let mut fields = Vec::new();
-        while let Tok::Field(names) = self.peek().tok.clone() {
+        let mut start = self.peek().pos;
+        while let Tok::Field(names, at) = self.peek().tok.clone() {
+            if fields.is_empty() {
+                start = at;
+            }
             self.next();
             fields.extend(names);
         }
-        fields
+        (fields, start)
     }
 }
 
@@ -734,11 +758,11 @@ fn describe(tok: &Tok) -> String {
         Tok::Text(t) => format!("{t:?}"),
         Tok::Left => "\"{{\"".to_owned(),
         Tok::Right => "\"}}\"".to_owned(),
-        Tok::Field(names) => format!("<{}>", names.iter().map(|n| format!(".{n}")).collect::<String>()),
+        Tok::Field(names, _) => format!("<{}>", names.iter().map(|n| format!(".{n}")).collect::<String>()),
         Tok::Dot => "<.>".to_owned(),
         Tok::Var(v) => format!("<{v}>"),
         Tok::Ident(i) => format!("<{i}>"),
-        Tok::Str(s) => format!("{s:?}"),
+        Tok::Str(_, quoted) => quoted.clone(),
         Tok::Number(n) => format!("{n:?}"),
         Tok::Char(c) => format!("{c:?}"),
         Tok::Bool(b) => format!("<{b}>"),
@@ -807,8 +831,9 @@ impl Template {
     }
 
     fn run(&self, data: &Value, options: Options, watch: Option<(&str, &str)>) -> (Result<String, ExecError>, bool) {
-        let mut exec = Exec { tmpl: self, options, out: String::new(), vars: vec![("$".to_owned(), data.clone())], watch, seen: false };
-        let result = match exec.walk(data, &self.root) {
+        let root = Held::own(data.clone());
+        let mut exec = Exec { tmpl: self, options, out: String::new(), vars: vec![("$".to_owned(), root.clone())], watch, seen: false, node: (0, String::new()) };
+        let result = match exec.walk(&root, &self.root) {
             Ok(_) => Ok(exec.out),
             Err(Flow::Error(message)) => Err(ExecError { partial: exec.out, message }),
             Err(Flow::Break | Flow::Continue) => Ok(exec.out),
@@ -823,60 +848,228 @@ enum Flow {
     Error(String),
 }
 
+/// The Go type a `reflect.Value` has, which `text/template` names in its
+/// errors, finds methods by and checks arguments against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Static {
+    /// The value's own type.
+    Own,
+    /// A type of [`TYPES`].
+    Go(u16),
+    /// A type known by its name only: what a method returns.
+    Named(&'static str),
+    /// `interface {}` holding the value: a member of decoded JSON.
+    Interface,
+}
+
+/// A value as a template execution holds it.
+#[derive(Clone)]
+struct Held {
+    value: Value,
+    ty: Static,
+    /// `reflect`'s `CanAddr`: only then does the value have its pointer
+    /// type's methods.
+    addressable: bool,
+}
+
+impl Held {
+    fn own(value: Value) -> Held {
+        Held { value, ty: Static::Own, addressable: false }
+    }
+
+    fn typed(value: Value, ty: Static, addressable: bool) -> Held {
+        Held { value, ty, addressable }
+    }
+
+    /// The type name errors print.
+    fn type_name(&self) -> String {
+        match self.ty {
+            Static::Own => self.value.type_name(),
+            Static::Go(id) => TYPES[id as usize].name.to_owned(),
+            Static::Named(name) => name.to_owned(),
+            Static::Interface => "interface {}".to_owned(),
+        }
+    }
+
+    /// The type is `interface {}`.
+    fn is_interface(&self) -> bool {
+        match self.ty {
+            Static::Interface => true,
+            Static::Go(id) => matches!(TYPES[id as usize].kind, Kind::Any),
+            Static::Own | Static::Named(_) => false,
+        }
+    }
+
+    /// What `evalPipeline` makes of a result: the value inside an
+    /// `interface {}`, which for a nil one is no value at all.
+    fn unwrapped(self) -> Held {
+        if !self.is_interface() {
+            return self;
+        }
+        let value = if matches!(self.value, Value::Nil) { Value::Unset } else { self.value };
+        Held::own(value)
+    }
+
+    /// The [`TYPES`] type of the value pointers lead to.
+    fn concrete(&self) -> Option<u16> {
+        let mut id = match self.ty {
+            Static::Go(id) => id,
+            Static::Own | Static::Interface | Static::Named(_) => match &self.value {
+                Value::Object(o) => type_id(o.type_name.trim_start_matches('*'))?,
+                Value::Go(g) => match &**g {
+                    Go::Ptr(id, _) | Go::Keyed(id, _) => *id,
+                    Go::Text(t) => type_id(t.type_name)?,
+                },
+                _ => return None,
+            },
+        };
+        while let Kind::Ptr(elem) = TYPES[id as usize].kind {
+            id = elem;
+        }
+        Some(id)
+    }
+
+    /// The methods `text/template` finds, with the type they are called as.
+    fn methods(&self) -> Option<(&'static str, &'static [Method])> {
+        if let Some(id) = self.concrete()
+            && !TYPES[id as usize].methods.is_empty()
+        {
+            return Some((TYPES[id as usize].name, TYPES[id as usize].methods));
+        }
+        let name = match (self.ty, &self.value) {
+            (Static::Named(name), _) => name,
+            (_, Value::Go(g)) => match &**g {
+                Go::Text(t) => t.type_name,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        RESULT_METHODS.iter().find(|(n, _)| *n == name).map(|(n, m)| (*n, *m))
+    }
+
+    /// The static type of an element or member of this list or map.
+    fn element(&self, item: &Value) -> Static {
+        if let Some(id) = self.concrete() {
+            match TYPES[id as usize].kind {
+                Kind::Slice(elem) | Kind::Array(elem, _) | Kind::Map(_, elem) => return Static::Go(elem),
+                _ => {}
+            }
+        }
+        match item {
+            Value::Object(_) | Value::Go(_) => Static::Own,
+            _ => Static::Interface,
+        }
+    }
+}
+
+fn type_id(name: &str) -> Option<u16> {
+    TYPES.iter().position(|t| t.name == name).map(|i| i as u16)
+}
+
+/// The static type of a method's result, from its Go type's name.
+fn result_static(name: &'static str) -> Static {
+    match type_id(name) {
+        Some(id) => Static::Go(id),
+        None => Static::Named(name),
+    }
+}
+
+/// The type of a function parameter, as `evalArg` converts to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Param {
+    Any,
+    Str,
+    Int,
+}
+
+/// A function's parameters and, for a variadic one, the type of the rest.
+fn signature(name: &str, funcs: Funcs) -> (&'static [Param], Option<Param>) {
+    use Param::{Any, Int, Str};
+    match (name, funcs) {
+        ("json" | "title" | "lower" | "upper", Funcs::Header) => (&[Str], None),
+        ("split" | "join", Funcs::Header) => (&[Str, Str], None),
+        ("truncate", _) => (&[Str, Int], None),
+        ("json" | "not" | "len", _) => (&[Any], None),
+        ("split", _) => (&[Str, Str], None),
+        ("join", _) => (&[Any, Str], None),
+        ("title" | "lower" | "upper", _) => (&[Str], None),
+        ("pad", _) => (&[Str, Int, Int], None),
+        ("index" | "slice" | "eq" | "and" | "or", _) => (&[Any], Some(Any)),
+        ("printf", _) => (&[Str], Some(Any)),
+        ("ne" | "lt" | "le" | "gt" | "ge", _) => (&[Any, Any], None),
+        _ => (&[], Some(Any)),
+    }
+}
+
+/// What `evalCall` checks before it evaluates any argument: their count
+/// and the number of results.
+fn arity(name: &str, fixed: usize, variadic: bool, given: usize, given_args: usize) -> Result<(), String> {
+    if variadic {
+        if given < fixed {
+            return Err(format!("wrong number of args for {name}: want at least {fixed} got {given_args}"));
+        }
+    } else if given != fixed {
+        return Err(format!("wrong number of args for {name}: want {fixed} got {given}"));
+    }
+    Ok(())
+}
+
+/// `goodFunc` for a method's results.
+fn good_results(name: &str, results: &[&str]) -> Result<(), String> {
+    match results {
+        [_] | [_, "error"] => Ok(()),
+        [_, second] => Err(format!("invalid function signature for {name}: second return value should be error; is {second}")),
+        _ => Err(format!("function {name} has {} return values; should be 1 or 2", results.len())),
+    }
+}
+
 struct Exec<'t> {
     tmpl: &'t Template,
     options: Options,
     out: String,
-    vars: Vec<(String, Value)>,
+    vars: Vec<(String, Held)>,
     /// The object type and field [`Template::reads_field`] watches for.
     watch: Option<(&'t str, &'t str)>,
     seen: bool,
+    /// The node an error names: where `text/template`'s `state.at` last
+    /// moved, and its text.
+    node: (usize, String),
 }
 
 impl Exec<'_> {
-    fn fail(&self, pos: usize, node: &str, message: &str) -> Flow {
-        let text = &self.tmpl.text[..pos.min(self.tmpl.text.len())];
+    fn at(&mut self, pos: usize, text: String) {
+        self.node = (pos, text);
+    }
+
+    fn fail(&self, message: &str) -> Flow {
+        let (pos, node) = &self.node;
+        let text = &self.tmpl.text[..(*pos).min(self.tmpl.text.len())];
         let line = 1 + text.matches('\n').count();
         let col = match text.rfind('\n') {
             Some(nl) => pos - nl - 1,
-            None => pos,
+            None => *pos,
         };
         Flow::Error(format!("template: {name}:{line}:{col}: executing \"{name}\" at <{node}>: {message}", name = self.tmpl.name))
     }
 
-    fn walk(&mut self, dot: &Value, nodes: &[Node]) -> Result<(), Flow> {
+    fn walk(&mut self, dot: &Held, nodes: &[Node]) -> Result<(), Flow> {
         for node in nodes {
             match node {
                 Node::Text(t) => self.out.push_str(t),
                 Node::Action(pipe) => {
                     let v = self.pipeline(dot, pipe)?;
                     if pipe.decl.is_empty() {
-                        self.out.push_str(&v.template_print());
+                        self.out.push_str(&v.value.template_print());
                     }
                 }
-                Node::If { branches, otherwise } => {
+                Node::If { branches, otherwise } | Node::With { branches, otherwise } => {
+                    let with = matches!(node, Node::With { .. });
                     let mark = self.vars.len();
                     let mut done = false;
                     for (pipe, body) in branches {
                         let v = self.pipeline(dot, pipe)?;
-                        if v.truthy() {
-                            self.walk(dot, body)?;
-                            done = true;
-                            break;
-                        }
-                    }
-                    if !done {
-                        self.walk(dot, otherwise)?;
-                    }
-                    self.vars.truncate(mark);
-                }
-                Node::With { branches, otherwise } => {
-                    let mark = self.vars.len();
-                    let mut done = false;
-                    for (pipe, body) in branches {
-                        let v = self.pipeline(dot, pipe)?;
-                        if v.truthy() {
-                            self.walk(&v, body)?;
+                        if v.value.truthy() {
+                            self.walk(if with { &v } else { dot }, body)?;
                             done = true;
                             break;
                         }
@@ -894,22 +1087,36 @@ impl Exec<'_> {
         Ok(())
     }
 
-    fn range(&mut self, dot: &Value, pipe: &Pipe, body: &[Node], otherwise: &[Node]) -> Result<(), Flow> {
+    fn range(&mut self, dot: &Held, pipe: &Pipe, body: &[Node], otherwise: &[Node]) -> Result<(), Flow> {
         let mark = self.vars.len();
         let mut plain = pipe.clone();
         let decl = std::mem::take(&mut plain.decl);
-        let v = self.pipeline(dot, &plain)?;
-        let items: Vec<(Value, Value)> = match &v {
-            Value::List(list) => list.iter().enumerate().map(|(i, e)| (Value::Int(i as i64), e.clone())).collect(),
+        let mut v = self.pipeline(dot, &plain)?;
+        if let Value::Go(g) = &v.value
+            && let Go::Ptr(_, Some(target)) = &**g
+        {
+            v = Held::typed(target.clone(), v.concrete().map_or(Static::Own, Static::Go), true);
+        }
+        let array = v.concrete().is_some_and(|id| matches!(TYPES[id as usize].kind, Kind::Array(..)));
+        let element = |item: &Value, addressable: bool| Held::typed(item.clone(), v.element(item), addressable);
+        let items: Vec<(Held, Held)> = match &v.value {
+            Value::List(list) => list.iter().enumerate().map(|(i, e)| (Held::own(Value::Int(i as i64)), element(e, !array || v.addressable))).collect(),
             Value::Map(entries) => {
                 let mut sorted: Vec<&(String, Value)> = entries.iter().collect();
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                sorted.into_iter().map(|(k, e)| (Value::str(k.clone()), e.clone())).collect()
+                sorted.into_iter().map(|(k, e)| (Held::own(Value::str(k.clone())), element(e, false))).collect()
             }
-            Value::Int(n) => (0..*n.max(&0)).map(|i| (Value::Int(i), Value::Int(i))).collect(),
-            Value::Go(g) if let super::gotype::Go::Keyed(_, entries) = &**g => entries.iter().map(|(k, e)| (Value::str(k.clone()), e.clone())).collect(),
+            Value::Int(n) => (0..*n.max(&0)).map(|i| (Held::own(Value::Int(i)), Held::own(Value::Int(i)))).collect(),
+            Value::Go(g) if let Go::Keyed(id, entries) = &**g => {
+                let key_type = match TYPES[*id as usize].kind {
+                    Kind::Map(key, _) => key,
+                    _ => unreachable!("a keyed map has a map type"),
+                };
+                let key = |k: &String| Held::typed(super::gotype::typed(Some(&Value::str(k.clone())), key_type), Static::Go(key_type), false);
+                entries.iter().map(|(k, e)| (key(k), element(e, false))).collect()
+            }
             Value::Nil | Value::Unset | Value::NilSlice | Value::NilMap => Vec::new(),
-            other => return Err(self.fail(pipe.pos, &plain.text(), &format!("range can't iterate over {}", other.sprint()))),
+            other => return Err(self.fail(&format!("range can't iterate over {}", other.sprint()))),
         };
         if items.is_empty() {
             self.walk(dot, otherwise)?;
@@ -938,16 +1145,18 @@ impl Exec<'_> {
         Ok(())
     }
 
-    fn pipeline(&mut self, dot: &Value, pipe: &Pipe) -> Result<Value, Flow> {
-        let mut value: Option<Value> = None;
+    fn pipeline(&mut self, dot: &Held, pipe: &Pipe) -> Result<Held, Flow> {
+        self.at(pipe.pos, pipe.text());
+        let mut value: Option<Held> = None;
         for cmd in &pipe.cmds {
-            value = Some(self.command(dot, cmd, value)?);
+            value = Some(self.command(dot, cmd, value)?.unwrapped());
         }
-        let value = value.unwrap_or(Value::Unset);
+        let value = value.unwrap_or(Held::own(Value::Unset));
         if pipe.assign {
             for name in &pipe.decl {
                 let Some(slot) = self.vars.iter_mut().rev().find(|(n, _)| n == name) else {
-                    return Err(self.fail(pipe.pos, &pipe.text(), &format!("undefined variable: {name}")));
+                    self.at(pipe.pos, pipe.text());
+                    return Err(self.fail(&format!("undefined variable: {name}")));
                 };
                 slot.1 = value.clone();
             }
@@ -959,160 +1168,324 @@ impl Exec<'_> {
         Ok(value)
     }
 
-    fn command(&mut self, dot: &Value, cmd: &Cmd, last: Option<Value>) -> Result<Value, Flow> {
+    fn not_a_function(&self, first: &Arg, rest: &[Arg], last: &Option<Held>) -> Result<(), Flow> {
+        if !rest.is_empty() || last.is_some() {
+            return Err(self.fail(&format!("can't give argument to non-function {}", first.text())));
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, dot: &Held, cmd: &Cmd, last: Option<Held>) -> Result<Held, Flow> {
         let first = &cmd.args[0];
         let rest = &cmd.args[1..];
         match &first.kind {
-            ArgKind::Field(names) => self.field_chain(dot, dot.clone(), names, first, rest, last),
+            ArgKind::Field(names) => {
+                self.at(first.pos, first.text());
+                self.field_chain(dot, dot.clone(), names, first, rest, last)
+            }
             ArgKind::Var(name, names) => {
-                let v = self.variable(name, first)?;
+                self.at(first.chain, first.text());
+                let v = self.variable(name)?;
                 if names.is_empty() {
-                    if !rest.is_empty() || last.is_some() {
-                        return Err(self.fail(first.pos, &first.text(), &format!("can't give argument to non-function {}", first.text())));
-                    }
+                    self.not_a_function(first, rest, &last)?;
                     return Ok(v);
                 }
                 self.field_chain(dot, v, names, first, rest, last)
             }
-            ArgKind::Pipe(pipe, names) => {
-                let v = self.pipeline(dot, pipe)?;
-                if names.is_empty() {
-                    if !rest.is_empty() || last.is_some() {
-                        return Err(self.fail(first.pos, &first.text(), &format!("can't give argument to non-function {}", first.text())));
-                    }
-                    return Ok(v);
-                }
-                self.field_chain(dot, v, names, first, rest, last)
+            ArgKind::Pipe(pipe, names) if names.is_empty() => {
+                self.not_a_function(first, rest, &last)?;
+                self.pipeline(dot, pipe)
             }
             ArgKind::Ident(name, names) if names.is_empty() => {
-                let at = Arg { pos: first.pos, kind: ArgKind::Ident(cmd.text(), Vec::new()) };
-                self.function(dot, name, &at, rest, last)
+                self.at(first.pos, name.clone());
+                self.function(dot, name, (first.pos, cmd.text()), rest, last)
             }
-            ArgKind::Ident(name, names) => {
-                let v = self.function(dot, name, first, &[], None)?;
-                self.field_chain(dot, v, names, first, rest, last)
+            ArgKind::Pipe(..) | ArgKind::Ident(..) => {
+                let receiver = self.chain_receiver(dot, first)?;
+                let names = match &first.kind {
+                    ArgKind::Pipe(_, names) | ArgKind::Ident(_, names) => names,
+                    _ => unreachable!("matched above"),
+                };
+                self.field_chain(dot, receiver, names, first, rest, last)
             }
-            ArgKind::Nil => Err(self.fail(first.pos, "nil", "nil is not a command")),
+            ArgKind::Nil => {
+                self.at(first.pos, first.text());
+                Err(self.fail("nil is not a command"))
+            }
+            ArgKind::Dot => {
+                self.at(first.pos, first.text());
+                self.not_a_function(first, rest, &last)?;
+                Ok(dot.clone())
+            }
             _ => {
-                if !rest.is_empty() || last.is_some() {
-                    return Err(self.fail(first.pos, &first.text(), &format!("can't give argument to non-function {}", first.text())));
-                }
-                self.arg(dot, first)
+                self.at(first.pos, first.text());
+                self.not_a_function(first, rest, &last)?;
+                Ok(Held::own(literal(first)))
             }
         }
     }
 
-    fn variable(&self, name: &str, at: &Arg) -> Result<Value, Flow> {
+    /// `evalChainNode` up to its fields: the pipeline or function the
+    /// fields are taken from.
+    fn chain_receiver(&mut self, dot: &Held, chain: &Arg) -> Result<Held, Flow> {
+        self.at(chain.chain, chain.text());
+        match &chain.kind {
+            ArgKind::Pipe(pipe, _) => self.pipeline(dot, pipe),
+            ArgKind::Ident(name, _) => {
+                self.at(chain.pos, name.clone());
+                self.function(dot, name, (chain.pos, name.clone()), &[], None)
+            }
+            _ => unreachable!("only a pipeline or a function has fields chained"),
+        }
+    }
+
+    fn variable(&self, name: &str) -> Result<Held, Flow> {
         match self.vars.iter().rev().find(|(n, _)| n == name) {
             Some((_, v)) => Ok(v.clone()),
-            None => Err(self.fail(at.pos, &at.text(), &format!("undefined variable: {name}"))),
+            None => Err(self.fail(&format!("undefined variable: {name}"))),
         }
     }
 
-    fn field_chain(&mut self, dot: &Value, mut receiver: Value, names: &[String], at: &Arg, args: &[Arg], last: Option<Value>) -> Result<Value, Flow> {
+    fn field_chain(&mut self, dot: &Held, mut receiver: Held, names: &[String], node: &Arg, args: &[Arg], last: Option<Held>) -> Result<Held, Flow> {
         let n = names.len();
         for (i, name) in names.iter().enumerate() {
             let final_field = i + 1 == n;
             let (call_args, call_last) = if final_field { (args, last.clone()) } else { (&[][..], None) };
-            receiver = self.field(dot, &receiver, name, at, call_args, call_last)?;
+            receiver = self.field(dot, &receiver, name, node, call_args, call_last)?;
         }
         Ok(receiver)
     }
 
-    fn field(&mut self, dot: &Value, receiver: &Value, name: &str, at: &Arg, args: &[Arg], last: Option<Value>) -> Result<Value, Flow> {
+    /// `evalField`.
+    fn field(&mut self, dot: &Held, receiver: &Held, name: &str, node: &Arg, args: &[Arg], last: Option<Held>) -> Result<Held, Flow> {
+        if matches!(receiver.value, Value::Unset) {
+            if self.options.missing_key_error {
+                return Err(self.fail(&format!("nil data; no entry for key {name:?}")));
+            }
+            return Ok(Held::own(Value::Unset));
+        }
+        let typ = receiver.type_name();
+        if receiver.is_interface() && matches!(receiver.value, Value::Nil) {
+            return Err(self.fail(&format!("nil pointer evaluating {typ}.{name}")));
+        }
+        let (target, nil_pointer) = match &receiver.value {
+            Value::Go(g) => match &**g {
+                Go::Ptr(_, None) => (None, true),
+                Go::Ptr(_, Some(t)) => (Some(t.clone()), false),
+                _ => (Some(receiver.value.clone()), false),
+            },
+            other => (Some(other.clone()), false),
+        };
+        if let Some(Value::Object(o)) = &target {
+            if self.watch.is_some_and(|(t, f)| t == o.type_name && f == name) {
+                self.seen = true;
+            }
+            if let Some((_, method)) = o.methods.iter().find(|(n, _)| n == name) {
+                let method = Rc::clone(method);
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(self.arg(dot, a)?.value);
+                }
+                values.extend(last.map(|l| l.value));
+                return method(&values).map(Held::own).map_err(|e| {
+                    self.at(node.chain, node.text());
+                    self.fail(&format!("error calling {name}: {e}"))
+                });
+            }
+        }
+        let addressable = receiver.addressable || typ.starts_with('*') || matches!(&receiver.value, Value::Go(g) if matches!(**g, Go::Ptr(..)));
+        if let Some((type_name, methods)) = receiver.methods()
+            && let Some(method) = methods.iter().find(|m| m.name == name && (addressable || !m.pointer))
+        {
+            return self.method(dot, (type_name, method), target.as_ref(), node, args, last);
+        }
         let has_args = !args.is_empty() || last.is_some();
-        match receiver {
-            Value::Object(o) => {
-                if self.watch.is_some_and(|(t, f)| t == o.type_name && f == name) {
-                    self.seen = true;
-                }
-                if let Some((_, method)) = o.methods.iter().find(|(n, _)| n == name) {
-                    let method = Rc::clone(method);
-                    let mut values = Vec::new();
-                    for a in args {
-                        values.push(self.arg(dot, a)?);
-                    }
-                    values.extend(last);
-                    return method(&values).map_err(|e| self.fail(at.pos, &at.text(), &format!("error calling {name}: {e}")));
-                }
+        let concrete = receiver.concrete();
+        match &target {
+            Some(Value::Object(o)) => {
                 if let Some(v) = o.field(name) {
                     if has_args {
-                        return Err(self.fail(at.pos, &at.text(), &format!("{name} has arguments but cannot be invoked as function")));
+                        return Err(self.fail(&format!("{name} has arguments but cannot be invoked as function")));
                     }
-                    return Ok(v.clone());
+                    let ty = concrete.and_then(|id| field_type(id, name)).or_else(|| promoted_type(o, name)).map_or(Static::Own, Static::Go);
+                    return Ok(Held::typed(v.clone(), ty, addressable));
                 }
-                match o.missing {
-                    Missing::NoValue if !self.options.missing_key_error => Ok(Value::Unset),
-                    Missing::NoValue => Err(self.fail(at.pos, &at.text(), &format!("map has no entry for key {name:?}"))),
-                    Missing::Error => Err(self.fail(at.pos, &at.text(), &format!("can't evaluate field {name} in type {}", o.type_name))),
+                if o.missing == Missing::NoValue {
+                    if self.options.missing_key_error {
+                        return Err(self.fail(&format!("map has no entry for key {name:?}")));
+                    }
+                    return Ok(Held::own(Value::Unset));
                 }
             }
-            Value::Map(entries) => {
+            Some(map @ (Value::Map(_) | Value::NilMap)) => {
                 if has_args {
-                    return Err(self.fail(at.pos, &at.text(), &format!("{name} is not a method but has arguments")));
+                    return Err(self.fail(&format!("{name} is not a method but has arguments")));
                 }
-                match entries.iter().find(|(k, _)| k == name) {
-                    Some((_, v)) => Ok(v.clone()),
-                    None if self.options.missing_key_error => Err(self.fail(at.pos, &at.text(), &format!("map has no entry for key {name:?}"))),
-                    None => Ok(Value::Unset),
-                }
+                let found = match map {
+                    Value::Map(entries) => entries.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+                    _ => None,
+                };
+                return match found {
+                    Some(v) => Ok(Held::typed(v.clone(), receiver.element(v), false)),
+                    None if self.options.missing_key_error => Err(self.fail(&format!("map has no entry for key {name:?}"))),
+                    None => Ok(Held::own(Value::Unset)),
+                };
             }
-            Value::Unset => {
-                if self.options.missing_key_error {
-                    return Err(self.fail(at.pos, &at.text(), &format!("nil data; no entry for key {name:?}")));
-                }
-                Ok(Value::Unset)
+            _ => {}
+        }
+        if nil_pointer && concrete.is_none_or(|id| !matches!(TYPES[id as usize].kind, Kind::Struct(_)) || field_type(id, name).is_some()) {
+            return Err(self.fail(&format!("nil pointer evaluating {typ}.{name}")));
+        }
+        Err(self.fail(&format!("can't evaluate field {name} in type {typ}")))
+    }
+
+    /// `evalCall` for a method of one of Docker's Go types.
+    fn method(&mut self, dot: &Held, (type_name, method): (&'static str, &Method), receiver: Option<&Value>, node: &Arg, args: &[Arg], last: Option<Held>) -> Result<Held, Flow> {
+        let given = args.len() + usize::from(last.is_some());
+        arity(method.name, method.params.len(), false, given, args.len()).map_err(|e| self.fail(&e))?;
+        good_results(method.name, method.results).map_err(|e| self.fail(&e))?;
+        let mut values = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let param = method.params[i];
+            values.push(self.method_arg(dot, a, param)?);
+        }
+        if let Some(l) = last {
+            let param = method.params.last().copied().unwrap_or("interface {}");
+            values.push(self.typed_value(l, param)?);
+        }
+        let result = match receiver {
+            Some(r) => super::gomethod::call(type_name, method.name, r, &values),
+            None if method.pointer && method.name == "Copy" => Ok(Value::Go(Rc::new(Go::Ptr(type_id(&format!("*{type_name}")).unwrap_or(0), None)))),
+            None => Err(super::gomethod::Refused::Failed("runtime error: invalid memory address or nil pointer dereference".to_owned())),
+        };
+        match result {
+            Ok(value) => Ok(Held::typed(value, result_static(method.results[0]), false)),
+            Err(refused) => {
+                self.at(node.chain, node.text());
+                Err(self.fail(&match refused {
+                    super::gomethod::Refused::Failed(e) => format!("error calling {}: {e}", method.name),
+                    super::gomethod::Refused::Unsupported => format!("ctrs client does not support calling {type_name}.{} in a template", method.name),
+                }))
             }
-            Value::Nil => Err(self.fail(at.pos, &at.text(), &format!("nil pointer evaluating interface {{}}.{name}"))),
-            Value::Go(g) => match g.target() {
-                Some(target) => {
-                    let target = target.clone();
-                    self.field(dot, &target, name, at, args, last).map_err(|e| match e {
-                        Flow::Error(message) => Flow::Error(message.replace(&format!("in type {}", target.type_name()), &format!("in type {}", g.type_name()))),
-                        other => other,
-                    })
-                }
-                None if g.points_to_field(name) => Err(self.fail(at.pos, &at.text(), &format!("nil pointer evaluating {}.{name}", g.type_name()))),
-                None => Err(self.fail(at.pos, &at.text(), &format!("can't evaluate field {name} in type {}", g.type_name()))),
-            },
-            other => Err(self.fail(at.pos, &at.text(), &format!("can't evaluate field {name} in type {}", other.type_name()))),
         }
     }
 
-    fn arg(&mut self, dot: &Value, a: &Arg) -> Result<Value, Flow> {
+    /// `evalArg` for a method's parameter of Go type `param`: a constant of
+    /// the parameter's kind converts; another value must already be of the
+    /// type.
+    fn method_arg(&mut self, dot: &Held, a: &Arg, param: &'static str) -> Result<Value, Flow> {
+        self.at(a.pos, a.text());
+        let kind = type_id(param).map(|id| TYPES[id as usize].kind);
+        let integer = matches!(param, "int" | "int64" | "uint16" | "time.Duration") || matches!(kind, Some(Kind::Int | Kind::Uint) | Some(Kind::Special(super::gotype::Special::Duration)));
+        let string = param == "string" || matches!(kind, Some(Kind::Str));
+        match &a.kind {
+            ArgKind::Number(n) if integer => match parse_number(n) {
+                Some(Value::Int(i)) if param == "time.Duration" => Ok(Value::Go(Rc::new(Go::Text(super::gotype::Text::new("time.Duration", super::gotype::Data::Duration(i)))))),
+                Some(v @ Value::Int(_)) => Ok(v),
+                _ => Err(self.fail(&format!("expected integer; found {n}"))),
+            },
+            ArgKind::Char(c) if integer => Ok(Value::Int(i64::from(u32::from(*c)))),
+            ArgKind::Str(s, _) if string => Ok(Value::str(s.clone())),
+            ArgKind::Nil if param.starts_with(['*', '[']) => Ok(Value::Nil),
+            ArgKind::Nil => Err(self.fail(&format!("cannot assign nil to {param}"))),
+            ArgKind::Number(_) | ArgKind::Char(_) | ArgKind::Str(..) | ArgKind::Bool(_) => {
+                let what = if integer {
+                    "integer"
+                } else if string {
+                    "string"
+                } else {
+                    return Err(self.fail(&format!("can't handle {} for arg of type {param}", a.text())));
+                };
+                Err(self.fail(&format!("expected {what}; found {}", a.text())))
+            }
+            _ => {
+                let held = self.arg(dot, a)?;
+                self.typed_value(held, param)
+            }
+        }
+    }
+
+    /// `validateType`: the value, when it is of type `param` or of the type
+    /// a pointer parameter points to.
+    fn typed_value(&self, held: Held, param: &str) -> Result<Value, Flow> {
+        let nilable = param.starts_with(['*', '[']);
+        if matches!(held.value, Value::Unset) {
+            return if nilable { Ok(Value::Nil) } else { Err(self.fail(&format!("invalid value; expected {param}"))) };
+        }
+        let name = if held.is_interface() && !matches!(held.value, Value::Nil) { held.value.type_name() } else { held.type_name() };
+        if name == param || param.strip_prefix('*') == Some(name.as_str()) {
+            return Ok(held.value);
+        }
+        Err(self.fail(&format!("wrong type for value; expected {param}; got {name}")))
+    }
+
+    fn arg(&mut self, dot: &Held, a: &Arg) -> Result<Held, Flow> {
+        self.at(a.pos, a.text());
         match &a.kind {
             ArgKind::Field(names) => self.field_chain(dot, dot.clone(), names, a, &[], None),
             ArgKind::Dot => Ok(dot.clone()),
             ArgKind::Var(name, names) => {
-                let v = self.variable(name, a)?;
+                self.at(a.chain, a.text());
+                let v = self.variable(name)?;
                 if names.is_empty() { Ok(v) } else { self.field_chain(dot, v, names, a, &[], None) }
             }
-            ArgKind::Pipe(pipe, names) => {
-                let v = self.pipeline(dot, pipe)?;
-                if names.is_empty() { Ok(v) } else { self.field_chain(dot, v, names, a, &[], None) }
+            ArgKind::Pipe(pipe, names) if names.is_empty() => self.pipeline(dot, pipe),
+            ArgKind::Ident(name, names) if names.is_empty() => self.function(dot, name, (a.pos, name.clone()), &[], None),
+            ArgKind::Pipe(_, names) | ArgKind::Ident(_, names) => {
+                let receiver = self.chain_receiver(dot, a)?;
+                self.field_chain(dot, receiver, names, a, &[], None)
             }
-            ArgKind::Ident(name, names) => {
-                let v = self.function(dot, name, a, &[], None)?;
-                if names.is_empty() { Ok(v) } else { self.field_chain(dot, v, names, a, &[], None) }
-            }
-            ArgKind::Str(s) => Ok(Value::str(s.clone())),
-            ArgKind::Number(n) => Ok(parse_number(n).unwrap_or(Value::Int(0))),
-            ArgKind::Char(c) => Ok(Value::Int(i64::from(u32::from(*c)))),
-            ArgKind::Bool(b) => Ok(Value::Bool(*b)),
-            ArgKind::Nil => Ok(Value::Nil),
+            _ => Ok(Held::own(literal(a))),
         }
     }
 
-    fn function(&mut self, dot: &Value, name: &str, at: &Arg, args: &[Arg], last: Option<Value>) -> Result<Value, Flow> {
-        if name == "and" || name == "or" {
-            let total = args.len() + usize::from(last.is_some());
-            if total == 0 {
-                return Err(self.fail(at.pos, &at.text(), &format!("wrong number of args for {name}: want at least 1 got 0")));
+    /// A function argument of parameter type `param`, as `evalArg` gives
+    /// it: a constant of the wrong kind or a value of another type fails
+    /// at the argument.
+    fn function_arg(&mut self, dot: &Held, a: &Arg, param: Param) -> Result<Held, Flow> {
+        let (expected, kind) = match param {
+            Param::Any => return self.arg(dot, a),
+            Param::Str => ("string", "string"),
+            Param::Int => ("int", "integer"),
+        };
+        self.at(a.pos, a.text());
+        let constant_fits = match &a.kind {
+            ArgKind::Str(..) => Some(param == Param::Str),
+            ArgKind::Number(n) => Some(param == Param::Int && matches!(parse_number(n), Some(Value::Int(_)))),
+            ArgKind::Char(_) => Some(param == Param::Int),
+            ArgKind::Bool(_) => Some(false),
+            ArgKind::Nil => return Err(self.fail(&format!("cannot assign nil to {expected}"))),
+            _ => None,
+        };
+        match constant_fits {
+            Some(true) => Ok(Held::own(literal(a))),
+            Some(false) => Err(self.fail(&format!("expected {kind}; found {}", a.text()))),
+            None => {
+                let held = self.arg(dot, a)?;
+                if matches!(held.value, Value::Unset) {
+                    return Err(self.fail(&format!("invalid value; expected {expected}")));
+                }
+                let got = if held.is_interface() && !matches!(held.value, Value::Nil) { held.value.type_name() } else { held.type_name() };
+                let got = if got == "json.Number" && !held.is_interface() { "int".to_owned() } else { got };
+                if got != expected {
+                    return Err(self.fail(&format!("wrong type for value; expected {expected}; got {got}")));
+                }
+                Ok(held)
             }
-            let mut v = Value::Unset;
+        }
+    }
+
+    /// `evalFunction` and `evalCall` for a builtin or Docker function;
+    /// `call_node` is where an error the function returns is named.
+    fn function(&mut self, dot: &Held, name: &str, call_node: (usize, String), args: &[Arg], last: Option<Held>) -> Result<Held, Flow> {
+        let (params, rest) = signature(name, self.options.funcs);
+        let given = args.len() + usize::from(last.is_some());
+        arity(name, params.len(), rest.is_some(), given, args.len()).map_err(|e| self.fail(&e))?;
+        if name == "and" || name == "or" {
+            let mut v = Held::own(Value::Unset);
             for a in args {
                 v = self.arg(dot, a)?;
-                if v.truthy() == (name == "or") {
+                if v.value.truthy() == (name == "or") {
                     return Ok(v);
                 }
             }
@@ -1121,18 +1494,87 @@ impl Exec<'_> {
             }
             return Ok(v);
         }
-        let mut values = Vec::new();
-        for a in args {
-            values.push(self.arg(dot, a)?);
+        let mut held = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let param = params.get(i).copied().or(rest).unwrap_or(Param::Any);
+            held.push(self.function_arg(dot, a, param)?);
         }
-        values.extend(last);
+        held.extend(last);
+        let indexed = (name == "index").then(|| held.first().cloned()).flatten();
+        let keys = held.len().saturating_sub(1);
+        let values: Vec<Value> = held.into_iter().map(|h| h.value).collect();
         if name == "json" && let Some((watched, _)) = self.watch && values.iter().any(|v| matches!(v, Value::Object(o) if o.type_name == watched)) {
             self.seen = true;
         }
-        call(name, &values, self.options.funcs).map_err(|e| {
+        call(name, &values, self.options.funcs).map(|value| match &indexed {
+            Some(container) if keys > 0 => {
+                let ty = index_static(container, keys, &value);
+                let value = match (&value, ty) {
+                    (Value::Nil, Static::Go(elem)) => super::gotype::typed(None, elem),
+                    _ => value,
+                };
+                Held::typed(value, ty, false)
+            }
+            _ => Held::own(value),
+        }).map_err(|e| {
+            self.at(call_node.0, call_node.1.clone());
             let message = if e.starts_with("wrong number of args") || e.starts_with("wrong type for value") { e } else { format!("error calling {name}: {e}") };
-            self.fail(at.pos, &at.text(), &message)
+            self.fail(&message)
         })
+    }
+}
+
+/// The type of a field an object built here promotes from one of Docker's
+/// Go types it embeds (`dockerInfo`'s `*system.Info`).
+fn promoted_type(o: &super::value::Object, name: &str) -> Option<u16> {
+    o.embedded.iter().find_map(|i| Held::own(o.fields.get(*i)?.1.clone()).concrete().and_then(|id| field_type(id, name)))
+}
+
+/// The field of struct type `id` named `name`, an embedded struct's
+/// promoted ones included, by its Go type.
+fn field_type(id: u16, name: &str) -> Option<u16> {
+    let Kind::Struct(fields) = TYPES[id as usize].kind else { return None };
+    if let Some(f) = fields.iter().find(|f| f.name == name) {
+        return Some(f.ty);
+    }
+    fields.iter().filter(|f| f.embedded).find_map(|f| {
+        let mut inner = f.ty;
+        while let Kind::Ptr(elem) = TYPES[inner as usize].kind {
+            inner = elem;
+        }
+        field_type(inner, name)
+    })
+}
+
+/// The static type of what `index` takes `keys` levels into `container`:
+/// the element type of a typed list or map, else an `interface {}`
+/// holding a member of decoded JSON.
+fn index_static(container: &Held, keys: usize, item: &Value) -> Static {
+    let Some(mut id) = container.concrete() else { return container.element(item) };
+    for _ in 0..keys {
+        match TYPES[id as usize].kind {
+            Kind::Slice(elem) | Kind::Array(elem, _) | Kind::Map(_, elem) => id = elem,
+            _ => return Static::Own,
+        }
+        while let Kind::Ptr(elem) = TYPES[id as usize].kind {
+            if keys > 1 {
+                id = elem;
+            } else {
+                break;
+            }
+        }
+    }
+    Static::Go(id)
+}
+
+/// A constant's value.
+fn literal(a: &Arg) -> Value {
+    match &a.kind {
+        ArgKind::Str(s, _) => Value::str(s.clone()),
+        ArgKind::Number(n) => parse_number(n).unwrap_or(Value::Int(0)),
+        ArgKind::Char(c) => Value::Int(i64::from(u32::from(*c))),
+        ArgKind::Bool(b) => Value::Bool(*b),
+        _ => Value::Nil,
     }
 }
 
@@ -1149,7 +1591,7 @@ fn string_arg(v: &Value) -> Result<String, String> {
 
 fn int_arg(v: &Value) -> Result<i64, String> {
     match v {
-        Value::Int(i) => Ok(*i),
+        Value::Int(_) | Value::Number(_) => v.as_i64().ok_or_else(|| format!("wrong type for value; expected int; got {}", v.type_name())),
         other => Err(format!("wrong type for value; expected int; got {}", other.type_name())),
     }
 }
@@ -1186,7 +1628,11 @@ fn call(name: &str, values: &[Value], funcs: Funcs) -> Result<Value, String> {
                 v = match (&v, key) {
                     (Value::List(l), k) => {
                         let i = k.as_i64().ok_or_else(|| format!("cannot index slice/array with type {}", k.type_name()))?;
-                        l.get(usize::try_from(i).map_err(|_| format!("index out of range: {i}"))?).cloned().ok_or_else(|| format!("index out of range: {i}"))?
+                        match usize::try_from(i).ok().and_then(|at| l.get(at)) {
+                            Some(item) => item.clone(),
+                            None if i == l.len() as i64 => return Err("reflect: slice index out of range".to_owned()),
+                            None => return Err(format!("index out of range: {i}")),
+                        }
                     }
                     (Value::Map(m), Value::Str(k)) => match m.iter().find(|(name, _)| name == k) {
                         Some((_, v)) => v.clone(),
@@ -1622,6 +2068,23 @@ mod tests {
         super::super::value::parse_json(br#"{"Name":"/web","State":{"Status":"running","Pid":0,"Running":true},"Labels":{"b":"2","a":"1"},"Env":["A=1","B=2"],"Ports":null}"#).unwrap()
     }
 
+    /// What Go 1.27 printed for the same templates over a decoded
+    /// `network.Inspect`, under TZ=UTC.
+    #[test]
+    fn methods_of_docker_types_are_called_as_go_calls_them() {
+        let raw = super::super::value::parse_json(br#"{"Name":"x","Created":"2026-03-01T10:20:30.5Z","IPAM":{"Config":[{"Subnet":"10.0.0.0/24","Gateway":"10.0.0.1"}]}}"#).unwrap();
+        let n = super::super::gotype::typed(Some(&raw), super::super::gotypes::NETWORK_INSPECT);
+        let fails = |t: &str| run(t, &n).unwrap_err();
+        assert_eq!(fails("{{.Created.Date}}"), "template: :1:10: executing \"\" at <.Created.Date>: function Date has 3 return values; should be 1 or 2");
+        assert_eq!(fails("{{.Created.ISOWeek}}"), "template: :1:10: executing \"\" at <.Created.ISOWeek>: invalid function signature for ISOWeek: second return value should be error; is int");
+        assert_eq!(fails("{{.Created.In nil}}"), "template: :1:10: executing \"\" at <.Created.In>: error calling In: time: missing Location in call to Time.In");
+        assert_eq!(fails("{{.Created.Format}}"), "template: :1:10: executing \"\" at <.Created.Format>: wrong number of args for Format: want 1 got 0");
+        assert_eq!(fails("{{.Created.Unix.X}}"), "template: :1:10: executing \"\" at <.Created.Unix.X>: can't evaluate field X in type int64");
+        assert_eq!(fails("{{.Created.Month.X}}"), "template: :1:10: executing \"\" at <.Created.Month.X>: can't evaluate field X in type time.Month");
+        assert_eq!(fails("{{(.Created.Add 1).X}}"), "template: :1:16: executing \"\" at <1>: can't evaluate field X in type time.Time", "the last argument evaluated is the node");
+        assert_eq!(run("{{.Created.Location.String}} {{.Created.Month.String}}", &n).unwrap(), "UTC March");
+    }
+
     #[test]
     fn fields_control_flow_and_functions() {
         let d = data();
@@ -1632,7 +2095,7 @@ mod tests {
         assert_eq!(run("{{with .State}}{{.Status | upper}}{{end}}", &d).unwrap(), "RUNNING");
         assert_eq!(run("{{json .Labels}} {{index .Labels \"a\"}} {{len .Env}}", &d).unwrap(), r#"{"b":"2","a":"1"} 1 2"#, "json keeps the engine's key order");
         assert_eq!(run("{{join .Env \",\"}} {{split \"a:b\" \":\"}}", &d).unwrap(), "A=1,B=2 [a b]");
-        assert_eq!(run("{{.Labels}} {{.Ports}} {{.Missing}}", &d).unwrap(), "map[a:1 b:2] <nil> <no value>");
+        assert_eq!(run("{{.Labels}} {{.Ports}} {{.Missing}} {{printf \"%v\" .Ports}} {{index . \"Ports\"}}", &d).unwrap(), "map[a:1 b:2] <no value> <no value> <nil> <no value>", "a JSON null is a nil interface {{}}, which a pipeline prints as no value");
         assert_eq!(run("{{printf \"%-6s|%3d|%q\" .State.Status 7 \"x\"}}", &d).unwrap(), "running|  7|\"x\"");
         assert_eq!(run("{{$x := 1}}{{$x = 2}}{{$x}} {{pad \"a\" 1 2}}. {{truncate \"abcdef\" 3}} {{title \"hello world\"}}", &d).unwrap(), "2  a  . abc Hello World");
         assert_eq!(run("  {{- .Name -}}  \n", &d).unwrap(), "/web");

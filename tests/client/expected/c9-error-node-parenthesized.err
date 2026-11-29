@@ -1,0 +1,1 @@
+template: :1:38: executing "" at <"docker.io">: can't evaluate field Bogus in type *registry.IndexInfo

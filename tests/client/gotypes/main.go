@@ -1,7 +1,8 @@
 // Command gotypes writes crates/ctrs/src/docker_client/gotypes.rs: the
-// field order, Go names, JSON names and kinds of the Engine API types
-// Docker CLI 29.10.0 runs `--format` templates over, read by reflection
-// from the github.com/moby/moby/api and client versions that CLI vendors.
+// field order, Go names, JSON names, kinds and exported methods of the
+// Engine API types Docker CLI 29.10.0 runs `--format` templates over, read
+// by reflection from the github.com/moby/moby/api and client versions that
+// CLI vendors.
 //
 //	cd tests/client/gotypes && go run . > ../../../crates/ctrs/src/docker_client/gotypes.rs
 package main
@@ -141,6 +142,79 @@ func (g *gen) kind(t reflect.Type) string {
 	panic("unsupported kind " + t.String())
 }
 
+// methodSet is the exported methods text/template finds on an addressable
+// value of type t: those of *t. A pointer type's methods are its element's.
+func methodSet(t reflect.Type) []reflect.Method {
+	if t.Kind() == reflect.Interface {
+		return nil
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pt := reflect.PointerTo(t)
+	out := make([]reflect.Method, 0, pt.NumMethod())
+	for i := range pt.NumMethod() {
+		out = append(out, pt.Method(i))
+	}
+	return out
+}
+
+// methodList writes t's method set, each method marked when only *t has
+// it.
+func methodList(t reflect.Type) string {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	var b strings.Builder
+	for _, m := range methodSet(t) {
+		var params, results []string
+		for j := 1; j < m.Type.NumIn(); j++ {
+			params = append(params, fmt.Sprintf("%q", m.Type.In(j).String()))
+		}
+		for j := range m.Type.NumOut() {
+			results = append(results, fmt.Sprintf("%q", m.Type.Out(j).String()))
+		}
+		method := fmt.Sprintf("Method::new(%q, &[%s], &[%s])", m.Name, strings.Join(params, ", "), strings.Join(results, ", "))
+		if _, ok := t.MethodByName(m.Name); !ok {
+			method += ".pointer()"
+		}
+		if m.Type.IsVariadic() {
+			panic("variadic method " + t.String() + "." + m.Name)
+		}
+		b.WriteString("\n        " + method + ",")
+	}
+	return b.String()
+}
+
+func methods(t reflect.Type) string {
+	if t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface || len(methodSet(t)) == 0 {
+		return ""
+	}
+	return ".methods(&[" + methodList(t) + "\n    ])"
+}
+
+// resultTypes are the types the methods of order return that are not in
+// order themselves and have methods of their own.
+func resultTypes(order []reflect.Type) []reflect.Type {
+	known := map[string]bool{}
+	for _, t := range order {
+		known[t.String()] = true
+	}
+	var out []reflect.Type
+	for _, t := range order {
+		for _, m := range methodSet(t) {
+			for j := range m.Type.NumOut() {
+				r := m.Type.Out(j)
+				if !known[r.String()] && len(methodSet(r)) > 0 {
+					known[r.String()] = true
+					out = append(out, r)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func main() {
 	g := &gen{index: map[reflect.Type]int{}}
 	for _, r := range roots {
@@ -151,7 +225,7 @@ func main() {
 	fmt.Fprintln(w, "//! github.com/moby/moby/api v1.57.0 and client v0.6.3 it vendors: written by")
 	fmt.Fprintln(w, "//! `tests/client/gotypes` (`go run .`); do not edit.")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "use super::gotype::{Field, Kind, Special, Type};")
+	fmt.Fprintln(w, "use super::gotype::{Field, Kind, Method, Special, Type};")
 	fmt.Fprintln(w)
 	for _, r := range roots {
 		fmt.Fprintf(w, "pub const %s: u16 = %d;\n", r.name, g.index[r.t])
@@ -159,7 +233,14 @@ func main() {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "pub static TYPES: [Type; %d] = [\n", len(g.order))
 	for _, t := range g.order {
-		fmt.Fprintf(w, "    Type::new(%q, %s),\n", t.String(), g.kind(t))
+		fmt.Fprintf(w, "    Type::new(%q, %s)%s,\n", t.String(), g.kind(t), methods(t))
+	}
+	fmt.Fprintln(w, "];")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "/// The methods of the types methods return that are not in [`TYPES`].")
+	fmt.Fprintln(w, "pub static RESULT_METHODS: &[(&str, &[Method])] = &[")
+	for _, t := range resultTypes(g.order) {
+		fmt.Fprintf(w, "    (%q, &[%s\n    ]),\n", t.String(), methodList(t))
 	}
 	fmt.Fprintln(w, "];")
 }

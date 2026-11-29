@@ -203,6 +203,8 @@ pub struct LocalTime {
     pub offset: i64,
     /// The zone's abbreviation, empty when the C library has none.
     pub zone: String,
+    /// Daylight saving time is in effect.
+    pub dst: bool,
 }
 
 /// `secs` in the local zone; `None` when the C library cannot convert it.
@@ -225,7 +227,7 @@ pub fn localtime(secs: i64) -> Option<LocalTime> {
         unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_string_lossy().into_owned()
     };
     let field = |v: libc::c_int| u32::try_from(v).unwrap_or(0);
-    Some(LocalTime { year: i64::from(tm.tm_year) + 1900, month: field(tm.tm_mon + 1), day: field(tm.tm_mday), hour: field(tm.tm_hour), minute: field(tm.tm_min), second: field(tm.tm_sec), offset: tm.tm_gmtoff, zone })
+    Some(LocalTime { year: i64::from(tm.tm_year) + 1900, month: field(tm.tm_mon + 1), day: field(tm.tm_mday), hour: field(tm.tm_hour), minute: field(tm.tm_min), second: field(tm.tm_sec), offset: tm.tm_gmtoff, zone, dst: tm.tm_isdst > 0 })
 }
 
 /// Go's `time.Unix(secs, 0).String()` in the local zone:

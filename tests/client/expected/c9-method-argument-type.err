@@ -1,0 +1,1 @@
+template: :1:47: executing "" at <.Size>: wrong type for value; expected netip.Addr; got int
