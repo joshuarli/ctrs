@@ -30,63 +30,48 @@ const PORT: u16 = 47_391;
 
 static LISTENING: OnceLock<Option<u16>> = OnceLock::new();
 
-/// Push state, all keyed off the secret path token's builds: manifest
-/// digest → manifest bytes (so a pushed index can resolve its children),
-/// image name → the manifest digest it was recorded from, repo → the
-/// image names pushes produced, `repo:ref` → the manifest digest an
-/// index's tag selected, and upload uuid → its temp file.
-static PUSH_MANIFESTS: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
-static PUSH_IMAGE_MANIFEST: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static PUSH_IMAGES: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-static PUSH_INDEX_PICK: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static PUSH_REFS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static PUSH_UPLOADS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
-/// repo → manifest digests PUT under it. `manifests()` is global by
-/// digest (an index resolves children across PUTs), but a `sha256:`
-/// GET must only answer for repos that actually received the PUT —
-/// otherwise an identical rebuild's manifest looks "already pushed"
-/// and buildkit skips the PUT, leaving nothing to retag.
-static PUSH_REPO_MANIFESTS: OnceLock<Mutex<HashMap<String, std::collections::HashSet<String>>>> = OnceLock::new();
 
-fn manifests() -> &'static Mutex<HashMap<String, Vec<u8>>> {
-    PUSH_MANIFESTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn image_manifests() -> &'static Mutex<HashMap<String, String>> {
-    PUSH_IMAGE_MANIFEST.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn push_images() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    PUSH_IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn index_picks() -> &'static Mutex<HashMap<String, String>> {
-    PUSH_INDEX_PICK.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn refs() -> &'static Mutex<HashMap<String, String>> {
-    PUSH_REFS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 fn uploads() -> &'static Mutex<HashMap<String, PathBuf>> {
     PUSH_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn repo_manifests() -> &'static Mutex<HashMap<String, std::collections::HashSet<String>>> {
-    PUSH_REPO_MANIFESTS.get_or_init(|| Mutex::new(HashMap::new()))
+
+/// What one build's pushes to its mirror repo left, from the moment it
+/// starts pushing until it has named its result or dropped its records:
+/// the lease that holds the blobs its BuildKit finds here or uploads, each
+/// manifest PUT under the repo by its digest, the digest each tag was last
+/// PUT as, the platform manifest an index PUT under a ref selects, and the
+/// image records its manifests made. A `sha256:` GET answers only for the
+/// repo that received the PUT, so an identical rebuild's manifest does not
+/// look already pushed and BuildKit sends the PUT that names its result.
+struct BuildPush {
+    lease: ctrs_image::Lease,
+    manifests: HashMap<String, Vec<u8>>,
+    tags: HashMap<String, String>,
+    picks: HashMap<String, String>,
+    images: Vec<PushedImage>,
 }
 
-/// The lease of each build pushing to the mirror, by its push repo: the
-/// blobs its BuildKit finds here or uploads stay until the build has named
-/// its result or dropped its records ([`take_pushed`] hands the lease over).
-static PUSH_LEASES: OnceLock<Mutex<HashMap<String, ctrs_image::Lease>>> = OnceLock::new();
+static PUSHES: OnceLock<Mutex<HashMap<String, BuildPush>>> = OnceLock::new();
 
-fn push_leases() -> &'static Mutex<HashMap<String, ctrs_image::Lease>> {
-    PUSH_LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+fn pushes() -> std::sync::MutexGuard<'static, HashMap<String, BuildPush>> {
+    PUSHES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Starts the lease of a build that pushes to `repo`.
+/// Starts the push of a build to `repo`, with its lease.
 fn lease_push(store: &ctrs_image::Store, repo: &str) {
-    push_leases().lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_owned(), store.lease());
+    let push = BuildPush { lease: store.lease(), manifests: HashMap::new(), tags: HashMap::new(), picks: HashMap::new(), images: Vec::new() };
+    pushes().insert(repo.to_owned(), push);
+}
+
+/// `f` with the push of the build pushing to `repo`; None when no build is.
+fn with_push<T>(repo: &str, f: impl FnOnce(&mut BuildPush) -> T) -> Option<T> {
+    pushes().get_mut(repo).map(f)
 }
 
 /// `f` with the lease of the build pushing to `repo`; None when no build is.
 fn under_lease<T>(repo: &str, f: impl FnOnce(&ctrs_image::Lease) -> T) -> Option<T> {
-    push_leases().lock().unwrap_or_else(|e| e.into_inner()).get(repo).map(f)
+    with_push(repo, |p| f(&p.lease))
 }
 
 /// Whether a build pushing to `repo` will find `digest` here, as a blob
@@ -102,7 +87,7 @@ fn pushed_blob_has(store: &ctrs_image::Store, repo: &str, digest: &str, size: u6
 
 /// A writer for a blob a build uploads to `repo`, held for it.
 fn pushed_blob_writer(repo: &str, digest: &str) -> io::Result<ctrs_image::BlobWriter> {
-    under_lease(repo, |l| l.blob_writer(digest)).unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::NotFound, format!("no build is pushing to {repo}"))))
+    under_lease(repo, |l| l.blob_writer(digest)).unwrap_or_else(|| Err(no_push(repo)))
 }
 
 /// The mirror's secret path segment, kept in the state directory so it
@@ -297,26 +282,14 @@ pub fn push_target(engine: &Engine) -> Option<PushTarget> {
 }
 
 /// Forgets everything pushes to `repo` recorded, and hands over the lease
-    /// that holds their blobs, to drop once the records are settled.
+/// that holds their blobs, to drop once the records are settled.
 pub fn take_pushed(repo: &str) -> Pushed {
-    let lease = push_leases().lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
-    let names = push_images().lock().unwrap_or_else(|e| e.into_inner()).remove(repo).unwrap_or_default();
-    let tag = format!("{repo}:latest");
-    let pick = index_picks().lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
-    let root = refs().lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
-    repo_manifests().lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
-    crate::diag::debug!("take_pushed", repo = repo, names = format!("{names:?}"), pick = format!("{pick:?}"), root = format!("{root:?}"));
-    let mut manifests = image_manifests().lock().unwrap_or_else(|e| e.into_inner());
-    let mut pushed = Pushed { keep: Vec::new(), root, drop: Vec::new(), lease };
-    for n in names {
-        let manifest = manifests.remove(&n).unwrap_or_default();
-        if pick.is_none() || pick.as_ref() == Some(&manifest) {
-            pushed.keep.push(PushedImage { name: n, manifest });
-        } else {
-            pushed.drop.push(n);
-        }
-    }
-    pushed
+    let Some(push) = pushes().remove(repo) else { return Pushed { keep: Vec::new(), root: None, drop: Vec::new(), lease: None } };
+    let pick = push.picks.get("latest");
+    let root = push.tags.get("latest").cloned();
+    crate::diag::debug!("take_pushed", repo = repo, names = format!("{:?}", push.images), pick = format!("{pick:?}"), root = format!("{root:?}"));
+    let (keep, drop): (Vec<PushedImage>, Vec<PushedImage>) = push.images.into_iter().partition(|i| pick.is_none_or(|p| *p == i.manifest));
+    Pushed { keep, root, drop: drop.into_iter().map(|i| i.name).collect(), lease: Some(push.lease) }
 }
 
 /// Where a build reaches this computer: the address `--add-host
@@ -639,8 +612,7 @@ fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, pus
             "GET" | "HEAD" => {
                 // Serve what this build pushed: ref → manifest digest →
                 // bytes. Anything else is not there.
-                let digest = manifests_ref(&repo, &reference);
-                let bytes = digest.and_then(|d| manifests().lock().unwrap_or_else(|e| e.into_inner()).get(&d).cloned());
+                let bytes = with_push(&repo, |p| p.manifest(&reference).cloned()).flatten();
                 match bytes {
                     Some(b) => {
                         let d = ctrs_image::store::sha256_digest(&b);
@@ -655,24 +627,19 @@ fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, pus
             "PUT" => {
                 let mut bytes = Vec::new();
                 body(r, len, chunked).take(MAX_MANIFEST).read_to_end(&mut bytes)?;
-                if let Err(e) = record_manifest(engine, &repo, &reference, &bytes) {
-                    // A registry answers a bad manifest with a status,
-                    // not a dropped connection: buildkitd retries PUTs
-                    // on EOF and an unanswerable conn turns one bad
-                    // manifest into a failed push.
-                    let msg = format!("{{\"errors\":[{{\"code\":\"BLOB_UNKNOWN\",\"message\":\"{}\"}}]}}", e.to_string().replace('"', "'"));
-                    head(w, "400 Bad Request", "Content-Type: application/json\r\n", msg.len() as u64)?;
-                    w.write_all(msg.as_bytes())?;
-                    return w.flush();
-                }
-                let digest = ctrs_image::store::sha256_digest(&bytes);
-                repo_manifests()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(repo.clone())
-                    .or_default()
-                    .insert(digest.clone());
-                manifests_ref_insert(&repo, &reference, &digest);
+                let digest = match put_manifest(engine, &repo, &reference, bytes) {
+                    Ok(digest) => digest,
+                    Err(e) => {
+                        // A registry answers a bad manifest with a status,
+                        // not a dropped connection: buildkitd retries PUTs
+                        // on EOF and an unanswerable conn turns one bad
+                        // manifest into a failed push.
+                        let msg = format!("{{\"errors\":[{{\"code\":\"BLOB_UNKNOWN\",\"message\":\"{}\"}}]}}", e.to_string().replace('"', "'"));
+                        head(w, "400 Bad Request", "Content-Type: application/json\r\n", msg.len() as u64)?;
+                        w.write_all(msg.as_bytes())?;
+                        return w.flush();
+                    }
+                };
                 head(w, "201 Created", &format!("Docker-Content-Digest: {digest}\r\n"), 0)?;
             }
             _ => return head(w, "405 Method Not Allowed", "", 0),
@@ -681,24 +648,34 @@ fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, pus
     w.flush()
 }
 
-/// `repo:ref` → the digest of the manifest last PUT under it.
-fn manifests_ref(repo: &str, reference: &str) -> Option<String> {
-    if reference.starts_with("sha256:") {
-        // Digest refs are content-addressed, but only within the repo
-        // that PUT them: a digest pushed under another build's repo
-        // must 404 here so buildkit re-PUTs and records it.
-        return repo_manifests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(repo)
-            .filter(|s| s.contains(reference))
-            .map(|_| reference.to_owned());
+impl BuildPush {
+    /// The manifest `reference` names among the ones PUT here: by digest,
+    /// or the one its tag was last PUT as.
+    fn manifest(&self, reference: &str) -> Option<&Vec<u8>> {
+        if reference.starts_with("sha256:") {
+            return self.manifests.get(reference);
+        }
+        self.manifests.get(self.tags.get(reference)?)
     }
-    refs().lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{repo}:{reference}")).cloned()
 }
 
-fn manifests_ref_insert(repo: &str, reference: &str, digest: &str) {
-    refs().lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{repo}:{reference}"), digest.to_owned());
+/// A manifest PUT under `repo` as `reference`: recorded, then answered
+/// by its digest and, for a tag, by the tag. Returns its digest.
+fn put_manifest(engine: &Engine, repo: &str, reference: &str, bytes: Vec<u8>) -> io::Result<String> {
+    record_manifest(engine, repo, reference, &bytes)?;
+    let digest = ctrs_image::store::sha256_digest(&bytes);
+    with_push(repo, |p| {
+        if !reference.starts_with("sha256:") {
+            p.tags.insert(reference.to_owned(), digest.clone());
+        }
+        p.manifests.insert(digest.clone(), bytes);
+    })
+    .ok_or_else(|| no_push(repo))?;
+    Ok(digest)
+}
+
+fn no_push(repo: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("no build is pushing to {repo}"))
 }
 
 /// A pushed manifest, kept in the store as a blob so the image keeps the
@@ -710,12 +687,11 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
     let v: Value = serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {e}")))?;
     let digest = ctrs_image::store::sha256_digest(bytes);
     crate::diag::debug!("mirror manifest PUT", repo = repo, reference = reference, digest = digest.clone(), index = v["manifests"].is_array());
-    if !pushed_blob_present(&engine.store, repo, &digest) {
+    if !under_lease(repo, |l| l.has(&digest)).ok_or_else(|| no_push(repo))? {
         let mut blob = pushed_blob_writer(repo, &digest)?;
         blob.write_all(bytes)?;
         blob.finish()?;
     }
-    manifests().lock().unwrap_or_else(|e| e.into_inner()).insert(digest.clone(), bytes.to_vec());
     if let Some(entries) = v["manifests"].as_array() {
         // An index (or manifest list): pick the entry for this host's
         // platform, skipping attestation manifests, and remember the
@@ -730,7 +706,7 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
             })
             .or_else(|| entries.iter().find(|m| m["annotations"]["vnd.docker.reference.type"].as_str() != Some("attestation-manifest")));
         if let Some(d) = pick.and_then(|m| m["digest"].as_str()) {
-            index_picks().lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{repo}:{reference}"), d.to_owned());
+            with_push(repo, |p| p.picks.insert(reference.to_owned(), d.to_owned())).ok_or_else(|| no_push(repo))?;
         }
         return Ok(());
     }
@@ -783,8 +759,14 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
     };
     let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &config, layers)?;
     engine.store.put_record(image)?;
-    image_manifests().lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), digest);
-    push_images().lock().unwrap_or_else(|e| e.into_inner()).entry(repo.to_owned()).or_default().push(name);
+    let tracked = with_push(repo, |p| {
+        p.images.retain(|i| i.name != name);
+        p.images.push(PushedImage { name: name.clone(), manifest: digest });
+    });
+    if tracked.is_none() {
+        engine.store.remove_image(&name)?;
+        return Err(no_push(repo));
+    }
     Ok(())
 }
 
@@ -972,6 +954,44 @@ mod tests {
         assert!(present(&shared) && present(&new_config), "the built image keeps them");
         assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "the temporary record is gone");
         assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn remembers(repo: &str) -> bool {
+        pushes().contains_key(repo)
+    }
+
+    #[test]
+    fn a_build_that_named_its_result_leaves_nothing_of_its_push_behind() {
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-ends-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let repo = format!("b{}", super::super::engine::random_hex(4));
+        lease_push(&engine.store, &repo);
+        let blob = |bytes: &[u8]| {
+            let digest = ctrs_image::store::sha256_digest(bytes);
+            let mut w = pushed_blob_writer(&repo, &digest).unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap();
+            (digest, bytes.len())
+        };
+        let (config, config_size) = blob(br#"{"os":"linux","architecture":"arm64","config":{},"rootfs":{"type":"layers","diff_ids":[]}}"#);
+        let layer_type = "application/vnd.oci.image.layer.v1.tar+gzip";
+        let (layer, layer_size) = blob(b"a pushed layer");
+        let manifest = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_size},
+            "layers": [{"mediaType": layer_type, "digest": layer, "size": layer_size}]})).unwrap();
+        let manifest_digest = ctrs_image::store::sha256_digest(&manifest);
+        put_manifest(&engine, &repo, &manifest_digest, manifest.clone()).unwrap();
+        let host = ctrs_image::Platform::host_linux();
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": manifest_digest, "size": manifest.len(), "platform": {"os": host.os, "architecture": host.architecture}}]})).unwrap();
+        let index_digest = ctrs_image::store::sha256_digest(&index);
+        put_manifest(&engine, &repo, "latest", index).unwrap();
+        assert!(remembers(&repo), "the build's push is remembered while it runs");
+
+        let built = super::super::builder::retag_pushed_names(&engine, &["app:built".to_owned()], &repo, ctrs_image::store::Previous::Forgotten).unwrap();
+        assert_eq!(built[0].root.as_deref(), Some(index_digest.as_str()));
+        assert!(!remembers(&repo), "nothing of the push stays once the build has named its result");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
