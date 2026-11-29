@@ -95,6 +95,13 @@ class Fail(Exception):
     pass
 
 
+def short_socket_root() -> Path:
+    """`~/.s`: socket paths under it stay inside macOS's 104 bytes."""
+    root = Path.home() / '.s'
+    root.mkdir(mode=0o700, exist_ok=True)
+    return root
+
+
 class Skip(Exception):
     pass
 
@@ -233,7 +240,7 @@ class World:
         root = Path(os.environ.get('TMPDIR') or REPO / '.work/tmp').resolve()
         root.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix='plugins-build-', dir=root)).resolve()
-        self.short = Path(tempfile.mkdtemp(prefix='c2b', dir=Path.home() / '.s')).resolve()
+        self.short = Path(tempfile.mkdtemp(prefix='c2b', dir=short_socket_root())).resolve()
         self.oracle = Path(os.environ['ORACLE_DOCKER'])
         self.plugins = Path(os.environ['PLUGINS']).resolve()
         self.relay = None
@@ -456,7 +463,7 @@ def case_bake_reentry(world: World) -> None:
 
 
 def processes() -> list[tuple[int, int, str]]:
-    out = subprocess.run(['ps', '-axo', 'pid=,ppid=,args='], capture_output=True, text=True).stdout
+    out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,args='], capture_output=True, text=True).stdout
     rows = []
     for line in out.splitlines():
         parts = line.split(None, 2)

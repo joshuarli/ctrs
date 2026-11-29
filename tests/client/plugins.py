@@ -18,7 +18,7 @@ Environment:
   ORACLE_DOCKER  the Docker CLI 29.10.0 executable
   TMPDIR         scratch root (default .work/tmp)
 
-Usage: CTRS_BIN=target/debug/ctrs ORACLE_DOCKER=/opt/homebrew/bin/docker tests/client/plugins.py [CASE...]
+Usage: CTRS_BIN=target/debug/ctrs ORACLE_DOCKER=/path/to/docker-29.10.0 tests/client/plugins.py [CASE...]
        tests/client/plugins.py --list
 Exits 0 when every selected case passes, 1 otherwise, 2 on usage errors.
 """
@@ -118,6 +118,13 @@ class Fail(Exception):
     pass
 
 
+def short_socket_root() -> Path:
+    """`~/.s`: socket paths under it stay inside macOS's 104 bytes."""
+    root = Path.home() / '.s'
+    root.mkdir(mode=0o700, exist_ok=True)
+    return root
+
+
 class World:
     """The scratch layout every case shares: the ctrs install, sentinels and a short TMPDIR."""
 
@@ -141,7 +148,7 @@ class World:
             p.chmod(0o755)
         self.stub = self.root / 'stub.py'
         self.stub.write_text(STUB)
-        self.short_tmp = Path(tempfile.mkdtemp(prefix='c2p', dir=Path.home() / '.s')).resolve()
+        self.short_tmp = Path(tempfile.mkdtemp(prefix='c2p', dir=short_socket_root())).resolve()
 
     def close(self) -> None:
         shutil.rmtree(self.short_tmp, ignore_errors=True)
