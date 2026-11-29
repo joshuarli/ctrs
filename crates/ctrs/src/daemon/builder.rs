@@ -1745,12 +1745,26 @@ fn failure(tail: &[String], code: i32) -> String {
 // --- Build cache -------------------------------------------------------------
 
 /// `POST /build/prune`: BuildKit's prune, if the builder exists (started
-/// for it if stopped). `{CachesDeleted, SpaceReclaimed}`.
+/// for it if stopped). `{CachesDeleted, SpaceReclaimed}`, with Docker's
+/// `null` when nothing was deleted.
 pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let f = api::filters(req, &["until", "unused-for", "id", "parent", "type", "description", "inuse", "shared", "private"])?;
-    let argv = prune_argv(req, &f)?;
+    let (ids, space) = prune_cache(req, engine).map_err(|e| match e {
+        Error::BadRequest(m) => Error::BadRequest(format!("failed to prune build cache: {m}")),
+        Error::Io(e) => Error::Io(io::Error::new(e.kind(), format!("failed to prune build cache: {e}"))),
+        other => other,
+    })?;
+    Ok(json!({"CachesDeleted": if ids.is_empty() { Value::Null } else { json!(ids) }, "SpaceReclaimed": space}))
+}
+
+/// The filters moby's builder accepts: `label` and `label!` are accepted
+/// and change nothing, as there.
+const PRUNE_FILTERS: [&str; 11] = ["until", "unused-for", "label", "label!", "id", "parent", "type", "description", "inuse", "shared", "private"];
+
+fn prune_cache(req: &Request, engine: &Engine) -> Result<(Vec<String>, u64), Error> {
+    let f = api::filters(req, &PRUNE_FILTERS)?;
+    let argv = prune_argv(req, &f, SystemTime::now())?;
     if find(engine).is_none() {
-        return Ok(json!({"CachesDeleted": [], "SpaceReclaimed": 0}));
+        return Ok((Vec::new(), 0));
     }
     let _busy = Busy::new();
     let id = ensure_running(engine, &mut |_| {})?;
@@ -1760,11 +1774,10 @@ pub fn prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("buildctl prune failed");
         return Err(Error::Io(io::Error::other(last.trim_start_matches("error: ").to_owned())));
     }
-    let (ids, space) = parse_prune(&text);
-    Ok(json!({"CachesDeleted": ids, "SpaceReclaimed": space}))
+    Ok(parse_prune(&text))
 }
 
-fn prune_argv(req: &Request, f: &super::filters::Filters) -> Result<Vec<String>, Error> {
+fn prune_argv(req: &Request, f: &super::filters::Filters, now: SystemTime) -> Result<Vec<String>, Error> {
     let mut a: Vec<String> = ["buildctl", "prune", "--format", "{{json .}}"].map(str::to_owned).to_vec();
     if req.flag("all") {
         a.push("--all".into());
@@ -1778,21 +1791,29 @@ fn prune_argv(req: &Request, f: &super::filters::Filters) -> Result<Vec<String>,
             a.extend([flag.to_owned(), v]);
         }
     }
-    for key in ["until", "unused-for"] {
-        if let Some(v) = f.values(key).and_then(|v| v.first()) {
-            let ok = v.len() > 1 && v.ends_with(['h', 'm', 's']) && v[..v.len() - 1].bytes().all(|b| b.is_ascii_digit() || b"hms.".contains(&b));
-            if !ok {
-                return Err(Error::BadRequest(format!("{key}: give a duration such as 24h")));
-            }
-            a.extend(["--keep-duration".into(), v.clone()]);
-        }
+    let one = |key: &str| match f.values(key) {
+        None => Ok(None),
+        Some([v]) => Ok(Some(v.as_str())),
+        Some(_) => Err(Error::BadRequest("filters expect only one value".into())),
+    };
+    let until = match (one("until")?, one("unused-for")?) {
+        (Some(_), Some(_)) => return Err(Error::BadRequest(r#"conflicting filters: "until" and "unused-for""#.into())),
+        (Some(v), None) => Some(("until", v)),
+        (None, Some(v)) => Some(("unused-for", v)),
+        (None, None) => None,
+    };
+    if let Some((key, v)) = until {
+        let at = super::time::docker_time(v, now).map_err(|e| Error::BadRequest(format!("{key:?} filter expects a duration (e.g., '24h') or a timestamp: {e}")))?;
+        let age = super::time::Timestamp::of(now).secs.saturating_sub(at.secs).max(0);
+        a.extend(["--keep-duration".into(), format!("{age}s")]);
     }
     for (key, as_) in [("id", "id~="), ("parent", "parents=="), ("type", "type=="), ("description", "description==")] {
-        for v in f.values(key).into_iter().flatten() {
+        if let Some(v) = one(key)? {
             a.extend(["--filter".into(), format!("{as_}{v}")]);
         }
     }
     for key in ["inuse", "shared", "private"] {
+        one(key)?;
         if f.bool(key) == Some(true) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
             a.extend(["--filter".into(), key.to_owned()]);
         }
@@ -2079,13 +2100,26 @@ mod tests {
 
     #[test]
     fn prune_and_du() {
-        let r = Request::internal("POST", "/build/prune", &[("all", "1"), ("keep-storage", "5000000000"), ("filters", r#"{"until":["24h"],"type":["regular"]}"#)], Vec::new());
-        let f = api::filters(&r, &["until", "type"]).unwrap();
-        let a = prune_argv(&r, &f).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let argv = |filters: &str| {
+            let r = Request::internal("POST", "/build/prune", &[("all", "1"), ("keep-storage", "5000000000"), ("filters", filters)], Vec::new());
+            let f = api::filters(&r, &PRUNE_FILTERS)?;
+            prune_argv(&r, &f, now)
+        };
+        let a = argv(r#"{"until":["24h"],"type":["regular"],"label":["keep"],"label!":["a=b"]}"#).unwrap();
         let has = |pair: &[&str]| a.windows(pair.len()).any(|w| w == pair);
-        assert!(has(&["--all"]) && has(&["--keep-storage", "5000"]) && has(&["--keep-duration", "24h"]) && has(&["--filter", "type==regular"]));
-        let bad = Request::internal("POST", "/build/prune", &[("filters", r#"{"until":["2026-01-01"]}"#)], Vec::new());
-        assert!(prune_argv(&bad, &api::filters(&bad, &["until"]).unwrap()).is_err());
+        assert!(has(&["--all"]) && has(&["--keep-storage", "5000"]) && has(&["--keep-duration", "86400s"]) && has(&["--filter", "type==regular"]));
+        assert!(!a.iter().any(|x| x.contains("keep") && x != "--keep-storage" && x != "--keep-duration"), "{a:?}");
+        let a = argv(r#"{"until":["2026-01-15T08:00:00Z"]}"#).unwrap();
+        assert!(a.windows(2).any(|w| w == ["--keep-duration", "31536000s"]), "{a:?}");
+        let refused = |filters: &str| match argv(filters) {
+            Err(Error::BadRequest(m)) => m,
+            other => panic!("{filters}: {other:?}"),
+        };
+        assert_eq!(refused(r#"{"id":["a","b"]}"#), "filters expect only one value");
+        assert_eq!(refused(r#"{"until":["1h"],"unused-for":["2h"]}"#), r#"conflicting filters: "until" and "unused-for""#);
+        assert_eq!(refused(r#"{"until":["bad"]}"#), r#""until" filter expects a duration (e.g., '24h') or a timestamp: failed to parse value as time or duration: invalid seconds "bad": invalid syntax"#);
+        assert_eq!(refused(r#"{"mutable":["true"]}"#), "invalid filter 'mutable'");
         let (ids, space) = parse_prune("{\"id\":\"a\",\"size\":10}\n{\"id\":\"b\",\"size\":5}\n");
         assert_eq!((ids, space), (vec!["a".to_owned(), "b".to_owned()], 15));
         let rows = du_rows(r#"[{"id":"x","mutable":false,"inUse":true,"size":42,"parents":["p"],"createdAt":"2026-10-30T10:00:00Z","lastUsedAt":null,"usageCount":3,"description":"mount / from exec","recordType":"regular","shared":true}]"#);

@@ -1314,6 +1314,19 @@ EOF
   has classic-build-api-error "{\"error\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\",\"errorDetail\":{\"code\":3,\"message\":\"The command '/bin/sh -c exit 3' returned a non-zero code: 3\"}}" curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary "@$tarball" "http://engine/v1.47/build?dockerfile=Dockerfile.fail"
   for t in one base other q api; do $D rmi -f "compat-classic:$t" >/dev/null 2>&1; done
   rm -r "$ctx" "$tarball"
+
+  section "build cache prune"
+  # moby's builder accepts label and label! and prunes as if they were not
+  # given, so system prune --filter label= reaches the build cache.
+  prune_api() {
+    curl -sS --unix-socket "$SOCK" -o "$TMPDIR/cs-build-prune" -w '%{http_code} ' -X POST "http://engine/v1.47/build/prune?filters=$1" && cat "$TMPDIR/cs-build-prune"
+  }
+  has build-prune-label-accepted '200 {"CachesDeleted":' prune_api '%7B%22label%22%3A%5B%22cs-none%22%5D%2C%22label%21%22%3A%5B%22cs%3Dnone%22%5D%7D'
+  has build-prune-system-label "Total reclaimed space:" $D system prune -f --filter label=cs-build-prune-none
+  has build-prune-invalid-filter "400 {\"message\":\"failed to prune build cache: invalid filter 'nope'\"}" prune_api '%7B%22nope%22%3A%5B%22x%22%5D%7D'
+  has build-prune-one-value '400 {"message":"failed to prune build cache: filters expect only one value"}' prune_api '%7B%22id%22%3A%5B%22a%22%2C%22b%22%5D%7D'
+  has build-prune-until-timestamp '200 {"CachesDeleted":' prune_api '%7B%22until%22%3A%5B%222000-01-01T00%3A00%3A00Z%22%5D%7D'
+  rm -f "$TMPDIR/cs-build-prune"
 fi
 
 if want names; then
