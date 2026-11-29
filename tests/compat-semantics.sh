@@ -1925,6 +1925,29 @@ if want copy; then
   rm -f "$TMPDIR/cs-cp.tar"
   eq cp-in-times "/in/t 1000000000 1000000000|/in/t/sub 1100000000 1100000000|/in/t/zdir 0 0|/in/t/f 1200000000 1200000000|/in/t/l 1300000000 1300000000|/in/t/zero 0 0" $D exec cs-cp stat -c '%n %Y %X' /in/t /in/t/sub /in/t/zdir /in/t/f /in/t/l /in/t/zero
   eq cp-in-hard-link "2 same" $D exec cs-cp sh -c '[ "$(stat -c %i /in/t/f)" = "$(stat -c %i /in/t/h)" ] && echo "$(stat -c %h /in/t/f) same"'
+  # An upload may be compressed as an import may: Docker decodes bzip2 and
+  # zstd itself and runs xz from the engine host's PATH, saying what it
+  # said. The archives are made with this host's programs.
+  python3 "$tm" write >"$TMPDIR/cs-cp.tar"
+  cp_in() { api_archive cs-cp "$1" "path=$2" && echo && $D exec cs-cp cat "$2/t/sub/g"; }
+  for c in bzip2:bz2 xz:xz zstd:zst; do
+    program=${c%%:*}
+    if command -v "$program" >/dev/null 2>&1; then
+      "$program" -q -c "$TMPDIR/cs-cp.tar" >"$TMPDIR/cs-cp.tar.${c#*:}"
+      $D exec cs-cp mkdir "/in-$program"
+      eq "cp-in-$program" "200|x" cp_in "$TMPDIR/cs-cp.tar.${c#*:}" "/in-$program"
+    else
+      skip "cp-in-$program" "no $program here to make the archive"
+    fi
+  done
+  if [ -f "$TMPDIR/cs-cp.tar.xz" ]; then
+    head -c 100 "$TMPDIR/cs-cp.tar.xz" >"$TMPDIR/cs-cp-cut.tar.xz"
+    $D exec cs-cp mkdir /in-cut
+    eq cp-in-xz-cut '{"message":"exit status 1: xz: (stdin): Unexpected end of input\n"}|500' api_archive cs-cp "$TMPDIR/cs-cp-cut.tar.xz" path=/in-cut
+  else
+    skip cp-in-xz-cut "no xz here to make the archive"
+  fi
+  rm -f "$TMPDIR"/cs-cp.tar* "$TMPDIR/cs-cp-cut.tar.xz"
   cleanup
 
   section "copy owners"

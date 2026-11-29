@@ -987,30 +987,55 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
     Ok(Next::Close)
 }
 
-/// Why an import's tar could not be read: the decoder that ran over it
+/// Why an archive's tar could not be read: the decoder that ran over it
 /// failed, in the words it said it with, or reading the tar did.
 enum Undecoded<E> {
     Decoder(String),
     Read(E),
 }
 
-/// What `read` makes of the tar inside an import's body, as go-archive's
+/// How an archive `docker import` or `docker cp` sends is compressed, from
+/// its first 6 bytes, as go-archive's `DetectCompression` tells it; any
+/// other is tar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compression {
+    Tar,
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
+}
+
+impl Compression {
+    fn of(head: &[u8]) -> Compression {
+        match head {
+            [0x1f, 0x8b, 0x08, ..] => Compression::Gzip,
+            [b'B', b'Z', b'h', ..] => Compression::Bzip2,
+            [0xfd, b'7', b'z', b'X', b'Z', 0x00, ..] => Compression::Xz,
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => Compression::Zstd,
+            _ => Compression::Tar,
+        }
+    }
+}
+
+/// What `read` makes of the tar inside an archive's body, as go-archive's
 /// `DecompressStream` hands it over: tar as it is, gzip unpacked in this
 /// process, and bzip2, xz and zstd through `PROGRAM -d -c -q` on the
 /// engine's `PATH`, as Docker runs xz. Docker decodes bzip2 and zstd
 /// itself; ctrs has no decoder of its own for them, so it runs theirs and
-/// says so when there is none. A decoder that fails fails the import with
-/// its exit status and what it wrote to standard error.
+/// says so when there is none. A decoder that fails fails the read with
+/// its exit status and what it wrote to standard error. `read` runs on
+/// another thread while a program decodes.
 fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: impl FnOnce(&mut dyn io::Read) -> Result<T, E> + Send) -> Result<Result<T, Undecoded<E>>, Error> {
     use std::io::Read;
     let mut head = Vec::with_capacity(6);
     (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
-    let program = match head.as_slice() {
-        [0x1f, 0x8b, 0x08, ..] => return Ok(read(&mut flate2::read::MultiGzDecoder::new(io::Cursor::new(head).chain(body))).map_err(Undecoded::Read)),
-        [b'B', b'Z', b'h', ..] => "bzip2",
-        [0xfd, b'7', b'z', b'X', b'Z', 0x00] => "xz",
-        [0x28, 0xb5, 0x2f, 0xfd, ..] => "zstd",
-        _ => return Ok(read(&mut io::Cursor::new(head).chain(body)).map_err(Undecoded::Read)),
+    let program = match Compression::of(&head) {
+        Compression::Gzip => return Ok(read(&mut flate2::read::MultiGzDecoder::new(io::Cursor::new(head).chain(body))).map_err(Undecoded::Read)),
+        Compression::Bzip2 => "bzip2",
+        Compression::Xz => "xz",
+        Compression::Zstd => "zstd",
+        Compression::Tar => return Ok(read(&mut io::Cursor::new(head).chain(body)).map_err(Undecoded::Read)),
     };
     let spawned = std::process::Command::new(program)
         .args(["-d", "-c", "-q"])
@@ -1022,7 +1047,7 @@ fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: im
         Ok(child) => Reaped(child),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let exec = format!("exec: \"{program}\": executable file not found in $PATH");
-            return Err(Error::BadRequest(if program == "xz" { exec } else { format!("ctrs imports a {program}-compressed archive with {program} on the engine's PATH, and there is none ({exec})") }));
+            return Err(Error::BadRequest(if program == "xz" { exec } else { format!("ctrs reads a {program}-compressed archive with {program} on the engine's PATH, and there is none ({exec})") }));
         }
         Err(e) => return Err(Error::Io(e)),
     };
@@ -4029,41 +4054,25 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
     Ok(Next::KeepAlive)
 }
 
-/// `docker cp` into a container: the body is a tar archive, streamed to the
-/// guest as it arrives.
-#[derive(Debug, PartialEq)]
-enum Upload {
-    Tar,
-    Gzip,
-    Unsupported(&'static str),
-}
-
-/// What an archive upload is, from its first bytes. Docker accepts tar,
-/// gzip, bzip2, xz and zstd here; anything that isn't compressed is tar.
-fn upload_compression(head: &[u8]) -> Upload {
-    match head {
-        [0x1f, 0x8b, ..] => Upload::Gzip,
-        [b'B', b'Z', b'h', ..] => Upload::Unsupported("bzip2"),
-        [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Upload::Unsupported("xz"),
-        [0x28, 0xb5, 0x2f, 0xfd, ..] => Upload::Unsupported("zstd"),
-        _ => Upload::Tar,
-    }
-}
-
 /// A read of the upload failed. A damaged gzip archive is the client's
 /// input, as a damaged tar is (the guest refuses that one with 400).
 fn upload_error(gzip: bool, e: io::Error) -> Error {
     if gzip { Error::BadRequest(format!("the gzip archive is damaged or cut short: {e}")) } else { Error::Io(e) }
 }
 
-/// The upload as tar: `head` (its first bytes, already read) then `rest`.
-fn upload_reader<'a>(head: Vec<u8>, rest: impl io::Read + 'a) -> Result<Box<dyn io::Read + 'a>, Error> {
-    use std::io::Read;
-    match upload_compression(&head) {
-        Upload::Tar => Ok(Box::new(io::Cursor::new(head).chain(rest))),
-        Upload::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(io::Cursor::new(head).chain(rest)))),
-        Upload::Unsupported(kind) => Err(Error::BadRequest(format!("a {kind}-compressed archive isn't supported yet: send it as tar or gzip"))),
-    }
+/// Why an upload did not reach the guest whole: the copy did not open, or
+/// sending the archive to it failed.
+enum Unsent {
+    Open(Error),
+    Send(io::Error),
+}
+
+/// Opens the guest's copy into `id` and sends it the tar `archive` is.
+fn upload(engine: &Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, archive: &mut dyn io::Read) -> Result<ctrs_vmm::VsockStream, Unsent> {
+    let stream = engine.copy(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
+    let mut to_guest = std::fs::File::from(stream.fd.try_clone().map_err(Unsent::Send)?);
+    send_chunks(archive, &mut to_guest).map_err(Unsent::Send)?;
+    Ok(stream)
 }
 
 fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
@@ -4076,33 +4085,35 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
     if req.flag("noOverwriteDirNonDir") {
         flags |= copy_flags::NO_OVERWRITE_DIR_NON_DIR;
     }
-    // Docker takes the archive plain or compressed; the guest unpacks tar.
+    // Docker takes the archive plain or compressed, as import does; the
+    // guest unpacks tar.
     use std::io::Read;
     let mut body = http::Body::new(req, r);
     let mut head = Vec::with_capacity(6);
     (&mut body).take(6).read_to_end(&mut head)?;
-    let gzip = upload_compression(&head) == Upload::Gzip;
-    let mut archive = match upload_reader(head, body) {
-        Ok(a) => a,
+    let gzip = Compression::of(&head) == Compression::Gzip;
+    let sent = decompressed(Box::new(io::Cursor::new(head).chain(body)), |archive| upload(engine, id, path, flags, owner, archive));
+    // The body broke off, its decoder failed or it isn't valid gzip:
+    // the stream is dropped by now, which ends the guest's copy.
+    let stream = match sent {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(Undecoded::Read(Unsent::Open(e)))) => {
+            reply(w, Err(e), 200)?;
+            return Ok(Next::Close);
+        }
+        Ok(Err(Undecoded::Read(Unsent::Send(e)))) => {
+            error(w, upload_error(gzip, e))?;
+            return Ok(Next::Close);
+        }
+        Ok(Err(Undecoded::Decoder(why))) => {
+            error(w, Error::Io(io::Error::other(why)))?;
+            return Ok(Next::Close);
+        }
         Err(e) => {
             error(w, e)?;
             return Ok(Next::Close);
         }
     };
-    let stream = match engine.copy(id, ctrs_proto::copy_op::IN, path, flags, owner) {
-        Ok(s) => s,
-        Err(e) => {
-            reply(w, Err(e), 200)?;
-            return Ok(Next::Close);
-        }
-    };
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
-    if let Err(e) = send_chunks(&mut archive, &mut to_guest) {
-        // The body broke off or isn't valid gzip: dropping the stream ends
-        // the guest's copy.
-        error(w, upload_error(gzip, e))?;
-        return Ok(Next::Close);
-    }
     let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
     let result = match guest_frame(&mut from_guest) {
         Ok(frame) => match ctrs_proto::decode(&frame) {
@@ -4363,36 +4374,73 @@ mod tests {
     }
 
     #[test]
-    fn archive_uploads_are_sniffed() {
-        assert_eq!(upload_compression(&[0x1f, 0x8b, 8, 0, 0, 0]), Upload::Gzip);
-        assert_eq!(upload_compression(b"BZh91A"), Upload::Unsupported("bzip2"));
-        assert_eq!(upload_compression(&[0xfd, b'7', b'z', b'X', b'Z', 0]), Upload::Unsupported("xz"));
-        assert_eq!(upload_compression(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0]), Upload::Unsupported("zstd"));
-        assert_eq!(upload_compression(b"etc/ho"), Upload::Tar);
-        assert_eq!(upload_compression(b""), Upload::Tar);
+    fn archives_are_sniffed_as_go_archive_does() {
+        assert_eq!(Compression::of(&[0x1f, 0x8b, 8, 0, 0, 0]), Compression::Gzip);
+        assert_eq!(Compression::of(&[0x1f, 0x8b, 7, 0, 0, 0]), Compression::Tar, "gzip's magic includes deflate");
+        assert_eq!(Compression::of(b"BZh91A"), Compression::Bzip2);
+        assert_eq!(Compression::of(&[0xfd, b'7', b'z', b'X', b'Z', 0]), Compression::Xz);
+        assert_eq!(Compression::of(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0]), Compression::Zstd);
+        assert_eq!(Compression::of(b"etc/ho"), Compression::Tar);
+        assert_eq!(Compression::of(b""), Compression::Tar);
     }
 
-    /// DDEV's CopyIntoVolume sends a gzipped tar: the guest gets the tar.
-    #[test]
-    fn gzip_uploads_reach_the_guest_as_tar() {
-        use std::io::{Read, Write};
+    fn small_tar() -> Vec<u8> {
         let mut t = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_ustar();
         h.set_size(5);
         h.set_mode(0o644);
         h.set_entry_type(tar::EntryType::Regular);
         t.append_data(&mut h, "traefik/static_config.yaml", &b"hello"[..]).unwrap();
-        let plain = t.into_inner().unwrap();
+        t.into_inner().unwrap()
+    }
+
+    fn read_all(r: &mut dyn io::Read) -> io::Result<Vec<u8>> {
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).map(|_| v)
+    }
+
+    /// DDEV's CopyIntoVolume sends a gzipped tar: the guest gets the tar.
+    #[test]
+    fn gzip_uploads_reach_the_guest_as_tar() {
+        use std::io::Write;
+        let plain = small_tar();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&plain).unwrap();
         let gz = gz.finish().unwrap();
         for upload in [&gz, &plain] {
-            let (head, rest) = upload.split_at(6);
-            let mut got = Vec::new();
-            upload_reader(head.to_vec(), rest).ok().unwrap().read_to_end(&mut got).unwrap();
+            let Ok(Ok(got)) = decompressed(Box::new(&upload[..]), read_all) else { panic!("{} bytes did not read", upload.len()) };
             assert_eq!(got, plain);
         }
-        assert!(matches!(upload_reader(b"BZh91A".to_vec(), &b""[..]), Err(Error::BadRequest(m)) if m.contains("bzip2")));
+    }
+
+    /// bzip2, xz and zstd go through the engine host's program, as import's
+    /// and cp's archives do, and a decoder that fails says so with its exit
+    /// status and its own words, xz's as Docker's xz says them; with no
+    /// program on the PATH, the archive is refused naming it.
+    #[test]
+    fn compressed_archives_decode_through_the_hosts_program() {
+        use std::io::Write;
+        let plain = small_tar();
+        for (program, magic) in [("bzip2", &b"BZh91AY&SY"[..]), ("xz", &[0xfd, b'7', b'z', b'X', b'Z', 0, 0, 4][..]), ("zstd", &[0x28, 0xb5, 0x2f, 0xfd, 0, 0][..])] {
+            let spawned = std::process::Command::new(program).args(["-c", "-q"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn();
+            let mut child = match spawned {
+                Ok(child) => child,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let refused = decompressed(Box::new(magic), read_all);
+                    assert!(matches!(&refused, Err(Error::BadRequest(m)) if m.contains(&format!("exec: \"{program}\": executable file not found in $PATH"))), "{program} is not here");
+                    continue;
+                }
+                Err(e) => panic!("{program}: {e}"),
+            };
+            child.stdin.take().unwrap().write_all(&plain).unwrap();
+            let encoded = child.wait_with_output().unwrap().stdout;
+            let Ok(Ok(got)) = decompressed(Box::new(&encoded[..]), read_all) else { panic!("{program}'s archive did not read") };
+            assert_eq!(got, plain, "{program}");
+            match decompressed(Box::new(&encoded[..encoded.len() / 2]), read_all) {
+                Ok(Err(Undecoded::Decoder(why))) => assert!(why.starts_with("exit status ") && (program != "xz" || why == "exit status 1: xz: (stdin): Unexpected end of input\n"), "{program}: {why}"),
+                _ => panic!("a cut {program} archive reads"),
+            }
+        }
     }
 
     /// Every damaged gzip is a 400, including the ones Docker 29 accepts
@@ -4423,14 +4471,11 @@ mod tests {
             ("flipped mid-stream", flip(n / 4)),
         ];
         for (what, upload) in cases {
-            let (head, rest) = upload.split_at(6);
-            let mut archive = upload_reader(head.to_vec(), rest).ok().unwrap();
-            let e = send_chunks(&mut archive, &mut io::sink()).expect_err(what);
+            let Ok(Err(Undecoded::Read(e))) = decompressed(Box::new(&upload[..]), |tar| send_chunks(tar, &mut io::sink())) else { panic!("{what} reads") };
             assert!(matches!(upload_error(true, e), Error::BadRequest(m) if m.starts_with("the gzip archive is damaged")), "{what}");
         }
         // The undamaged one reads through.
-        let (head, rest) = good.split_at(6);
-        send_chunks(&mut upload_reader(head.to_vec(), rest).ok().unwrap(), &mut io::sink()).unwrap();
+        assert!(matches!(decompressed(Box::new(&good[..]), |tar| send_chunks(tar, &mut io::sink())), Ok(Ok(()))));
         // A plain body that breaks off stays the server-side error it was.
         assert!(matches!(upload_error(false, io::Error::other("cut")), Error::Io(_)));
     }
