@@ -19,15 +19,6 @@ Next: 206
 - **Fix with:** orchestrate
 - **Effort:** M
 
-### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
-
-- **Area:** engine · streams
-- **Where:** daemon attach/archive over the engine socket bind-mounted into a container
-- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13). The engine-wide stall half is fixed (D25, 2026-11-29: Virtualization.framework stops every vsock connection while a host-initiated connection's host socket is full; guest copy streams are now windowed). Open: stdin EOF over ssh into a devbox using the mounted socket, which did not reproduce without ssh.
-- **Recommendation:** Reproduce without ssh first (docker run -i through the mounted socket with a closing stdin, then a 512 MiB cp), find where half-close and back-pressure stall in the daemon socket relay, and add both as e2e checks.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-202 · P2 · Published-port vsock fallback relays may stall the VM under a held reader
 
 - **Area:** engine · vsock
@@ -108,6 +99,15 @@ Next: 206
 - **Recommendation:** Share one decoder module between client and engine.
 - **Fix with:** deduplicate
 - **Effort:** S
+
+### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
+
+- **Area:** engine · streams
+- **Where:** daemon attach/archive over the engine socket bind-mounted into a container
+- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13). The engine-wide stall half is fixed (D25, 2026-11-29: Virtualization.framework stops every vsock connection while a host-initiated connection's host socket is full; guest copy streams are now windowed). Open: stdin EOF over ssh into a devbox using the mounted socket, which did not reproduce without ssh.
+- **Recommendation:** Reproduce without ssh first (docker run -i through the mounted socket with a closing stdin, then a 512 MiB cp), find where half-close and back-pressure stall in the daemon socket relay, and add both as e2e checks.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
@@ -315,4 +315,3 @@ Next: 206
 - **Recommendation:** Read the response on write failure and report it, as the Docker CLI does.
 - **Fix with:** reference-parity
 - **Effort:** S
-
