@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 171
+Next: 175
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -82,15 +82,6 @@ Next: 171
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-64 · P3 · ctrs client info and --help do not list plugins
-
-- **Area:** ctrs client · plugins
-- **Where:** crates/ctrs/src/docker_client/plugins.rs; info and help rendering
-- **Problem:** Docker lists discovered plugins (with shadowed paths and errors) in docker info and docker --help; ctrs client lists none.
-- **Recommendation:** Add a plugin listing to plugins.rs and render it in info and help (C4), checked against Docker CLI 29.10.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-74 · P3 · Engine API 1.47 hides 1.48-1.54 features from clients
 
 - **Area:** ctrs · api
@@ -126,24 +117,6 @@ Next: 171
 - **Recommendation:** Report "inactive" like Docker when no swarm is configured.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-148 · P3 · manifest ignores /etc/docker/certs.d registry CA and client certificates
-
-- **Area:** client · registry
-- **Where:** docker_client/registry_client.rs
-- **Problem:** Docker reads /etc/docker/certs.d/HOST for a registry CA and client certificate; ctrs client manifest does not (C10). No oracle cell exists because Docker reads only that root-owned directory. C11: the client-side login fallback also ignores certs.d.
-- **Recommendation:** Read certs.d as Docker does and test with a private TLS registry whose CA is only there.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-149 · P3 · Client registry requests have no HTTP(S)_PROXY support
-
-- **Area:** client · registry
-- **Where:** ctrs-image http_client, docker_client manifest
-- **Problem:** Go sends manifest requests through HTTPS_PROXY/HTTP_PROXY; ctrs refuses them with a message because its HTTPS stack has no proxy support (C10). The engine also ignores proxy settings.
-- **Recommendation:** Add CONNECT proxy support to the shared HTTPS client, honoring NO_PROXY as Go does.
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-157 · P3 · Default-driver rebuilds leak one blob each (rebuild-store-bounded)
 
@@ -199,20 +172,11 @@ Next: 171
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-65 · P4 · ctrs client does not run plugin hooks (features.hooks)
-
-- **Area:** ctrs client · plugins
-- **Where:** crates/ctrs/src/docker_client/plugins.rs
-- **Problem:** Docker CLI 29.10 runs plugin hooks configured under features.hooks after commands; ctrs client ignores them.
-- **Recommendation:** Implement the hook protocol from cli-plugins/hooks with oracle cases.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-67 · P4 · Plugins over non-unix endpoints
 
 - **Area:** ctrs client · endpoints
 - **Where:** crates/ctrs/src/docker_client/endpoint.rs
-- **Problem:** ctrs client refuses non-unix endpoints, so plugins cannot reach tcp or ssh engines as under Docker.
+- **Problem:** ctrs client refuses non-unix endpoints, so plugins cannot reach tcp or ssh engines as under Docker. Lead decision 2026-11-29 under owner autonomy: implement tcp:// (with Docker's TLS flags and DOCKER_CERT_PATH/DOCKER_TLS_VERIFY) and ssh:// (exec ssh … docker system dial-stdio, as the Docker CLI does) for engine endpoints and plugins.
 - **Recommendation:** Decide the transport scope for the client before adding tcp/ssh; keep the refusal explicit until then.
 - **Fix with:** architect
 - **Effort:** M
@@ -280,49 +244,13 @@ Next: 171
 - **Fix with:** make-it-fast
 - **Effort:** M
 
-### CTRS-142 · P4 · Template len, printf verbs, %T and eq differ from Go on Docker typed values
-
-- **Area:** client · templates
-- **Where:** docker_client/template.rs
-- **Problem:** len of a MAC address, %d of a month, %T and eq on Docker typed values still differ from Go text/template (C9).
-- **Recommendation:** Port Go fmt verb handling and len/eq for the generated types.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-143 · P4 · version/info built lists name []interface {} in template errors
-
-- **Area:** client · templates
-- **Where:** docker_client version and info commands
-- **Problem:** .Server.Components, .ServerErrors and .ClientInfo.Plugins are built by the client as untyped lists, so errors name []interface {} where Docker names the real slice type (C9).
-- **Recommendation:** Build those lists as the generated moby types.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-144 · P4 · Client config gaps: empty alias target accepted, detachKeys ignored
-
-- **Area:** client · config
-- **Where:** docker_client configfile, attach/start
-- **Problem:** An alias target of empty string is accepted where Docker refuses it; attach and start ignore detachKeys from config.json (C9).
-- **Recommendation:** Refuse empty alias targets; read detachKeys as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-150 · P4 · Client TLS failures use rustls wording, not Go
 
 - **Area:** client · registry
 - **Where:** ctrs-image http_client errors
-- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake.
+- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake. C12 matched Go for webpki-verified failures (all of Linux; macOS with certs.d or SSL_CERT_FILE) and proxied non-TLS answers. Remaining: macOS platform-verifier wording and the direct-connection non-TLS answer, both waiting on smolith's verifier hook and first-record access (laputa-systems/smolith TODO, filed 2026-11-29); the lead decided against a direct h12tiny-tls-system dependency.
 - **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
 - **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-151 · P4 · stats all streaming table case flaky under a busy ctrs engine
-
-- **Area:** tests · client
-- **Where:** tests/client/run.py stats group
-- **Problem:** Failed once in the integrated cell while the engine also hosted the devbox and registries; three reruns agreed (C10).
-- **Recommendation:** Root-cause the timing dependency before deciding between a harness fix and an engine fix.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-160 · P4 · ctrs engine stop waits 150 s when the daemon is a zombie
@@ -385,6 +313,42 @@ Next: 171
 - **Where:** tests/e2e.sh export -f pty/scratch_* and bash -c subshells
 - **Problem:** e2e exports functions (export -f) and runs bash -c from PATH. The owner ~/.local/bin/bash is deliberately a /bin/sh wrapper that drops exported functions, so e2e breaks unless lanes put another bash first on PATH (D20).
 - **Recommendation:** Run subshells with "$BASH" (the interpreter running e2e) instead of PATH bash, or stop relying on exported functions; then run e2e with the owner PATH unchanged.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-171 · P4 · exec with unreadable DetachKeys runs; Docker refuses with 400 (E48)
+
+- **Area:** engine · exec
+- **Where:** daemon exec create
+- **Problem:** Docker refuses an exec whose DetachKeys cannot be parsed with 400; ctrs runs it (C12).
+- **Recommendation:** Validate DetachKeys as moby does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-172 · P4 · stats pids_stats lacks limit
+
+- **Area:** engine · stats
+- **Where:** daemon stats
+- **Problem:** Docker includes pids_stats.limit; ctrs omits it (C12).
+- **Recommendation:** Report the pids limit.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-173 · P4 · Client leftovers: hook flagValue defaults, SAN-less CN wording, remaining fmt verbs
+
+- **Area:** client
+- **Where:** docker_client hooks, http_client TLS errors, template fmt
+- **Problem:** Hooks flagValue of an unset flag gives the zero value, not the Docker flag default; a SAN-less certificate whose CN is the host is worded differently from Go; %+v, %#v, %p, %E, %G, * widths and verbs on non-Stringer structs differ (C12).
+- **Recommendation:** Carry flag defaults into hooks, match Go legacy CN wording, port the remaining fmt verbs.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-174 · P4 · manifest_auth.py cannot run on Linux
+
+- **Area:** tests · client
+- **Where:** tests/client/manifest_auth.py
+- **Problem:** The Docker CLI fails the harness setup on Linux, so the request-by-request manifest comparison runs only on macOS (C12).
+- **Recommendation:** Root-cause the CLI setup failure and run the harness on Linux.
 - **Fix with:** root-cause
 - **Effort:** S
 
