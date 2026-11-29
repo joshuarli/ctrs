@@ -93,6 +93,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -882,7 +883,7 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def setup(docker: str, host: str, env: dict[str, str], port: int = 18080) -> None:
+def setup(docker: str, host: str, env: dict[str, str], port: int) -> None:
     def d(*args: str, check: bool = True) -> Run:
         r = run([docker, "-H", host, *args], env, timeout=600)
         if check and r.code != 0:
@@ -1031,7 +1032,7 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
     parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9, c10, c12 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
-    parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
+    parser.add_argument("--port", type=int, help="host port c1-web publishes; defaults to an available port")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
     parser.add_argument("--registry-user", default="c4user:c4pass", help="its user:password")
     parser.add_argument("--tls-registry", default="", help="host:port of a second throwaway htpasswd registry, over TLS with a self-signed certificate and the same user, for the manifest cases")
@@ -1041,6 +1042,12 @@ def main() -> int:
     parser.add_argument("--client-env", action="append", default=[], metavar="KEY=VALUE", help="a variable the ctrs client cells get, after --env")
     parser.add_argument("--path", action="append", default=[], metavar="DIR", help="a directory put first on PATH, after the stub helpers")
     args = parser.parse_args()
+
+    with socket.socket() as web_socket, socket.socket() as case_socket:
+        web_socket.bind(("127.0.0.1", args.port or 0))
+        case_socket.bind(("127.0.0.1", 0))
+        web_port = web_socket.getsockname()[1]
+        case_port = case_socket.getsockname()[1]
 
     for host in (args.reference, args.ctrs):
         if not host.startswith(("unix://", "tcp://", "ssh://")):
@@ -1063,7 +1070,7 @@ def main() -> int:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    short = scratch.Short("c1cells-")
+    short = scratch.Short("c1cells-", short=args.group != "c1" or bool(args.plugins))
     work = short.target
     (work / "tmp").mkdir()
     config_dir = work / "docker-config"
@@ -1101,7 +1108,7 @@ def main() -> int:
         if v.code != 0:
             raise SystemExit(f"run.py: {label} engine at {host} does not answer: {v.err.strip()}")
         identity[f"{label}_engine"] = f"{host} {v.out.strip()}"
-        setup(args.docker, host, env, args.port)
+        setup(args.docker, host, env, web_port)
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
     user, _, password = args.registry_user.partition(":")
@@ -1128,7 +1135,7 @@ def main() -> int:
         results: dict[str, Run] = {}
         for label, host in engines.items():
             make_context(config_dir, host, extra_env.get("DOCKER_CERT_PATH", ""))
-            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "tls_registry": args.tls_registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins}
+            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "tls_registry": args.tls_registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins, "case_port": str(case_port)}
             if case.once:
                 values["since"] = str(int(time.time()) - 1)
                 for command in case.once:

@@ -31,8 +31,11 @@ def make(prefix: str) -> Path:
 class Short:
     """A new scratch directory (`target`) and a short name for it (`path`)."""
 
-    def __init__(self, prefix: str):
+    def __init__(self, prefix: str, short: bool = True):
         self.target = make(prefix)
+        if not short:
+            self.path = self.target
+            return
         while True:
             # /tmp, not TMPDIR: the name must be short whatever TMPDIR is.
             link = Path("/tmp") / f"{prefix}{secrets.token_hex(4)}"
@@ -44,5 +47,6 @@ class Short:
         self.path = link
 
     def close(self) -> None:
-        self.path.unlink(missing_ok=True)
+        if self.path != self.target:
+            self.path.unlink(missing_ok=True)
         shutil.rmtree(self.target, ignore_errors=True)
