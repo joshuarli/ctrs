@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
 use crate::store::{Image, Layer, Lease, OCI_INDEX, RunConfig, Store};
@@ -58,14 +59,15 @@ impl From<io::Error> for IngestError {
     }
 }
 
-/// Streams a layer tar into the store under `lease`, reading it as a tar
-/// on the way, as `docker import` unpacks it: an archive that is not one,
-/// or that ends early, is refused and no image may name it. Returns the
-/// blob's digest (the layer's diff ID) and size.
-pub fn ingest_tar(lease: &Lease, src: impl Read) -> Result<(String, u64), IngestError> {
+/// Reads `src` as a tar, as `docker import` unpacks its layer, writing
+/// each byte it reads to `out` too: an archive that is not one, or that
+/// ends early, is refused, named by the digest of every byte `src` had.
+/// Returns the digest of the tar, the layer's diff ID.
+pub fn read_tar(src: impl Read, out: impl Write) -> Result<String, IngestError> {
     struct Tee<R, W> {
         src: R,
         out: W,
+        digest: Sha256,
         ended: bool,
         broken: bool,
     }
@@ -73,11 +75,12 @@ pub fn ingest_tar(lease: &Lease, src: impl Read) -> Result<(String, u64), Ingest
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let n = self.src.read(buf).inspect_err(|_| self.broken = true)?;
             self.ended |= n == 0 && !buf.is_empty();
+            self.digest.update(&buf[..n]);
             self.out.write_all(&buf[..n]).inspect_err(|_| self.broken = true)?;
             Ok(n)
         }
     }
-    let mut tee = Tee { src: Capped { inner: src, left: MAX_BLOB }, out: lease.ingest()?, ended: false, broken: false };
+    let mut tee = Tee { src: Capped { inner: src, left: MAX_BLOB }, out, digest: Sha256::new(), ended: false, broken: false };
     let checked = (|| -> io::Result<()> {
         let mut archive = tar::Archive::new(&mut tee);
         for entry in archive.entries()? {
@@ -96,10 +99,10 @@ pub fn ingest_tar(lease: &Lease, src: impl Read) -> Result<(String, u64), Ingest
             (false, false) => io::Error::new(io::ErrorKind::InvalidData, "invalid tar header"),
         };
         io::copy(&mut tee, &mut io::sink())?;
-        return Err(IngestError::NotATar { digest: tee.out.discard(), why });
+        return Err(IngestError::NotATar { digest: crate::store::digest_of(tee.digest), why });
     }
     io::copy(&mut tee, &mut io::sink())?;
-    Ok(tee.out.finish()?)
+    Ok(crate::store::digest_of(tee.digest))
 }
 
 /// Reads an archive into the store. Returns the images it named. An input
@@ -471,8 +474,6 @@ mod tests {
 
     #[test]
     fn an_imported_layer_must_read_as_a_whole_tar() {
-        let dir = scratch();
-        let store = Store::open(&dir).unwrap();
         let mut tar = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_gnu();
         h.set_size(5);
@@ -480,20 +481,20 @@ mod tests {
         h.set_cksum();
         tar.append_data(&mut h, "etc/hello", &b"hello"[..]).unwrap();
         let whole = tar.into_inner().unwrap();
-        let lease = store.lease();
-        let (digest, size) = ingest_tar(&lease, &whole[..]).unwrap();
-        assert_eq!((digest, size), (crate::store::sha256_digest(&whole), whole.len() as u64));
-        let refused = |bad: &[u8]| match ingest_tar(&lease, bad) {
-            Err(IngestError::NotATar { digest, why }) => (digest, why.kind(), why.to_string()),
-            other => panic!("{other:?}"),
+        let mut copy = Vec::new();
+        let digest = read_tar(&whole[..], &mut copy).unwrap();
+        assert_eq!((digest, copy), (crate::store::sha256_digest(&whole), whole.clone()), "the diff ID, and every byte it read");
+        let refused = |bad: &[u8]| {
+            let mut copy = Vec::new();
+            match read_tar(bad, &mut copy) {
+                Err(IngestError::NotATar { digest, why }) => (digest, why.kind(), why.to_string(), copy.len()),
+                other => panic!("{other:?}"),
+            }
         };
         for bad in [&b"not a tar archive\n"[..], &whole[..600]] {
-            assert_eq!(refused(bad), (crate::store::sha256_digest(bad), io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned()), "named by the digest of all it was sent");
+            assert_eq!(refused(bad), (crate::store::sha256_digest(bad), io::ErrorKind::UnexpectedEof, "unexpected EOF".to_owned(), bad.len()), "named by the digest of all it was sent");
         }
-        assert_eq!(refused(&[7u8; 1024]), (crate::store::sha256_digest(&[7u8; 1024]), io::ErrorKind::InvalidData, "invalid tar header".to_owned()));
-        let blobs = std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
-        assert_eq!(blobs, 1, "a refused layer leaves no blob");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(refused(&[7u8; 1024]), (crate::store::sha256_digest(&[7u8; 1024]), io::ErrorKind::InvalidData, "invalid tar header".to_owned(), 1024));
     }
 
     #[test]

@@ -17,14 +17,21 @@
                                 how the header writes its uid, gid and
                                 device fields), then the key order of
                                 index.json and manifest.json
+  tar_members.py layers         each layer `docker save`'s manifest.json
+                                names: how it is compressed, from its bytes
+                                (gzip, zstd or tar), its size and digest,
+                                then the digest of the tar it decodes to
   tar_members.py owned          writes an archive of a directory o whose
                                 members have set owners (OWNERS), one a
                                 set-uid file, one a hard link to it, one a
                                 symlink, and one with ids only PAX can hold
 """
 
+import gzip
+import hashlib
 import io
 import json
+import subprocess
 import sys
 import tarfile
 
@@ -116,10 +123,28 @@ def layout() -> None:
     print("\n".join(lines))
 
 
+def layers() -> None:
+    archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+    files = {m.name: archive.extractfile(m).read() for m in archive if m.isreg()}
+    for image in json.loads(files["manifest.json"]):
+        for path in image["Layers"]:
+            data = files[path]
+            if data[:3] == b"\x1f\x8b\x08":
+                kind, tar = "gzip", gzip.decompress(data)
+            elif data[:4] == b"\x28\xb5\x2f\xfd":
+                kind, tar = "zstd", subprocess.run(["zstd", "-d", "-c", "-q"], input=data, capture_output=True, check=True).stdout
+            else:
+                kind, tar = "tar", data
+            print(f"{kind} {len(data)} sha256:{hashlib.sha256(data).hexdigest()} tar=sha256:{hashlib.sha256(tar).hexdigest()}")
+
+
 def main() -> int:
     command, wanted = sys.argv[1], sys.argv[2:]
     if command == "layout":
         layout()
+        return 0
+    if command == "layers":
+        layers()
         return 0
     if command == "write":
         write()

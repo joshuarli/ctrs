@@ -1546,6 +1546,35 @@ if want import; then
   eq import-gzip "$release" $D run --rm compat-import:gz cat /etc/alpine-release
   $D import "$imp/rootfs.tar.bz2" compat-import:bz2 >/dev/null
   eq import-bzip2 "$release" $D run --rm compat-import:bz2 cat /etc/alpine-release
+  # As moby's saveArchive: a gzip or zstd archive is the layer as it came,
+  # and the tar of any other is gzipped; the diff ID is the tar's either
+  # way. Go's gzip and this engine's differ, so a gzipped layer's bytes do.
+  layer_of() { $D save "$1" | python3 "$H/tar_members.py" layers; }
+  sha() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+  kept() { printf '%s %s sha256:%s tar=%s' "$1" "$(wc -c <"$2" | tr -d ' ')" "$(sha "$2")" "$tar_id"; }
+  tar_id=sha256:$(sha "$imp/rootfs.tar")
+  eq import-layer-gzip-kept "$(kept gzip "$imp/rootfs.tar.gz")" layer_of compat-import:gz
+  matches import-layer-tar-gzipped "^gzip [0-9]+ sha256:[0-9a-f]{64} tar=$tar_id\$" layer_of compat-import:plain
+  matches import-layer-bzip2-gzipped "^gzip [0-9]+ sha256:[0-9a-f]{64} tar=$tar_id\$" layer_of compat-import:bz2
+  # An import unpacks its layer, as a pull does, so an image no container
+  # has used counts it unpacked.
+  python3 -c 'import io, sys, tarfile, time
+with tarfile.open(sys.argv[1], "w") as t:
+    data = str(time.time_ns()).encode()
+    m = tarfile.TarInfo("fresh")
+    m.size = len(data)
+    t.addfile(m, io.BytesIO(data))' "$imp/fresh.tar"
+  $D rmi -f compat-import:fresh >/dev/null 2>&1
+  $D import "$imp/fresh.tar" compat-import:fresh >/dev/null
+  unpacked_import() {
+    unpacked_rows=$(api GET "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22compat-import%3Afresh%22%5D%7D") || return 1
+    case $unpacked_rows in
+      *'"Unpacked":'[1-9]*) echo yes ;;
+      *) printf 'no: %s\n' "$unpacked_rows" ;;
+    esac
+  }
+  eq import-size-unpacked yes unpacked_import
+  $D rmi -f compat-import:fresh >/dev/null 2>&1
   # Docker runs xz from the engine host's PATH and says what it said; the
   # archives are made with this host's xz and zstd.
   if command -v xz >/dev/null 2>&1; then
@@ -1554,6 +1583,7 @@ if want import; then
     $D rmi -f compat-import:xz >/dev/null 2>&1
     $D import "$imp/rootfs.tar.xz" compat-import:xz >/dev/null
     eq import-xz "$release" $D run --rm compat-import:xz cat /etc/alpine-release
+    matches import-layer-xz-gzipped "^gzip [0-9]+ sha256:[0-9a-f]{64} tar=$tar_id\$" layer_of compat-import:xz
     fails import-xz-cut "Error response from daemon: exit status 1: xz: (stdin): Unexpected end of input" $D import "$imp/cut.tar.xz" compat-import:bad
     $D rmi -f compat-import:xz >/dev/null 2>&1
   else
@@ -1565,6 +1595,7 @@ if want import; then
     $D rmi -f compat-import:zst >/dev/null 2>&1
     $D import "$imp/rootfs.tar.zst" compat-import:zst >/dev/null
     eq import-zstd "$release" $D run --rm compat-import:zst cat /etc/alpine-release
+    eq import-layer-zstd-kept "$(kept zstd "$imp/rootfs.tar.zst")" layer_of compat-import:zst
     $D rmi -f compat-import:zst >/dev/null 2>&1
   else
     skip import-zstd "no zstd here to make the archive"

@@ -1046,6 +1046,11 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
+/// The digest `hasher` has taken, as `sha256:HEX`.
+pub(crate) fn digest_of(hasher: Sha256) -> String {
+    format!("sha256:{}", hex(&hasher.finalize()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);

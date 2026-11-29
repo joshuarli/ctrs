@@ -910,9 +910,8 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn ht
 }
 
 /// `docker import`: a rootfs tar, from the request body or a URL, becomes
-/// the one layer of a new image. A gzip-compressed tar is unpacked on the
-/// way in; the tar streams straight into the store, read as a tar as it
-/// goes, and its digest is the diff id.
+/// the one layer of a new image, unpacked in the guest. The archive
+/// streams into the store as its layer, read as a tar on the way.
 fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
     let src = req.query("fromSrc").filter(|s| !s.is_empty()).unwrap_or("-").to_owned();
     let url = (src != "-").then(|| if src.contains("://") { src.clone() } else { format!("http://{src}") });
@@ -943,8 +942,34 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
             Ok((cfg, bytes))
         };
         let lease = engine.store.lease();
-        let (digest, size) = match decompressed(body, |tar| ctrs_image::archive::ingest_tar(&lease, tar))? {
-            Ok(layer) => layer,
+        // As moby's saveArchive: a gzip or zstd archive is the layer as it
+        // came, and the tar of any other is gzipped; the diff ID is the
+        // tar's digest either way.
+        use std::io::Read;
+        let mut body = body;
+        let mut head = Vec::with_capacity(6);
+        (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
+        let compression = Compression::of(&head);
+        let body = io::Cursor::new(head).chain(body);
+        let mut blob = lease.ingest().map_err(Error::Io)?;
+        let (read, media_type) = match compression {
+            Compression::Gzip | Compression::Zstd => {
+                let kept = Kept { src: body, out: &mut blob };
+                let media_type = if compression == Compression::Gzip { LAYER_GZIP } else { LAYER_ZSTD };
+                (decompressed(Box::new(kept), |tar| ctrs_image::archive::read_tar(tar, io::sink()))?, media_type)
+            }
+            Compression::Tar | Compression::Bzip2 | Compression::Xz => {
+                let gzipped = |tar: &mut dyn io::Read| {
+                    let mut gz = flate2::write::GzEncoder::new(&mut blob, flate2::Compression::default());
+                    let diff_id = ctrs_image::archive::read_tar(tar, &mut gz)?;
+                    gz.finish()?;
+                    Ok(diff_id)
+                };
+                (decompressed(Box::new(body), gzipped)?, LAYER_GZIP)
+            }
+        };
+        let digest = match read {
+            Ok(diff_id) => diff_id,
             Err(Undecoded::Decoder(why)) => return Err(Error::Io(io::Error::other(why))),
             Err(Undecoded::Read(ctrs_image::archive::IngestError::Io(e))) => return Err(Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}")))),
             // As Docker's containerd store says it, without the path of
@@ -958,14 +983,18 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
                 return Err(Error::Io(io::Error::new(why.kind(), format!("failed to unpack image: apply layer error for {image:?}: failed to extract layer {digest}: {why}"))));
             }
         };
+        let (layer, size) = blob.finish().map_err(Error::Io)?;
         let (cfg, bytes) = config(&digest)?;
         let mut cw = lease.ingest()?;
         io::Write::write_all(&mut cw, &bytes).map_err(Error::Io)?;
         let (config_digest, _) = cw.finish().map_err(Error::Io)?;
-        let layers = vec![ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+        let layers = vec![ctrs_image::Layer { digest: layer, size, media_type: media_type.into() }];
         let name = named.map_or_else(|| config_digest.clone(), |r| r.short());
         let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &cfg, layers).map_err(Error::Io)?;
-        engine.store.put_image(image).map_err(Error::Io)?;
+        engine.store.put_image(image.clone()).map_err(Error::Io)?;
+        // As moby's import unpacks what it made, and fails with the image
+        // recorded when that fails.
+        engine.unpack(&image).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}"))))?;
         engine.emit_image("import", &config_digest, &name);
         Ok(config_digest)
     })();
@@ -985,6 +1014,23 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         }
     }
     Ok(Next::Close)
+}
+
+const LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+/// A reader that writes each byte it reads to `out` too.
+struct Kept<R, W> {
+    src: R,
+    out: W,
+}
+
+impl<R: io::Read, W: io::Write> io::Read for Kept<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.src.read(buf)?;
+        self.out.write_all(&buf[..n])?;
+        Ok(n)
+    }
 }
 
 /// Why an archive's tar could not be read: the decoder that ran over it

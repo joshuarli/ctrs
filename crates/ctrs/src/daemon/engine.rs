@@ -2290,6 +2290,12 @@ impl Engine {
         self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
+    /// Unpacks every layer of `image` the guest does not have, as Docker's
+    /// containerd store unpacks an import. Wakes the VM.
+    pub fn unpack(&self, image: &Image) -> io::Result<()> {
+        self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))
+    }
+
     /// Unpacks a pull's layers in the guest as their downloads finish, as
     /// containerd's unpacker applies each layer once it is fetched, until
     /// `downloads` closes at the end of the pull. Layers that finish while
