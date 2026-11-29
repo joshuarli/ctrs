@@ -10,14 +10,15 @@ with the same environment and working directory, then compares the exit
 status, stdout, stderr, the query, and the body. Declared normalization:
 fields whose value is Go's zero value (false, 0, "", null, [] and {}) are
 left out on both sides, since the engine reads a missing field as that
-zero value, and `Env` compares as a set, since Docker orders the `-e`
-values by Go map iteration. Exits 0 when every case agrees.
+zero value, and `Env` and `HostConfig.Binds` compare as sets, since
+Docker orders the `-e` and `-v` values by Go map iteration. Exits 0 when every case agrees.
 """
 
 import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -86,6 +87,8 @@ def normalized(body: bytes) -> object:
     v = zeroless(v)
     if isinstance(v, dict) and "Env" in v:
         v["Env"] = sorted(v["Env"])
+    if isinstance(v, dict) and "Binds" in v.get("HostConfig", {}):
+        v["HostConfig"]["Binds"] = sorted(v["HostConfig"]["Binds"])
     return v
 
 
@@ -183,6 +186,7 @@ def main() -> int:
                         print(f"      query {q}\n      body {json.dumps(b, sort_keys=True)}")
     finally:
         engine.close()
+        shutil.rmtree(work, ignore_errors=True)
     print(f"{failed} of the selected cases differ")
     return 1 if failed else 0
 
