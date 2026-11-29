@@ -31,8 +31,12 @@ use sha2::{Digest as _, Sha256};
 use crate::reference::Reference;
 use crate::registry::Platform;
 
-/// How BuildKit marks an index entry that attests another.
-const ATTESTATION: &str = "attestation-manifest";
+/// How BuildKit marks an index entry that attests another: its
+/// `REFERENCE_TYPE` annotation is this, and `REFERENCE_DIGEST` names the
+/// manifest it attests.
+pub(crate) const ATTESTATION: &str = "attestation-manifest";
+pub(crate) const REFERENCE_TYPE: &str = "vnd.docker.reference.type";
+pub(crate) const REFERENCE_DIGEST: &str = "vnd.docker.reference.digest";
 pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub(crate) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
@@ -541,8 +545,8 @@ impl Store {
             layers = m["layers"].as_array().into_iter().flatten().filter_map(|l| l["digest"].as_str()).map(str::to_owned).collect();
         }
         let annotations = &descriptor["annotations"];
-        let kind = if annotations["vnd.docker.reference.type"].as_str() == Some(ATTESTATION) {
-            match annotations["vnd.docker.reference.digest"].as_str() {
+        let kind = if annotations[REFERENCE_TYPE].as_str() == Some(ATTESTATION) {
+            match annotations[REFERENCE_DIGEST].as_str() {
                 Some(of) => ManifestKind::Attestation { of: of.to_owned() },
                 None => ManifestKind::Unknown,
             }
@@ -853,7 +857,7 @@ pub(crate) fn media_type(m: &Value, listed_as: Option<&str>) -> String {
 
 /// The entries of an index that are images, not attestations.
 pub(crate) fn image_entries(index: &Value) -> impl Iterator<Item = &Value> {
-    index["manifests"].as_array().into_iter().flatten().filter(|m| m["annotations"]["vnd.docker.reference.type"].as_str() != Some(ATTESTATION))
+    index["manifests"].as_array().into_iter().flatten().filter(|m| m["annotations"][REFERENCE_TYPE].as_str() != Some(ATTESTATION))
 }
 
 /// The image entry of an index for `platform`, by OS and architecture.

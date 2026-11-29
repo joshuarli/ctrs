@@ -13,6 +13,10 @@ or in "no:" and what was found:
                   its Total adds an unpacked size; CONTAINER uses it
   absent          an image manifest that is not here counts nothing
   attestations    each attestation names an image manifest of the index
+  attestation-here
+                  the host manifest's attestation was pulled with it: it is
+                  available, and its content is its manifest, config and
+                  layers as `docker save` writes them
   inspect         image inspect's Size is the index plus the host's manifest,
                   config and layers
 """
@@ -75,7 +79,8 @@ def main() -> None:
 
     arch = json.load(get(sock, "/version"))["Arch"]
     host = [m for m in manifests if m["Kind"] == "image" and m["Available"] and m["ImageData"]["Platform"].get("architecture") == arch]
-    sizes, kept = saved(sock, image, {m["ID"] for m in host})
+    mine = [m for m in manifests if m["Kind"] == "attestation" and any(m["AttestationData"]["For"] == h["ID"] for h in host)]
+    sizes, kept = saved(sock, image, {m["ID"] for m in host + mine})
     content = None
     if len(host) == 1 and host[0]["ID"] in kept:
         m = json.loads(kept[host[0]["ID"]])
@@ -91,6 +96,13 @@ def main() -> None:
     images = {m["ID"] for m in manifests if m["Kind"] == "image"}
     attestations = [m for m in manifests if m["Kind"] == "attestation"]
     check("attestations", all(m["AttestationData"]["For"] in images for m in attestations), attestations)
+    here = None
+    if len(mine) == 1 and mine[0]["ID"] in kept:
+        a = json.loads(kept[mine[0]["ID"]])
+        blobs = [a["config"], *a["layers"]]
+        if all(b["digest"] in sizes for b in blobs):
+            here = sizes[mine[0]["ID"]] + sum(sizes[b["digest"]] for b in blobs)
+    check("attestation-here", here is not None and mine[0]["Available"] and mine[0]["Size"] == {"Content": here, "Total": here}, (here, mine))
 
     inspect = json.load(get(sock, f"/images/{urllib.parse.quote(image, safe='/:@')}/json"))
     index = next((d.split("@", 1)[1] for d in inspect["RepoDigests"] if "@" in d), "")

@@ -544,7 +544,7 @@ impl Client {
 
         // An index lists one manifest per platform; pick ours and fetch it.
         let index_digest = manifest.manifests.is_some().then(|| sha256_digest(&bytes));
-        let (manifest, digest, platform_bytes) = if let Some(entries) = manifest.manifests {
+        let (manifest, digest, platform_bytes, attestation) = if let Some(entries) = manifest.manifests {
             let wanted = entries.iter().find(|m| {
                 m.platform.as_ref().is_some_and(|p| p.os == platform.os && p.architecture == platform.architecture)
             });
@@ -564,12 +564,13 @@ impl Client {
                 return Err(Error::Manifest(format!("manifest {} failed digest check", entry.digest)));
             }
             let m: Manifest = serde_json::from_slice(&child).map_err(|e| Error::Manifest(e.to_string()))?;
-            (m, entry.digest.clone(), Some(child))
+            let attestation = entries.iter().find(|a| a.attests(&entry.digest)).map(|a| a.digest.clone());
+            (m, entry.digest.clone(), Some(child), attestation)
         } else {
             if reference.is_digest() && sha256_digest(&bytes) != reference.reference {
                 return Err(Error::Manifest("manifest failed digest check".into()));
             }
-            (manifest, sha256_digest(&bytes), None)
+            (manifest, sha256_digest(&bytes), None, None)
         };
         let (Some(config), Some(layers)) = (manifest.config, manifest.layers) else {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
@@ -651,6 +652,10 @@ impl Client {
         if let Some(e) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(e);
         }
+        let attestation = match attestation {
+            Some(d) => Some((self.fetch_attestation(&lease, reference, &d, cancel).map_err(stopped)?, d)),
+            None => None,
+        };
         // The record was verified when the config landed; re-read it for
         // the image metadata (created, run command).
         let cfg_bytes = store.read_config(&config.digest)?;
@@ -685,12 +690,36 @@ impl Client {
         if let Some(child) = &platform_bytes {
             keep_manifest(&lease, &image.digest, child)?;
         }
+        if let Some((bytes, digest)) = &attestation {
+            keep_manifest(&lease, digest, bytes)?;
+        }
         // Docker's containerd store runs a name as the host platform of its
         // index whenever that platform's content is here.
         let host = Platform::host_linux();
         let record = if *platform == host { image.clone() } else { store.platform_image(&image, &host)?.unwrap_or_else(|| image.clone()) };
         store.put_image(record)?;
         Ok(image)
+    }
+
+    /// The attestation manifest `digest` of the platform a pull selected,
+    /// with its config and layers fetched into the store under `lease`, as
+    /// containerd fetches it with that platform. Returns its bytes.
+    fn fetch_attestation(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, cancel: &Cancel) -> Result<Vec<u8>, Error> {
+        let (bytes, _) = self.manifest(r, digest)?;
+        if sha256_digest(&bytes) != digest {
+            return Err(Error::Manifest(format!("manifest {digest} failed digest check")));
+        }
+        let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+        for blob in m.config.iter().chain(m.layers.iter().flatten()) {
+            if lease.has_blob(&blob.digest, blob.size) {
+                continue;
+            }
+            let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
+            if got != blob.size {
+                return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
+            }
+        }
+        Ok(bytes)
     }
 
     fn manifest(&self, r: &Reference, reference: &str) -> Result<(Vec<u8>, String), Error> {
@@ -1264,6 +1293,15 @@ struct Manifest {
 struct IndexEntry {
     digest: String,
     platform: Option<PlatformJson>,
+    #[serde(default)]
+    annotations: HashMap<String, String>,
+}
+
+impl IndexEntry {
+    fn attests(&self, manifest: &str) -> bool {
+        use crate::store::{ATTESTATION, REFERENCE_DIGEST, REFERENCE_TYPE};
+        self.annotations.get(REFERENCE_TYPE).is_some_and(|t| t == ATTESTATION) && self.annotations.get(REFERENCE_DIGEST).is_some_and(|d| d == manifest)
+    }
 }
 
 #[derive(Deserialize)]
@@ -2029,6 +2067,52 @@ mod tests {
 
         store.remove_image(&image.name).unwrap();
         assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees its index and manifest too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pull_keeps_the_attestation_of_its_platform_alone() {
+        let blob = |media: &str, bytes: &[u8]| json!({"mediaType": media, "digest": digest_of(bytes), "size": bytes.len()});
+        let manifest = |cfg: &[u8], cfg_type: &str, layers: &[(&str, &[u8])]| {
+            serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": blob(cfg_type, cfg), "layers": layers.iter().map(|(t, b)| blob(t, b)).collect::<Vec<_>>()})).unwrap()
+        };
+        let arm_cfg = serde_json::to_vec(&json!({"os": "linux", "architecture": "arm64"})).unwrap();
+        let arm_layer = b"layer-arm64".to_vec();
+        let arm = manifest(&arm_cfg, "application/vnd.oci.image.config.v1+json", &[("application/vnd.oci.image.layer.v1.tar+gzip", &arm_layer)]);
+        let amd = manifest(b"{}", "application/vnd.oci.image.config.v1+json", &[]);
+        let unknown = serde_json::to_vec(&json!({"architecture": "unknown", "os": "unknown"})).unwrap();
+        let (provenance, sbom) = (b"{\"predicateType\":\"https://slsa.dev/provenance/v0.2\"}".to_vec(), b"{\"predicateType\":\"https://spdx.dev/Document\"}".to_vec());
+        let attest = |statements: &[&[u8]]| manifest(&unknown, "application/vnd.oci.image.config.v1+json", &statements.iter().map(|b| ("application/vnd.in-toto+json", *b)).collect::<Vec<_>>());
+        let (arm_att, amd_att) = (attest(&[&provenance, &sbom]), attest(&[b"other"]));
+        let entry = |m: &[u8], arch: &str| json!({"mediaType": OCI_MANIFEST, "digest": digest_of(m), "size": m.len(), "platform": {"os": "linux", "architecture": arch}});
+        let of = |m: &[u8], att: &[u8]| json!({"mediaType": OCI_MANIFEST, "digest": digest_of(att), "size": att.len(), "platform": {"os": "unknown", "architecture": "unknown"},
+            "annotations": {"vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": digest_of(m)}});
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [entry(&amd, "amd64"), entry(&arm, "arm64"), of(&amd, &amd_att), of(&arm, &arm_att)]})).unwrap();
+        let mut routes = vec![
+            ("/v2/test/repo/manifests/latest".to_owned(), "application/vnd.oci.image.index.v1+json", index.clone()),
+            (format!("/v2/test/repo/manifests/{}", digest_of(&arm)), OCI_MANIFEST, arm.clone()),
+            (format!("/v2/test/repo/manifests/{}", digest_of(&arm_att)), OCI_MANIFEST, arm_att.clone()),
+        ];
+        for b in [&arm_cfg, &arm_layer, &unknown, &provenance, &sbom] {
+            routes.push((format!("/v2/test/repo/blobs/{}", digest_of(b)), "application/octet-stream", b.clone()));
+        }
+        let dir = tmp_root("pull-attestation");
+        let store = Store::open(&dir).unwrap();
+        let (host, server) = registry_stub(routes);
+        let reference = Reference::parse(&format!("{host}/test/repo:latest")).unwrap();
+        let image = test_client().pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|_| {}).unwrap();
+        quit(&host);
+        let _ = server.join();
+
+        let here = |b: &[u8]| store.blob_path(&digest_of(b)).unwrap().is_file();
+        assert_eq!(std::fs::read(store.blob_path(&digest_of(&arm_att)).unwrap()).unwrap(), arm_att, "the attestation as the registry served it");
+        assert!([&unknown, &provenance, &sbom].iter().all(|b| here(b)), "its config and statements");
+        assert!(!here(&amd_att), "another platform's attestation is not fetched");
+        let kept = store.blobs_of(&image);
+        assert!([&arm_att, &unknown, &provenance, &sbom].iter().all(|b| kept.contains(&digest_of(b))), "the root keeps them");
+        store.remove_image(&image.name).unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees them too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
