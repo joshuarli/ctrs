@@ -148,9 +148,16 @@ pub struct Plugin {
     pub error: Option<String>,
 }
 
-/// Every plugin name with its candidate paths, highest priority first. A
-/// broken link is left out unless `debug` (`-D`) asks to see it.
-fn candidates(dirs: &[PathBuf], debug: bool) -> BTreeMap<String, Vec<PathBuf>> {
+/// Whether a broken link counts as a plugin candidate: the Docker CLI keeps
+/// one when debugging (`-D`, `DEBUG`), so the candidate fails its checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenLinks {
+    Skip,
+    Keep,
+}
+
+/// Every plugin name with its candidate paths, highest priority first.
+fn candidates(dirs: &[PathBuf], broken: BrokenLinks) -> BTreeMap<String, Vec<PathBuf>> {
     let mut found: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
@@ -159,7 +166,7 @@ fn candidates(dirs: &[PathBuf], debug: bool) -> BTreeMap<String, Vec<PathBuf>> {
         for entry in entries {
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_symlink() {
-                if !debug && std::fs::metadata(entry.path()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                if broken == BrokenLinks::Skip && std::fs::metadata(entry.path()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                     continue;
                 }
             } else if !kind.is_file() {
@@ -272,10 +279,9 @@ fn check_schema_version(version: &str) -> Result<(), String> {
 }
 
 /// The plugin a name refers to, valid or not, as the builder check looks
-/// one up; `None` when there is no candidate at all. `debug` (`-D`,
-/// `DEBUG`) keeps a broken link as a candidate.
-pub fn get(config: &Config, name: &str, debug: bool) -> Option<Plugin> {
-    let mut found = candidates(&config.plugin_dirs(), debug);
+/// one up; `None` when there is no candidate at all.
+pub fn get(config: &Config, name: &str, broken: BrokenLinks) -> Option<Plugin> {
+    let mut found = candidates(&config.plugin_dirs(), broken);
     let paths = found.remove(name)?;
     Some(validate(&paths[0]))
 }
@@ -369,8 +375,8 @@ fn forward(cli: &mut Cli, words: &[&str], args: &[String]) -> Result<(), Failure
     let buildkit = buildkit_env(&cli.env).map_err(|e| Failure::general(e.to_string()))?;
     let at = cli.argv.len() - args.len() - words.len();
     let command = cli.argv[at..].to_vec();
-    let debug = cli.globals.debug || cli.env.get_os("DEBUG").is_some();
-    let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, debug).map_err(|e| Failure::general(e.to_string()))? else {
+    let broken = if cli.globals.debug || cli.env.get_os("DEBUG").is_some() { BrokenLinks::Keep } else { BrokenLinks::Skip };
+    let Some(forwarded) = forward_to_builder(&config, &command, buildkit, &cli.env, broken).map_err(|e| Failure::general(e.to_string()))? else {
         return Err(Failure::general(format!("{p}: {p} {} with the legacy builder is not implemented; it does not fall back to Docker", words.join(" "), p = cli.program)));
     };
     let mut env = Vec::new();
@@ -447,7 +453,7 @@ struct Forwarded {
 
 /// Where a build command goes: to the builder plugin (`buildx`, or the
 /// `builder` alias), or, as `None`, to the legacy builder.
-fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool>, env: &Environment, debug: bool) -> io::Result<Option<Forwarded>> {
+fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool>, env: &Environment, broken: BrokenLinks) -> io::Result<Option<Forwarded>> {
     let mut disabled = buildkit == Some(false);
     let mut use_builder = buildkit == Some(true);
     if disabled && command.first().is_some_and(|c| c == "bake") {
@@ -462,7 +468,7 @@ fn forward_to_builder(config: &Config, command: &[String], buildkit: Option<bool
         eprint!("{BUILDKIT_DISABLED_WARNING}\n\n");
         return Ok(None);
     }
-    let problem = match get(config, alias, debug) {
+    let problem = match get(config, alias, broken) {
         None => Some(None),
         Some(p) => p.error.map(Some),
     };
@@ -727,7 +733,7 @@ struct CancelSocket {
     listener: Option<UnixListener>,
     connections: Vec<UnixStream>,
     path: Option<PathBuf>,
-    address: String,
+    address: std::ffi::OsString,
 }
 
 /// sockaddr_un's sun_path, NUL included.
@@ -746,7 +752,7 @@ impl CancelSocket {
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
         let listener = UnixListener::bind_addr(&addr).map_err(|e| io::Error::new(e.kind(), format!("plugin cancellation socket @{name}: {e}")))?;
         listener.set_nonblocking(true)?;
-        Ok(CancelSocket { listener: Some(listener), connections: Vec::new(), path: None, address: format!("@{name}") })
+        Ok(CancelSocket { listener: Some(listener), connections: Vec::new(), path: None, address: format!("@{name}").into() })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -761,7 +767,7 @@ impl CancelSocket {
             match UnixListener::bind(&path) {
                 Ok(listener) => {
                     listener.set_nonblocking(true)?;
-                    let address = path.to_string_lossy().into_owned();
+                    let address = path.clone().into_os_string();
                     return Ok(CancelSocket { listener: Some(listener), connections: Vec::new(), path: Some(path), address });
                 }
                 Err(e) => failures.push(format!("{}: {e}", path.display())),
@@ -969,7 +975,7 @@ mod tests {
         plugin(&d.join("cfg/cli-plugins"), "probe", r#"{"SchemaVersion":"0.1.0","Vendor":"cfg"}"#);
         let found = find(&cfg, "probe").unwrap();
         assert_eq!((found.path.as_path(), found.metadata.vendor.as_str()), (ours.as_path(), "extra"));
-        assert_eq!(get(&cfg, "probe", false).unwrap().path, ours);
+        assert_eq!(get(&cfg, "probe", BrokenLinks::Skip).unwrap().path, ours);
         assert_eq!(cfg.plugin_dirs()[..2], [d.join("extra"), d.join("cfg/cli-plugins")]);
         assert_eq!(cfg.plugin_dirs()[2..], SYSTEM_DIRS.map(PathBuf::from));
     }
@@ -981,7 +987,7 @@ mod tests {
         plugin(&d.join("extra"), "probe", r#"{"SchemaVersion":"0.1.0"}"#);
         plugin(&d.join("cfg/cli-plugins"), "probe", GOOD);
         assert_eq!(find(&cfg, "probe"), None);
-        assert_eq!(get(&cfg, "probe", false).unwrap().error.as_deref(), Some("plugin metadata does not define a vendor"));
+        assert_eq!(get(&cfg, "probe", BrokenLinks::Skip).unwrap().error.as_deref(), Some("plugin metadata does not define a vendor"));
     }
 
     #[test]
@@ -993,8 +999,8 @@ mod tests {
         std::os::unix::fs::symlink(d.join("nowhere"), &link).unwrap();
         let good = plugin(&d.join("cfg/cli-plugins"), "probe", GOOD);
         assert_eq!(find(&cfg, "probe").unwrap().path, good);
-        assert_eq!(get(&cfg, "probe", false).unwrap().path, good);
-        let debugged = get(&cfg, "probe", true).unwrap();
+        assert_eq!(get(&cfg, "probe", BrokenLinks::Skip).unwrap().path, good);
+        let debugged = get(&cfg, "probe", BrokenLinks::Keep).unwrap();
         assert_eq!(debugged.path, link);
         assert_eq!(debugged.error.as_deref(), Some(format!("failed to fetch metadata: fork/exec {}: no such file or directory", link.display()).as_str()));
     }
@@ -1025,7 +1031,7 @@ mod tests {
         let failing = dir.join("docker-fails");
         std::fs::write(&failing, "#!/bin/sh\nexit 3\n").unwrap();
         std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let error = |name: &str| get(&cfg, name, false).unwrap().error;
+        let error = |name: &str| get(&cfg, name, BrokenLinks::Skip).unwrap().error;
         for (name, _, want) in cases {
             assert_eq!(error(name).as_deref(), *want, "{name}");
             assert_eq!(find(&cfg, name).is_some(), want.is_none(), "{name} runs only when valid");
@@ -1034,8 +1040,8 @@ mod tests {
         assert_eq!(find(&cfg, "Upper"), None);
         assert_eq!(error("noexec").as_deref(), Some(format!("failed to fetch metadata: fork/exec {}: permission denied", dir.join("docker-noexec").display()).as_str()));
         assert_eq!(error("fails").as_deref(), Some("failed to fetch metadata: exit status 3"));
-        assert_eq!(get(&cfg, "lower", false).unwrap().metadata.vendor, "t");
-        assert_eq!(get(&cfg, "absent", false), None);
+        assert_eq!(get(&cfg, "lower", BrokenLinks::Skip).unwrap().metadata.vendor, "t");
+        assert_eq!(get(&cfg, "absent", BrokenLinks::Skip), None);
     }
 
     #[test]
@@ -1104,12 +1110,14 @@ mod tests {
         #[cfg(target_os = "linux")]
         let mut conn = {
             use std::os::linux::net::SocketAddrExt;
-            assert!(socket.address.starts_with("@docker_cli_"));
-            UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&socket.address.as_bytes()[1..]).unwrap()).unwrap()
+            let address = socket.address.to_str().unwrap();
+            assert!(address.starts_with("@docker_cli_"));
+            UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&address.as_bytes()[1..]).unwrap()).unwrap()
         };
         #[cfg(not(target_os = "linux"))]
         let mut conn = UnixStream::connect(&socket.address).unwrap();
-        assert_eq!(socket.address.len(), socket.address.rfind("docker_cli_").unwrap() + "docker_cli_".len() + 32);
+        let address = socket.address.to_str().unwrap();
+        assert_eq!(address.len(), address.rfind("docker_cli_").unwrap() + "docker_cli_".len() + 32);
         let mut fds = [libc::pollfd { fd: socket.listener.as_ref().unwrap().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
         // SAFETY: poll on one pollfd this test owns.
         unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) };
