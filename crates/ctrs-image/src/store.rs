@@ -31,6 +31,8 @@ use crate::registry::Platform;
 
 /// How BuildKit marks an index entry that attests another.
 const ATTESTATION: &str = "attestation-manifest";
+pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub(crate) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Layer {
@@ -76,10 +78,12 @@ pub struct Image {
     /// Unix seconds when this image was pulled.
     pub pulled_at: u64,
     pub config: RunConfig,
-    /// The index or manifest this image was stored from, kept whole in the
-    /// store with every platform and attestation it names, for a build or
-    /// a `docker load`: push and save replay it, and `--platform` finds
-    /// another of its platforms. None for a pull, which keeps one platform.
+    /// The index or manifest this image was stored from, kept in the store
+    /// as it came: push and save replay it, `--platform` finds another of
+    /// its platforms, and the build mirror serves it. A build or a
+    /// `docker load` keeps every platform and attestation it names; a pull
+    /// keeps the registry's root with only the pulled platform's content.
+    /// None for images recorded without one (commits, older pulls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
 }
@@ -281,14 +285,24 @@ impl Store {
         Ok(None)
     }
 
+    /// `digest` as stored, and its media type, if it is `root` or a
+    /// manifest or index `root` reaches that the store has.
+    pub fn root_manifest(&self, root: &str, digest: &str) -> Option<(Vec<u8>, String)> {
+        let (_, m) = self.root_manifests(root).into_iter().find(|(d, _)| d == digest)?;
+        Some((fs::read(self.blob_path(digest).ok()?).ok()?, media_type(&m, None)))
+    }
+
     /// Every layer of every manifest `root` reaches, with its media type.
     pub fn root_layers(&self, root: &str) -> Vec<Layer> {
         self.root_manifests(root).iter().flat_map(|(_, m)| m["layers"].as_array().into_iter().flatten().filter_map(layer_of)).collect()
     }
 
-    /// The record for one manifest of `root`, or None if its config or a
-    /// layer is not in the store.
+    /// The record for one manifest of `root`, or None if the manifest, its
+    /// config or a layer is not in the store.
     fn manifest_image(&self, name: String, root: &str, manifest: &str) -> io::Result<Option<Image>> {
+        if !self.blob_path(manifest)?.is_file() {
+            return Ok(None);
+        }
         let m = self.read_manifest(manifest)?;
         let config_digest = m["config"]["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("manifest {manifest} has no config")))?;
         let entries = m["layers"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -408,6 +422,12 @@ impl Store {
         fs::rename(&tmp, self.root.join("images.json"))?;
         fs::File::open(&self.root)?.sync_all()
     }
+}
+
+/// A manifest's or index's media type: its own, else the one its index
+/// lists, else the OCI type its shape implies.
+pub(crate) fn media_type(m: &Value, listed_as: Option<&str>) -> String {
+    m["mediaType"].as_str().or(listed_as).map(str::to_owned).unwrap_or_else(|| if m["manifests"].is_array() { OCI_INDEX } else { OCI_MANIFEST }.to_owned())
 }
 
 /// The entries of an index that are images, not attestations.

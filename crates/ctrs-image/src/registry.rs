@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::cancel::Cancel;
 use crate::tags::{next_link, version_order};
 use crate::reference::Reference;
-use crate::store::{Image, Layer, RunConfig, Store, sha256_digest};
+use crate::store::{Image, Layer, OCI_MANIFEST, RunConfig, Store, sha256_digest};
 use crate::transport::{Body, Request, Transport, with_query};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
@@ -154,9 +154,6 @@ pub enum PushProgress {
     /// the image's own platform is pushed, as Docker's containerd store does.
     OnePlatform,
 }
-
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
 /// Docker layer media types, spelled the OCI way for an OCI manifest.
 fn oci_layer_type(media_type: &str) -> &str {
@@ -515,7 +512,7 @@ impl Client {
 
         // An index lists one manifest per platform; pick ours and fetch it.
         let index_digest = manifest.manifests.is_some().then(|| sha256_digest(&bytes));
-        let (manifest, digest) = if let Some(entries) = manifest.manifests {
+        let (manifest, digest, platform_bytes) = if let Some(entries) = manifest.manifests {
             let wanted = entries.iter().find(|m| {
                 m.platform.as_ref().is_some_and(|p| p.os == platform.os && p.architecture == platform.architecture)
             });
@@ -530,17 +527,17 @@ impl Client {
                         .collect(),
                 });
             };
-            let (bytes, _) = self.manifest(reference, &entry.digest).map_err(stopped)?;
-            if sha256_digest(&bytes) != entry.digest {
+            let (child, _) = self.manifest(reference, &entry.digest).map_err(stopped)?;
+            if sha256_digest(&child) != entry.digest {
                 return Err(Error::Manifest(format!("manifest {} failed digest check", entry.digest)));
             }
-            let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
-            (m, entry.digest.clone())
+            let m: Manifest = serde_json::from_slice(&child).map_err(|e| Error::Manifest(e.to_string()))?;
+            (m, entry.digest.clone(), Some(child))
         } else {
             if reference.is_digest() && sha256_digest(&bytes) != reference.reference {
                 return Err(Error::Manifest("manifest failed digest check".into()));
             }
-            (manifest, sha256_digest(&bytes))
+            (manifest, sha256_digest(&bytes), None)
         };
         let (Some(config), Some(layers)) = (manifest.config, manifest.layers) else {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
@@ -627,6 +624,7 @@ impl Client {
         let cfg: ImageConfig = serde_json::from_slice(&cfg_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
 
         let run = cfg.config.unwrap_or_default();
+        let root = sha256_digest(&bytes);
         let image = Image {
             name: reference.short(),
             digest,
@@ -644,11 +642,15 @@ impl Client {
                 working_dir: run.working_dir.unwrap_or_default(),
                 user: run.user.unwrap_or_default(),
             },
-            root: None,
+            root: Some(root.clone()),
         };
         // The last moment a cancel can stop it: after this it is pulled.
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        keep_manifest(store, &root, &bytes)?;
+        if let Some(child) = &platform_bytes {
+            keep_manifest(store, &image.digest, child)?;
         }
         store.put_image(image.clone())?;
         Ok(image)
@@ -1038,6 +1040,15 @@ impl Client {
     }
 }
 
+fn keep_manifest(store: &Store, digest: &str, bytes: &[u8]) -> io::Result<()> {
+    if store.blob_path(digest)?.is_file() {
+        return Ok(());
+    }
+    let mut blob = store.blob_writer(digest)?;
+    blob.write_all(bytes)?;
+    blob.finish().map(drop)
+}
+
 /// What a push sends: blobs first, then manifests in order, the last under
 /// the tag and the others by digest.
 struct Upload {
@@ -1101,7 +1112,7 @@ fn add_manifest(store: &Store, digest: &str, listed_as: Option<&str>, upload: &m
         }
         upload.blobs.push((d.to_owned(), size));
     }
-    let media_type = m["mediaType"].as_str().or(listed_as).map(str::to_owned).unwrap_or_else(|| if m["manifests"].is_array() { OCI_INDEX } else { OCI_MANIFEST }.to_owned());
+    let media_type = crate::store::media_type(&m, listed_as);
     upload.manifests.push(PushedManifest { media_type, bytes });
     Ok(true)
 }
@@ -1788,6 +1799,61 @@ mod tests {
     #[test]
     fn pull_accepts_a_matching_config_and_records_the_platform() {
         pull_case("linux/arm64", image_routes("linux", Some("arm64"), None), None);
+    }
+
+    #[test]
+    fn a_pull_keeps_the_index_as_its_root_with_only_its_platform_here() {
+        let platform_manifest = |arch: &str| {
+            let layer = format!("layer-{arch}").into_bytes();
+            let cfg = serde_json::to_vec(&json!({"os": "linux", "architecture": arch, "config": {"Cmd": ["/bin/true"]}})).unwrap();
+            let m = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest_of(&cfg), "size": cfg.len()},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": digest_of(&layer), "size": layer.len()}]})).unwrap();
+            (m, cfg, layer)
+        };
+        let (arm, arm_cfg, arm_layer) = platform_manifest("arm64");
+        let (amd, _, _) = platform_manifest("amd64");
+        let entry = |m: &[u8], arch: &str| json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest_of(m), "size": m.len(), "platform": {"os": "linux", "architecture": arch}});
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [entry(&amd, "amd64"), entry(&arm, "arm64")]})).unwrap();
+        let (index_digest, arm_digest) = (digest_of(&index), digest_of(&arm));
+        let routes = vec![
+            ("/v2/test/repo/manifests/latest".to_owned(), "application/vnd.oci.image.index.v1+json", index.clone()),
+            (format!("/v2/test/repo/manifests/{arm_digest}"), "application/vnd.oci.image.manifest.v1+json", arm.clone()),
+            (format!("/v2/test/repo/blobs/{}", digest_of(&arm_cfg)), "application/vnd.oci.image.config.v1+json", arm_cfg),
+            (format!("/v2/test/repo/blobs/{}", digest_of(&arm_layer)), "application/vnd.oci.image.layer.v1.tar+gzip", arm_layer),
+        ];
+        let dir = tmp_root("pull-root");
+        let store = Store::open(&dir).unwrap();
+        let (host, server) = registry_stub(routes);
+        let reference = Reference::parse(&format!("{host}/test/repo:latest")).unwrap();
+        let image = test_client().pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|_| {}).unwrap();
+        quit(&host);
+        let _ = server.join();
+
+        assert_eq!((image.digest.as_str(), image.index_digest.as_deref(), image.root.as_deref()), (arm_digest.as_str(), Some(index_digest.as_str()), Some(index_digest.as_str())));
+        assert_eq!(std::fs::read(store.blob_path(&index_digest).unwrap()).unwrap(), index, "the index as the registry served it");
+        assert_eq!(std::fs::read(store.blob_path(&arm_digest).unwrap()).unwrap(), arm);
+        let amd64 = Platform::parse("linux/amd64").unwrap();
+        assert_eq!(store.platform_image(&image, &amd64).unwrap(), None, "a platform never pulled is not here");
+
+        let (host, server) = push_stub();
+        let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
+        let one_platform = std::sync::atomic::AtomicBool::new(false);
+        let said = |p: PushProgress| {
+            if matches!(p, PushProgress::OnePlatform) {
+                one_platform.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let (pushed, _) = test_client().push(&store, &image, &target, &said).unwrap();
+        quit(&host);
+        let puts = server.join().unwrap();
+        assert_eq!(pushed, arm_digest, "the pulled platform's own manifest");
+        assert_eq!(puts.iter().map(|(r, t, b)| (r.as_str(), t.as_str(), b.as_slice())).collect::<Vec<_>>(), vec![("v1", "application/vnd.oci.image.manifest.v1+json", arm.as_slice())]);
+        assert!(one_platform.load(std::sync::atomic::Ordering::Relaxed), "the push says it sent one platform");
+
+        store.remove_image(&image.name).unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "removing the image frees its index and manifest too");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A manifest PUT as the registry got it: (reference, content type, body).

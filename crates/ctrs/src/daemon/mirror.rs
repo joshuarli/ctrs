@@ -6,8 +6,10 @@
 //! registry ctrs has images from; a mirror that answers 404 is skipped, so
 //! anything not here comes from the registry itself. Paths carry a secret
 //! (`/v2/<token>/<registry>/<repo>/…`), so other local users can't read
-//! images through it. Manifests are made from the store's records (layers,
-//! config), the same bytes for the same image every time.
+//! images through it. An image kept with its root is served as the store
+//! keeps it: the root, and each manifest it lists that is here, so a pull's
+//! other platforms come from the registry. Other images get a manifest made
+//! from their record (layers, config), the same bytes every time.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -352,9 +354,9 @@ fn answer(conn: TcpStream, engine: &Engine) -> io::Result<()> {
     if method != "GET" && method != "HEAD" {
         return head(&mut w, "405 Method Not Allowed", "", 0);
     }
-    match lookup(engine, target.split('?').next().unwrap_or_default(), &token()) {
-        Some(Found::Manifest(bytes, digest)) => {
-            head(&mut w, "200 OK", &format!("Content-Type: application/vnd.oci.image.manifest.v1+json\r\nDocker-Content-Digest: {digest}\r\n"), bytes.len() as u64)?;
+    match lookup(&engine.store, target.split('?').next().unwrap_or_default(), &token()) {
+        Some(Found::Manifest { bytes, digest, media_type }) => {
+            head(&mut w, "200 OK", &format!("Content-Type: {media_type}\r\nDocker-Content-Digest: {digest}\r\n"), bytes.len() as u64)?;
             if method == "GET" {
                 w.write_all(&bytes)?;
             }
@@ -411,6 +413,7 @@ fn parse_push(path: &str, token: &str) -> Option<Push> {
 }
 
 const MAX_MANIFEST: u64 = 8 << 20;
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The media type of an attestation manifest's layers.
 const IN_TOTO: &str = "application/vnd.in-toto+json";
 
@@ -739,7 +742,7 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
 
 #[derive(Debug)]
 enum Found {
-    Manifest(Vec<u8>, String),
+    Manifest { bytes: Vec<u8>, digest: String, media_type: String },
     Blob(std::path::PathBuf, String),
 }
 
@@ -770,22 +773,23 @@ fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
     (!repo.is_empty() && !reference.is_empty() && !reference.contains('/')).then(|| (registry.to_owned(), repo.to_owned(), kind, reference.to_owned()))
 }
 
-fn lookup(engine: &Engine, path: &str, token: &str) -> Option<Found> {
+fn lookup(store: &ctrs_image::Store, path: &str, token: &str) -> Option<Found> {
     let (registry, repo, is_manifest, reference) = parse(path, token)?;
-    let images = engine.store.images().ok()?;
+    let images = store.images().ok()?;
     let in_repo = |i: &&Image| Reference::parse(&i.name).is_ok_and(|n| n.registry == registry && n.repository == repo);
+    let made = |i: &Image| manifest(store, i).map(|(bytes, digest)| Found::Manifest { bytes, digest, media_type: OCI_MANIFEST.to_owned() });
+    let kept = |i: &Image, digest: &str| i.root.as_deref().and_then(|root| store.root_manifest(root, digest)).map(|(bytes, media_type)| Found::Manifest { bytes, digest: digest.to_owned(), media_type });
     if is_manifest {
         if reference.starts_with("sha256:") {
-            return images.iter().filter(in_repo).find_map(|i| manifest(&engine.store, i).filter(|(_, d)| *d == reference)).map(|(b, d)| Found::Manifest(b, d));
+            return images.iter().filter(in_repo).find_map(|i| kept(i, &reference).or_else(|| made(i).filter(|f| matches!(f, Found::Manifest { digest, .. } if *digest == reference))));
         }
         let wanted = Reference::parse(&format!("{registry}/{repo}:{reference}")).ok()?.short();
         let i = images.iter().find(|i| i.name == wanted)?;
-        let (b, d) = manifest(&engine.store, i)?;
-        return Some(Found::Manifest(b, d));
+        return i.root.as_deref().and_then(|root| kept(i, root)).or_else(|| made(i));
     }
     // Only blobs of that repository's images.
-    let owned = images.iter().filter(in_repo).any(|i| i.config_digest == reference || i.layers.iter().any(|l| l.digest == reference));
-    let path = engine.store.blob_path(&reference).ok()?;
+    let owned = images.iter().filter(in_repo).any(|i| store.blobs_of(i).contains(&reference));
+    let path = store.blob_path(&reference).ok()?;
     (owned && path.is_file()).then_some(Found::Blob(path, reference))
 }
 
@@ -819,6 +823,47 @@ mod tests {
         assert_eq!(query_param("digest=sha256%3Aab%2Fcd&mount=x", "digest").as_deref(), Some("sha256:ab/cd"));
         assert_eq!(query_param("mount=sha256%3Aaa", "digest"), None);
         assert_eq!(query_param("digest=plain", "digest").as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn a_pulled_index_is_served_whole_and_its_absent_platforms_fall_through() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-root-{}", std::process::id()));
+        let store = ctrs_image::Store::open(&dir).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (config, config_size) = put(br#"{"os":"linux","architecture":"arm64","config":{}}"#);
+        let (layer, layer_size) = put(b"layer-arm64");
+        let layer_type = "application/vnd.oci.image.layer.v1.tar+gzip";
+        let arm = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_size},
+            "layers": [{"mediaType": layer_type, "digest": layer, "size": layer_size}]})).unwrap();
+        let (arm_digest, arm_size) = put(&arm);
+        let amd_digest = format!("sha256:{}", "a".repeat(64));
+        let index_type = "application/vnd.oci.image.index.v1+json";
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": index_type, "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": amd_digest, "size": 500, "platform": {"os": "linux", "architecture": "amd64"}},
+            {"mediaType": OCI_MANIFEST, "digest": arm_digest, "size": arm_size, "platform": {"os": "linux", "architecture": "arm64"}}]})).unwrap();
+        let (index_digest, _) = put(&index);
+        let layers = vec![ctrs_image::Layer { digest: layer.clone(), size: layer_size, media_type: layer_type.into() }];
+        store.put_image(Image { name: "alpine:3.22".into(), digest: arm_digest.clone(), index_digest: Some(index_digest.clone()), config_digest: config.clone(), layers, size: layer_size,
+            platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), root: Some(index_digest.clone()) }).unwrap();
+        let get = |repo: &str, what: &str| lookup(&store, &format!("/v2/tok/docker.io/library/{repo}/{what}"), "tok");
+
+        let served = |found: Option<Found>| match found {
+            Some(Found::Manifest { bytes, digest, media_type }) => Some((ctrs_image::store::sha256_digest(&bytes), digest, media_type)),
+            _ => None,
+        };
+        assert_eq!(served(get("alpine", "manifests/3.22")), Some((index_digest.clone(), index_digest.clone(), index_type.to_owned())), "the tag answers the index the pull kept");
+        assert_eq!(served(get("alpine", &format!("manifests/{index_digest}"))), Some((index_digest.clone(), index_digest.clone(), index_type.to_owned())));
+        assert_eq!(served(get("alpine", &format!("manifests/{arm_digest}"))), Some((arm_digest.clone(), arm_digest.clone(), OCI_MANIFEST.to_owned())), "the pulled platform is here");
+        assert!(get("alpine", &format!("manifests/{amd_digest}")).is_none(), "a platform never pulled comes from the registry");
+        assert!(matches!(get("alpine", &format!("blobs/{layer}")), Some(Found::Blob(_, d)) if d == layer));
+        assert!(get("other", &format!("manifests/{arm_digest}")).is_none(), "only the repository's own images");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

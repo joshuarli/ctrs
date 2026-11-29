@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::reference::Reference;
-use crate::store::{Image, Layer, RunConfig, Store};
+use crate::store::{Image, Layer, OCI_INDEX, RunConfig, Store};
 
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
@@ -24,8 +24,6 @@ const MAX_BLOB: u64 = 64 << 30;
 /// Largest whole archive kept while reading: a crafted tar of many sub-cap
 /// blobs would otherwise fill the disk. Fails closed past the budget.
 const MAX_TOTAL: u64 = 64 << 30;
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// A reader that fails once more than `left` bytes have come through.
 struct Capped<R> {
@@ -261,7 +259,7 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
 /// that is a manifest.
 fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Value> {
     let content = store.read_manifest(root)?;
-    let media_type = content["mediaType"].as_str().map(str::to_owned).unwrap_or_else(|| if content["manifests"].is_array() { OCI_INDEX } else { OCI_MANIFEST }.to_owned());
+    let media_type = crate::store::media_type(&content, None);
     let size = std::fs::metadata(store.blob_path(root)?)?.len();
     let mut annotations = serde_json::Map::new();
     if let Some(c) = content["config"]["digest"].as_str() {
