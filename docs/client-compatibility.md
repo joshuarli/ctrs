@@ -52,6 +52,27 @@ repositories, which Docker orders by Go map iteration, compare as a multiset.
 | `tests/client/plugins.py` (C2, Docker CLI 29.10.0) | 21 / 0 at `134f698` |
 | `tests/client/plugins_build.py` (C2) | ctrs 15 / 0; reference 14 / 0 plus one ctrs-only skip, as recorded by lane C2 |
 
+### Lane C4 run
+
+| Identity | Value |
+| --- | --- |
+| Source | `c6a6e0a` (lane `lane/c4-commands`), 2026-11-29, for the full four-cell run; the archive, login, logout, credential-store and plugin cases, `config.py` and the large-archive check ran again at `6dd5425` |
+| `ctrs client` | a copy of `target/debug/ctrs` with a `ctrs-client` link beside it, sha256 `f6838377d499cabf8294bb5ba6753ce46011f9ac804d1c0e993e52311fbb0d2c` at `c6a6e0a`, `f30cc7febb5d17bfa8146d313b3a3e3b965014603960ef024e7e45f1de2610d1` at `6dd5425` |
+| Docker CLI | 29.10.0, as above; buildx v0.39.0 release binary (sha256 `0190e4b9…`, the C2 pin) as the plugin |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c4ref` (`bip` 10.250.0.1/16, pool 10.251.0.0/16 size 24) on lane C4's private ctrs engine, reached at `unix:///tmp/c4ref.sock` through `tests/client/relay.py` |
+| ctrs engine | the same private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, guest `Image` `7d4cf91da6ddf710…`, initramfs `a03df925db0ade2b…` built at the lane base. It also hosts the devbox, so object counts differ (status **state**). |
+| Registry | `registry:2` with htpasswd authentication in the devbox, published to `localhost:5055` for both engines, emptied before every registry cell |
+| Credential helpers | stubs only (`osxkeychain`, `pass`, `secretservice`, `c4stub`); every cell's `PATH` is the stub directory and the system directories |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group c4`, 278 cases | Engine 205 pass, 69 differ, 4 state; Client 278 / 0; Integrated 209 pass, 69 engine gap, 0 fail |
+| The same, archive, login, logout, credential-store and plugin cases at `6dd5425` | 47 cases: Client 47 / 0; Integrated 34 pass, 13 engine gap, 0 fail |
+| `tests/client/run.py --group c1` with the C4 client | Client 80 / 0 (the engine cell differs more than C1's record because this engine hosts the devbox) |
+| `tests/client/config.py` | 81 / 0: 75 compared with Docker CLI 29.10.0 and 6 declared differences, each checked; no secret in any output |
+| `cargo test -p ctrs --test client_offline` | 11 / 0; `fixture_cases_match_the_pinned_docker_cli` now checks 72 cases (44 of them lane C4's) |
+| Large archives, a 256 MiB image (reference and ctrs engine) | `save -o`, `save` to stdout, `load -i`, `export -o` and `import`: archives byte-identical to the Docker CLI's, content hashes verified after each round trip, peak RSS 10.8 to 11.2 MiB for `ctrs client` against 28.6 to 29.3 MiB for the Docker CLI. A SIGINT during `save -o` from the reference: `ctrs client` died by SIGINT and left no file; the Docker CLI exited 1 and left a 29.8 MB partial archive at the target. |
+
 ## Global options, endpoint and configuration
 
 The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
