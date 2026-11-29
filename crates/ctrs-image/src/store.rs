@@ -885,17 +885,14 @@ mod tests {
         store.put_image(new.clone()).unwrap();
         assert_eq!(names(&store), ["app:keep", "app:v1"], "another name keeps the old image");
 
-        // Another platform of the same index, as a pull of each records: the
-        // same image under its name, not a dangling one.
         let index = format!("sha256:{}", "1".repeat(64));
         let (amd64, arm64) = (image_of(&store, "alpine:3.21", "amd64"), image_of(&store, "alpine:3.21", "arm64"));
         store.put_image(Image { root: Some(index.clone()), ..amd64 }).unwrap();
         store.put_image(Image { root: Some(index.clone()), ..arm64.clone() }).unwrap();
-        assert_eq!(names(&store), ["alpine:3.21", "app:keep", "app:v1"]);
+        assert_eq!(names(&store), ["alpine:3.21", "app:keep", "app:v1"], "two platforms of one index are one image");
 
-        // The same image put again under its name changes nothing.
         store.put_image(new).unwrap();
-        assert_eq!(names(&store), ["alpine:3.21", "app:keep", "app:v1"]);
+        assert_eq!(names(&store), ["alpine:3.21", "app:keep", "app:v1"], "the same image under its name again");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -910,11 +907,9 @@ mod tests {
         store.put_image(dangling.tagged("app:back".into())).unwrap();
         assert_eq!(names(&store), ["app:back", "app:v1"]);
 
-        // The build mirror's records are not names: one with the config of
-        // a dangling image leaves it.
         store.put_image(image_of(&store, "app:v1", "newer")).unwrap();
         store.put_record(Image { name: "b1:latest".into(), ..new.clone() }).unwrap();
-        assert_eq!(names(&store), ["app:back", "app:v1", "b1:latest", new.config_digest.as_str()]);
+        assert_eq!(names(&store), ["app:back", "app:v1", "b1:latest", new.config_digest.as_str()], "a build mirror record is not a name for the dangling image");
         fs::remove_dir_all(&root).unwrap();
     }
 
