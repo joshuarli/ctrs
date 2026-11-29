@@ -16,7 +16,8 @@ the cases that reach a certificate check are skipped. Its `/v2/` asks for
 basic credentials or for a bearer token from its `/token` realm, by mode;
 both hand out access to c11user with the password c11pass, and the token
 service hands out a refresh token when the mode says so. A second, plain
-HTTP registry answers HTTPS as an HTTP server does.
+HTTP registry answers a TLS handshake as Go's HTTP server answers a
+request it cannot read, with `400 Bad Request`.
 
 Each case runs once with each client, from the same config.json, with
 DOCKER_HOST naming an engine that gives no answer: a missing socket, a
@@ -89,7 +90,7 @@ def credential(header: str) -> str:
     return header
 
 
-def handler(registry: Registry, name: str, realm: str) -> type:
+def handler(registry: Registry, realm: str) -> type:
     good = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
 
     class Handler(BaseHTTPRequestHandler):
@@ -114,7 +115,7 @@ def handler(registry: Registry, name: str, realm: str) -> type:
             query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
             auth = self.headers.get("Authorization", "")
             with registry.lock:
-                registry.log.append({"registry": name, "method": self.command, "path": url.path,
+                registry.log.append({"method": self.command, "path": url.path,
                                      "query": query if url.path == "/token" else sorted(query), "auth": credential(auth)})
             mode = registry.mode
             if url.path == "/token":
@@ -162,14 +163,36 @@ def make_certificates(d: Path) -> tuple[Path, Path, Path]:
     return ca, cert, key
 
 
-def serve(registry: Registry, name: str, tls: ssl.SSLContext | None) -> int:
+def serve(registry: Registry, tls: ssl.SSLContext) -> int:
     server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
     port = server.server_address[1]
-    server.RequestHandlerClass = handler(registry, name, f"https://127.0.0.1:{port}")
-    if tls:
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    server.RequestHandlerClass = handler(registry, f"https://127.0.0.1:{port}")
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return port
+
+
+GO_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request"
+
+
+def serve_plain() -> int:
+    """A plain HTTP registry, as a TLS client meets one: whatever it is
+    sent, it answers Go's `400 Bad Request` and closes."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+
+    def answer() -> None:
+        while True:
+            conn, _ = listener.accept()
+            try:
+                conn.recv(65536)
+                conn.sendall(GO_BAD_REQUEST)
+            finally:
+                conn.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    return listener.getsockname()[1]
 
 
 class Engines:
@@ -285,8 +308,8 @@ def main() -> int:
             tls.load_cert_chain(str(cert), str(key))
         elif any(c.trusted for c in selected) and GO_TRUSTS_SSL_CERT_FILE:
             raise SystemExit("login_fallback.py: openssl is needed to make the registry's certificate")
-        tls_port = serve(registry, "tls", tls) if tls else 0
-        plain_port = serve(registry, "plain", None)
+        tls_port = serve(registry, tls) if tls else 0
+        plain_port = serve_plain()
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
