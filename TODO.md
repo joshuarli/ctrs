@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 52
+Next: 57
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -8,24 +8,6 @@ Next: 52
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
-- **Effort:** M
-
-### CTRS-49 · P2 · Untagged default-driver build reports an image ID that image lookup does not resolve
-
-- **Area:** ctrs · build
-- **Where:** crates/ctrs/src/daemon/buildgrpc.rs untagged result; image lookup
-- **Problem:** docker build -q . prints the index digest as the image ID; docker run of that ID fails, and the Dev Containers CLI UID rebuild FROM the tagless features image fails (compat-buildx untagged, devcontainer up-succeeds). Docker 29 resolves it.
-- **Recommendation:** Store untagged build results as dangling images reachable by the reported ID (the root since CTRS-33), with lookup by root digest, matching the reference.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-50 · P2 · Re-tagging leaves no dangling image; images dangling=true is always empty
-
-- **Area:** ctrs · images
-- **Where:** crates/ctrs-image/src/store.rs; crates/ctrs/src/daemon/api.rs images
-- **Problem:** When a tag moves to a new image, Docker keeps the old one as <none>:<none> and lists it with dangling=true; image prune removes it. ctrs keeps no untagged image, so the old one silently disappears or stays under no name.
-- **Recommendation:** Keep untagged images as dangling records, list and prune them as Docker does, sharing the untagged-build record shape.
-- **Fix with:** reference-parity
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -100,14 +82,32 @@ Next: 52
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-51 · P3 · pull --all-tags pulls only latest
+### CTRS-52 · P3 · images reference filter treats a registry port as a tag
 
-- **Area:** ctrs · pull
-- **Where:** crates/ctrs/src/daemon/api.rs pull
-- **Problem:** docker pull --all-tags (tag absent, all=1 query) pulls only latest; Docker pulls every tag of the repository.
-- **Recommendation:** List the repository tags from the registry and pull each, with an e2e case against a throwaway registry.
+- **Area:** ctrs · images
+- **Where:** crates/ctrs/src/daemon/api.rs reference_matches
+- **Problem:** docker images localhost:5056/filt/x lists nothing on ctrs; Docker 29 lists the image.
+- **Recommendation:** Parse the filter with the reference parser so a host:port prefix is not read as a tag.
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-53 · P3 · rmi by ID of an image with two tags removes one name
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs/src/daemon/api.rs image delete
+- **Problem:** Docker 29 refuses rmi <id> without -f when the image is referenced in multiple repositories, and removes every name with -f; ctrs removes one name.
+- **Recommendation:** Match the reference: refuse without force, untag all with force.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-54 · P3 · Images dropped by a rebuild leave their blobs in the store
+
+- **Area:** ctrs-image · store
+- **Where:** crates/ctrs-image/src/store.rs blob cleanup
+- **Problem:** An image a default-driver rebuild drops keeps its blobs forever; Docker 29 garbage-collects them. Freeing them naively races pulls that found a blob already present.
+- **Recommendation:** Design leases for in-flight pulls and builds, then collect unreferenced blobs.
+- **Fix with:** architect
+- **Effort:** M
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
@@ -170,5 +170,23 @@ Next: 52
 - **Problem:** Word splitting of the R command string splits a PATH entry with a space, causing 9 false failures.
 - **Recommendation:** Invoke env with quoted arguments (a function or array) instead of a command string.
 - **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-55 · P4 · pull of an unchanged image says Downloaded newer image
+
+- **Area:** ctrs · pull
+- **Where:** crates/ctrs/src/daemon/api.rs pull status
+- **Problem:** Docker 29 prints Image is up to date for an unchanged pull; ctrs prints Downloaded newer image.
+- **Recommendation:** Compare the stored digest before the final status line.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-56 · P4 · image prune reclaimed space counts shared layers
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs/src/daemon/api.rs image prune
+- **Problem:** SpaceReclaimed includes layers other images still use.
+- **Recommendation:** Count only blobs actually freed.
+- **Fix with:** reference-parity
 - **Effort:** S
 

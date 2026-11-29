@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | `8354088` for the Compose, ecosystem and e2e results; `4a83e63` for `tests/compat-buildx.sh` (default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
+| ctrs | `8354088` for the Compose, ecosystem and e2e results; `785ca09` for `tests/compat-buildx.sh` (default 168/168, container 128/128); the D1 lane head rebased on `0a2aff8` for `tests/compat-semantics.sh` (202/202 on ctrs and the reference). The Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -30,19 +30,19 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | Testcontainers | testcontainers-python 4.15.0, docker-py 7.2.0, Ryuk 0.8.1 |
 | Dev Containers | `@devcontainers/cli` 0.91.0 in `node:22-alpine` with Alpine's docker-cli 29.9.3 and buildx 0.38.1 |
 
-| Suite (at `a7d188a`) | ctrs passed / failed | Reference passed / failed |
+| Suite | ctrs passed / failed | Reference passed / failed |
 | --- | --- | --- |
-| `tests/compose.py` | 127 / 7 | 134 / 0 |
-| `tests/ecosystem/testcontainers.py` | 0 / 6 (defaults); 10 / 1 with `TESTCONTAINERS_HOST_OVERRIDE` | 11 / 0 |
-| `tests/ecosystem/devcontainer.py` | 1 / 1 | 12 / 0 |
+| `tests/compose.py` (at `785ca09`) | 134 / 0 | 134 / 0 |
+| `tests/ecosystem/testcontainers.py` (D4 lane) | 11 / 0 with defaults | 11 / 0 |
+| `tests/ecosystem/devcontainer.py` (at `785ca09`) | 12 / 0 | 12 / 0 |
 | `conformance/http/connection-close.py` | pass (D4 lane) | pass |
-| `tests/e2e.sh` (ctrs only, at `de3ba17` with the 2026-11-28 `Image`) | 531 / 0 | — |
+| `tests/e2e.sh` (ctrs only, at `785ca09` with the 2026-11-28 `Image`) | 556 / 0 | — |
 
 The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
-run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `de3ba17` run.
+run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
-**Rows:** 130 — verified 110, unqualified 8, refused 8, wrong 4. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 130 — verified 114, unqualified 8, refused 8, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 ## Containers: create fields
 
@@ -118,16 +118,16 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 | Operation | Status | Evidence | Notes |
 | --- | --- | --- | --- |
 | pull (tag, digest, platform, auth, missing) | verified | e2e `pull-*`, `rosetta-*`, `pull-auth`, `pull-no-auth` | |
-| pull `--all-tags` | wrong | `api.rs` `pull` | an absent tag pulls `latest` only |
+| pull `--all-tags` | verified | e2e `pull-all-tags*` | registry names that are not valid tags are skipped, as moby skips them |
 | push (auth, RepoDigest) | verified | e2e `push*`; compat-buildx `push`, `multiplatform-push` | built and loaded images push their stored root, so the registry digest is the RepoDigest; a root missing platforms, as a pull's does, pushes the one present, with Docker's message; after that push RepoDigests name the pushed manifest, where Docker 29 names the index |
-| tag, remove | verified | e2e `tag*`, `rmi*` | |
+| tag, remove | verified | e2e `tag*`, `rmi*`, `dangling-*` | `rmi -f` of an in-use name untags and keeps the image dangling; `rmi -f` by ID of an image a stopped container uses is refused, where Docker deletes it; `rmi` by ID of a twice-tagged image removes one name (CTRS-53) |
 | save, load (docker archive) | verified | e2e `save`, `load*`; compat-buildx `load-multiplatform-oci`, `load-sbom-oci`, save-root checks | rooted images also save as an OCI layout (`index.json`, `oci-layout`); a pull's names the registry's index; a pull keeps no attestation manifest (CTRS-44) |
 | import | unqualified | `api.rs` `import_image` | |
 | history, inspect | verified | e2e `history*`, `image-inspect-*` | |
 | search | verified | e2e `search*` | |
-| list `reference` and `dangling` filters | verified | e2e `filter-images-*` | |
+| list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*` | a `reference` with a registry port matches nothing (CTRS-52) |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
-| dangling images after a re-tag | wrong | `api.rs` `images` | ctrs keeps no untagged image; `dangling=true` is always empty |
+| dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are not collected (CTRS-54) |
 | prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images` | |
 | distribution inspect | refused | not routed | |
 
@@ -138,7 +138,7 @@ run. The bind-event checks, which failed at `8354088` on an older guest kernel, 
 | Surface | Status | Evidence | Notes |
 | --- | --- | --- | --- |
 | Default driver, `-t NAME` (with and without a tag), `--load` | verified | compat-buildx `tagged`, `load`; compose `build-default-name-normalized`, `build-result-in-local-store` | `NAME` is stored as `NAME:latest` (CTRS-22) |
-| Default driver, untagged build | wrong | compat-buildx `untagged` | the reported image ID is the index digest, which image lookup does not match yet, so `docker run $(docker build -q .)` fails |
+| Default driver, untagged build | verified | compat-buildx `untagged` | the printed ID runs in full and short form and lists as `<none>` |
 | Default driver `--push`, `-o type=image`, push without a local copy | verified | compat-buildx `push`, `output-image`, `push-nostore` | |
 | OCI, tar, local and `type=docker,dest=` exports; multiple outputs | verified | compat-buildx `oci-dest`, `tar-dest`, `local-dest`, `docker-dest`, `multi-output*` | |
 | Annotations | verified | compat-buildx `annotation-push`, `annotation-store` | |
@@ -234,7 +234,7 @@ port mappings and single project share are not adopted.
 | Testcontainers with defaults, in a container on the engine | verified | `tests/ecosystem/testcontainers.py` | 11/0 on ctrs main `791b8fc` plus the D4 lane |
 | Testcontainers with `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` | verified | same suite: Postgres, Redis, network name and alias, exec, logs, Ryuk reaping | diagnostic run |
 | Testcontainers Ryuk prune | verified | `ryuk-prune-keeps-unlabelled-images` | |
-| Dev Containers `up` with local and published features | wrong | `tests/ecosystem/devcontainer.py` `up-succeeds` | fails: the CLI's UID rebuild `FROM` the tagless features image (Build row) |
+| Dev Containers `up` with local and published features | verified | `tests/ecosystem/devcontainer.py` `up-succeeds` | |
 
 ## Running the suites
 
