@@ -749,7 +749,8 @@ case_platform() {
   local tag_json
   tag_json=$(isoc "curl -s --unix-socket ${SOCK#unix://} -w '\n%{http_code}' -X POST 'http://localhost/containers/create?platform=linux/amd64&name=rt-mismatch-$$' -H 'Content-Type: application/json' -d '{\"Image\": \"$tag\"}'")
   case "$tag_json" in
-    *"for linux/amd64"*) ok "create with platform=linux/amd64 against an arm64 image is refused: $(head -1 <<< "$tag_json")" ;;
+    *"does not provide the specified platform (linux/amd64)"*'
+404') ok "create with platform=linux/amd64 against an arm64 image is refused: $(head -1 <<< "$tag_json")" ;;
     *) miss "create mismatch: want the daemon's platform refusal, got: $tag_json"; plat_rc=1 ;;
   esac
   tag_json=$(isoc "curl -s --unix-socket ${SOCK#unix://} -w '\n%{http_code}' -X POST 'http://localhost/containers/create?platform=linux/arm64&name=rt-match-$$' -H 'Content-Type: application/json' -d '{\"Image\": \"$tag\"}'")
@@ -1361,10 +1362,10 @@ case_compatibility() {
     meta=$(iso_engine_cmd "docker image inspect -f '{{.Os}}/{{.Architecture}}' $tag" 2>&1) || { miss "inspect $tag ($meta)"; return 1; }
     [ "$meta" = "linux/$arch_expect" ] && ok "image metadata $tag → $meta" || { miss "image metadata $tag → $meta (want linux/$arch_expect)"; return 1; }
     local cid
-    cid=$(iso_engine_cmd "docker create --name elfcheck-$$-$RANDOM $tag" 2>&1) || { miss "docker create $tag ($cid)"; return 1; }
+    cid=$(iso_engine_cmd "docker create --name elfcheck-$$-$RANDOM $tag") || { miss "docker create $tag"; return 1; }
     cid=$(echo "$cid" | tr -d '\r')
     local tmpbase="/tmp/efface-$$-$RANDOM-$(basename "$elfpath")"
-    if ! iso_engine_cmd "docker cp $cid:$elfpath $tmpbase" >/dev/null 2>&1; then
+    if ! iso_engine_cmd "docker cp $cid:$elfpath $tmpbase"; then
       printf '  FAIL compat elf %s %s %s: nested docker cp %s failed\n' "$entry" "$df" "$platform" "$elfpath"
       iso_engine_cmd "docker rm -f $cid" >/dev/null 2>&1
       ISO_PRESERVE=1
