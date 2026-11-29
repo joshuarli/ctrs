@@ -130,7 +130,7 @@ fn open_output(output: &str, context: &str) -> Result<Target, Failure> {
         return Ok(Target::Stdout);
     }
     let (handlers, notes) = signals::Handlers::install(&COPY_ENDING).map_err(|e| Failure::general(super::errno_text(&e)))?;
-    let file = AtomicFile::create(Path::new(output)).map_err(|e| Failure::general(format!("{context}: {e}")))?;
+    let file = AtomicFile::create(Path::new(output), 0o600).map_err(|e| Failure::general(format!("{context}: {e}")))?;
     let guard = RemovedOnSignal::watch(handlers, notes, file.temp.clone());
     Ok(Target::File(file, guard))
 }
@@ -214,17 +214,25 @@ fn copy_out(cli: &mut Cli, mut body: impl Read, target: Target) -> Result<(), Fa
     }
 }
 
-/// `atomicwriter`: a temporary file in the target's directory, renamed
-/// over the target by [`AtomicFile::commit`].
-struct AtomicFile {
+/// `atomicwriter`: a temporary file in the target's directory, given the
+/// target's mode and renamed over it by [`AtomicFile::commit`].
+pub struct AtomicFile {
     temp: PathBuf,
     target: PathBuf,
     file: Option<File>,
     written: bool,
+    mode: u32,
+}
+
+/// `atomicwriter.WriteFile`.
+pub fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    let mut file = AtomicFile::create(path, mode)?;
+    file.write(data).map_err(|e| super::errno_text(&e))?;
+    file.commit().map_err(|e| super::errno_text(&e))
 }
 
 impl AtomicFile {
-    fn create(path: &Path) -> Result<AtomicFile, String> {
+    pub fn create(path: &Path, mode: u32) -> Result<AtomicFile, String> {
         validate_destination(path)?;
         let target = std::path::absolute(path).map_err(|e| super::errno_text(&e))?;
         let dir = target.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
@@ -236,7 +244,7 @@ impl AtomicFile {
                 std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)
             };
             match opened {
-                Ok(file) => return Ok(AtomicFile { temp, target, file: Some(file), written: false }),
+                Ok(file) => return Ok(AtomicFile { temp, target, file: Some(file), written: false, mode }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("open {}: {}", temp.display(), super::errno_text(&e))),
             }
@@ -255,7 +263,7 @@ impl AtomicFile {
         drop(file);
         let result = synced.and_then(|()| {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.temp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(&self.temp, std::fs::Permissions::from_mode(self.mode))?;
             if self.written { std::fs::rename(&self.temp, &self.target) } else { Ok(()) }
         });
         self.remove_temp();

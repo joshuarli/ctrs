@@ -235,6 +235,44 @@ impl Value {
         out
     }
 
+    /// `json.Marshal` of the value decoded into `any`: objects become Go
+    /// maps, so keys sort; numbers become float64; `<`, `>` and `&` are
+    /// escaped.
+    pub fn marshal_any(&self) -> String {
+        let mut out = String::new();
+        self.marshal_any_into(&mut out);
+        out
+    }
+
+    fn marshal_any_into(&self, out: &mut String) {
+        match self.plain() {
+            Value::Number(n) => out.push_str(&format_float_json(n.parse().unwrap_or(0.0))),
+            Value::Map(entries) => {
+                out.push('{');
+                for (i, (k, v)) in sorted(entries).into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    json_string(out, k, true);
+                    out.push(':');
+                    v.marshal_any_into(out);
+                }
+                out.push('}');
+            }
+            Value::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.marshal_any_into(out);
+                }
+                out.push(']');
+            }
+            other => other.json_into(out, true),
+        }
+    }
+
     fn json_into(&self, out: &mut String, escape_html: bool) {
         match self {
             Value::Zeroed(inner) => inner.json_into(out, escape_html),

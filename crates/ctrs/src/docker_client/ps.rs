@@ -88,7 +88,7 @@ pub fn filters_named(cli: &Cli, spec: &CommandSpec, display: &str, values: &[&st
         let Some((name, val)) = value.split_once('=') else {
             let usage = format!("{} {}", cli.program, spec.usage);
             let path = format!("{} {}", cli.program, spec.path);
-            return Err(Failure::usage(&format!("invalid argument \"{value}\" for \"{display}\" flag: bad format of filter (expected name=value)"), &usage, &path));
+            return Err(Failure::usage(&format!("invalid argument {} for \"{display}\" flag: bad format of filter (expected name=value)", super::template::go_quote(value)), &usage, &path));
         };
         let (name, val) = (name.trim().to_lowercase(), val.trim().to_owned());
         match out.iter_mut().find(|(n, _)| *n == name) {

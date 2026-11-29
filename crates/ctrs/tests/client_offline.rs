@@ -365,9 +365,12 @@ fn contexts_resolve_from_the_selected_config_directory() {
     assert_exit(&out, 0);
     std::fs::write(config.join("config.json"), r#"{"currentContext":"nonexist"}"#).unwrap();
     let out = client(&["version"], &[("DOCKER_CONFIG", &config_arg)]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).contains("\n Context:           nonexist\n"), "currentContext selects the stored context, as in Docker: {}", text(&out.stdout));
+    let out = client(&["version"], &[("DOCKER_CONFIG", &config_arg), ("DOCKER_CONTEXT", "default")]);
     assert_exit(&out, 1);
-    assert!(text(&out.stderr).starts_with("failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock;"), "currentContext must not select an engine: {}", text(&out.stderr));
-    assert_eq!(engine.targets().len(), 4);
+    assert!(text(&out.stderr).starts_with("failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock;"), "DOCKER_CONTEXT comes before currentContext: {}", text(&out.stderr));
+    assert_eq!(engine.targets().len(), 6);
     let _ = std::fs::remove_dir_all(Path::new(&config));
 }
 

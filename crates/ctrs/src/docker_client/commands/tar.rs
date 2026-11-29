@@ -97,7 +97,7 @@ fn number(field: &[u8]) -> io::Result<u64> {
     if field.first().is_some_and(|b| b & 0x80 != 0) {
         let mut v: u64 = u64::from(field[0] & 0x7f);
         for b in &field[1..] {
-            v = v.checked_mul(256).and_then(|x| x.checked_add(u64::from(*b))).ok_or_else(|| invalid("archive/tar: invalid header"))?;
+            v = v.checked_mul(256).and_then(|x| x.checked_add(u64::from(*b))).ok_or_else(|| invalid("archive/tar: invalid tar header"))?;
         }
         return Ok(v);
     }
@@ -105,8 +105,8 @@ fn number(field: &[u8]) -> io::Result<u64> {
     if text.is_empty() {
         return Ok(0);
     }
-    let s = std::str::from_utf8(&text).map_err(|_| invalid("archive/tar: invalid header"))?;
-    u64::from_str_radix(s, 8).map_err(|_| invalid("archive/tar: invalid header"))
+    let s = std::str::from_utf8(&text).map_err(|_| invalid("archive/tar: invalid tar header"))?;
+    u64::from_str_radix(s, 8).map_err(|_| invalid("archive/tar: invalid tar header"))
 }
 
 fn cstr(field: &[u8]) -> Vec<u8> {
@@ -122,7 +122,8 @@ fn pax_time(value: &str) -> Option<(i64, u32)> {
 }
 
 /// A streaming tar reader: [`Reader::next`] gives each header, and the
-/// reader itself reads that entry's data.
+/// reader itself reads that entry's data. As Go's reader does, an archive
+/// that ends inside the padding after an entry's data ends there.
 pub struct Reader<R> {
     inner: R,
     left: u64,
@@ -167,7 +168,7 @@ impl<R: Read> Reader<R> {
 
     fn read_data(&mut self, size: u64, limit: u64) -> io::Result<Vec<u8>> {
         if size > limit {
-            return Err(invalid("archive/tar: invalid header"));
+            return Err(invalid("archive/tar: invalid tar header"));
         }
         let mut data = vec![0u8; size as usize];
         if read_full(&mut self.inner, &mut data)? < data.len() {
@@ -182,9 +183,15 @@ impl<R: Read> Reader<R> {
         if self.done {
             return Ok(None);
         }
-        self.skip(self.left + self.pad)?;
+        self.skip(self.left)?;
         self.left = 0;
+        let mut pad = [0u8; BLOCK];
+        let pad_len = self.pad as usize;
         self.pad = 0;
+        if read_full(&mut self.inner, &mut pad[..pad_len])? < pad_len {
+            self.done = true;
+            return Ok(None);
+        }
         let mut pax: Vec<(String, Vec<u8>)> = Vec::new();
         let mut long_name: Option<Vec<u8>> = None;
         let mut long_link: Option<Vec<u8>> = None;
@@ -200,7 +207,7 @@ impl<R: Read> Reader<R> {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"));
                 }
                 if got == BLOCK && !block.iter().all(|b| *b == 0) {
-                    return Err(invalid("archive/tar: invalid header"));
+                    return Err(invalid("archive/tar: invalid tar header"));
                 }
                 self.done = true;
                 return Ok(None);
@@ -209,7 +216,7 @@ impl<R: Read> Reader<R> {
             let unsigned: u64 = block.iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { u64::from(*b) }).sum();
             let signed: i64 = block.iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { i64::from(*b as i8) }).sum();
             if stored != unsigned && stored as i64 != signed {
-                return Err(invalid("archive/tar: invalid header"));
+                return Err(invalid("archive/tar: invalid tar header"));
             }
             let flag = block[156];
             let size = number(&block[124..136])?;
@@ -268,7 +275,7 @@ impl<R: Read> Reader<R> {
                 match key.as_str() {
                     "path" => header.name = value,
                     "linkpath" => header.linkname = value,
-                    "size" => header.size = text.parse().map_err(|_| invalid("archive/tar: invalid header"))?,
+                    "size" => header.size = text.parse().map_err(|_| invalid("archive/tar: invalid tar header"))?,
                     "uid" => header.uid = text.parse().unwrap_or(header.uid),
                     "gid" => header.gid = text.parse().unwrap_or(header.gid),
                     "mtime" => header.mtime = pax_time(&text).unwrap_or(header.mtime),
@@ -307,13 +314,13 @@ fn parse_pax(data: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut rest = data;
     while !rest.is_empty() {
-        let space = rest.iter().position(|b| *b == b' ').ok_or_else(|| invalid("archive/tar: invalid header"))?;
-        let len: usize = std::str::from_utf8(&rest[..space]).ok().and_then(|s| s.parse().ok()).ok_or_else(|| invalid("archive/tar: invalid header"))?;
+        let space = rest.iter().position(|b| *b == b' ').ok_or_else(|| invalid("archive/tar: invalid tar header"))?;
+        let len: usize = std::str::from_utf8(&rest[..space]).ok().and_then(|s| s.parse().ok()).ok_or_else(|| invalid("archive/tar: invalid tar header"))?;
         if len <= space || len > rest.len() || rest[len - 1] != b'\n' {
-            return Err(invalid("archive/tar: invalid header"));
+            return Err(invalid("archive/tar: invalid tar header"));
         }
         let record = &rest[space + 1..len - 1];
-        let eq = record.iter().position(|b| *b == b'=').ok_or_else(|| invalid("archive/tar: invalid header"))?;
+        let eq = record.iter().position(|b| *b == b'=').ok_or_else(|| invalid("archive/tar: invalid tar header"))?;
         out.push((String::from_utf8_lossy(&record[..eq]).into_owned(), record[eq + 1..].to_vec()));
         rest = &rest[len..];
     }
@@ -408,10 +415,8 @@ fn ustar_block(h: &Header, prefix: &[u8], name: &[u8]) -> [u8; BLOCK] {
     put(&mut b, 157, 100, &h.linkname);
     b[257..263].copy_from_slice(b"ustar\0");
     b[263..265].copy_from_slice(b"00");
-    if matches!(h.kind, Kind::Char | Kind::Block) {
-        octal(&mut b, 329, 8, h.devmajor);
-        octal(&mut b, 337, 8, h.devminor);
-    }
+    octal(&mut b, 329, 8, h.devmajor);
+    octal(&mut b, 337, 8, h.devminor);
     put(&mut b, 345, 155, prefix);
     b[148..156].copy_from_slice(b"        ");
     let sum: u64 = b.iter().map(|x| u64::from(*x)).sum();

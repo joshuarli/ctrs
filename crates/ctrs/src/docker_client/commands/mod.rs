@@ -12,7 +12,7 @@ mod lifecycle;
 mod logs;
 mod run;
 mod stats;
-mod tar;
+pub mod tar;
 
 pub use attach::attach;
 pub use attach::container_attach;

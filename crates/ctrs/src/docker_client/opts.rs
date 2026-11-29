@@ -21,7 +21,7 @@ pub fn usage_error(cli: &Cli, spec: &CommandSpec, error: &str) -> Failure {
 
 /// pflag's error for a value its `Set` refused.
 pub fn invalid_flag(cli: &Cli, spec: &CommandSpec, flag: &Spec, value: &str, error: &str) -> Failure {
-    usage_error(cli, spec, &format!("invalid argument \"{value}\" for \"{}\" flag: {error}", flag.display()))
+    usage_error(cli, spec, &format!("invalid argument {} for \"{}\" flag: {error}", go_quote(value), flag.display()))
 }
 
 /// The flag named `long` in `specs`.
@@ -67,47 +67,56 @@ pub fn string_slice(values: &[&str]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// One record of Go's `encoding/csv`, as pflag reads a slice flag.
-fn csv_record(text: &str) -> Result<Vec<String>, String> {
+/// One record of Go's `encoding/csv` from a one-line value, as pflag
+/// reads a slice or map flag. Errors carry Go's 1-based byte column.
+pub fn csv_record(text: &str) -> Result<Vec<String>, String> {
+    const BARE: &str = "bare \" in non-quoted-field";
+    const QUOTE: &str = "extraneous or missing \" in quoted-field";
+    let error = |col: usize, what: &str| format!("parse error on line 1, column {col}: {what}");
+    let line = text.as_bytes();
     let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = text.chars().peekable();
-    let mut at_start = true;
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        if quoted {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    quoted = false;
-                    if !matches!(chars.peek(), None | Some(',')) {
-                        return Err(format!("parse error on line 1, column {}: extraneous or missing \" in quoted-field", field.len() + 2));
-                    }
-                }
-            } else {
-                field.push(c);
+    let mut at = 0;
+    loop {
+        if line.get(at) != Some(&b'"') {
+            let end = line[at..].iter().position(|b| *b == b',').map_or(line.len(), |i| at + i);
+            if let Some(j) = line[at..end].iter().position(|b| *b == b'"') {
+                return Err(error(at + j + 1, BARE));
             }
+            fields.push(String::from_utf8_lossy(&line[at..end]).into_owned());
+            if end == line.len() {
+                return Ok(fields);
+            }
+            at = end + 1;
             continue;
         }
-        match c {
-            ',' => {
-                fields.push(std::mem::take(&mut field));
-                at_start = true;
-                continue;
+        at += 1;
+        let mut field = Vec::new();
+        loop {
+            let Some(i) = line[at..].iter().position(|b| *b == b'"') else { return Err(error(line.len() + 1, QUOTE)) };
+            field.extend_from_slice(&line[at..at + i]);
+            at += i + 1;
+            match line.get(at) {
+                Some(b'"') => {
+                    field.push(b'"');
+                    at += 1;
+                }
+                Some(b',') => {
+                    at += 1;
+                    fields.push(String::from_utf8_lossy(&field).into_owned());
+                    break;
+                }
+                None => {
+                    fields.push(String::from_utf8_lossy(&field).into_owned());
+                    return Ok(fields);
+                }
+                Some(_) => return Err(error(at, QUOTE)),
             }
-            '"' if at_start => quoted = true,
-            '"' => return Err("parse error on line 1, column 1: bare \" in non-quoted-field".to_owned()),
-            c => field.push(c),
         }
-        at_start = false;
+        if at == line.len() {
+            fields.push(String::new());
+            return Ok(fields);
+        }
     }
-    if quoted {
-        return Err("parse error on line 1, column 1: extraneous or missing \" in quoted-field".to_owned());
-    }
-    fields.push(field);
-    Ok(fields)
 }
 
 /// `opts.ValidateLabel`.
@@ -615,6 +624,23 @@ mod tests {
     #[test]
     fn slices_and_restart_policies_parse_as_docker_does() {
         assert_eq!(string_slice(&["a,b", "\"c,d\",e"]).unwrap(), vec!["a", "b", "c,d", "e"]);
+        let bare = |col: usize| Err(format!("parse error on line 1, column {col}: bare \" in non-quoted-field"));
+        let quote = |col: usize| Err(format!("parse error on line 1, column {col}: extraneous or missing \" in quoted-field"));
+        for (input, want) in [
+            ("host=\"unix:///q\",ca=", bare(6)),
+            ("a,\"b", quote(5)),
+            ("\"a\"b,c", quote(3)),
+            ("a,\"b\"\"c\",d", Ok(vec!["a".to_owned(), "b\"c".to_owned(), "d".to_owned()])),
+            ("\"a\",", Ok(vec!["a".to_owned(), String::new()])),
+            ("a,", Ok(vec!["a".to_owned(), String::new()])),
+            ("x\"y", bare(2)),
+            ("a,b\"c", bare(4)),
+            ("\"\",\"\"", Ok(vec![String::new(), String::new()])),
+            ("a,\"b\"x", quote(5)),
+            ("\u{e9},\"q", quote(6)),
+        ] {
+            assert_eq!(csv_record(input), want, "{input}: Go's encoding/csv answer");
+        }
         assert_eq!(restart_policy("on-failure:3"), Ok(("on-failure".to_owned(), 3)));
         assert!(restart_policy(":3").is_err());
     }

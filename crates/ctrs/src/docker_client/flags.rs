@@ -44,7 +44,7 @@ impl Spec {
 
     fn accept(&self, value: String) -> Result<String, String> {
         match self.check.map(|check| check(&value)) {
-            Some(Err(e)) => Err(format!("invalid argument \"{value}\" for \"{}\" flag: {e}", self.display())),
+            Some(Err(e)) => Err(format!("invalid argument {} for \"{}\" flag: {e}", super::template::go_quote(&value), self.display())),
             _ => Ok(value),
         }
     }
@@ -124,7 +124,7 @@ pub fn parse(specs: &[Spec], args: &[String], interspersed: bool) -> Result<Pars
                 match inline.map(parse_bool) {
                     None | Some(Some(true)) => parsed.help = true,
                     Some(Some(false)) => {}
-                    Some(None) => return Err(format!("invalid argument \"{}\" for \"-h, --help\" flag: strconv.ParseBool: parsing \"{}\": invalid syntax", inline.unwrap_or(""), inline.unwrap_or(""))),
+                    Some(None) => return Err(format!("invalid argument {q} for \"-h, --help\" flag: strconv.ParseBool: parsing {q}: invalid syntax", q = super::template::go_quote(inline.unwrap_or("")))),
                 }
                 continue;
             }
@@ -195,7 +195,7 @@ pub fn parse(specs: &[Spec], args: &[String], interspersed: bool) -> Result<Pars
 fn bool_value(spec: &Spec, v: &str) -> Result<String, String> {
     match parse_bool(v) {
         Some(b) => Ok(b.to_string()),
-        None => Err(format!("invalid argument \"{v}\" for \"{}\" flag: strconv.ParseBool: parsing \"{v}\": invalid syntax", spec.display())),
+        None => Err(format!("invalid argument {q} for \"{}\" flag: strconv.ParseBool: parsing {q}: invalid syntax", spec.display(), q = super::template::go_quote(v))),
     }
 }
 
@@ -211,7 +211,7 @@ pub fn parse_bool(v: &str) -> Option<bool> {
 /// Go's `strconv.ParseInt(v, 0, 64)` as pflag's `int` flags use it, with
 /// its error text.
 pub fn parse_int(spec: &Spec, v: &str) -> Result<i64, String> {
-    super::units::parse_int(v, 64).map_err(|e| format!("invalid argument \"{v}\" for \"{}\" flag: {e}", spec.display()))
+    super::units::parse_int(v, 64).map_err(|e| format!("invalid argument {} for \"{}\" flag: {e}", super::template::go_quote(v), spec.display()))
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ mod base64;
 mod commands;
 mod container_ops;
 mod context;
+mod context_store;
 pub mod endpoint;
 pub mod flags;
 pub mod format;
@@ -156,7 +157,7 @@ pub fn parse_globals(program: &str, args: &[String]) -> Result<(GlobalOptions, V
     let parsed = flags::parse(GLOBAL_FLAGS, args, false).map_err(|e| Failure::usage(&e, &usage, program))?;
     let hosts = parsed.all("host");
     if let Some(second) = hosts.get(1) {
-        return Err(Failure::usage(&format!("invalid argument \"{second}\" for \"-H, --host\" flag: specify only one -H"), &usage, program));
+        return Err(Failure::usage(&format!("invalid argument {} for \"-H, --host\" flag: specify only one -H", template::go_quote(second)), &usage, program));
     }
     let globals = GlobalOptions {
         config: parsed.last("config").map(str::to_owned),
@@ -188,6 +189,9 @@ pub struct ConfigFile {
     pub plugins: plugins::Config,
     /// `HttpHeaders`, sent with every request.
     pub http_headers: Vec<(String, String)>,
+    /// `currentContext`: the context selected when no option or variable
+    /// selects one.
+    pub current_context: Option<String>,
     /// The whole document, for the settings other commands read
     /// (`networksFormat`, `pruneFilters`, credentials); `Null` when there
     /// is no readable file.
@@ -213,7 +217,7 @@ impl Cli {
     /// The selected endpoint; resolving it reads no socket.
     pub fn endpoint(&mut self) -> Result<&Endpoint, Failure> {
         if self.endpoint.is_none() {
-            let endpoint = endpoint::resolve(&self.globals, &self.env, &self.config_dir, crate::client::socket)?;
+            let endpoint = endpoint::resolve(&self.globals, &self.env, &self.config_dir, self.config.current_context.as_deref(), crate::client::socket)?;
             self.endpoint = Some(endpoint);
         }
         Ok(self.endpoint.as_ref().expect("resolved above"))
@@ -421,14 +425,14 @@ const SYSTEM: &[Command] = &[
 ];
 
 const CONTEXT: &[Command] = &[
-    missing("create", Section::Other, "Create a context"),
-    missing("export", Section::Other, "Export a context to a tar archive FILE or a tar stream on STDOUT."),
-    missing("import", Section::Other, "Import a context from a tar or zip file"),
+    Command { name: "create", aliases: &[], summary: "Create a context", section: Section::Other, serve: Serve::Native(context::create) },
+    Command { name: "export", aliases: &[], summary: "Export a context to a tar archive FILE or a tar stream on STDOUT.", section: Section::Other, serve: Serve::Native(context::export) },
+    Command { name: "import", aliases: &[], summary: "Import a context from a tar or zip file", section: Section::Other, serve: Serve::Native(context::import) },
     Command { name: "inspect", aliases: &[], summary: "Display detailed information on one or more contexts", section: Section::Other, serve: Serve::Native(context::inspect) },
     Command { name: "ls", aliases: &["list"], summary: "List contexts", section: Section::Other, serve: Serve::Native(context::ls) },
-    missing("rm", Section::Other, "Remove one or more contexts"),
+    Command { name: "rm", aliases: &["remove"], summary: "Remove one or more contexts", section: Section::Other, serve: Serve::Native(context::rm) },
     Command { name: "show", aliases: &[], summary: "Print the name of the current context", section: Section::Other, serve: Serve::Native(context::show) },
-    missing("update", Section::Other, "Update a context"),
+    Command { name: "update", aliases: &[], summary: "Update a context", section: Section::Other, serve: Serve::Native(context::update) },
     Command { name: "use", aliases: &[], summary: "Set the default docker context", section: Section::Other, serve: Serve::Native(context::use_context) },
 ];
 
@@ -822,7 +826,7 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
         Some(serde_json::Value::Object(map)) => map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect(),
         _ => Vec::new(),
     };
-    Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()), plugins, http_headers, document: value })
+    Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()), plugins, http_headers, current_context: text("currentContext"), document: value })
 }
 
 /// `DOCKER_CUSTOM_HEADERS`: comma-separated `key=value` pairs, which

@@ -43,9 +43,10 @@ from pathlib import Path
 import scratch
 
 PINNED_DOCKER = "29.10.0"
+# The Docker CLI the cases' setup steps run; main sets it.
+ORACLE = "docker"
 REGISTRY = "registry.c4.test:5000"
 SECRETS = ("good", "token", "c4-identity-token", "c4-wrong")
-USE_NOTE = "ctrs client: this sets the Docker CLI's current context; ctrs client itself selects an engine only with --context, -H, DOCKER_HOST or DOCKER_CONTEXT\n"
 
 STUB = """#!{python}
 import json, os, sys
@@ -193,6 +194,12 @@ class Case:
     # Run on a terminal: each (prompt, answer) types the answer once the
     # prompt has appeared; stdout and stderr are the one transcript.
     tty: list = field(default_factory=list)
+    # Docker CLI commands run in the cell before the case, as the oracle,
+    # with the cell's configuration and working directory.
+    setup: list = field(default_factory=list)
+    # For an intentional case: the declared property, given (docker,
+    # ctrs client) results; it returns the problems it finds.
+    check: object = None
 
 
 def cases() -> list[Case]:
@@ -224,7 +231,7 @@ def cases() -> list[Case]:
         Case("login empty username on a terminal", ["login", REGISTRY], config={}, tty=[("Username: ", "")]),
         Case("login keeps known keys", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={"psFormat": "{{.ID}}", "auths": {"other.test": other}, "HttpHeaders": {"X-C4": "1"}, "currentContext": "default"}, stdin="good\n"),
         Case("login keeps unknown keys", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={"x-c4-custom": {"b": [1, 2]}, "auths": {"other.test": dict(other, email="c4@example.com")}}, stdin="good\n",
-             intentional="ctrs client keeps keys Docker does not know and every other entry as it was; Docker rewrites config.json from its Go type and drops them"),
+             intentional="ctrs client keeps keys Docker does not know and every other entry as it was; Docker rewrites config.json from its Go type and drops them", check=kept_unknown_keys),
         Case("logout file store", ["logout", REGISTRY], config={"auths": {REGISTRY: {"auth": good}, "other.test": other}}),
         Case("logout helper", ["logout", REGISTRY], config={"credsStore": "c4stub", "auths": {REGISTRY: {}}}, stores={"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
         Case("logout helper missing entry", ["logout", REGISTRY], config={"credsStore": "c4stub"}),
@@ -301,24 +308,243 @@ def cases() -> list[Case]:
         ("context use no argument", ["context", "use"], {}, None),
         ("context use DOCKER_HOST", ["context", "use", "c4ctx"], ctx_env, None),
     ]:
-        note = USE_NOTE if name in ("context use", "context use default", "context use DOCKER_HOST") else ""
         if config == "endpoint":
             c.append(Case(name, args, env=env, engine=False, contexts=True, default_endpoint=True))
         else:
-            c.append(Case(name, args, config=config, env=env, engine=False, contexts=True, intentional=note))
+            c.append(Case(name, args, config=config, env=env, engine=False, contexts=True))
     c += [
-        Case("context show after use", ["context", "show"], config={"currentContext": "c4ctx"}, engine=False, contexts=True,
-             intentional="ctrs client does not follow currentContext, so its current context stays default (docs/decisions.md, C1)"),
         Case("context ls default endpoint", ["context", "ls", "--format", "{{.Name}} {{.DockerEndpoint}}"], engine=False, contexts=True,
-             intentional="the default context's endpoint is the ctrs socket, where Docker's is /var/run/docker.sock"),
+             intentional="the default context's endpoint is the ctrs socket, where Docker's is /var/run/docker.sock",
+             check=lambda d, o: [] if "default unix:///tmp/c4-config-ctrs.sock" in o["stdout"] and "default unix:///var/run/docker.sock" in d["stdout"] else [f"default endpoints: {o['stdout']!r} and {d['stdout']!r}"]),
     ]
+    return c + context_cases()
+
+
+def kept_unknown_keys(d: dict, o: dict) -> list[str]:
+    custom, entry = {"b": [1, 2]}, {"auth": base64.b64encode(b"x:y").decode(), "email": "c4@example.com"}
+    problems = []
+    kept = isinstance(o["config"], dict) and o["config"].get("x-c4-custom") == custom and o["config"]["auths"].get("other.test") == entry
+    dropped = isinstance(d["config"], dict) and "x-c4-custom" not in d["config"]
+    if not (kept and dropped):
+        problems.append("expected ctrs client to keep x-c4-custom and the other entry, and Docker to drop them")
+    if dict(comparable(o), config=None) != dict(comparable(d), config=None):
+        problems.append("differs beyond config.json")
+    return problems
+
+
+def refused_endpoint(d: dict, o: dict) -> list[str]:
+    """ctrs client refuses to write a context whose endpoint is not a Unix
+    socket and leaves the store as it was; the Docker CLI writes it."""
+    problems = []
+    if o["exit"] != 1 or "endpoints are not supported, only unix:// sockets" not in o["stderr"]:
+        problems.append(f"ctrs client should refuse: exit {o['exit']} {o['stderr']!r}")
+    if d["exit"] != 0:
+        problems.append(f"the Docker CLI should succeed: exit {d['exit']} {d['stderr']!r}")
+    if o["contexts"] != o["contexts before"]:
+        problems.append("ctrs client changed the context store")
+    return problems
+
+
+def nothing_left(d: dict, o: dict) -> list[str]:
+    """A failed command leaves nothing in ctrs client's store or working
+    directory; the Docker CLI's leaves what it wrote before the failure.
+    Exit status and messages are Docker's."""
+    problems = []
+    if (d["exit"], d["stdout"], d["stderr"]) != (o["exit"], o["stdout"], o["stderr"]):
+        problems.append(f"output differs: docker {(d['exit'], d['stderr'])!r} / ctrs client {(o['exit'], o['stderr'])!r}")
+    if o["contexts"] != o["contexts before"] or o["files"] != {}:
+        problems.append(f"ctrs client left {o['files']!r} and a changed store")
+    if d["contexts"] == d["contexts before"] and d["files"] == {}:
+        problems.append("the Docker CLI left nothing either; the case no longer shows the difference")
+    return problems
+
+
+def config_kept(d: dict, o: dict) -> list[str]:
+    """Removing the current context in use by DOCKER_CONTEXT or --context
+    rewrites Docker's config.json, clearing currentContext whatever it
+    names; ctrs client clears it only when it names the removed context."""
+    problems = []
+    if (d["exit"], d["stdout"], d["stderr"], d["contexts"]) != (o["exit"], o["stdout"], o["stderr"], o["contexts"]):
+        problems.append("output or store differs")
+    if o["config_text"] != o["config before"]:
+        problems.append(f"ctrs client rewrote config.json: {o['config_text']!r}")
+    if d["config_text"] == d["config before"]:
+        problems.append("the Docker CLI kept config.json too; the case no longer shows the difference")
+    return problems
+
+
+def context_cases() -> list[Case]:
+    """Lane C7: context create, export, import, rm and update, and
+    currentContext selecting the endpoint. Each cell starts from the c4ctx
+    context; `{fixtures}` is tests/client/fixtures and `{archives}` the
+    import archives this run makes (`make_archives`)."""
+    host = {"DOCKER_HOST": "unix:///tmp/c7-config-host.sock"}
+    tls = ["context", "create", "c7tls", "--docker", "host=unix:///tmp/c7-tls.sock,ca={fixtures}/c7-ca.pem,cert={fixtures}/c7-cert.pem,key={fixtures}/c7-key.pem,skip-tls-verify=true"]
+    c = []
+
+    def add(name: str, *args: str, **kw) -> None:
+        c.append(Case(name, list(args), engine=kw.pop("engine", False), contexts=True, **kw))
+
+    for command in ("create", "export", "import", "rm", "update"):
+        add(f"context {command} help", "context", command, "--help")
+    add("context create", "context", "create", "c7a", "--description", "a <b>&", "--docker", "host=unix:///tmp/c7.sock")
+    add("context create exists", "context", "create", "c4ctx", "--docker", "host=unix:///tmp/c7.sock")
+    add("context create reserved", "context", "create", "default", "--docker", "host=unix:///tmp/c7.sock")
+    add("context create invalid name", "context", "create", "Bad!", "--docker", "host=unix:///tmp/c7.sock")
+    add("context create no argument", "context", "create")
+    add("context create unknown key", "context", "create", "c7b", "--docker", "host=unix:///tmp/c7.sock,bogus=1")
+    add("context create bad bool", "context", "create", "c7b", "--docker", "host=unix:///tmp/c7.sock,skip-tls-verify=maybe")
+    add("context create missing ca", "context", "create", "c7b", "--docker", "host=unix:///tmp/c7.sock,ca=/nonexistent/c7-ca.pem")
+    add("context create docker and from", "context", "create", "c7b", "--docker", "host=unix:///tmp/c7.sock", "--from", "c4ctx")
+    add("context create docker no value", "context", "create", "c7b", "--docker", "nokey")
+    add("context create docker bad csv", "context", "create", "c7b", "--docker", 'host="unix:///tmp/c7.sock",ca=')
+    add("context create empty unix host", "context", "create", "c7b", "--docker", "host=unix://")
+    add("context create host without scheme", "context", "create", "c7b", "--docker", "host=/tmp/c7.sock")
+    add("context create empty host", "context", "create", "c7b", "--docker", "host=")
+    add("context create docker twice", "context", "create", "c7b", "--docker", "host=unix:///tmp/c7.sock", "--docker", "skip-tls-verify=1")
+    add("context create docker from", "context", "create", "c7b", "--docker", "from=c4ctx", "--description", "copied")
+    add("context create docker from missing", "context", "create", "c7b", "--docker", "from=c7-nosuch")
+    add("context create from", "context", "create", "c7b", "--from", "c4ctx", "--description", "from c4ctx")
+    add("context create from tls", "context", "create", "c7b", "--from", "c7tls", setup=[tls])
+    add("context create from missing", "context", "create", "c7b", "--from", "c7-nosuch")
+    add("context create from current", "context", "create", "c7b", env=host)
+    add("context create from host flag", "-H", "unix:///tmp/c7-flag.sock", "context", "create", "c7b")
+    add("context create from current context", "context", "create", "c7b", config={"currentContext": "c4ctx"})
+    add("context create tls", *tls)
+    add("context create tcp", "context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+    add("context create from tcp", "context", "create", "c7b", "--from", "c7tcp", setup=[["context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375"]], intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+
+    add("context export", "context", "export", "c4ctx")
+    add("context export stdout", "context", "export", "c4ctx", "-")
+    add("context export file", "context", "export", "c4ctx", "c7.tar")
+    add("context export tls", "context", "export", "c7tls", "-", setup=[tls])
+    add("context export default", "context", "export", "default", "-", env=host)
+    add("context export exists", "context", "export", "c4ctx", "c7.tar", setup=[["context", "export", "c4ctx", "c7.tar"]])
+    add("context export missing", "context", "export", "c7-nosuch", intentional="no empty archive is left after a failed export", check=nothing_left)
+    add("context export missing to stdout", "context", "export", "c7-nosuch", "-")
+    add("context export invalid name", "context", "export", "Bad!")
+    add("context export bad directory", "context", "export", "c4ctx", "/nonexistent/c7.tar")
+    add("context export no argument", "context", "export")
+    add("context export tcp", "context", "export", "c7tcp", "-", setup=[["context", "create", "c7tcp", "--docker", "host=tcp://192.0.2.1:2375"]])
+
+    add("context import", "context", "import", "c7i", "c4.dockercontext", setup=[["context", "export", "c4ctx", "c4.dockercontext"]])
+    add("context import tls", "context", "import", "c7i", "tls.tar", setup=[tls, ["context", "export", "c7tls", "tls.tar"]])
+    add("context import stdin", "context", "import", "c7i", "-", stdin="@archives/ok.tar")
+    add("context import exists", "context", "import", "c4ctx", "{archives}/ok.tar")
+    add("context import reserved", "context", "import", "default", "{archives}/ok.tar")
+    add("context import missing file", "context", "import", "c7i", "c7-nosuch.tar")
+    add("context import not a tar", "context", "import", "c7i", "{fixtures}/notatar.txt")
+    add("context import short stdin", "context", "import", "c7i", "-", stdin="hi\n")
+    add("context import empty stdin", "context", "import", "c7i", "-")
+    add("context import random", "context", "import", "c7i", "{archives}/random.bin")
+    add("context import untyped", "context", "import", "c7i", "{archives}/ok.tar")
+    add("context import pax", "context", "import", "c7i", "{archives}/pax.tar")
+    add("context import zip", "context", "import", "c7i", "{archives}/ok.zip")
+    add("context import stored zip", "context", "import", "c7i", "{archives}/stored.zip")
+    add("context import bzip2 zip", "context", "import", "c7i", "{archives}/bzip2.zip")
+    add("context import bad zip", "context", "import", "c7i", "{archives}/bad.zip")
+    add("context import no metadata", "context", "import", "c7i", "{archives}/nometa.tar")
+    add("context import bad json", "context", "import", "c7i", "{archives}/badjson.tar")
+    add("context import array json", "context", "import", "c7i", "{archives}/arrayjson.tar")
+    add("context import endpoints string", "context", "import", "c7i", "{archives}/epstring.tar")
+    add("context import truncated", "context", "import", "c7i", "{archives}/truncated.tar")
+    for bad in ("badpath", "dotdot", "shallow"):
+        add(f"context import {bad}", "context", "import", "c7i", f"{{archives}}/{bad}.tar", intentional="a failed import leaves no half-imported context", check=nothing_left)
+    add("context import tcp", "context", "import", "c7i", "{archives}/tcp.tar", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+
+    add("context rm", "context", "rm", "c4ctx")
+    add("context remove alias", "context", "remove", "c4ctx")
+    add("context rm several", "context", "rm", "c4ctx", "c4ctx", "c7-nosuch", "default")
+    add("context rm no argument", "context", "rm")
+    add("context rm force missing", "context", "rm", "-f", "c7-nosuch")
+    add("context rm tls", "context", "rm", "c7tls", setup=[tls])
+    add("context rm current", "context", "rm", "c4ctx", config={"currentContext": "c4ctx"})
+    add("context rm current forced", "context", "rm", "-f", "c4ctx", config={"currentContext": "c4ctx", "psFormat": "{{.ID}}"})
+    add("context rm DOCKER_CONTEXT", "context", "rm", "c4ctx", env={"DOCKER_CONTEXT": "c4ctx"})
+    add("context rm DOCKER_CONTEXT forced", "context", "rm", "-f", "c4ctx", env={"DOCKER_CONTEXT": "c4ctx"}, config={"currentContext": "c4ctx"})
+    add("context rm DOCKER_CONTEXT forced keeps config", "context", "rm", "-f", "c4ctx", env={"DOCKER_CONTEXT": "c4ctx"}, config={"psFormat": "{{.ID}}"}, intentional="config.json is written only when currentContext names the removed context", check=config_kept)
+
+    add("context update description", "context", "update", "c4ctx", "--description", "new <one>")
+    add("context update host", "context", "update", "c4ctx", "--docker", "host=unix:///tmp/c7-new.sock")
+    add("context update tls", "context", "update", "c7tls", "--docker", "host=unix:///tmp/c7-new.sock", setup=[tls])
+    add("context update keeps tls", "context", "update", "c7tls", "--description", "kept", setup=[tls])
+    add("context update missing", "context", "update", "c7-nosuch", "--description", "x")
+    add("context update reserved", "context", "update", "default", "--description", "x")
+    add("context update unknown key", "context", "update", "c4ctx", "--docker", "bogus=1")
+    add("context update no argument", "context", "update")
+    add("context update tcp", "context", "update", "c4ctx", "--docker", "host=tcp://192.0.2.1:2375", intentional="ctrs client writes no context it cannot use", check=refused_endpoint)
+    add("context inspect tls", "context", "inspect", "c7tls", setup=[tls])
+    add("context inspect normalized", "context", "inspect", "c7i", setup=[["context", "import", "c7i", "{archives}/ok.tar"]])
+
+    current = {"currentContext": "c7eng"}
+    add("currentContext selects the engine", "pull", "-q", f"{REGISTRY}/c4/app:1", config=current)
+    add("currentContext show", "context", "show", config={"currentContext": "c4ctx"})
+    add("currentContext ls", "context", "ls", config={"currentContext": "c4ctx"}, default_endpoint=True)
+    add("currentContext inspect", "context", "inspect", "-f", "{{.Name}}", config={"currentContext": "c4ctx"})
+    add("currentContext missing", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"currentContext": "c7-nosuch"})
+    add("currentContext DOCKER_CONTEXT first", "pull", "-q", f"{REGISTRY}/c4/app:1", config={"currentContext": "c7-nosuch"}, env={"DOCKER_CONTEXT": "c7eng"})
+    add("currentContext DOCKER_HOST first", "context", "show", config=current, env=host)
+    add("currentContext host flag first", "-H", "unix:///tmp/c7-flag.sock", "context", "show", config=current)
+    add("currentContext default", "context", "show", config={"currentContext": "default"})
+    add("context use then show", "context", "show", setup=[["context", "use", "c4ctx"]])
+    add("context ls host flag", "-H", "unix:///tmp/c7-flag.sock", "context", "ls")
     return c
+
+
+def make_archives(directory: Path) -> None:
+    """The archives the import cases read, made with Python's tarfile and
+    zipfile, so neither client wrote them."""
+    import io
+    import tarfile
+    import zipfile
+
+    directory.mkdir(parents=True, exist_ok=True)
+    meta = json.dumps({"Name": "orig", "Metadata": {"Description": "d <i>", "Z": 1.50, "A": [1, {"b": 2, "a": 1}]}, "Endpoints": {"docker": {"Host": "unix:///tmp/c7-imp.sock", "SkipTLSVerify": False, "Extra": 1}, "other": {"k": "v"}}}).encode()
+
+    def tar(name: str, members: list, fmt: int = tarfile.USTAR_FORMAT) -> None:
+        with tarfile.open(directory / name, "w", format=fmt) as t:
+            for member, data, kind in members:
+                info = tarfile.TarInfo(member)
+                if kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    t.addfile(info)
+                elif kind == "link":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "meta.json"
+                    t.addfile(info)
+                else:
+                    info.size = len(data)
+                    t.addfile(info, io.BytesIO(data))
+
+    tar("ok.tar", [("meta.json", meta, "file"), ("tls", b"", "dir"), ("tls/docker/ca.pem", b"CA\n", "file"), ("tls/docker/odd", b"ODD", "file"), ("tls/other/x", b"X", "file"), ("link", b"", "link")])
+    tar("pax.tar", [("meta.json", meta, "file"), ("tls/docker/" + "n" * 120, b"LONG", "file")], tarfile.PAX_FORMAT)
+    tar("badpath.tar", [("meta.json", meta, "file"), ("etc/passwd", b"x", "file")])
+    tar("dotdot.tar", [("meta.json", meta, "file"), ("tls/../x", b"x", "file")])
+    tar("shallow.tar", [("meta.json", meta, "file"), ("tls/ca.pem", b"x", "file")])
+    tar("nometa.tar", [("tls/docker/ca.pem", b"x", "file")])
+    tar("badjson.tar", [("meta.json", b"{bad", "file")])
+    tar("arrayjson.tar", [("meta.json", b"[1]", "file")])
+    tar("epstring.tar", [("meta.json", b'{"Endpoints":"x"}', "file")])
+    tar("tcp.tar", [("meta.json", json.dumps({"Name": "t", "Endpoints": {"docker": {"Host": "tcp://192.0.2.1:2375"}}}).encode(), "file")])
+    full = (directory / "ok.tar").read_bytes()
+    (directory / "truncated.tar").write_bytes(full[:700])
+    (directory / "random.bin").write_bytes(hashlib.sha512(b"c7").digest() * 16)
+    with zipfile.ZipFile(directory / "ok.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("meta.json", meta)
+        z.writestr("tls/docker/key.pem", b"KEY\n")
+        z.writestr("tls/", b"")
+    with zipfile.ZipFile(directory / "stored.zip", "w", zipfile.ZIP_STORED) as z:
+        z.writestr("meta.json", meta)
+    with zipfile.ZipFile(directory / "bzip2.zip", "w", zipfile.ZIP_BZIP2) as z:
+        z.writestr("meta.json", meta)
+    (directory / "bad.zip").write_bytes(b"PK\x03\x04" + b"\0" * 100)
 
 
 def program_name(text: str) -> str:
     text = re.sub(r"^docker: ", "ctrs client: ", text, flags=re.M)
-    text = text.replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ")
-    return text
+    text = text.replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ").replace("$ docker ", "$ ctrs client ")
+    text = re.sub(r"^  docker (\S)", r"  ctrs client \1", text, flags=re.M)
+    return text.replace(", docker ", ", ctrs client ")
 
 
 def make_context(config: Path, name: str, host: str) -> None:
@@ -327,11 +553,34 @@ def make_context(config: Path, name: str, host: str) -> None:
     (meta / "meta.json").write_text(json.dumps({"Name": name, "Metadata": {"Description": "c4 context"}, "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": False}}}))
 
 
-def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeEngine, base_env: dict) -> dict:
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def tree(root: Path) -> dict:
+    """Every entry under root by relative path: its type and mode, a
+    link's target and a file's contents."""
+    out = {}
+    if not root.exists():
+        return out
+    for path in sorted(root.rglob("*")):
+        mode = oct(path.lstat().st_mode & 0o7777)
+        if path.is_symlink():
+            out[str(path.relative_to(root))] = ["link", os.readlink(path)]
+        elif path.is_dir():
+            out[str(path.relative_to(root))] = ["dir", mode]
+        else:
+            out[str(path.relative_to(root))] = ["file", mode, path.read_bytes().decode(errors="replace")]
+    return out
+
+
+def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeEngine, base_env: dict, archives: Path) -> dict:
     config = cell / "config"
     config.mkdir(parents=True)
+    cwd = cell / "cwd"
+    cwd.mkdir()
     if case.contexts:
         make_context(config, "c4ctx", "unix:///tmp/c4-config-ctx.sock")
+        make_context(config, "c7eng", f"unix://{engine.path}")
     if isinstance(case.config, bytes):
         (config / "config.json").write_bytes(case.config)
     elif case.config is not None:
@@ -341,18 +590,26 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
     for helper, entries in case.stores.items():
         (stubs / f"store-docker-credential-{helper}.json").write_text(json.dumps(entries))
     env = dict(base_env, DOCKER_CONFIG=str(config), **case.env)
+    expand = lambda words: [w.replace("{fixtures}", str(FIXTURES)).replace("{archives}", str(archives)) for w in words]
+    for step in case.setup:
+        done = subprocess.run([ORACLE, *expand(step)], env=dict(base_env, DOCKER_CONFIG=str(config)), cwd=cwd, capture_output=True, timeout=60, check=False)
+        if done.returncode != 0:
+            raise SystemExit(f"config.py: setup {step} failed: {done.stderr.decode(errors='replace')}")
+    cfg = config / "config.json"
+    contexts_before = tree(config / "contexts")
+    config_before = cfg.read_bytes().decode(errors="replace") if cfg.exists() else None
     full = list(argv)
     if case.engine:
         full += ["-H", f"unix://{engine.path}"]
-    full += case.args
+    full += expand(case.args)
     before = len(engine.seen)
     engine.pulled = False
+    stdin = (archives / case.stdin[len("@archives/"):]).read_bytes() if case.stdin.startswith("@archives/") else case.stdin.encode()
     if case.tty:
         p = on_terminal(full, env, case.tty)
     else:
-        p = subprocess.run(full, env=env, input=case.stdin.encode(), capture_output=True, timeout=60, check=False)
+        p = subprocess.run(full, env=env, input=stdin, capture_output=True, timeout=60, check=False, cwd=cwd)
     norm = lambda t: program_name(t.decode(errors="replace")).replace(str(cell), "{cell}")
-    cfg = config / "config.json"
     stores = {f.name: json.loads(f.read_text()) for f in sorted(stubs.glob("store-*.json"))}
     return {
         "exit": p.returncode,
@@ -360,9 +617,13 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
         "stderr": norm(p.stderr),
         "config": json_or_text(cfg.read_bytes()) if cfg.exists() else None,
         "config_text": cfg.read_bytes().decode(errors="replace") if cfg.exists() else None,
+        "config before": config_before,
         "helper calls": (stubs / "calls.log").read_text() if (stubs / "calls.log").exists() else "",
         "stores": stores,
         "engine saw": engine.seen[before:],
+        "contexts": tree(config / "contexts"),
+        "contexts before": contexts_before,
+        "files": tree(cwd),
     }
 
 
@@ -407,7 +668,7 @@ def on_terminal(argv: list[str], env: dict, script: list) -> subprocess.Complete
 
 
 def comparable(result: dict) -> dict:
-    view = {k: v for k, v in result.items() if k != "config_text"}
+    view = {k: v for k, v in result.items() if k not in ("config_text", "config before", "contexts before")}
     cfg = view["config"]
     if isinstance(cfg, dict) and cfg.get("auths") == {}:
         cfg = {k: v for k, v in cfg.items() if k != "auths"}
@@ -452,6 +713,10 @@ def main() -> int:
     if PINNED_DOCKER not in version:
         raise SystemExit(f"config.py: {args.docker} is {version.strip()}, not Docker CLI {PINNED_DOCKER}")
     engine = FakeEngine(short.path / "engine.sock")
+    global ORACLE
+    ORACLE = args.docker
+    archives = work / "archives"
+    make_archives(archives)
     client = str(Path(args.client).resolve())
     out = Path(args.out) if args.out else None
     if out:
@@ -459,27 +724,11 @@ def main() -> int:
         out.mkdir(parents=True)
     passed = failed = 0
     for i, case in enumerate(c for c in cases() if re.search(args.case, c.name)):
-        docker = run_cell([args.docker], case, work / f"{i}-docker", stubs, engine, base_env)
-        ours = run_cell([client, "client"], case, work / f"{i}-client", stubs, engine, base_env)
+        docker = run_cell([args.docker], case, work / f"{i}-docker", stubs, engine, base_env, archives)
+        ours = run_cell([client, "client"], case, work / f"{i}-client", stubs, engine, base_env, archives)
         problems = leaks(ours, case.stdin, case.args, case.tty)
         if case.intentional:
-            if case.name == "login keeps unknown keys":
-                kept = isinstance(ours["config"], dict) and ours["config"].get("x-c4-custom") == case.config["x-c4-custom"] and ours["config"]["auths"].get("other.test") == case.config["auths"]["other.test"]
-                dropped = isinstance(docker["config"], dict) and "x-c4-custom" not in docker["config"]
-                if not (kept and dropped):
-                    problems.append("expected ctrs client to keep x-c4-custom and the other entry, and Docker to drop them")
-                rest = dict(comparable(ours), config=None), dict(comparable(docker), config=None)
-                if rest[0] != rest[1]:
-                    problems.append("differs beyond config.json")
-            elif case.name == "context show after use":
-                if ours["stdout"] != "default\n" or docker["stdout"] != "c4ctx\n":
-                    problems.append(f"expected default and c4ctx, got {ours['stdout']!r} and {docker['stdout']!r}")
-            elif case.intentional == USE_NOTE:
-                if ours["stderr"] != docker["stderr"] + USE_NOTE or dict(comparable(ours), stderr="") != dict(comparable(docker), stderr=""):
-                    problems.append("expected Docker's output and effects, and one more stderr line saying ctrs client does not follow currentContext")
-            elif case.name == "context ls default endpoint":
-                if "default unix:///tmp/c4-config-ctrs.sock" not in ours["stdout"] or "default unix:///var/run/docker.sock" not in docker["stdout"]:
-                    problems.append(f"default endpoints: {ours['stdout']!r} and {docker['stdout']!r}")
+            problems += case.check(docker, ours)
         elif case.default_endpoint:
             swap = lambda r: dict(comparable(r), stdout=re.sub(" {2,}", "  ", r["stdout"].replace("unix:///tmp/c4-config-ctrs.sock", "unix:///var/run/docker.sock")))
             if swap(docker) != swap(ours):
