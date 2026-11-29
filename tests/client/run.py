@@ -24,7 +24,8 @@ addresses Go's fmt prints for pointers inside structs; across
 engines also object IDs and absolute timestamps (event `time` fields
 included). Per case, and declared in cases(): a client section that is the
 client's own identity is left out ("server" part); rows Docker orders by Go
-map iteration compare as a multiset; output that prints the engine's own
+map iteration compare as a multiset, and so do the items of a line that
+lists a Go map's keys (`info`'s Runtimes); output that prints the engine's own
 identity (version, kernel, OS) is not compared across engines, so its
 integrated cell is the clients' agreement on the ctrs engine. Results go to
 DIR/results.tsv with every raw output beside it. Docker's CLI must be the
@@ -103,6 +104,10 @@ class Case:
     # Rows Docker orders by Go map iteration (the repositories of one
     # image), which varies between runs: compared as a multiset of lines.
     unordered: bool = False
+    # Lines that list a Go map's keys in Go's iteration order, which varies
+    # between runs (`info`'s ` Runtimes:`): each such line's items after
+    # the label are compared as a set.
+    map_lines: tuple[str, ...] = ()
     # Output that prints the engine's own identity (version, OS, kernel):
     # the engine cell is not compared, and the integrated cell is the
     # clients' agreement on the ctrs engine.
@@ -155,8 +160,8 @@ class Case:
 def cases() -> list[Case]:
     c = []
 
-    def add(name: str, *args: str, env: dict[str, str] | None = None, part: str = "all", note: str = "", unordered: bool = False, identity: bool = False) -> None:
-        c.append(Case(name, list(args), env or {}, part, note, unordered=unordered, identity=identity))
+    def add(name: str, *args: str, env: dict[str, str] | None = None, part: str = "all", note: str = "", unordered: bool = False, identity: bool = False, map_lines: tuple[str, ...] = ()) -> None:
+        c.append(Case(name, list(args), env or {}, part, note, unordered=unordered, identity=identity, map_lines=map_lines))
 
     for command in ["version", "info", "ps", "images", "inspect", "container ls", "image ls", "system info", "container inspect", "image inspect"]:
         c.append(Case(f"help {command}", [*command.split(), "--help"], {}, help=True))
@@ -167,7 +172,7 @@ def cases() -> list[Case]:
     add("version DOCKER_API_VERSION", "version", "--format", "{{.Client.APIVersion}}", env={"DOCKER_API_VERSION": "1.44"})
     add("version DOCKER_API_VERSION above server", "version", "--format", "{{.Client.APIVersion}}", env={"DOCKER_API_VERSION": "1.99"}, identity=True)
     add("version bad format", "version", "--format", "{{.Client.Version}")
-    add("info", "info", part="server", note="client section is ctrs client's identity and plugins", identity=True)
+    add("info", "info", part="server", note="client section is ctrs client's identity and plugins", identity=True, map_lines=(" Runtimes:",))
     add("info format", "info", "--format", "{{.ServerVersion}} {{.OSType}} {{.Architecture}} {{.NCPU}} {{.Driver}}", identity=True)
     add("info format json plugins", "info", "--format", "{{json .Plugins}}")
     add("info format missing field", "info", "--format", "{{.Bogus}}")
@@ -658,6 +663,13 @@ def normalize(text: str, ids: bool, times: bool) -> str:
     return PADDING.sub("  ", text)
 
 
+def map_keys_sorted(line: str, labels: tuple[str, ...]) -> str:
+    for label in labels:
+        if line.startswith(label + " "):
+            return label + " " + " ".join(sorted(line[len(label) + 1:].split(" ")))
+    return line
+
+
 def server_part(text: str) -> str:
     at = text.find("Server:")
     return text[at:] if at >= 0 else text
@@ -736,6 +748,8 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
             out, err = SIZE.sub("<size>", out), SIZE.sub("<size>", err)
         if case.unordered:
             out = "\n".join(sorted(out.split("\n")))
+        if case.map_lines:
+            out = "\n".join(map_keys_sorted(line, case.map_lines) for line in out.split("\n"))
         if case.frames:
             out = stream_cases.frames(out)
         return r.code, out, err, normalize(program_name(r.effects), ids, times)

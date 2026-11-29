@@ -31,7 +31,8 @@ The four-cell runner compares exit status, stdout and stderr. Its declared
 normalizations are the client's name in usage and help text, relative times
 ("3 minutes ago", "Up 2 hours") and the column padding they change, and,
 across engines only, object IDs and absolute timestamps. Rows of one image's
-repositories, which Docker orders by Go map iteration, compare as a multiset.
+repositories, which Docker orders by Go map iteration, compare as a multiset,
+and since lane C9 so do the keys `info` prints after `Runtimes:` (CTRS-98).
 Lane C3 and C4 cases may declare more, per case: IDs or times within one
 engine, image sizes, a redrawn table's distinct frames, and tar listings in
 place of archive bytes. Since lane C8 the addresses Go's `fmt` prints for

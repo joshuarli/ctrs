@@ -518,11 +518,22 @@ fn words(line: &str) -> Vec<String> {
 
 /// The normalization `tests/client/run.py` declares: relative times and
 /// the padding their width changes; the client's name in messages; the
-/// addresses Go's `fmt` prints for pointers, which differ from run to run.
+/// addresses Go's `fmt` prints for pointers, which differ from run to run;
+/// the keys `info` prints for `Runtimes` in Go's map order, as a set.
 fn normalized(text: &str) -> String {
     let text = &addresses(text);
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
+        let sorted_keys;
+        let line = match line.strip_prefix(" Runtimes: ") {
+            Some(keys) => {
+                let mut keys: Vec<&str> = keys.trim_end_matches('\n').split(' ').collect();
+                keys.sort_unstable();
+                sorted_keys = format!(" Runtimes: {}{}", keys.join(" "), if line.ends_with('\n') { "\n" } else { "" });
+                sorted_keys.as_str()
+            }
+            None => line,
+        };
         let mut words: Vec<String> = Vec::new();
         let tokens: Vec<&str> = line.split(' ').collect();
         let mut i = 0;
