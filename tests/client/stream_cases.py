@@ -36,7 +36,12 @@ import tarfile
 import termios
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from run import Case, Run
 
 IMAGE = "alpine:3.22"
 HEX = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
@@ -86,7 +91,7 @@ TREE = (
 )
 
 
-def cases(Case) -> list:
+def cases(Case: "type[Case]") -> "list[Case]":
     c = []
 
     def add(name: str, *args: str, **kw) -> None:
@@ -130,7 +135,7 @@ def cases(Case) -> list:
     # create, start, attach to start.
     add("c3 create then start -a", "start", "-a", "c3-created", before=[rm("c3-created"), ["create", "--name", "c3-created", IMAGE, "sh", "-c", "echo from-start; exit 6"]], after=[["inspect", "-f", "{{.State.ExitCode}}", "c3-created"], rm("c3-created")])
     add("c3 create prints the id", "create", "--name", "c3-made", "-e", "X=1", IMAGE, "echo", "hi", before=[rm("c3-made")], after=[["inspect", "-f", "{{.State.Status}} {{json .Config.Cmd}} {{json .Config.Env}}", "c3-made"], rm("c3-made")], ids=True)
-    add("c3 start several and a missing one", "start", "c3-s1", "c3-missing", "c3-s2", before=[rm("c3-s1", "c3-s2"), ["create", "--name", "c3-s1", IMAGE, "sleep", "30"], ["create", "--name", "c3-s2", IMAGE, "sleep", "30"]], after=[["ps", "--filter", "name=c3-s", "--format", "{{.Names}}"], rm("c3-s1", "c3-s2")])
+    add("c3 start several and a missing one", "start", "c3-s1", "c3-missing", "c3-s2", before=[rm("c3-s1", "c3-s2"), ["create", "--name", "c3-s1", IMAGE, "sleep", "30"], ["create", "--name", "c3-s2", IMAGE, "sleep", "30"]], after=[["inspect", "-f", "{{.Name}} {{.State.Running}}", "c3-s1", "c3-s2"], rm("c3-s1", "c3-s2")])
     add("c3 start -i stdin", "start", "-ai", "c3-cat", stdin=b"to the started container\n", before=[rm("c3-cat"), ["create", "-i", "--name", "c3-cat", IMAGE, "cat"]], after=[rm("c3-cat")])
 
     # stop, restart, kill, wait, rm.
@@ -314,10 +319,10 @@ def tar_listing(data: bytes) -> str:
         return f"not a tar archive: {e}\n"
 
 
-def wait_with_rusage(p: subprocess.Popen, stdin: bytes | None, timeout: float, signals: list[tuple[float, str]]) -> tuple[int, bytes, bytes, int]:
+def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: float, signals: list[tuple[float, str]]) -> tuple[int, bytes, bytes, int]:
     outs: dict[str, bytes] = {}
 
-    def drain(name: str, pipe) -> None:
+    def drain(name: str, pipe: io.BufferedReader) -> None:
         outs[name] = pipe.read()
 
     readers = [threading.Thread(target=drain, args=(n, pipe)) for n, pipe in (("out", p.stdout), ("err", p.stderr))]
@@ -357,13 +362,13 @@ def wait_with_rusage(p: subprocess.Popen, stdin: bytes | None, timeout: float, s
     return p.returncode, outs.get("out", b""), outs.get("err", b""), rss
 
 
-def run_signalled(argv, env, timeout, stdin, cwd, signals, Run):
+def run_signalled(argv: list[str], env: dict[str, str], timeout: float, stdin: bytes | None, cwd: str | None, signals: list[tuple[float, str]], Run: "type[Run]") -> "Run":
     p = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     code, out, err, rss = wait_with_rusage(p, stdin, timeout, signals)
     return Run(code, out.decode(errors="replace"), err.decode(errors="replace"), rss=rss, raw_out=out)
 
 
-def run_pty(argv, env, steps, timeout, cwd) -> tuple[int, str, bool, str]:
+def run_pty(argv: list[str], env: dict[str, str], steps: list[tuple], timeout: float, cwd: str) -> tuple[int, str, bool, str]:
     """Runs the client on a new PTY under a shell that owns it as its
     controlling terminal, records `stty -g` before and after the client,
     and plays the steps. Signals go to the client itself."""
@@ -434,7 +439,7 @@ def run_pty(argv, env, steps, timeout, cwd) -> tuple[int, str, bool, str]:
     return p.wait(), transcript.decode(errors="replace").replace("\r\n", "\n"), before == after, failure
 
 
-def run_cell(case, argv, env, docker, host, work: Path, Run, run):
+def run_cell(case: "Case", argv: list[str], env: dict[str, str], docker: str, host: str, work: Path, Run: "type[Run]", run: Callable[..., "Run"]) -> "Run":
     slug = re.sub(r"[^a-z0-9]+", "-", case.name.lower()).strip("-")
     local = work / "local" / f"{slug}-{len(list((work / 'local').glob(slug + '-*'))) if (work / 'local').exists() else 0}"
     local.mkdir(parents=True, exist_ok=True)
