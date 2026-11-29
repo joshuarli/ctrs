@@ -5,7 +5,7 @@
 use super::api::Query;
 use super::flags::Spec;
 use super::format;
-use super::format::Reference;
+use super::reference::Named;
 use super::ps;
 use super::tabwriter::display_width;
 use super::value::parse_json;
@@ -224,7 +224,7 @@ fn image_rows(img: &Value, trunc: bool, need_digest: bool, show_digests: bool) -
     }
     let mut repo_tags: Vec<(String, Vec<String>)> = Vec::new();
     for t in tags(img, "RepoTags") {
-        let Some(r) = Reference::parse(&t) else { continue };
+        let Ok(r) = Named::parse(&t) else { continue };
         let Some(tag) = r.tag.clone().filter(|_| r.digest.is_none()) else { continue };
         let name = r.familiar_name();
         match repo_tags.iter_mut().find(|(n, _)| *n == name) {
@@ -234,7 +234,7 @@ fn image_rows(img: &Value, trunc: bool, need_digest: bool, show_digests: bool) -
     }
     let mut repo_digests: Vec<(String, Vec<String>)> = Vec::new();
     for d in tags(img, "RepoDigests") {
-        let Some(r) = Reference::parse(&d) else { continue };
+        let Ok(r) = Named::parse(&d) else { continue };
         let Some(digest) = r.digest.clone() else { continue };
         let name = r.familiar_name();
         match repo_digests.iter_mut().find(|(n, _)| *n == name) {

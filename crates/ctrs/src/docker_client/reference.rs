@@ -60,6 +60,20 @@ impl Named {
         out
     }
 
+    /// `FamiliarString`: the familiar name with the tag and digest.
+    pub fn familiar_string(&self) -> String {
+        let mut out = self.familiar_name();
+        if let Some(tag) = &self.tag {
+            out.push(':');
+            out.push_str(tag);
+        }
+        if let Some(digest) = &self.digest {
+            out.push('@');
+            out.push_str(digest);
+        }
+        out
+    }
+
     /// `FamiliarName`.
     pub fn familiar_name(&self) -> String {
         if self.domain != DEFAULT_DOMAIN {
@@ -81,20 +95,14 @@ impl Named {
     }
 }
 
-/// `ParseAnyReference`: an image ID, a digest, or a name. Only whether it
-/// parses matters to its callers.
-pub fn parse_any(text: &str) -> Result<(), String> {
-    if is_identifier(text) {
-        return Ok(());
+/// `ParseAnyReference`: the name, or `None` for an image ID or a valid
+/// digest. Anything `digest.Parse` refuses is read as a name, as in
+/// distribution, so `sha256:` with a short hex string is a tag.
+pub fn parse_any(text: &str) -> Result<Option<Named>, String> {
+    if is_identifier(text) || check_digest(text).is_ok() {
+        return Ok(None);
     }
-    if let Some((algorithm, hex)) = text.split_once(':')
-        && is_digest_algorithm(algorithm)
-        && hex.len() >= 32
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return check_digest(text);
-    }
-    Named::parse(text).map(|_| ())
+    Named::parse(text).map(Some)
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -268,6 +276,8 @@ mod tests {
         assert_eq!((r.domain.as_str(), r.path.as_str(), r.tag.as_deref()), ("localhost:5055", "c4/app", Some("1")));
         assert_eq!(r.familiar_name(), "localhost:5055/c4/app");
         assert_eq!(Named::parse("index.docker.io/foo/bar").unwrap().familiar_name(), "foo/bar");
+        assert_eq!(Named::parse("docker.io/library/alpine:3.22").unwrap().familiar_string(), "alpine:3.22");
+        assert_eq!(Named::parse("moby/buildkit:buildx-stable-1").unwrap().familiar_name(), "moby/buildkit");
         let digest = format!("alpine@sha256:{}", "a".repeat(64));
         assert_eq!(Named::parse(&digest).unwrap().api_tag(), format!("sha256:{}", "a".repeat(64)));
     }
@@ -279,7 +289,9 @@ mod tests {
         assert_eq!(Named::parse(&"a".repeat(64)).unwrap_err(), format!("invalid repository name ({}), cannot specify 64-byte hexadecimal strings", "a".repeat(64)));
         assert_eq!(Named::parse("alpine:").unwrap_err(), "invalid reference format");
         assert_eq!(Named::parse(&format!("alpine@sha256:{}", "a".repeat(40))).unwrap_err(), "invalid checksum digest length");
-        assert!(parse_any(&"b".repeat(64)).is_ok());
+        assert_eq!(parse_any(&"b".repeat(64)), Ok(None));
+        assert_eq!(parse_any(&format!("sha256:{}", "b".repeat(64))), Ok(None));
+        assert_eq!(parse_any(&format!("sha256:{}", "b".repeat(40))).unwrap().map(|n| n.familiar_string()), Some(format!("sha256:{}", "b".repeat(40))));
         assert!(parse_any("a..b").is_err());
     }
 }

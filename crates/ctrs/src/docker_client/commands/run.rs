@@ -14,7 +14,8 @@ use super::super::api::Query;
 use super::super::flags::Parsed;
 use super::super::flags::Spec;
 use super::super::format;
-use super::super::format::Reference;
+use super::super::reference;
+use super::super::reference::Named;
 use super::super::streams;
 use super::super::streams::Attached;
 use super::super::streams::Ended;
@@ -190,7 +191,7 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
     }
     let mut cid = CidFile::create(parsed.last("cidfile").unwrap_or("")).map_err(Failure::general)?;
     let image = parsed.args[0].clone();
-    let named = check_reference(&image).map_err(Failure::general)?.then(|| Reference::parse(&image)).flatten();
+    let named = reference::parse_any(&image).map_err(Failure::general)?;
     let quiet = parsed.bool("quiet");
     if pull == Pull::Always {
         pull_image(cli, &image, &platform, quiet)?;
@@ -212,13 +213,9 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
     let send = |cli: &mut Cli| cli.api().map_err(|f| (false, f))?.request("POST", "/containers/create", &query, RequestBody::Bytes { content_type: "application/json", data: &bytes }).map_err(|e| (e.is_not_found(), Failure::from(e)));
     let mut response = match send(cli) {
         Ok(r) => r,
-        Err((true, _)) if pull == Pull::Missing && named.is_some() => {
+        Err((true, _)) if pull == Pull::Missing && let Some(named) = &named => {
             if !quiet {
-                let mut tagged = Reference::parse(&image).expect("parsed above");
-                if tagged.tag.is_none() && tagged.digest.is_none() {
-                    tagged.tag = Some("latest".to_owned());
-                }
-                cli.err(&format!("Unable to find image '{}' locally\n", tagged.familiar_string()))?;
+                cli.err(&format!("Unable to find image '{}' locally\n", named.clone().tag_name_only().familiar_string()))?;
             }
             pull_image(cli, &image, &platform, quiet)?;
             send(cli).map_err(|(_, f)| f)?
@@ -232,102 +229,6 @@ fn create_container(cli: &mut Cli, parsed: &Parsed, container: &copts::Container
     let id = created.get("Id").and_then(Value::as_str).unwrap_or("").to_owned();
     cid.write(&id).map_err(Failure::general)?;
     Ok(id)
-}
-
-/// distribution's `ParseAnyReference`: an image ID or digest (no pull), or
-/// a name with an optional tag and digest, in the reference grammar;
-/// `true` for a name.
-fn check_reference(image: &str) -> Result<bool, String> {
-    let hex = |s: &str, min: usize| s.len() >= min && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if image.len() == 64 && hex(image, 64) {
-        return Ok(false);
-    }
-    if let Some((algorithm, encoded)) = image.split_once(':')
-        && algorithm.bytes().all(|b| b.is_ascii_alphanumeric())
-        && !algorithm.is_empty()
-        && hex(encoded, 32)
-        && !image.contains('/')
-    {
-        return Ok(false);
-    }
-    let invalid = || "invalid reference format".to_owned();
-    let (rest, digest) = match image.split_once('@') {
-        Some((r, d)) => (r, Some(d)),
-        None => (image, None),
-    };
-    if let Some(d) = digest {
-        let (algorithm, encoded) = d.split_once(':').ok_or_else(invalid)?;
-        if algorithm.is_empty() || !algorithm.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) || !hex(encoded, 32) {
-            return Err(invalid());
-        }
-    }
-    let slash = rest.rfind('/').map_or(0, |i| i + 1);
-    let (name, tag) = match rest[slash..].rfind(':') {
-        Some(i) => (&rest[..slash + i], Some(&rest[slash + i + 1..])),
-        None => (rest, None),
-    };
-    if let Some(tag) = tag {
-        let mut chars = tag.chars();
-        let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !first_ok || tag.len() > 128 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
-            return Err(invalid());
-        }
-    }
-    if name.is_empty() || name.len() > 255 {
-        return Err(invalid());
-    }
-    let mut components: Vec<&str> = name.split('/').collect();
-    let first = components[0];
-    let has_domain = components.len() > 1 && (first.contains(['.', ':']) || first == "localhost" || first.bytes().any(|b| b.is_ascii_uppercase()));
-    if has_domain {
-        let host = first.split_once(':').map_or(first, |(h, port)| {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return "";
-            }
-            h
-        });
-        let label_ok = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
-        let ipv6 = host.starts_with('[') && host.ends_with(']');
-        if !(ipv6 || host.split('.').all(label_ok)) {
-            return Err(invalid());
-        }
-        components.remove(0);
-    }
-    for component in &components {
-        if component.bytes().any(|b| b.is_ascii_uppercase()) {
-            let path = if has_domain { name.split_once('/').map_or(name, |(_, p)| p).to_owned() } else if name.contains('/') { name.to_owned() } else { format!("library/{name}") };
-            return Err(format!("invalid reference format: repository name ({path}) must be lowercase"));
-        }
-        if !path_component(component) {
-            return Err(invalid());
-        }
-    }
-    Ok(true)
-}
-
-/// `[a-z0-9]+` joined by `.`, `_`, `__` or runs of `-`.
-fn path_component(c: &str) -> bool {
-    let bytes = c.as_bytes();
-    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if bytes.is_empty() || !alnum(bytes[0]) || !alnum(bytes[bytes.len() - 1]) {
-        return false;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        if alnum(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && !alnum(bytes[i]) {
-            i += 1;
-        }
-        let sep = &c[start..i];
-        if !(sep == "." || sep == "_" || sep == "__" || sep.bytes().all(|b| b == b'-')) {
-            return false;
-        }
-    }
-    true
 }
 
 /// `platforms.Parse` and `FormatAll`: `os[/arch[/variant]]`, normalized.
@@ -370,7 +271,7 @@ fn normalize_platform(platform: &str) -> Result<String, String> {
 /// `pullImage`: `POST /images/create` and its progress on stderr, or on
 /// nothing with `--quiet`.
 fn pull_image(cli: &mut Cli, image: &str, platform: &str, quiet: bool) -> Result<(), Failure> {
-    let named = Reference::parse(image).ok_or_else(|| Failure::general("invalid reference format"))?;
+    let named = Named::parse(image).map_err(Failure::general)?;
     let mut query = Query::new();
     query.push("fromImage", named.familiar_name());
     query.push("tag", named.digest.clone().or_else(|| named.tag.clone()).unwrap_or_else(|| "latest".to_owned()));
@@ -386,7 +287,7 @@ fn pull_image(cli: &mut Cli, image: &str, platform: &str, quiet: bool) -> Result
 
 /// The credentials `config.json` stores inline for the image's registry,
 /// as `X-Registry-Auth` carries them; none means an anonymous pull.
-fn registry_auth(cli: &Cli, named: &Reference) -> Option<String> {
+fn registry_auth(cli: &Cli, named: &Named) -> Option<String> {
     let config = client_config(cli);
     let key = if named.domain == "docker.io" { "https://index.docker.io/v1/".to_owned() } else { named.domain.clone() };
     let entry = config.get("auths")?.get(&key)?;

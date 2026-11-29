@@ -231,68 +231,6 @@ pub fn local_time(secs: i64) -> String {
     )
 }
 
-/// A parsed image reference, as `reference.ParseNormalizedNamed` reads it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Reference {
-    pub domain: String,
-    pub path: String,
-    pub tag: Option<String>,
-    pub digest: Option<String>,
-}
-
-impl Reference {
-    pub fn parse(s: &str) -> Option<Reference> {
-        if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let (rest, digest) = match s.split_once('@') {
-            Some((name, digest)) => (name, Some(digest.to_owned())),
-            None => (s, None),
-        };
-        let slash = rest.rfind('/').map_or(0, |i| i + 1);
-        let (name, tag) = match rest[slash..].rfind(':') {
-            Some(i) => (&rest[..slash + i], Some(rest[slash + i + 1..].to_owned())),
-            None => (rest, None),
-        };
-        if name.is_empty() || tag.as_deref() == Some("") {
-            return None;
-        }
-        let (domain, path) = match name.split_once('/') {
-            Some((first, remainder)) if first.contains(['.', ':']) || first == "localhost" || first.bytes().any(|b| b.is_ascii_uppercase()) => (first.to_owned(), remainder.to_owned()),
-            _ => ("docker.io".to_owned(), name.to_owned()),
-        };
-        let path = if domain == "docker.io" && !path.contains('/') { format!("library/{path}") } else { path };
-        let valid_path = path.split('/').all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')));
-        valid_path.then_some(Reference { domain, path, tag, digest })
-    }
-
-    /// `reference.FamiliarName`.
-    pub fn familiar_name(&self) -> String {
-        if self.domain == "docker.io" {
-            match self.path.strip_prefix("library/") {
-                Some(rest) if !rest.contains('/') => rest.to_owned(),
-                _ => self.path.clone(),
-            }
-        } else {
-            format!("{}/{}", self.domain, self.path)
-        }
-    }
-
-    /// `reference.FamiliarString`.
-    pub fn familiar_string(&self) -> String {
-        let mut out = self.familiar_name();
-        if let Some(tag) = &self.tag {
-            out.push(':');
-            out.push_str(tag);
-        }
-        if let Some(digest) = &self.digest {
-            out.push('@');
-            out.push_str(digest);
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,15 +247,5 @@ mod tests {
         assert_eq!(human_size_precision(0.0, 3), "0B");
         assert_eq!(bytes_size(8_317_386_752.0), "7.746GiB");
         assert_eq!(template_string("table {{.ID}}\\t{{.Names}} "), "{{.ID}}\t{{.Names}}");
-    }
-
-    #[test]
-    fn references_familiarize_as_docker_does() {
-        let r = Reference::parse("alpine@sha256:abc").unwrap();
-        assert_eq!((r.familiar_name(), r.digest.as_deref()), ("alpine".to_owned(), Some("sha256:abc")));
-        assert_eq!(Reference::parse("docker.io/library/alpine:3.22").unwrap().familiar_string(), "alpine:3.22");
-        assert_eq!(Reference::parse("localhost:5000/app:1").unwrap().familiar_string(), "localhost:5000/app:1");
-        assert_eq!(Reference::parse("moby/buildkit:buildx-stable-1").unwrap().familiar_name(), "moby/buildkit");
-        assert!(Reference::parse("Bad/Name").is_none());
     }
 }

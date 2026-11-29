@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::api::Query;
 use super::flags::Spec;
 use super::format;
-use super::format::Reference;
+use super::reference::Named;
 use super::template::Options;
 use super::template::Template;
 use super::value::parse_json;
@@ -316,7 +316,7 @@ fn image(c: &Value, trunc: bool) -> String {
     if short == format::truncate_id(&image) {
         return short;
     }
-    let Some(mut reference) = Reference::parse(&image) else { return image };
+    let Ok(mut reference) = Named::parse(&image) else { return image };
     reference.digest = None;
     reference.familiar_string()
 }

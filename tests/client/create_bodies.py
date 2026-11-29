@@ -5,7 +5,8 @@
 
 A fake engine on a Unix socket answers the ping as a Linux engine at API
 1.47 and records each `POST /containers/create`: its query and its JSON
-body. Each case runs `create OPTIONS alpine:3.22 [ARGS]` under both clients
+body. Each case runs `create OPTIONS IMAGE [ARGS]` (IMAGE alpine:3.22
+unless the case names one) under both clients
 with the same environment and working directory, then compares the exit
 status, stdout, stderr, the query, and the body. Declared normalization:
 fields whose value is Go's zero value (false, 0, "", null, [] and {}) are
@@ -75,6 +76,12 @@ CASES = [
     ("cpus with an exponent", ["--cpus", "1e-1"]),
     ("cpus with trailing zeros", ["--cpus", "0.5000000000000000000000000000000000"]),
     ("blkio weight in hex", ["--blkio-weight", "0x10"]),
+    ("uppercase reference", [], "Alpine"),
+    ("invalid reference", [], "a..b"),
+    ("image id", [], "f" * 64),
+    ("digest", [], "sha256:" + "f" * 64),
+    ("short digest is a tag", [], "sha256:" + "f" * 40),
+    ("reference with tag and digest", [], "localhost:5000/app:1@sha256:" + "f" * 64),
 ]
 
 
@@ -171,7 +178,8 @@ def main() -> int:
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "DOCKER_CONFIG": str(work / "cfg"), "TZ": "UTC", "FROM_CLIENT": "c", "CTRS_SOCKET": "/nonexistent.sock"}
     failed = 0
     try:
-        for name, flags in CASES:
+        for name, flags, *image in CASES:
+            image = image[0] if image else "alpine:3.22"
             if args.select and not re.search(args.select, name):
                 continue
             flags = [f.replace("{dir}", str(work)) for f in flags]
@@ -180,7 +188,7 @@ def main() -> int:
                 for leftover in ("cid",):
                     (work / leftover).unlink(missing_ok=True)
                 engine.seen.clear()
-                p = subprocess.run([*argv, "-H", f"unix://{engine.path}", "create", *flags, "alpine:3.22"], env=env, cwd=work, capture_output=True, timeout=60)
+                p = subprocess.run([*argv, "-H", f"unix://{engine.path}", "create", *flags, image], env=env, cwd=work, capture_output=True, timeout=60)
                 err = p.stderr.decode(errors="replace").replace("ctrs client", "docker").replace("Run 'docker create --help'", "Run 'docker create --help'")
                 requests = [(q, normalized(b)) for q, b in engine.seen]
                 results.append((p.returncode, p.stdout.decode(), err, requests))
