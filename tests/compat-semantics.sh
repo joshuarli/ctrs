@@ -866,6 +866,16 @@ if want images; then
   $D image prune -a -f --filter label=compat.mark=1 >/dev/null
   eq image-prune-label "compat-img:plain " kept
   $D rmi compat-img:plain >/dev/null 2>&1
+  # A reference is matched as Go's path.Match matches it against the
+  # name's familiar and full forms, with and without a tag, so a registry
+  # port is no tag.
+  $D tag "$I" localhost:5056/cs-filt/x
+  $D tag "$I" localhost:5056/cs-filt/x:v2
+  listed() { $D images --format '{{.Repository}}:{{.Tag}}' "$1" | sort; }
+  eq images-reference-registry-port "localhost:5056/cs-filt/x:latest|localhost:5056/cs-filt/x:v2" listed localhost:5056/cs-filt/x
+  eq images-reference-registry-port-glob "localhost:5056/cs-filt/x:latest|localhost:5056/cs-filt/x:v2" listed 'localhost:5056/cs-filt/*'
+  eq images-reference-full-name "$I" listed "docker.io/library/$I"
+  $D rmi localhost:5056/cs-filt/x localhost:5056/cs-filt/x:v2 >/dev/null
 
   section "image names in requests"
   # A path's escapes are decoded as Go's router decodes them, and a name

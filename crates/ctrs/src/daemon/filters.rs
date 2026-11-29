@@ -98,6 +98,163 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// A pattern Go's `path.Match` refuses with `ErrBadPattern`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadPattern;
+
+/// Go's `path.Match`: `*` is any run of characters but `/`, `?` one
+/// character but `/`, `[...]` a class of characters and ranges (`^`
+/// negates it), and `\\` makes the next character literal. As in Go, a
+/// malformed pattern is an error even where the name has already failed
+/// to match before the malformed part.
+pub fn path_match(pattern: &str, name: &str) -> Result<bool, BadPattern> {
+    let (mut pattern, mut name) = (pattern, name);
+    'chunks: while !pattern.is_empty() {
+        let (star, chunk, rest) = scan_chunk(pattern);
+        pattern = rest;
+        if star && chunk.is_empty() {
+            return Ok(!name.contains('/'));
+        }
+        let at_once = match_chunk(chunk, name);
+        if let Ok(Some(t)) = at_once
+            && (t.is_empty() || !pattern.is_empty())
+        {
+            name = t;
+            continue;
+        }
+        at_once?;
+        if star {
+            for (i, c) in name.char_indices() {
+                if c == '/' {
+                    break;
+                }
+                let skipped = &name[i + c.len_utf8()..];
+                match match_chunk(chunk, skipped)? {
+                    Some(t) if pattern.is_empty() && !t.is_empty() => continue,
+                    Some(t) => {
+                        name = t;
+                        continue 'chunks;
+                    }
+                    None => {}
+                }
+            }
+        }
+        while !pattern.is_empty() {
+            let (_, chunk, rest) = scan_chunk(pattern);
+            pattern = rest;
+            match_chunk(chunk, "")?;
+        }
+        return Ok(false);
+    }
+    Ok(name.is_empty())
+}
+
+/// The leading stars of `pattern`, the chunk up to the next star outside a
+/// class, and the rest.
+fn scan_chunk(pattern: &str) -> (bool, &str, &str) {
+    let trimmed = pattern.trim_start_matches('*');
+    let star = trimmed.len() != pattern.len();
+    let bytes = trimmed.as_bytes();
+    let (mut i, mut in_class) = (0, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'*' if !in_class => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    (star, &trimmed[..i], &trimmed[i..])
+}
+
+/// `chunk` against the start of `s`: the rest of `s` if it matches, None
+/// if not, and the error for a malformed chunk, which is read to its end
+/// either way.
+fn match_chunk<'a>(mut chunk: &str, mut s: &'a str) -> Result<Option<&'a str>, BadPattern> {
+    let mut failed = false;
+    while let Some(c) = chunk.chars().next() {
+        if !failed && s.is_empty() {
+            failed = true;
+        }
+        match c {
+            '[' => {
+                let mut r = None;
+                if !failed {
+                    let next = s.chars().next().expect("s is not empty");
+                    s = &s[next.len_utf8()..];
+                    r = Some(next);
+                }
+                chunk = &chunk[1..];
+                let negated = chunk.starts_with('^');
+                if negated {
+                    chunk = &chunk[1..];
+                }
+                let (mut matched, mut ranges) = (false, 0);
+                loop {
+                    if ranges > 0 && chunk.starts_with(']') {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                    let (lo, rest) = class_char(chunk)?;
+                    chunk = rest;
+                    let mut hi = lo;
+                    if let Some(rest) = chunk.strip_prefix('-') {
+                        (hi, chunk) = class_char(rest)?;
+                    }
+                    if r.is_some_and(|r| lo <= r && r <= hi) {
+                        matched = true;
+                    }
+                    ranges += 1;
+                }
+                if matched == negated {
+                    failed = true;
+                }
+            }
+            '?' => {
+                if !failed {
+                    let next = s.chars().next().expect("s is not empty");
+                    failed = next == '/';
+                    s = &s[next.len_utf8()..];
+                }
+                chunk = &chunk[1..];
+            }
+            _ => {
+                let literal = if c == '\\' {
+                    chunk = &chunk[1..];
+                    chunk.chars().next().ok_or(BadPattern)?
+                } else {
+                    c
+                };
+                if !failed {
+                    let next = s.chars().next().expect("s is not empty");
+                    failed = next != literal;
+                    s = &s[next.len_utf8()..];
+                }
+                chunk = &chunk[literal.len_utf8()..];
+            }
+        }
+    }
+    Ok((!failed).then_some(s))
+}
+
+/// One character of a class, `\\` making the next literal: Go's `getEsc`,
+/// which also refuses a class that ends there.
+fn class_char(chunk: &str) -> Result<(char, &str), BadPattern> {
+    let chunk = match chunk.chars().next() {
+        None | Some('-' | ']') => return Err(BadPattern),
+        Some('\\') => &chunk[1..],
+        Some(_) => chunk,
+    };
+    let c = chunk.chars().next().ok_or(BadPattern)?;
+    let rest = &chunk[c.len_utf8()..];
+    if rest.is_empty() {
+        return Err(BadPattern);
+    }
+    Ok((c, rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +304,71 @@ mod tests {
         let f = Filters::parse(Some(r#"{"bogus":["x"]}"#)).unwrap();
         assert!(f.only(&["label"]).is_err());
         assert!(Filters::parse(Some("[1]")).is_err());
+    }
+
+    #[test]
+    fn path_match_is_gos() {
+        // Go's path/match_test.go table.
+        let cases: &[(&str, &str, Result<bool, BadPattern>)] = &[
+            ("abc", "abc", Ok(true)),
+            ("*", "abc", Ok(true)),
+            ("*c", "abc", Ok(true)),
+            ("a*", "a", Ok(true)),
+            ("a*", "abc", Ok(true)),
+            ("a*", "ab/c", Ok(false)),
+            ("a*/b", "abc/b", Ok(true)),
+            ("a*/b", "a/c/b", Ok(false)),
+            ("a*b*c*d*e*/f", "axbxcxdxe/f", Ok(true)),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/f", Ok(true)),
+            ("a*b*c*d*e*/f", "axbxcxdxe/xxx/f", Ok(false)),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/fff", Ok(false)),
+            ("a*b?c*x", "abxbbxdbxebxczzx", Ok(true)),
+            ("a*b?c*x", "abxbbxdbxebxczzy", Ok(false)),
+            ("ab[c]", "abc", Ok(true)),
+            ("ab[b-d]", "abc", Ok(true)),
+            ("ab[e-g]", "abc", Ok(false)),
+            ("ab[^c]", "abc", Ok(false)),
+            ("ab[^b-d]", "abc", Ok(false)),
+            ("ab[^e-g]", "abc", Ok(true)),
+            ("a\\*b", "a*b", Ok(true)),
+            ("a\\*b", "ab", Ok(false)),
+            ("a?b", "a☺b", Ok(true)),
+            ("a[^a]b", "a☺b", Ok(true)),
+            ("a???b", "a☺b", Ok(false)),
+            ("a[^a][^a][^a]b", "a☺b", Ok(false)),
+            ("[a-ζ]*", "α", Ok(true)),
+            ("*[a-ζ]", "A", Ok(false)),
+            ("a?b", "a/b", Ok(false)),
+            ("a*b", "a/b", Ok(false)),
+            ("[\\]a]", "]", Ok(true)),
+            ("[\\-]", "-", Ok(true)),
+            ("[x\\-]", "x", Ok(true)),
+            ("[x\\-]", "-", Ok(true)),
+            ("[x\\-]", "z", Ok(false)),
+            ("[\\-x]", "x", Ok(true)),
+            ("[\\-x]", "-", Ok(true)),
+            ("[\\-x]", "a", Ok(false)),
+            ("[]a]", "]", Err(BadPattern)),
+            ("[-]", "-", Err(BadPattern)),
+            ("[x-]", "x", Err(BadPattern)),
+            ("[x-]", "-", Err(BadPattern)),
+            ("[x-]", "z", Err(BadPattern)),
+            ("[-x]", "x", Err(BadPattern)),
+            ("[-x]", "-", Err(BadPattern)),
+            ("[-x]", "a", Err(BadPattern)),
+            ("\\", "a", Err(BadPattern)),
+            ("[a-b-c]", "a", Err(BadPattern)),
+            ("[", "a", Err(BadPattern)),
+            ("[^", "a", Err(BadPattern)),
+            ("[^bc", "a", Err(BadPattern)),
+            ("a[", "a", Err(BadPattern)),
+            ("a[", "ab", Err(BadPattern)),
+            ("a[", "x", Err(BadPattern)),
+            ("a/b[", "x", Err(BadPattern)),
+            ("*x", "xxx", Ok(true)),
+        ];
+        for (pattern, name, want) in cases {
+            assert_eq!(path_match(pattern, name), *want, "path.Match({pattern:?}, {name:?})");
+        }
     }
 }

@@ -507,13 +507,40 @@ pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Docker's `reference` filter on an image list, as its containerd store
+/// applies it to each name: every pattern is matched with Go's `path.Match`
+/// against the name's familiar form, its familiar repository, its full
+/// form and its full repository, so a registry's port is never a tag. A
+/// pattern Go cannot read fails the name, and a dangling image matches
+/// nothing.
+fn reference_filter(patterns: &[String], image: &ctrs_image::Image) -> bool {
+    if image.is_dangling() {
+        return false;
+    }
+    let Ok(r) = Reference::parse(&image.name) else { return false };
+    let familiar = r.short();
+    let separator = if r.is_digest() { '@' } else { ':' };
+    let familiar_name = familiar.strip_suffix(&format!("{separator}{}", r.reference)).unwrap_or(&familiar).to_owned();
+    let targets = [familiar.clone(), familiar_name, r.full(), format!("{}/{}", r.registry, r.repository)];
+    for pattern in patterns {
+        for target in &targets {
+            match super::filters::path_match(pattern, target) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(super::filters::BadPattern) => return false,
+            }
+        }
+    }
+    false
+}
+
 /// `GET /images/json`, as Docker's containerd store lists: each name is
 /// filtered on its own, then the names that pass make one row per image.
 /// API 1.47 has `Containers` -1, and `Manifests` only when asked for.
 fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["reference", "dangling", "label"])?;
     let list = engine.store.images()?;
-    let passed = list.iter().filter(|i| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
+    let passed = list.iter().filter(|i| f.values("reference").is_none_or(|p| reference_filter(p, i)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
     let named = ctrs_image::store::by_identity(passed);
     let unpacked = if named.is_empty() { HashMap::new() } else { engine.unpacked_sizes() };
     let users = engine.each(|c| Some((c.spec.image_id.clone(), c.id.clone())));
@@ -3885,6 +3912,54 @@ mod tests {
         assert_eq!(body.len(), length);
         assert!(body.contains("classic builder API"), "{body}");
         assert!(uploaded.is_ok(), "upload lost the early response connection: {uploaded:?}");
+    }
+
+    #[test]
+    fn the_reference_filter_matches_as_dockers_containerd_store() {
+        let named = |name: &str| ctrs_image::Image {
+            name: name.to_owned(),
+            digest: String::new(),
+            index_digest: None,
+            config_digest: format!("sha256:{}", "c".repeat(64)),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: None,
+        };
+        let matches = |pattern: &str, name: &str| reference_filter(&[pattern.to_owned()], &named(name));
+        for (pattern, name) in [
+            ("localhost:5056/filt/x", "localhost:5056/filt/x:latest"),
+            ("localhost:5056/filt/x", "localhost:5056/filt/x:v2"),
+            ("localhost:5056/filt/*", "localhost:5056/filt/x:v2"),
+            ("localhost:5056/filt/x:v2", "localhost:5056/filt/x:v2"),
+            ("alpine", "alpine:3.23"),
+            ("alpine:3.23", "alpine:3.23"),
+            ("*:3.23", "alpine:3.23"),
+            ("alpin[e]", "alpine:3.23"),
+            ("docker.io/library/alpine", "alpine:3.23"),
+            ("docker.io/library/alpine:3.23", "alpine:3.23"),
+            ("docker.io/library/*", "alpine:3.23"),
+            ("owner/app", "owner/app:1"),
+            (&format!("kindest/node@sha256:{}", "a".repeat(64)), &format!("kindest/node@sha256:{}", "a".repeat(64))),
+        ] {
+            assert!(matches(pattern, name), "{pattern} matches {name}");
+        }
+        for (pattern, name) in [
+            ("alpine:3", "alpine:3.23"),
+            ("library/*", "alpine:3.23"),
+            ("*/*", "alpine:3.23"),
+            ("*/*", "localhost:5056/filt/x:latest"),
+            ("filt/x", "localhost:5056/filt/x:latest"),
+            ("alp[", "alpine:3.23"),
+            ("*", &format!("sha256:{}", "a".repeat(64))),
+        ] {
+            assert!(!matches(pattern, name), "{pattern} does not match {name}");
+        }
+        assert!(!reference_filter(&["alp[".to_owned(), "alpine".to_owned()], &named("alpine:3.23")), "a pattern Go cannot read fails the name");
+        assert!(reference_filter(&["busybox".to_owned(), "alpine".to_owned()], &named("alpine:3.23")));
     }
 
     #[test]
