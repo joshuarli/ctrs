@@ -184,7 +184,7 @@ while OrbStack ran its Docker engine and an arm64 Linux machine.
 | Published ports | Refuses a port that another program holds on the same address, and names the holder: `port is already allocated (in use by OrbStack)`. | `lsof -nP -iTCP:PORT -sTCP:LISTEN` before publishing. See the caution below. |
 | launchd | Installs no job. The optional user agent in docs/launchd.md is `dev.ctrs.engine`; OrbStack's jobs are `dev.orbstack.*`. | `launchctl list \| grep -i -E 'orb\|ctrs'` |
 | DNS resolver files | Neither engine installs `/etc/resolver` files. The ctrs guest relays queries to the Mac's own resolvers. | `ls /etc/resolver` and `scutil --dns` |
-| CPUs and memory | The VM gets all but one of the Mac's CPUs and half its RAM, up to 8 GiB. OrbStack has its own settings, here 17 CPUs and 44 GiB. | `orb config show`, and the `VM booted` line in ctrs's `logs/daemon.log`. |
+| CPUs and memory | The VM gets all but one of the Mac's CPUs and 80% of its RAM; `CTRS_CPUS` and `CTRS_MEMORY_MIB` override both. OrbStack has its own settings, here 17 CPUs and 44 GiB. | `orb config show`, and the `VM booted` line in ctrs's `logs/daemon.log`. |
 
 Caution: macOS lets an address-specific listener share a port with a
 wildcard one, which Linux refuses. A ctrs `-p 127.0.0.1:8080:80` next to
@@ -235,8 +235,8 @@ examples/devbox/devbox.sh start
   devbox, `docker rm` the container and `create` again; the volumes stay.
 - The script refuses any endpoint that does not identify as ctrs, so it
   cannot reach OrbStack's engine by mistake.
-- Work inside the devbox counts against the ctrs VM's memory, 8 GiB by
-  default; raise `CTRS_MEMORY_MIB` for large builds.
+- Work inside the devbox counts against the ctrs VM's memory, 80% of the
+  Mac's RAM by default; `CTRS_MEMORY_MIB` sets it.
 - To delete it, run `docker rm -f devbox` and
   `docker volume rm devbox-docker devbox-work` with `DOCKER_HOST` set to the
   ctrs socket.

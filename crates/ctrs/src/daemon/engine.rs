@@ -44,8 +44,8 @@ fn stopped_marker() -> Option<std::path::PathBuf> {
     super::state_dir().ok().map(|d| d.join("stopped"))
 }
 
-/// The VM's memory ceiling: `CTRS_MEMORY_MIB`, else `vm.json`, else
-/// else half the Mac's RAM up to 8 GiB.
+/// The VM's memory ceiling: `CTRS_MEMORY_MIB`, else `vm.json`, else 80% of
+/// the host's RAM.
 pub fn memory_ceiling() -> u64 {
     if let Some(mib) = std::env::var("CTRS_MEMORY_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
         return mib << 20;
@@ -53,7 +53,11 @@ pub fn memory_ceiling() -> u64 {
     if let Some(mib) = crate::config::Resources::load().memory_mib {
         return (mib << 20).clamp(1 << 30, physical_memory());
     }
-    (physical_memory() / 2).clamp(2 << 30, 8 << 30)
+    default_memory(physical_memory())
+}
+
+fn default_memory(physical: u64) -> u64 {
+    (physical / 5 * 4).max((1 << 30).min(physical))
 }
 
 /// The VM's CPUs: `CTRS_CPUS`, else `vm.json`, else all but one of the Mac's.
@@ -4855,6 +4859,13 @@ mod cpu_default_tests {
         assert_eq!(super::default_cpus(16), 15);
         assert_eq!(super::default_cpus(3), 2);
         assert_eq!(super::default_cpus(1), 2);
+    }
+
+    #[test]
+    fn default_memory_leaves_a_fifth_of_the_host() {
+        assert_eq!(super::default_memory(64 << 30), 54_975_581_388);
+        assert_eq!(super::default_memory(10 << 30), 8 << 30);
+        assert_eq!(super::default_memory(1 << 30), 1 << 30);
     }
 }
 
