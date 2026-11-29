@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 147
+Next: 148
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 147
 - **Recommendation:** Owner decided 2026-11-29: follow it as Docker does (docs/decisions.md). Implement resolveContextName's order and update the C7 config cases.
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-147 · P2 · Promote ctrs to the owner docker engine and client on macOS and Linux
+
+- **Area:** client · install · fleet
+- **Where:** ~/usr/bin docker shim; stuff fleet/policy/owned-tools.toml; ~/.agents instructions; docs/install.md
+- **Problem:** Owner direction 2026-11-29: when ctrs client is done (C5 trial passes and C10 lands), ctrs becomes the owner official Docker engine and client on macOS and Linux. Today docker on PATH resolves to ~/.local/share/sentry-devenv/bin/docker, ahead of OrbStack xbin, and agents assume stock Docker.
+- **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes.
+- **Fix with:** orchestrate
+- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
