@@ -877,6 +877,26 @@ if want images; then
   eq images-reference-full-name "$I" listed "docker.io/library/$I"
   $D rmi localhost:5056/cs-filt/x localhost:5056/cs-filt/x:v2 >/dev/null
 
+  # An image ID names every name of its image: with several it is refused
+  # unless forced, after a container that uses it, and forced every name
+  # goes, in containerd's order of the full names.
+  named cs-rmid
+  $D run --name cs-rmid "$I" true
+  $D commit cs-rmid compat-rmid:1 >/dev/null
+  $D rm cs-rmid >/dev/null
+  $D tag compat-rmid:1 compat-rmid:2
+  $D tag compat-rmid:1 compat-rmid-b:1
+  rmid=$($D image inspect -f '{{.Id}}' compat-rmid:1)
+  rmid_short=$(printf '%s' "${rmid#sha256:}" | cut -c1-12)
+  fails rmi-id-several-names "Error response from daemon: conflict: unable to delete $rmid_short (must be forced) - image is referenced in multiple repositories" $D rmi "$rmid_short"
+  named cs-rmid-user
+  $D create --name cs-rmid-user compat-rmid:1 true >/dev/null
+  rmid_user=$($D inspect -f '{{.Id}}' cs-rmid-user | cut -c1-12)
+  fails rmi-id-several-names-stopped-container "Error response from daemon: conflict: unable to delete $rmid_short (must be forced) - image is being used by stopped container $rmid_user" $D rmi "$rmid_short"
+  $D rm cs-rmid-user >/dev/null
+  eq rmi-id-force-untags-every-name "Untagged: compat-rmid-b:1|Untagged: compat-rmid:1|Untagged: compat-rmid:2|Deleted: $rmid" $D rmi -f "$rmid_short"
+  $D rmi -f compat-rmid:1 compat-rmid:2 compat-rmid-b:1 >/dev/null 2>&1
+
   section "image names in requests"
   # A path's escapes are decoded as Go's router decodes them, and a name
   # that is no reference is refused in distribution/reference's words

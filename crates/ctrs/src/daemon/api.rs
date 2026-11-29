@@ -752,19 +752,21 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
 
 /// `docker rmi`, in the words of Docker's containerd store. A name whose
 /// image a container uses goes only with `force`, and the image stays
-/// dangling. An image named by its id goes only when no container uses it,
-/// `force` or not, where Docker deletes it under a stopped container: ctrs
-/// commits a container from its image.
+/// dangling. An image ID names every name of its image: with several it
+/// goes only with `force`, all of them, and an image named by its ID goes
+/// only when no container uses it, `force` or not, where Docker deletes it
+/// under a stopped container: ctrs commits a container from its image.
 fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
     let force = req.flag("force");
     let i = find_image(engine, name)?;
-    // With another tag on the same image, removing this one only untags it.
-    let other_tags = engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest && o.name != i.name);
+    let all = engine.store.images()?;
+    let names: Vec<ctrs_image::Image> = ctrs_image::store::names_of(&all, &i).into_iter().cloned().collect();
+    let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
+    let other_names = names.iter().any(|o| o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let in_use = if other_tags { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
+    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
+    let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {
-        let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
-        let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
         return match (by_name, *running, force) {
             (true, _, false) => Err(Error::Conflict(format!("conflict: unable to delete {} (must be forced) - container {c} is using its referenced image {id}", i.name))),
             (true, _, true) => {
@@ -779,16 +781,30 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
             ))),
         };
     }
-    engine.store.remove_image(&i.name)?;
+    if by_name || !other_names {
+        engine.store.remove_image(&i.name)?;
+        let mut out = Vec::new();
+        if !i.is_dangling() {
+            engine.emit_image("untag", &i.config_digest, &i.name);
+            out.push(json!({"Untagged": i.name}));
+        }
+        if !other_names {
+            engine.emit_image("delete", &i.config_digest, &i.name);
+            out.push(json!({"Deleted": i.config_digest}));
+        }
+        return Ok(Value::Array(out));
+    }
+    if !force {
+        return Err(Error::Conflict(format!("conflict: unable to delete {id} (must be forced) - image is referenced in multiple repositories")));
+    }
     let mut out = Vec::new();
-    if !i.is_dangling() {
-        engine.emit_image("untag", &i.config_digest, &i.name);
-        out.push(json!({"Untagged": i.name}));
+    for n in &names {
+        engine.store.remove_image(&n.name)?;
+        engine.emit_image("untag", &n.config_digest, &n.name);
+        out.push(json!({"Untagged": n.name}));
     }
-    if !other_tags {
-        engine.emit_image("delete", &i.config_digest, &i.name);
-        out.push(json!({"Deleted": i.config_digest}));
-    }
+    engine.emit_image("delete", &i.config_digest, &i.name);
+    out.push(json!({"Deleted": i.config_digest}));
     Ok(Value::Array(out))
 }
 
