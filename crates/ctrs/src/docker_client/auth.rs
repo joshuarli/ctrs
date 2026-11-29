@@ -203,19 +203,32 @@ impl ConfigDoc {
         let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let json = Value::Map(self.root.clone()).to_json();
         let data = super::value::indent(json.as_bytes(), "\t");
-        let temp = dir.join(format!(".config.json.{}.tmp", std::process::id()));
-        let write = || -> std::io::Result<()> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let mut temp = dir.join(format!(".config.json.{}.{stamp}", std::process::id()));
+        let write = |temp: &mut PathBuf| -> std::io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+            let mut opened = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&*temp);
+            for attempt in 0..16 {
+                match &opened {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        *temp = dir.join(format!(".config.json.{}.{stamp}.{attempt}", std::process::id()));
+                        opened = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&*temp);
+                    }
+                    _ => break,
+                }
+            }
+            let mut file = opened?;
             file.write_all(&data)?;
             file.sync_all()?;
             if let Ok(meta) = std::fs::metadata(&target) {
                 std::fs::set_permissions(&temp, meta.permissions())?;
             }
-            std::fs::rename(&temp, &target)
+            std::fs::rename(&*temp, &target)
         };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
+        write(&mut temp).map_err(|e| {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(&temp);
+            }
             super::errno_text(&e)
         })
     }
