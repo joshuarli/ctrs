@@ -3,7 +3,7 @@
 
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
-        [--group c1|c3|c4|c7|c8|all] [--select REGEX]
+        [--group c1|c3|c4|c7|c8|c9|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
 against the reference engine and the ctrs engine. Both engines get the same
@@ -64,6 +64,8 @@ the owner's keychain.
 Lane C8 cases (c8_cases) print whole structs and `json` of engine objects
 through Docker's Go types, `image inspect --platform`, and `-D` and `-l`
 log lines, whose clock reads as <time> (`times`).
+Lane C9 cases (c9_cases) call methods of Docker's Go types, name the
+types errors report, and read config.json keys as Go matches them.
 """
 
 import argparse
@@ -631,6 +633,28 @@ def c8_cases() -> list[Case]:
     return c
 
 
+def c9_cases() -> list[Case]:
+    """Lane C9: methods of Docker's Go types in templates, the types their
+    errors name, and config.json keys matched as Go's encoding/json matches
+    them."""
+    c: list[Case] = []
+
+    def add(name: str, *args: str, **kw) -> None:
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c9", **kw))
+
+    net_rm = ["-", "network", "rm", "c9net"]
+    net = dict(setup=[net_rm, ["network", "create", "--subnet", "10.253.9.0/24", "--gateway", "10.253.9.1", "c9net"]], cleanup=[net_rm])
+    add("network inspect methods", "network", "inspect", "--format", "{{.Created.IsZero}} {{.Created.Location}} {{range .IPAM.Config}}{{.Subnet.Bits}} {{.Subnet.Addr.Is4}} {{.Subnet.Masked}} {{.Subnet.Contains .Gateway}} {{.Gateway.IsPrivate}} {{.Gateway.Next}} {{.Gateway.As4}}{{end}}", "c9net", **net)
+    add("network inspect time methods", "network", "inspect", "--format", "{{.Created.Unix | printf \"%d\" | len}} {{.Created.Before .Created}} {{.Created.Sub .Created}} {{.Created.UTC.Location}}", "c9net", **net)
+    add("container inspect methods", "container", "inspect", "--format", "{{.HostConfig.NetworkMode.IsBridge}} {{.HostConfig.NetworkMode.NetworkName}} {{.HostConfig.RestartPolicy.IsNone}} {{.HostConfig.IpcMode.IsPrivate}} {{range $p, $b := .NetworkSettings.Ports}}{{$p.Num}}/{{$p.Proto}} {{range $b}}{{.HostIP.Is4}} {{.HostIP.IsLoopback}}{{end}}{{end}}", "c1-web")
+    add("container inspect method error", "container", "inspect", "--format", "{{.State.StartedAt.Unix}}", "c1-web")
+    add("info type names", "info", "--format", "{{.NCPU.X}}")
+    add("info named string argument", "info", "--format", "{{lower .Isolation}}")
+    add("info error node", "info", "--format", "{{json.Name}}")
+    add("ps psFormat in another case", "ps", "-a", "--filter", "name=c1-", config='{"PSFORMAT": "{{.Names}}|{{.Image}}"}', unordered=True)
+    return c
+
+
 DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\b")
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
@@ -841,7 +865,7 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
-    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8 or all")
+    parser.add_argument("--group", default="all", help="c1, c3, c4, c7, c8, c9 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
     parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
@@ -902,7 +926,7 @@ def main() -> int:
     oracle_config = work / "oracle-config"
     oracle_config.mkdir()
     (oracle_config / "config.json").write_text(json.dumps({"auths": {args.registry or "c4-oracle.invalid": {"auth": registry_auth}}}))
-    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
+    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() + c8_cases() + c9_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
     for case in selected:
