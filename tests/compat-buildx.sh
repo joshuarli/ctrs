@@ -57,14 +57,21 @@ esac
 unset DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM BUILDX_BUILDER
 HERE=$(cd "$(dirname "$0")" && pwd)
 HELPER=$HERE/lib/compat_buildx.py
+HOST_OS=$(uname -s)
 if [ -z "${TMPDIR:-}" ]; then
   TMPDIR=$HERE/../.work/tmp
-elif [ "$(uname -s)" = Darwin ] && [ "$(printf %s "${TMPDIR%/}" | wc -c)" -gt 59 ]; then
+elif [ "$HOST_OS" = Darwin ]; then
   # The docker CLI tells buildx of a SIGINT through a socket it makes at
   # $TMPDIR/docker_cli_<32 hex digits>. Past macOS's 104-byte socket path it
   # runs buildx without one, and an interrupted build never stops.
+  tmp_bytes=$(printf %s "${TMPDIR%/}" | wc -c | tr -d ' ')
   case " $SELECTED " in
-    *" cancel "*) echo "TMPDIR is longer than 59 bytes, so the docker CLI cannot pass SIGINT on to buildx; use a shorter TMPDIR for the cancel case" >&2; exit 2 ;;
+    *" cancel "*)
+      if [ "$tmp_bytes" -gt 59 ]; then
+        echo "TMPDIR is longer than 59 bytes, so the docker CLI cannot pass SIGINT on to buildx; use a shorter TMPDIR for the cancel case" >&2
+        exit 2
+      fi
+      ;;
   esac
 fi
 mkdir -p "$TMPDIR"
