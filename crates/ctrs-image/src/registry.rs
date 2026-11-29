@@ -469,6 +469,20 @@ impl Client {
         Ok(())
     }
 
+    /// GETs `url`, following redirects: the body of a `docker import` from
+    /// a URL. A status of 400 or more is [`Error::Status`], with the start
+    /// of the body.
+    pub fn fetch_url(&self, url: &str) -> Result<Box<dyn Read + Send>, Error> {
+        let r = self.transport.send(Request::get(url.to_owned()))?;
+        if r.status >= 400 {
+            let status = r.status;
+            let mut body = Vec::new();
+            r.into_reader().take(4096).read_to_end(&mut body).map_err(Error::Io)?;
+            return Err(Error::Status { url: url.to_owned(), status, body: String::from_utf8_lossy(&body).into_owned() });
+        }
+        Ok(r.into_reader())
+    }
+
     /// The same client, authenticating as `credentials`.
     pub fn with_credentials(mut self, credentials: Option<Credentials>) -> Client {
         self.credentials = credentials;

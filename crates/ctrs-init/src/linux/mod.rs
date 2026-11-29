@@ -36,6 +36,9 @@ use sys::{boottime_ns, check, mount};
 const DATA: &str = "/var/lib/ctrs";
 
 pub fn main() {
+    if pid1::invoked() {
+        pid1::main();
+    }
     let init_start_ns = boottime_ns();
     let result = run(init_start_ns);
     if let Err(e) = &result {
@@ -99,8 +102,13 @@ fn leave_initramfs() -> io::Result<()> {
     for d in [c"/root/dev", c"/root/proc", c"/root/sys", c"/root/run", c"/root/tmp", c"/root/etc", c"/root/var", c"/root/lib", c"/root/lib/modules"] {
         sys::mkdir(d, 0o755);
     }
-    // Free the initramfs copy of this binary; the running image stays mapped.
-    let _ = std::fs::remove_file("/init");
+    // `--init` containers bind this binary as /sbin/docker-init; this bind
+    // is where they find it once the initramfs is out of reach. The file
+    // stays linked: the kernel binds no unlinked file, and unlinking it would
+    // free nothing while the agent runs from it.
+    sys::mkdir(c"/root/sbin", 0o755);
+    std::fs::File::create("/root/sbin/docker-init")?;
+    mount(c"/init", c"/root/sbin/docker-init", c"none", libc::MS_BIND, None)?;
     // SAFETY: plain path syscalls with valid NUL-terminated strings.
     unsafe {
         check(libc::chdir(c"/root".as_ptr()) as _, "chdir /root")?;

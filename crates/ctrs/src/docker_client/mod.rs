@@ -14,6 +14,7 @@ pub mod format;
 mod images;
 mod info;
 mod inspect;
+pub mod plugins;
 mod ps;
 pub mod tabwriter;
 pub mod template;
@@ -171,7 +172,6 @@ pub struct Cli {
     /// The client's name in usage and help text: `ctrs client`.
     pub program: String,
     /// The arguments after the program name, unchanged.
-    #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub argv: Vec<String>,
     pub globals: GlobalOptions,
     pub env: Environment,
@@ -356,7 +356,7 @@ const CONTAINER: &[Command] = &[
 ];
 
 const IMAGE: &[Command] = &[
-    missing("build", Section::Other, "Build an image from a Dockerfile"),
+    Command { name: "build", aliases: &[], summary: "Build an image from a Dockerfile", section: Section::Other, serve: Serve::Native(plugins::image_build) },
     missing("history", Section::Other, "Show the history of an image"),
     missing("import", Section::Other, "Import the contents from a tarball to create a filesystem image"),
     Command { name: "inspect", aliases: &[], summary: "Display detailed information on one or more images", section: Section::Other, serve: Serve::Native(inspect::run_image) },
@@ -371,6 +371,7 @@ const IMAGE: &[Command] = &[
 ];
 
 const SYSTEM: &[Command] = &[
+    Command { name: "dial-stdio", aliases: &[], summary: "Proxy the stdio stream to the daemon connection. Should not be invoked manually.", section: Section::Hidden, serve: Serve::Native(plugins::dial_stdio_command) },
     missing("df", Section::Other, "Show docker disk usage"),
     missing("events", Section::Other, "Get real time events from the server"),
     Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Other, serve: Serve::Native(info::run_system) },
@@ -383,7 +384,7 @@ pub const COMMANDS: &[Command] = &[
     missing("run", Section::Common, "Create and run a new container from an image"),
     missing("exec", Section::Common, "Execute a command in a running container"),
     Command { name: "ps", aliases: &[], summary: "List containers", section: Section::Common, serve: Serve::Native(ps::run) },
-    missing("build", Section::Common, "Build an image from a Dockerfile"),
+    Command { name: "build", aliases: &[], summary: "Build an image from a Dockerfile", section: Section::Common, serve: Serve::Native(plugins::build) },
     missing("pull", Section::Common, "Download an image from a registry"),
     missing("push", Section::Common, "Upload an image to a registry"),
     Command { name: "images", aliases: &[], summary: "List images", section: Section::Common, serve: Serve::Native(images::run) },
@@ -392,7 +393,7 @@ pub const COMMANDS: &[Command] = &[
     missing("search", Section::Common, "Search Docker Hub for images"),
     Command { name: "version", aliases: &[], summary: "Show the Docker version information", section: Section::Common, serve: Serve::Native(version::run) },
     Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Common, serve: Serve::Native(info::run) },
-    missing("builder", Section::Management, "Manage builds"),
+    Command { name: "builder", aliases: &[], summary: "Manage builds", section: Section::Management, serve: Serve::Native(plugins::builder) },
     missing("checkpoint", Section::Management, "Manage checkpoints"),
     group("container", Section::Management, "Manage containers", CONTAINER),
     missing("context", Section::Management, "Manage contexts"),
@@ -431,7 +432,7 @@ pub const COMMANDS: &[Command] = &[
     missing("unpause", Section::Other, "Unpause all processes within one or more containers"),
     missing("update", Section::Other, "Update configuration of one or more containers"),
     missing("wait", Section::Other, "Block until one or more containers stop, then print their exit codes"),
-    missing("bake", Section::Hidden, "Build from a file"),
+    Command { name: "bake", aliases: &[], summary: "Build from a file", section: Section::Hidden, serve: Serve::Native(plugins::bake) },
     missing("config", Section::Hidden, "Manage Swarm configs"),
     missing("node", Section::Hidden, "Manage Swarm nodes"),
     missing("secret", Section::Hidden, "Manage Swarm secrets"),
@@ -512,6 +513,9 @@ fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, a
     let path = command_path(&cli.program, parents);
     let Some(command) = find(commands, name) else {
         if parents.is_empty() {
+            if let Some(result) = plugins::run_named(cli, name) {
+                return result;
+            }
             return Err(Failure::general(format!("{program}: unknown command: {program} {name}\n\nRun '{program} --help' for more information", program = cli.program)));
         }
         return Err(Failure::general(format!("{}: unknown command: {path} {name}\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));

@@ -60,6 +60,16 @@ impl Filters {
         self.any("name", |p| name_matches(p, name))
     }
 
+    /// The `until` filter of a prune, read as Docker reads it: one time at
+    /// most. What was created after it is kept.
+    pub fn until(&self, now: std::time::SystemTime) -> Result<Option<super::time::Timestamp>, String> {
+        match self.values("until") {
+            None => Ok(None),
+            Some([v]) => super::time::docker_time(v, now).map(Some),
+            Some(_) => Err("more than one until filter specified".into()),
+        }
+    }
+
     /// `true`/`1` or `false`/`0` for a boolean filter, if given.
     pub fn bool(&self, key: &str) -> Option<bool> {
         self.values(key).and_then(|v| v.first()).map(|s| matches!(s.as_str(), "true" | "1"))
