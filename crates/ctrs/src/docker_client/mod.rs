@@ -8,6 +8,7 @@
 //! first use, and runs the command named in [`COMMANDS`].
 
 pub mod api;
+mod commands;
 pub mod endpoint;
 pub mod flags;
 pub mod format;
@@ -16,6 +17,7 @@ mod info;
 mod inspect;
 pub mod plugins;
 mod ps;
+pub mod streams;
 pub mod tabwriter;
 pub mod template;
 pub mod transport;
@@ -241,6 +243,7 @@ pub enum Arity {
     None,
     AtMost(usize),
     AtLeast(usize),
+    Exactly(usize),
 }
 
 /// A native command's grammar and help.
@@ -265,7 +268,7 @@ pub struct CommandSpec {
 /// help for `--help`/`-h`; errors are Docker's usage errors.
 pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<Option<flags::Parsed>, Failure> {
     let program = cli.program.clone();
-    let usage = format!("{program} {}", spec.usage);
+    let usage = format!("{program} {}", spec.usage.replace("{program}", &program));
     let path = format!("{program} {}", spec.path);
     let parsed = flags::parse(spec.flags, args, spec.interspersed).map_err(|e| Failure::usage(&e, &usage, &path))?;
     if parsed.help {
@@ -288,7 +291,8 @@ pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Resu
         Arity::None if n > 0 => Some(format!("{program}: '{path}' accepts no arguments\n\nUsage:  {usage}\n\nRun '{path} --help' for more information")),
         Arity::AtMost(max) if n > max => Some(format!("{program}: '{path}' requires at most {max} argument{}\n\nUsage:  {usage}\n\nRun '{path} --help' for more information", if max == 1 { "" } else { "s" })),
         Arity::AtLeast(min) if n < min => Some(format!("{program}: '{path}' requires at least {min} argument{}\n\nUsage:  {usage}\n\nSee '{path} --help' for more information", if min == 1 { "" } else { "s" })),
-        Arity::None | Arity::AtMost(_) | Arity::AtLeast(_) => None,
+        Arity::Exactly(want) if n != want => Some(format!("{program}: '{path}' requires {want} argument{}\n\nUsage:  {usage}\n\nRun '{path} --help' for more information", if want == 1 { "" } else { "s" })),
+        Arity::None | Arity::AtMost(_) | Arity::AtLeast(_) | Arity::Exactly(_) => None,
     };
     match error {
         Some(message) => Err(Failure::general(message)),
@@ -338,31 +342,31 @@ const fn group(name: &'static str, section: Section, summary: &'static str, comm
 }
 
 const CONTAINER: &[Command] = &[
-    missing("attach", Section::Other, "Attach local standard input, output, and error streams to a running container"),
+    Command { name: "attach", aliases: &[], summary: "Attach local standard input, output, and error streams to a running container", section: Section::Other, serve: Serve::Native(commands::container_attach) },
     missing("commit", Section::Other, "Create a new image from a container's changes"),
-    missing("cp", Section::Other, "Copy files/folders between a container and the local filesystem"),
-    missing("create", Section::Other, "Create a new container"),
+    Command { name: "cp", aliases: &[], summary: "Copy files/folders between a container and the local filesystem", section: Section::Other, serve: Serve::Native(commands::container_cp) },
+    Command { name: "create", aliases: &[], summary: "Create a new container", section: Section::Other, serve: Serve::Native(commands::container_create) },
     missing("diff", Section::Other, "Inspect changes to files or directories on a container's filesystem"),
-    missing("exec", Section::Other, "Execute a command in a running container"),
+    Command { name: "exec", aliases: &[], summary: "Execute a command in a running container", section: Section::Other, serve: Serve::Native(commands::container_exec) },
     missing("export", Section::Other, "Export a container's filesystem as a tar archive"),
     Command { name: "inspect", aliases: &[], summary: "Display detailed information on one or more containers", section: Section::Other, serve: Serve::Native(inspect::run_container) },
-    missing("kill", Section::Other, "Kill one or more running containers"),
-    missing("logs", Section::Other, "Fetch the logs of a container"),
+    Command { name: "kill", aliases: &[], summary: "Kill one or more running containers", section: Section::Other, serve: Serve::Native(commands::container_kill) },
+    Command { name: "logs", aliases: &[], summary: "Fetch the logs of a container", section: Section::Other, serve: Serve::Native(commands::container_logs) },
     Command { name: "ls", aliases: &["ps", "list"], summary: "List containers", section: Section::Other, serve: Serve::Native(ps::run_ls) },
     missing("pause", Section::Other, "Pause all processes within one or more containers"),
     missing("port", Section::Other, "List port mappings or a specific mapping for the container"),
     missing("prune", Section::Other, "Remove all stopped containers"),
     missing("rename", Section::Other, "Rename a container"),
-    missing("restart", Section::Other, "Restart one or more containers"),
-    missing("rm", Section::Other, "Remove one or more containers"),
-    missing("run", Section::Other, "Create and run a new container from an image"),
-    missing("start", Section::Other, "Start one or more stopped containers"),
-    missing("stats", Section::Other, "Display a live stream of container(s) resource usage statistics"),
-    missing("stop", Section::Other, "Stop one or more running containers"),
+    Command { name: "restart", aliases: &[], summary: "Restart one or more containers", section: Section::Other, serve: Serve::Native(commands::container_restart) },
+    Command { name: "rm", aliases: &["remove"], summary: "Remove one or more containers", section: Section::Other, serve: Serve::Native(commands::container_rm) },
+    Command { name: "run", aliases: &[], summary: "Create and run a new container from an image", section: Section::Other, serve: Serve::Native(commands::container_run) },
+    Command { name: "start", aliases: &[], summary: "Start one or more stopped containers", section: Section::Other, serve: Serve::Native(commands::container_start) },
+    Command { name: "stats", aliases: &[], summary: "Display a live stream of container(s) resource usage statistics", section: Section::Other, serve: Serve::Native(commands::container_stats) },
+    Command { name: "stop", aliases: &[], summary: "Stop one or more running containers", section: Section::Other, serve: Serve::Native(commands::container_stop) },
     missing("top", Section::Other, "Display the running processes of a container"),
     missing("unpause", Section::Other, "Unpause all processes within one or more containers"),
     missing("update", Section::Other, "Update configuration of one or more containers"),
-    missing("wait", Section::Other, "Block until one or more containers stop, then print their exit codes"),
+    Command { name: "wait", aliases: &[], summary: "Block until one or more containers stop, then print their exit codes", section: Section::Other, serve: Serve::Native(commands::container_wait) },
 ];
 
 const IMAGE: &[Command] = &[
@@ -383,7 +387,7 @@ const IMAGE: &[Command] = &[
 const SYSTEM: &[Command] = &[
     Command { name: "dial-stdio", aliases: &[], summary: "Proxy the stdio stream to the daemon connection. Should not be invoked manually.", section: Section::Hidden, serve: Serve::Native(plugins::dial_stdio_command) },
     missing("df", Section::Other, "Show docker disk usage"),
-    missing("events", Section::Other, "Get real time events from the server"),
+    Command { name: "events", aliases: &[], summary: "Get real time events from the server", section: Section::Other, serve: Serve::Native(commands::system_events) },
     Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Other, serve: Serve::Native(info::run_system) },
     missing("prune", Section::Other, "Remove unused data"),
 ];
@@ -391,8 +395,8 @@ const SYSTEM: &[Command] = &[
 /// Every top-level command of Docker CLI 29.10.0, in its help order. A name
 /// that is not here is not a Docker built-in.
 pub const COMMANDS: &[Command] = &[
-    missing("run", Section::Common, "Create and run a new container from an image"),
-    missing("exec", Section::Common, "Execute a command in a running container"),
+    Command { name: "run", aliases: &[], summary: "Create and run a new container from an image", section: Section::Common, serve: Serve::Native(commands::run) },
+    Command { name: "exec", aliases: &[], summary: "Execute a command in a running container", section: Section::Common, serve: Serve::Native(commands::exec) },
     Command { name: "ps", aliases: &[], summary: "List containers", section: Section::Common, serve: Serve::Native(ps::run) },
     Command { name: "build", aliases: &[], summary: "Build an image from a Dockerfile", section: Section::Common, serve: Serve::Native(plugins::build) },
     missing("pull", Section::Common, "Download an image from a registry"),
@@ -414,34 +418,34 @@ pub const COMMANDS: &[Command] = &[
     group("system", Section::Management, "Manage Docker", SYSTEM),
     missing("volume", Section::Management, "Manage volumes"),
     missing("swarm", Section::Swarm, "Manage Swarm"),
-    missing("attach", Section::Other, "Attach local standard input, output, and error streams to a running container"),
+    Command { name: "attach", aliases: &[], summary: "Attach local standard input, output, and error streams to a running container", section: Section::Other, serve: Serve::Native(commands::attach) },
     missing("commit", Section::Other, "Create a new image from a container's changes"),
-    missing("cp", Section::Other, "Copy files/folders between a container and the local filesystem"),
-    missing("create", Section::Other, "Create a new container"),
+    Command { name: "cp", aliases: &[], summary: "Copy files/folders between a container and the local filesystem", section: Section::Other, serve: Serve::Native(commands::cp) },
+    Command { name: "create", aliases: &[], summary: "Create a new container", section: Section::Other, serve: Serve::Native(commands::create) },
     missing("diff", Section::Other, "Inspect changes to files or directories on a container's filesystem"),
-    missing("events", Section::Other, "Get real time events from the server"),
+    Command { name: "events", aliases: &[], summary: "Get real time events from the server", section: Section::Other, serve: Serve::Native(commands::events) },
     missing("export", Section::Other, "Export a container's filesystem as a tar archive"),
     missing("history", Section::Other, "Show the history of an image"),
     missing("import", Section::Other, "Import the contents from a tarball to create a filesystem image"),
     Command { name: "inspect", aliases: &[], summary: "Return low-level information on Docker objects", section: Section::Other, serve: Serve::Native(inspect::run) },
-    missing("kill", Section::Other, "Kill one or more running containers"),
+    Command { name: "kill", aliases: &[], summary: "Kill one or more running containers", section: Section::Other, serve: Serve::Native(commands::kill) },
     missing("load", Section::Other, "Load an image from a tar archive or STDIN"),
-    missing("logs", Section::Other, "Fetch the logs of a container"),
+    Command { name: "logs", aliases: &[], summary: "Fetch the logs of a container", section: Section::Other, serve: Serve::Native(commands::logs) },
     missing("pause", Section::Other, "Pause all processes within one or more containers"),
     missing("port", Section::Other, "List port mappings or a specific mapping for the container"),
     missing("rename", Section::Other, "Rename a container"),
-    missing("restart", Section::Other, "Restart one or more containers"),
-    missing("rm", Section::Other, "Remove one or more containers"),
+    Command { name: "restart", aliases: &[], summary: "Restart one or more containers", section: Section::Other, serve: Serve::Native(commands::restart) },
+    Command { name: "rm", aliases: &[], summary: "Remove one or more containers", section: Section::Other, serve: Serve::Native(commands::rm) },
     missing("rmi", Section::Other, "Remove one or more images"),
     missing("save", Section::Other, "Save one or more images to a tar archive (streamed to STDOUT by default)"),
-    missing("start", Section::Other, "Start one or more stopped containers"),
-    missing("stats", Section::Other, "Display a live stream of container(s) resource usage statistics"),
-    missing("stop", Section::Other, "Stop one or more running containers"),
+    Command { name: "start", aliases: &[], summary: "Start one or more stopped containers", section: Section::Other, serve: Serve::Native(commands::start) },
+    Command { name: "stats", aliases: &[], summary: "Display a live stream of container(s) resource usage statistics", section: Section::Other, serve: Serve::Native(commands::stats) },
+    Command { name: "stop", aliases: &[], summary: "Stop one or more running containers", section: Section::Other, serve: Serve::Native(commands::stop) },
     missing("tag", Section::Other, "Create a tag TARGET_IMAGE that refers to SOURCE_IMAGE"),
     missing("top", Section::Other, "Display the running processes of a container"),
     missing("unpause", Section::Other, "Unpause all processes within one or more containers"),
     missing("update", Section::Other, "Update configuration of one or more containers"),
-    missing("wait", Section::Other, "Block until one or more containers stop, then print their exit codes"),
+    Command { name: "wait", aliases: &[], summary: "Block until one or more containers stop, then print their exit codes", section: Section::Other, serve: Serve::Native(commands::wait) },
     Command { name: "bake", aliases: &[], summary: "Build from a file", section: Section::Hidden, serve: Serve::Native(plugins::bake) },
     missing("config", Section::Hidden, "Manage Swarm configs"),
     missing("node", Section::Hidden, "Manage Swarm nodes"),

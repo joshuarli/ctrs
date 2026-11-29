@@ -1,0 +1,369 @@
+//! `ctrs client` streams against a fake engine on a Unix socket: the
+//! multiplexed framing split across reads, hijacked exec connections with
+//! stdin's half-close, and failed upgrades and stream errors. The expected
+//! bytes and messages are those Docker CLI 29.10.0 prints for the same
+//! answers (checked with the pinned CLI against the same fake engine).
+
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn frame(stream: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![stream, 0, 0, 0];
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A request as the fake engine saw it, with what came on the connection
+/// after the head (an upgraded stream's stdin, up to its half-close).
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+type Handler = dyn Fn(&Seen, &mut UnixStream, &mut BufReader<UnixStream>) + Send + Sync;
+
+/// A fake engine whose accept loop stops, and whose socket goes, on drop.
+struct Engine {
+    socket: PathBuf,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Engine {
+    fn start(handler: impl Fn(&Seen, &mut UnixStream, &mut BufReader<UnixStream>) + Send + Sync + 'static) -> Engine {
+        let socket = PathBuf::from(format!("/tmp/ctrs-cs-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler: Arc<Handler> = Arc::new(handler);
+        let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (log, handler) = (Arc::clone(&log), Arc::clone(&handler));
+                        workers.push(std::thread::spawn(move || serve(stream, &log, &*handler)));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        Engine { socket, seen, stop, thread: Some(thread) }
+    }
+
+    fn host(&self) -> String {
+        format!("unix://{}", self.socket.display())
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn serve(stream: UnixStream, log: &Mutex<Vec<Seen>>, handler: &Handler) {
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
+        let mut headers = Vec::new();
+        let mut length = 0;
+        let mut chunked = false;
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                return;
+            }
+            let h = h.trim_end();
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                if k.eq_ignore_ascii_case("transfer-encoding") && v.trim() == "chunked" {
+                    chunked = true;
+                }
+                headers.push((k.to_owned(), v.trim().to_owned()));
+            }
+        }
+        let mut body = vec![0; length];
+        let _ = reader.read_exact(&mut body);
+        if chunked {
+            loop {
+                let mut size = String::new();
+                reader.read_line(&mut size).unwrap();
+                let n = usize::from_str_radix(size.trim(), 16).unwrap();
+                let mut chunk = vec![0; n + 2];
+                reader.read_exact(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let seen = Seen { method, target, headers, body };
+        log.lock().unwrap().push(seen.clone());
+        if seen.target.ends_with("/_ping") {
+            let _ = writer.write_all(b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nOstype: linux\r\nContent-Length: 0\r\n\r\n");
+            continue;
+        }
+        handler(&seen, &mut writer, &mut reader);
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+}
+
+fn path(seen: &Seen) -> String {
+    let t = seen.target.split('?').next().unwrap_or("");
+    t.split_once("/v1.47").map_or(t, |(_, rest)| rest).to_owned()
+}
+
+fn json(out: &mut UnixStream, status: &str, body: &str) {
+    let _ = out.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+}
+
+/// Writes `data` in pieces of `step` bytes, pausing between them.
+fn trickle(out: &mut UnixStream, data: &[u8], step: usize) {
+    for piece in data.chunks(step) {
+        if out.write_all(piece).is_err() {
+            return;
+        }
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+const INSPECT: &str = r#"{"Id":"c0ffee","Name":"/web","State":{"Running":true,"Paused":false,"Restarting":false},"Config":{"Tty":false,"OpenStdin":true},"HostConfig":{"AutoRemove":false}}"#;
+
+fn client(args: &[&str], stdin: &[u8]) -> Output {
+    let home = std::env::temp_dir().join(format!("ctrs-cs-home-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+        .arg("client")
+        .args(args)
+        .env_clear()
+        .env("HOME", &home)
+        .env("DOCKER_CONFIG", home.join("cfg"))
+        .env("CTRS_SOCKET", "/nonexistent/ctrs-default.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let data = stdin.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = input.write_all(&data);
+    });
+    let out = child.wait_with_output().unwrap();
+    feeder.join().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    out
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn logs_demultiplex_frames_split_across_reads_and_chunks() {
+    let mut wire = Vec::new();
+    for i in 0..50 {
+        wire.extend(frame(1, format!("out {i}\n").as_bytes()));
+        wire.extend(frame(2, format!("err {i}\n").as_bytes()));
+    }
+    wire.extend(frame(1, &vec![b'z'; 100_000]));
+    let body = wire.clone();
+    let engine = Engine::start(move |seen, out, _| match path(seen).as_str() {
+        "/containers/web/json" => json(out, "200 OK", INSPECT),
+        "/containers/c0ffee/logs" => {
+            let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for part in body.chunks(997) {
+                chunked.extend(format!("{:x}\r\n", part.len()).as_bytes());
+                chunked.extend(part);
+                chunked.extend(b"\r\n");
+            }
+            chunked.extend(b"0\r\n\r\n");
+            trickle(out, &chunked, 333);
+        }
+        _ => json(out, "404 Not Found", r#"{"message":"page not found"}"#),
+    });
+    let out = client(&["-H", &engine.host(), "logs", "web"], b"");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let mut want_out = String::new();
+    let mut want_err = String::new();
+    for i in 0..50 {
+        want_out.push_str(&format!("out {i}\n"));
+        want_err.push_str(&format!("err {i}\n"));
+    }
+    want_out.push_str(&"z".repeat(100_000));
+    assert_eq!(text(&out.stdout), want_out);
+    assert_eq!(text(&out.stderr), want_err);
+    let logs = engine.seen().into_iter().find(|s| s.target.contains("/logs")).unwrap();
+    assert_eq!(logs.target, "/v1.47/containers/c0ffee/logs?stderr=1&stdout=1");
+}
+
+#[test]
+fn a_system_error_frame_ends_the_stream_with_its_message() {
+    let engine = Engine::start(|seen, out, _| match path(seen).as_str() {
+        "/containers/web/json" => json(out, "200 OK", INSPECT),
+        _ => {
+            let mut body = frame(1, b"before\n");
+            body.extend(frame(3, b"the log driver failed"));
+            body.extend(frame(1, b"never\n"));
+            let _ = out.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            let _ = out.write_all(&body);
+        }
+    });
+    let out = client(&["-H", &engine.host(), "logs", "web"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "before\n");
+    assert_eq!(text(&out.stderr), "error from daemon in stream: the log driver failed\n");
+}
+
+/// An exec whose process reads stdin to its end, then answers: the
+/// engine sends its output only after the client half-closes.
+fn exec_engine(exit: i32) -> Engine {
+    Engine::start(move |seen, out, reader| match (seen.method.as_str(), path(seen).as_str()) {
+        ("GET", "/containers/web/json") => json(out, "200 OK", INSPECT),
+        ("POST", "/containers/web/exec") => json(out, "201 Created", r#"{"Id":"e1"}"#),
+        ("POST", "/exec/e1/start") => {
+            let _ = out.write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+            let mut stdin = Vec::new();
+            let _ = reader.read_to_end(&mut stdin);
+            let mut answer = frame(1, format!("got {} bytes\n", stdin.len()).as_bytes());
+            answer.extend(frame(2, &stdin));
+            trickle(out, &answer, 4093);
+        }
+        ("GET", "/exec/e1/json") => json(out, "200 OK", &format!(r#"{{"ID":"e1","Running":false,"ExitCode":{exit}}}"#)),
+        _ => json(out, "404 Not Found", r#"{"message":"page not found"}"#),
+    })
+}
+
+#[test]
+fn exec_sends_stdin_half_closes_and_exits_with_the_process_status() {
+    let engine = exec_engine(3);
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let out = client(&["-H", &engine.host(), "exec", "-i", "web", "cat", "-n"], &payload);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "got 200000 bytes\n");
+    assert_eq!(out.stderr, payload);
+    let seen = engine.seen();
+    let create = seen.iter().find(|s| path(s) == "/containers/web/exec").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(body["Cmd"], serde_json::json!(["cat", "-n"]));
+    assert_eq!((body["AttachStdin"].as_bool(), body["AttachStdout"].as_bool(), body["Tty"].as_bool()), (Some(true), Some(true), Some(false)));
+    let start = seen.iter().find(|s| path(s) == "/exec/e1/start").unwrap();
+    let header = |k: &str| start.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+    assert_eq!((header("Connection").as_deref(), header("Upgrade").as_deref()), (Some("Upgrade"), Some("tcp")));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&start.body).unwrap(), serde_json::json!({"Detach": false, "Tty": false}));
+}
+
+#[test]
+fn exec_without_stdin_half_closes_at_once() {
+    let engine = exec_engine(0);
+    let out = client(&["-H", &engine.host(), "exec", "web", "true"], b"ignored");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "got 0 bytes\n");
+}
+
+#[test]
+fn an_upgrade_the_engine_refuses_fails_with_its_status() {
+    let engine = Engine::start(|seen, out, _| match path(seen).as_str() {
+        "/containers/web/json" => json(out, "200 OK", INSPECT),
+        "/containers/web/exec" => json(out, "201 Created", r#"{"Id":"e1"}"#),
+        _ => json(out, "500 Internal Server Error", r#"{"message":"exec failed"}"#),
+    });
+    let out = client(&["-H", &engine.host(), "exec", "web", "true"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stderr), "unable to upgrade to tcp, received 500\n");
+}
+
+#[test]
+fn attach_streams_until_the_engine_closes_then_reports_the_exit() {
+    let engine = Engine::start(|seen, out, _| match (seen.method.as_str(), path(seen).as_str()) {
+        ("GET", "/containers/web/json") => json(out, "200 OK", INSPECT),
+        ("POST", "/containers/web/wait") => {
+            let _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+            std::thread::sleep(Duration::from_millis(300));
+            let body = br#"{"Error":null,"StatusCode":42}"#;
+            let _ = out.write_all(format!("{:x}\r\n", body.len()).as_bytes());
+            let _ = out.write_all(body);
+            let _ = out.write_all(b"\r\n0\r\n\r\n");
+        }
+        ("POST", "/containers/web/attach") => {
+            let _ = out.write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+            let mut answer = frame(1, b"attached out\n");
+            answer.extend(frame(2, b"attached err\n"));
+            trickle(out, &answer, 3);
+        }
+        _ => json(out, "404 Not Found", r#"{"message":"page not found"}"#),
+    });
+    let out = client(&["-H", &engine.host(), "attach", "--no-stdin", "web"], b"");
+    assert_eq!(out.status.code(), Some(42), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "attached out\n");
+    assert_eq!(text(&out.stderr), "attached err\n");
+    let attach = engine.seen().into_iter().find(|s| s.target.contains("/attach")).unwrap();
+    assert_eq!(attach.target, "/v1.47/containers/web/attach?stderr=1&stdout=1&stream=1");
+}
+
+#[test]
+fn a_truncated_frame_is_dropped_and_the_command_succeeds() {
+    let engine = Engine::start(|seen, out, _| match path(seen).as_str() {
+        "/containers/web/json" => json(out, "200 OK", INSPECT),
+        _ => {
+            let mut body = frame(1, b"whole\n");
+            body.extend(&frame(1, b"cut short")[..11]);
+            let _ = out.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = out.write_all(&body);
+        }
+    });
+    let out = client(&["-H", &engine.host(), "logs", "web"], b"");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "whole\n");
+}

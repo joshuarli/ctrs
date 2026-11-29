@@ -39,7 +39,10 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
+
+import stream_cases
 
 PINNED_DOCKER = "29.10.0"
 IMAGE = "alpine:3.22"
@@ -65,6 +68,29 @@ class Case:
     # the engine cell is not compared, and the integrated cell is the
     # clients' agreement on the ctrs engine.
     identity: bool = False
+    # Stream and lifecycle cases (C3, tests/client/stream_cases.py): bytes
+    # on stdin; Docker CLI commands run against the cell's engine before the
+    # case and after it, whose output counts as the case's effect; signals
+    # sent to the client as (seconds after start, name); a PTY script;
+    # local files made in the case's working directory, whose tree after
+    # the case counts as an effect; stdout read as a tar listing; container
+    # IDs normalized within one engine; the client's peak RSS recorded.
+    stdin: bytes | None = None
+    before: list[list[str]] = field(default_factory=list)
+    after: list[list[str]] = field(default_factory=list)
+    signals: list[tuple[float, str]] = field(default_factory=list)
+    pty: list[tuple] | None = None
+    local: dict[str, object] | None = None
+    tar_stdout: bool = False
+    ids: bool = False
+    timeout: int = 120
+    rss_limit_mib: int | None = None
+    # Log and event timestamps normalized within one engine: each cell's
+    # container is a new one.
+    times: bool = False
+    # A redrawn table (`stats`): stdout read as its distinct frames, since
+    # how many frames a run draws depends on its timing.
+    frames: bool = False
 
 
 def cases() -> list[Case]:
@@ -158,6 +184,7 @@ def program_name(text: str) -> str:
     text = re.sub(r"^docker: ", "ctrs client: ", text, flags=re.M).replace("unknown command: docker ", "unknown command: ctrs client ")
     text = text.replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ").replace('"docker image ', '"ctrs client image ')
     text = re.sub(r"^  docker (\S)", r"  ctrs client \1", text, flags=re.M)
+    text = re.sub(r"^\tdocker ", "\tctrs client ", text, flags=re.M)
     return text.replace(", docker ", ", ctrs client ")
 
 
@@ -179,11 +206,16 @@ class Run:
     code: int
     out: str
     err: str
+    effects: str = ""
+    rss: int = 0
+    raw_out: bytes = b""
 
 
-def run(argv: list[str], env: dict[str, str], timeout: int = 120) -> Run:
-    p = subprocess.run(argv, env=env, capture_output=True, timeout=timeout, check=False)
-    return Run(p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"))
+def run(argv: list[str], env: dict[str, str], timeout: int = 120, stdin: bytes | None = None, cwd: str | None = None, signals: list[tuple[float, str]] | None = None) -> Run:
+    if not signals:
+        p = subprocess.run(argv, env=env, capture_output=True, timeout=timeout, check=False, input=stdin, cwd=cwd)
+        return Run(p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"), raw_out=p.stdout)
+    return stream_cases.run_signalled(argv, env, timeout, stdin, cwd, signals, Run)
 
 
 def sha256(path: str) -> str:
@@ -202,8 +234,9 @@ def setup(docker: str, host: str, env: dict[str, str]) -> None:
         return r
 
     d("rm", "-f", "c1-web", "c1-exited", check=False)
-    d("pull", "-q", IMAGE)
-    d("pull", "-q", SECOND_IMAGE)
+    for image in (IMAGE, SECOND_IMAGE):
+        if d("image", "inspect", image, check=False).code != 0:
+            d("pull", "-q", image)
     d("tag", IMAGE, "c1/tagged:1")
     d("run", "-d", "--name", "c1-web", "--label", "c1.role=web", "-p", "127.0.0.1:18080:80", IMAGE, "sleep", "86400")
     d("run", "--name", "c1-exited", "--label", "c1.role=job", IMAGE, "true")
@@ -217,7 +250,7 @@ def make_context(config_dir: Path, host: str) -> None:
 
 
 def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
-    def view(r: Run) -> tuple[int, str, str]:
+    def view(r: Run) -> tuple[int, str, str, str]:
         out, err = r.out, program_name(r.err)
         if case.help:
             out = program_name(out)
@@ -226,7 +259,14 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
         out, err = normalize(out, across_engines), normalize(err, across_engines)
         if case.unordered:
             out = "\n".join(sorted(out.split("\n")))
-        return r.code, out, err
+        effects = normalize(r.effects, across_engines)
+        if case.ids:
+            out, err, effects = (stream_cases.ids(t) for t in (out, err, effects))
+        if case.frames:
+            out = stream_cases.frames(out)
+        if case.times:
+            out, err, effects = (TIMESTAMP.sub("<time>", t) for t in (out, err, effects))
+        return r.code, out, err, effects
 
     return view(a) == view(b)
 
@@ -239,6 +279,7 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
+    parser.add_argument("--select", default="", help="run only the cases whose name matches this regular expression")
     args = parser.parse_args()
 
     for host in (args.reference, args.ctrs):
@@ -278,7 +319,9 @@ def main() -> int:
 
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
-    for case in cases():
+    for case in cases() + stream_cases.cases(Case):
+        if args.select and not re.search(args.select, case.name):
+            continue
         results: dict[str, Run] = {}
         for label, host in engines.items():
             make_context(config_dir, host)
@@ -286,15 +329,26 @@ def main() -> int:
             for who, argv in (("docker", [args.docker]), ("client", [client, "client"])):
                 uses_host = not any(a in ("-H", "--context") for a in case.args) and "DOCKER_CONTEXT" not in case.env
                 full = argv + (["-H", host] if uses_host else []) + case.args
-                r = run(full, case_env)
+                if case.before or case.after or case.local is not None or case.pty is not None or case.stdin is not None or case.signals:
+                    r = stream_cases.run_cell(case, full, case_env, args.docker, host, work, Run, run)
+                else:
+                    r = run(full, case_env)
                 results[f"{who}-{label}"] = r
                 slug = re.sub(r"[^a-z0-9]+", "-", case.name.lower()).strip("-")
-                for stream, text in (("out", r.out), ("err", r.err)):
+                for stream, text in (("out", r.out), ("err", r.err), ("effects", r.effects)):
                     (out / f"{slug}.{who}-{label}.{stream}").write_text(text)
                 (out / f"{slug}.{who}-{label}.code").write_text(f"{r.code}\n")
+                if case.rss_limit_mib is not None:
+                    (out / f"{slug}.{who}-{label}.rss").write_text(f"{r.rss}\n")
         ref = results["docker-reference"]
         engine_ok = case.identity or compare(ref, results["docker-ctrs"], case, across_engines=True)
         client_ok = compare(ref, results["client-reference"], case, across_engines=False)
+        if case.rss_limit_mib is not None:
+            for label in engines:
+                peak = results[f"client-{label}"].rss
+                if peak > case.rss_limit_mib << 20:
+                    client_ok = False
+                print(f"  rss {label}: docker {results[f'docker-{label}'].rss >> 20} MiB, ctrs client {peak >> 20} MiB (limit {case.rss_limit_mib} MiB)")
         agree_ok = compare(results["docker-ctrs"], results["client-ctrs"], case, across_engines=False)
         integrated_ok = agree_ok and engine_ok
         for cell, ok in (("engine", engine_ok), ("client", client_ok), ("integrated", integrated_ok)):
