@@ -294,20 +294,27 @@ fn append_tree(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &s
     Ok(())
 }
 
+/// A header for `meta`, its mode the permission bits alone, as Go's
+/// `tar.FileInfoHeader` writes it for Docker: the entry type says the rest.
+fn header(meta: &fs::Metadata) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_metadata(meta);
+    h.set_mode(meta.mode() & 0o7777);
+    h
+}
+
 fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path, meta: &fs::Metadata) -> io::Result<()> {
     let ft = meta.file_type();
     if ft.is_socket() {
         return Ok(());
     }
     if ft.is_file() {
-        let mut h = tar::Header::new_gnu();
-        h.set_metadata(meta);
+        let mut h = header(meta);
         let mut f = fs::File::open(src)?;
         return b.append_data(&mut h, name, &mut f);
     }
     if ft.is_dir() || ft.is_symlink() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
-        let mut h = tar::Header::new_gnu();
-        h.set_metadata(meta);
+        let mut h = header(meta);
         h.set_size(0);
         if ft.is_symlink() {
             return b.append_link(&mut h, name, fs::read_link(src)?);
@@ -518,6 +525,45 @@ mod tests {
         Chunks::new(&mut conn).read_to_end(&mut got).unwrap();
         assert_eq!(got, b"abcde");
         assert_eq!(conn, b"after");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ctrs-copy-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// What `append_tree` archives of `dir`: (name, entry type, mode, link name).
+    fn archived(dir: &std::path::Path) -> Vec<(String, tar::EntryType, u32, Option<String>)> {
+        let mut b = tar::Builder::new(Vec::new());
+        b.follow_symlinks(false);
+        append_tree(&mut b, dir, std::path::Path::new("top")).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let mut a = tar::Archive::new(&bytes[..]);
+        a.entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let link = e.link_name().unwrap().map(|l| l.display().to_string());
+                (e.path().unwrap().display().to_string(), e.header().entry_type(), e.header().mode().unwrap(), link)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn archive_modes_are_permission_bits_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("modes");
+        fs::write(d.join("f"), "x").unwrap();
+        fs::set_permissions(d.join("f"), fs::Permissions::from_mode(0o4750)).unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::set_permissions(d.join("sub"), fs::Permissions::from_mode(0o1777)).unwrap();
+        std::os::unix::fs::symlink("f", d.join("l")).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        let modes: Vec<(String, u32)> = archived(&d).into_iter().map(|(n, _, m, _)| (n, m)).collect();
+        assert_eq!(modes, [("top".into(), 0o755), ("top/f".into(), 0o4750), ("top/l".into(), 0o777), ("top/sub".into(), 0o1777)]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
