@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 170
+Next: 171
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -377,5 +377,14 @@ Next: 170
 - **Problem:** Docker stores imported layers gzip-compressed (zstd kept); ctrs stores uncompressed tar, so listed sizes differ (D20).
 - **Recommendation:** Store as Docker does.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-170 · P4 · tests/e2e.sh depends on PATH bash keeping exported functions
+
+- **Area:** tests · e2e
+- **Where:** tests/e2e.sh export -f pty/scratch_* and bash -c subshells
+- **Problem:** e2e exports functions (export -f) and runs bash -c from PATH. The owner ~/.local/bin/bash is deliberately a /bin/sh wrapper that drops exported functions, so e2e breaks unless lanes put another bash first on PATH (D20).
+- **Recommendation:** Run subshells with "$BASH" (the interpreter running e2e) instead of PATH bash, or stop relying on exported functions; then run e2e with the owner PATH unchanged.
+- **Fix with:** root-cause
 - **Effort:** S
 
