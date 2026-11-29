@@ -8,7 +8,7 @@
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
 # commit images limits devices init stop state programs volumes logs import
-# build networks names order sizes rootfs info.
+# build networks events names order sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -1326,6 +1326,119 @@ if want networks; then
   fails network-prune-until-twice "more than one until filter specified" $D network prune -f --filter label=compat.net=none --filter until=1h --filter until=2h
   cleanup
   for n in cs-net-used cs-net-stopped cs-net-free cs-net-other; do $D network rm "$n" >/dev/null 2>&1; done
+fi
+
+if want events; then
+  section "events"
+  # Each case's events, in order, for the containers and networks it
+  # names: `trace NAME COMMAND...` runs the command, then prints them.
+  # Docker logs `stop` and `die` from two goroutines in either order, so
+  # `trace_unstopped` leaves `stop` out.
+  trace_since=
+  trace_begin() {
+    sleep 1
+    trace_since=$(date +%s)
+  }
+  trace_end() {
+    sleep 1
+    $D events --since "$trace_since" --until "$(($(date +%s) + 1))" --format '{{json .}}' | python3 "$H/event_sequence.py" "$@"
+  }
+  for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
+  named cs-ev-rm
+  trace_begin
+  $D run --rm --name cs-ev-rm "$I" true >/dev/null
+  eq events-run-rm "container [create] cs-ev-rm|container [attach] cs-ev-rm|network [connect] bridge container=cs-ev-rm type=bridge|container [start] cs-ev-rm|network [disconnect] bridge container=cs-ev-rm type=bridge|container [die] cs-ev-rm exitCode=0 execDuration|container [destroy] cs-ev-rm" trace_end cs-ev-rm
+  named cs-ev-start
+  trace_begin
+  $D create --name cs-ev-start "$I" true >/dev/null
+  $D start -a cs-ev-start >/dev/null
+  $D rm cs-ev-start >/dev/null
+  eq events-start-attached "container [create] cs-ev-start|container [attach] cs-ev-start|network [connect] bridge container=cs-ev-start type=bridge|container [start] cs-ev-start|network [disconnect] bridge container=cs-ev-start type=bridge|container [die] cs-ev-start exitCode=0 execDuration|container [destroy] cs-ev-start" trace_end cs-ev-start
+  named cs-ev-life
+  trace_begin
+  $D run -d --name cs-ev-life "$I" sleep 300 >/dev/null
+  $D kill cs-ev-life >/dev/null
+  $D start cs-ev-life >/dev/null
+  $D restart -t 1 cs-ev-life >/dev/null
+  $D rm -f cs-ev-life >/dev/null
+  life=$(trace_end cs-ev-life stop)
+  stops=$(trace_end cs-ev-life | grep -c '\[stop\]')
+  conn='network [connect] bridge container=cs-ev-life type=bridge'
+  disc='network [disconnect] bridge container=cs-ev-life type=bridge'
+  died='container [die] cs-ev-life exitCode=137 execDuration'
+  eq events-lifecycle "container [create] cs-ev-life|$conn|container [start] cs-ev-life|container [kill] cs-ev-life signal=9|$disc|$died|$conn|container [start] cs-ev-life|container [kill] cs-ev-life signal=15|container [kill] cs-ev-life signal=9|$disc|$died|$conn|container [start] cs-ev-life|container [restart] cs-ev-life|container [kill] cs-ev-life signal=9|$disc|$died|container [destroy] cs-ev-life" printf '%s' "$life"
+  eq events-restart-stops-once "1" printf '%s' "$stops"
+  named cs-ev-net-c
+  trace_begin
+  $D network create cs-ev-net >/dev/null
+  $D run -d --name cs-ev-net-c --network cs-ev-net "$I" sleep 300 >/dev/null
+  $D network connect bridge cs-ev-net-c
+  $D network disconnect bridge cs-ev-net-c
+  $D rm -f cs-ev-net-c >/dev/null
+  $D network rm cs-ev-net >/dev/null
+  eq events-network "network [create] cs-ev-net type=bridge|container [create] cs-ev-net-c|network [connect] cs-ev-net container=cs-ev-net-c type=bridge|container [start] cs-ev-net-c|network [connect] bridge container=cs-ev-net-c type=bridge|network [disconnect] bridge container=cs-ev-net-c type=bridge|container [kill] cs-ev-net-c signal=9|network [disconnect] cs-ev-net container=cs-ev-net-c type=bridge|container [die] cs-ev-net-c exitCode=137 execDuration|container [destroy] cs-ev-net-c|network [destroy] cs-ev-net type=bridge" trace_end cs-ev-net
+  named cs-ev-stopped
+  trace_begin
+  $D network create cs-ev-n1 >/dev/null
+  $D network create cs-ev-n2 >/dev/null
+  $D create --name cs-ev-stopped --network cs-ev-n1 "$I" true >/dev/null
+  $D network connect cs-ev-n2 cs-ev-stopped
+  $D start cs-ev-stopped >/dev/null
+  $D wait cs-ev-stopped >/dev/null
+  $D network disconnect cs-ev-n2 cs-ev-stopped
+  $D rm cs-ev-stopped >/dev/null
+  $D network rm cs-ev-n1 cs-ev-n2 >/dev/null
+  eq events-network-stopped "network [create] cs-ev-n1 type=bridge|network [create] cs-ev-n2 type=bridge|container [create] cs-ev-stopped|network [connect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [connect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [start] cs-ev-stopped|network [disconnect] cs-ev-n1 container=cs-ev-stopped type=bridge|network [disconnect] cs-ev-n2 container=cs-ev-stopped type=bridge|container [die] cs-ev-stopped exitCode=0 execDuration|container [destroy] cs-ev-stopped|network [destroy] cs-ev-n1 type=bridge|network [destroy] cs-ev-n2 type=bridge" trace_end cs-ev-
+  named cs-ev-none
+  named cs-ev-host
+  named cs-ev-donor
+  named cs-ev-joined
+  trace_begin
+  $D run --rm --network none --name cs-ev-none "$I" true >/dev/null
+  $D run --rm --network host --name cs-ev-host "$I" true >/dev/null
+  $D run -d --name cs-ev-donor "$I" sleep 300 >/dev/null
+  $D run --rm --network container:cs-ev-donor --name cs-ev-joined "$I" true >/dev/null
+  eq events-network-modes "container [create] cs-ev-none|container [attach] cs-ev-none|network [connect] none container=cs-ev-none type=null|container [start] cs-ev-none|network [disconnect] none container=cs-ev-none type=null|container [die] cs-ev-none exitCode=0 execDuration|container [destroy] cs-ev-none|container [create] cs-ev-host|container [attach] cs-ev-host|network [connect] host container=cs-ev-host type=host|container [start] cs-ev-host|network [disconnect] host container=cs-ev-host type=host|container [die] cs-ev-host exitCode=0 execDuration|container [destroy] cs-ev-host|container [create] cs-ev-donor|network [connect] bridge container=cs-ev-donor type=bridge|container [start] cs-ev-donor|container [create] cs-ev-joined|container [attach] cs-ev-joined|container [start] cs-ev-joined|container [die] cs-ev-joined exitCode=0 execDuration|container [destroy] cs-ev-joined" trace_end cs-ev-
+  named cs-ev-fail
+  trace_begin
+  $D run --name cs-ev-fail "$I" /nope >/dev/null 2>&1
+  $D rm cs-ev-fail >/dev/null
+  eq events-failed-start "container [create] cs-ev-fail|container [attach] cs-ev-fail|network [disconnect] bridge container=cs-ev-fail type=bridge|container [destroy] cs-ev-fail" trace_end cs-ev-fail
+  named cs-ev-policy
+  trace_begin
+  $D run -d --name cs-ev-policy --restart on-failure:1 "$I" sh -c 'exit 1' >/dev/null
+  for _ in $(seq 20); do
+    dies=$($D events --since "$trace_since" --until "$(($(date +%s) + 1))" --filter container=cs-ev-policy --filter event=die --format x | wc -l | tr -d ' ')
+    [ "$dies" -ge 2 ] && break
+  done
+  $D rm -f cs-ev-policy >/dev/null
+  conn='network [connect] bridge container=cs-ev-policy type=bridge'
+  disc='network [disconnect] bridge container=cs-ev-policy type=bridge'
+  eq events-restart-policy "container [create] cs-ev-policy|$conn|container [start] cs-ev-policy|$disc|container [die] cs-ev-policy exitCode=1 execDuration|$conn|container [start] cs-ev-policy|$disc|container [die] cs-ev-policy exitCode=1 execDuration|container [destroy] cs-ev-policy" trace_end cs-ev-policy
+  named cs-ev-attach
+  trace_begin
+  $D run -d --name cs-ev-attach "$I" sh -c 'sleep 2; echo bye' >/dev/null
+  $D attach --no-stdin cs-ev-attach >/dev/null
+  $D rm cs-ev-attach >/dev/null
+  eq events-attach-running "container [create] cs-ev-attach|network [connect] bridge container=cs-ev-attach type=bridge|container [start] cs-ev-attach|container [attach] cs-ev-attach|network [disconnect] bridge container=cs-ev-attach type=bridge|container [die] cs-ev-attach exitCode=0 execDuration|container [destroy] cs-ev-attach" trace_end cs-ev-attach
+  named cs-ev-x
+  named cs-ev-y
+  trace_begin
+  $D run -d --name cs-ev-x "$I" sleep 300 >/dev/null
+  $D exec cs-ev-x echo hi >/dev/null
+  $D exec cs-ev-x /nope >/dev/null 2>&1
+  $D rename cs-ev-x cs-ev-y
+  $D rm -f cs-ev-y >/dev/null
+  eq events-exec-rename "container [create] cs-ev-x|network [connect] bridge container=cs-ev-y type=bridge|container [start] cs-ev-x|container [exec_create: echo hi] cs-ev-x|container [exec_start: echo hi] cs-ev-x|container [exec_die] cs-ev-x exitCode=0|container [exec_create: /nope ] cs-ev-x|container [exec_start: /nope ] cs-ev-x|container [rename] cs-ev-y oldName=/cs-ev-x|container [kill] cs-ev-y signal=9|network [disconnect] bridge container=cs-ev-y type=bridge|container [die] cs-ev-y exitCode=137 execDuration|container [destroy] cs-ev-y" trace_end cs-ev-
+  named cs-ev-pc
+  trace_begin
+  $D network create --label compat.ev=1 cs-ev-pruned >/dev/null
+  $D network prune -f --filter label=compat.ev=1 >/dev/null
+  $D create --label compat.ev=1 --name cs-ev-pc "$I" true >/dev/null
+  $D container prune -f --filter label=compat.ev=1 >/dev/null
+  eq events-prune "network [create] cs-ev-pruned type=bridge|network [destroy] cs-ev-pruned type=bridge|network [prune]  reclaimed|container [create] cs-ev-pc|container [destroy] cs-ev-pc|container [prune]  reclaimed" trace_end cs-ev-
+  cleanup
+  for n in cs-ev-net cs-ev-n1 cs-ev-n2 cs-ev-pruned; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"

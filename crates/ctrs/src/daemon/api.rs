@@ -286,7 +286,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                             Ok(())
                         });
                         match stopped {
-                            Ok(()) => return reply(w, engine.start(id).map(|()| Value::Null), 204),
+                            Ok(()) => return reply(w, engine.restart_start(id).map(|()| Value::Null), 204),
                             Err(e) => return reply(w, Err(e), 409),
                         }
                     }
@@ -2967,6 +2967,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         ipam6,
     };
     let n = engine.lock_net().create(name, settings).map_err(net_error)?;
+    engine.emit_network("create", &n, None);
     Ok(json!({"Id": n.id, "Warning": ""}))
 }
 
@@ -2985,6 +2986,7 @@ fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     for n in &unused {
         let _ = engine.network_remove(n);
     }
+    engine.emit_prune("network");
     Ok(json!({"NetworksDeleted": unused}))
 }
 

@@ -782,6 +782,8 @@ pub struct Engine {
     cpu_permyriad: std::sync::atomic::AtomicU32,
     /// `docker events`: recent ones for `--since`, and who is listening.
     events: Mutex<Events>,
+    /// Signalled when a container's start is announced (see [`Starting`]).
+    announced: Condvar,
 }
 
 /// How long an image list waits for the guest to measure its layers
@@ -797,6 +799,131 @@ const EVENT_QUEUE: usize = 256;
 struct Events {
     recent: VecDeque<serde_json::Value>,
     listeners: Vec<std::sync::mpsc::SyncSender<serde_json::Value>>,
+    /// Containers being started whose `start` is not sent yet, each with
+    /// the events of an exit that came first, which wait for it.
+    unannounced: HashMap<String, Vec<PendingEvent>>,
+}
+
+/// An event before it is sent: what `Engine::emit` takes.
+struct PendingEvent {
+    typ: &'static str,
+    action: String,
+    actor: String,
+    attributes: serde_json::Map<String, serde_json::Value>,
+    /// The container id and image old clients read on container events.
+    legacy: Option<(String, String)>,
+}
+
+impl PendingEvent {
+    fn new(typ: &'static str, action: &str, actor: &str, attributes: serde_json::Map<String, serde_json::Value>, legacy: Option<(&str, &str)>) -> PendingEvent {
+        log_event(typ, action, actor, &attributes);
+        PendingEvent { typ, action: action.to_owned(), actor: actor.to_owned(), attributes, legacy: legacy.map(|(id, from)| (id.to_owned(), from.to_owned())) }
+    }
+
+    fn container(action: &str, id: &str, image: &str, mut attributes: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) -> PendingEvent {
+        for (k, v) in extra {
+            attributes.insert((*k).to_owned(), v.clone().into());
+        }
+        PendingEvent::new("container", action, id, attributes, Some((id, image)))
+    }
+
+    /// A network's event; `connect` and `disconnect` name the container.
+    fn network(action: &str, net: &super::network::Network, container: Option<&str>) -> PendingEvent {
+        let mut attributes = serde_json::Map::new();
+        if let Some(c) = container {
+            attributes.insert("container".into(), c.into());
+        }
+        attributes.insert("name".into(), net.name.clone().into());
+        attributes.insert("type".into(), net.driver.clone().into());
+        PendingEvent::new("network", action, &net.id, attributes, None)
+    }
+}
+
+impl Events {
+    /// Sends an event to every listener and keeps it for `--since`.
+    fn send(&mut self, ev: PendingEvent) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut json = serde_json::json!({
+            "Type": ev.typ,
+            "Action": ev.action,
+            "Actor": {"ID": ev.actor, "Attributes": ev.attributes},
+            "scope": "local",
+            "time": now.as_secs(),
+            "timeNano": now.as_nanos() as u64,
+        });
+        if let Some((id, from)) = ev.legacy {
+            json["status"] = ev.action.into();
+            json["id"] = id.into();
+            json["from"] = from.into();
+        }
+        self.recent.push_back(json.clone());
+        while self.recent.len() > RECENT_EVENTS {
+            self.recent.pop_front();
+        }
+        self.listeners.retain(|tx| !matches!(tx.try_send(json.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
+    }
+
+    /// Sends events of container `id`'s exit, unless its `start` is still
+    /// to be sent: then they follow it.
+    fn send_after_start(&mut self, id: &str, events: Vec<PendingEvent>) {
+        if let Some(held) = self.unannounced.get_mut(id) {
+            held.extend(events);
+            return;
+        }
+        for ev in events {
+            self.send(ev);
+        }
+    }
+}
+
+fn lock_events(events: &Mutex<Events>) -> MutexGuard<'_, Events> {
+    events.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A container's start from the moment it is marked running until its
+/// `start` event is sent; dropped without [`Starting::announce`] (the
+/// start failed), it sends what it held.
+struct Starting<'a> {
+    events: &'a Mutex<Events>,
+    announced: &'a Condvar,
+    /// Until the start is announced.
+    id: Option<String>,
+}
+
+impl<'a> Starting<'a> {
+    /// Waits until an earlier start of the same container is announced: a
+    /// restart policy can start it again before that start is done.
+    fn begin(events: &'a Mutex<Events>, announced: &'a Condvar, id: &str) -> Starting<'a> {
+        let mut e = lock_events(events);
+        while e.unannounced.contains_key(id) {
+            e = announced.wait(e).unwrap_or_else(|p| p.into_inner());
+        }
+        e.unannounced.insert(id.to_owned(), Vec::new());
+        Starting { events, announced, id: Some(id.to_owned()) }
+    }
+
+    /// Sends `events`, its network connections and `start`, then what an
+    /// exit sent meanwhile.
+    fn announce(mut self, events: Vec<PendingEvent>) {
+        self.finish(events);
+    }
+
+    fn finish(&mut self, first: Vec<PendingEvent>) {
+        let Some(id) = self.id.take() else { return };
+        let mut e = lock_events(self.events);
+        let held = e.unannounced.remove(&id).unwrap_or_default();
+        for ev in first.into_iter().chain(held) {
+            e.send(ev);
+        }
+        drop(e);
+        self.announced.notify_all();
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.finish(Vec::new());
+    }
 }
 
 impl std::fmt::Debug for Engine {
@@ -864,6 +991,7 @@ impl Engine {
             oom_kills: std::sync::atomic::AtomicU64::new(0),
             cpu_permyriad: std::sync::atomic::AtomicU32::new(0),
             events: Mutex::new(Events::default()),
+            announced: Condvar::new(),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         #[cfg(target_os = "macos")]
@@ -1347,7 +1475,10 @@ impl Engine {
                 let mut restart_in = None;
                 let mut persist = false;
                 let mut closed_ports = None;
-                let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c)));
+                let actor = st.containers.get(id).map(|c| {
+                    let ran = c.started.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+                    (c.spec.image.clone(), container_attrs(c), self.joined_networks(&c.spec), ran)
+                });
                 // Docker stops a container's healthcheck when it exits.
                 if let Some(h) = st.health.get_mut(id) {
                     close_monitor(h);
@@ -1412,11 +1543,13 @@ impl Engine {
                     note_removed(&mut st, id, code);
                 }
                 drop(st);
-                if let Some((image, attrs)) = actor {
-                    self.emit_container_with("die", id, &image, attrs.clone(), &[("exitCode", code.to_string())]);
+                if let Some((image, attrs, nets, ran)) = actor {
+                    let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
+                    events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
                     if remove {
-                        self.emit_container_with("destroy", id, &image, attrs, &[]);
+                        events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
                     }
+                    self.emit_after_start(id, events);
                 }
                 // Closing listeners joins their threads: never under the lock.
                 drop(closed_ports);
@@ -1994,8 +2127,16 @@ impl Engine {
         self.start_inner(key, true)
     }
 
+    /// The start of `docker restart`, once the container has stopped.
+    pub fn restart_start(&self, key: &str) -> Result<(), Error> {
+        self.start(key)?;
+        let id = self.resolve(key)?;
+        self.emit_container("restart", &id, &[]);
+        Ok(())
+    }
+
     fn start_inner(&self, key: &str, by_user: bool) -> Result<(), Error> {
-        let (id, layers, argv, spec, size) = {
+        let (id, layers, argv, spec, size, actor) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
@@ -2018,8 +2159,10 @@ impl Engine {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
             }
-            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size))
+            let actor = (c.spec.image.clone(), container_attrs(c));
+            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor)
         };
+        let starting = Starting::begin(&self.events, &self.announced, &id);
         let mut hostname = if spec.hostname.is_empty() { id[..12].to_owned() } else { spec.hostname.clone() };
         let mut domainname = spec.domainname.clone();
         // `--network container:<id>`: that container's namespace, hostname
@@ -2266,40 +2409,31 @@ impl Engine {
         if !spec.auto_remove {
             self.save();
         }
-        self.emit_container("start", &id, &[]);
+        let mut announced: Vec<PendingEvent> = self.joined_networks(&spec).iter().map(|n| PendingEvent::network("connect", n, Some(&id))).collect();
+        let (image, attrs) = self.lock().containers.get(&id).map_or(actor, |c| (c.spec.image.clone(), container_attrs(c)));
+        announced.push(PendingEvent::container("start", &id, &image, attrs, &[]));
+        starting.announce(announced);
         Ok(())
     }
 
     /// Sends an event to every listener and keeps it for `--since`.
-    pub fn emit(&self, typ: &str, action: &str, actor: &str, attributes: serde_json::Map<String, serde_json::Value>, legacy: Option<(&str, &str)>) {
-        log_event(typ, action, actor, &attributes);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let mut ev = serde_json::json!({
-            "Type": typ,
-            "Action": action,
-            "Actor": {"ID": actor, "Attributes": attributes},
-            "scope": "local",
-            "time": now.as_secs(),
-            "timeNano": now.as_nanos() as u64,
-        });
-        // Old clients read `status`, `id` and `from` on container events.
-        if let Some((id, from)) = legacy {
-            ev["status"] = action.into();
-            ev["id"] = id.into();
-            ev["from"] = from.into();
-        }
-        let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        e.recent.push_back(ev.clone());
-        while e.recent.len() > RECENT_EVENTS {
-            e.recent.pop_front();
-        }
-        e.listeners.retain(|tx| !matches!(tx.try_send(ev.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
+    pub fn emit(&self, typ: &'static str, action: &str, actor: &str, attributes: serde_json::Map<String, serde_json::Value>, legacy: Option<(&str, &str)>) {
+        let ev = PendingEvent::new(typ, action, actor, attributes, legacy);
+        self.lock_events().send(ev);
+    }
+
+    fn lock_events(&self) -> MutexGuard<'_, Events> {
+        lock_events(&self.events)
+    }
+
+    fn emit_after_start(&self, id: &str, events: Vec<PendingEvent>) {
+        self.lock_events().send_after_start(id, events);
     }
 
     /// Kept events, and a receiver for the ones to come.
     pub fn subscribe(&self) -> (Vec<serde_json::Value>, Receiver<serde_json::Value>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE);
-        let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = self.lock_events();
         e.listeners.push(tx);
         (e.recent.iter().cloned().collect(), rx)
     }
@@ -2310,11 +2444,9 @@ impl Engine {
         self.emit_container_with(action, id, &image, attrs, extra);
     }
 
-    fn emit_container_with(&self, action: &str, id: &str, image: &str, mut attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) {
-        for (k, v) in extra {
-            attrs.insert((*k).to_owned(), v.clone().into());
-        }
-        self.emit("container", action, id, attrs, Some((id, image)));
+    fn emit_container_with(&self, action: &str, id: &str, image: &str, attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) {
+        let ev = PendingEvent::container(action, id, image, attrs, extra);
+        self.lock_events().send(ev);
     }
 
     /// An image event, as Docker sends one: `pull`, `tag`, `untag`,
@@ -2325,6 +2457,14 @@ impl Engine {
         self.emit("image", action, id, attrs, None);
     }
 
+    /// The event after a prune of `typ` (`container`, `network`), which
+    /// names nothing. ctrs does not measure what a prune frees.
+    pub fn emit_prune(&self, typ: &'static str) {
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("reclaimed".into(), "0".into());
+        self.emit(typ, "prune", "", attrs, None);
+    }
+
     /// A volume event: `create` or `destroy`.
     fn emit_volume(&self, action: &str, name: &str) {
         let mut attrs = serde_json::Map::new();
@@ -2332,12 +2472,21 @@ impl Engine {
         self.emit("volume", action, name, attrs, None);
     }
 
-    fn emit_network(&self, action: &str, net: &super::network::Network, container: &str) {
-        let mut attrs = serde_json::Map::new();
-        attrs.insert("container".into(), container.into());
-        attrs.insert("name".into(), net.name.clone().into());
-        attrs.insert("type".into(), net.driver.clone().into());
-        self.emit("network", action, &net.id, attrs, None);
+    /// A network's event: `create`, `destroy`, and `connect` and
+    /// `disconnect` of a running container.
+    pub fn emit_network(&self, action: &str, net: &super::network::Network, container: Option<&str>) {
+        let ev = PendingEvent::network(action, net, container);
+        self.lock_events().send(ev);
+    }
+
+    /// The networks a container is on while it runs, its first one first;
+    /// none for one in another container's network namespace.
+    fn joined_networks(&self, spec: &Spec) -> Vec<super::network::Network> {
+        if spec.network_mode.starts_with("container:") {
+            return Vec::new();
+        }
+        let nets = self.lock_networks();
+        std::iter::once(&spec.network_mode).chain(spec.extra_networks.iter().map(|x| &x.name)).filter_map(|n| nets.find(n).cloned()).collect()
     }
 
     /// Fixed addresses containers not running ask for on a network: an
@@ -2422,6 +2571,7 @@ impl Engine {
     /// with the exit code Docker gives that failure (see `start_exit_code`).
     fn fail_start(&self, id: &str, spec: &Spec, err: &dyn std::fmt::Debug) {
         let code = start_exit_code(&format!("{err:?}"));
+        let nets = self.joined_networks(spec);
         let mut st = self.lock();
         let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c)));
         if let Some(c) = st.containers.get_mut(id) {
@@ -2448,6 +2598,7 @@ impl Engine {
         }
         drop(st);
         self.changed.notify_all();
+        let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
         if let Some(c) = removed {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
@@ -2457,9 +2608,10 @@ impl Engine {
                 self.delete_volume_data(&v);
             }
             if let Some((image, attrs)) = actor {
-                self.emit_container_with("destroy", id, &image, attrs, &[]);
+                events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
             }
         }
+        self.emit_after_start(id, events);
         if !spec.auto_remove {
             self.save();
         }
@@ -2554,6 +2706,9 @@ impl Engine {
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
         let n = self.lock_networks().find(key).cloned();
         self.lock_networks().remove(key)?;
+        if let Some(n) = &n {
+            self.emit_network("destroy", n, None);
+        }
         if let Some(n) = n.filter(|n| !n.bridge.is_empty())
             && let Some(vm) = self.awake() {
                 let _ = vm.remove_bridge(&n.bridge);
@@ -2571,7 +2726,10 @@ impl Engine {
         if c.status != Status::Exited || !c.spec.auto_remove {
             c.attached.push(tx);
         }
-        Ok((id, c.spec.tty, rx))
+        let (tty, image, attrs) = (c.spec.tty, c.spec.image.clone(), container_attrs(c));
+        drop(st);
+        self.emit_container_with("attach", &id, &image, attrs, &[]);
+        Ok((id, tty, rx))
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -2766,8 +2924,8 @@ impl Engine {
                 }
                 return Err(e);
             }
+            self.emit_network("connect", &net, Some(&id));
         }
-        self.emit_network("connect", &net, &id);
         Ok(())
     }
 
@@ -2798,8 +2956,8 @@ impl Engine {
                 vm.net_detach(&id, n, &net.bridge, ip)?;
             }
             self.release_ip(&net.name, ip);
+            self.emit_network("disconnect", &net, Some(&id));
         }
-        self.emit_network("disconnect", &net, &id);
         Ok(())
     }
 
@@ -2960,7 +3118,7 @@ impl Engine {
         if !valid_container_name(new) {
             return Err(Error::BadRequest(format!("Invalid container name ({new}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
         }
-        let id = {
+        let (id, old) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
             if st.containers.values().any(|c| c.name == new && c.id != id) {
@@ -2970,11 +3128,11 @@ impl Engine {
             if c.name == new {
                 return Err(Error::Conflict("Renaming a container with the same name as its current name".to_string()));
             }
-            c.name = new.to_owned();
-            id
+            let old = std::mem::replace(&mut c.name, new.to_owned());
+            (id, old)
         };
         self.save();
-        self.emit_container("rename", &id, &[]);
+        self.emit_container("rename", &id, &[("oldName", format!("/{old}"))]);
         Ok(())
     }
 
@@ -3074,6 +3232,7 @@ impl Engine {
                 )));
             }
             self.mark_stopped(&id);
+            self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
             self.vm()?.kill(&id, libc::SIGKILL as u32)?;
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
@@ -3191,7 +3350,7 @@ impl Engine {
             return Err(Error::BadRequest("no exec command specified".into()));
         }
         let id = random_hex(32);
-        let cmd = config.argv.join(" ");
+        let cmd = exec_command(&config.argv);
         let internal = config.internal;
         st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Vec::new() });
         drop(st);
@@ -3249,6 +3408,9 @@ impl Engine {
         }
         flags |= exec_security.0;
         let console = config.console_size;
+        if !config.internal {
+            self.emit_container(&format!("exec_start: {}", exec_command(&config.argv)), &container_id, &[("execID", exec_id.to_owned())]);
+        }
         let started = self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2);
         if let Ok(pid) = started
             && let Some(x) = self.lock().execs.get_mut(exec_id).filter(|x| x.exit_code.is_none()) {
@@ -3268,9 +3430,6 @@ impl Engine {
         }
         if let (true, Some((rows, cols))) = (config.tty, console) {
             let _ = self.vm()?.resize(exec_id, rows, cols);
-        }
-        if !config.internal {
-            self.emit_container(&format!("exec_start: {}", config.argv.join(" ")), &container_id, &[("execID", exec_id.to_owned())]);
         }
         Ok((config.tty, rx))
     }
@@ -3440,6 +3599,13 @@ fn start_exit_code(err: &str) -> i32 {
 /// Docker's exit code for a start whose error it does not recognize; any
 /// other is the request's fault, which Docker answers with 400.
 const START_FAILED_UNKNOWN: i32 = 128;
+
+/// An exec's command as Docker's exec events show it: the program, a space,
+/// then its arguments.
+fn exec_command(argv: &[String]) -> String {
+    let (program, args) = argv.split_first().map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
+    format!("{program} {}", args.join(" "))
+}
 
 fn note_removed(st: &mut State, id: &str, code: i32) {
     // A removed container's monitor sees its record gone and quits.
@@ -3900,6 +4066,62 @@ fn vm_console_tail(root: &std::path::Path) -> Option<String> {
         }
     let s = s.trim().to_owned();
     (!s.is_empty()).then_some(s)
+}
+
+#[cfg(test)]
+mod event_order_tests {
+    use super::{Events, PendingEvent, Starting};
+    use std::sync::{Condvar, Mutex};
+
+    fn ev(action: &str) -> PendingEvent {
+        PendingEvent::new("container", action, "c1", serde_json::Map::new(), None)
+    }
+
+    fn sent(events: &Mutex<Events>) -> Vec<String> {
+        super::lock_events(events).recent.iter().map(|e| e["Action"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn an_exit_before_the_start_is_announced_follows_it() {
+        let (events, announced) = (Mutex::new(Events::default()), Condvar::new());
+        let starting = Starting::begin(&events, &announced, "c1");
+        super::lock_events(&events).send_after_start("c1", vec![ev("disconnect"), ev("die")]);
+        super::lock_events(&events).send_after_start("c2", vec![ev("die")]);
+        assert_eq!(sent(&events), ["die"], "another container's exit is not held");
+        starting.announce(vec![ev("connect"), ev("start")]);
+        super::lock_events(&events).send_after_start("c1", vec![ev("die")]);
+        assert_eq!(sent(&events), ["die", "connect", "start", "disconnect", "die", "die"]);
+        assert!(super::lock_events(&events).unannounced.is_empty());
+    }
+
+    #[test]
+    fn a_start_that_fails_sends_what_it_held() {
+        let (events, announced) = (Mutex::new(Events::default()), Condvar::new());
+        let starting = Starting::begin(&events, &announced, "c1");
+        super::lock_events(&events).send_after_start("c1", vec![ev("disconnect"), ev("destroy")]);
+        assert!(sent(&events).is_empty());
+        drop(starting);
+        assert_eq!(sent(&events), ["disconnect", "destroy"]);
+        assert!(super::lock_events(&events).unannounced.is_empty());
+    }
+
+    #[test]
+    fn a_second_start_waits_for_the_first_to_be_announced() {
+        let (events, announced) = (Mutex::new(Events::default()), Condvar::new());
+        let first = Starting::begin(&events, &announced, "c1");
+        std::thread::scope(|s| {
+            let second = s.spawn(|| {
+                let again = Starting::begin(&events, &announced, "c1");
+                super::lock_events(&events).send_after_start("c1", vec![ev("die")]);
+                again.announce(vec![ev("start")]);
+            });
+            super::lock_events(&events).send_after_start("c1", vec![ev("die")]);
+            first.announce(vec![ev("start")]);
+            second.join().unwrap();
+        });
+        assert_eq!(sent(&events), ["start", "die", "start", "die"]);
+        assert!(super::lock_events(&events).unannounced.is_empty());
+    }
 }
 
 #[cfg(test)]
