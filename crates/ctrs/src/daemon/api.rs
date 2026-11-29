@@ -2189,12 +2189,11 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         m => m.to_owned(),
     };
     let namespaces = namespace_modes(&body, engine)?;
-    let network = match network_mode.strip_prefix("container:") {
-        Some(target) => Some(container_network_mode(&body, engine, target)?),
-        None => engine.lock_net().find(&network_mode).map(|n| n.name.clone()),
-    };
-    let Some(network_mode) = network else {
-        return Err(Error::NotFound(format!("network {network_mode} not found")));
+    // A network that is not there fails the start, not the create, as
+    // with Docker: a create's 404 is the CLI's cue to pull the image.
+    let network_mode = match network_mode.strip_prefix("container:") {
+        Some(target) => container_network_mode(&body, engine, target)?,
+        None => engine.lock_net().find(&network_mode).map_or(network_mode.clone(), |n| n.name.clone()),
     };
     // One endpoint per network (API 1.44+ allows several at create, which
     // Compose uses); the one named by NetworkMode is the primary.
@@ -2213,17 +2212,17 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             if network_mode.starts_with("container:") {
                 return Err(Error::BadRequest("container sharing network namespace with another container or host cannot be connected to any other network".into()));
             }
-            let found = engine.lock_net().find(net).cloned().ok_or_else(|| Error::NotFound(format!("network {net} not found")))?;
-            let canonical = found.name.clone();
+            let found = engine.lock_net().find(net).cloned();
+            let canonical = found.as_ref().map_or_else(|| net.clone(), |n| n.name.clone());
             let requested = endpoint(ep, canonical.clone())?;
             if let Some(e) = super::engine::endpoint_settings_error(requested.driver_opts.as_ref()) {
                 return Err(Error::BadRequest(format!("invalid config for network {net}: {e}")));
             }
             let (names, ip, ip6, mac) = (requested.aliases.clone(), requested.ipv4_address.clone(), requested.ipv6_address.clone(), requested.mac_address.clone());
-            if let Some(a) = super::network::parse_ip(&ip) {
+            if let (Some(found), Some(a)) = (&found, super::network::parse_ip(&ip)) {
                 found.check_static(a).map_err(Error::BadRequest)?;
             }
-            if let Some(a) = super::network::parse_ip6(&ip6) {
+            if let (Some(found), Some(a)) = (&found, super::network::parse_ip6(&ip6)) {
                 found.check_static6(a).map_err(Error::BadRequest)?;
             }
             if canonical == network_mode {
@@ -2831,7 +2830,7 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
             "Dead": false,
             "Pid": c.pid,
             "ExitCode": c.exit_code,
-            "Error": "",
+            "Error": c.error,
             "StartedAt": when(c.started),
             "FinishedAt": when(c.finished),
         },

@@ -849,7 +849,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             p.bulk = bulk_connect(&p.run.id);
                             procs.insert(pid, p);
                         }
-                        Err(e) => Msg::Error(&format!("run {}: {e}", spec.id)).encode(&mut out),
+                        Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
                     }
                 }
                 Ok(Msg::Exec(spec)) => {
@@ -1033,36 +1033,16 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::NetAttach { id, ifname, net: n }) => match running_pid(&procs, id) {
-                    Some(pid) => {
-                        let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
-                        let host_if = ctrs_proto::extra_veth(id, num);
-                        // A previous run's veth can outlive its namespace for a moment;
-                        // the name is this container's own, so it can go.
-                        let _ = net::detach(&host_if);
-                        let mac = ctrs_proto::net_opts::values(n.opts, ctrs_proto::net_opts::MAC).next().and_then(net::parse_mac);
-                        let v6 = net::Ip6::from_opts(n.opts);
-                        let plug = net::Plug::from_opts(n.opts);
-                        let iface = net::Iface::from_opts(n.opts, num);
-                        let attached = net::attach(&mut bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, v6, plug, &iface)
-                            .and_then(|()| if plug.bridge_has_ipv4() && n.gateway != [0; 4] { dns.serve(n.bridge, n.gateway) } else { Ok(()) })
-                            .and_then(|()| std::fs::File::open(format!("/proc/{pid}/ns/net")).and_then(|ns| dns.serve_in(&ns, pid, n.ip, n.bridge)));
-                        match attached {
-                            Ok(()) => {
-                                if !plug.no_ipv4 {
-                                    dns.register(n.bridge, n.dns_names.iter(), n.ip);
-                                }
-                                if let Some(v) = v6 {
-                                    dns.register6(n.bridge, n.dns_names.iter(), n.ip, v.ip);
-                                }
-                                if let Some(p) = procs.get_mut(&pid) {
-                                    p.run.dns_entries.push((n.bridge.to_owned(), n.ip));
-                                    p.run.veths.push(host_if.clone());
-                                }
-                                Msg::Ack.encode(&mut out)
+                    Some(pid) => match net::attach_extra(&mut bridges, id, pid, ifname, &n).and_then(|host_if| net::extra_dns(&mut dns, pid, &n).map(|()| host_if)) {
+                        Ok(host_if) => {
+                            if let Some(p) = procs.get_mut(&pid) {
+                                p.run.dns_entries.push((n.bridge.to_owned(), n.ip));
+                                p.run.veths.push(host_if);
                             }
-                            Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                            Msg::Ack.encode(&mut out)
                         }
-                    }
+                        Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                    },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::UplinkQuery) => match super::netlink::default_v4_route().and_then(|(index, gateway)| super::netlink::primary_v4_addr(index).map(|ip| (ip, gateway))) {

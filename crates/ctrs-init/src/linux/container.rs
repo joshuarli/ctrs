@@ -250,6 +250,10 @@ fn started(report: RawFd) -> Result<(), String> {
     }
 }
 
+/// What Docker's daemon says before runc's reason when a container's init
+/// refuses to start it.
+const INIT_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: ";
+
 /// The reason in a child's "ctrs: cannot start container: <reason>" line.
 fn start_failure(said: &str) -> Option<&str> {
     said.lines().find_map(|l| l.strip_prefix("ctrs: cannot start container: ")).map(str::trim).filter(|why| !why.is_empty())
@@ -489,11 +493,12 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         // SAFETY: killing the child we just cloned.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         match own {
-            Some(why) => io::Error::new(e.kind(), why),
+            Some(why) => io::Error::new(e.kind(), format!("{INIT_FAILED}{why}")),
             None => e,
         }
     };
     let mut veths = Vec::new();
+    let mut dns_entries = Vec::new();
     let mut loopback = None;
     // Not bridged, but with sysctls to write: no network to wait for.
     if let Some(go) = go.take_if(|_| !bridged) {
@@ -517,6 +522,19 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         net::attach_container(net.bridges, spec.net.bridge, &host_if, pid, spec.net.ip, spec.net.prefix, spec.net.gateway, mac, v6, plug, &iface)
             .map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: {e}"))))?;
         veths.push(host_if);
+        let attaches: Vec<Vec<u8>> = net_opts::values(spec.net.opts, net_opts::ATTACH)
+            .map(ctrs_proto::from_hex)
+            .collect::<Option<_>>()
+            .ok_or_else(|| kill_child(io::Error::new(io::ErrorKind::InvalidData, "an extra network's attach option is not hex")))?;
+        let mut extras = Vec::with_capacity(attaches.len());
+        for frame in &attaches {
+            let Ok(ctrs_proto::Msg::NetAttach { ifname, net: n, .. }) = ctrs_proto::decode(frame) else {
+                return Err(kill_child(io::Error::new(io::ErrorKind::InvalidData, "an extra network's attach option is not a NetAttach frame")));
+            };
+            let host_if = net::attach_extra(net.bridges, spec.id, pid, ifname, &n).map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: {e}"))))?;
+            veths.push(host_if);
+            extras.push(n);
+        }
         if embedded_dns {
             // An IPv6-only network's bridge has no IPv4 address to serve on,
             // and its containers no A records.
@@ -526,6 +544,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             if !plug.no_ipv4 {
                 net.dns.register(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip);
             }
+            dns_entries.push((spec.net.bridge.to_owned(), spec.net.ip));
             // 127.0.0.11 in the container, when its resolv.conf names it. Not
             // when it names the gateway (the default bridge in the VM): the
             // listener would only hold port 53, and a DNS server in the
@@ -542,6 +561,16 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             let servers: Vec<[u8; 4]> = net_opts::values(spec.net.opts, net_opts::NAMESERVER).filter_map(net::parse_ip).collect();
             net.dns.set_upstream(spec.net.ip, servers);
         }
+        for n in &extras {
+            if let Err(e) = net::extra_dns(net.dns, pid, n) {
+                for (bridge, ip) in &dns_entries {
+                    net.dns.unregister(bridge, *ip);
+                }
+                net.dns.drop_container(pid);
+                return Err(kill_child(io::Error::new(e.kind(), format!("dns: {e}"))));
+            }
+            dns_entries.push((n.bridge.to_owned(), n.ip));
+        }
         if let Some(group) = net_opts::values(spec.net.opts, net_opts::HOST_LOOPBACK).next() {
             loopback = Some(host_loopback(pid, &cgroup, group).map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: host loopback: {e}"))))?);
         }
@@ -553,7 +582,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if let Err(why) = started(report) {
         // SAFETY: killing the child we just cloned, which has said it failed.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        return Err(io::Error::other(why));
+        return Err(io::Error::other(format!("{INIT_FAILED}{why}")));
     }
     Ok(Process {
         id: spec.id.to_owned(),
@@ -563,7 +592,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         stderr,
         stdin,
         tty: prepared.tty,
-        dns_entries: (bridged && embedded_dns).then(|| (spec.net.bridge.to_owned(), spec.net.ip)).into_iter().collect(),
+        dns_entries,
         veths,
         netns,
         loopback,

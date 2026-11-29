@@ -660,6 +660,31 @@ impl Iface {
     }
 }
 
+/// A container's endpoint on an extra network, its addresses taken.
+struct ExtraEndpoint {
+    net: super::network::Network,
+    ip: [u8; 4],
+    ip6: Option<[u8; 16]>,
+    names: Vec<String>,
+    opts: Vec<String>,
+}
+
+impl ExtraEndpoint {
+    /// The `NetAttach` that plugs the container `id` in as `iface`.
+    fn frame(&self, id: &str, iface: &Iface) -> Vec<u8> {
+        let mut out = Vec::new();
+        ctrs_proto::encode_net_attach(&mut out, id, &format!("eth{}", iface.slot), &self.net.bridge, self.ip, self.net.prefix, self.net.gateway, &self.names, &self.opts);
+        out
+    }
+}
+
+/// A container's times from before a start, which a failed start keeps.
+#[derive(Debug, Clone, Copy)]
+struct BeforeStart {
+    started: Option<SystemTime>,
+    finished: Option<SystemTime>,
+}
+
 /// The guest's settings for a container's port on network `n`'s bridge.
 fn bridge_opts(n: &super::network::Network) -> Vec<String> {
     use ctrs_proto::net_opts as k;
@@ -715,6 +740,8 @@ pub struct Container {
     pub started: Option<SystemTime>,
     pub finished: Option<SystemTime>,
     pub exit_code: i32,
+    /// Docker's `State.Error`: why its last start failed, until one succeeds.
+    pub error: String,
     /// Its last run ended with the kernel killing it for memory.
     pub oom_killed: bool,
     /// Its last run ended because the VM or the engine stopped under it,
@@ -847,6 +874,8 @@ struct Saved {
     started_ns: Option<u64>,
     finished_ns: Option<u64>,
     exit_code: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    error: String,
     #[serde(default)]
     oom_killed: bool,
     #[serde(default)]
@@ -1529,6 +1558,7 @@ impl Engine {
                     started: s.started_ns.map(from_ns),
                     finished: if was_running { Some(now) } else { s.finished_ns.map(from_ns) },
                     exit_code: if was_running { 255 } else { s.exit_code },
+                    error: s.error,
                     oom_killed: !was_running && s.oom_killed,
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
@@ -1620,6 +1650,7 @@ impl Engine {
                     started_ns: c.started.map(ns),
                     finished_ns: c.finished.map(ns),
                     exit_code: c.exit_code,
+                    error: c.error.clone(),
                     oom_killed: c.oom_killed,
                     vm_stopped: c.vm_stopped,
                     stopped_by_user: c.stopped_by_user,
@@ -2306,6 +2337,7 @@ impl Engine {
                 started: None,
                 finished: None,
                 exit_code: 0,
+                error: String::new(),
                 oom_killed: false,
                 vm_stopped: false,
                 stopped_by_user: false,
@@ -2356,7 +2388,7 @@ impl Engine {
     }
 
     fn start_inner(&self, key: &str, by_user: bool) -> Result<(), Error> {
-        let (id, layers, argv, spec, size, actor) = {
+        let (id, layers, argv, spec, size, actor, prior) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
@@ -2372,10 +2404,12 @@ impl Engine {
             if argv.is_empty() {
                 return Err(Error::BadRequest("no command specified".into()));
             }
+            let prior = BeforeStart { started: c.started, finished: c.finished };
             c.status = Status::Running;
             c.started = Some(SystemTime::now());
             c.finished = None;
             c.exit_code = 0;
+            c.error.clear();
             c.oom_killed = false;
             c.vm_stopped = false;
             if by_user {
@@ -2383,7 +2417,7 @@ impl Engine {
                 c.restart_count = 0;
             }
             let actor = (c.spec.image.clone(), container_attrs(c));
-            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor)
+            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
         let starting = Starting::begin(&self.events, &self.announced, &id);
         let mut hostname = if spec.hostname.is_empty() { id[..12].to_owned() } else { spec.hostname.clone() };
@@ -2399,7 +2433,7 @@ impl Engine {
                     Some(target)
                 }
                 Err(e) => {
-                    self.fail_start(&id, &spec, &e);
+                    self.fail_start(&id, &spec, &e, prior);
                     return Err(e);
                 }
             },
@@ -2410,7 +2444,7 @@ impl Engine {
         let links = match net.as_ref().map(|n| self.link_hosts(&id, &spec, n)).transpose() {
             Ok(l) => l.unwrap_or_default(),
             Err(e) => {
-                self.fail_start(&id, &spec, &e);
+                self.fail_start(&id, &spec, &e, prior);
                 return Err(e);
             }
         };
@@ -2434,7 +2468,7 @@ impl Engine {
                 let ip = match ip {
                     Ok(ip) => ip,
                     Err(e) => {
-                        self.fail_start(&id, &spec, &e);
+                        self.fail_start(&id, &spec, &e, prior);
                         return Err(e);
                     }
                 };
@@ -2455,7 +2489,7 @@ impl Engine {
                     }
                     Err(e) => {
                         self.lock_networks().release(&n.name, ip);
-                        self.fail_start(&id, &spec, &e);
+                        self.fail_start(&id, &spec, &e, prior);
                         return Err(e);
                     }
                 }
@@ -2476,8 +2510,8 @@ impl Engine {
             }
             None if joined.is_some() => (String::new(), [0; 4], 0, [0; 4]),
             None => {
-                let e = Error::NotFound(format!("network {} not found", spec.network_mode));
-                self.fail_start(&id, &spec, &e);
+                let e = Error::NotFound(format!("failed to set up container networking: network {} not found", spec.network_mode));
+                self.fail_start(&id, &spec, &e, prior);
                 return Err(e);
             }
         };
@@ -2504,7 +2538,7 @@ impl Engine {
         match spec.security_flags() {
             Ok(f) => flags |= f,
             Err(e) => {
-                self.fail_start(&id, &spec, &e);
+                self.fail_start(&id, &spec, &e, prior);
                 return Err(e);
             }
         }
@@ -2515,16 +2549,13 @@ impl Engine {
         ];
         hosts.extend(spec.extra_hosts.iter().cloned());
         hosts.extend(links);
-        let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
-        opts.extend(net6_opts);
-        let net_args = ctrs_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));
         let mut host_opts = match spec.guest_opts(flags & run_flags::NET_HOST != 0 || joined_host) {
             Ok(o) => o,
             Err(e) => {
-                self.fail_start(&id, &spec, &e);
+                self.fail_start(&id, &spec, &e, prior);
                 return Err(e);
             }
         };
@@ -2532,34 +2563,50 @@ impl Engine {
             host_opts.push(super::hostopts::console_line(size));
         }
         let bridged = flags & (run_flags::NET_HOST | run_flags::NET_NONE) == 0 && joined.is_none();
-        let mut extras: Vec<(&ExtraNetwork, Iface)> = Vec::new();
+        let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
+        opts.extend(net6_opts);
+        // Docker connects every network before the program runs, so the
+        // guest plugs the extra ones in with the first, and one that fails
+        // fails the start.
         if bridged {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
                 let prefix = self.lock_networks().find(&extra.name).map_or_else(|| "eth".to_owned(), |n| n.iface_prefix().to_owned());
                 let next = Iface::named(&extra.name, &prefix, i as u32 + 1, &ifaces, extra.driver_opts.as_ref());
-                if ifaces.iter().any(|f| f.name == next.name) {
-                    let e = next.clash(&id);
-                    if let Some(c) = self.lock().containers.get_mut(&id)
-                        && let Some(a) = c.ip.take()
-                    {
-                        self.release_ip(&spec.network_mode, a);
+                let endpoint = if ifaces.iter().any(|f| f.name == next.name) {
+                    Err(next.clash(&id))
+                } else {
+                    self.extra_endpoint(&id, &next, extra).map_err(|e| match e {
+                        Error::NotFound(m) => Error::NotFound(format!("failed to set up container networking: {m}")),
+                        other => other,
+                    })
+                };
+                let endpoint = match endpoint {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        self.drop_failed_network(&id, &spec, &e);
+                        self.fail_start(&id, &spec, &e, prior);
+                        return Err(e);
                     }
-                    self.fail_start(&id, &spec, &e);
-                    return Err(e);
+                };
+                opts.push(format!("{}={}", ctrs_proto::net_opts::ATTACH, ctrs_proto::to_hex(&endpoint.frame(&id, &next))));
+                if let Some(c) = self.lock().containers.get_mut(&id) {
+                    c.extra_ips.push((endpoint.net.name.clone(), endpoint.ip));
+                    c.extra_ip6s.extend(endpoint.ip6.map(|a| (endpoint.net.name.clone(), a)));
                 }
-                ifaces.push(next.clone());
-                extras.push((extra, next));
+                ifaces.push(Iface { network: endpoint.net.name.clone(), ..next });
             }
         }
+        let net_args = ctrs_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
         let vm = match self.vm() {
             Ok(vm) => vm,
             Err(e) => {
-                self.fail_start(&id, &spec, &e);
-                return Err(Error::Io(e));
+                let e = Error::Io(e);
+                self.fail_start(&id, &spec, &e, prior);
+                return Err(e);
             }
         };
         if let Err(e) = self.restore_layers(&layers) {
-            self.fail_start(&id, &spec, &e);
+            self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
         #[cfg(target_os = "macos")]
@@ -2580,31 +2627,28 @@ impl Engine {
             let e = Error::Io(io::Error::other(format!("failed to create task for container: failed to initialize logging driver: {e}")));
             #[cfg(target_os = "macos")]
             if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
-            self.fail_start(&id, &spec, &e);
+            self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
         match vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
                 if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
                     c.pid = pid;
-                    c.ifaces = ifaces.into_iter().take(1).collect();
+                    c.ifaces = ifaces;
                 }
             }
             Err(e) => {
                 #[cfg(target_os = "macos")]
                 if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
                 crate::diag::warn!("container did not start", id = &id[..12], image = spec.image, error = e);
-                self.fail_start(&id, &spec, &e);
-                return Err(Error::Io(e));
+                let e = if start_exit_code(&e.to_string()) == START_FAILED_UNKNOWN { Error::Io(e) } else { Error::BadRequest(e.to_string()) };
+                self.drop_failed_network(&id, &spec, &e);
+                self.fail_start(&id, &spec, &e, prior);
+                return Err(e);
             }
         }
         if let (true, Some((rows, cols))) = (spec.tty, size) {
             let _ = vm.resize(&id, rows, cols);
-        }
-        for (extra, iface) in extras {
-            if let Err(e) = self.attach_extra(&vm, &id, &iface, extra) {
-                crate::diag::warn!("container not attached to a network", id = &id[..12], network = extra.name, error = format!("{e:?}"));
-            }
         }
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
@@ -2809,22 +2853,29 @@ impl Engine {
         Ok(out)
     }
 
-    /// Records a start that never reached the guest as an immediate exit,
-    /// with the exit code Docker gives that failure (see `start_exit_code`).
-    fn fail_start(&self, id: &str, spec: &Spec, err: &dyn std::fmt::Debug) {
+    /// A start that failed leaves the container as Docker's does: created
+    /// if it never ran, else exited with its last run's times, and either
+    /// way with the exit code Docker gives that failure (see
+    /// `start_exit_code`) and its error.
+    fn fail_start(&self, id: &str, spec: &Spec, err: &Error, prior: BeforeStart) {
         let code = start_exit_code(&format!("{err:?}"));
         let nets = self.joined_networks(spec);
         let mut st = self.lock();
         let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c)));
         if let Some(c) = st.containers.get_mut(id) {
-            c.status = Status::Exited;
+            c.status = if prior.started.is_some() { Status::Exited } else { Status::Created };
             c.exits += 1;
             c.exit_code = code;
-            c.finished = Some(SystemTime::now());
+            c.error = error_text(err);
+            c.started = prior.started;
+            c.finished = prior.finished;
             c.attached.clear();
             lock_log(&c.log).end_follow();
             if let Some(ip) = c.ip.take() {
                 self.release_ip(&c.spec.network_mode, ip);
+            }
+            for (net, ip) in std::mem::take(&mut c.extra_ips) {
+                self.release_ip(&net, ip);
             }
             self.release_ip6s(c);
         }
@@ -3116,9 +3167,9 @@ impl Engine {
         }).collect()
     }
 
-    /// Plugs a running container into one more network as `iface`.
-    fn attach_extra(&self, vm: &VmLink, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<(), Error> {
-        let n = iface.slot;
+    /// The endpoint of the container `id` on the extra network `extra`, as
+    /// `iface`, with its addresses taken.
+    fn extra_endpoint(&self, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<ExtraEndpoint, Error> {
         let net = self.lock_networks().find(&extra.name).cloned().ok_or_else(|| Error::NotFound(format!("network {} not found", extra.name)))?;
         if net.driver != "bridge" {
             return Err(Error::BadRequest(format!("only bridge networks can be connected, not {}", net.driver)));
@@ -3148,22 +3199,38 @@ impl Engine {
         }
         opts.extend(bridge_opts(&net));
         opts.extend(iface.opts(extra.driver_opts.as_ref()));
-        if let Err(e) = vm.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts) {
+        Ok(ExtraEndpoint { net, ip, ip6, names, opts })
+    }
+
+    /// Plugs a running container into one more network as `iface`.
+    fn attach_extra(&self, vm: &VmLink, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<(), Error> {
+        let ep = self.extra_endpoint(id, iface, extra)?;
+        if let Err(e) = vm.net_attach(id, iface.slot, &ep.net.bridge, ep.ip, ep.net.prefix, ep.net.gateway, &ep.names, &ep.opts) {
             let mut nets = self.lock_networks();
-            nets.release(&net.name, ip);
-            if let Some(a) = ip6 {
-                nets.release6(&net.name, a);
+            nets.release(&ep.net.name, ep.ip);
+            if let Some(a) = ep.ip6 {
+                nets.release6(&ep.net.name, a);
             }
             return Err(Error::Io(e));
         }
         if let Some(c) = self.lock().containers.get_mut(id) {
-            c.extra_ips.push((net.name.clone(), ip));
-            if let Some(a) = ip6 {
-                c.extra_ip6s.push((net.name.clone(), a));
-            }
-            c.ifaces.push(Iface { network: net.name.clone(), ..iface.clone() });
+            c.extra_ips.push((ep.net.name.clone(), ep.ip));
+            c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
+            c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
         }
         Ok(())
+    }
+
+    /// A start that failed on an extra network's interface takes the
+    /// container off that network, as Docker's does, so its next start goes
+    /// without it. `fail_start` saves the record after.
+    fn drop_failed_network(&self, id: &str, spec: &Spec, err: &Error) {
+        let text = error_text(err);
+        let failed = |slot: u32| text.contains(&format!("failed to add interface {} to sandbox", ctrs_proto::extra_veth(id, slot)));
+        let Some(name) = spec.extra_networks.iter().enumerate().find(|(i, _)| failed(*i as u32 + 1)).map(|(_, x)| x.name.clone()) else { return };
+        if let Some(c) = self.lock().containers.get_mut(id) {
+            c.spec.extra_networks.retain(|x| x.name != name);
+        }
     }
 
     /// `docker network connect`, with the endpoint the request asks for

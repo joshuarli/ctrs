@@ -823,6 +823,40 @@ fn delete_retired(nl: &mut Netlink) {
     }
 }
 
+/// Plugs the container whose first process is `pid` into the extra network
+/// a `NetAttach` describes, as `eth<n>` of its `ifname` numbers it: the
+/// veth, its addresses and sysctls. Returns the veth's host side.
+pub fn attach_extra(bridges: &mut Bridges, id: &str, pid: libc::pid_t, ifname: &str, n: &ctrs_proto::NetSpec<'_>) -> io::Result<String> {
+    let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let host_if = ctrs_proto::extra_veth(id, num);
+    // A previous run's veth can outlive its namespace for a moment;
+    // the name is this container's own, so it can go.
+    let _ = detach(&host_if);
+    let mac = ctrs_proto::net_opts::values(n.opts, ctrs_proto::net_opts::MAC).next().and_then(parse_mac);
+    let iface = Iface::from_opts(n.opts, num);
+    attach(bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, Ip6::from_opts(n.opts), Plug::from_opts(n.opts), &iface)?;
+    Ok(host_if)
+}
+
+/// The embedded DNS of an extra network `attach_extra` plugged the
+/// container into: served at its gateway and in the container, then the
+/// container's names registered there.
+pub fn extra_dns(dns: &mut super::dns::Dns, pid: libc::pid_t, n: &ctrs_proto::NetSpec<'_>) -> io::Result<()> {
+    let plug = Plug::from_opts(n.opts);
+    if plug.bridge_has_ipv4() && n.gateway != [0; 4] {
+        dns.serve(n.bridge, n.gateway)?;
+    }
+    let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
+    dns.serve_in(&ns, pid, n.ip, n.bridge)?;
+    if !plug.no_ipv4 {
+        dns.register(n.bridge, n.dns_names.iter(), n.ip);
+    }
+    if let Some(v) = Ip6::from_opts(n.opts) {
+        dns.register6(n.bridge, n.dns_names.iter(), n.ip, v.ip);
+    }
+    Ok(())
+}
+
 /// Unplugs a container's extra network by its host-side veth.
 pub fn detach(host_ifname: &str) -> io::Result<()> {
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;

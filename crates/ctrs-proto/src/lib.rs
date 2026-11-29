@@ -484,12 +484,37 @@ pub mod net_opts {
     /// (`com.docker.network.endpoint.sysctls`): written for the interface,
     /// whose name takes the fourth part's place, before it comes up.
     pub const SYSCTL: &str = "sysctl";
+    /// `attach=<hex>`, one per extra network of a start: a `NetAttach`
+    /// frame, as [`super::to_hex`] spells it, for the guest to plug the
+    /// container into before its program runs. One that fails fails the
+    /// start.
+    pub const ATTACH: &str = "attach";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         let mut r = super::Reader { buf: opts.raw, pos: 0 };
         (0..opts.count).map_while(move |_| r.str().ok()).filter_map(move |o| o.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
     }
+}
+
+/// `bytes` in lowercase hex, for a frame carried in an option line.
+pub fn to_hex(bytes: &[u8]) -> alloc::string::String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]]).map(char::from).collect()
+}
+
+/// The bytes [`to_hex`] spelled, or None for anything else.
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let s = s.as_bytes();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    s.chunks(2).map(|p| Some((nibble(p[0])? << 4) | nibble(p[1])?)).collect()
 }
 
 /// The device group of the guest's container bridges, whatever a network
@@ -1700,6 +1725,13 @@ mod tests {
         old[..4].copy_from_slice(&len.to_le_bytes());
         let Msg::NetAttach { net, .. } = decode(&old).unwrap() else { panic!() };
         assert!(net.opts.is_empty());
+        let attach = format!("{}={}", net_opts::ATTACH, to_hex(&buf));
+        let mut run = Vec::new();
+        encode_net_attach::<&str>(&mut run, "c1", "eth0", "ctrs1", [10, 4, 0, 2], 24, [10, 4, 0, 1], &[], &[attach.as_str()]);
+        let Msg::NetAttach { net: main, .. } = decode(&run).unwrap() else { panic!() };
+        let carried = net_opts::values(main.opts, net_opts::ATTACH).map(|h| from_hex(h).unwrap()).collect::<Vec<_>>();
+        assert_eq!(carried, [buf.clone()]);
+        assert_eq!((from_hex("0aG0"), from_hex("abc"), from_hex("0A")), (None, None, None));
         round(Msg::Route { dst: [10, 43, 0, 0], prefix: 16, via: [172, 17, 0, 4], add: true });
         round(Msg::UplinkQuery);
         round(Msg::Uplink { ip: [192, 168, 64, 18], gateway: [192, 168, 64, 1] });

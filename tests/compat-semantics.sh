@@ -985,6 +985,24 @@ if want state; then
   $D kill -s USR1 cs-kill-rs-stop >/dev/null
   sleep 2
   eq restarting-kill-stop-signal-calls-off "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' cs-kill-rs-stop
+  # A start that fails leaves a container that never ran created, with no
+  # times, and one that ran exited with its last run's times, either way
+  # with the start's exit code and error, runc's reason after Docker's words.
+  init_failed='failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: '
+  failed_state='{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}} {{.State.FinishedAt}} {{.State.Error}}'
+  named cs-state-nope
+  $D create --name cs-state-nope "$I" /nope >/dev/null
+  nope="${init_failed}exec: \"/nope\": stat /nope: no such file or directory"
+  fails start-failure-says-why "Error response from daemon: $nope" $D start cs-state-nope
+  eq start-failure-first-keeps-created "created 127 0001-01-01T00:00:00Z 0001-01-01T00:00:00Z $nope" $D inspect -f "$failed_state" cs-state-nope
+  eq start-failure-listed-created "Created" $D ps -a --filter name=cs-state-nope --format '{{.Status}}'
+  eq start-failure-status 400 started cs-state-nope
+  named cs-state-gone
+  $D run --name cs-state-gone "$I" sh -c 'rm /bin/sh' >/dev/null
+  ran=$($D inspect -f '{{.State.StartedAt}} {{.State.FinishedAt}}' cs-state-gone)
+  gone="${init_failed}exec: \"sh\": executable file not found in \$PATH"
+  fails start-failure-after-run-says-why "Error response from daemon: $gone" $D start cs-state-gone
+  eq start-failure-after-run-keeps-times "exited 127 $ran $gone" $D inspect -f "$failed_state" cs-state-gone
   cleanup
 fi
 
@@ -1802,6 +1820,54 @@ if want networks; then
   done
   cleanup
   for n in cs-bo-name cs-bo-dup cs-bo-masq cs-bo-nat cs-bo-bind cs-bo-inh cs-bo-iso cs-bo-iso6 cs-bo-pfx cs-bo-plain cs-bo-open; do $D network rm "$n" >/dev/null 2>&1; done
+
+  section "networks at start"
+  # A network that is not there fails the start, not the create, so the CLI
+  # does not take it for a missing image and pull. Every network is
+  # connected before the program runs; an extra one whose interface fails
+  # fails the start and leaves the container, and a missing one stays.
+  # Docker connects user-defined networks in Go map order, so either may
+  # be eth0.
+  for n in cs-ns-a cs-ns-b cs-ns-c cs-ns-later; do $D network rm "$n" >/dev/null 2>&1; done
+  $D network create cs-ns-a >/dev/null
+  $D network create cs-ns-b >/dev/null
+  start_status() { curl -sS --unix-socket "$SOCK" -w ' %{http_code}' -X POST "http://engine/v1.47/containers/$1/start"; }
+  shown='{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}'
+  nets_of="{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}"
+  named cs-ns-run
+  eq network-missing-run "docker: Error response from daemon: failed to set up container networking: network cs-ns-nope not found||Run 'docker run --help' for more information|125" sh -c "$D run --name cs-ns-run --network cs-ns-nope $I true 2>&1; echo \$?"
+  eq network-missing-run-state "created 128 failed to set up container networking: network cs-ns-nope not found" $D inspect -f "$shown" cs-ns-run
+  named cs-ns-later
+  eq network-missing-create "cs-ns-later" sh -c "$D create --name cs-ns-later --network cs-ns-later $I true >/dev/null && $D inspect -f '{{.HostConfig.NetworkMode}}' cs-ns-later"
+  fails network-missing-fails-start "Error response from daemon: failed to set up container networking: network cs-ns-later not found" $D start cs-ns-later
+  matches network-missing-start-status '^[{]"message":"failed to set up container networking: .*network cs-ns-later not found"[}][|]? 404$' start_status cs-ns-later
+  $D network create cs-ns-later >/dev/null
+  eq network-missing-made-later "exited 0 " sh -c "$D start -a cs-ns-later && $D inspect -f '$shown' cs-ns-later"
+  ifs='ls /sys/class/net | tr "\n" " "'
+  named cs-ns-both
+  $D create --name cs-ns-both --network cs-ns-a "$I" sh -c "$ifs" >/dev/null
+  $D network connect cs-ns-b cs-ns-both
+  eq network-extra-before-program "bonding_masters eth0 eth1 lo " $D start -a cs-ns-both
+  named cs-ns-bad
+  $D create --name cs-ns-bad --network cs-ns-a "$I" sh -c "echo ran; $ifs" >/dev/null
+  $D network connect --driver-opt com.docker.network.endpoint.sysctls=net.ipv4.conf.IFNAME.nope=1 cs-ns-b cs-ns-bad
+  bad=$(capture $D start cs-ns-bad)
+  eq network-extra-fails-start-status 1 echo "$?"
+  has network-extra-fails-start "Error response from daemon: failed to set up container networking: failed to add interface " printf '%s' "$bad"
+  matches network-extra-fails-start-says-why ' to sandbox: /proc/sys/net/ipv4/conf/eth[01]/nope is not a sysctl file' printf '%s' "$bad"
+  eq network-extra-failed-state "created 128 0001-01-01T00:00:00Z" $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}' cs-ns-bad
+  eq network-extra-program-not-run "" $D logs cs-ns-bad
+  eq network-extra-failed-leaves "cs-ns-a " $D inspect -f "$nets_of" cs-ns-bad
+  eq network-extra-next-start-without-it "ran|bonding_masters eth0 lo |exited 0 cs-ns-a " sh -c "$D start -a cs-ns-bad && echo && $D inspect -f '{{.State.Status}} {{.State.ExitCode}} $nets_of' cs-ns-bad"
+  named cs-ns-gone
+  $D create --name cs-ns-gone --network cs-ns-a "$I" true >/dev/null
+  $D network create cs-ns-c >/dev/null
+  $D network connect cs-ns-c cs-ns-gone
+  $D network rm cs-ns-c >/dev/null
+  fails network-extra-missing-fails-start "Error response from daemon: failed to set up container networking: network cs-ns-c not found" $D start cs-ns-gone
+  eq network-extra-missing-stays "created 128 cs-ns-a cs-ns-c " $D inspect -f "{{.State.Status}} {{.State.ExitCode}} $nets_of" cs-ns-gone
+  cleanup
+  for n in cs-ns-a cs-ns-b cs-ns-c cs-ns-later; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 if want transfer; then
