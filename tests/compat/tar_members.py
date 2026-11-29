@@ -23,6 +23,8 @@
                                 layers' media types, or for an index each
                                 entry's media type with its config's and
                                 its artifact type
+  tar_members.py digest         the digest of the first entry `docker save`'s
+                                index.json lists
   tar_members.py referrers      the entries `docker save`'s index.json lists
                                 after the first, as compact JSON, then whole
                                 if each one's manifest, config and layers
@@ -199,6 +201,11 @@ def main() -> int:
         return 0
     if command == "referrers":
         referrers()
+        return 0
+    if command == "digest":
+        archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+        index = next(archive.extractfile(m).read() for m in archive if m.name == "index.json")
+        print(json.loads(index)["manifests"][0]["digest"])
         return 0
     if command == "write":
         write()

@@ -2639,7 +2639,7 @@ for line in sys.stdin:
   # manifest Docker's containerd store makes for them, as moby serializes
   # each: their save is the full layout naming it, and RepoDigests name it.
   saved_root() { $D save "$1" | python3 "$tm" root; }
-  root_digest() { $D save "$1" | tar -xOf - index.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["manifests"][0]["digest"])'; }
+  root_digest() { $D save "$1" | python3 "$tm" digest; }
   oci_layer=application/vnd.oci.image.layer.v1.tar+gzip
   eq commit-layer-gzipped "gzip|gzip" sh -c "$D save compat-hist:1 | python3 '$tm' layers | cut -d' ' -f1"
   eq save-commit-layout "$layout" sh -c "$D save compat-hist:1 | python3 '$tm' layout"
