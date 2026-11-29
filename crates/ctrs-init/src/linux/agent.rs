@@ -973,7 +973,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 }
                 Ok(Msg::RemoveBridge { bridge }) => {
                     // Only ctrs's own bridges, never another interface.
-                    if bridge.starts_with("ctrs") && bridge != "ctrs0" {
+                    if bridge != "ctrs0" && (super::netlink::is_ctrs_bridge(bridge) || bridge.starts_with("ctrs")) {
                         dns.forget_bridge(bridge);
                         bridges.remove(bridge);
                     }
@@ -1044,7 +1044,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                         let plug = net::Plug::from_opts(n.opts);
                         let iface = net::Iface::from_opts(n.opts, num);
                         let attached = net::attach(&mut bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, v6, plug, &iface)
-                            .and_then(|()| if plug.no_ipv4 { Ok(()) } else { dns.serve(n.bridge, n.gateway) })
+                            .and_then(|()| if plug.bridge_has_ipv4() && n.gateway != [0; 4] { dns.serve(n.bridge, n.gateway) } else { Ok(()) })
                             .and_then(|()| std::fs::File::open(format!("/proc/{pid}/ns/net")).and_then(|ns| dns.serve_in(&ns, pid, n.ip, n.bridge)));
                         match attached {
                             Ok(()) => {

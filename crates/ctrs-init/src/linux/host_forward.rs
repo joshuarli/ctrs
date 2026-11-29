@@ -159,9 +159,10 @@ fn insert(family: u8, chain: &str, direction: Direction) -> Msg {
     let mut rule = nft_in(family, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE);
     rule.attr_str(1, "filter").attr_str(2, chain).attr(7, &direction.userdata());
     rule.nest(4);
-    let key = if direction == Direction::Outbound { 6 } else { 7 };
+    // meta iifgroup (NFT_META_IIFGROUP is 21) / oifgroup (22) => reg 1; cmp eq ctrs's bridges
+    let key = if direction == Direction::Outbound { 21 } else { 22 };
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, key).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, b"ctrs").end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &super::BRIDGE_GROUP.to_ne_bytes()).end().end().end();
     if direction == Direction::Return {
         if family == libc::NFPROTO_INET as u8 {
             rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 0).end().end();
@@ -337,11 +338,11 @@ mod tests {
             };
             assert_eq!(names, expected);
             let meta = attributes(get(&decoded[0], 2).unwrap()).unwrap();
-            let key: u32 = if direction == Direction::Outbound { 6 } else { 7 };
+            let key: u32 = if direction == Direction::Outbound { 21 } else { 22 };
             assert_eq!(get(&meta, 2).unwrap(), key.to_be_bytes());
             let cmp = attributes(get(&decoded[1], 2).unwrap()).unwrap();
             let data = attributes(get(&cmp, 3).unwrap()).unwrap();
-            assert_eq!(get(&data, 1).unwrap(), b"ctrs");
+            assert_eq!(get(&data, 1).unwrap(), super::super::BRIDGE_GROUP.to_ne_bytes());
             if direction == Direction::Return && family == libc::NFPROTO_INET as u8 {
                 let bitwise = attributes(get(&decoded[3], 2).unwrap()).unwrap();
                 let mask = attributes(get(&bitwise, 4).unwrap()).unwrap();

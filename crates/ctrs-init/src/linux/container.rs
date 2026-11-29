@@ -520,8 +520,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         if embedded_dns {
             // An IPv6-only network's bridge has no IPv4 address to serve on,
             // and its containers no A records.
-            if !plug.no_ipv4 {
+            if plug.bridge_has_ipv4() && spec.net.gateway != [0; 4] {
                 net.dns.serve(spec.net.bridge, spec.net.gateway).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
+            }
+            if !plug.no_ipv4 {
                 net.dns.register(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip);
             }
             // 127.0.0.11 in the container, when its resolv.conf names it. Not

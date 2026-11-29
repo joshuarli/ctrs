@@ -1658,6 +1658,86 @@ if want networks; then
   eq endpoint-disconnect-after-gap "eth0 eth1 " $D exec cs-epo-g sh -c 'ls /sys/class/net | grep ^eth | tr "\n" " "'
   cleanup
   for n in cs-epo cs-epo2 cs-epo3; do $D network rm "$n" >/dev/null 2>&1; done
+
+  section "network bridge options"
+  # The bridge driver's documented options, by their effect: the bridge's
+  # name on the engine host, its containers' interface prefix, the address
+  # ports publish on, no masquerade beyond the engine host, a bridge
+  # without an IPv4 address, and an isolated network without a gateway.
+  # The gateway modes and trusted interfaces that open containers to other
+  # machines are refused on ctrs, where nothing routes to them.
+  BO=com.docker.network.bridge
+  for n in cs-bo-name cs-bo-dup cs-bo-masq cs-bo-nat cs-bo-bind cs-bo-inh cs-bo-iso cs-bo-iso6 cs-bo-pfx cs-bo-plain cs-bo-open; do $D network rm "$n" >/dev/null 2>&1; done
+  $D network create -o "$BO.name=cs-br-name" cs-bo-name >/dev/null
+  named cs-bo-on-name
+  $D run -d --name cs-bo-on-name --network cs-bo-name "$I" sleep 300 >/dev/null
+  bo_gw=$($D network inspect -f '{{(index .IPAM.Config 0).Gateway}}' cs-bo-name)
+  bo_len=$($D network inspect -f '{{(index .IPAM.Config 0).Subnet}}' cs-bo-name | cut -d/ -f2)
+  eq bridge-name-on-host "cs-br-name $bo_gw/$bo_len" $D run --rm --network host "$I" sh -c 'echo $(ip -o -4 addr show cs-br-name | awk "{print \$2, \$4}")'
+  eq bridge-name-shown '{"com.docker.network.bridge.name":"cs-br-name"}' $D network inspect -f '{{json .Options}}' cs-bo-name
+  fails bridge-name-taken "(cs-br-name): networks have same bridge name" $D network create -o "$BO.name=cs-br-name" cs-bo-dup
+  fails bridge-name-too-long "numerical result out of range" $D network create -o "$BO.name=cs-br-abcdefghij" cs-bo-dup
+  $D network create -o "$BO.enable_ip_masquerade=false" cs-bo-masq >/dev/null
+  $D network create cs-bo-nat >/dev/null
+  beyond() { $D run --rm --network "$1" "$I" sh -c 'wget -q -T 5 -O /dev/null http://public.ecr.aws/ 2>/dev/null && echo reached || echo unreachable'; }
+  eq bridge-masquerade-off-stays-in unreachable beyond cs-bo-masq
+  eq bridge-masquerade-on-goes-out reached beyond cs-bo-nat
+  $D network create -o "$BO.host_binding_ipv4=127.0.0.1" cs-bo-bind >/dev/null
+  bo_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  named cs-bo-bound
+  named cs-bo-any
+  $D run -d --name cs-bo-bound --network cs-bo-bind -p "$bo_port:80" "$I" sleep 300 >/dev/null
+  $D run -d --name cs-bo-any --network cs-bo-bind -p 80 "$I" sleep 300 >/dev/null
+  eq bridge-host-binding-port "80/tcp -> 127.0.0.1:$bo_port" $D port cs-bo-bound
+  eq bridge-host-binding-inspect '{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"'"$bo_port"'"}]} {"80/tcp":[{"HostIp":"","HostPort":"'"$bo_port"'"}]}' $D inspect -f '{{json .NetworkSettings.Ports}} {{json .HostConfig.PortBindings}}' cs-bo-bound
+  matches bridge-host-binding-ephemeral '^80/tcp -> 127\.0\.0\.1:[0-9]+$' $D port cs-bo-any
+  named cs-bo-every
+  $D run -d --name cs-bo-every --network cs-bo-bind -p "0.0.0.0::80" "$I" sleep 300 >/dev/null
+  matches bridge-host-binding-explicit-kept '^80/tcp -> 0\.0\.0\.0:[0-9]+' $D port cs-bo-every
+  $D network create -o "$BO.inhibit_ipv4=true" -o "$BO.name=cs-br-inh" cs-bo-inh >/dev/null
+  named cs-bo-inh1
+  named cs-bo-inh2
+  $D run -d --name cs-bo-inh1 --network cs-bo-inh "$I" sleep 300 >/dev/null
+  $D run -d --name cs-bo-inh2 --network cs-bo-inh "$I" sleep 300 >/dev/null
+  inh_gw=$($D network inspect -f '{{(index .IPAM.Config 0).Gateway}}' cs-bo-inh)
+  eq bridge-inhibit-no-address "none" $D run --rm --network host "$I" sh -c 'a=$(ip -o -4 addr show cs-br-inh); echo ${a:-none}'
+  eq bridge-inhibit-gateway-kept "$inh_gw $inh_gw" $D inspect -f "{{(index .NetworkSettings.Networks \"cs-bo-inh\").Gateway}} $($D exec cs-bo-inh1 sh -c "ip route | awk '/^default/ {print \$3}'")" cs-bo-inh1
+  eq bridge-inhibit-peers-not-gateway "peer|names|nogateway" $D exec cs-bo-inh1 sh -c "ping -c 1 -W 2 cs-bo-inh2 >/dev/null && echo peer; nslookup cs-bo-inh2 >/dev/null 2>&1 && echo names; ping -c 1 -W 2 $inh_gw >/dev/null && echo gateway || echo nogateway" 
+  fails bridge-isolated-needs-internal "gateway mode 'isolated' can only be used for an internal network" $D network create -o "$BO.gateway_mode_ipv4=isolated" cs-bo-iso
+  $D network create --internal -o "$BO.gateway_mode_ipv4=isolated" cs-bo-iso >/dev/null
+  iso_subnet=$($D network inspect -f '{{(index .IPAM.Config 0).Subnet}}' cs-bo-iso)
+  eq bridge-isolated-no-gateway "[{\"Subnet\":\"$iso_subnet\"}]" $D network inspect -f '{{json .IPAM.Config}}' cs-bo-iso
+  named cs-bo-iso1
+  named cs-bo-iso2
+  $D run -d --name cs-bo-iso1 --network cs-bo-iso "$I" sleep 300 >/dev/null
+  $D run -d --name cs-bo-iso2 --network cs-bo-iso "$I" sleep 300 >/dev/null
+  iso_first=$(python3 -c 'import ipaddress, sys; print(next(ipaddress.ip_network(sys.argv[1]).hosts()))' "$iso_subnet")
+  eq bridge-isolated-endpoint "\"\" \"$iso_first\"" $D inspect -f '{{json (index .NetworkSettings.Networks "cs-bo-iso").Gateway}} {{json (index .NetworkSettings.Networks "cs-bo-iso").IPAddress}}' cs-bo-iso1
+  eq bridge-isolated-peers "noroute|peer|names" $D exec cs-bo-iso1 sh -c 'ip route | grep -q ^default && echo route || echo noroute; ping -c 1 -W 2 cs-bo-iso2 >/dev/null && echo peer; nslookup cs-bo-iso2 >/dev/null 2>&1 && echo names'
+  $D network create --ipv6 --internal -o "$BO.gateway_mode_ipv6=isolated" cs-bo-iso6 >/dev/null
+  eq bridge-isolated6-ipv4-gateway-only 1 sh -c "$D network inspect -f '{{json .IPAM.Config}}' cs-bo-iso6 | grep -o Gateway | wc -l | tr -d ' '"
+  named cs-bo-iso61
+  named cs-bo-iso62
+  $D run -d --name cs-bo-iso61 --network cs-bo-iso6 "$I" sleep 300 >/dev/null
+  $D run -d --name cs-bo-iso62 --network cs-bo-iso6 "$I" sleep 300 >/dev/null
+  eq bridge-isolated6-endpoint '""' $D inspect -f '{{json (index .NetworkSettings.Networks "cs-bo-iso6").IPv6Gateway}}' cs-bo-iso61
+  eq bridge-isolated6-peers "0|peer6" $D exec cs-bo-iso61 sh -c 'ip -6 route | grep -c ^default; ping -6 -c 1 -W 2 cs-bo-iso62 >/dev/null && echo peer6'
+  $D network create -o com.docker.network.container_iface_prefix=cs cs-bo-pfx >/dev/null
+  $D network create cs-bo-plain >/dev/null
+  named cs-bo-pfx1
+  $D run -d --name cs-bo-pfx1 --network cs-bo-pfx "$I" sleep 300 >/dev/null
+  $D network connect cs-bo-plain cs-bo-pfx1
+  eq bridge-iface-prefix "bonding_masters cs0 eth0 lo |cs0" $D exec cs-bo-pfx1 sh -c 'ls /sys/class/net | tr "\n" " "; echo; ip route | awk "/^default/ {print \$5}"'
+  for opt in "$BO.gateway_mode_ipv4=routed" "$BO.gateway_mode_ipv4=nat-unprotected" "$BO.trusted_host_interfaces=eth0"; do
+    if [ "$ENGINE" = Ctrs ]; then
+      fails "bridge-refused-${opt#$BO.}" "ctrs does not support network option $opt: nothing outside the engine can route to its containers' addresses" $D network create -o "$opt" cs-bo-open
+    else
+      eq "bridge-refused-${opt#$BO.}" "${opt#*=}" sh -c "$D network create -o '$opt' cs-bo-open >/dev/null && $D network inspect -f '{{index .Options \"${opt%%=*}\"}}' cs-bo-open"
+    fi
+    $D network rm cs-bo-open >/dev/null 2>&1
+  done
+  cleanup
+  for n in cs-bo-name cs-bo-dup cs-bo-masq cs-bo-nat cs-bo-bind cs-bo-inh cs-bo-iso cs-bo-iso6 cs-bo-pfx cs-bo-plain cs-bo-open; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 if want transfer; then

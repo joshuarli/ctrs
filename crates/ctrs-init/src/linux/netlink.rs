@@ -33,6 +33,7 @@ const IFLA_PROTINFO: u16 = 12;
 const IFLA_BRPORT_MODE: u16 = 4;
 const IFLA_BRPORT_ISOLATED: u16 = 33;
 const IFLA_LINKINFO: u16 = 18;
+const IFLA_GROUP: u16 = 27;
 const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
@@ -199,13 +200,21 @@ fn ifinfo(index: i32, flags: u32, change: u32) -> [u8; 16] {
 pub fn create_bridge(nl: &mut Netlink, name: &str) -> io::Result<()> {
     match nl.request(&mut [new_bridge(name, bridge_mac(random_bytes()))]) {
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            // NET_ADDR_SET (3): someone set it, so it no longer follows the ports.
-            let kind = std::fs::read_to_string(format!("/sys/class/net/{name}/addr_assign_type")).unwrap_or_default();
-            if kind.trim() == "3" {
-                return Ok(());
+            let sys = |f: &str| std::fs::read_to_string(format!("/sys/class/net/{name}/{f}")).unwrap_or_default().trim().to_owned();
+            let ours = sys("netdev_group").parse::<u32>().ok() == Some(BRIDGE_GROUP) || name.starts_with("ctrs");
+            if !ours {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, if std::path::Path::new(&format!("/sys/class/net/{name}/bridge")).is_dir() {
+                    format!("existing bridge {name} is not one ctrs made")
+                } else {
+                    format!("existing interface {name} is not a bridge")
+                }));
             }
             let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK);
-            m.raw(&ifinfo(index_of(name)?, 0, 0)).attr(IFLA_ADDRESS, &bridge_mac(random_bytes()));
+            m.raw(&ifinfo(index_of(name)?, 0, 0)).attr_u32(IFLA_GROUP, BRIDGE_GROUP);
+            // NET_ADDR_SET (3): someone set it, so it no longer follows the ports.
+            if sys("addr_assign_type") != "3" {
+                m.attr(IFLA_ADDRESS, &bridge_mac(random_bytes()));
+            }
             nl.request(&mut [m])
         }
         r => r,
@@ -214,9 +223,14 @@ pub fn create_bridge(nl: &mut Netlink, name: &str) -> io::Result<()> {
 
 fn new_bridge(name: &str, mac: [u8; 6]) -> Msg {
     let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
-    m.raw(&ifinfo(0, 0, 0)).attr_str(IFLA_IFNAME, name).attr(IFLA_ADDRESS, &mac);
+    m.raw(&ifinfo(0, 0, 0)).attr_str(IFLA_IFNAME, name).attr(IFLA_ADDRESS, &mac).attr_u32(IFLA_GROUP, BRIDGE_GROUP);
     m.nest(IFLA_LINKINFO).attr_str(IFLA_INFO_KIND, "bridge").end();
     m
+}
+
+/// Whether `name` is a bridge ctrs made: in its device group.
+pub fn is_ctrs_bridge(name: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/netdev_group")).ok().and_then(|g| g.trim().parse::<u32>().ok()) == Some(BRIDGE_GROUP)
 }
 
 /// `b` as a locally administered unicast MAC address.
@@ -438,23 +452,38 @@ fn nat_chain(name: &str, hook: u32, priority: i32) -> Msg {
     chain
 }
 
-/// ctrs's container bridges are ctrs0, ctrs1, … (the daemon names them).
-const BRIDGE_PREFIX: &[u8] = b"ctrs";
+pub use ctrs_proto::BRIDGE_GROUP;
+
+/// Which side of a packet [`match_bridges`] looks at.
+#[derive(Clone, Copy)]
+enum Side {
+    In,
+    Out,
+}
+
+/// `iifgroup|oifgroup ==|!= ctrs`: the packet came in by, or goes out by,
+/// one of ctrs's bridges, or not.
+fn match_bridges(rule: &mut Msg, side: Side, eq: bool) {
+    // meta iifgroup (NFT_META_IIFGROUP is 21) / oifgroup (22) => reg 1
+    let key = match side {
+        Side::In => 21,
+        Side::Out => 22,
+    };
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, key).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, if eq { 0 } else { 1 }).nest(3).attr(1, &BRIDGE_GROUP.to_ne_bytes()).end().end().end();
+}
 
 /// `ip daddr <addr> tcp redirect to :<port>`: connections to `addr` (any
 /// port) go to a local listener, which can read the original port back.
 /// With `from_bridges`, only packets arriving on a ctrs bridge match
-/// (`iifname "ctrs*"`): the redirect leads to the host's loopback, which
+/// (`iifgroup ctrs`): the redirect leads to the host's loopback, which
 /// nothing on the uplink (the LAN, on a Linux host) may reach.
 fn redirect_rule(chain: &str, addr: [u8; 4], port: u16, from_bridges: bool) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, chain);
     rule.nest(4);
     if from_bridges {
-        // meta iifname => reg 1 (NFT_META_IIFNAME is 6); cmp eq on its first
-        // bytes only, a prefix match as nft compiles `iifname "ctrs*"`.
-        rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-        rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+        match_bridges(&mut rule, Side::In, true);
     }
     // meta l4proto => reg 1; cmp eq tcp
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
@@ -469,7 +498,7 @@ fn redirect_rule(chain: &str, addr: [u8; 4], port: u16, from_bridges: bool) -> M
     rule
 }
 
-/// `iifname "ctrs*" ip daddr <addr> udp dport 53 redirect to :53`: DNS
+/// `iifgroup ctrs ip daddr <addr> udp dport 53 redirect to :53`: DNS
 /// sent to the host's address goes to the embedded DNS on the receiving
 /// bridge's gateway. A kind node rewrites its resolv.conf from 127.0.0.11 to
 /// host.docker.internal's address for its pods, expecting the engine's DNS
@@ -478,8 +507,7 @@ fn dns_redirect_rule(addr: [u8; 4]) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, "prerouting");
     rule.nest(4);
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::In, true);
     // meta l4proto => reg 1; cmp eq udp
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_UDP as u8]).end().end().end();
@@ -494,7 +522,7 @@ fn dns_redirect_rule(addr: [u8; 4]) -> Msg {
     rule
 }
 
-/// `iifname "ctrs*" udp dport 53 fib daddr . iif type local accept`: DNS
+/// `iifgroup ctrs udp dport 53 fib daddr . iif type local accept`: DNS
 /// for the gateway of the bridge it came in by stays with the embedded DNS
 /// there, which is the nameserver of the default bridge's containers, when
 /// a UDP port 53 published on every address is forwarded from the bridges.
@@ -502,8 +530,7 @@ fn own_gateway_dns_rule() -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, "prerouting");
     rule.nest(4);
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::In, true);
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_UDP as u8]).end().end().end();
     rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
@@ -538,7 +565,7 @@ enum Source {
     /// One peer on one interface: in the VM, the Mac (`ip saddr`, its
     /// address on the NAT network) on the uplink (`iif`).
     Peer { iif: i32, saddr: [u8; 4] },
-    /// The containers: any ctrs bridge (`iifname "ctrs*"`).
+    /// The containers: any ctrs bridge (`iifgroup ctrs`).
     Bridges,
 }
 
@@ -561,8 +588,7 @@ fn dnat_rule_from(chain: &str, d: &Dnat, source: Source) -> Msg {
         }
         Source::Bridges => {
             // meta iifname (NFT_META_IIFNAME is 6) => reg 1; cmp eq the "ctrs" prefix
-            rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-            rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+            match_bridges(&mut rule, Side::In, true);
         }
     }
     if d.host_ip == [0; 4] {
@@ -594,7 +620,7 @@ fn dnat_rule_from(chain: &str, d: &Dnat, source: Source) -> Msg {
     rule
 }
 
-/// `iif <uplink> ip saddr <gateway> oifname "ctrs*" masquerade random-fully`:
+/// `iif <uplink> ip saddr <gateway> oifgroup ctrs masquerade random-fully`:
 /// in the VM, the Mac's connections to published ports reach the container
 /// from the bridge's own address on a fresh port: the container sees the
 /// bridge gateway, as it did when the agent relayed and as Docker's proxy
@@ -609,15 +635,35 @@ fn published_masq_rule(uplink_index: i32, gateway: [u8; 4]) -> Msg {
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &(uplink_index as u32).to_ne_bytes()).end().end().end();
     rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &gateway).end().end().end();
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::Out, true);
     // masq, NFTA_MASQ_FLAGS = NF_NAT_RANGE_PROTO_RANDOM_FULLY (16)
     rule.nest(1).attr_str(1, "masq").nest(2).attr_be32(1, 16).end().end();
     rule.end();
     rule
 }
 
-/// `oifname "ctrs*" ct status dnat masquerade`: in the VM, a container's
+/// `ip saddr <subnet>/<prefix> oif <uplink> accept`, ahead of the uplink's
+/// masquerade: a network with `enable_ip_masquerade=false` sends with its
+/// containers' own addresses, as Docker's bridge leaves out its rule.
+fn unmasked_rule(uplink_index: i32, subnet: [u8; 4], prefix: u8) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
+    rule.nest(4);
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    // payload saddr => reg 1; reg 1 &= mask; cmp eq subnet
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &mask.to_be_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &subnet).end().end().end();
+    // meta oif => reg 1; cmp eq the uplink
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 5).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &(uplink_index as u32).to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
+    rule.end();
+    rule
+}
+
+/// `oifgroup ctrs ct status dnat masquerade`: in the VM, a container's
 /// connection to a published port at the guest's own address reaches the
 /// container from that container's gateway, as Docker's proxy connects,
 /// and its replies come back through the guest even on the same bridge.
@@ -625,8 +671,7 @@ fn bridge_published_masq_rule() -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
     rule.nest(4);
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::Out, true);
     // ct status => reg 1; reg 1 &= IPS_DST_NAT; cmp neq 0
     rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 2).end().end();
     rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
@@ -647,7 +692,7 @@ const CT_STATUS_DNAT: u32 = 1 << 5;
 ///
 /// ```text
 /// chain forward { type filter hook forward priority 0; policy accept;
-///   oifname != "ctrs*" accept            # not to a container: not ours
+///   oifgroup != ctrs accept            # not to a container: not ours
 ///   ct state established,related accept
 ///   ct status dnat accept                # a published port
 ///   iifname "ctrs1" oifname "ctrs1" accept   # same network, one per bridge
@@ -693,13 +738,7 @@ fn forward_filter_in(family: u8, bridges: &[String]) -> Vec<Msg> {
         rule.end();
         rule
     };
-    // meta iifname/oifname (6/7) => reg 1; cmp `op` on the "ctrs" prefix
-    let ifname = |key: u32, op: u32| {
-        move |r: &mut Msg| {
-            r.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, key).end().end();
-            r.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, op).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
-        }
-    };
+    let not_into_bridges = |r: &mut Msg| match_bridges(r, Side::Out, false);
     // ct <key> => reg 1; reg 1 &= mask; cmp neq 0
     let ct_any = |key: u32, mask: u32| {
         move |r: &mut Msg| {
@@ -724,7 +763,7 @@ fn forward_filter_in(family: u8, bridges: &[String]) -> Vec<Msg> {
     let (accept, drop) = (libc::NF_ACCEPT as u32, libc::NF_DROP as u32);
     let mut msgs = vec![
         chain,
-        rule(&ifname(7, 1), accept),                           // NFT_CMP_NEQ
+        rule(&not_into_bridges, accept),
         rule(&ct_any(0, CT_ESTABLISHED | CT_RELATED), accept), // NFT_CT_STATE
         rule(&ct_any(2, CT_STATUS_DNAT), accept),              // NFT_CT_STATUS
     ];
@@ -737,7 +776,7 @@ fn forward_filter_in(family: u8, bridges: &[String]) -> Vec<Msg> {
 ///
 /// ```text
 /// chain input { type filter hook input priority 0; policy accept;
-///   iifname "ctrs*" ip daddr 127.0.0.0/8 ct state & (established|related) == 0
+///   iifgroup ctrs ip daddr 127.0.0.0/8 ct state & (established|related) == 0
 ///     ct status & dnat == 0 drop
 /// }
 /// ```
@@ -759,8 +798,7 @@ fn localnet_guard() -> Vec<Msg> {
     rule.attr_str(1, "ctrs").attr_str(2, "input");
     rule.nest(4);
     // meta iifname => reg 1; cmp eq "ctrs" prefix
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::In, true);
     // payload daddr => reg 1; reg 1 &= 255.0.0.0; cmp eq 127.0.0.0
     rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
     rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
@@ -879,7 +917,7 @@ fn dnat_rules_from(chain: &str, d: &Dnat, source: Source, local: Option<&[[u8; 4
     }
 }
 
-/// `ip6 saddr <subnet>/<prefix> oifname != "ctrs*" masquerade`: an IPv6
+/// `ip6 saddr <subnet>/<prefix> oifgroup != ctrs masquerade`: an IPv6
 /// network's traffic leaving the bridges gets the outgoing interface's
 /// address, as Docker's MASQUERADE rule per network does (NAT66). Matched by
 /// source, as Docker does: an input interface is not known in postrouting.
@@ -898,8 +936,7 @@ fn masq6_rule(subnet: [u8; 16], prefix: u8) -> Msg {
     rule.nest(4).attr(1, &mask).end().nest(5).attr(1, &[0; 16]).end().end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &subnet).end().end().end();
     // meta oifname => reg 1; cmp neq the "ctrs" prefix
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 7).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    match_bridges(&mut rule, Side::Out, false);
     rule.nest(1).attr_str(1, "masq").end();
     rule.end();
     rule
@@ -911,7 +948,7 @@ fn masq6_rule(subnet: [u8; 16], prefix: u8) -> Msg {
 /// ```text
 /// table ip6 ctrs {
 ///   chain postrouting { type nat hook postrouting priority 100;
-///     ip6 saddr <subnet> oifname != "ctrs*" masquerade   # one per network
+///     ip6 saddr <subnet> oifgroup != ctrs masquerade   # one per network
 ///   }
 ///   chain forward { … }   (the IPv4 table's `forward_filter`)
 /// }
@@ -980,7 +1017,7 @@ pub fn remove_nat() -> io::Result<()> {
 /// serving one sees them come from its gateway. UDP port 53 at a bridge's
 /// own gateway stays the embedded DNS.
 #[allow(clippy::too_many_arguments)]
-pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], local: Option<&[[u8; 4]]>) -> io::Result<()> {
+pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], unmasked: &[([u8; 4], u8)], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
     // The table is replaced, not appended to (on a Linux host it outlives
     // the agent and changes with every published port). Destroying it in
@@ -1012,11 +1049,14 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
 
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut head = vec![begin, destroy, table, chain];
+    head.extend(unmasked.iter().map(|(subnet, prefix)| unmasked_rule(uplink_index, *subnet, *prefix)));
+    head.push(rule);
     if !redirect {
         // A Linux host: no host.docker.internal redirect, but its published
         // ports are DNATed here (prerouting for the LAN, output for the host
         // itself), the whole table rebuilt on every change, atomically.
-        let mut msgs = vec![begin, destroy, table, chain, rule];
+        let mut msgs = head;
         msgs.extend(forward_filter(bridges));
         msgs.extend(localnet_guard());
         msgs.push(nat_chain("prerouting", 0, -100));
@@ -1034,7 +1074,8 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
     let pre_rule = redirect_rule("prerouting", host_addr, host_port, true);
     // The host's own connections (and `--network host` containers).
     let out_rule = redirect_rule("output", host_addr, host_port, false);
-    let mut msgs = vec![begin, destroy, table, chain, rule, pre, out, dns_redirect_rule(host_addr), pre_rule, out_rule];
+    let mut msgs = head;
+    msgs.extend([pre, out, dns_redirect_rule(host_addr), pre_rule, out_rule]);
     msgs.extend(forward_filter(bridges));
     msgs.extend(localnet_guard());
     msgs.push(host_relay_guard(host_port));
@@ -1313,7 +1354,8 @@ mod tests {
         assert_eq!(verdict(&rules[5]), libc::NF_DROP as u32);
         // ahead of it: not into a bridge, replies, published ports
         assert_eq!(verdict(&rules[0]), libc::NF_ACCEPT as u32);
-        assert_eq!(be32(get(&exprs(&rules[0])[0].1, 2)), 7, "meta oifname");
+        assert_eq!(be32(get(&exprs(&rules[0])[0].1, 2)), 22, "meta oifgroup");
+        assert_eq!(get(&attrs(get(&exprs(&rules[0])[1].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes(), "not into one of ctrs's bridges");
         assert_eq!(be32(get(&exprs(&rules[1])[0].1, 2)), 0, "ct state");
         assert_eq!(be32(get(&exprs(&rules[2])[0].1, 2)), 2, "ct status");
     }
@@ -1330,7 +1372,7 @@ mod tests {
         let mask = get(&attrs(get(&e[1].1, 4)), 1);
         assert_eq!(mask, &[255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(get(&attrs(get(&e[2].1, 3)), 1), &subnet);
-        assert_eq!(be32(get(&e[3].1, 2)), 7, "meta oifname");
+        assert_eq!(be32(get(&e[3].1, 2)), 22, "meta oifgroup");
         assert_eq!(be32(get(&e[4].1, 2)), 1, "cmp neq");
         let odd = masq6_rule(subnet, 61);
         let e = exprs(&odd);
@@ -1364,8 +1406,8 @@ mod tests {
         let r = own_gateway_dns_rule();
         assert_eq!(names(&r), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "fib", "cmp", "immediate"]);
         let e = exprs(&r);
-        assert_eq!(be32(get(&e[0].1, 2)), 6, "meta iifname");
-        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), BRIDGE_PREFIX);
+        assert_eq!(be32(get(&e[0].1, 2)), 21, "meta iifgroup");
+        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes());
         assert_eq!(get(&attrs(get(&e[3].1, 3)), 1), &[libc::IPPROTO_UDP as u8]);
         assert_eq!(get(&attrs(get(&e[5].1, 3)), 1), &53u16.to_be_bytes());
         // fib daddr . iif type: local on the interface it came in by

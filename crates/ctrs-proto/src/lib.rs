@@ -460,6 +460,14 @@ pub mod net_opts {
     /// container's bridge port is isolated, so it reaches no other
     /// container on the network, only the bridge and what is beyond it.
     pub const ISOLATED: &str = "isolated";
+    /// `nomasquerade=1` (`com.docker.network.bridge.enable_ip_masquerade=false`):
+    /// what the network's containers send beyond the engine host keeps
+    /// their own addresses.
+    pub const NO_MASQUERADE: &str = "nomasquerade";
+    /// `bridgenoipv4=1` (`com.docker.network.bridge.inhibit_ipv4`, or no
+    /// IPv4 gateway): the bridge gets no IPv4 address; a gateway, if there
+    /// is one, is only the containers' default route.
+    pub const BRIDGE_NO_IPV4: &str = "bridgenoipv4";
     /// `hostloopback=init`: TCP connections that processes in the named
     /// child of the container's cgroup make to 127.0.0.0/8 reach the engine
     /// host's loopback instead of the container's: the Mac's 127.0.0.1, or
@@ -481,6 +489,10 @@ pub mod net_opts {
         (0..opts.count).map_while(move |_| r.str().ok()).filter_map(move |o| o.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
     }
 }
+
+/// The device group of the guest's container bridges, whatever a network
+/// names its bridge: its firewall rules match them by it.
+pub const BRIDGE_GROUP: u32 = 0x6374_7273;
 
 /// The host side of a container's veth on the extra network `NetAttach`
 /// names `eth<slot>`, as the guest makes it: 15 bytes at most, the

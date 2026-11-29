@@ -170,7 +170,35 @@ impl Network {
     /// `com.docker.network.bridge.enable_icc=false`: its containers do not
     /// reach one another.
     pub fn isolated(&self) -> bool {
-        self.options["com.docker.network.bridge.enable_icc"].as_str().is_some_and(|v| parse_bool("", v) == Ok(false))
+        self.flag(ENABLE_ICC) == Some(false)
+    }
+
+    fn flag(&self, key: &str) -> Option<bool> {
+        self.options[key].as_str().and_then(|v| parse_bool("", v).ok())
+    }
+
+    /// `com.docker.network.bridge.enable_ip_masquerade=false`: what its
+    /// containers send beyond the engine host keeps their own addresses.
+    pub fn masquerade(&self) -> bool {
+        self.flag(ENABLE_IP_MASQUERADE) != Some(false)
+    }
+
+    /// The bridge has no IPv4 address: `com.docker.network.bridge.inhibit_ipv4`,
+    /// or no IPv4 gateway at all (`gateway_mode_ipv4=isolated`).
+    pub fn bridge_without_ipv4(&self) -> bool {
+        self.flag(INHIBIT_IPV4) == Some(true) || self.gateway == [0; 4]
+    }
+
+    /// The prefix of its containers' interface names
+    /// (`com.docker.network.container_iface_prefix`, else `eth`).
+    pub fn iface_prefix(&self) -> &str {
+        self.options[CONTAINER_IFACE_PREFIX].as_str().filter(|p| !p.is_empty()).unwrap_or("eth")
+    }
+
+    /// The address a port published without one binds
+    /// (`com.docker.network.bridge.host_binding_ipv4`), when not every address.
+    pub fn host_binding(&self) -> Option<&str> {
+        self.options[HOST_BINDING_IPV4].as_str().filter(|v| v.parse::<std::net::IpAddr>().is_ok_and(|a| !a.is_unspecified()))
     }
 
     pub fn builtin(&self) -> bool {
@@ -563,17 +591,52 @@ fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
     }
 }
 
+const BRIDGE_NAME: &str = "com.docker.network.bridge.name";
+const ENABLE_ICC: &str = "com.docker.network.bridge.enable_icc";
+const ENABLE_IP_MASQUERADE: &str = "com.docker.network.bridge.enable_ip_masquerade";
+const INHIBIT_IPV4: &str = "com.docker.network.bridge.inhibit_ipv4";
+const HOST_BINDING_IPV4: &str = "com.docker.network.bridge.host_binding_ipv4";
+const GATEWAY_MODE_IPV4: &str = "com.docker.network.bridge.gateway_mode_ipv4";
+const GATEWAY_MODE_IPV6: &str = "com.docker.network.bridge.gateway_mode_ipv6";
+const CONTAINER_IFACE_PREFIX: &str = "com.docker.network.container_iface_prefix";
+const TRUSTED_HOST_INTERFACES: &str = "com.docker.network.bridge.trusted_host_interfaces";
+/// The kernel's limit on an interface name, NUL excluded.
+const MAX_IFNAME: usize = 15;
+/// Why the options that open containers' addresses to other machines are
+/// refused: nothing outside the engine routes to them.
+const NOT_ROUTED: &str = "nothing outside the engine can route to its containers' addresses";
+
+/// Why a network may not name its bridge `name`: an interface the engine
+/// host has that is not a bridge ctrs made. Only a Linux host's daemon
+/// sees the interfaces; in the VM the guest refuses it at the first start.
+#[cfg(target_os = "linux")]
+fn foreign_interface(name: &str) -> Option<String> {
+    let dir = std::path::Path::new("/sys/class/net").join(name);
+    if !dir.exists() || name.starts_with("ctrs") {
+        return None;
+    }
+    if !dir.join("bridge").is_dir() {
+        return Some(format!("existing interface {name} is not a bridge"));
+    }
+    let group = std::fs::read_to_string(dir.join("netdev_group")).ok().and_then(|g| g.trim().parse::<u32>().ok());
+    (group != Some(ctrs_proto::BRIDGE_GROUP)).then(|| format!("existing bridge {name} is not one ctrs made"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn foreign_interface(_name: &str) -> Option<String> {
+    None
+}
+
 /// Checks `docker network create -o` options as Docker's bridge driver
-/// parses them. A value is kept only when ctrs's bridge behaves as it
-/// asks: any MTU the kernel takes, and every other option's default; any
-/// other is refused. Options Docker does not know are kept: they change
-/// nothing on either engine.
-fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> Result<(), String> {
+/// parses them, and refuses the values ctrs cannot apply. Options Docker
+/// does not know are kept: they change nothing on either engine.
+fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool, internal: bool) -> Result<(), String> {
     let Some(options) = options.as_object() else { return Ok(()) };
     for (key, value) in options {
         let value = value.as_str().ok_or_else(|| format!("invalid network option {key}: the value must be a string"))?;
         let parse_error = |why: &str| format!("failed to parse {key} value: {value} ({why})");
-        let applied = match key.as_str() {
+        let refused = |why: &str| format!("ctrs does not support network option {key}={value}: {why}");
+        match key.as_str() {
             "com.docker.network.driver.mtu" => {
                 let mtu: i64 = value.parse().map_err(|_| parse_error(&format!("strconv.Atoi: parsing {value:?}: invalid syntax")))?;
                 if mtu < 0 {
@@ -582,24 +645,31 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool) -> 
                 if mtu != 0 && !(MIN_MTU..=MAX_MTU).contains(&mtu) {
                     return Err("invalid argument".into());
                 }
-                true
             }
-            "com.docker.network.bridge.enable_icc" => parse_bool(key, value).map(|_| true)?,
-            "com.docker.network.bridge.enable_ip_masquerade" => parse_bool(key, value)?,
-            "com.docker.network.bridge.inhibit_ipv4" => !parse_bool(key, value)?,
-            "com.docker.network.enable_ipv4" => parse_bool(key, value)? == ipv4,
-            "com.docker.network.enable_ipv6" => parse_bool(key, value)? == ipv6,
-            "com.docker.network.bridge.host_binding_ipv4" => value.parse::<std::net::IpAddr>().map_err(|_| parse_error("nil ip"))? == std::net::Ipv4Addr::UNSPECIFIED,
-            "com.docker.network.bridge.gateway_mode_ipv4" | "com.docker.network.bridge.gateway_mode_ipv6" => match value {
-                "" | "nat" => true,
-                "nat-unprotected" | "routed" | "isolated" => false,
+            ENABLE_ICC | ENABLE_IP_MASQUERADE | INHIBIT_IPV4 => {
+                parse_bool(key, value)?;
+            }
+            "com.docker.network.enable_ipv4" | "com.docker.network.enable_ipv6" => {
+                let wanted = if key.ends_with("ipv4") { ipv4 } else { ipv6 };
+                if parse_bool(key, value)? != wanted {
+                    return Err(format!("ctrs does not support network option {key}={value}"));
+                }
+            }
+            HOST_BINDING_IPV4 => {
+                value.parse::<std::net::IpAddr>().map_err(|_| parse_error("nil ip"))?;
+            }
+            GATEWAY_MODE_IPV4 | GATEWAY_MODE_IPV6 => match value {
+                "nat" => {}
+                "isolated" if !internal => return Err("gateway mode 'isolated' can only be used for an internal network".into()),
+                "isolated" => {}
+                "nat-unprotected" | "routed" => return Err(refused(NOT_ROUTED)),
                 _ => return Err(parse_error(&format!("unknown gateway mode {value}"))),
             },
-            "com.docker.network.bridge.name" | "com.docker.network.container_iface_prefix" | "com.docker.network.bridge.trusted_host_interfaces" => value.is_empty(),
-            _ => true,
-        };
-        if !applied {
-            return Err(format!("ctrs does not support network option {key}={value}"));
+            BRIDGE_NAME if value.len() > MAX_IFNAME => return Err("numerical result out of range".into()),
+            // The kernel's dev_valid_name.
+            BRIDGE_NAME if value == "." || value == ".." || value.contains(['/', ':']) || value.contains(char::is_whitespace) => return Err("invalid argument".into()),
+            TRUSTED_HOST_INTERFACES if !value.split(':').all(str::is_empty) => return Err(refused(NOT_ROUTED)),
+            _ => {}
         }
     }
     Ok(())
@@ -678,7 +748,17 @@ impl Networks {
         if s.no_ipv4 && s.ipam.is_some() {
             return Err("invalid network config: an IPv4 subnet was given, but IPv4 is disabled (--ipv4=false)".into());
         }
-        check_driver_options(&s.options, !s.no_ipv4, s.ipv6)?;
+        check_driver_options(&s.options, !s.no_ipv4, s.ipv6, s.internal)?;
+        let id = super::engine::random_hex(32);
+        let wanted_bridge = s.options[BRIDGE_NAME].as_str().filter(|b| !b.is_empty());
+        if let Some(b) = wanted_bridge {
+            if let Some(other) = self.list.iter().find(|n| n.bridge == b) {
+                return Err(format!("cannot create network {id} ({b}): conflicts with network {} ({b}): networks have same bridge name", other.id));
+            }
+            if let Some(why) = foreign_interface(b) {
+                return Err(why);
+            }
+        }
         let taken: Vec<([u8; 4], u8)> = self.list.iter().filter(|n| !n.bridge.is_empty()).map(|n| (n.subnet, n.prefix)).collect();
         let (subnet, gateway) = match &s.ipam {
             Some(ipam) => {
@@ -696,6 +776,10 @@ impl Networks {
                 (subnet, gateway)
             }
         };
+        // libnetwork's GetSkipGwAlloc: no gateway for an isolated network,
+        // nor for an internal one whose bridge gets no IPv4 address.
+        let no_gateway = s.options[GATEWAY_MODE_IPV4].as_str() == Some("isolated") || (s.internal && s.options[INHIBIT_IPV4].as_str().and_then(|v| parse_bool("", v).ok()) == Some(true));
+        let gateway = if no_gateway { [0; 4] } else { gateway };
         let v6 = if s.ipv6 {
             let taken6: Vec<([u8; 16], u8)> = self.list.iter().filter_map(|n| n.v6.as_ref()).map(|v| (v.subnet, v.prefix)).collect();
             let (subnet, prefix, user) = match &s.ipam6 {
@@ -711,10 +795,11 @@ impl Networks {
                 }
             };
             let first = (u128::from_be_bytes(subnet) + 1).to_be_bytes();
+            let isolated = s.options[GATEWAY_MODE_IPV6].as_str() == Some("isolated");
             Some(V6 {
                 subnet,
                 prefix,
-                gateway: s.ipam6.as_ref().and_then(|i| i.gateway).unwrap_or(first),
+                gateway: if isolated { [0; 16] } else { s.ipam6.as_ref().and_then(|i| i.gateway).unwrap_or(first) },
                 user_subnet: user,
                 ip_range: s.ipam6.as_ref().and_then(|i| i.ip_range),
                 aux: s.ipam6.as_ref().map(|i| i.aux.clone()).unwrap_or_default(),
@@ -726,12 +811,15 @@ impl Networks {
             }
             None
         };
-        let index = (1..).find(|i| !self.list.iter().any(|n| n.bridge == format!("ctrs{i}"))).expect("unbounded");
+        let bridge = match wanted_bridge {
+            Some(b) => b.to_owned(),
+            None => (1..).map(|i| format!("ctrs{i}")).find(|b| !self.list.iter().any(|n| n.bridge == *b)).expect("unbounded"),
+        };
         let n = Network {
-            id: super::engine::random_hex(32),
+            id,
             name: name.into(),
             driver: "bridge".into(),
-            bridge: format!("ctrs{index}"),
+            bridge,
             subnet: subnet.0,
             prefix: subnet.1,
             gateway,
@@ -982,26 +1070,41 @@ mod tests {
         ] {
             assert_eq!(create(serde_json::json!({ key: value })).unwrap_err(), error, "{key}={value}");
         }
-        for (key, value) in [
-            ("com.docker.network.bridge.enable_ip_masquerade", "false"),
-            ("com.docker.network.bridge.host_binding_ipv4", "127.0.0.1"),
-            ("com.docker.network.bridge.name", "br-mine"),
-            ("com.docker.network.bridge.inhibit_ipv4", "true"),
-            ("com.docker.network.bridge.gateway_mode_ipv4", "routed"),
-            ("com.docker.network.bridge.gateway_mode_ipv6", "isolated"),
-            ("com.docker.network.container_iface_prefix", "net"),
-            ("com.docker.network.bridge.trusted_host_interfaces", "eth1"),
-            ("com.docker.network.enable_ipv6", "true"),
+        for (key, value, why) in [
+            ("com.docker.network.bridge.gateway_mode_ipv4", "routed", super::NOT_ROUTED),
+            ("com.docker.network.bridge.gateway_mode_ipv6", "nat-unprotected", super::NOT_ROUTED),
+            ("com.docker.network.bridge.trusted_host_interfaces", "eth1:eth2", super::NOT_ROUTED),
         ] {
             let e = create(serde_json::json!({ key: value })).unwrap_err();
-            assert_eq!(e, format!("ctrs does not support network option {key}={value}"), "{key}={value}");
+            assert_eq!(e, format!("ctrs does not support network option {key}={value}: {why}"), "{key}={value}");
         }
+        assert_eq!(create(serde_json::json!({"com.docker.network.enable_ipv6": "true"})).unwrap_err(), "ctrs does not support network option com.docker.network.enable_ipv6=true");
+        assert_eq!(create(serde_json::json!({"com.docker.network.bridge.gateway_mode_ipv4": "isolated"})).unwrap_err(), "gateway mode 'isolated' can only be used for an internal network");
+        assert_eq!(create(serde_json::json!({"com.docker.network.bridge.name": "abcdefghijklmnop"})).unwrap_err(), "numerical result out of range");
+        assert_eq!(create(serde_json::json!({"com.docker.network.bridge.name": "br/x"})).unwrap_err(), "invalid argument");
         assert!(create(serde_json::json!({"com.docker.network.driver.mtu": 1400})).unwrap_err().contains("string"));
+        let applied = serde_json::json!({
+            "com.docker.network.bridge.enable_ip_masquerade": "false",
+            "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1",
+            "com.docker.network.bridge.name": "br-mine",
+            "com.docker.network.bridge.inhibit_ipv4": "true",
+            "com.docker.network.container_iface_prefix": "net",
+            "com.docker.network.bridge.trusted_host_interfaces": "",
+        });
+        assert_eq!(create(applied.clone()).unwrap(), applied);
         drop(create);
+        let e = n.create("same-bridge", Settings { options: serde_json::json!({"com.docker.network.bridge.name": "br-mine"}), ..Default::default() }).unwrap_err();
+        assert!(e.ends_with(&format!("conflicts with network {} (br-mine): networks have same bridge name", n.all()[6].id)), "{e}");
+        let isolated = n.create("isolated", Settings { internal: true, options: serde_json::json!({"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}), ..Default::default() }).unwrap();
+        assert_eq!(isolated.gateway, [0; 4], "an isolated network has no gateway");
+        assert!(isolated.bridge_without_ipv4());
         assert_eq!(n.all()[4].mtu(), Some(1400));
         assert_eq!(n.all()[3].mtu(), None, "MTU 0 is the default");
         assert_eq!((n.all()[3].isolated(), n.all()[5].isolated()), (false, true), "ICC off isolates its containers");
-        assert_eq!(n.all().len(), 6, "only the three built-in networks and the three accepted ones exist");
+        let mine = &n.all()[6];
+        assert_eq!((mine.bridge.as_str(), mine.iface_prefix(), mine.host_binding(), mine.masquerade(), mine.bridge_without_ipv4()), ("br-mine", "net", Some("127.0.0.1"), false, true));
+        assert_eq!((n.all()[3].iface_prefix(), n.all()[3].host_binding(), n.all()[3].masquerade()), ("eth", None, true), "0.0.0.0 binds every address");
+        assert_eq!(n.all().len(), 8, "only the three built-in networks and the five accepted ones exist");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

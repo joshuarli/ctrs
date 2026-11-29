@@ -45,6 +45,11 @@ pub struct Ip6 {
 }
 
 impl Ip6 {
+    /// Whether the network has an IPv6 gateway (not `gateway_mode_ipv6=isolated`).
+    fn has_gateway(&self) -> bool {
+        self.gateway != [0; 16]
+    }
+
     /// From a network's `ip6=` and `gw6=` settings; None on IPv4-only ones.
     pub fn from_opts(opts: ctrs_proto::StrList<'_>) -> Option<Ip6> {
         use ctrs_proto::net_opts as k;
@@ -59,7 +64,7 @@ impl Ip6 {
 
     /// The network's subnet, as the masquerade rule matches it.
     fn subnet(&self) -> [u8; 16] {
-        let bits = u128::from_be_bytes(self.gateway);
+        let bits = u128::from_be_bytes(self.ip);
         let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix as u32) };
         (bits & mask).to_be_bytes()
     }
@@ -77,17 +82,29 @@ pub struct Plug {
     pub mtu: Option<u32>,
     /// No traffic with the network's other containers (ICC off).
     pub isolated: bool,
+    /// What leaves the engine keeps the containers' own addresses.
+    pub no_masquerade: bool,
+    /// The bridge gets no IPv4 address.
+    pub bridge_no_ipv4: bool,
 }
 
 impl Plug {
     pub fn from_opts(opts: ctrs_proto::StrList<'_>) -> Plug {
         use ctrs_proto::net_opts as k;
+        let on = |key| k::values(opts, key).next().is_some();
         Plug {
-            internal: k::values(opts, k::INTERNAL).next().is_some(),
-            no_ipv4: k::values(opts, k::NO_IPV4).next().is_some(),
+            internal: on(k::INTERNAL),
+            no_ipv4: on(k::NO_IPV4),
             mtu: k::values(opts, k::MTU).next().and_then(|m| m.parse().ok()),
-            isolated: k::values(opts, k::ISOLATED).next().is_some(),
+            isolated: on(k::ISOLATED),
+            no_masquerade: on(k::NO_MASQUERADE),
+            bridge_no_ipv4: on(k::BRIDGE_NO_IPV4),
         }
+    }
+
+    /// Whether the bridge has an IPv4 address of its own, the gateway.
+    pub fn bridge_has_ipv4(&self) -> bool {
+        !self.no_ipv4 && !self.bridge_no_ipv4
     }
 }
 
@@ -197,9 +214,11 @@ static NO_FIB4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// keeps `nat` for `refresh_nat`.
 fn install_nat(nat: Nat) -> io::Result<()> {
     use std::sync::atomic::Ordering;
-    let bridges = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let bridges: Vec<String> = made.iter().map(|m| m.name.clone()).collect();
+    let unmasked: Vec<([u8; 4], u8)> = made.iter().filter_map(|m| m.unmasked).collect();
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
-    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, local);
+    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, &unmasked, local);
     let r = if any_addr && NO_FIB4.load(Ordering::Relaxed) {
         install(Some(&local_addrs()))
     } else {
@@ -510,12 +529,17 @@ fn c_char_as_u8(c: libc::c_char) -> u8 {
     c as u8
 }
 
-/// The IPv6 gateway and prefix a bridge has, if its network has IPv6.
-type Bridge6 = Option<([u8; 16], u8)>;
+/// The IPv6 subnet, prefix and gateway a bridge has, if its network has
+/// IPv6 (the gateway unspecified when it has none).
+type Bridge6 = Option<([u8; 16], u8, [u8; 16])>;
 
-/// Bridges that exist so far: name → (index, gateway (none when
-/// IPv6-only), prefix, IPv6).
-type Made6 = HashMap<String, (i32, Option<[u8; 4]>, u8, Bridge6)>;
+/// Bridges that exist so far: name → (index, gateway (none when the
+/// bridge has no IPv4 address), prefix, IPv6, the subnet it does not
+/// masquerade).
+type Made6 = HashMap<String, (i32, Option<[u8; 4]>, u8, Bridge6, Unmasked)>;
+/// A network's IPv4 subnet (address, prefix) whose traffic leaves the
+/// engine unmasqueraded, or none.
+type Unmasked = Option<([u8; 4], u8)>;
 #[derive(Default)]
 pub struct Bridges {
     made: Made6,
@@ -526,10 +550,10 @@ impl Bridges {
     /// and brings it up, with its rules in ctrs's tables. All or nothing: on
     /// an error the bridge is gone again and not recorded, so the next
     /// container tries afresh rather than starting with half the rules.
-    pub fn ensure(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>) -> io::Result<i32> {
-        let want6 = v6.map(|v| (v.gateway, v.prefix));
+    pub fn ensure(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, unmasked: Unmasked) -> io::Result<i32> {
+        let want6 = v6.map(|v| (v.subnet(), v.prefix, v.gateway));
         match self.made.get(name) {
-            Some(&(i, g, p, b6)) if (g, p, b6) == (gateway, prefix, want6) => return Ok(i),
+            Some(&(i, g, p, b6, u)) if (g, p, b6, u) == (gateway, prefix, want6, unmasked) => return Ok(i),
             // The network was removed and its bridge name reused for one
             // with another subnet: start the bridge afresh.
             Some(_) => {
@@ -537,13 +561,13 @@ impl Bridges {
             }
             None => {}
         }
-        let r = self.bring_up(name, gateway, prefix, v6);
+        let r = self.bring_up(name, gateway, prefix, v6, unmasked);
         if r.is_err() {
             if let Ok(mut nl) = Netlink::open(libc::NETLINK_ROUTE) {
                 let _ = netlink::delete_link(&mut nl, name);
             }
-            MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m != name);
-            let had6 = matches!(self.made.remove(name), Some((.., Some(_))));
+            MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.name != name);
+            let had6 = matches!(self.made.remove(name), Some((.., Some(_), _)));
             let _ = refresh_nat();
             if had6 {
                 let _ = self.update_v6(None);
@@ -552,19 +576,18 @@ impl Bridges {
         r
     }
 
-    fn bring_up(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>) -> io::Result<i32> {
+    fn bring_up(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, unmasked: Unmasked) -> io::Result<i32> {
         let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
         netlink::create_bridge(&mut nl, name)?;
         let mut made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
-        if !made.iter().any(|m| m == name) {
-            made.push(name.to_owned());
-        }
+        made.retain(|m| m.name != name);
+        made.push(MadeBridge { name: name.to_owned(), unmasked });
         drop(made);
         let index = netlink::index_of(name)?;
         if let Some(g) = gateway {
             netlink::add_address(&mut nl, index, g, prefix)?;
         }
-        if let Some(v) = v6 {
+        if let Some(v) = v6.filter(Ip6::has_gateway) {
             netlink::add_address6(&mut nl, index, v.gateway, v.prefix)?;
         }
         netlink::set_up(&mut nl, index)?;
@@ -576,7 +599,7 @@ impl Bridges {
         }
         // The forward filter's rule for this bridge.
         refresh_nat()?;
-        self.made.insert(name.to_owned(), (index, gateway, prefix, v6.map(|v| (v.gateway, v.prefix))));
+        self.made.insert(name.to_owned(), (index, gateway, prefix, v6.map(|v| (v.subnet(), v.prefix, v.gateway)), unmasked));
         if let Some(v) = v6 {
             self.update_v6(Some(v))?;
         }
@@ -589,11 +612,11 @@ impl Bridges {
         if let Ok(mut nl) = Netlink::open(libc::NETLINK_ROUTE) {
             let _ = netlink::delete_link(&mut nl, name);
         }
-        MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m != name);
+        MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.name != name);
         if let Err(e) = refresh_nat() {
             eprintln!("ctrs-init: NAT: {e}");
         }
-        if let Some((.., Some(_))) = self.made.remove(name)
+        if let Some((.., Some(_), _)) = self.made.remove(name)
             && let Err(e) = self.update_v6(None)
         {
             eprintln!("ctrs-init: IPv6 NAT: {e}");
@@ -606,9 +629,11 @@ impl Bridges {
     fn update_v6(&mut self, added: Option<Ip6>) -> io::Result<()> {
         let mut subnets: Vec<([u8; 16], u8)> = Vec::new();
         let mut names: Vec<String> = Vec::new();
-        for (name, (.., b6)) in &self.made {
-            if let Some((g, p)) = *b6 {
-                subnets.push((Ip6 { ip: g, prefix: p, gateway: g }.subnet(), p));
+        for (name, (.., b6, unmasked)) in &self.made {
+            if let Some((subnet, p, _)) = *b6 {
+                if unmasked.is_none() {
+                    subnets.push((subnet, p));
+                }
                 names.push(name.clone());
             }
         }
@@ -646,7 +671,7 @@ fn ipv6_forwarding(on: bool) -> io::Result<()> {
         let mut raised = Vec::new();
         for entry in std::fs::read_dir(conf)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "all" | "default" | "lo") || name.starts_with("ctrs") || name.starts_with("kv") {
+            if matches!(name.as_str(), "all" | "default" | "lo") || name.starts_with("kv") || name.starts_with("kx") || netlink::is_ctrs_bridge(&name) {
                 continue;
             }
             let path = format!("{conf}/{name}/accept_ra");
@@ -667,8 +692,15 @@ fn ipv6_forwarding(on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// A bridge this agent brought up, and the subnet it does not masquerade.
+#[derive(Debug, Clone)]
+struct MadeBridge {
+    name: String,
+    unmasked: Unmasked,
+}
+
 /// Every bridge this agent brought up, for `remove_bridges`.
-static MADE_BRIDGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static MADE_BRIDGES: std::sync::Mutex<Vec<MadeBridge>> = std::sync::Mutex::new(Vec::new());
 
 /// Linux host, stopping: removes the bridges this agent brought up (only
 /// those: another engine's may share the network namespace) and ctrs's
@@ -677,10 +709,10 @@ pub fn remove_host_network() {
     if let Err(e) = netlink::host_forwarding(false) {
         eprintln!("ctrs-init: removing host forwarding rules: {e}");
     }
-    let names = std::mem::take(&mut *MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let made = std::mem::take(&mut *MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()));
     if let Ok(mut nl) = Netlink::open(libc::NETLINK_ROUTE) {
-        for name in names {
-            let _ = netlink::delete_link(&mut nl, &name);
+        for m in made {
+            let _ = netlink::delete_link(&mut nl, &m.name);
         }
     }
     if let Err(e) = netlink::remove_nat() {
@@ -720,14 +752,16 @@ pub fn attach_container(
 /// MAC is made from it): neither the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
-    let bridge_index = bridges.ensure(bridge, (!plug.no_ipv4).then_some(gateway), prefix, v6)?;
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| ((u32::from_be_bytes(ip) & mask).to_be_bytes(), prefix));
+    let bridge_index = bridges.ensure(bridge, (plug.bridge_has_ipv4() && gateway != [0; 4]).then_some(gateway), prefix, v6, unmasked)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
     plug_in(bridge_index, &netns, host_ifname, n, ip, prefix, gateway, mac, v6, plug, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plug_in(bridge_index: i32, netns: &std::fs::File, host_ifname: &str, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
-    let Plug { internal, no_ipv4, mtu, isolated } = plug;
+    let Plug { internal, no_ipv4, mtu, isolated, .. } = plug;
     let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     // A stopped container's veth may still hold this address and MAC.
@@ -757,10 +791,10 @@ fn plug_in(bridge_index: i32, netns: &std::fs::File, host_ifname: &str, n: u32, 
         netlink::add_address6(&mut inner, index, v.ip, v.prefix)?;
     }
     netlink::set_up(&mut inner, index)?;
-    if n == 0 && !internal && !no_ipv4 {
+    if n == 0 && !internal && !no_ipv4 && gateway != [0; 4] {
         netlink::add_default_route(&mut inner, index, gateway)?;
     }
-    if let Some(v) = v6.filter(|_| !internal) {
+    if let Some(v) = v6.filter(|v| !internal && v.has_gateway()) {
         netlink::add_default_route6(&mut inner, index, v.gateway)?;
     }
     Ok(())

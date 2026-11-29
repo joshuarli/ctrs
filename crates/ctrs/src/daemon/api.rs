@@ -2658,7 +2658,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "Gateway": gateway,
                 "IPAddress": ip.map(super::network::ip_str).unwrap_or_default(),
                 "IPPrefixLen": if ip.is_some() { net.map_or(16, |n| n.prefix) } else { 0 },
-                "IPv6Gateway": v6.map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default(),
+                "IPv6Gateway": v6.filter(|v| v.gateway != [0; 16]).map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default(),
                 "GlobalIPv6Address": ip6.map(super::network::ip6_str).unwrap_or_default(),
                 "GlobalIPv6PrefixLen": v6.map_or(0, |v| v.prefix),
                 "DNSNames": null,
@@ -2948,7 +2948,7 @@ fn network_settings(c: &Container, nets: &[super::network::Network]) -> Value {
     let ip = c.ip.filter(|_| v4_on(&c.spec.network_mode)).map(super::network::ip_str).unwrap_or_default();
     let v6 = |name: &str, ip6: Option<[u8; 16]>| {
         let n = nets.iter().find(|n| n.name == name).and_then(|n| n.v6.as_ref()).filter(|_| ip6.is_some());
-        (ip6.map(super::network::ip6_str).unwrap_or_default(), n.map_or(0, |v| v.prefix), n.map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default())
+        (ip6.map(super::network::ip6_str).unwrap_or_default(), n.map_or(0, |v| v.prefix), n.filter(|v| v.gateway != [0; 16]).map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default())
     };
     let mut networks = serde_json::Map::new();
     let (ip6, prefix6, gateway6) = v6(&c.spec.network_mode, c.ip6);
@@ -3004,7 +3004,10 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
     let ipam = if n.bridge.is_empty() {
         json!([])
     } else {
-        let mut c = json!({"Subnet": n.subnet_str(), "Gateway": super::network::ip_str(n.gateway)});
+        let mut c = json!({"Subnet": n.subnet_str()});
+        if n.gateway != [0; 4] {
+            c["Gateway"] = super::network::ip_str(n.gateway).into();
+        }
         if let Some(r) = n.ip_range_str() {
             c["IPRange"] = r.into();
         }
@@ -3014,7 +3017,10 @@ fn network_json(engine: &Engine, n: &super::network::Network, with_members: bool
         // An IPv6-only network's IPv4 subnet is Ctrs's own, not shown.
         let mut configs = if n.no_ipv4 { Vec::new() } else { vec![c] };
         if let Some(v) = &n.v6 {
-            let mut c = json!({"Subnet": v.subnet_str(), "Gateway": super::network::ip6_str(v.gateway)});
+            let mut c = json!({"Subnet": v.subnet_str()});
+            if v.gateway != [0; 16] {
+                c["Gateway"] = super::network::ip6_str(v.gateway).into();
+            }
             if let Some(r) = v.ip_range_str() {
                 c["IPRange"] = r.into();
             }

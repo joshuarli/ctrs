@@ -620,20 +620,19 @@ struct Iface {
 
 const ENDPOINT_IFNAME: &str = "com.docker.network.endpoint.ifname";
 const ENDPOINT_SYSCTLS: &str = "com.docker.network.endpoint.sysctls";
-const IFACE_PREFIX: &str = "eth";
 
 impl Iface {
     /// libnetwork's choice: the name the endpoint's options ask for, else
-    /// the prefix and the lowest number none of `taken` has
+    /// the network's prefix and the lowest number none of `taken` has
     /// (`osl.generateIfaceName`).
-    fn named(network: &str, slot: u32, taken: &[Iface], driver_opts: Option<&BTreeMap<String, String>>) -> Iface {
+    fn named(network: &str, prefix: &str, slot: u32, taken: &[Iface], driver_opts: Option<&BTreeMap<String, String>>) -> Iface {
         let name = match driver_opts.and_then(|o| o.get(ENDPOINT_IFNAME)).filter(|n| !n.is_empty()) {
             Some(n) => n.clone(),
             None => {
-                let mut used: Vec<i64> = taken.iter().filter_map(|i| i.name.strip_prefix(IFACE_PREFIX)).filter(|s| *s != "-0").filter_map(go_atoi).filter(|v| *v >= 0).collect();
+                let mut used: Vec<i64> = taken.iter().filter_map(|i| i.name.strip_prefix(prefix)).filter(|s| *s != "-0").filter_map(go_atoi).filter(|v| *v >= 0).collect();
                 used.sort_unstable();
                 let free = used.iter().enumerate().find(|(i, v)| *i as i64 != **v).map_or(used.len(), |(i, _)| i);
-                format!("{IFACE_PREFIX}{free}")
+                format!("{prefix}{free}")
             }
         };
         Iface { network: network.to_owned(), slot, name }
@@ -659,6 +658,21 @@ impl Iface {
         let veth = ctrs_proto::extra_veth(id, self.slot);
         Error::Io(io::Error::other(format!("failed to set up container networking: failed to add interface {veth} to sandbox: error renaming interface \"{veth}\" to \"{}\": file exists", self.name)))
     }
+}
+
+/// The guest's settings for a container's port on network `n`'s bridge.
+fn bridge_opts(n: &super::network::Network) -> Vec<String> {
+    use ctrs_proto::net_opts as k;
+    let mut opts = Vec::new();
+    for (on, key) in [(n.internal, k::INTERNAL), (n.no_ipv4, k::NO_IPV4), (n.isolated(), k::ISOLATED), (!n.masquerade(), k::NO_MASQUERADE), (n.bridge_without_ipv4(), k::BRIDGE_NO_IPV4)] {
+        if on {
+            opts.push(format!("{key}=1"));
+        }
+    }
+    if let Some(mtu) = n.mtu() {
+        opts.push(format!("{}={mtu}", k::MTU));
+    }
+    opts
 }
 
 /// Go's `strconv.Atoi`: an optional sign, then decimal digits.
@@ -2419,7 +2433,7 @@ impl Engine {
                         return Err(e);
                     }
                 };
-                let main = Iface::named(&n.name, 0, &[], spec.endpoint_driver_opts.as_ref());
+                let main = Iface::named(&n.name, n.iface_prefix(), 0, &[], spec.endpoint_driver_opts.as_ref());
                 let ip6 = if spec.ipv6_disabled(&main.name) { Ok(None) } else { self.allocate_ip6(n, &spec.ipv6_address) };
                 match ip6 {
                     Ok(ip6) => {
@@ -2430,18 +2444,7 @@ impl Engine {
                             net6_opts.push(format!("{}={}/{}", ctrs_proto::net_opts::IP6, super::network::ip6_str(a), v.prefix));
                             net6_opts.push(format!("{}={}", ctrs_proto::net_opts::GW6, super::network::ip6_str(v.gateway)));
                         }
-                        if n.internal {
-                            net6_opts.push(format!("{}=1", ctrs_proto::net_opts::INTERNAL));
-                        }
-                        if n.no_ipv4 {
-                            net6_opts.push(format!("{}=1", ctrs_proto::net_opts::NO_IPV4));
-                        }
-                        if let Some(mtu) = n.mtu() {
-                            net6_opts.push(format!("{}={mtu}", ctrs_proto::net_opts::MTU));
-                        }
-                        if n.isolated() {
-                            net6_opts.push(format!("{}=1", ctrs_proto::net_opts::ISOLATED));
-                        }
+                        net6_opts.extend(bridge_opts(n));
                         net6_opts.extend(main.opts(spec.endpoint_driver_opts.as_ref()));
                         ifaces.push(main);
                     }
@@ -2527,7 +2530,8 @@ impl Engine {
         let mut extras: Vec<(&ExtraNetwork, Iface)> = Vec::new();
         if bridged {
             for (i, extra) in spec.extra_networks.iter().enumerate() {
-                let next = Iface::named(&extra.name, i as u32 + 1, &ifaces, extra.driver_opts.as_ref());
+                let prefix = self.lock_networks().find(&extra.name).map_or_else(|| "eth".to_owned(), |n| n.iface_prefix().to_owned());
+                let next = Iface::named(&extra.name, &prefix, i as u32 + 1, &ifaces, extra.driver_opts.as_ref());
                 if ifaces.iter().any(|f| f.name == next.name) {
                     let e = next.clash(&id);
                     if let Some(c) = self.lock().containers.get_mut(&id)
@@ -2599,7 +2603,7 @@ impl Engine {
         }
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
-            match super::ports::start(vm.clone(), &id, &spec.ports, target) {
+            match super::ports::start(vm.clone(), &id, &self.published_on(&spec.network_mode, &spec.ports), target) {
                 Ok(fw) => {
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.forwards = Some(fw);
@@ -3097,6 +3101,16 @@ impl Engine {
     }
 
     /// SIGTERM, then SIGKILL after `timeout` if it is still running.
+    /// `ports` as a container on `network` publishes them: a binding
+    /// without an address takes the network's `host_binding_ipv4`.
+    fn published_on(&self, network: &str, ports: &[super::ports::Binding]) -> Vec<super::ports::Binding> {
+        let host = self.lock_networks().find(network).and_then(|n| n.host_binding().map(str::to_owned));
+        ports.iter().map(|b| match &host {
+            Some(ip) if b.host_ip.is_empty() => super::ports::Binding { host_ip: ip.clone(), ..b.clone() },
+            _ => b.clone(),
+        }).collect()
+    }
+
     /// Plugs a running container into one more network as `iface`.
     fn attach_extra(&self, vm: &VmLink, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<(), Error> {
         let n = iface.slot;
@@ -3127,18 +3141,7 @@ impl Engine {
             opts.push(format!("{}={}/{}", ctrs_proto::net_opts::IP6, super::network::ip6_str(a), v.prefix));
             opts.push(format!("{}={}", ctrs_proto::net_opts::GW6, super::network::ip6_str(v.gateway)));
         }
-        if net.internal {
-            opts.push(format!("{}=1", ctrs_proto::net_opts::INTERNAL));
-        }
-        if net.no_ipv4 {
-            opts.push(format!("{}=1", ctrs_proto::net_opts::NO_IPV4));
-        }
-        if let Some(mtu) = net.mtu() {
-            opts.push(format!("{}={mtu}", ctrs_proto::net_opts::MTU));
-        }
-        if net.isolated() {
-            opts.push(format!("{}=1", ctrs_proto::net_opts::ISOLATED));
-        }
+        opts.extend(bridge_opts(&net));
         opts.extend(iface.opts(extra.driver_opts.as_ref()));
         if let Err(e) = vm.net_attach(id, n, &net.bridge, ip, net.prefix, net.gateway, &names, &opts) {
             let mut nets = self.lock_networks();
@@ -3183,7 +3186,7 @@ impl Engine {
             }
             c.spec.extra_networks.push(ExtraNetwork { name: net.name.clone(), ..endpoint });
             let slot = (1..).find(|s| !c.ifaces.iter().any(|f| f.slot == *s)).expect("a free slot");
-            let iface = Iface::named(&net.name, slot, &c.ifaces, c.spec.extra_networks.last().and_then(|x| x.driver_opts.as_ref()));
+            let iface = Iface::named(&net.name, net.iface_prefix(), slot, &c.ifaces, c.spec.extra_networks.last().and_then(|x| x.driver_opts.as_ref()));
             (iface, c.status == Status::Running)
         };
         self.save();
@@ -3354,7 +3357,8 @@ impl Engine {
         if running && !ports.is_empty() {
             let vm = self.vm()?;
             let target = target.unwrap_or([127, 0, 0, 1]);
-            match super::ports::start(vm.clone(), &id, &ports, target) {
+            let network = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
+            match super::ports::start(vm.clone(), &id, &self.published_on(&network, &ports), target) {
                 Ok(fw) => {
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.forwards = Some(fw);
@@ -3362,7 +3366,7 @@ impl Engine {
                 }
                 Err(e) => {
                     crate::diag::warn!("new ports not published; the old ones are kept", id = &id[..12], error = e);
-                    let back = super::ports::start(vm, &id, &old_ports, target).ok();
+                    let back = super::ports::start(vm, &id, &self.published_on(&network, &old_ports), target).ok();
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.spec.ports = old_ports;
                         c.spec.declared.port_bindings = old_declared;
@@ -4359,16 +4363,17 @@ mod net_opts_tests {
     #[test]
     fn an_interface_takes_its_endpoints_name_or_the_lowest_free_number() {
         let opts = |name: &str| Some(super::BTreeMap::from([(super::ENDPOINT_IFNAME.to_owned(), name.to_owned())]));
-        let mut taken = vec![super::Iface::named("a", 0, &[], opts("web0").as_ref())];
+        let mut taken = vec![super::Iface::named("a", "eth", 0, &[], opts("web0").as_ref())];
         assert_eq!(taken[0].name, "web0");
-        taken.push(super::Iface::named("b", 1, &taken, None));
+        taken.push(super::Iface::named("b", "eth", 1, &taken, None));
         assert_eq!(taken[1].name, "eth0", "no eth yet");
-        taken.push(super::Iface::named("c", 2, &taken, opts("eth2").as_ref()));
-        assert_eq!(super::Iface::named("d", 3, &taken, None).name, "eth1", "the gap below eth2");
+        taken.push(super::Iface::named("c", "eth", 2, &taken, opts("eth2").as_ref()));
+        assert_eq!(super::Iface::named("d", "eth", 3, &taken, None).name, "eth1", "the gap below eth2");
+        assert_eq!(super::Iface::named("d", "net", 3, &taken, None).name, "net0", "each prefix counts its own");
         let odd = ["eth-0", "eth-1", "eth+1", "ethx"].map(|n| super::Iface { network: n.into(), slot: 9, name: n.into() });
-        assert_eq!(super::Iface::named("e", 1, &odd, None).name, "eth0", "eth+1 is 1, the rest are other prefixes");
-        assert_eq!(super::Iface::named("f", 1, &[], None).opts(None), ["ifname=eth0"], "slot 1 is not eth1 here");
-        assert!(super::Iface::named("g", 0, &[], None).opts(None).is_empty());
+        assert_eq!(super::Iface::named("e", "eth", 1, &odd, None).name, "eth0", "eth+1 is 1, the rest are other prefixes");
+        assert_eq!(super::Iface::named("f", "eth", 1, &[], None).opts(None), ["ifname=eth0"], "slot 1 is not eth1 here");
+        assert!(super::Iface::named("g", "eth", 0, &[], None).opts(None).is_empty());
     }
 
     #[test]
