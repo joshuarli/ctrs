@@ -171,7 +171,7 @@ fn calendar_time(s: &str, zoned: bool) -> Option<(Timestamp, Option<i64>)> {
 
 /// The daemon's offset from UTC, in seconds, at `t`.
 fn local_offset(t: SystemTime) -> i64 {
-    let secs = unix(t) as libc::time_t;
+    let secs = unix(t) as _;
     // SAFETY: localtime_r writes only the `tm` it is given.
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();

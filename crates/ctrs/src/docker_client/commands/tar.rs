@@ -846,7 +846,7 @@ fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
 
 fn set_times(path: &Path, atime: (i64, u32), mtime: (i64, u32), follow: bool) -> io::Result<()> {
     let p = c_path(path)?;
-    let spec = |(s, n): (i64, u32)| libc::timespec { tv_sec: s as libc::time_t, tv_nsec: n as _ };
+    let spec = |(s, n): (i64, u32)| libc::timespec { tv_sec: s as _, tv_nsec: n as _ };
     let times = [spec(atime), spec(mtime)];
     let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
     // SAFETY: p is NUL-terminated and times holds the two timespecs utimensat reads.

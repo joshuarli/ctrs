@@ -444,7 +444,7 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// The local zone's offset from UTC at `now_unix`, in seconds east.
 pub fn local_offset(now_unix: i64) -> i64 {
-    let t: libc::time_t = now_unix as libc::time_t;
+    let t = now_unix as _;
     // SAFETY: tm is a plain C struct; all zeroes is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r reads one time_t and writes one tm, both live here.

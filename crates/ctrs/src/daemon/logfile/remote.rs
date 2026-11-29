@@ -711,7 +711,7 @@ struct Local {
 
 impl Local {
     fn at(ns: u64) -> Local {
-        let secs = (ns / 1_000_000_000) as libc::time_t;
+        let secs = (ns / 1_000_000_000) as _;
         // SAFETY: tm is plain numbers and a pointer the kernel leaves null; all zero is valid.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         // SAFETY: localtime_r fills the tm it is given from a valid time_t.

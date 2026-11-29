@@ -209,7 +209,7 @@ pub struct LocalTime {
 
 /// `secs` in the local zone; `None` when the C library cannot convert it.
 pub fn localtime(secs: i64) -> Option<LocalTime> {
-    let t = libc::time_t::try_from(secs).ok()?;
+    let t = secs as _;
     // SAFETY: `tm` is plain integers and a pointer, for which all-zero bits
     // are valid; localtime_r fills it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
