@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 78
+Next: 82
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -82,24 +82,6 @@ Next: 78
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-34 · P3 · Remote log drivers drop lines where Docker blocks
-
-- **Area:** daemon · logging
-- **Where:** crates/ctrs/src/daemon/logfile/remote.rs; docs/decisions.md 2026-11-28 logging
-- **Problem:** In Docker's default blocking log mode a slow syslog, gelf or fluentd destination blocks the container's writes; ctrs drops lines instead, so logs are lost where Docker would apply back-pressure. Only mode=non-blocking drops in Docker.
-- **Recommendation:** Block the container stream in mode=blocking as Docker does, keep dropping only in mode=non-blocking with max-buffer-size, and add a slow-receiver test.
-- **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-35 · P3 · Guest kernel lacks io.weight and io.max
-
-- **Area:** guest kernel
-- **Where:** guest/kernel/ctrs.config (BLK_CGROUP_IOCOST, BLK_DEV_THROTTLING); tests/compat-semantics.sh blkio-*
-- **Problem:** BlkioWeight and device bps/iops limits fail at start because the guest cgroup has no io.weight or io.max; a stock distribution kernel has both, so Docker there applies them.
-- **Recommendation:** Enable CONFIG_BLK_CGROUP_IOCOST and CONFIG_BLK_DEV_THROTTLING, then flip the blkio cases in compat-semantics.sh to expect the limits in effect.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-52 · P3 · images reference filter treats a registry port as a tag
 
 - **Area:** ctrs · images
@@ -117,15 +99,6 @@ Next: 78
 - **Recommendation:** Match the reference: refuse without force, untag all with force.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-54 · P3 · Images dropped by a rebuild leave their blobs in the store
-
-- **Area:** ctrs-image · store
-- **Where:** crates/ctrs-image/src/store.rs blob cleanup
-- **Problem:** An image a default-driver rebuild drops keeps its blobs forever; Docker 29 garbage-collects them. Freeing them naively races pulls that found a blob already present.
-- **Recommendation:** Design leases for in-flight pulls and builds, then collect unreferenced blobs.
-- **Fix with:** architect
-- **Effort:** M
 
 ### CTRS-57 · P3 · import refuses bzip2, xz and zstd archives
 
@@ -216,6 +189,15 @@ Next: 78
 - **Recommendation:** Model Docker output types for printing and json; add the terminal view; implement --platform with API 1.49.
 - **Fix with:** reference-parity
 - **Effort:** M
+
+### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
+
+- **Area:** tests · reference
+- **Where:** docs/roadmap.md replacement compatibility reference; josh@threadripper
+- **Problem:** The devbox reference shares the ctrs guest kernel, so kernel effects (blkio, iocost vs BFQ) are unqualified on ordinary Docker hosts. threadripper answers SSH but its dockerd is stopped and starting it needs root.
+- **Recommendation:** Owner: start dockerd on threadripper (or grant a rootless Docker there), then rerun the resources and update sections against it.
+- **Fix with:** reference-parity
+- **Effort:** S
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
@@ -368,5 +350,32 @@ Next: 78
 - **Problem:** Go wording for config parse errors, logging output, ps --format size request from evaluated template, and the source revision in --version are not matched.
 - **Recommendation:** Close each against the pinned CLI.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-78 · P4 · fluentd option set differs: async-connect accepted, read-timeout refused
+
+- **Area:** ctrs · logging
+- **Where:** crates/ctrs/src/daemon/logfile/remote.rs fluentd options
+- **Problem:** Docker 29 rejects fluentd-async-connect and accepts fluentd-read-timeout; ctrs does the reverse.
+- **Recommendation:** Match Docker 29 option validation.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-79 · P4 · fluentd reconnect backoff doubles instead of fluent-logger schedule
+
+- **Area:** ctrs · logging
+- **Where:** crates/ctrs/src/daemon/logfile/remote.rs
+- **Problem:** fluent-logger waits retry_wait*floor(1.5^(i-1)), capped at 60 s; ctrs doubles each wait.
+- **Recommendation:** Use fluent-logger schedule.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-80 · P4 · Build mirror pull-through reads hold no blob lease
+
+- **Area:** ctrs · build mirror
+- **Where:** crates/ctrs/src/daemon/mirror.rs read path
+- **Problem:** A FROM of a local image that another build replaces at that moment can lose its blobs mid-build, since the mirror read path takes no lease (D10).
+- **Recommendation:** Hold a lease for the image root while serving its manifests and blobs.
+- **Fix with:** root-cause
 - **Effort:** S
 

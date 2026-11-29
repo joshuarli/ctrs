@@ -20,7 +20,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 
 | Identity | Value |
 | --- | --- |
-| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `01e742e` for `tests/compat-semantics.sh` (325/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
+| ctrs | Latest recorded Compose, Dev Containers, e2e and buildx runs: `785ca09` (buildx default 168/168, container 128/128); `b55b14e` with the 2026-11-28 iocost `Image` for `tests/compat-semantics.sh` (340/1 on ctrs, the one failure `import-bzip2`; the reference passed the 124 D9 checks and 202/202 at the D1 head). The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
 | ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
@@ -36,7 +36,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | `tests/ecosystem/testcontainers.py` (D4 lane) | 11 / 0 with defaults | 11 / 0 |
 | `tests/ecosystem/devcontainer.py` (at `785ca09`) | 12 / 0 | 12 / 0 |
 | `conformance/http/connection-close.py` | pass (D4 lane) | pass |
-| `tests/e2e.sh` (ctrs only, at `785ca09` with the 2026-11-28 `Image`) | 556 / 0 | — |
+| `tests/e2e.sh` (ctrs only, at `b55b14e` with the 2026-11-28 iocost `Image`) | 560 / 0 | — |
 
 The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
@@ -80,7 +80,7 @@ not establish native-client support.
 | Memory, NanoCpus, CpuQuota/CpuPeriod, CpuShares, PidsLimit | verified | e2e `limit-*`, `oom-kill` | |
 | CpusetCpus, CpusetMems | verified | compat-semantics `cpuset-*`, `update-cpuset` | |
 | MemoryReservation, MemorySwap; MemorySwappiness | verified; warned | compat-semantics `memory-*`, `*-discarded` | swappiness gets Docker's discard warning on cgroup v2 |
-| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-*`, `cpu-rt-*` | blkio limits fail at start on this guest kernel as on the reference (CTRS-35) |
+| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; not yet qualified on a native Linux Docker host (CTRS-81) |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
 | Ulimits | verified | compat-semantics `ulimit-*` | a refused ulimit fails the start with 125; defaults are the engine host's limits on both (`nofile` 1048576) |
 | Sysctls | verified | e2e `unpriv-sysctl-wins` | |
@@ -97,8 +97,8 @@ not establish native-client support.
 | NetworkingConfig: several networks, aliases, IPv4/IPv6 address, MAC | verified | e2e `static-*`, `ipv6-static*`, `dns-alias`; compose `scale-dns-every-replica` | |
 | PortBindings, PublishAllPorts, ExposedPorts | verified | e2e `port-*`, `udp-*` | |
 | Dns, DnsSearch, DnsOptions, ExtraHosts, Links | verified | e2e `dns-*`, `add-host`, `host-gateway`, `link-*` | |
-| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*` | |
-| LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown` | a slow destination drops lines where Docker blocks (CTRS-34); TLS transports refused |
+| LogConfig `json-file`, `local`, `none`, max-size/max-file, mode, details | verified | compat-semantics `log-*`, `log-non-blocking-*` | lines up to 16 KiB stay whole |
+| LogConfig syslog, gelf, fluentd; other drivers | verified; refused | compat-semantics `syslog-*`, `gelf-*`, `fluentd-*`, `log-driver-unknown`, `log-blocking-*`, `log-non-blocking-*` | in blocking mode a slow destination holds back only its own container, as on Docker; after a kill ctrs delivers every held line where Docker drops them; TLS transports refused |
 | `platform` query | verified | e2e `rosetta-*`, `rosetta-run-default`, `native-again`; compat-buildx `load-multiplatform-oci` `run --platform` | a stored index's other platform runs, amd64 under Rosetta; without `--platform` a name runs the host platform of its root, whichever was pulled last; with only amd64 present ctrs prints no platform-mismatch warning (CTRS-47) |
 | `/.dockerenv` in the container | verified | compat-semantics `dockerenv*` | |
 
@@ -140,7 +140,7 @@ not establish native-client support.
 | search | verified | e2e `search*` | |
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*` | a `reference` with a registry port matches nothing (CTRS-52) |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
-| dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are not collected (CTRS-54) |
+| dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are collected (e2e `rebuild-store-bounded`) |
 | prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images` | |
 | distribution inspect | refused | not routed | |
 
