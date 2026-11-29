@@ -1265,16 +1265,13 @@ impl Engine {
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
         match ev {
-            Event::Output { id, stream, data } => {
+            Event::Output { id, stream, data, carrier } => {
                 let mut st = self.lock();
                 if let Some(c) = st.containers.get_mut(id) {
                     c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
-                    // Written outside the engine's lock; holding the log's
-                    // keeps the order `docker logs -f` sees.
                     let log = c.log.clone();
-                    let mut log = lock_log(&log);
                     drop(st);
-                    log.append(stream, ns(SystemTime::now()), data);
+                    super::logfile::take(&log, stream, ns(SystemTime::now()), data, carrier);
                 } else if let Some(e) = st.execs.get_mut(id) {
                     e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                 }

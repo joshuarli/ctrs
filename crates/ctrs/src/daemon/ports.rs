@@ -1622,7 +1622,7 @@ pub fn serve_exec(stream: ctrs_vmm::VsockStream, me: std::sync::Weak<super::engi
 }
 
 fn exec_link(stream: ctrs_vmm::VsockStream, me: std::sync::Weak<super::engine::Engine>) -> io::Result<()> {
-    use super::vmlink::Event;
+    use super::vmlink::{Carrier, Event};
     let mut conn = std::fs::File::from(stream.fd.try_clone()?);
     let mut len = [0u8; 4];
     conn.read_exact(&mut len)?;
@@ -1648,7 +1648,7 @@ fn exec_link(stream: ctrs_vmm::VsockStream, me: std::sync::Weak<super::engine::E
         conn.read_exact(&mut frame[4..])?;
         let Some(engine) = me.upgrade() else { return Ok(()) };
         match ctrs_proto::decode(&frame) {
-            Ok(ctrs_proto::Msg::Output { id, stream, data }) => engine.on_event(Event::Output { id, stream, data }),
+            Ok(ctrs_proto::Msg::Output { id, stream, data }) => engine.on_event(Event::Output { id, stream, data, carrier: Carrier::Own }),
             Ok(ctrs_proto::Msg::Exited(e)) => {
                 if let Ok(vm) = engine.vm() {
                     vm.close_window(e.id);

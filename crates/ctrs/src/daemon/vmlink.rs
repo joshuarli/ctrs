@@ -39,13 +39,24 @@ pub enum Reply {
 /// Something a container did, routed to the engine.
 #[derive(Debug)]
 pub enum Event<'a> {
-    Output { id: &'a str, stream: Stream, data: &'a [u8] },
+    Output { id: &'a str, stream: Stream, data: &'a [u8], carrier: Carrier },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now.
     Pressure,
     /// The connection is gone: the VM stopped.
     Lost,
+}
+
+/// The connection a process's output came on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carrier {
+    /// The control connection every container and request shares: whoever
+    /// handles its output must never wait.
+    Shared,
+    /// The process's own output connection (`ctrs_proto::EXEC_PORT`):
+    /// waiting there holds back that process's output and nothing else.
+    Own,
 }
 
 pub struct VmLink {
@@ -167,7 +178,7 @@ impl VmLink {
                 let msg = ctrs_proto::decode(&frame);
                 let reply = match msg {
                     Ok(Msg::Output { id, stream, data }) => {
-                        on_event(Event::Output { id, stream, data });
+                        on_event(Event::Output { id, stream, data, carrier: Carrier::Shared });
                         continue;
                     }
                     // Not a reply: the guest measures on a thread and sends

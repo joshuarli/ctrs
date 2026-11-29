@@ -3,35 +3,42 @@
 //! dockerd sends it from its host, while the local copy stays readable
 //! (Docker's dual logging). A sink connects when the container starts, so
 //! an unreachable TCP destination fails the start as it does on Docker,
-//! and writes from its own thread: a slow destination never holds up the
-//! output of other containers.
+//! and writes from its own thread. In Docker's default `mode=blocking` a
+//! destination that falls behind holds back that container's output and
+//! nothing else; `mode=non-blocking` and `fluentd-async` drop instead, past
+//! the buffer Docker gives them.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use ctrs_proto::Stream;
 
+use super::super::vmlink::Carrier;
 use super::{LogConfig, LogContext, Record};
 
-/// Records a sink holds for a destination that is slower than the
-/// container: beyond this many lines, or the driver's buffer limit in
-/// bytes, new ones are dropped.
+/// Records a blocking sink holds for a destination that is slower than the
+/// container: past this many, or [`BUFFER`] bytes, the container waits.
 const QUEUE: usize = 4096;
-/// The buffer limit when the options set none: fluentd's default.
 const BUFFER: usize = 1 << 20;
-/// The longest one write may take before the record is given up.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a closing sink keeps sending what is still queued.
-const DRAIN: Duration = Duration::from_secs(2);
+/// `max-buffer-size` when `mode=non-blocking` names none: Docker's ring buffer.
+const RING: usize = 1_000_000;
+/// `fluentd-buffer-limit` when none is given: Docker's fluentd default, a
+/// number of records, as fluent-logger counts its async buffer.
+const FLUENTD_BUFFER: usize = 1 << 20;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a closed sink keeps sending what is queued, and keeps output
+/// still arriving waiting for room: Docker's `loggerCloseTimeout`.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a write that is waiting for a slow reader checks whether to give up.
+const STEP: Duration = Duration::from_millis(200);
 /// go-gelf's UDP chunk size, its 12-byte header included.
 const GELF_CHUNK: usize = 1420;
 const GELF_MAX_CHUNKS: usize = 128;
@@ -133,66 +140,91 @@ enum Conn {
 }
 
 impl Conn {
-    /// Dials as Go's `net.Dial` does, with its error text; writes on a
-    /// stream give up after `write_timeout`.
-    fn dial(address: &Address, write_timeout: Duration) -> Result<Conn, String> {
+    /// Dials as Go's `net.Dial` does, with its error text. Writes on the
+    /// connection time out every [`STEP`], so a waiting write can give up.
+    fn dial(address: &Address) -> Result<Conn, String> {
         let dial_err = |proto: &str, addr: &str, e: io::Error| format!("dial {proto} {addr}: connect: {}", go_error(&e));
-        match address {
+        let conn = match address {
             Address::Udp(a) => {
                 let target = a.to_socket_addrs().map_err(|e| format!("dial udp {a}: {}", go_error(&e)))?.next().ok_or_else(|| format!("dial udp {a}: no address"))?;
                 let local = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
                 let s = UdpSocket::bind(local).map_err(|e| dial_err("udp", a, e))?;
                 s.connect(target).map_err(|e| dial_err("udp", a, e))?;
-                Ok(Conn::Udp(s))
+                Conn::Udp(s)
             }
             Address::Tcp(a) => {
-                let mut last = format!("dial tcp {a}: no address");
+                let mut last = Err(format!("dial tcp {a}: no address"));
                 for target in a.to_socket_addrs().map_err(|e| format!("dial tcp {a}: {}", go_error(&e)))? {
-                    match TcpStream::connect_timeout(&target, WRITE_TIMEOUT) {
+                    match TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
                         Ok(s) => {
-                            s.set_write_timeout(Some(write_timeout)).map_err(|e| dial_err("tcp", a, e))?;
-                            return Ok(Conn::Tcp(s));
+                            last = Ok(Conn::Tcp(s));
+                            break;
                         }
-                        Err(e) => last = dial_err("tcp", &target.to_string(), e),
+                        Err(e) => last = Err(dial_err("tcp", &target.to_string(), e)),
                     }
                 }
-                Err(last)
+                last?
             }
-            Address::Unix(p) => {
-                let s = UnixStream::connect(p).map_err(|e| dial_err("unix", &p.display().to_string(), e))?;
-                s.set_write_timeout(Some(write_timeout)).map_err(|e| dial_err("unix", &p.display().to_string(), e))?;
-                Ok(Conn::Unix(s))
-            }
+            Address::Unix(p) => Conn::Unix(UnixStream::connect(p).map_err(|e| dial_err("unix", &p.display().to_string(), e))?),
             Address::Unixgram(p) => {
                 let s = UnixDatagram::unbound().map_err(|e| dial_err("unixgram", &p.display().to_string(), e))?;
                 s.connect(p).map_err(|e| dial_err("unixgram", &p.display().to_string(), e))?;
-                Ok(Conn::Unixgram(s))
+                Conn::Unixgram(s)
             }
             Address::LocalSyslog => {
                 // srslog's search: a datagram socket first, then a stream one.
+                let mut found = None;
                 for p in ["/dev/log", "/var/run/syslog", "/var/run/log"] {
                     let p = Path::new(p);
                     if let Ok(s) = UnixDatagram::unbound().and_then(|s| s.connect(p).map(|()| s)) {
-                        return Ok(Conn::Unixgram(s));
+                        found = Some(Conn::Unixgram(s));
+                        break;
                     }
                     if let Ok(s) = UnixStream::connect(p) {
-                        return Ok(Conn::Unix(s));
+                        found = Some(Conn::Unix(s));
+                        break;
                     }
                 }
-                Err("Unix syslog delivery error".into())
+                found.ok_or("Unix syslog delivery error")?
+            }
+        };
+        let stepped = match &conn {
+            Conn::Udp(s) => s.set_write_timeout(Some(STEP)),
+            Conn::Tcp(s) => s.set_write_timeout(Some(STEP)),
+            Conn::Unix(s) => s.set_write_timeout(Some(STEP)),
+            Conn::Unixgram(s) => s.set_write_timeout(Some(STEP)),
+        };
+        stepped.map_err(|e| format!("set write timeout: {}", go_error(&e)))?;
+        Ok(conn)
+    }
+
+    /// Sends one message whole, waiting for a slow reader as Docker's
+    /// drivers wait: until `limit` (`fluentd-write-timeout`) passes, or
+    /// `gave_up` says the sink no longer waits.
+    fn send(&mut self, msg: &[u8], limit: Option<Duration>, gave_up: &dyn Fn() -> bool) -> io::Result<()> {
+        let start = Instant::now();
+        let mut rest = msg;
+        while !rest.is_empty() {
+            let wrote = match self {
+                Conn::Udp(s) => s.send(rest).map(|_| rest.len()),
+                Conn::Unixgram(s) => s.send(rest).map(|_| rest.len()),
+                Conn::Tcp(s) => s.write(rest),
+                Conn::Unix(s) => s.write(rest),
+            };
+            match wrote {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => rest = &rest[n..],
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if gave_up() || limit.is_some_and(|l| start.elapsed() >= l) {
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
         }
+        Ok(())
     }
-
-    fn send(&mut self, msg: &[u8]) -> io::Result<()> {
-        match self {
-            Conn::Udp(s) => s.send(msg).map(drop),
-            Conn::Tcp(s) => s.write_all(msg),
-            Conn::Unix(s) => s.write_all(msg),
-            Conn::Unixgram(s) => s.send(msg).map(drop),
-        }
-    }
-
 }
 
 /// `syslog-format`.
@@ -231,17 +263,99 @@ struct Retry {
     backoff: bool,
 }
 
-/// A container's open log destination. Dropping it stops its thread, after
-/// sending what is queued for at most [`DRAIN`] and one write, and joins it.
+/// What a sink does with a record when the destination is behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Docker's default `mode=blocking`: the container's output waits for
+    /// room, so nothing is lost.
+    Wait,
+    /// `mode=non-blocking`: Docker's ring buffer drops a record that would
+    /// take what is queued past `max-buffer-size` bytes of lines, unless
+    /// nothing is queued.
+    Bytes(usize),
+    /// `fluentd-async`: fluent-logger drops a record past
+    /// `fluentd-buffer-limit` queued records.
+    Records(usize),
+}
+
+impl Admission {
+    fn from_config(config: &LogConfig, asynchronous: bool) -> Result<Admission, String> {
+        let opt = |k: &str| config.config.get(k).map(String::as_str).unwrap_or("");
+        let size = |k: &str, default: usize| -> Result<usize, String> {
+            match opt(k) {
+                "" => Ok(default),
+                v => super::parse_size(v).map(|n| n as usize).ok_or_else(|| format!("invalid value for {k}: {v}")),
+            }
+        };
+        if asynchronous {
+            Ok(Admission::Records(size("fluentd-buffer-limit", FLUENTD_BUFFER)?))
+        } else if opt("mode") == "non-blocking" {
+            Ok(Admission::Bytes(size("max-buffer-size", RING)?))
+        } else {
+            Ok(Admission::Wait)
+        }
+    }
+
+    /// Whether a record of `size` bytes goes in the queue now.
+    fn admits(self, q: &Queue, size: usize) -> bool {
+        match self {
+            Admission::Wait => q.records.len() < QUEUE && (q.records.is_empty() || q.bytes + size <= BUFFER),
+            Admission::Bytes(max) => q.records.is_empty() || q.bytes + size <= max,
+            Admission::Records(max) => q.records.len() < max,
+        }
+    }
+}
+
+/// The length Docker counts for a record: its line without the newline.
+fn line_len(rec: &Record) -> usize {
+    rec.data.strip_suffix(b"\n").unwrap_or(&rec.data).len()
+}
+
+/// The records waiting for the sending thread.
+#[derive(Default)]
+struct Queue {
+    records: VecDeque<Record>,
+    bytes: usize,
+    /// Nothing waits past this, and the sending thread stops at it.
+    give_up: Option<Instant>,
+    /// The container stopped: the thread ends once the queue is empty.
+    closed: bool,
+}
+
+impl Queue {
+    fn gave_up(&self) -> bool {
+        self.give_up.is_some_and(|t| Instant::now() >= t)
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close_by(&self, at: Instant) {
+        let mut q = self.lock();
+        q.give_up = Some(q.give_up.map_or(at, |t| t.min(at)));
+        q.closed = true;
+        drop(q);
+        self.changed.notify_all();
+    }
+}
+
+/// A container's open log destination. Closing it, or dropping it, lets
+/// its thread send what is queued for at most [`CLOSE_TIMEOUT`] and end,
+/// with nobody waiting for it.
 pub struct Sink {
-    tx: Option<SyncSender<Record>>,
-    closing: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
+    admission: Admission,
     id: String,
     warned: AtomicBool,
-    /// Bytes queued and not yet sent, against `limit`.
-    queued: Arc<std::sync::atomic::AtomicUsize>,
-    limit: usize,
 }
 
 impl std::fmt::Debug for Sink {
@@ -252,11 +366,7 @@ impl std::fmt::Debug for Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        self.closing.store(true, Ordering::Relaxed);
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.close();
     }
 }
 
@@ -332,84 +442,123 @@ impl Sink {
             },
             _ => Retry { attempts: 1, wait: Duration::ZERO, backoff: false },
         };
-        let limit = match (config.kind.as_str(), opt("fluentd-buffer-limit"), opt("max-buffer-size")) {
-            ("fluentd", v, _) if !v.is_empty() => super::parse_size(v).ok_or_else(|| format!("invalid value for fluentd-buffer-limit: {v}"))? as usize,
-            (_, _, v) if !v.is_empty() => super::parse_size(v).ok_or_else(|| format!("invalid value for max-buffer-size: {v}"))? as usize,
-            _ => BUFFER,
+        let admission = Admission::from_config(config, config.kind == "fluentd" && lazy)?;
+        let write_timeout = match duration("fluentd-write-timeout", Duration::ZERO)? {
+            Duration::ZERO => None,
+            d => Some(d),
         };
-        let write_timeout = duration("fluentd-write-timeout", WRITE_TIMEOUT)?;
-        let conn = if lazy { None } else { Some(Conn::dial(&address, write_timeout)?) };
-        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
-        let closing = Arc::new(AtomicBool::new(false));
-        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn = if lazy { None } else { Some(Conn::dial(&address)?) };
+        let shared = Arc::new(Shared::default());
         let id = ctx.id[..ctx.id.len().min(12)].to_owned();
         let link = Link { address, write_timeout, retry };
-        let (stop, sent) = (closing.clone(), queued.clone());
-        let thread = std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(rx, &stop, &sent, link, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
-        Ok(Sink { tx: Some(tx), closing, thread: Some(thread), id, warned: AtomicBool::new(false), queued, limit })
+        let theirs = shared.clone();
+        std::thread::Builder::new().name(format!("log-{id}")).spawn(move || deliver(&theirs, link, conn, format)).map_err(|e| format!("log driver thread: {e}"))?;
+        Ok(Sink { shared, admission, id, warned: AtomicBool::new(false) })
     }
 
-    /// Queues a record; one that does not fit is dropped, with one warning.
-    pub fn send(&self, rec: Record) {
-        let size = rec.data.len();
-        let full = self.queued.load(Ordering::Relaxed) + size > self.limit
-            || match self.tx.as_ref().map(|tx| tx.try_send(rec)) {
-                Some(Err(TrySendError::Full(_))) => true,
-                _ => {
-                    self.queued.fetch_add(size, Ordering::Relaxed);
-                    false
+    /// Queues a record. In `mode=blocking` it waits for room when its
+    /// output came on the container's own connection, until a closed sink's
+    /// timeout; otherwise a record that does not fit is dropped, with one
+    /// warning.
+    pub fn send(&self, rec: Record, carrier: Carrier) {
+        let size = line_len(&rec);
+        let mut q = self.shared.lock();
+        loop {
+            if self.admission.admits(&q, size) {
+                q.bytes += size;
+                q.records.push_back(rec);
+                drop(q);
+                self.shared.changed.notify_all();
+                return;
+            }
+            let why = match (self.admission, carrier) {
+                (Admission::Bytes(_), _) => "log buffer full in mode=non-blocking; dropping output",
+                (Admission::Records(_), _) => "fluentd-async buffer full; dropping output",
+                (Admission::Wait, Carrier::Shared) => "log destination too slow for output on the guest's shared connection, which never waits; dropping output",
+                (Admission::Wait, Carrier::Own) if q.gave_up() => "log destination still too slow after the container stopped; logs may be truncated",
+                (Admission::Wait, Carrier::Own) => {
+                    q = match q.give_up {
+                        Some(t) => self.shared.changed.wait_timeout(q, t.saturating_duration_since(Instant::now())).unwrap_or_else(|e| e.into_inner()).0,
+                        None => self.shared.changed.wait(q).unwrap_or_else(|e| e.into_inner()),
+                    };
+                    continue;
                 }
             };
-        if full && !self.warned.swap(true, Ordering::Relaxed) {
-            crate::diag::warn!("log destination too slow; dropping output", id = self.id);
+            drop(q);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                crate::diag::warn!(why, id = self.id);
+            }
+            return;
         }
+    }
+
+    /// Queues the line a container left unended as it stopped, whatever
+    /// the queue holds: one more record, which nothing may wait for.
+    pub fn send_last(&self, rec: Record) {
+        let mut q = self.shared.lock();
+        q.bytes += line_len(&rec);
+        q.records.push_back(rec);
+        drop(q);
+        self.shared.changed.notify_all();
+    }
+
+    /// The container stopped. Someone still delivering its output keeps a
+    /// closed sink alive, but waits for room only until the close timeout.
+    pub fn close(&self) {
+        self.close_within(CLOSE_TIMEOUT);
+    }
+
+    fn close_within(&self, wait: Duration) {
+        self.shared.close_by(Instant::now() + wait);
     }
 }
 
 /// Where a sink sends and how it reconnects.
 struct Link {
     address: Address,
-    write_timeout: Duration,
+    write_timeout: Option<Duration>,
     retry: Retry,
 }
 
 /// The sending thread: one message per record, sent again on a fresh
-/// connection once if the first try fails, as srslog and go-gelf retry.
-/// Ends when its sink is gone, sending what is left for at most [`DRAIN`].
-fn deliver(rx: Receiver<Record>, closing: &AtomicBool, queued: &std::sync::atomic::AtomicUsize, link: Link, mut conn: Option<Conn>, format: Format) {
-    let mut deadline: Option<Instant> = None;
-    let over = |deadline: &mut Option<Instant>| {
-        if deadline.is_none() && closing.load(Ordering::Relaxed) {
-            *deadline = Some(Instant::now() + DRAIN);
-        }
-        deadline.is_some_and(|d| Instant::now() >= d)
-    };
+/// connection as the driver retries. Ends when its sink is closed and the
+/// queue is empty, or when a closed sink's timeout passes.
+fn deliver(shared: &Shared, link: Link, mut conn: Option<Conn>, format: Format) {
+    let gave_up = || shared.lock().gave_up();
     loop {
-        if over(&mut deadline) {
-            return;
-        }
-        let rec = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(rec) => rec,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
+        let rec = {
+            let mut q = shared.lock();
+            loop {
+                if q.gave_up() {
+                    return;
+                }
+                if let Some(rec) = q.records.pop_front() {
+                    q.bytes -= line_len(&rec);
+                    break rec;
+                }
+                if q.closed {
+                    return;
+                }
+                q = shared.changed.wait_timeout(q, STEP).unwrap_or_else(|e| e.into_inner()).0;
+            }
         };
-        queued.fetch_sub(rec.data.len(), Ordering::Relaxed);
+        shared.changed.notify_all();
         for msg in format.encode(&rec) {
-            if conn.as_mut().is_some_and(|c| c.send(&msg).is_ok()) {
+            if conn.as_mut().is_some_and(|c| c.send(&msg, link.write_timeout, &gave_up).is_ok()) {
                 continue;
             }
             let mut wait = link.retry.wait;
             for _ in 0..link.retry.attempts {
-                // Waits in short steps, so a closing sink does not linger.
+                // Waits in short steps, so a closed sink does not linger.
                 let until = Instant::now() + wait;
-                while Instant::now() < until && !over(&mut deadline) {
+                while Instant::now() < until && !gave_up() {
                     std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
                 }
-                if over(&mut deadline) {
+                if gave_up() {
                     return;
                 }
-                conn = Conn::dial(&link.address, link.write_timeout).ok();
-                if conn.as_mut().is_some_and(|c| c.send(&msg).is_ok()) {
+                conn = Conn::dial(&link.address).ok();
+                if conn.as_mut().is_some_and(|c| c.send(&msg, link.write_timeout, &gave_up).is_ok()) {
                     break;
                 }
                 if link.retry.backoff {
@@ -629,7 +778,7 @@ mod msgpack {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io::Read;
@@ -658,7 +807,7 @@ mod tests {
     }
 
     /// Reads what a TCP receiver gets until the sender closes.
-    fn tcp_receiver() -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    pub(in crate::daemon::logfile) fn tcp_receiver() -> (String, std::thread::JoinHandle<Vec<u8>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let h = std::thread::spawn(move || {
@@ -674,8 +823,8 @@ mod tests {
     fn syslog_reaches_a_tcp_receiver_in_dockers_format() {
         let (addr, h) = tcp_receiver();
         let sink = Sink::open(&config("syslog", &[("syslog-address", &format!("tcp://{addr}"))]), &ctx()).unwrap();
-        sink.send(rec(Stream::Stdout, "out-line\n"));
-        sink.send(rec(Stream::Stderr, "err-line\n"));
+        sink.send(rec(Stream::Stdout, "out-line\n"), Carrier::Own);
+        sink.send(rec(Stream::Stderr, "err-line\n"), Carrier::Own);
         drop(sink);
         let got = String::from_utf8(h.join().unwrap()).unwrap();
         let lines: Vec<&str> = got.lines().collect();
@@ -694,7 +843,7 @@ mod tests {
         let rx = UnixDatagram::bind(&path).unwrap();
         let c = config("syslog", &[("syslog-address", &format!("unixgram://{}", path.display())), ("tag", "{{.Name}}/{{.ID}}"), ("syslog-facility", "local3"), ("syslog-format", "rfc5424")]);
         let sink = Sink::open(&c, &ctx()).unwrap();
-        sink.send(rec(Stream::Stdout, "dgram\n"));
+        sink.send(rec(Stream::Stdout, "dgram\n"), Carrier::Own);
         let mut buf = [0u8; 512];
         rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let n = rx.recv(&mut buf).unwrap();
@@ -709,7 +858,7 @@ mod tests {
     fn gelf_tcp_sends_json_ended_by_nul() {
         let (addr, h) = tcp_receiver();
         let sink = Sink::open(&config("gelf", &[("gelf-address", &format!("tcp://{addr}")), ("labels", "app"), ("env", "E")]), &ctx()).unwrap();
-        sink.send(rec(Stream::Stderr, "boom\n"));
+        sink.send(rec(Stream::Stderr, "boom\n"), Carrier::Own);
         drop(sink);
         let got = h.join().unwrap();
         assert_eq!(got.last(), Some(&0));
@@ -726,7 +875,7 @@ mod tests {
         let addr = rx.local_addr().unwrap();
         let sink = Sink::open(&config("gelf", &[("gelf-address", &format!("udp://{addr}")), ("gelf-compression-type", "none")]), &ctx()).unwrap();
         let big = "x".repeat(4000);
-        sink.send(rec(Stream::Stdout, &format!("{big}\n")));
+        sink.send(rec(Stream::Stdout, &format!("{big}\n")), Carrier::Own);
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut buf = [0u8; 2048];
         while parts.first().is_none_or(|p| parts.len() < usize::from(p[11])) {
@@ -748,7 +897,7 @@ mod tests {
     fn fluentd_sends_a_forward_message() {
         let (addr, h) = tcp_receiver();
         let sink = Sink::open(&config("fluentd", &[("fluentd-address", &addr)]), &ctx()).unwrap();
-        sink.send(rec(Stream::Stdout, "fluent-line\n"));
+        sink.send(rec(Stream::Stdout, "fluent-line\n"), Carrier::Own);
         drop(sink);
         let got = h.join().unwrap();
         let mut want = vec![0x94, 0xac];
@@ -779,7 +928,7 @@ mod tests {
         // The first write may still land in the closed socket's buffer; keep
         // writing until the sink notices and dials again.
         for i in 0..50 {
-            sink.send(rec(Stream::Stdout, &format!("line-{i}\n")));
+            sink.send(rec(Stream::Stdout, &format!("line-{i}\n")), Carrier::Own);
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(sink);
@@ -787,17 +936,165 @@ mod tests {
         assert!(got.contains("line-49"), "{got}");
     }
 
-    #[test]
-    fn a_full_buffer_drops_lines_instead_of_waiting() {
+    /// A TCP receiver that reads nothing until `release` is sent, then
+    /// everything until the sender closes. Its receive buffer is small, so
+    /// a stalled receiver holds little.
+    pub(in crate::daemon::logfile) fn stalled_receiver() -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Vec<u8>>) {
+        use std::os::fd::AsRawFd;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let size: libc::c_int = 4096;
+        // SAFETY: setsockopt on a socket this test owns, with a valid int; accepted sockets inherit it.
+        unsafe { libc::setsockopt(l.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
         let addr = l.local_addr().unwrap().to_string();
-        let sink = Sink::open(&config("fluentd", &[("fluentd-address", &addr), ("fluentd-buffer-limit", "64")]), &ctx()).unwrap();
-        sink.queued.store(60, Ordering::Relaxed);
-        sink.send(rec(Stream::Stdout, "too big for what is left\n"));
-        assert_eq!(sink.queued.load(Ordering::Relaxed), 60, "dropped, not queued");
-        sink.queued.store(0, Ordering::Relaxed);
+        let (release, released) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            released.recv().unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            got
+        });
+        (addr, release, h)
+    }
+
+    const PAD: &str = "padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-pad";
+
+    /// Sends `n` numbered lines from a thread; returns how many it has sent so far and the thread.
+    fn sender(sink: &Arc<Sink>, n: usize, carrier: Carrier) -> (Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sink, count) = (sink.clone(), sent.clone());
+        let h = std::thread::spawn(move || {
+            for i in 0..n {
+                sink.send(rec(Stream::Stdout, &format!("line-{i:06} {PAD}\n")), carrier);
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        (sent, h)
+    }
+
+    fn numbered(got: &[u8]) -> Vec<usize> {
+        String::from_utf8_lossy(got).lines().filter_map(|l| l.split_once(": line-").and_then(|(_, r)| r[..6].parse().ok())).collect()
+    }
+
+    fn syslog_to(addr: &str, opts: &[(&str, &str)]) -> Arc<Sink> {
+        let address = format!("tcp://{addr}");
+        let mut all = vec![("syslog-address", address.as_str())];
+        all.extend_from_slice(opts);
+        Arc::new(Sink::open(&config("syslog", &all), &ctx()).unwrap())
+    }
+
+    #[test]
+    fn blocking_mode_holds_the_container_back_and_loses_no_line() {
+        let (addr, release, h) = stalled_receiver();
+        let sink = syslog_to(&addr, &[]);
+        let n = 100_000;
+        let (sent, sending) = sender(&sink, n, Carrier::Own);
+        std::thread::sleep(Duration::from_secs(1));
+        let held = sent.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(held < n && sent.load(Ordering::Relaxed) == held, "the sender waits while the receiver reads nothing: {held} of {n}");
+        release.send(()).unwrap();
+        sending.join().unwrap();
         drop(sink);
-        drop(l);
+        let got = numbered(&h.join().unwrap());
+        assert_eq!(got.len(), n, "every line arrives");
+        assert!(got.iter().enumerate().all(|(i, &l)| i == l), "in order");
+    }
+
+    #[test]
+    fn non_blocking_mode_drops_past_max_buffer_size_and_never_waits() {
+        let (addr, release, h) = stalled_receiver();
+        let sink = syslog_to(&addr, &[("mode", "non-blocking"), ("max-buffer-size", "4k")]);
+        let n = 100_000;
+        let (sent, sending) = sender(&sink, n, Carrier::Own);
+        let started = Instant::now();
+        while sent.load(Ordering::Relaxed) < n && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), n, "the sender never waits");
+        assert!(sink.shared.lock().bytes <= 4096, "what is queued stays within max-buffer-size");
+        release.send(()).unwrap();
+        sending.join().unwrap();
+        drop(sink);
+        let got = numbered(&h.join().unwrap());
+        assert!(!got.is_empty() && got.len() < n, "some lines arrive and the rest were dropped: {}", got.len());
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "what arrives is in order");
+    }
+
+    #[test]
+    fn a_ring_admits_a_line_of_any_size_when_nothing_is_queued() {
+        let queue = |lines: &[usize]| Queue { records: lines.iter().map(|&n| rec(Stream::Stdout, &"x".repeat(n))).collect(), bytes: lines.iter().sum(), ..Queue::default() };
+        assert!(Admission::Bytes(0).admits(&queue(&[]), 10_000));
+        assert!(!Admission::Bytes(0).admits(&queue(&[1]), 1));
+        assert!(Admission::Bytes(10).admits(&queue(&[4]), 6));
+        assert!(!Admission::Bytes(10).admits(&queue(&[4]), 7));
+        assert!(!Admission::Records(2).admits(&queue(&[1, 1]), 0));
+        assert!(!Admission::Wait.admits(&queue(&[BUFFER]), 1), "a blocking sink waits past its bytes");
+        assert!(Admission::Wait.admits(&queue(&[]), BUFFER * 2), "but takes one big line when empty");
+    }
+
+    #[test]
+    fn fluentd_async_drops_past_its_buffer_limit_in_records() {
+        let (addr, release, h) = stalled_receiver();
+        let c = config("fluentd", &[("fluentd-address", &addr), ("fluentd-async", "true"), ("fluentd-buffer-limit", "10"), ("fluentd-retry-wait", "10ms")]);
+        let sink = Arc::new(Sink::open(&c, &ctx()).unwrap());
+        assert_eq!(sink.admission, Admission::Records(10));
+        let (sent, sending) = sender(&sink, 1000, Carrier::Own);
+        sending.join().unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 1000);
+        assert!(sink.shared.lock().records.len() <= 10);
+        release.send(()).unwrap();
+        drop(sink);
+        let got = String::from_utf8_lossy(&h.join().unwrap()).matches("line-").count();
+        assert!(got > 0 && got <= 11, "the buffer and the record in flight: {got}");
+    }
+
+    #[test]
+    fn output_on_the_shared_connection_never_waits() {
+        let (addr, release, h) = stalled_receiver();
+        let sink = syslog_to(&addr, &[]);
+        let n = 100_000;
+        let (sent, sending) = sender(&sink, n, Carrier::Shared);
+        let started = Instant::now();
+        while sent.load(Ordering::Relaxed) < n && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), n);
+        release.send(()).unwrap();
+        sending.join().unwrap();
+        drop(sink);
+        assert!(numbered(&h.join().unwrap()).len() < n);
+    }
+
+    #[test]
+    fn a_closed_sink_stops_waiting_after_its_timeout() {
+        let (addr, release, h) = stalled_receiver();
+        let sink = syslog_to(&addr, &[]);
+        let n = 100_000;
+        let (sent, sending) = sender(&sink, n, Carrier::Own);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(sent.load(Ordering::Relaxed) < n, "held back first");
+        sink.close_within(Duration::from_millis(100));
+        let started = Instant::now();
+        while sent.load(Ordering::Relaxed) < n && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), n, "the rest is dropped once the timeout passes");
+        sending.join().unwrap();
+        release.send(()).unwrap();
+        drop(sink);
+        assert!(numbered(&h.join().unwrap()).len() < n);
+    }
+
+    #[test]
+    fn options_choose_how_a_full_buffer_is_handled() {
+        let admission = |kind: &str, opts: &[(&str, &str)]| Admission::from_config(&config(kind, opts), kind == "fluentd" && opts.iter().any(|(k, v)| *k == "fluentd-async" && *v == "true")).unwrap();
+        assert_eq!(admission("syslog", &[]), Admission::Wait);
+        assert_eq!(admission("fluentd", &[("fluentd-buffer-limit", "64")]), Admission::Wait, "a synchronous fluentd logger has no buffer");
+        assert_eq!(admission("gelf", &[("mode", "non-blocking")]), Admission::Bytes(1_000_000));
+        assert_eq!(admission("gelf", &[("mode", "non-blocking"), ("max-buffer-size", "1m")]), Admission::Bytes(1 << 20));
+        assert_eq!(admission("fluentd", &[("fluentd-async", "true")]), Admission::Records(1 << 20));
+        assert_eq!(admission("fluentd", &[("fluentd-async", "true"), ("mode", "non-blocking"), ("fluentd-buffer-limit", "8k")]), Admission::Records(8192));
     }
 
     #[test]

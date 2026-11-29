@@ -26,8 +26,9 @@
 //! nothing. `docker logs` on it while it runs still works, from memory.
 //!
 //! With `--log-driver syslog`, `gelf` or `fluentd` the output also goes to
-//! that destination (see [`remote`]); the local copy stays, as Docker's
-//! dual logging keeps one, unless `cache-disabled=true`.
+//! that destination (see [`remote`]) before the local copy, as Docker's
+//! dual logging orders them; the local copy stays unless
+//! `cache-disabled=true`.
 
 mod remote;
 
@@ -37,11 +38,14 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use ctrs_proto::Stream;
+
+use super::vmlink::Carrier;
 
 pub const DEFAULT_MAX_SIZE: u64 = 10 << 20;
 pub const DEFAULT_MAX_FILE: u32 = 3;
@@ -412,19 +416,13 @@ pub fn dir(root: &Path, id: &str) -> PathBuf {
     root.join("containers").join(id)
 }
 
-/// Splits a chunk of output into records: one per line (with its newline),
-/// a trailing piece without one, and lines over 16 KiB in pieces.
-pub fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = data;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let end = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |i| i + 1).min(MAX_LINE);
-        let (line, more) = rest.split_at(end);
-        rest = more;
-        Some(line)
-    })
+/// Which of a log's partial lines `stream` writes to.
+fn slot(stream: Stream) -> usize {
+    usize::from(stream == Stream::Stderr)
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 fn encode(out: &mut Vec<u8>, stream: Stream, time: u64, data: &[u8]) {
@@ -463,8 +461,11 @@ pub struct Log {
     followers: Vec<Sender<Record>>,
     /// Kept in memory, not on disk (see `keep_in_memory`).
     ring: Option<Ring>,
-    /// A remote driver's destination while the container runs.
-    remote: Option<remote::Sink>,
+    /// A remote driver's destination while the container runs; shared
+    /// with whoever is delivering output to it, outside this log's lock.
+    remote: Option<Arc<remote::Sink>>,
+    /// The line each stream began and has not ended yet, by [`slot`].
+    partial: [Vec<u8>; 2],
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -510,17 +511,27 @@ impl Log {
             followers: Vec::new(),
             ring: None,
             remote: None,
+            partial: [Vec::new(), Vec::new()],
         }
     }
 
     /// Opens a remote driver's destination as the container starts: an
     /// error is why it cannot. Nothing for local drivers.
     pub fn connect(&mut self, config: &LogConfig, ctx: &LogContext) -> Result<(), String> {
-        self.remote = None;
+        self.close_remote();
         if config.remote() {
-            self.remote = Some(remote::Sink::open(config, ctx)?);
+            self.remote = Some(Arc::new(remote::Sink::open(config, ctx)?));
         }
         Ok(())
+    }
+
+    /// Closes a remote destination: what it holds goes out for at most
+    /// Docker's logger close timeout, and output still waiting for it is
+    /// dropped after that.
+    fn close_remote(&mut self) {
+        if let Some(sink) = self.remote.take() {
+            sink.close();
+        }
     }
 
     /// Keeps output in memory from now on rather than on disk: for a `--rm`
@@ -537,17 +548,40 @@ impl Log {
         if self.off { String::new() } else { self.dir.join(FILE).display().to_string() }
     }
 
-    /// Keeps a chunk of output, a record per line, and passes them to followers.
-    pub fn append(&mut self, stream: Stream, time: u64, data: &[u8]) {
+    /// The records `data` completes on `stream`: each whole line with its
+    /// newline, and a line longer than 16 KiB in pieces that long, as
+    /// Docker's copier cuts them. What follows the last newline waits for
+    /// the output that ends it.
+    fn complete(&mut self, stream: Stream, data: &[u8]) -> Vec<Vec<u8>> {
+        let carry = &mut self.partial[slot(stream)];
+        let mut out = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let room = MAX_LINE - carry.len();
+            let window = &rest[..rest.len().min(room)];
+            let end = match window.iter().position(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None if window.len() == room => room,
+                None => {
+                    carry.extend_from_slice(rest);
+                    break;
+                }
+            };
+            carry.extend_from_slice(&rest[..end]);
+            rest = &rest[end..];
+            out.push(std::mem::take(carry));
+        }
+        out
+    }
+
+    /// Keeps records and passes them to followers.
+    fn keep(&mut self, stream: Stream, time: u64, records: &[Vec<u8>]) {
         if self.gone {
             return;
         }
-        for line in split(data) {
-            if let Some(r) = &self.remote {
-                r.send(Record { stream, time, data: line.to_vec() });
-            }
+        for line in records {
             if !self.followers.is_empty() {
-                let rec = Record { stream, time, data: line.to_vec() };
+                let rec = Record { stream, time, data: line.clone() };
                 self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
             }
             if self.off {
@@ -593,17 +627,31 @@ impl Log {
         self.buf.clear();
     }
 
-    /// Ends every `docker logs -f` and closes a remote destination: the container stopped.
+    /// Ends every `docker logs -f` and closes a remote destination: the
+    /// container stopped. A line it left unended is kept as it is, as
+    /// Docker's copier logs what it has at the end of a stream.
     pub fn end_follow(&mut self) {
+        let time = now_ns();
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let rest = std::mem::take(&mut self.partial[slot(stream)]);
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some(sink) = &self.remote {
+                sink.send_last(Record { stream, time, data: rest.clone() });
+            }
+            self.keep(stream, time, &[rest]);
+        }
         self.followers.clear();
-        self.remote = None;
+        self.close_remote();
         self.flush();
     }
 
     /// Deletes the files: the container is gone.
     pub fn remove(&mut self) {
         self.gone = true;
-        self.remote = None;
+        self.partial = [Vec::new(), Vec::new()];
+        self.close_remote();
         self.followers.clear();
         self.buf.clear();
         self.ring = None;
@@ -701,6 +749,24 @@ impl Log {
             let _ = fs::rename(self.file_path(i), self.file_path(i + 1));
         }
     }
+}
+
+/// Takes a chunk of a container's output that arrived on `carrier`: each
+/// line it completes goes to the remote destination, if there is one, then
+/// to the local copy and followers. A remote destination in `mode=blocking`
+/// can make this wait for it, with neither lock held, so `docker logs`, a
+/// stop and every other container carry on meanwhile.
+pub fn take(log: &Mutex<Log>, stream: Stream, time: u64, data: &[u8], carrier: Carrier) {
+    let (records, sink) = {
+        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+        (log.complete(stream, data), log.remote.clone())
+    };
+    if let Some(sink) = sink {
+        for line in &records {
+            sink.send(Record { stream, time, data: line.clone() }, carrier);
+        }
+    }
+    log.lock().unwrap_or_else(|e| e.into_inner()).keep(stream, time, &records);
 }
 
 /// Where a file's records end: its length if the last one is whole, else
@@ -899,6 +965,12 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    /// A chunk of output kept as [`take`] keeps it, for a log with no remote destination.
+    fn append(log: &mut Log, stream: Stream, time: u64, data: &[u8]) {
+        let records = log.complete(stream, data);
+        log.keep(stream, time, &records);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ctrs-logtest-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -1008,11 +1080,19 @@ mod tests {
     }
 
     #[test]
-    fn splits_lines() {
-        let parts: Vec<&[u8]> = split(b"a\nbb\nccc").collect();
-        assert_eq!(parts, [&b"a\n"[..], b"bb\n", b"ccc"]);
-        let long = vec![b'x'; MAX_LINE + 10];
-        assert_eq!(split(&long).map(<[u8]>::len).collect::<Vec<_>>(), [MAX_LINE, 10]);
+    fn a_line_split_across_chunks_is_one_record() {
+        let mut log = Log::new(tmp("lines"), &LogConfig::default());
+        assert_eq!(log.complete(Stream::Stdout, b"a\nbb\nccc"), [b"a\n".to_vec(), b"bb\n".to_vec()]);
+        assert_eq!(log.complete(Stream::Stderr, b"err "), Vec::<Vec<u8>>::new(), "each stream has its own");
+        assert_eq!(log.complete(Stream::Stdout, b"c\nd"), [b"cccc\n".to_vec()]);
+        assert_eq!(log.complete(Stream::Stderr, b"line\n"), [b"err line\n".to_vec()]);
+        let long = vec![b'x'; 2 * MAX_LINE + 10];
+        assert_eq!(log.complete(Stream::Stdout, &long).iter().map(Vec::len).collect::<Vec<_>>(), [MAX_LINE, MAX_LINE], "16 KiB pieces, the first with the d before it");
+        assert_eq!(log.complete(Stream::Stdout, b"\n").iter().map(Vec::len).collect::<Vec<_>>(), [12]);
+        append(&mut log, Stream::Stdout, 1, b"unended");
+        log.end_follow();
+        assert_eq!(text(log.snapshot(None).tail(None)), "unended", "kept as it is when the container stops");
+        log.remove();
     }
 
     #[test]
@@ -1020,7 +1100,7 @@ mod tests {
         let d = tmp("rotate");
         let mut log = Log::new(d.clone(), &config("1k", "3"));
         for i in 0..200 {
-            log.append(if i % 2 == 0 { Stream::Stdout } else { Stream::Stderr }, i, format!("line {i}\n").as_bytes());
+            append(&mut log, if i % 2 == 0 { Stream::Stdout } else { Stream::Stderr }, i, format!("line {i}\n").as_bytes());
         }
         log.flush();
         assert!(d.join("container.log.1").exists() && d.join("container.log.2").exists() && !d.join("container.log.3").exists());
@@ -1038,7 +1118,7 @@ mod tests {
         // A new daemon carries on from the same files.
         drop(log);
         let mut log = Log::new(d.clone(), &config("1k", "3"));
-        log.append(Stream::Stdout, 1000, b"after\n");
+        append(&mut log, Stream::Stdout, 1000, b"after\n");
         assert_eq!(text(log.snapshot(None).tail(Some(2))), "line 199\nafter\n");
         log.remove();
         assert!(!d.exists());
@@ -1053,7 +1133,7 @@ mod tests {
         let _ = log.snapshot(Some(tx));
         let n = 3 * RING / 20;
         for i in 0..n {
-            log.append(Stream::Stdout, i as u64, format!("line {i:09}\n").as_bytes());
+            append(&mut log, Stream::Stdout, i as u64, format!("line {i:09}\n").as_bytes());
         }
         log.flush();
         // Nothing on disk, followers still fed.
@@ -1066,7 +1146,7 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0].time + 1 == w[1].time));
         assert_eq!(text(log.snapshot(None).tail(Some(2))), format!("line {:09}\nline {:09}\n", n - 2, n - 1));
         // Long lines are split and dropped whole, as on disk.
-        log.append(Stream::Stderr, 1 << 40, &vec![b'x'; 3 * MAX_LINE]);
+        append(&mut log, Stream::Stderr, 1 << 40, &vec![b'x'; 3 * MAX_LINE]);
         let last: Vec<Record> = log.snapshot(None).tail(Some(3)).collect();
         assert!(last.iter().all(|r| r.stream == Stream::Stderr && r.data.len() == MAX_LINE));
         assert!(!d.join(format!("{FILE}.memory")).exists());
@@ -1078,9 +1158,9 @@ mod tests {
     fn memory_only_before_anything_is_on_disk() {
         let d = tmp("memory-late");
         let mut log = Log::new(d.clone(), &LogConfig::default());
-        log.append(Stream::Stdout, 1, b"on disk\n");
+        append(&mut log, Stream::Stdout, 1, b"on disk\n");
         log.keep_in_memory();
-        log.append(Stream::Stdout, 2, b"still on disk\n");
+        append(&mut log, Stream::Stdout, 2, b"still on disk\n");
         log.flush();
         assert_eq!(text(log.snapshot(None).tail(None)), "on disk\nstill on disk\n");
         assert!(d.join(FILE).exists());
@@ -1091,13 +1171,13 @@ mod tests {
     fn follow_has_no_gap_or_repeat() {
         let d = tmp("follow");
         let mut log = Log::new(d, &LogConfig::default());
-        log.append(Stream::Stdout, 1, b"one\ntw");
+        append(&mut log, Stream::Stdout, 1, b"one\ntw");
         let (tx, rx) = mpsc::channel();
         let snap = log.snapshot(Some(tx));
-        log.append(Stream::Stdout, 2, b"o\nthree\n");
+        append(&mut log, Stream::Stdout, 2, b"o\nthree\n");
         log.end_follow();
-        assert_eq!(text(snap.tail(None)), "one\ntw");
-        assert_eq!(text(rx.iter()), "o\nthree\n");
+        assert_eq!(text(snap.tail(None)), "one\n");
+        assert_eq!(text(rx.iter()), "two\nthree\n");
         log.remove();
     }
 
@@ -1105,21 +1185,68 @@ mod tests {
     fn torn_end_is_cut() {
         let d = tmp("torn");
         let mut log = Log::new(d.clone(), &LogConfig::default());
-        log.append(Stream::Stdout, 1, b"whole\n");
+        append(&mut log, Stream::Stdout, 1, b"whole\n");
         log.flush();
         drop(log);
         OpenOptions::new().append(true).open(d.join(FILE)).unwrap().write_all(&[0, 0, 0, 20, 1, 2]).unwrap();
         let mut log = Log::new(d.clone(), &LogConfig::default());
-        log.append(Stream::Stderr, 2, b"next\n");
+        append(&mut log, Stream::Stderr, 2, b"next\n");
         assert_eq!(text(log.snapshot(None).tail(None)), "whole\nnext\n");
         log.remove();
+    }
+
+    #[test]
+    fn a_stalled_destination_holds_back_only_its_own_container() {
+        let syslog = |addr: &str| LogConfig { kind: "syslog".into(), config: [("syslog-address".to_owned(), format!("tcp://{addr}"))].into() };
+        let (stalled_addr, release, stalled_rx) = remote::tests::stalled_receiver();
+        let stalled = Arc::new(Mutex::new(Log::new(tmp("stalled"), &LogConfig::default())));
+        stalled.lock().unwrap().connect(&syslog(&stalled_addr), &ctx()).unwrap();
+        let chunk: String = (0..100).map(|i| format!("stalled-{i:03} {}\n", "x".repeat(190))).collect();
+        let writer = {
+            let (log, chunk) = (stalled.clone(), chunk.clone());
+            std::thread::spawn(move || {
+                for t in 0..1000 {
+                    take(&log, Stream::Stdout, t, chunk.as_bytes(), Carrier::Own);
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!writer.is_finished(), "the stalled container's output waits");
+
+        let readable = (0..100).any(|_| {
+            let got = stalled.try_lock().is_ok_and(|mut log| log.snapshot(None).tail(Some(1)).count() == 1);
+            got || {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(readable, "its own log stays readable while it waits");
+
+        let (other_addr, other_rx) = remote::tests::tcp_receiver();
+        let other = Mutex::new(Log::new(tmp("flowing"), &LogConfig::default()));
+        other.lock().unwrap().connect(&syslog(&other_addr), &ctx()).unwrap();
+        let started = Instant::now();
+        take(&other, Stream::Stdout, 1, b"flowing\n", Carrier::Own);
+        assert!(started.elapsed() < Duration::from_secs(1), "another container's output does not wait");
+        other.lock().unwrap().end_follow();
+        assert!(String::from_utf8_lossy(&other_rx.join().unwrap()).contains(": flowing\n"));
+        assert_eq!(text(other.lock().unwrap().snapshot(None).tail(None)), "flowing\n");
+
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        stalled.lock().unwrap().end_follow();
+        let got = String::from_utf8_lossy(&stalled_rx.join().unwrap()).matches(": stalled-").count();
+        assert_eq!(got, 100_000, "and loses no line once the destination reads again");
+        assert!(stalled.lock().unwrap().snapshot(None).tail(Some(1)).next().is_some_and(|r| r.data.starts_with(b"stalled-099")), "the local copy has the last line too");
+        other.lock().unwrap().remove();
+        stalled.lock().unwrap().remove();
     }
 
     #[test]
     fn none_keeps_nothing() {
         let d = tmp("none");
         let mut log = Log::new(d.clone(), &LogConfig { kind: "none".into(), config: BTreeMap::new() });
-        log.append(Stream::Stdout, 1, b"x\n");
+        append(&mut log, Stream::Stdout, 1, b"x\n");
         log.flush();
         assert!(!d.exists());
         assert_eq!(log.path(), "");

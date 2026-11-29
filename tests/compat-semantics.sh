@@ -453,6 +453,85 @@ if want logging; then
   named cs-details
   $D run --name cs-details --label a=1 --log-opt labels=a --log-opt tag=tg "$I" echo detail-line >/dev/null
   eq log-details "a=1,tag=tg detail-line" $D logs --details cs-details
+  # A destination that reads nothing: in Docker's default mode=blocking it
+  # holds back that container's writes and loses no line, while other
+  # containers and its own local copy carry on, and removing it waits until
+  # the destination reads again; mode=non-blocking drops past
+  # max-buffer-size instead and never waits.
+  sport=$((port + 1))
+  named cs-stall
+  $D create --name cs-stall -p "127.0.0.1:$sport:$sport" "$PY" python3 -u /stalled_receiver.py "$sport" >/dev/null
+  $D cp "$H/stalled_receiver.py" cs-stall:/stalled_receiver.py
+  $D start cs-stall >/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if $D logs cs-stall 2>&1 | grep -q ready; then break; fi
+    sleep 0.5
+  done
+  # flood NAME [OPTION...]: 50000 lines of 4 KB marked L:NAME: to the
+  # stalled receiver, then /tmp/done.
+  flood() {
+    flood_name=$1
+    shift
+    named "cs-$flood_name"
+    $D run -d --name "cs-$flood_name" --log-driver syslog --log-opt "syslog-address=tcp://127.0.0.1:$sport" "$@" "$I" \
+      sh -c 'yes "L:$0:$(printf %04000d 0)" | head -n 50000; touch /tmp/done; exec sleep 600' "$flood_name" >/dev/null
+  }
+  progress() { $D exec "cs-$1" sh -c 'test -e /tmp/done && echo done || echo writing'; }
+  received() { $D exec cs-stall cat /tmp/counts | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+  # settle NAME SECONDS [WANT]: waits until NAME's count is WANT, or
+  # without WANT has not changed for 3 s, then prints it.
+  settle() {
+    settle_last=x settle_same=0
+    for _ in $(seq "$2"); do
+      settle_now=$(received "$1")
+      [ -n "${3:-}" ] && [ "$settle_now" = "$3" ] && break
+      if [ "$settle_now" = "$settle_last" ]; then settle_same=$((settle_same + 1)); else settle_same=0; fi
+      [ -z "${3:-}" ] && [ "$settle_same" -ge 3 ] && break
+      settle_last=$settle_now
+      sleep 1
+    done
+    printf '%s\n' "${settle_now:-0}"
+  }
+  # until_done NAME SECONDS: polls NAME's progress until done.
+  until_done() {
+    for _ in $(seq "$2"); do
+      [ "$(progress "$1")" = done ] && break
+      sleep 1
+    done
+    progress "$1"
+  }
+  flood blk
+  sleep 8
+  eq log-blocking-holds-writes writing progress blk
+  eq log-blocking-others-run flowing timeout 30 $D run --rm "$I" echo flowing
+  timeout 30 $D run --rm --log-driver syslog --log-opt "syslog-address=tcp://127.0.0.1:$port" "$I" echo other-sink-line >/dev/null 2>&1
+  sleep 1
+  has log-blocking-other-sink-flows other-sink-line got other-sink-line
+  matches log-blocking-local-copy-readable '^L:blk:0+$' timeout 30 $D logs --tail 1 cs-blk
+  $D exec cs-stall touch /tmp/go
+  eq log-blocking-resumes done until_done blk 120
+  eq log-blocking-loses-no-line 50000 settle blk 120 50000
+  $D exec cs-stall rm /tmp/go
+  flood nbl --log-opt mode=non-blocking --log-opt max-buffer-size=64k
+  eq log-non-blocking-never-waits done until_done nbl 60
+  $D exec cs-stall touch /tmp/go
+  nbl=$(settle nbl 30)
+  eq log-non-blocking-drops dropped sh -c "[ '$nbl' -lt 50000 ] && echo dropped || echo 'kept $nbl'"
+  $D exec cs-stall rm /tmp/go
+  flood kil
+  sleep 8
+  (
+    timeout 120 $D rm -f cs-kil >"$TMPDIR/cs-kil.rm" 2>&1
+    echo "exit $?" >>"$TMPDIR/cs-kil.rm"
+  ) &
+  rm_job=$!
+  sleep 20
+  eq log-blocking-kill-waits-for-the-destination cs-kil $D ps -a --filter name=^cs-kil$ --format '{{.Names}}'
+  eq log-blocking-others-run-during-kill flowing timeout 30 $D run --rm "$I" echo flowing
+  $D exec cs-stall touch /tmp/go
+  wait "$rm_job"
+  eq log-blocking-kill-completes-once-read "cs-kil|exit 0" cat "$TMPDIR/cs-kil.rm"
+  rm -f "$TMPDIR/cs-kil.rm"
   cleanup
 fi
 
