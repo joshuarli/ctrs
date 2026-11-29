@@ -191,6 +191,35 @@ lane C8), then ran every client suite again.
 | `tests/client/create_bodies.py` | 73 / 73 |
 | Corrupt gzip from `cp` | 42 gzip bodies (whole, cut, and corrupted at 30 places across compression levels) and 9 others against a fake engine: the Docker CLI's status, words and extracted bytes for all gzip and plain ones; bzip2 and zstd differ only in their decoders' words (intentional) |
 
+### Lane C9 run
+
+Lane C9 called the methods of Docker's Go types in templates, read
+`config.json` keys as Go matches them, worded too-long socket paths as
+Docker does, embedded the source revision in `--version` and compared
+`info`'s `Runtimes:` keys as a set (decisions.md, 2026-11-29, lane C9),
+then ran every client suite again.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c9-client-templates` at `a4cb7d9` |
+| `ctrs client` | `target/debug/ctrs` (`ctrs client version 0.0.0, build a4cb7d9`), sha256 `93a53d76bf82ec7cbc694bacb2e62653f21800a3b80d798425ed069c7b961ed8`, with a `ctrs-client` link beside it |
+| Docker CLI | 29.10.0, as above; Homebrew's buildx 0.39.0 (`/opt/homebrew/lib/docker/cli-plugins`) for the plugin credential cases |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c9ref` (`examples/devbox` image on an ECR Public `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`) on the lane's private ctrs engine, reached through `tests/client/relay.py` |
+| ctrs engine | that private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR`, `CTRS_GUEST_DIR` and `HOME` under the worktree's `.work/`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, `cargo xtask host` and `cargo xtask guest` from the lane base, guest `Image` `97fbf7cea0fa869b…`, initramfs `e9c1d50f5aaebc7e…`; it also hosts the devbox |
+| Registry | `registry:2` with htpasswd authentication and no in-memory blob cache on the ctrs engine, published on the Mac's `127.0.0.1:41281` and relayed to the same `localhost:41281` inside the devbox, its storage emptied before every registry cell |
+| Fixtures | `alpine:3.22`, `busybox:1.37` and `registry:2` pulled from ECR Public and tagged on both engines |
+| Isolation | every run under a `sandbox-exec` profile that denies `/var/run/docker.sock`, OrbStack's directory and sockets, and writes to `~/.docker`, `~/.local/share/ctrs` and the keychains; isolated `DOCKER_CONFIG` everywhere |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 534 cases (8 new) | Client 533 / 1, the Docker oracle defect C7 recorded (`c3 pty raw mode restored after hangup`); `info` passed in every run, 15 of 15 alone (CTRS-98; the base harness failed 2 of 6, each on the order of `Runtimes:`). The first pass gave 525: five `buildx push *` cases ran without the `ctrs-client` link beside `target/debug/ctrs`, and `c3 cp archive to stdout`, `c3 stats stream interrupted` and `save several` broke in the relay or differed in the engine's `manifest.json` between two saves; with the link, all eight passed on a rerun. Per lane: C1 80 / 0, C3 130 / 1, C4 278 / 0, C7 23 / 0, C8 14 / 0, C9 8 / 0. Integrated 443 pass, 90 engine gap, 1 fail (that defect) |
+| `tests/client/run.py --group c9`, 8 cases | All cells pass; the client at the base failed all 8 |
+| `cargo test -p ctrs` | 391 / 0: unit 359, `client_offline` 16, `client_streams` 11, `engine_stop` 1, `help` 4 |
+| `cargo test -p ctrs --test client_offline` `fixture_cases_match_the_pinned_docker_cli` | 158 recorded cases (27 new `c9-*` on `routes-c9.txt`, `routes.txt` and `routes-failing.txt`, which the client at the base failed 26 of); `socket_paths_too_long_fail_with_dockers_words` and `version_names_the_source_revision_as_dockers_git_commit` are new |
+| `tests/client/config.py` | 269 / 0 (14 new `config keys *`, 11 of which fail at the base) |
+| `tests/client/plugins.py` | 23 / 0 (1 new, `socket_path_limits`, which fails at the base), with `TMPDIR` under this worktree's `.work/tmp` |
+| `tests/client/create_bodies.py` | 73 / 73 |
+
 ## Clean install
 
 `tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
