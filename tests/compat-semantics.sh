@@ -528,7 +528,7 @@ if want logging; then
   # With compress=true a rotated file is gzipped beside the log, as
   # LOGPATH.1.gz, LOGPATH.2.gz, and docker logs still reads it.
   named cs-log-gz
-  $D run --name cs-log-gz --log-opt max-size=1k --log-opt max-file=3 --log-opt compress=true "$I" sh -c 'for i in $(seq 1 400); do echo line-$i; done' >/dev/null
+  $D run --name cs-log-gz --log-opt max-size=1k --log-opt max-file=3 --log-opt compress=true "$I" awk 'BEGIN { for (i = 1; i <= 400; i++) print "line-" i }' >/dev/null
   log_gz=$($D inspect -f '{{.LogPath}}' cs-log-gz)
   for _ in $(seq 50); do
     [ -e "$log_gz.1" ] || break
@@ -1120,10 +1120,7 @@ if want state; then
   idle_id=$($D inspect -f '{{.Id}}' cs-state-idle)
   eq stats-not-running-named "cs-state-idle 0.00% 0B / 0B" $D stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' cs-state-idle
   idle_sample='{"name":"/cs-state-idle","id":"'"$idle_id"'","read":"0001-01-01T00:00:00Z","preread":"0001-01-01T00:00:00Z","memory_stats":{},"pids_stats":{},"num_procs":0}'
-  sample_of() { python3 -c 'import json, sys
-for line in sys.stdin:
-    s = json.loads(line)
-    print(json.dumps({k: s.get(k) for k in ("name", "id", "read", "preread", "memory_stats", "pids_stats", "num_procs")}, separators=(",", ":")))'; }
+  sample_of() { python3 "$H/stats_sample.py"; }
   stats_once() { curl -sS --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-idle/stats?stream=0" | sample_of; }
   eq stats-not-running-sample "$idle_sample" stats_once
   streamed() { curl -sSN --max-time 3 --unix-socket "$SOCK" "http://engine/v1.47/containers/cs-state-idle/stats" 2>/dev/null | sample_of | sort | uniq -c | awk '{ print ($1 >= 2 ? "2+" : $1), $2 }'; }
