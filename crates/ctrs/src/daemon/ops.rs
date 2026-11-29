@@ -175,16 +175,26 @@ fn top(engine: &Engine, key: &str) -> Result<Value, Error> {
     Ok(json!({"Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"], "Processes": procs}))
 }
 
+/// `docker update`: settings checked first, then what the container
+/// already has, whose conflicts moby names the container in.
 fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
     let b = body(req)?;
-    let base = engine.with(key, |c| c.spec.limits.clone())?;
-    let (limits, warnings) = super::api::update_limits(&b, &base, engine.cpus())?;
+    let (id, base, auto_remove) = engine.with(key, |c| (c.id.clone(), c.spec.limits.clone(), c.spec.auto_remove))?;
+    super::api::check_restart_policy(&b["RestartPolicy"])?;
+    let cannot_update = |e: Error| match e {
+        Error::Conflict(_) => e.wrapped(&format!("Cannot update container {id}")),
+        e => e,
+    };
+    let (limits, warnings) = super::api::update_limits(&b, &base, engine.cpus()).map_err(cannot_update)?;
     let restart = b["RestartPolicy"]["Name"].as_str().filter(|n| !n.is_empty()).map(|n| super::engine::RestartPolicy {
         name: n.to_owned(),
         max_retries: b["RestartPolicy"]["MaximumRetryCount"].as_u64().unwrap_or(0) as u32,
     });
+    if auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
+        return Err(cannot_update(Error::Conflict("Restart policy cannot be updated because AutoRemove is enabled for the container".into())));
+    }
     engine.update(key, limits, restart)?;
-    Ok(json!({"Warnings": warnings}))
+    Ok(json!({"Warnings": if warnings.is_empty() { Value::Null } else { json!(warnings) }}))
 }
 
 /// Starts a copy-service job and checks it accepted: `CopyDone` first.

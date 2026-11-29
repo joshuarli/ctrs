@@ -1572,6 +1572,21 @@ if want names; then
   eq error-volume-in-use "409 {\"message\":\"remove cs-err-v: volume is in use - [$err_u]\"}" said DELETE /volumes/cs-err-v
   eq error-disconnect-running "500 {\"message\":\"container $err_r is not connected to network cs-err-n\"}" said POST /networks/cs-err-n/disconnect '{"Container":"cs-err-r"}'
   eq error-disconnect-created "500 {\"message\":\"container $err_a is not connected to the network cs-err-n\"}" said POST /networks/cs-err-n/disconnect '{"Container":"cs-err-a"}'
+  eq error-network-driver-unknown '404 {"message":"plugin \"cs-nosuch\" not found"}' said POST /networks/create '{"Name":"cs-err-x","Driver":"cs-nosuch"}'
+  eq error-volume-driver-unknown '404 {"message":"create cs-err-x: error looking up volume plugin cs-nosuch: plugin \"cs-nosuch\" not found"}' said POST /volumes/create '{"Name":"cs-err-x","Driver":"cs-nosuch"}'
+  loaded() { printf '%s' "$1" | curl -sS --unix-socket "$SOCK" -X POST -H 'Content-Type: application/x-tar' --data-binary @- -w ' %{http_code}' http://engine/v1.47/images/load | tr -d '\n'; }
+  eq error-load-cut-short '{"error":"unexpected EOF","errorDetail":{"message":"unexpected EOF"}} 200' loaded nope
+  eq error-load-empty '{"error":"unrecognized image format","errorDetail":{"message":"unrecognized image format"}} 200' loaded ''
+  eq error-restart-policy-unknown "400 {\"message\":\"invalid restart policy: unknown policy 'bogus'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'\"}" said POST /containers/create "{\"Image\":\"$I\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"bogus\"}}}"
+  eq error-restart-policy-retries "400 {\"message\":\"invalid restart policy: maximum retry count can only be used with 'on-failure'\"}" said POST /containers/create "{\"Image\":\"$I\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\",\"MaximumRetryCount\":2}}}"
+  eq error-update-restart-policy-unknown "400 {\"message\":\"invalid restart policy: unknown policy 'bogus'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'\"}" said POST /containers/cs-err-a/update '{"RestartPolicy":{"Name":"bogus"}}'
+  eq error-update-cpus-range "400 {\"message\":\"range of CPUs is from 0.01 to $NCPU.00, as there are only $NCPU CPUs available\"}" said POST /containers/cs-err-a/update '{"NanoCpus":99999999999999}'
+  eq error-update-no-warnings '200 {"Warnings":null}' said POST /containers/cs-err-a/update '{"CpuShares":512}'
+  for n in cs-err-m cs-err-rm; do named "$n"; done
+  err_m=$($D create --name cs-err-m --memory 100m --memory-swap 200m "$I")
+  err_rm=$($D create --name cs-err-rm --rm "$I")
+  eq error-update-memory-over-swap "409 {\"message\":\"Cannot update container $err_m: Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time\"}" said POST /containers/cs-err-m/update '{"Memory":314572800}'
+  eq error-update-restart-auto-remove "409 {\"message\":\"Cannot update container $err_rm: Restart policy cannot be updated because AutoRemove is enabled for the container\"}" said POST /containers/cs-err-rm/update '{"RestartPolicy":{"Name":"always"}}'
   cleanup
   $D volume rm -f cs-err-v >/dev/null 2>&1
   $D network rm cs-err-n >/dev/null 2>&1
@@ -2194,6 +2209,9 @@ for line in sys.stdin:
   fails_as push-all-tags-none "The push refers to repository [$R/none]|An image does not exist locally with the tag: $R/none" $A push -a "$R/none"
   fails_as push-no-credentials "The push refers to repository [$R/app]|L: Unavailable|push access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials" norm $N push "$R/app:2"
   fails_as pull-missing-tag "Error response from daemon: failed to resolve reference \"$R/app:nosuch\": $R/app:nosuch: not found" $A pull "$R/app:nosuch"
+  # A registry's /v2/ turning a login down is moby's 500 in loginV2's words.
+  eq login-refused "500 {\"message\":\"login attempt to http://localhost:$port/v2/ failed with status: 401 Unauthorized\"}" said POST /auth "{\"username\":\"cs\",\"password\":\"nope\",\"serveraddress\":\"localhost:$port\"}"
+  eq login-accepted '200 {"Status":"Login Succeeded"}' said POST /auth "{\"username\":\"cs\",\"password\":\"cspass\",\"serveraddress\":\"localhost:$port\"}"
   eq pull-missing-tag-status 404 pull_status cs cspass nosuch
   fails_as pull-missing-repository "Error response from daemon: failed to resolve reference \"$R/nosuch:1\": $R/nosuch:1: not found" $A pull "$R/nosuch:1"
   fails_as pull-no-credentials "Error response from daemon: failed to resolve reference \"$R/app:1\": pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials" $N pull "$R/app:1"

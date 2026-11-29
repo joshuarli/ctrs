@@ -102,16 +102,34 @@ pub fn ingest_tar(lease: &Lease, src: impl Read) -> Result<(String, u64), Ingest
     Ok(tee.out.finish()?)
 }
 
-/// Reads an archive into the store. Returns the images it named.
+/// Reads an archive into the store. Returns the images it named. An input
+/// that ends inside the tar fails with `unexpected EOF`, and one with no
+/// manifest with `unrecognized image format`, Docker's words for both.
 ///
 /// What the load wrote is held until its images are recorded; whatever no
 /// image record names then, after a failure too, is collected, so a
 /// crafted archive cannot park up to MAX_TOTAL bytes in the store by
 /// failing late.
 pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
+    struct Ends<R> {
+        inner: R,
+        ended: bool,
+    }
+    impl<R: Read> Read for Ends<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.ended |= n == 0 && !buf.is_empty();
+            Ok(n)
+        }
+    }
     let lease = store.lease();
     let mut loaded: Vec<Image> = Vec::new();
-    load_inner(&lease, archive, &mut loaded).map(|()| loaded)
+    let mut input = Ends { inner: archive, ended: false };
+    let result = load_inner(&lease, &mut input, &mut loaded);
+    result.map(|()| loaded).map_err(|e| match e.kind() {
+        io::ErrorKind::Other | io::ErrorKind::UnexpectedEof if input.ended => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
+        _ => e,
+    })
 }
 
 /// The load itself: read every regular file into the store, then verify the
@@ -160,7 +178,7 @@ fn load_inner(lease: &Lease, archive: impl Read, loaded: &mut Vec<Image>) -> io:
     };
     let Some(manifest) = manifest else {
         if roots.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not an image archive: no manifest.json or index.json"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unrecognized image format"));
         }
         for root in roots {
             let name = root.name.unwrap_or_else(|| root.image.config_digest.clone());
@@ -691,6 +709,24 @@ mod tests {
         assert!(load(&store, bytes.as_slice()).is_err());
         let blobs = std::fs::read_dir(dir.join("blobs/sha256")).map(|d| d.count()).unwrap_or(0);
         assert_eq!(blobs, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_load_that_is_no_image_archive_fails_in_dockers_words() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(2);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, "x", &b"hi"[..]).unwrap();
+        let no_manifest = b.into_inner().unwrap();
+        let cut = &no_manifest[..700];
+        for (input, error) in [(&b"nope"[..], "unexpected EOF"), (cut, "unexpected EOF"), (&b""[..], "unrecognized image format"), (no_manifest.as_slice(), "unrecognized image format")] {
+            assert_eq!(load(&store, input).map_err(|e| e.to_string()).err().as_deref(), Some(error), "{} bytes", input.len());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

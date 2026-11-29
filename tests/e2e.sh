@@ -993,9 +993,7 @@ $D run --rm httpd:2.4-alpine htpasswd -Bbn ctrsuser ctrspass > "$REG/htpasswd" 2
 $D run -d --name reg -p 5055:5000 -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=ctrs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
 ready http://localhost:5055/v2/
 R="env DOCKER_CONFIG=$REG/cfg PATH=$REG/cfg:$PATH $D"
-LOGIN_ERROR='401 Unauthorized'
-if $CTRS_ENGINE; then LOGIN_ERROR='incorrect username or password'; fi
-t login-wrong "$LOGIN_ERROR" bash -c "echo nope | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
+t login-wrong "401 Unauthorized" bash -c "echo nope | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
 t login "Login Succeeded" bash -c "echo ctrspass | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
 t push "digest: sha256:" bash -c "$R tag alpine localhost:5055/team/alp:1 && $R push localhost:5055/team/alp:1 2>&1"
 t push-again "already exists" bash -c "$R push localhost:5055/team/alp:1 2>&1"

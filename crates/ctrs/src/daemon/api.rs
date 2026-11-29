@@ -800,7 +800,12 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn ht
             }
             http::end(w)?;
         }
-        Err(e) => error(w, Error::BadRequest(e.to_string()))?,
+        Err(e) => {
+            http::begin_stream(w, 200, "application/json")?;
+            let message = e.to_string();
+            http::chunk(w, format!("{}\n", json!({"error": message, "errorDetail": {"message": message}})).as_bytes())?;
+            http::end(w)?;
+        }
     }
     // A failed load may leave part of the body unread.
     Ok(Next::Close)
@@ -1104,7 +1109,8 @@ fn auth(req: &Request) -> Result<Value, Error> {
     let creds: ctrs_image::Credentials = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let server = if creds.server_address.is_empty() { "https://index.docker.io/v1/".to_owned() } else { creds.server_address.clone() };
     match Client::new().with_credentials(Some(creds)).login(&server) {
-        Ok(()) => Ok(json!({"Status": "Login Succeeded", "IdentityToken": ""})),
+        Ok(()) => Ok(json!({"Status": "Login Succeeded"})),
+        Err(e @ ctrs_image::registry::Error::LoginRefused { .. }) => Err(Error::Io(io::Error::other(e.to_string()))),
         Err(ctrs_image::registry::Error::Status { status: 401 | 403, body, .. }) => {
             Err(Error::Unauthorized(if body.is_empty() { "unauthorized: incorrect username or password".into() } else { body }))
         }
@@ -1731,7 +1737,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             let driver_opts = &volume_options["DriverConfig"];
             match driver_opts["Name"].as_str().unwrap_or("") {
                 "" | "local" => {}
-                d => return Err(Error::BadRequest(format!("Ctrs supports only local volumes, not {d}"))),
+                d => return Err(no_volume_plugin(src, d)),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
             engine.volume_ensure_with(src, volume_options["Labels"].clone(), options)?;
@@ -1806,6 +1812,12 @@ fn volume_json(v: &super::volumes::Volume) -> Value {
 
 /// Cluster volumes (`ClusterVolumeSpec`, API 1.42) are Swarm's, and this
 /// engine is never a swarm manager.
+/// moby's answer for a volume driver that is not `local`: Docker looks it
+/// up as a plugin, and ctrs has none.
+fn no_volume_plugin(name: &str, driver: &str) -> Error {
+    Error::NotFound(format!("create {name}: error looking up volume plugin {driver}: plugin \"{driver}\" not found"))
+}
+
 const NOT_A_SWARM_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
 
 fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -1813,14 +1825,14 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if !body["ClusterVolumeSpec"].is_null() && req.api_at_least("1.42") {
         return Err(Error::Unavailable(NOT_A_SWARM_MANAGER.into()));
     }
-    match body["Driver"].as_str().unwrap_or("local") {
-        "" | "local" => {}
-        d => return Err(Error::BadRequest(format!("Ctrs supports only local volumes, not {d}"))),
-    }
     let name = match body["Name"].as_str().unwrap_or("") {
         "" => super::engine::random_hex(32),
         n => n.to_owned(),
     };
+    match body["Driver"].as_str().unwrap_or("local") {
+        "" | "local" => {}
+        d => return Err(no_volume_plugin(&name, d)),
+    }
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(|e| Error::BadRequest(format!("create {name}: {e}")))?;
     let v = engine.volume_ensure_with(&name, body["Labels"].clone(), options)?;
     Ok(volume_json(&v))
@@ -2041,7 +2053,7 @@ fn check_resources(h: &Value, update: bool, cpus: usize, warnings: &mut Vec<Stri
         return bad("Conflicting options: Nano CPUs and CPU Quota cannot both be set".into());
     }
     if nano < 0 || nano > cpus as i64 * 1_000_000_000 {
-        return bad(format!("Range of CPUs is from 0.01 to {cpus}.00, as there are only {cpus} CPUs available"));
+        return bad(format!("range of CPUs is from 0.01 to {cpus}.00, as there are only {cpus} CPUs available"));
     }
     if period != 0 && !(1000..=1_000_000).contains(&period) {
         return bad("CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)".into());
@@ -2123,6 +2135,21 @@ fn set_cpu(l: &mut super::engine::Limits, nano: i64, quota: i64, period: i64) {
     }
     if period > 0 {
         l.cpu_period = period as u32;
+    }
+}
+
+/// moby's `validateRestartPolicy`, at create and update: a known policy,
+/// a retry count only for `on-failure`, and never a negative one. An empty
+/// name takes any count, as releases before 25.0 sent it.
+pub(super) fn check_restart_policy(policy: &Value) -> Result<(), Error> {
+    let retries = policy["MaximumRetryCount"].as_i64().unwrap_or(0);
+    let refuse = |why: String| Err(Error::BadRequest(format!("invalid restart policy: {why}")));
+    match policy["Name"].as_str().unwrap_or_default() {
+        "no" | "always" | "unless-stopped" if retries < 0 => refuse("maximum retry count can only be used with 'on-failure' and cannot be negative".into()),
+        "no" | "always" | "unless-stopped" if retries != 0 => refuse("maximum retry count can only be used with 'on-failure'".into()),
+        "on-failure" if retries < 0 => refuse("maximum retry count cannot be negative".into()),
+        "" | "no" | "always" | "unless-stopped" | "on-failure" => Ok(()),
+        name => refuse(format!("unknown policy '{name}'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'")),
     }
 }
 
@@ -2240,6 +2267,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         return Err(Error::BadRequest("no image specified".into()));
     }
     let host = &body["HostConfig"];
+    check_restart_policy(&host["RestartPolicy"])?;
     let network_mode = match host["NetworkMode"].as_str().unwrap_or("default") {
         _ if body["NetworkDisabled"].as_bool() == Some(true) => "none".to_owned(),
         "" | "default" => "bridge".to_owned(),
@@ -2444,9 +2472,6 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         },
         declared,
     };
-    if !matches!(spec.restart.name.as_str(), "no" | "always" | "unless-stopped" | "on-failure") {
-        return Err(Error::BadRequest(format!("invalid restart policy {}", spec.restart.name)));
-    }
     if spec.auto_remove && spec.restart.name != "no" {
         return Err(Error::BadRequest("can't create 'AutoRemove' container with restart policy".into()));
     }
@@ -3192,7 +3217,8 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let name = body["Name"].as_str().unwrap_or_default();
     match body["Driver"].as_str().unwrap_or("bridge") {
         "" | "bridge" => {}
-        d => return Err(Error::BadRequest(format!("Ctrs supports only bridge networks, not {d}"))),
+        d @ ("host" | "null" | "overlay" | "macvlan" | "ipvlan") => return Err(Error::BadRequest(format!("Ctrs supports only bridge networks, not {d}"))),
+        d => return Err(Error::NotFound(format!("plugin \"{d}\" not found"))),
     }
     let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"]).map_err(Error::BadRequest)?;
     let settings = super::network::Settings {
@@ -4290,7 +4316,7 @@ mod resource_tests {
         assert_eq!(refused(json!({"CpusetCpus": "abc"}), false), "Invalid value abc for cpuset cpus: invalid format: abc");
         assert_eq!(refused(json!({"CpusetCpus": "3-1"}), false), "Invalid value 3-1 for cpuset cpus: invalid range format: 3-1");
         assert_eq!(refused(json!({"CpusetMems": "x"}), false), "Invalid value x for cpuset mems: invalid format: x");
-        assert_eq!(refused(json!({"NanoCpus": 7_000_000_000i64}), false), "Range of CPUs is from 0.01 to 6.00, as there are only 6 CPUs available");
+        assert_eq!(refused(json!({"NanoCpus": 7_000_000_000i64}), false), "range of CPUs is from 0.01 to 6.00, as there are only 6 CPUs available");
         assert_eq!(refused(json!({"NanoCpus": 1_000_000_000, "CpuQuota": 50_000}), false), "Conflicting options: Nano CPUs and CPU Quota cannot both be set");
         assert_eq!(refused(json!({"CpuPeriod": 500}), false), "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)");
         assert_eq!(refused(json!({"CpuQuota": 500}), false), "CPU cfs quota can not be less than 1ms (i.e. 1000)");

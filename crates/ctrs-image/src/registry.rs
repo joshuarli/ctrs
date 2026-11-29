@@ -39,6 +39,8 @@ pub enum Error {
     NoBasicCredentials,
     /// The registry turned the password down.
     CredentialsRefused,
+    /// The registry's `/v2/` answered a login with `status`, not 200.
+    LoginRefused { url: String, status: u16 },
     Io(io::Error),
     /// Stopped by its [`Cancel`]; nothing was recorded.
     Cancelled,
@@ -62,6 +64,7 @@ impl fmt::Display for Error {
             Error::NotFound(e) | Error::Unresolved(e) => write!(f, "{e}"),
             Error::NoBasicCredentials => write!(f, "authorization failed: no basic auth credentials"),
             Error::CredentialsRefused => write!(f, "unauthorized: incorrect username or password"),
+            Error::LoginRefused { url, status } => write!(f, "login attempt to {url} failed with status: {status} {}", status_text(*status)),
             Error::Io(e) => write!(f, "{e}"),
             Error::Cancelled => write!(f, "pull cancelled"),
         }
@@ -69,6 +72,23 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Go's `http.StatusText` for the statuses a registry answers a login with.
+fn status_text(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
@@ -1044,13 +1064,13 @@ impl Client {
                     let again = self.transport.send(Request::get(url.clone()).header("Authorization", auth))?;
                     return match again.status {
                         200 => Ok(()),
-                        s => Err(Error::Status { url, status: s, body: "unauthorized: incorrect username or password".into() }),
+                        status => Err(Error::LoginRefused { url, status }),
                     };
                 }
                 // A token for no particular repository proves the password.
                 self.token(&parse_challenge(&challenge), None, host).map(|_| ())
             }
-            s => Err(Error::Status { url, status: s, body: String::new() }),
+            status => Err(Error::LoginRefused { url, status }),
         }
     }
 
