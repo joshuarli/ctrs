@@ -28,8 +28,10 @@ const WHATS_NEXT: &str = "\n\x1b[1mWhat's next:\x1b[0m\n";
 #[derive(Clone, Debug)]
 pub enum Invoked {
     /// A command of this client: its path without the program (`ps`,
-    /// `image ls`), its flags, and what its flags parsed to once they did.
-    Command { path: String, specs: &'static [Spec], parsed: Option<Parsed> },
+    /// `image ls`), its flags and Docker's help for them, what its flags
+    /// parsed to once they did, and the values it gave flags as it began
+    /// to run.
+    Command { path: String, specs: &'static [Spec], help: &'static str, parsed: Option<Parsed>, set: Vec<(&'static str, String)> },
     /// A plugin, with the arguments after the global options, its name
     /// first.
     Plugin { args: Vec<String> },
@@ -55,14 +57,14 @@ fn enabled(cli: &Cli) -> bool {
 /// The error then leaves nothing more to print.
 pub fn after(cli: &mut Cli, result: Result<(), Failure>) -> Result<(), Failure> {
     let Some(invoked) = cli.invoked.take() else { return result };
-    if !streams::STDOUT.is_terminal() || !enabled(cli) {
+    if !streams::STDOUT.is_terminal() || !enabled(cli) || matches!(&result, Err(Failure { exit: Exit::Abort(_), .. })) {
         return result;
     }
     let (error, result) = match result {
         Ok(()) => (String::new(), Ok(())),
         Err(failure) if failure.message.is_empty() => {
             let code = match failure.exit {
-                Exit::Code(code) => i32::from(code),
+                Exit::Code(code) | Exit::Abort(code) => i32::from(code),
                 Exit::Signal(signal) => 128 + signal,
             };
             (format!("exited with code {code}"), Err(failure))
@@ -261,16 +263,46 @@ fn command_name(invoked: &Invoked) -> String {
     }
 }
 
-/// What pflag's `Value.String` gives for a flag of `type_name` at its
-/// type's zero value; this client does not hold the flags' own defaults.
+/// What pflag's `Value.String` gives for a flag of `type_name` left at a
+/// default Docker's help does not print, which pflag reads as a zero value.
 fn zero_value(type_name: &str) -> &'static str {
     match type_name {
-        "list" | "stringSlice" | "strings" | "stringArray" | "filter" | "ulimit" | "mount" | "port" | "gpu-request" | "pref" | "weight-device" | "throttled-device" => "[]",
-        "int" | "uint" | "int64" | "uint16" | "uint64" | "bytes" | "decimal" => "0",
+        "strings" | "stringSlice" | "stringArray" | "stringToString" | "ipSlice" | "ipNetSlice" | "ulimit" | "weight-device" | "throttled-device" => "[]",
+        "int" | "uint" | "int64" | "uint16" | "uint64" | "bytes" => "0",
         "duration" => "0s",
         "map" => "map[]",
+        "ip" | "umask" => "<nil>",
         _ => "",
     }
+}
+
+/// The default Docker's help prints for `--long`: pflag's `(default X)`
+/// at the end of the flag's description, which a string flag quotes and a
+/// boolean flag prints only as `true`.
+fn help_default(help: &str, long: &str, string_flag: bool) -> Option<String> {
+    let mut lines = help.lines().skip_while(|line| flag_name(line) != Some(long));
+    let first = lines.next()?;
+    let mut text = first.trim().to_owned();
+    for line in lines.take_while(|line| flag_name(line).is_none() && line.starts_with("       ")) {
+        text.push(' ');
+        text.push_str(line.trim());
+    }
+    let value = text.strip_suffix(')')?.rsplit_once("(default ")?.1;
+    if !string_flag {
+        return Some(value.to_owned());
+    }
+    let quoted = value.strip_prefix('"')?.strip_suffix('"')?;
+    Some(quoted.replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+/// The long name of the flag a help line begins, if it begins one: pflag
+/// indents `-s, --name` by two spaces and `--name` by six.
+fn flag_name(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("  -") {
+        Some(short) if !short.starts_with('-') => short.get(1..)?.strip_prefix(", --")?,
+        _ => line.strip_prefix("      --")?,
+    };
+    rest.split([' ', '=']).next()
 }
 
 /// The hook functions of `ParseTemplate`: `command`, and `flagValue` and
@@ -282,13 +314,20 @@ fn hook_function(invoked: &Invoked, function: &str, args: &[Value]) -> Result<Va
         "command" => Ok(Value::Str(command_name(invoked))),
         "flagValue" | "flag" => {
             let name = args.last().map(Value::sprint).unwrap_or_default();
-            let Invoked::Command { specs, parsed, .. } = invoked else { return Err(format!("{parse_error}: flagValue: no flags found")) };
+            let Invoked::Command { specs, help, parsed, set, .. } = invoked else { return Err(format!("{parse_error}: flagValue: no flags found")) };
+            if name == "help" {
+                return Ok(Value::Str(parsed.as_ref().is_some_and(|p| p.help).to_string()));
+            }
             let Some(spec) = specs.iter().find(|s| s.long == name) else { return Err(format!("{parse_error}: flagValue: no flags found")) };
+            if let Some((_, value)) = set.iter().find(|(long, _)| *long == name) {
+                return Ok(Value::Str(value.clone()));
+            }
             let given = parsed.as_ref().and_then(|p| p.last(&name));
+            let default = || help_default(help, &name, spec.kind == Kind::Value("string"));
             Ok(Value::Str(match (&spec.kind, given) {
-                (Kind::Bool, given) => given.unwrap_or("false").to_owned(),
                 (_, Some(value)) => value.to_owned(),
-                (Kind::Value(type_name), None) => zero_value(type_name).to_owned(),
+                (Kind::Bool, None) => default().filter(|d| d == "true").unwrap_or_else(|| "false".to_owned()),
+                (Kind::Value(type_name), None) => default().unwrap_or_else(|| zero_value(type_name).to_owned()),
             }))
         }
         _ => {
@@ -302,5 +341,34 @@ fn hook_function(invoked: &Invoked, function: &str, args: &[Value]) -> Result<Va
                 None => Err(format!("{parse_error}: arg: {n}th argument not set")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HELP: &str = "List things
+
+Options:
+  -a, --all             Show all containers (default shows just running)
+      --driver string   Driver to manage the
+                        network (default \"bridge\")
+  -n, --last int        Show n last created containers (includes all
+                        states) (default -1)
+      --human           Print sizes and dates in human readable format
+                        (default true)
+      --format string   Format output:
+                        'table':   with column headers (default)
+";
+
+    #[test]
+    fn help_defaults_are_pflags_default_suffix() {
+        assert_eq!(help_default(HELP, "driver", true).as_deref(), Some("bridge"), "a string default is unquoted, across a wrapped line");
+        assert_eq!(help_default(HELP, "last", false).as_deref(), Some("-1"));
+        assert_eq!(help_default(HELP, "human", false).as_deref(), Some("true"));
+        assert_eq!(help_default(HELP, "format", true), None, "a description's own (default) is no default");
+        assert_eq!(help_default(HELP, "all", false).as_deref(), Some("shows just running"), "prose is read as text; flagValue keeps only true for a boolean");
+        assert_eq!(help_default(HELP, "nosuch", false), None);
     }
 }

@@ -179,7 +179,7 @@ impl Api {
     /// `DOCKER_CUSTOM_HEADERS`), the host itself and a socket path too long
     /// to use, then `api_version` (`DOCKER_API_VERSION`).
     pub fn new(endpoint: &Endpoint, config_dir: &Path, env: &Environment, headers: Result<Vec<(String, String)>, String>, api_version: Option<&str>) -> Result<Api, Failure> {
-        let fail = |detail: String| Failure::general(format!("Failed to initialize: {detail}"));
+        let fail = Failure::initialize;
         let material = endpoint.tls_material(config_dir).map_err(|e| fail(format!("unable to resolve docker endpoint: {e}")))?;
         if endpoint.source != Source::CtrsDefault {
             gourl::Url::parse(&endpoint.host).map_err(fail)?;
@@ -220,7 +220,7 @@ impl Api {
             let trimmed = raw.trim();
             let value = trimmed.strip_prefix('v').unwrap_or(trimmed);
             if !value.is_empty() {
-                let version = parse_api_version(value).map_err(|e| Failure::general(format!("Failed to initialize: invalid API version ({trimmed}): {e}")))?;
+                let version = parse_api_version(value).map_err(|e| Failure::initialize(format!("invalid API version ({trimmed}): {e}")))?;
                 api.version = version;
                 api.negotiated = true;
             }

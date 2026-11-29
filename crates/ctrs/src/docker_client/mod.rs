@@ -71,6 +71,9 @@ use flags::Spec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     Code(u8),
+    /// This status at once, as the Docker CLI's `os.Exit` from `Client()`
+    /// ends it after `Failed to initialize`: no plugin hook runs.
+    Abort(u8),
     /// Die by this signal, as Docker does on a write to a closed stdout.
     Signal(i32),
 }
@@ -91,6 +94,12 @@ impl Failure {
     /// Docker's ordinary failure, status 1.
     pub fn general(message: impl Into<String>) -> Self {
         Failure::new(1, message)
+    }
+
+    /// `Failed to initialize: DETAIL`, status 1: the client could not be
+    /// made, and the run ends there, as the Docker CLI's `Client()` exits.
+    pub fn initialize(detail: impl std::fmt::Display) -> Self {
+        Failure { exit: Exit::Abort(1), message: format!("Failed to initialize: {detail}") }
     }
 
     /// A usage error (status 125) with Docker's usage footer for the
@@ -319,14 +328,18 @@ pub struct CommandSpec {
 }
 
 /// Parses a native command's arguments. Returns `None` after printing its
-/// help for `--help`/`-h`; errors are Docker's usage errors.
+/// help for `--help`/`-h`; errors are Docker's usage errors. For the plugin
+/// hooks it records the command, and once its arguments are accepted the
+/// values Docker's commands give their flags as they begin to run:
+/// `context ls` formats as a table, and `ps` takes `config.json`'s
+/// `psFormat`, when no format is given.
 pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<Option<flags::Parsed>, Failure> {
     let program = cli.program.clone();
     let usage = format!("{program} {}", spec.usage.replace("{program}", &program));
     let path = format!("{program} {}", spec.path);
-    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, parsed: None });
+    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, help: spec.help, parsed: None, set: Vec::new() });
     let parsed = flags::parse(spec.flags, args, spec.interspersed).map_err(|e| Failure::usage(&e, &usage, &path))?;
-    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, parsed: Some(parsed.clone()) });
+    cli.invoked = Some(hooks::Invoked::Command { path: spec.path.to_owned(), specs: spec.flags, help: spec.help, parsed: Some(parsed.clone()), set: Vec::new() });
     if parsed.help {
         let deprecated = "Flag shorthand -h has been deprecated, use --help\n".repeat(args.iter().filter(|a| a.as_str() == "-h").count());
         let mut help = spec.help;
@@ -352,10 +365,19 @@ pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Resu
         Arity::CobraExactly(want) if n != want => Some(format!("accepts {want} arg(s), received {n}")),
         Arity::None | Arity::AtMost(_) | Arity::AtLeast(_) | Arity::Exactly(_) | Arity::Between(..) | Arity::CobraExactly(_) => None,
     };
-    match error {
-        Some(message) => Err(Failure::general(message)),
-        None => Ok(Some(parsed)),
+    if let Some(message) = error {
+        return Err(Failure::general(message));
     }
+    let format_given = parsed.last("format").is_some_and(|f| !f.is_empty());
+    let set = match spec.path {
+        "context ls" if !format_given => vec![("format", "table".to_owned())],
+        "ps" | "container ls" if !format_given => vec![("format", cli.config.ps_format.clone().unwrap_or_default())],
+        _ => Vec::new(),
+    };
+    if let Some(hooks::Invoked::Command { set: ran, .. }) = cli.invoked.as_mut() {
+        *ran = set;
+    }
+    Ok(Some(parsed))
 }
 
 /// A command's implementation; `args` follow its name.
@@ -565,7 +587,7 @@ pub fn finish(result: Result<(), Failure>) -> ExitCode {
         let _ = writeln!(io::stderr(), "{}", failure.message);
     }
     match failure.exit {
-        Exit::Code(code) => ExitCode::from(code),
+        Exit::Code(code) | Exit::Abort(code) => ExitCode::from(code),
         Exit::Signal(signal) => {
             // SAFETY: `signal` is a valid signal number and SIG_DFL installs
             // no handler, so no code runs asynchronously.

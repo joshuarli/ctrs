@@ -814,6 +814,8 @@ def case_hooks(c: Case) -> None:
         ('too many lines', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_PROBE': json.dumps({'Type': 0, 'Template': 'a\n' * 11})}, ['context', 'ls', '-q']),
         ('a failing hook', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'context ls'}}}, {'STUB_HOOK_EXIT': '3'}, ['-D', 'context', 'ls', '-q']),
         ('a plugin command', {'features': {'hooks': 'true'}, 'plugins': {'other': {'hooks': 'probe sub'}}}, {}, ['probe', 'sub', '--flag', '-x', 'value']),
+        ('a client that cannot be made', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'ps', 'error-hooks': 'ps'}}}, {}, ['-H', 'tcp://a:b:c', 'ps']),
+        ('TLS files that cannot be read', {'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': 'ps', 'error-hooks': 'ps'}}}, {'DOCKER_CERT_PATH': '/nonexistent'}, ['--tls', 'ps']),
     ]
     for label, config, extra, args in runs:
         c.config(config)
@@ -828,6 +830,52 @@ def case_hooks(c: Case) -> None:
     for which in ('docker', 'ctrs'):
         _, _, _, records = c.run(which, ['context', 'ls', '-q'], c.env(**answers))
         same(f'{which} off a terminal asks no plugin', [], [r for r in records if r['event'] == 'hook'])
+
+
+# Native command paths whose flags case_hook_flag_defaults asks for.
+HOOK_COMMANDS = [
+    'attach', 'commit', 'cp', 'create', 'diff', 'events', 'exec', 'export', 'history', 'images', 'import', 'info', 'inspect', 'kill', 'load', 'login',
+    'logout', 'logs', 'pause', 'port', 'ps', 'pull', 'push', 'rename', 'restart', 'rm', 'rmi', 'run', 'save', 'search', 'start', 'stats', 'stop', 'tag',
+    'top', 'unpause', 'update', 'version', 'wait', 'container ls', 'container prune', 'context create', 'context export', 'context import',
+    'context inspect', 'context ls', 'context rm', 'context show', 'context update', 'context use', 'image ls', 'image prune', 'image inspect',
+    'manifest annotate', 'manifest create', 'manifest inspect', 'manifest push', 'manifest rm', 'network connect', 'network create',
+    'network disconnect', 'network inspect', 'network ls', 'network prune', 'network rm', 'system df', 'system events', 'system info', 'system prune',
+    'volume create', 'volume inspect', 'volume ls', 'volume prune', 'volume rm',
+]
+
+
+def docker_flags(c: Case, words: list[str]) -> list[str]:
+    """The long flags the pinned Docker CLI's help lists for a command."""
+    _, out, _, _ = c.run('docker', [*words, '--help'], c.env())
+    return re.findall(r'^ {2}(?:-\w, | {4})--([a-z0-9-]+)', out.decode(), re.M)
+
+
+def hook_message(err: str) -> str:
+    """The message lines a hook printed under What's next."""
+    _, _, after = err.partition("What's next:")
+    return after
+
+
+def case_hook_flag_defaults(c: Case) -> None:
+    """flagValue of every flag of each command, none of them given: the
+    value pflag's Value.String gives after the command ran, its default
+    or what the command set it to, as hooks see it after an error or a
+    success without an engine."""
+    c.plugin(c.extra, 'probe')
+    differ = []
+    for path in HOOK_COMMANDS:
+        words = path.split()
+        flags = docker_flags(c, words)
+        template = '|'.join(f'{f}={{{{flagValue "{f}"}}}}' for f in flags)
+        c.config({'features': {'hooks': 'true'}, 'psFormat': 'table {{.Names}}', 'plugins': {'probe': {'hooks': path, 'error-hooks': path}}})
+        env = c.env(STUB_HOOK_PROBE=json.dumps({'Type': 0, 'Template': template}), DOCKER_HOST=f'unix://{c.world.short_tmp}/absent.sock')
+        got = {which: hook_message(on_terminal(c, which, words, env)[2]).strip() for which in ('docker', 'ctrs')}
+        if got['docker'] != got['ctrs']:
+            docker, ctrs = (dict(w.split('=', 1) for w in got[which].removeprefix('\x1b[0m').strip().split('|') if '=' in w) for which in ('docker', 'ctrs'))
+            wrong = {f: (docker.get(f), ctrs.get(f)) for f in flags if docker.get(f) != ctrs.get(f)}
+            differ.append(f'{path}: {wrong if docker and ctrs else got}')
+    if differ:
+        raise Fail('flagValue differs (flag: (docker, ctrs)):\n  ' + '\n  '.join(differ))
 
 
 CASES = {name[5:]: fn for name, fn in globals().items() if name.startswith('case_')}

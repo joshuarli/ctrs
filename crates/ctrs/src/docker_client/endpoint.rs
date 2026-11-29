@@ -183,7 +183,7 @@ fn from_context(name: &str, config_dir: &Path) -> Result<Endpoint, Failure> {
 }
 
 fn initialize(detail: &str) -> Failure {
-    Failure::general(format!("Failed to initialize: {detail}"))
+    Failure::initialize(detail)
 }
 
 impl Endpoint {
