@@ -91,6 +91,45 @@ impl Plug {
     }
 }
 
+/// What an endpoint asks of its interface in the container: its name and
+/// its interface sysctls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Iface<'a> {
+    pub name: String,
+    sysctls: Vec<&'a str>,
+}
+
+impl<'a> Iface<'a> {
+    /// From the network's settings; the name is `eth<n>` unless one is given.
+    pub fn from_opts(opts: ctrs_proto::StrList<'a>, n: u32) -> Iface<'a> {
+        use ctrs_proto::net_opts as k;
+        Iface { name: k::values(opts, k::IFNAME).next().map_or_else(|| format!("eth{n}"), str::to_owned), sysctls: k::values(opts, k::SYSCTL).collect() }
+    }
+}
+
+/// Writes an endpoint's `net.X.Y.IFNAME.Z=V` sysctls for `ifname`, in the
+/// calling thread's network namespace, with libnetwork's checks and words.
+fn write_iface_sysctls(ifname: &str, sysctls: &[&str]) -> io::Result<()> {
+    for sc in sysctls {
+        let Some((key, value)) = sc.split_once('=') else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected sysctl '{sc}' to have format name=value")));
+        };
+        let parts: Vec<&str> = key.split('.').collect();
+        if parts.len() != 5 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected sysctl '{sc}' to have format net.X.Y.IFNAME.Z")));
+        }
+        let path = format!("/proc/sys/{}/{}/{}/{ifname}/{}", parts[0], parts[1], parts[2], parts[4]);
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{path} is not a sysctl file")));
+        }
+        let current = std::fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("unable to read '{path}': {}", super::hostopts::errno_text(&e))))?;
+        if current.trim() != value {
+            std::fs::write(&path, value).map_err(|e| io::Error::new(e.kind(), format!("unable to write to '{path}': {}", super::hostopts::errno_text(&e))))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn ip6_str(a: [u8; 16]) -> String {
     std::net::Ipv6Addr::from(a).to_string()
 }
@@ -666,8 +705,9 @@ pub fn attach_container(
     mac: Option<[u8; 6]>,
     v6: Option<Ip6>,
     plug: Plug,
+    iface: &Iface<'_>,
 ) -> io::Result<()> {
-    attach(bridges, bridge, host_ifname, pid, 0, ip, prefix, gateway, mac, v6, plug)
+    attach(bridges, bridge, host_ifname, pid, 0, ip, prefix, gateway, mac, v6, plug, iface)
 }
 
 /// Plugs the container into `bridge` as `eth{n}`. Only `eth0` gets the
@@ -679,25 +719,36 @@ pub fn attach_container(
 /// IPv6-only network `ip` is only the name the container is kept by (its
 /// MAC is made from it): neither the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
-pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug) -> io::Result<()> {
+pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
+    let bridge_index = bridges.ensure(bridge, (!plug.no_ipv4).then_some(gateway), prefix, v6)?;
+    let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
+    plug_in(bridge_index, &netns, host_ifname, n, ip, prefix, gateway, mac, v6, plug, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plug_in(bridge_index: i32, netns: &std::fs::File, host_ifname: &str, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
     let Plug { internal, no_ipv4, mtu, isolated } = plug;
     let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
-    let bridge_index = bridges.ensure(bridge, (!no_ipv4).then_some(gateway), prefix, v6)?;
-    let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     // A stopped container's veth may still hold this address and MAC.
     delete_retired(&mut host);
-    let ifname = format!("eth{n}");
+    let ifname = iface.name.as_str();
     let port = if isolated { netlink::Port::Isolated } else { netlink::Port::Open };
-    netlink::create_veth(&mut host, host_ifname, bridge_index, &netns, mtu.unwrap_or(CONTAINER_MTU), &ifname, mac, port)?;
+    netlink::create_veth(&mut host, host_ifname, bridge_index, netns, mtu.unwrap_or(CONTAINER_MTU), ifname, mac, port).map_err(|e| match e.raw_os_error() {
+        // The kernel judges the container side's name as it makes the pair,
+        // where libnetwork renames it after: say it as the rename.
+        Some(libc::EEXIST | libc::ERANGE | libc::EINVAL) => io::Error::new(e.kind(), format!("error renaming interface \"{host_ifname}\" to \"{ifname}\": {}", super::hostopts::errno_text(&e))),
+        _ => e,
+    })?;
     // By name: a new namespace may have tunl0, gre0 … before it.
-    let index = netlink::index_in(&netns, &ifname)?;
+    let index = netlink::index_in(netns, ifname)?;
     if v6.is_none() {
         // Before it is up, so it never gets a link-local address. A kernel
         // without IPv6 has no such file, and nothing to turn off.
-        let _ = netlink::in_netns(&netns, || sys::write_file(&format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6"), "1"));
+        let _ = netlink::in_netns(netns, || sys::write_file(&format!("/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6"), "1"));
     }
-    let mut inner = Netlink::open_in(&netns)?;
+    netlink::in_netns(netns, || write_iface_sysctls(ifname, &iface.sysctls))?;
+    let mut inner = Netlink::open_in(netns)?;
     netlink::set_up(&mut inner, 1)?; // lo
     if !no_ipv4 {
         netlink::add_address(&mut inner, index, ip, prefix)?;

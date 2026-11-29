@@ -436,6 +436,34 @@ pub fn set_rlimits(rlimits: &[(u32, u64, u64)]) -> io::Result<()> {
 /// that match Docker's.
 pub fn errno_text(e: &io::Error) -> String {
     let Some(n) = e.raw_os_error() else { return e.to_string() };
+    // Go keeps glibc's wording; musl's strerror words these differently.
+    let go = match n {
+        libc::EIO => "input/output error",
+        libc::ECHILD => "no child processes",
+        libc::ENOMEM => "cannot allocate memory",
+        libc::EBUSY => "device or resource busy",
+        libc::EXDEV => "invalid cross-device link",
+        libc::ENOTTY => "inappropriate ioctl for device",
+        libc::EMFILE => "too many open files",
+        libc::ESPIPE => "illegal seek",
+        libc::EDOM => "numerical argument out of domain",
+        libc::ERANGE => "numerical result out of range",
+        libc::ENAMETOOLONG => "file name too long",
+        libc::ELOOP => "too many levels of symbolic links",
+        libc::EOVERFLOW => "value too large for defined data type",
+        libc::EILSEQ => "invalid or incomplete multibyte or wide character",
+        libc::ENOTSOCK => "socket operation on non-socket",
+        libc::EOPNOTSUPP => "operation not supported",
+        libc::EADDRINUSE => "address already in use",
+        libc::EADDRNOTAVAIL => "cannot assign requested address",
+        libc::ENETUNREACH => "network is unreachable",
+        libc::ETIMEDOUT => "connection timed out",
+        libc::EHOSTUNREACH => "no route to host",
+        _ => "",
+    };
+    if !go.is_empty() {
+        return go.to_owned();
+    }
     // SAFETY: strerror returns a valid NUL-terminated string for any errno.
     let s = unsafe { std::ffi::CStr::from_ptr(libc::strerror(n)) }.to_string_lossy().into_owned();
     let mut c = s.chars();
@@ -494,6 +522,16 @@ mod tests {
         let mut buf = Vec::new();
         ctrs_proto::encode_retain(&mut buf, lines);
         buf
+    }
+
+    #[test]
+    fn errnos_read_as_go_prints_them() {
+        let text = |n| errno_text(&io::Error::from_raw_os_error(n));
+        assert_eq!(text(libc::ENOENT), "no such file or directory");
+        assert_eq!(text(libc::EEXIST), "file exists");
+        assert_eq!(text(libc::ERANGE), "numerical result out of range");
+        assert_eq!(text(libc::ELOOP), "too many levels of symbolic links");
+        assert_eq!(errno_text(&io::Error::other("as said")), "as said");
     }
 
     #[test]

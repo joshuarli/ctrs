@@ -1035,14 +1035,15 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 Ok(Msg::NetAttach { id, ifname, net: n }) => match running_pid(&procs, id) {
                     Some(pid) => {
                         let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
-                        let host_if = extra_veth(id, num);
+                        let host_if = ctrs_proto::extra_veth(id, num);
                         // A previous run's veth can outlive its namespace for a moment;
                         // the name is this container's own, so it can go.
                         let _ = net::detach(&host_if);
                         let mac = ctrs_proto::net_opts::values(n.opts, ctrs_proto::net_opts::MAC).next().and_then(net::parse_mac);
                         let v6 = net::Ip6::from_opts(n.opts);
                         let plug = net::Plug::from_opts(n.opts);
-                        let attached = net::attach(&mut bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, v6, plug)
+                        let iface = net::Iface::from_opts(n.opts, num);
+                        let attached = net::attach(&mut bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, v6, plug, &iface)
                             .and_then(|()| if plug.no_ipv4 { Ok(()) } else { dns.serve(n.bridge, n.gateway) })
                             .and_then(|()| std::fs::File::open(format!("/proc/{pid}/ns/net")).and_then(|ns| dns.serve_in(&ns, pid, n.ip, n.bridge)));
                         match attached {
@@ -1059,7 +1060,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                                 }
                                 Msg::Ack.encode(&mut out)
                             }
-                            Err(e) => Msg::Error(&format!("connect: {e}")).encode(&mut out),
+                            Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
                         }
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
@@ -1083,7 +1084,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                         let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
                         dns.unregister(bridge, ip);
                         dns.leave(pid, bridge);
-                        let host_if = extra_veth(id, num);
+                        let host_if = ctrs_proto::extra_veth(id, num);
                         if let Some(p) = procs.get_mut(&pid) {
                             p.run.dns_entries.retain(|(b, a)| !(b == bridge && *a == ip));
                             p.run.veths.retain(|v| *v != host_if);
@@ -1149,12 +1150,6 @@ fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid
 fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::path::PathBuf> {
     procs.values().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
 }
-
-/// The host side of a container's `eth{n}` for n > 0: 15 characters at most.
-fn extra_veth(id: &str, n: u32) -> String {
-    format!("kx{}{n}", &id[..id.len().min(9)])
-}
-
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
     Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None }

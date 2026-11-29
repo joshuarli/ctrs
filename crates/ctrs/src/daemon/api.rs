@@ -2,7 +2,7 @@
 //! `rm`, `images`, `pull`, `rmi`, `version` and `info` use. Anything else
 //! answers 404 with a message saying Ctrs does not support it yet.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -2193,6 +2193,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut ipv4_address = String::new();
     let mut ipv6_address = String::new();
     let mut mac_address = body["MacAddress"].as_str().unwrap_or_default().to_owned();
+    let mut endpoint_driver_opts = None;
     if let Some(eps) = body["NetworkingConfig"]["EndpointsConfig"].as_object() {
         for (net, ep) in eps {
             if net.starts_with("container:") {
@@ -2204,6 +2205,9 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             let found = engine.lock_net().find(net).cloned().ok_or_else(|| Error::NotFound(format!("network {net} not found")))?;
             let canonical = found.name.clone();
             let requested = endpoint(ep, canonical.clone())?;
+            if let Some(e) = super::engine::endpoint_settings_error(requested.driver_opts.as_ref()) {
+                return Err(Error::BadRequest(format!("invalid config for network {net}: {e}")));
+            }
             let (names, ip, ip6, mac) = (requested.aliases.clone(), requested.ipv4_address.clone(), requested.ipv6_address.clone(), requested.mac_address.clone());
             if let Some(a) = super::network::parse_ip(&ip) {
                 found.check_static(a).map_err(Error::BadRequest)?;
@@ -2215,6 +2219,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 aliases.extend(names);
                 ipv4_address = ip;
                 ipv6_address = ip6;
+                endpoint_driver_opts = requested.driver_opts;
                 if !mac.is_empty() {
                     mac_address = mac;
                 }
@@ -2358,6 +2363,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         ipv4_address,
         ipv6_address,
         mac_address,
+        endpoint_driver_opts,
         dns: strings(&host["Dns"]).unwrap_or_default(),
         dns_search: strings(&host["DnsSearch"]).unwrap_or_default(),
         dns_options: strings(&host["DnsOptions"]).unwrap_or_default(),
@@ -2630,7 +2636,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
     }
     let running = c.status == Status::Running;
     let mut out = serde_json::Map::new();
-    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, echo: Option<&super::engine::ExtraNetwork>| {
+    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>| {
         let net = networks.iter().find(|n| n.name == name || n.id == name);
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
         let ip6 = ip6.filter(|_| running);
@@ -2644,9 +2650,9 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             json!({
                 "IPAMConfig": ipam_config(want4, want6),
                 "Links": null,
-                "Aliases": if aliases.is_empty() && !echo.is_some_and(|x| x.aliases_listed) { Value::Null } else { json!(aliases) },
+                "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
                 "MacAddress": "",
-                "DriverOpts": echo.and_then(|x| x.driver_opts.as_ref()).map_or(Value::Null, |o| json!(o)),
+                "DriverOpts": driver_opts.map_or(Value::Null, |o| json!(o)),
                 "NetworkID": net.map(|n| n.id.clone()).unwrap_or_default(),
                 "EndpointID": if running { c.id.as_str() } else { "" },
                 "Gateway": gateway,
@@ -2659,10 +2665,10 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             }),
         );
     };
-    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, None);
+    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref());
     for x in &c.spec.extra_networks {
         let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip);
-        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, Some(x));
+        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref());
     }
     Value::Object(out)
 }

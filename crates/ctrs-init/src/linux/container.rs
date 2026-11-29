@@ -481,7 +481,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     // The child makes its mounts before it waits for its network, and a
     // mount that fails ends it with a message of its own. A step here then
     // fails on a child that is already gone ("dns: No such file or
-    // directory", "network: Out of memory"): that is only where it was
+    // directory", "failed to set up container networking: Out of memory"): that is only where it was
     // noticed, so the child's own message is the error.
     let report = report.as_raw_fd();
     let kill_child = |e: io::Error| {
@@ -513,8 +513,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         let mac = net_opts::values(spec.net.opts, net_opts::MAC).next().and_then(net::parse_mac);
         let v6 = net::Ip6::from_opts(spec.net.opts);
         let plug = net::Plug::from_opts(spec.net.opts);
-        net::attach_container(net.bridges, spec.net.bridge, &host_if, pid, spec.net.ip, spec.net.prefix, spec.net.gateway, mac, v6, plug)
-            .map_err(|e| kill_child(io::Error::new(e.kind(), format!("network: {e}"))))?;
+        let iface = net::Iface::from_opts(spec.net.opts, 0);
+        net::attach_container(net.bridges, spec.net.bridge, &host_if, pid, spec.net.ip, spec.net.prefix, spec.net.gateway, mac, v6, plug, &iface)
+            .map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: {e}"))))?;
         veths.push(host_if);
         if embedded_dns {
             // An IPv6-only network's bridge has no IPv4 address to serve on,
@@ -540,7 +541,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             net.dns.set_upstream(spec.net.ip, servers);
         }
         if let Some(group) = net_opts::values(spec.net.opts, net_opts::HOST_LOOPBACK).next() {
-            loopback = Some(host_loopback(pid, &cgroup, group).map_err(|e| kill_child(io::Error::new(e.kind(), format!("network: host loopback: {e}"))))?);
+            loopback = Some(host_loopback(pid, &cgroup, group).map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: host loopback: {e}"))))?);
         }
         super::hostopts::apply_sysctls(pid, &host.sysctls).map_err(kill_child)?;
         // SAFETY: one byte to a pipe we own: "your network is ready".

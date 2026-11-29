@@ -466,12 +466,27 @@ pub mod net_opts {
     /// a Linux host's own. The guest makes that cgroup before the container
     /// starts; the container's other processes keep their own loopback.
     pub const HOST_LOOPBACK: &str = "hostloopback";
+    /// `ifname=web0`: the interface's name in the container, when it is
+    /// not `eth<n>` (`com.docker.network.endpoint.ifname`, or the next free
+    /// number Docker would give it).
+    pub const IFNAME: &str = "ifname";
+    /// `sysctl=net.ipv4.conf.IFNAME.forwarding=1`, one per setting
+    /// (`com.docker.network.endpoint.sysctls`): written for the interface,
+    /// whose name takes the fourth part's place, before it comes up.
+    pub const SYSCTL: &str = "sysctl";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         let mut r = super::Reader { buf: opts.raw, pos: 0 };
         (0..opts.count).map_while(move |_| r.str().ok()).filter_map(move |o| o.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
     }
+}
+
+/// The host side of a container's veth on the extra network `NetAttach`
+/// names `eth<slot>`, as the guest makes it: 15 bytes at most, the
+/// kernel's limit for an interface name.
+pub fn extra_veth(id: &str, slot: u32) -> alloc::string::String {
+    alloc::format!("kx{}{slot}", &id[..id.len().min(9)])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

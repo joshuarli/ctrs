@@ -549,6 +549,9 @@ fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error
     let b = body(req)?;
     let container = b["Container"].as_str().unwrap_or_default();
     let endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
+    if let Some(e) = super::engine::endpoint_settings_error(endpoint.driver_opts.as_ref()) {
+        return Err(Error::BadRequest(e));
+    }
     engine.connect(network, container, endpoint)?;
     Ok(Value::Null)
 }

@@ -1587,6 +1587,75 @@ if want networks; then
   eq network-rm-in-use-status 403 curl -sS --unix-socket "$SOCK" -o /dev/null -w '%{http_code}' -X DELETE http://engine/v1.47/networks/cs-ep1
   cleanup
   for n in cs-icc-off cs-icc-on cs-ep cs-ep1; do $D network rm "$n" >/dev/null 2>&1; done
+
+  section "network endpoint options"
+  # com.docker.network.endpoint.ifname names the container's interface, at
+  # create and at connect; an interface without one gets eth and the lowest
+  # number no other has. com.docker.network.endpoint.sysctls are written for
+  # the interface, named IFNAME in them, before it comes up; the engine
+  # refuses one that names no interface, and an interface whose name or
+  # sysctl the kernel refuses fails the start or the connect in its words.
+  # The create request's DriverOpts stay with its endpoint.
+  for n in cs-epo cs-epo2 cs-epo3; do $D network rm "$n" >/dev/null 2>&1; done
+  for n in cs-epo cs-epo2 cs-epo3; do $D network create "$n" >/dev/null; done
+  IFN=com.docker.network.endpoint.ifname
+  SYS=com.docker.network.endpoint.sysctls
+  ifs() { $D exec "$1" sh -c 'ls /sys/class/net | tr "\n" " "'; }
+  eq endpoint-ifname-run "bonding_masters lo web0 |default web0" $D run --rm --network "name=cs-epo,driver-opt=$IFN=web0" "$I" sh -c 'ls /sys/class/net | tr "\n" " "; echo; ip route | awk "/^default/ {print \$1, \$5}"'
+  eq endpoint-sysctl-run 1 $D run --rm --network "name=cs-epo,driver-opt=$SYS=net.ipv4.conf.IFNAME.log_martians=1" "$I" cat /proc/sys/net/ipv4/conf/eth0/log_martians
+  eq endpoint-ifname-and-sysctls "1 1" $D run --rm --network "name=cs-epo,\"driver-opt=$SYS=net.ipv4.conf.IFNAME.log_martians=1,net.ipv4.conf.IFNAME.forwarding=1\",driver-opt=$IFN=web1" "$I" sh -c 'echo $(cat /proc/sys/net/ipv4/conf/web1/log_martians /proc/sys/net/ipv4/conf/web1/forwarding)'
+  eq endpoint-sysctl-dots 500 $D run --rm --network "name=cs-epo,driver-opt=$SYS=net.ipv4.neigh.IFNAME.retrans_time_ms=500" "$I" cat /proc/sys/net/ipv4/neigh/eth0/retrans_time_ms
+  named cs-epo-bad
+  fails endpoint-sysctl-refused "Error response from daemon: invalid config for network cs-epo: invalid endpoint settings:|unrecognised network interface sysctl 'net.ipv4.conf.eth0.log_martians=1'; represent 'net.X.Y.ethN.Z=V' as 'net.X.Y.IFNAME.Z=V', 'X' must be 'ipv4', 'ipv6' or 'mpls'" $D create --name cs-epo-bad --network "name=cs-epo,driver-opt=$SYS=net.ipv4.conf.eth0.log_martians=1" "$I" true
+  fails endpoint-sysctls-refused-each "invalid endpoint settings:|* unrecognised network interface sysctl 'net.ipv4.conf.eth0.a=1'; represent 'net.X.Y.ethN.Z=V' as 'net.X.Y.IFNAME.Z=V', 'X' must be 'ipv4', 'ipv6' or 'mpls'|* unrecognised network interface sysctl 'foo=2';" $D create --name cs-epo-bad --network "name=cs-epo,\"driver-opt=$SYS=net.ipv4.conf.eth0.a=1,foo=2\"" "$I" true
+  fails endpoint-sysctl-missing-fails-start "failed to set up container networking: failed to add interface " $D run --rm --network "name=cs-epo,driver-opt=$SYS=net.ipv4.conf.IFNAME.nosuch=1" "$I" true
+  fails endpoint-sysctl-missing-says-which " to sandbox: /proc/sys/net/ipv4/conf/eth0/nosuch is not a sysctl file" $D run --rm --network "name=cs-epo,driver-opt=$SYS=net.ipv4.conf.IFNAME.nosuch=1" "$I" true
+  fails endpoint-sysctl-without-value " to sandbox: expected sysctl 'net.ipv4.conf.ifname.log_martians' to have format name=value" $D run --rm --network "name=cs-epo,driver-opt=$SYS=net.ipv4.conf.ifname.log_martians" "$I" true
+  fails endpoint-ifname-too-long "\" to \"abcdefghijklmnopq\": numerical result out of range" $D run --rm --network "name=cs-epo,driver-opt=$IFN=abcdefghijklmnopq" "$I" true
+  named cs-epo-c
+  $D create --name cs-epo-c --network "name=cs-epo,driver-opt=com.example.k=v,driver-opt=$IFN=web0" "$I" sleep 300 >/dev/null
+  eq endpoint-create-driver-opts-kept '{"com.docker.network.endpoint.ifname":"web0","com.example.k":"v"}' $D inspect -f '{{json (index .NetworkSettings.Networks "cs-epo").DriverOpts}}' cs-epo-c
+  $D start cs-epo-c >/dev/null
+  $D network connect --driver-opt "$IFN=web1" cs-epo2 cs-epo-c
+  eq endpoint-connect-ifname "bonding_masters lo web0 web1 " ifs cs-epo-c
+  fails endpoint-connect-ifname-taken "\" to \"web1\": file exists" $D network connect --driver-opt "$IFN=web1" cs-epo3 cs-epo-c
+  $D network connect cs-epo3 cs-epo-c >/dev/null 2>&1
+  eq endpoint-lowest-free-eth "eth0" $D exec cs-epo-c sh -c 'ls /sys/class/net | grep ^eth | tr "\n" " " | sed "s/ $//"'
+  $D restart -t 0 cs-epo-c >/dev/null
+  eq endpoint-names-kept-on-restart "bonding_masters eth0 lo web0 web1 " ifs cs-epo-c
+  $D network disconnect cs-epo2 cs-epo-c
+  $D network connect --driver-opt "$SYS=net.ipv4.conf.ifname.log_martians=1" cs-epo2 cs-epo-c
+  eq endpoint-connect-sysctl 1 $D exec cs-epo-c cat /proc/sys/net/ipv4/conf/eth1/log_martians
+  $D network disconnect cs-epo2 cs-epo-c
+  fails endpoint-connect-sysctl-missing " to sandbox: /proc/sys/net/ipv4/conf/eth1/nosuch is not a sysctl file" $D network connect --driver-opt "$SYS=net.ipv4.conf.IFNAME.nosuch=1" cs-epo2 cs-epo-c
+  eq endpoint-connect-failed-not-kept "cs-epo cs-epo3 " $D inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' cs-epo-c
+  fails endpoint-connect-sysctl-refused "Error response from daemon: invalid endpoint settings:|unrecognised network interface sysctl 'net.ipv4.conf.eth1.x=1';" $D network connect --driver-opt "$SYS=net.ipv4.conf.eth1.x=1" cs-epo2 cs-epo-c
+  named cs-epo-s
+  $D create --name cs-epo-s --network "name=cs-epo,driver-opt=$IFN=dup" "$I" sleep 300 >/dev/null
+  $D network connect --driver-opt "$IFN=up0" cs-epo2 cs-epo-s
+  $D start cs-epo-s >/dev/null
+  eq endpoint-ifname-connected-while-stopped "bonding_masters dup lo up0 " ifs cs-epo-s
+  $D rm -f cs-epo-s >/dev/null
+  $D create --name cs-epo-s --network "name=cs-epo,driver-opt=$IFN=dup" "$I" sleep 300 >/dev/null
+  $D network connect --driver-opt "$IFN=dup" cs-epo2 cs-epo-s
+  taken=$(capture $D start cs-epo-s)
+  eq endpoint-ifname-taken-start-status 1 echo "$?"
+  has endpoint-ifname-taken-fails-start "failed to set up container networking: failed to add interface " printf '%s' "$taken"
+  has endpoint-ifname-taken-start-says-which "\" to \"dup\": file exists" printf '%s' "$taken"
+  # Numbers freed by a disconnect are given again, and each network keeps
+  # its own interface.
+  named cs-epo-g
+  $D run -d --name cs-epo-g "$I" sleep 300 >/dev/null
+  $D network connect cs-epo cs-epo-g
+  $D network connect cs-epo2 cs-epo-g
+  $D network disconnect cs-epo cs-epo-g
+  $D network connect cs-epo3 cs-epo-g
+  gap_ip=$($D inspect -f '{{(index .NetworkSettings.Networks "cs-epo3").IPAddress}}' cs-epo-g)
+  eq endpoint-freed-number-given-again "eth0 eth1 eth2 |$gap_ip" $D exec cs-epo-g sh -c 'ls /sys/class/net | grep ^eth | tr "\n" " "; echo; ip -4 -o addr show eth1 | awk "{print \$4}" | cut -d/ -f1'
+  $D network disconnect cs-epo2 cs-epo-g
+  eq endpoint-disconnect-after-gap "eth0 eth1 " $D exec cs-epo-g sh -c 'ls /sys/class/net | grep ^eth | tr "\n" " "'
+  cleanup
+  for n in cs-epo cs-epo2 cs-epo3; do $D network rm "$n" >/dev/null 2>&1; done
 fi
 
 if want transfer; then
