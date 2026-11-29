@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 142
+Next: 147
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -172,15 +172,6 @@ Next: 142
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-131 · P3 · Client template gaps against Go text/template on Docker types
-
-- **Area:** client · templates
-- **Where:** client template engine, gotypes.rs
-- **Problem:** Methods on Docker types (.Created.Unix) are not callable; zero durations and MAC addresses count as true; a nil pointer error names interface {}; {{json.State}} reports the wrong node in its error (C8).
-- **Recommendation:** Add method dispatch for the generated types and Go truthiness for those kinds; align error node reporting.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-137 · P3 · aarch64 musl clippy fails on deprecated libc::time_t in the ctrs crate
 
 - **Area:** build · lint
@@ -334,15 +325,6 @@ Next: 142
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-98 · P4 · Client harness: C1 info case flaky on Go map order of Runtimes
-
-- **Area:** tests · client
-- **Where:** tests/client/cases.txt info
-- **Problem:** Docker prints Runtimes in Go map order, so the oracle output varies.
-- **Recommendation:** Declare Runtimes ordering unstable in the case normalization.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-101 · P4 · API request paths are not percent-decoded; bad image names return 404 not 400
 
 - **Area:** ctrs · api
@@ -415,33 +397,6 @@ Next: 142
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-128 · P4 · ctrs client --version omits the source revision
-
-- **Area:** client · build
-- **Where:** crates/ctrs client version command, xtask host
-- **Problem:** Docker prints its git commit in --version; the client has none because nothing embeds the revision at build time (rest of CTRS-77).
-- **Recommendation:** Set the revision from xtask (or a build script) into an env var read at compile time.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-129 · P4 · Client words too-long unix socket paths differently from Docker
-
-- **Area:** client · transport
-- **Where:** client -H and dial-stdio connect
-- **Problem:** Docker says Failed to initialize: unix socket path "…" is too long for -H and connect: invalid argument for dial-stdio; the client prints Rust SUN_LEN text. plugins.py needs a short TMPDIR because of it (C8).
-- **Recommendation:** Check the path length up front and emit Docker wording for each entry point.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-130 · P4 · Client reads config.json keys case-sensitively
-
-- **Area:** client · config
-- **Where:** client config.json loader
-- **Problem:** Go json decoding matches keys case-insensitively, so Docker applies "PSFORMAT"; the client ignores it (C8).
-- **Recommendation:** Match config.json field names case-insensitively as encoding/json does, first-exact then fold.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-136 · P4 · save index.json lacks containerd distribution.source annotations
 
 - **Area:** engine · images
@@ -484,6 +439,51 @@ Next: 142
 - **Where:** start failure cleanup
 - **Problem:** A start that fails after the main network DNS entry was registered leaves it registered (pre-existing; found by D17).
 - **Recommendation:** Unregister on every start failure path; add a check that a failed start leaves no name resolving.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-142 · P4 · Template len, printf verbs, %T and eq differ from Go on Docker typed values
+
+- **Area:** client · templates
+- **Where:** docker_client/template.rs
+- **Problem:** len of a MAC address, %d of a month, %T and eq on Docker typed values still differ from Go text/template (C9).
+- **Recommendation:** Port Go fmt verb handling and len/eq for the generated types.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-143 · P4 · version/info built lists name []interface {} in template errors
+
+- **Area:** client · templates
+- **Where:** docker_client version and info commands
+- **Problem:** .Server.Components, .ServerErrors and .ClientInfo.Plugins are built by the client as untyped lists, so errors name []interface {} where Docker names the real slice type (C9).
+- **Recommendation:** Build those lists as the generated moby types.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-144 · P4 · Client config gaps: empty alias target accepted, detachKeys ignored
+
+- **Area:** client · config
+- **Where:** docker_client configfile, attach/start
+- **Problem:** An alias target of empty string is accepted where Docker refuses it; attach and start ignore detachKeys from config.json (C9).
+- **Recommendation:** Refuse empty alias targets; read detachKeys as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-145 · P4 · login without a reachable daemon does not fall back to client-side registry login
+
+- **Area:** client · login
+- **Where:** docker_client login
+- **Problem:** With no daemon reachable, Docker logs in to the registry from the client; ctrs client reports a connection failure (C9). Now feasible with the owner-approved client HTTPS transport (CTRS-96).
+- **Recommendation:** Use the ctrs-image HTTPS client for the fallback login as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-146 · P4 · run.py --plugins should refuse to start without the ctrs-client link
+
+- **Area:** tests · client
+- **Where:** tests/client/run.py
+- **Problem:** Without the ctrs-client link beside the client binary, plugin cases fail one by one instead of the harness refusing to start (C9).
+- **Recommendation:** Check for the link at startup and exit with a named error.
 - **Fix with:** root-cause
 - **Effort:** S
 
