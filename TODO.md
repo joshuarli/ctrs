@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 121
+Next: 124
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -214,6 +214,33 @@ Next: 121
 - **Where:** crates/ctrs/src/daemon/events
 - **Problem:** Docker emits volume mount and unmount events around container start and stop; ctrs does not (D13).
 - **Recommendation:** Emit them.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-121 · P3 · Default-driver build --push to a 127.0.0.1:PORT registry dials the builder loopback
+
+- **Area:** ctrs · build
+- **Where:** crates/ctrs/src/daemon/builder.rs host mapping
+- **Problem:** On the macOS engine, --push to 127.0.0.1:PORT (a ctrs published port) fails with connection refused because BuildKit dials its own loopback; localhost:PORT works since the builder maps localhost to the host gateway. Docker CLI with buildx fails the same way on ctrs (C5a).
+- **Recommendation:** Route the builder loopback registry addresses to the engine host as Docker Desktop does, with a compat-buildx case.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-122 · P3 · Linux engine: build --push to localhost:PORT dials BuildKit loopback
+
+- **Area:** ctrs · build
+- **Where:** crates/ctrs/src/daemon/builder.rs builder /etc/hosts
+- **Problem:** The builder /etc/hosts lists 127.0.0.1 and ::1 for localhost before the engine-added 172.18.0.1 localhost, so BuildKit dials its own loopback (C5a).
+- **Recommendation:** Write the gateway mapping so it wins, as on macOS.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-123 · P3 · Missing buildx points fresh-install users at Docker docs
+
+- **Area:** ctrs client · plugins
+- **Where:** crates/ctrs/src/docker_client/plugins.rs
+- **Problem:** With buildx absent, build/bake print Docker text pointing to docs.docker.com/go/buildx; compose/buildx print unknown command. The roadmap requires the supported install not to send users back to Docker.
+- **Recommendation:** Keep Docker text, then add one line pointing to the ctrs install steps for the plugins (a declared difference).
 - **Fix with:** reference-parity
 - **Effort:** S
 
