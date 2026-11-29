@@ -3,6 +3,8 @@
 //! `loadTLSConfig`): its `.crt` files are trusted besides the platform's
 //! roots, and each `.cert` with its `.key` is a client certificate.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -44,34 +46,43 @@ pub fn load(dir: &Path, settings: &mut TlsSettings) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(path_error("open", dir, &e)),
     };
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<OsString> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| path_error("readdirent", dir, &e))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
+        names.push(entry.file_name());
     }
     names.sort();
     for name in &names {
         let path = dir.join(name);
-        match Path::new(name).extension().and_then(|e| e.to_str()) {
-            Some("crt") => settings.append_roots_pem(&read(&path)?),
-            Some("cert") => {
-                let key = format!("{}.key", &name[..name.len() - 5]);
+        let shown = |n: &OsStr| n.to_string_lossy().into_owned();
+        match Path::new(name).extension().map(OsStr::as_bytes) {
+            Some(b"crt") => settings.append_roots_pem(&read(&path)?),
+            Some(b"cert") => {
+                let key = sibling(name, ".cert", ".key");
                 if !names.contains(&key) {
-                    return Err(format!("missing key {key} for client certificate {name}. CA certificates must use the extension .crt"));
+                    return Err(format!("missing key {} for client certificate {}. CA certificates must use the extension .crt", shown(&key), shown(name)));
                 }
                 let identity = ClientIdentity::from_pem(&read(&path)?, &read(&dir.join(&key))?).map_err(|e| key_pair_text(&e))?;
                 settings.add_identity(identity);
             }
-            Some("key") => {
-                let cert = format!("{}.cert", &name[..name.len() - 4]);
+            Some(b"key") => {
+                let cert = sibling(name, ".key", ".cert");
                 if !names.contains(&cert) {
-                    return Err(format!("missing client certificate {cert} for key {name}"));
+                    return Err(format!("missing client certificate {} for key {}", shown(&cert), shown(name)));
                 }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// `name` with its extension `from` replaced by `to`, byte for byte.
+fn sibling(name: &OsStr, from: &str, to: &str) -> OsString {
+    let bytes = name.as_bytes();
+    let mut out = bytes[..bytes.len() - from.len()].to_vec();
+    out.extend_from_slice(to.as_bytes());
+    OsString::from_vec(out)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {

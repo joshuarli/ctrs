@@ -108,6 +108,25 @@ pub enum KeyPairError {
     KeyMismatch,
 }
 
+impl std::fmt::Display for KeyPairError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyPairError::NoCertificatePem => f.write_str("the certificate input holds no PEM block"),
+            KeyPairError::KeyInCertificateInput => f.write_str("the certificate input holds only a private key"),
+            KeyPairError::NoCertificateBlock(kinds) => write!(f, "the certificate input holds no CERTIFICATE block, only {}", kinds.join(", ")),
+            KeyPairError::NoKeyPem => f.write_str("the key input holds no PEM block"),
+            KeyPairError::CertificateInKeyInput => f.write_str("the key input holds only a certificate"),
+            KeyPairError::NoKeyBlock(kinds) => write!(f, "the key input holds no PRIVATE KEY block, only {}", kinds.join(", ")),
+            KeyPairError::MalformedCertificate => f.write_str("the certificate does not parse"),
+            KeyPairError::UnparsableKey => f.write_str("the private key does not parse"),
+            KeyPairError::KeyTypeMismatch => f.write_str("the private key is of another algorithm than the certificate"),
+            KeyPairError::KeyMismatch => f.write_str("the private key is not the certificate's"),
+        }
+    }
+}
+
+impl std::error::Error for KeyPairError {}
+
 impl ClientIdentity {
     /// `tls.X509KeyPair`: every `CERTIFICATE` block of `cert_pem` as the
     /// chain, and the first block of `key_pem` whose type ends in
@@ -261,7 +280,7 @@ fn default_provider() -> Arc<CryptoProvider> {
 
 /// A proxy URL as Go's `url.Parse` reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProxyUrl {
+struct ProxyUrl {
     scheme: String,
     /// `URL.Host`: the name or bracketed address, and `:port` if given.
     host: String,
@@ -665,6 +684,8 @@ pub enum AnswerError {
     MalformedHeader(String),
 }
 
+impl std::error::Error for AnswerError {}
+
 impl std::fmt::Display for AnswerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -698,6 +719,8 @@ pub enum SocksFailure {
     /// Reading or writing the connection failed.
     Io(String),
 }
+
+impl std::error::Error for SocksFailure {}
 
 impl std::fmt::Display for SocksFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
