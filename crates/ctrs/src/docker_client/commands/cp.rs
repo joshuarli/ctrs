@@ -2,11 +2,13 @@
 //! `copy.go`. Archives stream in both directions through fixed buffers:
 //! from the engine into the destination tree (or to stdout for `-`), and
 //! from a walk of the local source (or stdin for `-`) into the request.
+//! Docker's live progress line never shows: its check for a terminal looks
+//! at the CLI's stream wrapper, which is not a file, so only the summary
+//! prints, and only when stdout is a terminal.
 
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -257,32 +259,6 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// `copyProgress`: on a terminal stderr, the bytes so far, redrawn every
-/// 75 ms until `done`, then erased.
-fn progress(header: &'static str, total: Arc<AtomicU64>, done: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
-    use std::io::Write as _;
-    if !streams::STDERR.is_terminal() {
-        return None;
-    }
-    let mut err = streams::STDERR;
-    let _ = err.write_all(b"\x1b[s\x1b7Preparing to copy...");
-    Some(std::thread::spawn(move || {
-        let mut err = streams::STDERR;
-        let _ = err.write_all(format!("\x1b[?25l\x1b[u\x1b8\x1b[2K{header}{}", format::human_size_precision(0.0, 3)).as_bytes());
-        let mut last = 0;
-        while !done.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(75));
-            let n = total.load(Ordering::Relaxed);
-            if n == last {
-                continue;
-            }
-            let _ = err.write_all(format!("\x1b[{}G\x1b[0K{}", header.len() + 1, format::human_size_precision(n as f64, 3)).as_bytes());
-            last += n;
-        }
-        let _ = err.write_all(b"\x1b[?25h\x1b[u\x1b8\x1b[2K");
-    }))
-}
-
 fn summary(content: u64, transferred: u64, dest: &str) -> String {
     let size = |n: u64| format::human_size_precision(n as f64, 3);
     if content != transferred {
@@ -353,14 +329,7 @@ fn from_container(cli: &mut Cli, options: &Options, container: &str, src: &str, 
     if !rebase.is_empty() {
         rebases.push(Rebase::new(src_base.as_bytes(), rebase.as_bytes()));
     }
-    let done = Arc::new(AtomicBool::new(false));
-    let printer = if options.quiet { None } else { progress("Copying from container - ", Arc::clone(&total), Arc::clone(&done)) };
-    let result = copy_to(counted, &src, src_is_dir, &rebase, &dst, rebases);
-    done.store(true, Ordering::Relaxed);
-    if let Some(p) = printer {
-        let _ = p.join();
-    }
-    result?;
+    copy_to(counted, &src, src_is_dir, &rebase, &dst, rebases)?;
     if !options.quiet {
         let copied = total.load(Ordering::Relaxed);
         let reported = if src_is_dir { copied } else { path_info.size };
@@ -490,14 +459,7 @@ fn to_container(cli: &mut Cli, options: &Options, container: &str, src: &str, ds
     if options.copy_uid_gid {
         query.push("copyUIDGID", "true");
     }
-    let done = Arc::new(AtomicBool::new(false));
-    let printer = if options.quiet { None } else { progress("Copying to container - ", Arc::clone(&total), Arc::clone(&done)) };
-    let result = cli.api()?.request("PUT", &format!("/containers/{id}/archive"), &query, RequestBody::Stream { content_type: "application/x-tar", reader: content });
-    done.store(true, Ordering::Relaxed);
-    if let Some(p) = printer {
-        let _ = p.join();
-    }
-    result?;
+    cli.api()?.request("PUT", &format!("/containers/{id}/archive"), &query, RequestBody::Stream { content_type: "application/x-tar", reader: content })?;
     if !options.quiet {
         let copied = total.load(Ordering::Relaxed);
         cli.err(&summary(content_size.unwrap_or(copied), copied, &format!("{container}:{dst_path}")))?;

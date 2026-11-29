@@ -88,6 +88,9 @@ class Case:
     # Log and event timestamps normalized within one engine: each cell's
     # container is a new one.
     times: bool = False
+    # A redrawn table (`stats`): stdout read as its distinct frames, since
+    # how many frames a run draws depends on its timing.
+    frames: bool = False
 
 
 def cases() -> list[Case]:
@@ -231,8 +234,9 @@ def setup(docker: str, host: str, env: dict[str, str]) -> None:
         return r
 
     d("rm", "-f", "c1-web", "c1-exited", check=False)
-    d("pull", "-q", IMAGE)
-    d("pull", "-q", SECOND_IMAGE)
+    for image in (IMAGE, SECOND_IMAGE):
+        if d("image", "inspect", image, check=False).code != 0:
+            d("pull", "-q", image)
     d("tag", IMAGE, "c1/tagged:1")
     d("run", "-d", "--name", "c1-web", "--label", "c1.role=web", "-p", "127.0.0.1:18080:80", IMAGE, "sleep", "86400")
     d("run", "--name", "c1-exited", "--label", "c1.role=job", IMAGE, "true")
@@ -258,6 +262,8 @@ def compare(a: Run, b: Run, case: Case, across_engines: bool) -> bool:
         effects = normalize(r.effects, across_engines)
         if case.ids:
             out, err, effects = (stream_cases.ids(t) for t in (out, err, effects))
+        if case.frames:
+            out = stream_cases.frames(out)
         if case.times:
             out, err, effects = (TIMESTAMP.sub("<time>", t) for t in (out, err, effects))
         return r.code, out, err, effects

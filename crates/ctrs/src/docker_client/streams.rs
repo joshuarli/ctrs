@@ -447,6 +447,9 @@ const ENDING: &[libc::c_int] = &[libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, lib
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 
+/// The byte that ends the router; no signal is numbered 0.
+const STOP_ROUTER: u8 = 0;
+
 extern "C" fn note_signal(sig: libc::c_int) {
     let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
     if fd < 0 {
@@ -516,9 +519,8 @@ impl std::fmt::Debug for Signals {
 }
 
 impl Signals {
-    /// Catches SIGINT and SIGTERM, the signals whose default ends the
-    /// process, and every forwardable signal, which is forwarded once
-    /// [`Signals::forward_to`] names a container.
+    /// Catches SIGINT, SIGTERM and the signals whose default ends the
+    /// process; [`Signals::forward_to`] catches the rest it forwards.
     pub fn install(on_terminate: OnTerminate) -> Result<Signals, Failure> {
         let (reader, writer) = UnixStream::pair().map_err(|e| Failure::general(super::errno_text(&e)))?;
         let shared = Arc::new(Shared {
@@ -530,10 +532,7 @@ impl Signals {
         });
         SIGNAL_PIPE.store(writer.as_raw_fd(), Ordering::Relaxed);
         let mut signals = Signals { shared: Arc::clone(&shared), previous: Vec::new(), writer: Some(writer), router: None, resize_retry: None };
-        for &(sig, _) in FORWARDED {
-            if matches!(sig, libc::SIGCHLD | libc::SIGPIPE | libc::SIGURG | libc::SIGCONT | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU | libc::SIGWINCH | libc::SIGIO | libc::SIGPROF | libc::SIGTRAP | libc::SIGABRT | libc::SIGSYS) {
-                continue;
-            }
+        for &sig in [libc::SIGINT, libc::SIGTERM].iter().chain(ENDING) {
             signals.catch(sig)?;
         }
         signals.router = Some(std::thread::spawn(move || route(reader, &shared)));
@@ -613,7 +612,13 @@ impl Drop for Signals {
             unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
         }
         SIGNAL_PIPE.store(-1, Ordering::Relaxed);
-        drop(self.writer.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = (&writer).write_all(&[STOP_ROUTER]);
+            // The descriptor stays open for the rest of the process: a
+            // handler that loaded it before the store above may still write
+            // to it, and must not reach a file that reused its number.
+            std::mem::forget(writer);
+        }
         if let Some(retry) = self.resize_retry.take() {
             let _ = retry.join();
         }
@@ -640,6 +645,9 @@ fn route(mut reader: UnixStream, shared: &Shared) {
             Ok(_) => return,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
+        }
+        if byte[0] == STOP_ROUTER {
+            return;
         }
         let sig = libc::c_int::from(byte[0]);
         let forwarding = {

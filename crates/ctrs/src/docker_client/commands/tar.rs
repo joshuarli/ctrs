@@ -195,6 +195,13 @@ impl<R: Read> Reader<R> {
                 return Ok(None);
             }
             if block.iter().all(|b| *b == 0) {
+                let got = read_full(&mut self.inner, &mut block)?;
+                if got != 0 && got < BLOCK {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"));
+                }
+                if got == BLOCK && !block.iter().all(|b| *b == 0) {
+                    return Err(invalid("archive/tar: invalid header"));
+                }
                 self.done = true;
                 return Ok(None);
             }

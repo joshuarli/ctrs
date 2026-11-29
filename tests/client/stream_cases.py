@@ -46,6 +46,15 @@ def ids(text: str) -> str:
     return HEX.sub("<id>", text)
 
 
+def frames(text: str) -> str:
+    """A redrawn screen's distinct frames, in order."""
+    out: list[str] = []
+    for frame in text.split("\x1b[H"):
+        if frame and (not out or out[-1] != frame):
+            out.append(frame)
+    return "\x1b[H".join(out)
+
+
 RECENT = 24 * 3600
 
 
@@ -99,7 +108,7 @@ def cases(Case) -> list:
     add("c3 run bad memory 125", "run", "-m", "lots", IMAGE)
     add("c3 run no image", "run")
     add("c3 run arguments after the image", "run", "--rm", IMAGE, "echo", "--help", "-h", "--rm", "--", "-d")
-    add("c3 run image --help reaches the container", "run", "--rm", IMAGE, "--help")
+    add("c3 run image --help reaches the container", "run", "--rm", IMAGE, "--help", ids=True)
     add("c3 run attach stdout only", "run", "--rm", "-a", "stdout", IMAGE, "sh", "-c", "echo o; echo e >&2")
     add("c3 run attach and detach conflict", "run", "-d", "-a", "stdout", IMAGE, "true")
     add("c3 run tty without stdin", "run", "--rm", "-t", IMAGE, "sh", "-c", "printf 'a\\nb\\n'; exit 2")
@@ -133,7 +142,7 @@ def cases(Case) -> list:
     add("c3 kill with signal", "kill", "-s", "TERM", "c3-kill", "c3-missing", before=[rm("c3-kill"), sh("c3-kill", "trap 'exit 9' TERM; while :; do sleep 0.1; done")], after=[["wait", "c3-kill"], rm("c3-kill")])
     add("c3 kill bad signal", "kill", "-s", "C3BOGUS", "c3-kills", before=[rm("c3-kills"), sh("c3-kills", "sleep 60")], after=[rm("c3-kills")])
     add("c3 wait several", "wait", "c3-w1", "c3-w2", "c3-missing", before=[rm("c3-w1", "c3-w2"), sh("c3-w1", "exit 3"), sh("c3-w2", "sleep 1; exit 4")], after=[rm("c3-w1", "c3-w2")])
-    add("c3 rm running needs force", "rm", "c3-rmrun", before=[rm("c3-rmrun"), sh("c3-rmrun", "sleep 60")], after=[["inspect", "-f", "{{.State.Running}}", "c3-rmrun"], rm("c3-rmrun")])
+    add("c3 rm running needs force", "rm", "c3-rmrun", before=[rm("c3-rmrun"), sh("c3-rmrun", "sleep 60")], after=[["inspect", "-f", "{{.State.Running}}", "c3-rmrun"], rm("c3-rmrun")], ids=True)
     add("c3 rm force and missing", "rm", "-f", "-v", "c3-rmf", "c3-missing", before=[rm("c3-rmf"), sh("c3-rmf", "sleep 60")], after=[["ps", "-a", "--filter", "name=c3-rmf", "--format", "{{.Names}}"]])
     add("c3 rm missing", "rm", "c3-missing")
     add("c3 container remove alias", "container", "remove", "c3-alias", before=[rm("c3-alias"), ["create", "--name", "c3-alias", IMAGE, "true"]])
@@ -185,6 +194,10 @@ def cases(Case) -> list:
     add("c3 events bad filter", "events", "--filter", "nonsense")
     add("c3 stats no-stream", "stats", "--no-stream", "--format", "{{.Name}} {{.Container}}", "c3-stats", before=[rm("c3-stats"), sh("c3-stats", "sleep 60")], after=[rm("c3-stats")])
     add("c3 stats missing", "stats", "--no-stream", "c3-missing")
+    add("c3 stats stream interrupted", "stats", "--format", "{{.Name}} {{.Container}}", "c3-sstream", before=[rm("c3-sstream"), sh("c3-sstream", "sleep 60")], after=[rm("c3-sstream")], signals=[(3.0, "SIGINT")], frames=True)
+    add("c3 stats stream ends with its container", "stats", "--format", "{{.Name}}", "c3-sgone", before=[rm("c3-sgone"), sh("c3-sgone", "sleep 2")], after=[rm("c3-sgone")], frames=True, timeout=15,
+        note="Docker never ends: the stopped container stays on the table with -- values")
+    add("c3 events interrupted", "events", "--filter", "container=c3-none", signals=[(2.0, "SIGINT")])
     add("c3 stats fields", "stats", "--no-stream", "--no-trunc", "--format", "{{len .ID}} {{.Name}} {{.PIDs}}", "c3-stats", before=[rm("c3-stats"), sh("c3-stats", "sleep 60")], after=[rm("c3-stats")])
 
     # cp: both directions, archives on stdin and stdout, links and modes.
@@ -197,7 +210,7 @@ def cases(Case) -> list:
     add("c3 cp follow link out", "cp", "-L", "c3-cp:/src/link", "{local}/followed", before=cp_before, after=cp_after, local={})
     add("c3 cp link not followed", "cp", "c3-cp:/src/link", "{local}/kept", before=cp_before, after=cp_after, local={})
     add("c3 cp archive to stdout", "cp", "c3-cp:/src", "-", before=cp_before, after=cp_after, tar_stdout=True)
-    add("c3 cp missing source", "cp", "c3-cp:/nope", "{local}/x", before=cp_before, after=cp_after, local={})
+    add("c3 cp missing source", "cp", "c3-cp:/nope", "{local}/x", before=cp_before, after=cp_after, local={}, ids=True)
     add("c3 cp file onto dir", "cp", "c3-cp:/src", "{local}/file", before=cp_before, after=cp_after, local={"file": b"x"})
     add("c3 cp between containers", "cp", "c3-cp:/a", "c3-cp:/b")
     add("c3 cp no container", "cp", "a", "b")
@@ -223,10 +236,14 @@ def cases(Case) -> list:
     add("c3 pty run detach keys", "run", "-it", "--name", "c3-detach", IMAGE, "sh", pty=[("expect", "# "), ("send", b"\x10\x11")], before=[rm("c3-detach")], after=[["inspect", "-f", "{{.State.Running}}", "c3-detach"], rm("c3-detach")])
     add("c3 pty run custom detach keys", "run", "-it", "--detach-keys", "ctrl-x", "--name", "c3-detachx", IMAGE, "sh", pty=[("expect", "# "), ("send", b"\x18")], before=[rm("c3-detachx")], after=[["inspect", "-f", "{{.State.Running}}", "c3-detachx"], rm("c3-detachx")])
     add("c3 pty exec interactive", "exec", "-it", "c3-exec", "sh", "-c", "stty size; read x; echo read:$x", before=exec_before, after=[rm("c3-exec")], pty=[("expect", "24 80"), ("send", b"abc\r"), ("expect", "read:abc")])
-    add("c3 pty attach detach", "attach", "c3-pattach", before=[rm("c3-pattach"), ["run", "-dit", "--name", "c3-pattach", IMAGE, "sh"]], after=[["inspect", "-f", "{{.State.Running}}", "c3-pattach"], rm("c3-pattach")], pty=[("sleep", 1.0), ("send", b"echo inside\r"), ("expect", "inside"), ("send", b"\x10\x11")])
+    add("c3 pty attach detach", "attach", "c3-pattach", before=[rm("c3-pattach"), ["run", "-dit", "--name", "c3-pattach", IMAGE, "cat"]], after=[["inspect", "-f", "{{.State.Running}}", "c3-pattach"], rm("c3-pattach")], pty=[("sleep", 1.0), ("send", b"inside\r"), ("expect", "inside\r\ninside"), ("send", b"\x10\x11")])
+    add("c3 pty exec detach keys", "exec", "-it", "c3-exec", "cat", before=exec_before, after=[["exec", "c3-exec", "true"], rm("c3-exec")], pty=[("sleep", 1.0), ("send", b"ab\r"), ("expect", "ab\r\nab"), ("send", b"\x10\x11")])
+    add("c3 pty exec resize", "exec", "-it", "c3-exec", "sh", "-c", "stty size; read x; stty size", before=exec_before, after=[rm("c3-exec")], pty=[("expect", "24 80"), ("resize", 30, 90), ("sleep", 1.0), ("send", b"\r"), ("expect", "30 90")])
+    add("c3 pty cp progress summary", "cp", "c3-cp:/src/a", "{local}/a-copy", before=cp_before, after=cp_after, local={}, pty=[("sleep", 0.5)])
     add("c3 pty start -ai", "start", "-ai", "c3-pstart", before=[rm("c3-pstart"), ["create", "-it", "--name", "c3-pstart", IMAGE, "sh", "-c", "read x; echo started:$x; exit 2"]], after=[rm("c3-pstart")], pty=[("sleep", 1.0), ("send", b"zz\r"), ("expect", "started:zz")])
     add("c3 pty raw mode restored after force exit", "run", "-it", "--rm", "--name", "c3-ptyforce", IMAGE, "sh", "-c", "echo ready; sleep 30", pty=[("expect", "ready"), ("signal", "SIGTERM"), ("sleep", 0.3), ("signal", "SIGTERM"), ("sleep", 0.3), ("signal", "SIGTERM")], before=[rm("c3-ptyforce")], after=[rm("c3-ptyforce")])
-    add("c3 pty raw mode restored after hangup", "run", "-it", "--rm", "--sig-proxy=false", "--name", "c3-ptyhup", IMAGE, "sh", "-c", "echo ready; sleep 30", pty=[("expect", "ready"), ("signal", "SIGHUP")], before=[rm("c3-ptyhup")], after=[rm("c3-ptyhup")])
+    add("c3 pty raw mode restored after hangup", "run", "-it", "--rm", "--sig-proxy=false", "--name", "c3-ptyhup", IMAGE, "sh", "-c", "echo ready; sleep 30", pty=[("expect", "ready"), ("signal", "SIGHUP")], before=[rm("c3-ptyhup")], after=[rm("c3-ptyhup")],
+        note="oracle defect: Docker CLI 29.10.0 dies by SIGHUP with the terminal still raw; ctrs client restores it first and dies by the same signal")
     return c
 
 
@@ -347,16 +364,26 @@ def run_signalled(argv, env, timeout, stdin, cwd, signals, Run):
 
 
 def run_pty(argv, env, steps, timeout, cwd) -> tuple[int, str, bool, str]:
+    """Runs the client on a new PTY under a shell that owns it as its
+    controlling terminal, records `stty -g` before and after the client,
+    and plays the steps. Signals go to the client itself."""
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    before = termios.tcgetattr(slave)
+    state = Path(cwd) / ".stty"
+    wrapper = ["/bin/sh", "-c", 'stty -g > "$0"; "$@"; c=$?; stty -g > "$0.after"; exit $c', str(state), *argv]
 
     def controlling() -> None:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    p = subprocess.Popen(argv, env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=controlling)
+    p = subprocess.Popen(wrapper, env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=controlling)
+    os.close(slave)
     transcript = b""
     failure = ""
+
+    def client_pid() -> int | None:
+        r = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True, check=False)
+        pids = r.stdout.split()
+        return int(pids[0]) if pids else None
 
     def read_for(seconds: float) -> None:
         nonlocal transcript
@@ -389,7 +416,9 @@ def run_pty(argv, env, steps, timeout, cwd) -> tuple[int, str, bool, str]:
         elif step[0] == "sleep":
             read_for(step[1])
         elif step[0] == "signal":
-            p.send_signal(getattr(signal, step[1]))
+            pid = client_pid()
+            if pid:
+                os.kill(pid, getattr(signal, step[1]))
     end = time.monotonic() + timeout
     while p.poll() is None and time.monotonic() < end:
         read_for(0.1)
@@ -397,10 +426,12 @@ def run_pty(argv, env, steps, timeout, cwd) -> tuple[int, str, bool, str]:
         p.kill()
         failure = failure or "still running"
     read_for(0.3)
-    restored = termios.tcgetattr(slave) == before
     os.close(master)
-    os.close(slave)
-    return p.wait(), transcript.decode(errors="replace").replace("\r\n", "\n"), restored, failure
+    before = state.read_text() if state.exists() else "missing"
+    after = Path(str(state) + ".after").read_text() if Path(str(state) + ".after").exists() else "missing"
+    for f in (state, Path(str(state) + ".after")):
+        f.unlink(missing_ok=True)
+    return p.wait(), transcript.decode(errors="replace").replace("\r\n", "\n"), before == after, failure
 
 
 def run_cell(case, argv, env, docker, host, work: Path, Run, run):
