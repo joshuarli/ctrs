@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 158
+Next: 161
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 158
 - **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes.
 - **Fix with:** orchestrate
 - **Effort:** M
+
+### CTRS-158 · P2 · on-failure containers are not restarted when the engine starts again (E46)
+
+- **Area:** engine · restart
+- **Where:** daemon restart policy at engine start
+- **Problem:** A --restart on-failure:3 container that exited 7 when the engine stopped stays exited after ctrs engine start; Docker restarts it. Seen on macOS and Linux engines in the C11 lifecycle trial; Docker CLI against ctrs shows the same. Services relying on on-failure silently stay down after an engine restart.
+- **Recommendation:** Apply moby restart-manager rules at daemon start for on-failure containers whose last exit was non-zero and within the retry count; add a lifecycle check against dockerd restart.
+- **Fix with:** reference-parity
+- **Effort:** S
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -167,7 +176,7 @@ Next: 158
 
 - **Area:** client · registry
 - **Where:** docker_client/registry_client.rs
-- **Problem:** Docker reads /etc/docker/certs.d/HOST for a registry CA and client certificate; ctrs client manifest does not (C10). No oracle cell exists because Docker reads only that root-owned directory.
+- **Problem:** Docker reads /etc/docker/certs.d/HOST for a registry CA and client certificate; ctrs client manifest does not (C10). No oracle cell exists because Docker reads only that root-owned directory. C11: the client-side login fallback also ignores certs.d.
 - **Recommendation:** Read certs.d as Docker does and test with a private TLS registry whose CA is only there.
 - **Fix with:** reference-parity
 - **Effort:** S
@@ -424,29 +433,11 @@ Next: 158
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-145 · P4 · login without a reachable daemon does not fall back to client-side registry login
-
-- **Area:** client · login
-- **Where:** docker_client login
-- **Problem:** With no daemon reachable, Docker logs in to the registry from the client; ctrs client reports a connection failure (C9). Now feasible with the owner-approved client HTTPS transport (CTRS-96).
-- **Recommendation:** Use the ctrs-image HTTPS client for the fallback login as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-146 · P4 · run.py --plugins should refuse to start without the ctrs-client link
-
-- **Area:** tests · client
-- **Where:** tests/client/run.py
-- **Problem:** Without the ctrs-client link beside the client binary, plugin cases fail one by one instead of the harness refusing to start (C9).
-- **Recommendation:** Check for the link at startup and exit with a named error.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-150 · P4 · Client TLS failures use rustls wording, not Go
 
 - **Area:** client · registry
 - **Where:** ctrs-image http_client errors
-- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10).
+- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake.
 - **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
 - **Fix with:** reference-parity
 - **Effort:** S
@@ -503,5 +494,23 @@ Next: 158
 - **Problem:** On a Linux host a --mount source removed since create fails inside the agent (500, exit 128) instead of Docker 400; the start-time check is macOS-only (D18).
 - **Recommendation:** Run the source check on Linux hosts too.
 - **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-159 · P4 · events stream at engine stop sends only die and is cut off (E47)
+
+- **Area:** engine · events
+- **Where:** daemon shutdown, events handler
+- **Problem:** Docker sends kill, stop, die and ends the stream cleanly (client exit 0); ctrs sends only die and the client sees unexpected EOF, exit 1 (C11).
+- **Recommendation:** Emit the stop sequence for containers stopped by shutdown and close event streams cleanly.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-160 · P4 · ctrs engine stop waits 150 s when the daemon is a zombie
+
+- **Area:** engine · service
+- **Where:** ctrs engine stop
+- **Problem:** In a container whose PID 1 does not reap children, the exited daemon stays a zombie and ctrs engine stop waits its full 150 s timeout (C11).
+- **Recommendation:** Treat a zombie daemon process as stopped.
+- **Fix with:** root-cause
 - **Effort:** S
 
