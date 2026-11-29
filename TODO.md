@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 49
+Next: 52
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -8,6 +8,24 @@ Next: 49
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
+- **Effort:** M
+
+### CTRS-49 · P2 · Untagged default-driver build reports an image ID that image lookup does not resolve
+
+- **Area:** ctrs · build
+- **Where:** crates/ctrs/src/daemon/buildgrpc.rs untagged result; image lookup
+- **Problem:** docker build -q . prints the index digest as the image ID; docker run of that ID fails, and the Dev Containers CLI UID rebuild FROM the tagless features image fails (compat-buildx untagged, devcontainer up-succeeds). Docker 29 resolves it.
+- **Recommendation:** Store untagged build results as dangling images reachable by the reported ID (the root since CTRS-33), with lookup by root digest, matching the reference.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-50 · P2 · Re-tagging leaves no dangling image; images dangling=true is always empty
+
+- **Area:** ctrs · images
+- **Where:** crates/ctrs-image/src/store.rs; crates/ctrs/src/daemon/api.rs images
+- **Problem:** When a tag moves to a new image, Docker keeps the old one as <none>:<none> and lists it with dangling=true; image prune removes it. ctrs keeps no untagged image, so the old one silently disappears or stays under no name.
+- **Recommendation:** Keep untagged images as dangling records, list and prune them as Docker does, sharing the untagged-build record shape.
+- **Fix with:** reference-parity
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -80,6 +98,15 @@ Next: 49
 - **Problem:** BlkioWeight and device bps/iops limits fail at start because the guest cgroup has no io.weight or io.max; a stock distribution kernel has both, so Docker there applies them.
 - **Recommendation:** Enable CONFIG_BLK_CGROUP_IOCOST and CONFIG_BLK_DEV_THROTTLING, then flip the blkio cases in compat-semantics.sh to expect the limits in effect.
 - **Fix with:** none
+- **Effort:** S
+
+### CTRS-51 · P3 · pull --all-tags pulls only latest
+
+- **Area:** ctrs · pull
+- **Where:** crates/ctrs/src/daemon/api.rs pull
+- **Problem:** docker pull --all-tags (tag absent, all=1 query) pulls only latest; Docker pulls every tag of the repository.
+- **Recommendation:** List the repository tags from the registry and pull each, with an e2e case against a throwaway registry.
+- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
