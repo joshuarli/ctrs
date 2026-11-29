@@ -76,6 +76,7 @@ DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 CONFIG_FIELDS = ('Entrypoint', 'Cmd', 'Env', 'WorkingDir', 'User', 'StopSignal', 'ExposedPorts',
                  'Volumes', 'Labels', 'Healthcheck', 'Shell', 'OnBuild')
 ELF_MACHINES = {62: 'x86-64', 183: 'aarch64'}
+STOP_GRACE = 15.0
 
 
 class Usage(Exception):
@@ -247,6 +248,15 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def write_json(path: Path, value: object) -> None:
+    part = path.with_name(f'.{path.name}.part')
+    try:
+        part.write_text(json.dumps(value, indent=1) + '\n')
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def install_plugins(dest: Path) -> Path:
     key = (platform.system(), platform.machine())
     pins, releases = plugins_build.PINS[key], plugins_build.RELEASES[key]
@@ -334,10 +344,21 @@ class Cell:
                 code = None
             finally:
                 if p.returncode is None:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    p.wait()
+                    stop(p)
         return Run(code, (art / 'out').read_text(errors='replace'), (art / 'err').read_text(errors='replace'),
                    round(time.monotonic() - start, 1))
+
+
+def stop(p: subprocess.Popen) -> None:
+    os.killpg(p.pid, signal.SIGINT)
+    try:
+        p.wait(timeout=STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if p.returncode is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
 
 
 def run_cell(cell: Cell, project: Project, revision: str, results: Path) -> None:
@@ -355,7 +376,7 @@ def run_cell(cell: Cell, project: Project, revision: str, results: Path) -> None
                 facts |= fn(ctx)
             except Exception as e:
                 facts[f'{getattr(fn, "__qualname__", fn)} failed'] = f'{type(e).__name__}: {e}'
-        (art / 'facts.json').write_text(json.dumps({'command': command, 'seconds': run.seconds, 'facts': facts}, indent=1) + '\n')
+        write_json(art / 'facts.json', {'command': command, 'seconds': run.seconds, 'facts': facts})
         print(f'{project.name}/{step.name} {cell.name}: exit {facts["exit"]} in {run.seconds} s', file=sys.stderr, flush=True)
 
 
@@ -470,7 +491,7 @@ def main() -> int:
         'engines': {name: {k: v.get(k) for k in ('Version', 'ApiVersion', 'Os', 'Arch', 'KernelVersion')} for name, v in engines.items()},
         'projects': {p.name: revisions.get(p.name, p.revision) for p in projects},
     }
-    (work / 'results.json').write_text(json.dumps({'identity': identity, 'steps': rows}, indent=1) + '\n')
+    write_json(work / 'results.json', {'identity': identity, 'steps': rows})
     print(table(rows))
     return 0 if agree else 1
 
@@ -491,6 +512,6 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except Interrupted as e:
-        print(f'trial.py: stopped by {signal.Signals(e.signum).name}; the running step was killed, its clones and results are kept', file=sys.stderr)
+        print(f'trial.py: stopped by {signal.Signals(e.signum).name}; the running step got SIGINT (SIGKILL after {STOP_GRACE:.0f} s), its clones and results are kept', file=sys.stderr)
         signal.signal(e.signum, signal.SIG_DFL)
         os.kill(os.getpid(), e.signum)

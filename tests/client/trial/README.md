@@ -86,6 +86,11 @@ fact below the table. It exits 0 only when every step's facts agree.
 Raw output for each step is in `.work/trial/results/PROJECT/STEP/CELL/`:
 `out`, `err` and `facts.json`.
 
+If you interrupt the trial, the running step gets SIGINT and, 15 seconds
+later, SIGKILL. A container that step started keeps running until its
+command ends, as it would after `docker run` was killed; its `--rm`
+removes it then.
+
 ## Stop and clean up
 
 ```sh
