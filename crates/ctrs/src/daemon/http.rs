@@ -365,11 +365,13 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
         if PERSISTENCE.get() == Persistence::Closing {
             return Ok(None);
         }
-        r.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        if !set_head_deadline(r.get_ref(), Some(std::time::Duration::from_secs(10)))? {
+            return Ok(None);
+        }
         let Some(Head { method, target, version, headers }) = read_head(r)? else {
             return Ok(None);
         };
-        r.get_ref().set_read_timeout(None)?;
+        set_head_deadline(r.get_ref(), None)?;
         let framing = parse_framing(&headers)?;
         PERSISTENCE.set(Persistence::of(&version, &headers));
         let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
@@ -407,6 +409,17 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
             req.body = read_buffered_body(r, framing)?;
         }
         return Ok(Some(req));
+    }
+}
+
+/// Sets the connection's read deadline; false if the peer has closed it.
+fn set_head_deadline(conn: &UnixStream, deadline: Option<std::time::Duration>) -> io::Result<bool> {
+    match conn.set_read_timeout(deadline) {
+        Ok(()) => Ok(true),
+        // macOS refuses socket options with EINVAL once both directions of
+        // a socket are shut down, which a Unix socket's peer closing does.
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -924,6 +937,15 @@ mod version_tests {
         let mut answered = String::new();
         client.read_to_string(&mut answered).unwrap();
         (got, answered)
+    }
+
+    #[test]
+    fn a_client_that_closed_after_its_answer_ends_the_connection_cleanly() {
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        let mut r = BufReader::new(server.try_clone().unwrap());
+        let mut w = server;
+        assert!(read_request(&mut r, &mut w, |_, _| false).expect("a clean close").is_none());
     }
 
     #[test]

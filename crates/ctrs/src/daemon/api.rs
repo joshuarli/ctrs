@@ -141,7 +141,8 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             // Builder-Version 2: BuildKit inside the engine — the
             // h2c /grpc + /session endpoints of buildgrpc.rs front the
             // managed builder's buildkitd for the docker driver.
-            http::respond_with(w, 200, "text/plain; charset=utf-8", "Builder-Version: 2\r\n", if m == "HEAD" { b"" } else { b"OK" })?;
+            let headers = "Builder-Version: 2\r\nCache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nSwarm: inactive\r\n";
+            http::respond_with(w, 200, "text/plain; charset=utf-8", headers, if m == "HEAD" { b"" } else { b"OK" })?;
             return Ok(Next::KeepAlive);
         }
         ("GET", "/version") => return reply(w, Ok(version()), 200),

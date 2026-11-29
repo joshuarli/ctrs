@@ -1815,6 +1815,11 @@ if want info; then
   fails no-such-image-save "$missing" $D save -o "$TMPDIR/cs-missing.tar" cs-missing
   has no-such-image-create '{"message":"No such image: cs-missing:latest"}' api POST /containers/create '{"Image":"cs-missing"}'
   has no-such-image-platform "{\"message\":\"image with reference $I was found but does not provide the specified platform (linux/386)\"}" api POST '/containers/create?platform=linux/386' "{\"Image\":\"$I\"}"
+  # The ping tells a client the node is in no swarm, so the CLI hides the
+  # swarm manager's options; it is never cached.
+  ping_headers() { curl -sS --unix-socket "$SOCK" -D - -o /dev/null "http://engine$1" | tr -d '\r' | grep -i -e '^swarm:' -e '^cache-control:' -e '^pragma:' | sort -f; }
+  eq ping-swarm-inactive "Cache-Control: no-cache, no-store, must-revalidate|Pragma: no-cache|Swarm: inactive" ping_headers /_ping
+  eq ping-versioned-swarm-inactive "Cache-Control: no-cache, no-store, must-revalidate|Pragma: no-cache|Swarm: inactive" ping_headers /v1.47/_ping
 fi
 
 if want networks; then
