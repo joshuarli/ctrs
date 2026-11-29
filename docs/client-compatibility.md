@@ -130,6 +130,7 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `HttpHeaders` in `config.json`, `DOCKER_CUSTOM_HEADERS` | — | partial | — | offline, request headers matched against Docker on a fake engine; quoted CSV fields in the variable are refused |
 | `psFormat`, `imagesFormat` in `config.json` | — | unqualified | — | offline test of the precedence only |
 | A malformed `config.json` | — | partial | — | warned and ignored, as in Docker; the JSON error text is serde's, not Go's |
+| An `auths` entry whose `auth` Go's base64 or `decodeAuth` refuses | — | partial | — | read as no credentials, and `info` shows no Docker Hub user, as in Docker; Docker also warns `Error parsing config file (…): invalid auth configuration file` (or `illegal base64 data at input byte N`), `ctrs client` does not |
 | `-D`, `--debug` | — | partial | — | shown in `info` and passed to plugins; no debug log |
 | `-l`, `--log-level` | — | partial | — | validated with Docker's error; no log output |
 | `--tls`, `--tlsverify`, `--tlscacert`, `--tlscert`, `--tlskey`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY` | — | unqualified | — | accepted and ignored for Unix sockets, as Docker ignores them |
@@ -197,10 +198,10 @@ The behavior is recorded in [decisions.md](decisions.md) (2026-11-28,
 | --- | --- | --- | --- |
 | `COMMAND --help` for the commands below | verified | | 17 `c3 help *` cases; the text is Docker's for a Linux engine, where Docker without an engine shows every flag |
 | `run`, `container run`: exit statuses 125, 126 and 127, `--rm`, `-d`, `-a`, `-i`, `-t`, `--name`, arguments after the image | verified | E36, E42 | `c3 run *` |
-| `run` and `create` options: environment, identity, ports, volumes and mounts, resources, security, namespaces, networks, health, restart, logging, platform and `--pull`, with Docker's value checks before any request (125) | verified | E37 | `create_bodies.py` (40 option sets), `c3 run publish expose and volumes`, `c3 run resources`; proxies come from `config.json` |
+| `run` and `create` options: environment, identity, ports, volumes and mounts, resources, security, namespaces, networks, health, restart, logging, platform and `--pull`, with Docker's value checks before any request (125) | verified | E37 | `create_bodies.py` (54 option sets and image references: sizes with exponents and suffix errors, CPUs as fractions and exponents, IDs, digests, a short `sha256:` name), `c3 run publish expose and volumes`, `c3 run resources`; proxies come from `config.json`; `--platform` defaults to `DOCKER_DEFAULT_PLATFORM`, as the CLI's flag does |
 | `--gpus`, `--use-api-socket`, `--blkio-weight-device`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, CDI device names | refused | | status 125, nothing sent; `c3 run refused flag` |
 | Options a Linux engine cannot take: `--cpu-count`, `--cpu-percent`, `--io-maxbandwidth`, `--io-maxiops`, `--umask` below API 1.56, `start --checkpoint` | verified | | fail as Docker fails them; `--kernel-memory` and `--disable-content-trust` print Docker's notice and are ignored |
-| Pulls made by `run` and `create` | partial | | credentials are sent only when `config.json` holds them inline (`auths.*.auth`); credential helpers are not called |
+| Pulls made by `run` and `create`: credentials from `auths`, `credsStore`, `credHelpers`, the platform's helper and `DOCKER_AUTH_CONFIG`, `--pull always`, `--platform`, `DOCKER_DEFAULT_PLATFORM`, `-q`, the progress on stderr | verified | | `config.py` `create *` and `run *` (21 cases, Docker CLI 29.10.0 on a fake engine, stub helpers): the same `X-Registry-Auth`, pull and create queries, helper calls and output; the pull is `pull`'s own path (lane C6, CTRS-95) |
 | `create`, `container create` | verified | E37 | `c3 create *` |
 | `start`, `container start`: `-a`, `-i`, several and missing containers | verified | | `c3 start *`, `c3 create then start -a`, `c3 pty start -ai` |
 | `stop`, `restart`: `-t`, deprecated `--time`, `-s` | verified | E35 | `c3 stop *`, `c3 restart` |
@@ -209,15 +210,16 @@ The behavior is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `rm`, `container rm`, `remove`: `-f`, `-v`, running and missing containers | verified | E42 | `c3 rm *`, `c3 container remove alias` |
 | `exec`: `-i`, `-t`, `-d`, `-e`, `-w`, `-u`, exit statuses, a missing executable, a stopped container, arguments after the command | verified | E36 | `c3 exec *`; 255 when the exec's inspect cannot connect |
 | `attach`: until the container exits, a stopped container, stdin, `--sig-proxy` | verified | | `c3 attach *` |
-| `logs`: `-f`, `-n`, `--tail`, `-t`, `--since`, `--until`, both streams, a TTY container | verified | E39 | `c3 logs *` |
+| `logs`: `-f`, `-n`, `--tail`, `-t`, `--since`, `--until`, both streams, a TTY container | verified | E39 | `c3 logs *`; `--since` and `--until` errors are Go's `time.Parse` words (`client_streams` `logs_since_and_until_fail_with_gos_time_errors`, 11 values compared with Docker on a fake engine) |
 | `stats`: `--no-stream`, `--no-trunc`, `--format`, a stream whose container stops | verified | | `c3 stats *`; the stopped container stays on the table, as in Docker; `--format` uses the template engine, whose gaps are listed below |
 | `stats -a` | unqualified | | no cell |
 | `events`, `system events` | verified | E28, E40 | served by lane C4's implementation since the integration; `c3 events *` exercise it, and [System](#system) has its row |
 | `cp`: both directions, `-a`, `-L`, archives on stdin and stdout, links and modes, errors | verified | E38, E42 | `c3 cp *`; progress and the summary go to stderr only on a terminal (`c3 pty cp progress summary`) |
 | `cp` of a local file that grows while it is sent | partial | | sent at its first size; Docker fails the copy |
+| `cp` with an engine path-stat header that is not base64 | partial | | a bad byte or data after the padding fails with Docker's `illegal base64 data at input byte N` (`client_streams`); for an unpadded header Docker's streaming decoder says `unexpected EOF`, and it ignores bytes after the JSON value |
 | `cp` of a compressed archive from the engine | not implemented | | engines send plain tar |
 | Output streams: `stdcopy` frames, TTY bytes, stdin half-close, binary and large output | verified | | `c3 run stdin *`, `c3 run large stdout integrity`, `client_streams` |
-| Signals: `--sig-proxy` forwarding, a third interrupt forcing the exit, interrupted requests (128 plus the signal) | verified | | `c3 run sig-proxy *`, `c3 run three interrupts force exit`, `c3 wait interrupted`, `c3 events interrupted`, `c3 stats stream interrupted` (0) |
+| Signals: `--sig-proxy` forwarding, a third interrupt forcing the exit, interrupted requests (128 plus the signal) | verified | | `c3 run sig-proxy *`, `c3 run three interrupts force exit`, `c3 wait interrupted`, `c3 events interrupted`, `c3 stats stream interrupted` (0); offline `client_streams` `an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out` |
 | Terminals: raw mode, resize and SIGWINCH, detach keys and `--detach-keys`, ^C reaching the container, restore after a forced exit | verified | E41 | `c3 pty *` |
 | Bounded memory | verified | E39 | `c3 cp large out bounded`, `c3 cp large in bounded`, `c3 logs large bounded` (limit 64 MiB); see the C3 run |
 
@@ -356,7 +358,7 @@ the E7 gap.
 | A `config.json` write (`login`, `logout`, `context use`) | rewrites the file from its Go type: unknown keys and fields dropped, `"auths": {}` added | changes only the entry, keeping every other key, value and the key order |
 | A malformed `config.json` | warned about, then overwritten by the next write | warned about, never overwritten |
 | Docker Hub logout with a web-login token | revokes the refresh token with Docker's identity provider | erases the tokens and says they were not revoked |
-| An archive that breaks off, or a signal, during `save -o` or `export -o` | the partial file is renamed into place | no file is left |
+| An archive that breaks off, or a SIGINT, SIGTERM, SIGHUP or SIGQUIT while `save -o` or `export -o` has its temporary file | the partial file is renamed into place | no file is left, and the client dies by the signal; `client_offline` `a_signal_while_saving_to_a_file_leaves_no_file_and_ends_the_client` |
 | `context use` | sets the CLI's current context | the same, and a line saying `ctrs client` selects engines only by `--context`, `-H`, `DOCKER_HOST` or `DOCKER_CONTEXT` |
 | Notes and warnings on a terminal | colored | plain |
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
