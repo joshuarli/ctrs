@@ -74,7 +74,7 @@ impl Reference {
     /// before Docker looks an image up: an image ID or a digest, or else a
     /// name [`Reference::parse`] takes.
     pub fn check_any(input: &str) -> Result<(), ParseError> {
-        if is_identifier(input) || is_digest(input) {
+        if is_identifier(input) || parses_as_digest(input) {
             return Ok(());
         }
         Reference::parse(input).map(drop)
@@ -136,7 +136,7 @@ fn tag_colon(name: &str) -> Option<usize> {
 
 /// True if `input` is a digest as go-digest's `Parse` takes one:
 /// `sha256:` and 64 lowercase hex digits, or another SHA-2 of its length.
-pub fn is_digest(input: &str) -> bool {
+pub fn parses_as_digest(input: &str) -> bool {
     input.split_once(':').is_some_and(|(algorithm, encoded)| check_encoded(algorithm, encoded).is_ok())
 }
 

@@ -603,7 +603,7 @@ fn pull_reference(from: &str, tag: &str) -> Result<Reference, Error> {
     if tag.is_empty() {
         return Ok(named);
     }
-    if !ctrs_image::reference::is_digest(tag) && !ctrs_image::reference::is_tag(tag) {
+    if !ctrs_image::reference::parses_as_digest(tag) && !ctrs_image::reference::is_tag(tag) {
         return Err(Error::BadRequest("invalid tag format".into()));
     }
     Ok(Reference { reference: tag.to_owned(), ..named })
