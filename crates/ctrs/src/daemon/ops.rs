@@ -235,6 +235,19 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if let Some(h) = &spec.healthcheck {
         cfg["config"]["Healthcheck"] = h.to_json();
     }
+    let declared = &spec.declared;
+    add_to_set(&mut cfg["config"]["ExposedPorts"], &declared.exposed_ports);
+    add_to_set(&mut cfg["config"]["Volumes"], &declared.volumes);
+    if !declared.stop_signal.is_empty() {
+        cfg["config"]["StopSignal"] = declared.stop_signal.clone().into();
+    }
+    if let Some(own) = spec.labels.as_object().filter(|l| !l.is_empty()) {
+        if !cfg["config"]["Labels"].is_object() {
+            cfg["config"]["Labels"] = json!({});
+        }
+        let labels = cfg["config"]["Labels"].as_object_mut().expect("object");
+        labels.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
     if let Value::Object(overrides) = body(req)? {
         for (k, v) in overrides {
             if !v.is_null() {
@@ -298,6 +311,20 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     engine.store.put_image(image)?;
     engine.emit_container("commit", &id, &[]);
     Ok(json!({"Id": config_digest}))
+}
+
+/// Adds `keys` to a config set such as `ExposedPorts` (`{"80/tcp": {}}`).
+fn add_to_set(set: &mut Value, keys: &std::collections::BTreeSet<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    if !set.is_object() {
+        *set = json!({});
+    }
+    let set = set.as_object_mut().expect("object");
+    for k in keys {
+        set.entry(k.clone()).or_insert_with(|| json!({}));
+    }
 }
 
 fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {

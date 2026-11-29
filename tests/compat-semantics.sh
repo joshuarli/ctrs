@@ -680,7 +680,7 @@ fi
 
 if want commit; then
   section "commit"
-  for t in new cp; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
+  for t in new cp base own merged change; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
   # A container that never started commits as Docker commits it: its
   # filesystem is the image's, so the image gains no layer and an empty
   # history entry, and what `docker cp` put there is kept.
@@ -698,8 +698,25 @@ if want commit; then
   $D cp "$TMPDIR/cs-commit-copied" cs-commit-cp:/copied
   rm -f "$TMPDIR/cs-commit-copied"
   eq commit-never-started-copied "copied-in" sh -c "$D commit cs-commit-cp compat-commit:cp >/dev/null && $D run --rm compat-commit:cp"
+  # The image takes the container's config: its exposed ports (`-p`
+  # ones too), volumes, stop signal and labels, each merged with the
+  # image's as at create; `--change` comes on top.
+  committed='{{json .Config.ExposedPorts}} {{json .Config.Volumes}} {{json .Config.StopSignal}} {{json .Config.Labels}}'
+  named cs-commit-src
+  $D run --name cs-commit-src "$I" true >/dev/null
+  $D commit --change 'EXPOSE 53/udp' --change 'VOLUME /imgvol' --change 'STOPSIGNAL SIGQUIT' --change 'LABEL from.image=1 both=image' cs-commit-src compat-commit:base >/dev/null
+  named cs-commit-own
+  $D run --name cs-commit-own --expose 7000 -p 8080 -v /own --stop-signal SIGUSR1 --label own=1 "$I" true >/dev/null
+  $D commit cs-commit-own compat-commit:own >/dev/null
+  eq commit-keeps-container-config '{"7000/tcp":{},"8080/tcp":{}} {"/own":{}} "SIGUSR1" {"own":"1"}' $D image inspect -f "$committed" compat-commit:own
+  named cs-commit-merged
+  $D run --name cs-commit-merged --expose 7000 -v /own --label both=container compat-commit:base true >/dev/null
+  $D commit cs-commit-merged compat-commit:merged >/dev/null
+  eq commit-merges-image-config '{"53/udp":{},"7000/tcp":{}} {"/imgvol":{},"/own":{}} "SIGQUIT" {"both":"container","from.image":"1"}' $D image inspect -f "$committed" compat-commit:merged
+  $D commit --change 'STOPSIGNAL SIGINT' --change 'LABEL own=2' cs-commit-own compat-commit:change >/dev/null
+  eq commit-change-over-container-config '{"7000/tcp":{},"8080/tcp":{}} {"/own":{}} "SIGINT" {"own":"2"}' $D image inspect -f "$committed" compat-commit:change
   cleanup
-  for t in new cp; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
+  for t in new cp base own merged change; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
 fi
 
 if want images; then
