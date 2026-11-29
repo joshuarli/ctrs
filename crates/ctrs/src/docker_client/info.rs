@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::api::Query;
 use super::flags::Spec;
 use super::format;
+use super::inspect::fill_present;
 use super::inspect::fill_zeros;
 use super::inspect::Zero;
 use super::template::Options;
@@ -41,7 +42,8 @@ const FLAGS: &[Spec] = &[Spec::value("format", Some('f'), "string")];
 const INFO: CommandSpec = CommandSpec { path: "info", usage: "info [OPTIONS]", help: HELP, flags: FLAGS, arity: Arity::None, interspersed: true, older_help: None };
 const SYSTEM_INFO: CommandSpec = CommandSpec { path: "system info", usage: "system info [OPTIONS]", help: HELP, flags: FLAGS, arity: Arity::None, interspersed: true, older_help: None };
 
-/// `system.Info` fields an engine may leave out, with their Go zero values.
+/// `system.Info` fields without `omitempty` an engine may leave out, with
+/// their Go zero values.
 const ZEROS: &[(&str, Zero)] = &[
     ("ID", Zero::Str),
     ("Containers", Zero::Int),
@@ -51,7 +53,6 @@ const ZEROS: &[(&str, Zero)] = &[
     ("Images", Zero::Int),
     ("Driver", Zero::Str),
     ("DriverStatus", Zero::List),
-    ("SystemStatus", Zero::List),
     ("Plugins", Zero::Struct),
     ("Plugins.Volume", Zero::List),
     ("Plugins.Network", Zero::List),
@@ -72,7 +73,6 @@ const ZEROS: &[(&str, Zero)] = &[
     ("SystemTime", Zero::Str),
     ("LoggingDriver", Zero::Str),
     ("CgroupDriver", Zero::Str),
-    ("CgroupVersion", Zero::Str),
     ("NEventsListener", Zero::Int),
     ("KernelVersion", Zero::Str),
     ("OperatingSystem", Zero::Str),
@@ -111,14 +111,20 @@ const ZEROS: &[(&str, Zero)] = &[
     ("InitCommit", Zero::Struct),
     ("InitCommit.ID", Zero::Str),
     ("SecurityOptions", Zero::List),
+    ("CDISpecDirs", Zero::List),
+    ("Warnings", Zero::List),
+];
+
+/// The `omitempty` fields of `system.Info`.
+const OMITTED: &[(&str, Zero)] = &[
+    ("SystemStatus", Zero::List),
+    ("CgroupVersion", Zero::Str),
     ("ProductLicense", Zero::Str),
     ("DefaultAddressPools", Zero::List),
     ("FirewallBackend", Zero::Nil),
-    ("CDISpecDirs", Zero::List),
     ("DiscoveredDevices", Zero::List),
     ("NRI", Zero::Nil),
     ("Containerd", Zero::Nil),
-    ("Warnings", Zero::List),
 ];
 
 /// Go field names whose JSON names differ.
@@ -145,7 +151,8 @@ fn info(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Result<(), Failur
     }
     let template = Template::parse("", &format).map_err(|e| Failure::new(64, format!("template parsing error: {e}")))?;
     let client = client_info(&ClientVersion::new(&context, ""), debug);
-    let needs_server = !format.contains('.') || {
+    let placeholder = format.as_bytes().windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_alphabetic());
+    let needs_server = format == "{{json .}}" || !placeholder || {
         let sparse = object("system.sparseInfo", vec![("ClientInfo".to_owned(), client.clone()), ("ClientErrors".to_owned(), Value::List(Vec::new()))], None);
         template.execute(&sparse, Options::default()).is_err()
     };
@@ -196,7 +203,8 @@ fn info_value(server: Option<Value>, server_errors: Vec<Value>, client: Value) -
     let mut fields = Vec::new();
     let mut json = Vec::new();
     if let Some(mut server) = server {
-        fill_zeros(&mut server, ZEROS);
+        fill_present(&mut server, ZEROS);
+        fill_zeros(&mut server, OMITTED);
         if let Value::Map(entries) = &server {
             for (k, v) in entries {
                 json.push((k.clone(), v.clone()));
@@ -248,7 +256,8 @@ fn pretty(cli: &mut Cli, context: &str, debug: bool) -> Result<(), Failure> {
         }
     };
     let mut info = info;
-    fill_zeros(&mut info, ZEROS);
+    fill_present(&mut info, ZEROS);
+    fill_zeros(&mut info, OMITTED);
     let line = |out: &mut String, label: &str, value: String| out.push_str(&format!("{label} {value}\n"));
     let non_empty = |out: &mut String, label: &str, value: String| {
         if !value.is_empty() {

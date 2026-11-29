@@ -185,28 +185,39 @@ impl Zero {
     }
 }
 
-/// Adds each missing `(dotted path, zero)` whose parent object exists.
+/// Adds each missing `(dotted path, zero)` of an `omitempty` field whose
+/// parent object exists; `json` leaves these out, as Go does.
 pub fn fill_zeros(value: &mut Value, zeros: &[(&str, Zero)]) {
     for (path, zero) in zeros {
         let parts: Vec<&str> = path.split('.').collect();
-        insert_zero(value, &parts, *zero);
+        insert_zero(value, &parts, *zero, true);
     }
 }
 
-fn insert_zero(node: &mut Value, parts: &[&str], zero: Zero) {
+/// Adds each missing `(dotted path, zero)` of a field without
+/// `omitempty`, which `json` encodes, as Go does.
+pub fn fill_present(value: &mut Value, zeros: &[(&str, Zero)]) {
+    for (path, zero) in zeros {
+        let parts: Vec<&str> = path.split('.').collect();
+        insert_zero(value, &parts, *zero, false);
+    }
+}
+
+fn insert_zero(node: &mut Value, parts: &[&str], zero: Zero, omitempty: bool) {
     let Value::Map(entries) = node else { return };
     match parts {
         [] => {}
         [last] => {
             if !entries.iter().any(|(k, _)| k == last) {
-                entries.push(((*last).to_owned(), Value::Zeroed(Box::new(zero.value()))));
+                let value = if omitempty { Value::Zeroed(Box::new(zero.value())) } else { zero.value() };
+                entries.push(((*last).to_owned(), value));
             }
         }
         [first, rest @ ..] => {
             if let Some((_, child)) = entries.iter_mut().find(|(k, _)| k == first) {
                 match child {
-                    Value::Zeroed(inner) => insert_zero(inner, rest, zero),
-                    other => insert_zero(other, rest, zero),
+                    Value::Zeroed(inner) => insert_zero(inner, rest, zero, omitempty),
+                    other => insert_zero(other, rest, zero, omitempty),
                 }
             }
         }
