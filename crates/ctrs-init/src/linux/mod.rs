@@ -8,6 +8,7 @@ mod firewall;
 mod fsview;
 mod fsnotify;
 mod hostopts;
+mod initlayer;
 mod inroot;
 mod layers;
 mod memory;

@@ -1312,7 +1312,38 @@ if want rootfs; then
   eq rootfs-api-inspect "$rw|$root" sh -c 'printf "%s\n%s\n" "$1" "$2"' _ "$(inspected SizeRw size=1)" "$(inspected SizeRootFs size=1)"
   eq rootfs-absent-without-size "|" sh -c 'printf "%s|%s" "$1" "$2"' _ "$(listed SizeRw)" "$(inspected SizeRw)"
   has ps-size-virtual " (virtual " $D ps -s --filter "id=$rw_id" --format '{{.Size}}'
+  eq rootfs-rw-fresh "4096" echo "${rw_before:-0}"
   cleanup
+
+  section "container root"
+  # A container's mount points are in an init layer between its image and
+  # its writable layer, as Docker's: diff, commit and SizeRw never see
+  # them, export does, and what a container itself changes there is its own.
+  # The bare image lacks every one of them.
+  tm="$H/tar_members.py"
+  named cs-bare-src
+  $D create --name cs-bare-src "$I" true >/dev/null
+  $D export cs-bare-src >"$TMPDIR/cs-bare-src.tar"
+  python3 "$tm" strip .dockerenv dev proc sys etc/hosts etc/hostname etc/resolv.conf etc/mtab <"$TMPDIR/cs-bare-src.tar" >"$TMPDIR/cs-bare.tar"
+  $D import -c 'CMD ["/bin/sh"]' "$TMPDIR/cs-bare.tar" compat-bare:1 >/dev/null
+  rm -f "$TMPDIR/cs-bare-src.tar" "$TMPDIR/cs-bare.tar"
+  for image in "$I" compat-bare:1; do
+    case $image in compat-bare:1) c=cs-root-bare ;; *) c=cs-root ;; esac
+    named "$c"
+    $D run --name "$c" "$image" true
+    eq "$c-diff" "" $D diff "$c"
+    eq "$c-size-rw" "4096" sh -c "$D inspect -s -f '{{.SizeRw}}' $c"
+    eq "$c-commit-adds-no-layer" "$($D image inspect -f '{{json .RootFS.Layers}}' "$image")" sh -c "$D commit $c compat-root:$c >/dev/null && $D image inspect -f '{{json .RootFS.Layers}}' compat-root:$c"
+    $D rmi compat-root:"$c" >/dev/null 2>&1
+    eq "$c-export-init-layer" "f 755 0 .dockerenv|d 755 0 dev|f 755 0 dev/console|d 755 0 dev/pts|d 755 0 dev/shm|f 755 0 etc/hostname|f 755 0 etc/hosts|l 777 0 etc/mtab -> /proc/mounts|f 755 0 etc/resolv.conf|d 755 0 proc|d 755 0 sys" sh -c "$D export $c | python3 '$tm' list .dockerenv dev dev/console dev/pts dev/shm etc/hostname etc/hosts etc/mtab etc/resolv.conf proc sys"
+  done
+  eq export-modes-without-file-type "0" sh -c "$D export cs-root | python3 '$tm' typed"
+  named cs-root-own
+  $D run --name cs-root-own -v /data "$I" sh -c 'echo x >> /.dockerenv; rm /etc/mtab; touch /etc/added'
+  # Docker lists changes in no set order.
+  eq diff-own-changes-to-the-init-layer "A /data|A /etc/added|C /.dockerenv|C /etc|D /etc/mtab" sh -c "$D diff cs-root-own | sort"
+  cleanup
+  $D rmi compat-bare:1 >/dev/null 2>&1
 fi
 
 if want info; then

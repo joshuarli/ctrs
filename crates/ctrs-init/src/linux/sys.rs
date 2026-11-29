@@ -42,6 +42,12 @@ pub fn remount(target: &CStr, flags: libc::c_ulong) -> io::Result<()> {
     check(ret as _, &format!("remount {}", target.to_string_lossy())).map(drop)
 }
 
+pub fn umount(target: &Path) -> io::Result<()> {
+    let t = cstr(target)?;
+    // SAFETY: `t` is a valid NUL-terminated string.
+    check(unsafe { libc::umount2(t.as_ptr(), 0) } as _, "umount").map(drop)
+}
+
 pub fn umount_lazy(target: &Path) -> io::Result<()> {
     let t = cstr(target)?;
     // SAFETY: `t` is a valid NUL-terminated string.

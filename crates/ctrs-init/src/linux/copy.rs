@@ -364,12 +364,14 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
     if spec.layers.is_empty() {
         return reply_error(conn, "no such container");
     }
-    // The image's layers, opened before the chroot below; looked up only
-    // with every link resolved inside its own layer.
-    let lowers: Vec<OwnedFd> = spec
-        .layers
-        .iter()
-        .filter_map(|d| super::layers::dir(&paths.layers, d).ok())
+    // The container's init layer and its image's layers, top first, opened
+    // before the chroot below; looked up only with every link resolved
+    // inside its own layer.
+    let base = paths.containers.join(spec.id);
+    let init = base.join(super::initlayer::DIR);
+    let legacy = !init.is_dir();
+    let lowers: Vec<OwnedFd> = std::iter::once(init)
+        .chain(spec.layers.iter().filter_map(|d| super::layers::dir(&paths.layers, d).ok()))
         .filter_map(|d| {
             let c = sys::cstr(&d).ok()?;
             // SAFETY: plain open of a directory; owned right away.
@@ -379,7 +381,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         })
         .collect();
     let upper = std::path::PathBuf::from("/");
-    let entries = writable_layer(&paths.containers.join(spec.id).join("upper"))?;
+    let entries = writable_layer(&base.join("upper"), legacy)?;
     done(conn)?;
     if spec.op == copy_op::DIFF {
         let in_lower = |rel: &std::path::Path| {
@@ -438,8 +440,9 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
 }
 
 /// Every path in the writable layer at `dir`, sorted, from inside a chroot
-/// of it.
-fn writable_layer(dir: &std::path::Path) -> io::Result<Vec<(std::path::PathBuf, fs::Metadata)>> {
+/// of it. A `legacy` container has no init layer: its `/.dockerenv` is in
+/// this layer, and is left out as Docker never shows it.
+fn writable_layer(dir: &std::path::Path, legacy: bool) -> io::Result<Vec<(std::path::PathBuf, fs::Metadata)>> {
     let never_started = fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     if never_started {
         return Ok(Vec::new());
@@ -472,7 +475,9 @@ fn writable_layer(dir: &std::path::Path) -> io::Result<Vec<(std::path::PathBuf, 
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
+    if legacy {
+        entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
+    }
     Ok(entries)
 }
 

@@ -621,15 +621,11 @@ fn make_cgroup_parent(parent: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Mounts a container's root: its image layers under its writable layer,
-/// at `<containers>/<id>/rootfs`. Returns that path.
+/// Mounts a container's root: its image layers, its init layer, then its
+/// writable layer, at `<containers>/<id>/rootfs`. Returns that path.
 pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
-    let (upper, work, rootfs) = (base.join("upper"), base.join("work"), base.join("rootfs"));
-    for d in [&upper, &work, &rootfs] {
-        fs::create_dir_all(d)?;
-    }
     // Lower dirs are relative to the agent's working directory (the layer
     // store), which keeps the option string short enough for many layers.
     let mut lower = String::with_capacity(image_layers.len() * 65);
@@ -651,6 +647,16 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
         }
         lower.push_str(layers::hex(digest)?);
     }
+    let init = super::initlayer::ensure(&base, &lower)?;
+    let (upper, work, rootfs) = (base.join("upper"), base.join("work"), base.join("rootfs"));
+    for d in [&upper, &work, &rootfs] {
+        fs::create_dir_all(d)?;
+    }
+    let lower = match init {
+        Some(init) if lower.is_empty() => init.display().to_string(),
+        Some(init) => format!("{}:{lower}", init.display()),
+        None => lower,
+    };
     let opts = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
     sys::mount(c"overlay", &sys::cstr(&rootfs)?, c"overlay", 0, Some(&CString::new(opts)?))?;
     Ok(rootfs)
