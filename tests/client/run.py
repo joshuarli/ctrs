@@ -97,6 +97,7 @@ class Case:
     stdout_tar: bool = False
     ids: bool = False
     registry: bool = False
+    plugin: bool = False
     group: str = "c1"
 
 
@@ -207,13 +208,13 @@ def c4_cases() -> list[Case]:
         c.append(Case(f"help {command}", [*command.split(), "--help"], {}, help=True, group="c4"))
 
     # pull
-    add("pull present", "pull", "{second}", note="ctrs says Downloaded newer image for an image it has")
-    add("pull quiet", "pull", "-q", "{second}")
+    add("pull present", "pull", "{registry}/c4/app:1", registry=True, config=auths, setup=[push_app], note="ctrs says Downloaded newer image for an image it has")
+    add("pull quiet", "image", "pull", "-q", "{registry}/c4/app:1", registry=True, config=auths, setup=[push_app])
     add("pull bad reference", "pull", "Alpine")
     add("pull all tags with tag", "pull", "-a", "{image}")
     add("pull bad platform", "pull", "--platform", "bogus", "{image}")
-    add("pull platform", "pull", "-q", "--platform", "linux/arm64", "{image}")
-    add("pull deprecated flag", "pull", "-q", "--disable-content-trust", "{second}")
+    add("pull platform", "pull", "-q", "--platform", "linux/arm64", "{registry}/c4/app:1", registry=True, config=auths, setup=[push_app, rmi("{registry}/c4/app:1")], probes=[["image", "inspect", "-f", "{{.Os}}/{{.Architecture}}", "{registry}/c4/app:1"]], cleanup=[rmi("{registry}/c4/app:1")])
+    add("pull deprecated flag", "pull", "-q", "--disable-content-trust", "{registry}/c4/app:1", registry=True, config=auths, setup=[push_app])
     add("pull no auth", "pull", "{registry}/c4/app:1", registry=True, setup=[push_app])
     add("pull auths", "pull", "{registry}/c4/app:1", registry=True, config=auths, setup=[push_app, rmi("{registry}/c4/app:1")], probes=[["image", "inspect", "-f", "{{.Os}}/{{.Architecture}}", "{registry}/c4/app:1"]], cleanup=[rmi("{registry}/c4/app:1")])
     add("pull missing tag", "pull", "{registry}/c4/app:nosuch", registry=True, config=auths, setup=[push_app])
@@ -484,6 +485,18 @@ def c4_cases() -> list[Case]:
     add("logout missing helper", "logout", "{registry}", config='{"credsStore": "c4-nosuch", "auths": {"{registry}": {}}}', keep_config=True)
     add("logout docker hub", "logout", config='{"auths": {"https://index.docker.io/v1/": {"auth": "eDp5"}}}', keep_config=True)
     add("logout arguments", "logout", "a", "b")
+
+    # Plugins get the configuration the client selected, so buildx pushes
+    # with the same credentials (and helper) as a native push.
+    tags = ["@sh", "curl -s -u {registry_user}:{registry_password} http://{registry}/v2/c4/plug/tags/list"]
+    build = ["buildx", "build", "--quiet", "--push", "--build-arg", "MARK=c4", "-t", "{registry}/c4/plug:1", "{fixtures}/buildctx"]
+    plug = dict(registry=True, plugin=True, ids=True, probes=[tags], cleanup=[rmi("{registry}/c4/plug:1")])
+    add("buildx push auths", *build, config=auths, **plug)
+    add("buildx push credsStore", *build, config='{"credsStore": "c4stub"}', setup=[stub_store("c4stub", "{registry}")], keep_config=True, **plug)
+    add("buildx push DOCKER_AUTH_CONFIG", *build, config="{}", env={"DOCKER_AUTH_CONFIG": '{"auths": {"{registry}": {"auth": "{registry_auth}"}}}'}, **plug)
+    add("buildx push no credentials", *build, config="{}", **plug)
+    add("buildx push selected config", "--config", "{tmp}/selected", *build, config="{}",
+        setup=[["@sh", "mkdir -p {tmp}/selected/cli-plugins && cp {plugins}/docker-buildx {tmp}/selected/cli-plugins/ && printf '%s' '" + auths + "' > {tmp}/selected/config.json"]], **plug)
     return c
 
 
@@ -577,8 +590,9 @@ def setup(docker: str, host: str, env: dict[str, str], port: int = 18080) -> Non
         return r
 
     d("rm", "-f", "c1-web", "c1-exited", check=False)
-    d("pull", "-q", IMAGE)
-    d("pull", "-q", SECOND_IMAGE)
+    for image in (IMAGE, SECOND_IMAGE):
+        if d("image", "inspect", image, check=False).code != 0:
+            d("pull", "-q", image)
     d("tag", IMAGE, "c1/tagged:1")
     d("run", "-d", "--name", "c1-web", "--label", "c1.role=web", "-p", f"127.0.0.1:{port}:80", IMAGE, "sleep", "86400")
     d("run", "--name", "c1-exited", "--label", "c1.role=job", IMAGE, "true")
@@ -692,6 +706,7 @@ def main() -> int:
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
     parser.add_argument("--registry-user", default="c4user:c4pass", help="its user:password")
     parser.add_argument("--registry-reset", default="", help="shell command that empties the registry, run before each registry cell")
+    parser.add_argument("--plugins", default="", help="directory holding the pinned docker-buildx, for the plugin credential cases")
     args = parser.parse_args()
 
     for host in (args.reference, args.ctrs):
@@ -706,6 +721,9 @@ def main() -> int:
     config_dir.mkdir()
     stubs = work / "helpers"
     stub_helpers(stubs)
+    if args.plugins:
+        (config_dir / "cli-plugins").mkdir()
+        shutil.copy2(Path(args.plugins) / "docker-buildx", config_dir / "cli-plugins" / "docker-buildx")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "CTRS_SOCKET"))}
     env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(work), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
     refuse_real_helpers(env["PATH"], stubs)
@@ -748,10 +766,13 @@ def main() -> int:
         if case.registry and not args.registry:
             print(f"{case.name:40} skipped: no --registry")
             continue
+        if case.plugin and not args.plugins:
+            print(f"{case.name:40} skipped: no --plugins")
+            continue
         results: dict[str, Run] = {}
         for label, host in engines.items():
             make_context(config_dir, host)
-            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker}
+            values = {"fixtures": str(Path(__file__).resolve().parent / "fixtures"), "registry": args.registry, "registry_user": user, "registry_password": password, "registry_auth": registry_auth, "stubs": str(stubs), "image": IMAGE, "second": SECOND_IMAGE, "docker": args.docker, "plugins": args.plugins}
             if case.once:
                 values["since"] = str(int(time.time()) - 1)
                 for command in case.once:
