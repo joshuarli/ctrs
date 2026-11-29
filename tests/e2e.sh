@@ -903,11 +903,19 @@ if [[ $CTRS_ENGINE == true && -d ${CTRS_DATA_DIR:-}/blobs/sha256 ]]; then
   RBD=$(scratch_dir)
   printf 'FROM alpine\nARG N\nRUN head -c 262144 /dev/urandom > /noise && echo "$N" > /n\n' > "$RBD/Dockerfile"
   rebuild() { BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D build -q --build-arg "N=$1" -t ctrs-test/rebuilt "$RBD" >/dev/null 2>&1; }
-  rebuilt_blobs() { find "$CTRS_DATA_DIR/blobs/sha256" -type f | wc -l | tr -d ' '; }
+  rebuilt_blobs() { find "$CTRS_DATA_DIR/blobs/sha256" -type f -exec basename {} \; | sort; }
+  # The blobs five builds left that two did not, the last build's own among
+  # them, each with its size, its first bytes and whether a record names it.
+  rebuilt_added() {
+    comm -13 <(printf '%s\n' "$1") <(printf '%s\n' "$2") | while read -r b; do
+      printf '%.12s %s bytes, named %s: %s\n' "$b" "$(wc -c < "$CTRS_DATA_DIR/blobs/sha256/$b" | tr -d ' ')" "$(grep -c "$b" "$CTRS_DATA_DIR/images.json")" "$(head -c 60 "$CTRS_DATA_DIR/blobs/sha256/$b" | LC_ALL=C tr -c '[:print:]' '.')"
+    done
+  }
   rebuild 1 && rebuild 2
   RB_STEADY=$(rebuilt_blobs)
   rebuild 3 && rebuild 4 && rebuild 5
-  code rebuild-store-bounded 0 bash -c '[[ $1 == "$2" ]] || { echo "$2 blobs after two builds, $1 after five"; exit 1; }' _ "$(rebuilt_blobs)" "$RB_STEADY"
+  RB_AFTER=$(rebuilt_blobs)
+  code rebuild-store-bounded 0 bash -c '[[ $1 == "$2" ]] || { echo "$3 blobs after two builds, $4 after five; added: $(tr '"'"'\n'"'"' ";" <<< "$5")"; exit 1; }' _ "$(wc -l <<< "$RB_AFTER")" "$(wc -l <<< "$RB_STEADY")" "$(wc -l <<< "$RB_STEADY" | tr -d ' ')" "$(wc -l <<< "$RB_AFTER" | tr -d ' ')" "$(rebuilt_added "$RB_STEADY" "$RB_AFTER")"
   t rebuild-runs-the-last "5" $D run --rm ctrs-test/rebuilt cat /n
   $D rmi ctrs-test/rebuilt >/dev/null 2>&1; scratch_remove "$RBD"
 else
