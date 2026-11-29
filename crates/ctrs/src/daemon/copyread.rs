@@ -1,0 +1,207 @@
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use ctrs_proto::COPY_WINDOW;
+
+const READ_SIZE: usize = 256 * 1024;
+
+pub struct CopyReader<C> {
+    shared: Arc<Shared>,
+    socket: UnixStream,
+    pump: Option<JoinHandle<()>>,
+    chunk: Vec<u8>,
+    pos: usize,
+    taken: u64,
+    acked: Option<u64>,
+    _conn: C,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    chunks: VecDeque<Vec<u8>>,
+    held: u64,
+    tail: Tail,
+    stopping: bool,
+}
+
+#[derive(Default)]
+enum Tail {
+    #[default]
+    Open,
+    Ended,
+    Failed(io::Error),
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, g: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.changed.wait(g).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<C> CopyReader<C> {
+    pub fn new(fd: OwnedFd, conn: C) -> io::Result<CopyReader<C>> {
+        let socket = UnixStream::from(fd);
+        let from = File::from(OwnedFd::from(socket.try_clone()?));
+        let shared = Arc::new(Shared::default());
+        let theirs = shared.clone();
+        let pump = std::thread::Builder::new().name("ctrs-copy-read".into()).spawn(move || pump(from, &theirs))?;
+        Ok(CopyReader { shared, socket, pump: Some(pump), chunk: Vec::new(), pos: 0, taken: 0, acked: Some(0), _conn: conn })
+    }
+}
+
+fn pump(mut from: File, shared: &Shared) {
+    let mut buf = vec![0u8; READ_SIZE];
+    loop {
+        let room = {
+            let mut g = shared.lock();
+            while g.held >= COPY_WINDOW && !g.stopping {
+                g = shared.wait(g);
+            }
+            if g.stopping {
+                return;
+            }
+            (COPY_WINDOW - g.held) as usize
+        };
+        let read = from.read(&mut buf[..room.min(READ_SIZE)]);
+        let mut g = shared.lock();
+        match read {
+            Ok(0) => g.tail = Tail::Ended,
+            Ok(n) => {
+                g.held += n as u64;
+                g.chunks.push_back(buf[..n].to_vec());
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => g.tail = Tail::Failed(e),
+        }
+        let done = !matches!(g.tail, Tail::Open);
+        drop(g);
+        shared.changed.notify_all();
+        if done {
+            return;
+        }
+    }
+}
+
+impl<C> BufRead for CopyReader<C> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos == self.chunk.len() {
+            if let Some(acked) = self.acked
+                && self.taken - acked >= COPY_WINDOW / 4
+            {
+                self.acked = self.socket.write_all(&self.taken.to_be_bytes()).ok().map(|()| self.taken);
+            }
+            let mut g = self.shared.lock();
+            loop {
+                if let Some(c) = g.chunks.pop_front() {
+                    g.held -= c.len() as u64;
+                    drop(g);
+                    self.shared.changed.notify_all();
+                    self.chunk = c;
+                    self.pos = 0;
+                    break;
+                }
+                match &mut g.tail {
+                    Tail::Open => g = self.shared.wait(g),
+                    Tail::Ended => return Ok(&[]),
+                    Tail::Failed(e) => {
+                        let again = io::Error::new(e.kind(), e.to_string());
+                        return Err(std::mem::replace(e, again));
+                    }
+                }
+            }
+        }
+        Ok(&self.chunk[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        let n = n.min(self.chunk.len() - self.pos);
+        self.pos += n;
+        self.taken += n as u64;
+    }
+}
+
+impl<C> Read for CopyReader<C> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let data = self.fill_buf()?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<C> Drop for CopyReader<C> {
+    fn drop(&mut self) {
+        self.shared.lock().stopping = true;
+        self.shared.changed.notify_all();
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        if let Some(pump) = self.pump.take()
+            && pump.join().is_err()
+        {
+            crate::diag::warn!("a copy stream's reader thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CopyReader;
+    use ctrs_proto::COPY_WINDOW;
+    use std::io::{BufRead, Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn a_whole_window_is_read_before_anything_is_taken_and_taking_it_acknowledges() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let mut r = CopyReader::new(OwnedFd::from(host), ()).unwrap();
+        let window = COPY_WINDOW as usize;
+        let more = 1 << 20;
+        guest.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        guest.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let (sent_window, window_sent) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || -> std::io::Result<u64> {
+            let data: Vec<u8> = (0..window + more).map(|i| (i % 251) as u8).collect();
+            guest.write_all(&data[..window])?;
+            sent_window.send(()).unwrap();
+            let mut ack = [0u8; 8];
+            guest.read_exact(&mut ack)?;
+            guest.write_all(&data[window..])?;
+            Ok(u64::from_be_bytes(ack))
+        });
+        window_sent.recv_timeout(Duration::from_secs(20)).expect("the window was read with nothing taken");
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        let acked = sender.join().unwrap().unwrap();
+        assert!((COPY_WINDOW / 4..=COPY_WINDOW).contains(&acked), "acknowledged {acked}");
+        assert_eq!(got.len(), window + more);
+        assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn dropping_a_reader_mid_copy_stops_its_thread() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let mut r = CopyReader::new(OwnedFd::from(host), ()).unwrap();
+        guest.write_all(b"partial").unwrap();
+        assert_eq!(r.fill_buf().unwrap(), b"partial");
+        drop(r);
+        let mut b = [0u8; 1];
+        assert_eq!(guest.read(&mut b).unwrap(), 0, "the guest sees the copy abandoned");
+    }
+}

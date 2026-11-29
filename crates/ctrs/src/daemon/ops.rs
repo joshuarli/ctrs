@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::api::{Next, Shaped, copy_error, error, filters, guest_frame, reply, reply_shaped};
+use super::copyread::CopyReader;
 use super::engine::{CopyOwner, Engine, Error, Status};
 use super::http::{self, Request};
 use super::time;
@@ -238,12 +239,12 @@ fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
 }
 
 /// Starts a copy-service job and checks it accepted: `CopyDone` first.
-fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<(ctrs_vmm::VsockStream, std::fs::File), Error> {
-    let stream = engine.copy(key, op, "/", 0, CopyOwner::Archive)?;
+fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<CopyReader<ctrs_vmm::VsockStream>, Error> {
+    let stream = engine.copy(key, op, "/", ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive)?;
     let mut f = std::fs::File::from(stream.fd.try_clone()?);
     let frame = guest_frame(&mut f)?;
     match ctrs_proto::decode(&frame) {
-        Ok(ctrs_proto::Msg::CopyDone) => Ok((stream, f)),
+        Ok(ctrs_proto::Msg::CopyDone) => Ok(CopyReader::new(f.into(), stream)?),
         Ok(ctrs_proto::Msg::Error(m)) => Err(copy_error(m)),
         other => Err(Error::Io(io::Error::other(format!("unexpected copy reply: {other:?}")))),
     }
@@ -251,9 +252,8 @@ fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<(ctrs_vmm::VsockStrea
 
 /// `docker diff`: Kind 0 changed, 1 added, 2 deleted.
 fn changes(engine: &Engine, key: &str) -> Result<Value, Error> {
-    let (_stream, mut f) = layer_job(engine, key, ctrs_proto::copy_op::DIFF)?;
     let mut text = String::new();
-    f.read_to_string(&mut text)?;
+    layer_job(engine, key, ctrs_proto::copy_op::DIFF)?.read_to_string(&mut text)?;
     let list: Vec<Value> = text
         .lines()
         .filter_map(|l| {
@@ -271,21 +271,13 @@ fn changes(engine: &Engine, key: &str) -> Result<Value, Error> {
 }
 
 fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
-    let (stream, mut f) = match layer_job(engine, key, ctrs_proto::copy_op::EXPORT) {
+    let mut archive = match layer_job(engine, key, ctrs_proto::copy_op::EXPORT) {
         Ok(v) => v,
         Err(e) => return reply(w, Err(e), 200),
     };
     http::begin_stream(w, 200, "application/x-tar")?;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        http::chunk(w, &buf[..n])?;
-    }
+    http::chunk_all(w, &mut archive)?;
     http::end(w)?;
-    drop(stream);
     Ok(Next::KeepAlive)
 }
 
@@ -344,10 +336,10 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // Gzipped, as Docker's containerd store diffs a commit; the diff ID is
     // the tar's digest.
     let layer = (|| -> Result<(String, String, u64), Error> {
-        let (_stream, mut f) = layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?;
+        let mut layer = layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?;
         let mut w = lease.ingest()?;
         let mut gz = flate2::write::GzEncoder::new(&mut w, flate2::Compression::default());
-        let diff_id = ctrs_image::archive::read_tar(&mut f, &mut gz).map_err(|e| match e {
+        let diff_id = ctrs_image::archive::read_tar(&mut layer, &mut gz).map_err(|e| match e {
             ctrs_image::archive::IngestError::Io(e) => Error::Io(e),
             ctrs_image::archive::IngestError::NotATar { why, .. } => Error::Io(why),
         })?;

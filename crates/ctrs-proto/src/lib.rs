@@ -231,7 +231,18 @@ pub mod copy_flags {
     /// Intel Mac with macOS 14 passes a half-close on as a full one, and the
     /// guest's answer fails with EPIPE.
     pub const CHUNKED: u32 = 4;
+    /// `OUT`, `EXPORT`, `DIFF` and `COMMIT`: after its first frame the guest
+    /// sends at most [`super::COPY_WINDOW`] bytes more than the host has
+    /// acknowledged, and the host acknowledges with the `u64 BE` count of
+    /// those bytes it has taken so far. Virtualization.framework stops every
+    /// vsock connection of a VM, and the vCPU that kicks its queue, while it
+    /// cannot write one connection's guest bytes into that connection's full
+    /// host socket; so the host reads a copy without pause, and the window
+    /// holds the guest back instead.
+    pub const WINDOWED: u32 = 8;
 }
+
+pub const COPY_WINDOW: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopySpec<'a> {

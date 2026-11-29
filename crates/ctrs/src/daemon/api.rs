@@ -4699,10 +4699,9 @@ fn path_stat_header(e: &ctrs_proto::FsEntry<'_>, link: &str) -> String {
 
 /// `docker cp` out of a container (GET), or the stat it starts with (HEAD).
 fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
-    use std::io::Read;
     let path = req.query("path").unwrap_or("/");
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
-    let stream = match engine.copy(id, op, path, 0, CopyOwner::Archive) {
+    let stream = match engine.copy(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
@@ -4727,16 +4726,8 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
         return Ok(Next::KeepAlive);
     }
     http::begin_stream_with(w, 200, "application/x-tar", &header)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        http::chunk(w, &buf[..n])?;
-    }
+    http::chunk_all(w, &mut super::copyread::CopyReader::new(f.into(), stream)?)?;
     http::end(w)?;
-    drop(stream);
     Ok(Next::KeepAlive)
 }
 

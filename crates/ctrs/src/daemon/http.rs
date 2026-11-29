@@ -788,6 +788,18 @@ pub fn chunk(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+pub fn chunk_all(w: &mut impl Write, from: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let data = from.fill_buf()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        chunk(w, data)?;
+        let n = data.len();
+        from.consume(n);
+    }
+}
+
 pub fn end(w: &mut impl Write) -> io::Result<()> {
     w.write_all(b"0\r\n\r\n")?;
     w.flush()

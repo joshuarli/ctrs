@@ -10,6 +10,7 @@ mod binds;
 mod fsevents;
 mod builder;
 mod changes;
+mod copyread;
 mod buildgrpc;
 pub mod dns;
 pub mod proxy;

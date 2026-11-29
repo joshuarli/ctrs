@@ -81,7 +81,7 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
             match spec.op {
                 copy_op::IN => copy_in(&mut conn, &spec),
                 copy_op::OUT | copy_op::STAT => copy_out(&mut conn, &spec),
-                copy_op::EXPORT => export(&mut conn),
+                copy_op::EXPORT => export(&mut conn, spec.flags),
                 op => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown copy op {op}"))),
             }
         }
@@ -355,7 +355,7 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     if spec.op == copy_op::STAT {
         return Ok(());
     }
-    let mut w = BufWriter::with_capacity(256 * 1024, &mut *conn);
+    let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, spec.flags));
     {
         let mut b = tar::Builder::new(&mut w);
         b.follow_symlinks(false);
@@ -499,11 +499,51 @@ fn done(conn: &mut fs::File) -> io::Result<()> {
     conn.write_all(&out)
 }
 
+struct Sender<'a> {
+    conn: &'a mut fs::File,
+    window: Option<Window>,
+}
+
+struct Window {
+    sent: u64,
+    acked: u64,
+}
+
+impl<'a> Sender<'a> {
+    fn new(conn: &'a mut fs::File, flags: u32) -> Self {
+        let window = (flags & copy_flags::WINDOWED != 0).then_some(Window { sent: 0, acked: 0 });
+        Sender { conn, window }
+    }
+}
+
+impl Write for Sender<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(w) = self.window.as_mut() else { return self.conn.write(buf) };
+        while w.sent - w.acked >= ctrs_proto::COPY_WINDOW {
+            let mut ack = [0u8; 8];
+            self.conn.read_exact(&mut ack)?;
+            let taken = u64::from_be_bytes(ack);
+            if taken < w.acked || taken > w.sent {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the host acknowledged {taken} of {} copy bytes", w.sent)));
+            }
+            w.acked = taken;
+        }
+        let room = (ctrs_proto::COPY_WINDOW - (w.sent - w.acked)) as usize;
+        let n = self.conn.write(&buf[..buf.len().min(room)])?;
+        w.sent += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.conn.flush()
+    }
+}
+
 /// `docker export`: everything under `/` (the chroot), entries named
 /// without a leading slash, as Docker writes them.
-fn export(conn: &mut fs::File) -> io::Result<()> {
+fn export(conn: &mut fs::File, flags: u32) -> io::Result<()> {
     done(conn)?;
-    let mut w = BufWriter::with_capacity(256 * 1024, &mut *conn);
+    let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, flags));
     {
         let mut b = tar::Builder::new(&mut w);
         b.follow_symlinks(false);
@@ -570,7 +610,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
             }
             false
         };
-        let mut w = BufWriter::new(&mut *conn);
+        let mut w = BufWriter::new(Sender::new(conn, spec.flags));
         for (rel, m) in &entries {
             let kind = if is_whiteout(m) {
                 'D'
@@ -584,7 +624,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         return w.flush();
     }
     // An OCI layer: whiteouts become `.wh.name`, opaque directories get `.wh..wh..opq`.
-    let mut w = BufWriter::with_capacity(256 * 1024, &mut *conn);
+    let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, spec.flags));
     {
         let mut b = tar::Builder::new(&mut w);
         b.follow_symlinks(false);
@@ -712,6 +752,27 @@ mod tests {
         Chunks::new(&mut conn).read_to_end(&mut got).unwrap();
         assert_eq!(got, b"abcde");
         assert_eq!(conn, b"after");
+    }
+
+    #[test]
+    fn a_windowed_copy_sends_no_more_than_the_host_acknowledged() {
+        use std::os::unix::net::UnixStream;
+        let window = ctrs_proto::COPY_WINDOW as usize;
+        let (guest, mut host) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut conn = fs::File::from(OwnedFd::from(guest));
+            Sender::new(&mut conn, copy_flags::WINDOWED).write_all(&vec![7u8; window + 10])
+        });
+        let mut got = vec![0u8; window];
+        host.read_exact(&mut got).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let mut more = [0u8; 16];
+        assert_eq!(host.read(&mut more).map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock), "nothing past the window before an acknowledgement");
+        host.set_nonblocking(false).unwrap();
+        host.write_all(&(window as u64).to_be_bytes()).unwrap();
+        host.read_exact(&mut more[..10]).unwrap();
+        sender.join().unwrap().unwrap();
+        assert!(got.iter().chain(&more[..10]).all(|&b| b == 7));
     }
 
     fn scratch(name: &str) -> PathBuf {
