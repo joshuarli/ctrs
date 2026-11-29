@@ -482,6 +482,17 @@ if want logging; then
   $D run --name cs-cache --log-driver syslog --log-opt syslog-address=udp://127.0.0.1:9 --log-opt cache-max-size=10k --log-opt cache-max-file=2 "$I" seq 1 100000 >/dev/null 2>&1
   eq log-cache-bounds-change-nothing "100000 1" sh -c "$D logs cs-cache 2>&1 | awk 'NR == 1 { first = \$0 } END { print NR, first }'"
   fails log-max-size-negative "invalid size: '-1'" $D run --rm --log-opt max-size=-1 "$I" true
+  # An attached `run --rm` logs as any other container does, so `docker
+  # logs` of it while it runs returns all 2,688,895 bytes of the seq.
+  $D run --rm --name cs-rm-attached "$I" sh -c 'seq 1 400000; exec sleep 30' >/dev/null &
+  rm_job=$!
+  for _ in $(seq 100); do
+    [ "$($D logs --tail 1 cs-rm-attached 2>/dev/null)" = 400000 ] && break
+    sleep 0.2
+  done
+  eq log-run-rm-attached-keeps-everything "2688895 1" sh -c "$D logs cs-rm-attached 2>/dev/null | awk '{ n += length(\$0) + 1 } NR == 1 { first = \$0 } END { print n, first }'"
+  $D rm -f cs-rm-attached >/dev/null 2>&1
+  wait "$rm_job"
   # A destination that reads nothing: in Docker's default mode=blocking it
   # holds back that container's writes and loses no line, while other
   # containers and its own local copy carry on, and removing it waits until

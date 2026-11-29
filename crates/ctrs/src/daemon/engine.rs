@@ -2013,11 +2013,6 @@ impl Engine {
             c.finished = None;
             c.oom_killed = false;
             c.vm_stopped = false;
-            // `docker run --rm` without -d: its client is reading the output
-            // and the log goes with the container, so it stays in memory.
-            if c.spec.auto_remove && !c.attached.is_empty() {
-                lock_log(&c.log).keep_in_memory();
-            }
             if by_user {
                 c.stopped_by_user = false;
                 c.restart_count = 0;

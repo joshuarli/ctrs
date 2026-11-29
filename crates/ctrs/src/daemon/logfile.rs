@@ -57,8 +57,6 @@ const MAX_RECORD: u32 = (MAX_LINE as u32) + 9;
 const FLUSH_BYTES: usize = 32 << 10;
 const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
-/// How much output a container kept in memory holds.
-const RING: usize = 1 << 20;
 
 /// One line of output (or a piece of one, without its newline).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,8 +500,6 @@ pub struct Log {
     flushed: Instant,
     /// `docker logs -f` readers, sent each record as it is kept.
     followers: Vec<Sender<Record>>,
-    /// Kept in memory, not on disk (see `keep_in_memory`).
-    ring: Option<Ring>,
     /// A remote driver's destination while the container runs; shared
     /// with whoever is delivering output to it, outside this log's lock.
     remote: Option<Arc<remote::Sink>>,
@@ -512,33 +508,6 @@ pub struct Log {
     /// The last destination's thread, sending what it held when the
     /// container stopped; joined before the next one opens or the log goes.
     draining: Option<remote::Draining>,
-}
-
-/// The newest records, encoded as in a file, and where the oldest kept
-/// one starts.
-#[derive(Debug, Default)]
-struct Ring {
-    buf: Vec<u8>,
-    start: usize,
-}
-
-impl Ring {
-    fn push(&mut self, stream: Stream, time: u64, line: &[u8]) {
-        encode(&mut self.buf, stream, time, line);
-        // Drop whole records from the front until it fits again.
-        while self.buf.len() - self.start > RING {
-            let n = u32::from_be_bytes(self.buf[self.start..self.start + 4].try_into().expect("4 bytes")) as usize;
-            self.start += 8 + n;
-        }
-        if self.start >= RING {
-            self.buf.drain(..self.start);
-            self.start = 0;
-        }
-    }
-
-    fn records(&self) -> &[u8] {
-        &self.buf[self.start..]
-    }
 }
 
 impl Log {
@@ -553,7 +522,6 @@ impl Log {
             buf: Vec::new(),
             flushed: Instant::now(),
             followers: Vec::new(),
-            ring: None,
             remote: None,
             partial: [Vec::new(), Vec::new()],
             draining: None,
@@ -583,15 +551,6 @@ impl Log {
     fn wait_for_drain(&mut self) {
         if let Some(d) = self.draining.take() {
             d.wait();
-        }
-    }
-
-    /// Keeps output in memory from now on rather than on disk: for a `--rm`
-    /// container whose client is attached as it starts. Only before
-    /// anything has been written (an `--rm` container starts once).
-    pub fn keep_in_memory(&mut self) {
-        if !self.off && self.file.is_none() && self.size == 0 {
-            self.ring = Some(Ring::default());
         }
     }
 
@@ -637,10 +596,6 @@ impl Log {
                 self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
             }
             if self.off {
-                continue;
-            }
-            if let Some(ring) = &mut self.ring {
-                ring.push(stream, time, line);
                 continue;
             }
             if self.file.is_none() && self.open().is_err() {
@@ -710,7 +665,6 @@ impl Log {
         self.wait_for_drain();
         self.followers.clear();
         self.buf.clear();
-        self.ring = None;
         self.file = None;
         if let Err(e) = fs::remove_dir_all(&self.dir)
             && e.kind() != io::ErrorKind::NotFound {
@@ -731,14 +685,6 @@ impl Log {
         if self.off || self.gone {
             return Snapshot { files };
         }
-        if let Some(ring) = &self.ring {
-            // Read as a file like any other: one that is already unlinked.
-            match self.memory_file(ring.records()) {
-                Ok(f) => files.push((f, ring.records().len() as u64)),
-                Err(e) => crate::diag::warn!("reading container log failed", dir = self.dir.display(), error = e),
-            }
-            return Snapshot { files };
-        }
         let rotated = (1..).take_while(|&i| self.file_path(i).exists()).count() as u32;
         for i in (0..=rotated).rev() {
             let p = self.file_path(i);
@@ -749,17 +695,6 @@ impl Log {
                 }
         }
         Snapshot { files }
-    }
-
-    /// `records` in a file of their own, deleted as soon as it is open.
-    fn memory_file(&self, records: &[u8]) -> io::Result<File> {
-        fs::create_dir_all(&self.dir)?;
-        let p = self.dir.join(format!("{FILE}.memory"));
-        let mut f = OpenOptions::new().create(true).truncate(true).write(true).read(true).open(&p)?;
-        let _ = fs::remove_file(&p);
-        f.write_all(records)?;
-        io::Seek::seek(&mut f, io::SeekFrom::Start(0))?;
-        Ok(f)
     }
 
     fn file_path(&self, i: u32) -> PathBuf {
@@ -1243,49 +1178,6 @@ mod tests {
         assert_eq!(text(log.snapshot(None).tail(Some(2))), "line 199\nafter\n");
         log.remove();
         assert!(!d.exists());
-    }
-
-    #[test]
-    fn keeps_the_newest_in_memory() {
-        let d = tmp("memory");
-        let mut log = Log::new(d.clone(), &LogConfig::default());
-        log.keep_in_memory();
-        let (tx, rx) = mpsc::channel();
-        let _ = log.snapshot(Some(tx));
-        let n = 3 * RING / 20;
-        for i in 0..n {
-            append(&mut log, Stream::Stdout, i as u64, format!("line {i:09}\n").as_bytes());
-        }
-        log.flush();
-        // Nothing on disk, followers still fed.
-        assert!(!d.join(FILE).exists());
-        assert_eq!(rx.try_iter().count(), n);
-        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
-        let kept: usize = all.iter().map(|r| 17 + r.data.len()).sum();
-        assert!(kept <= RING && kept > RING - 64, "{kept}");
-        assert_eq!(all.last().unwrap().data, format!("line {:09}\n", n - 1).as_bytes());
-        assert!(all.windows(2).all(|w| w[0].time + 1 == w[1].time));
-        assert_eq!(text(log.snapshot(None).tail(Some(2))), format!("line {:09}\nline {:09}\n", n - 2, n - 1));
-        // Long lines are split and dropped whole, as on disk.
-        append(&mut log, Stream::Stderr, 1 << 40, &vec![b'x'; 3 * MAX_LINE]);
-        let last: Vec<Record> = log.snapshot(None).tail(Some(3)).collect();
-        assert!(last.iter().all(|r| r.stream == Stream::Stderr && r.data.len() == MAX_LINE));
-        assert!(!d.join(format!("{FILE}.memory")).exists());
-        log.remove();
-        assert!(log.snapshot(None).tail(None).next().is_none());
-    }
-
-    #[test]
-    fn memory_only_before_anything_is_on_disk() {
-        let d = tmp("memory-late");
-        let mut log = Log::new(d.clone(), &LogConfig::default());
-        append(&mut log, Stream::Stdout, 1, b"on disk\n");
-        log.keep_in_memory();
-        append(&mut log, Stream::Stdout, 2, b"still on disk\n");
-        log.flush();
-        assert_eq!(text(log.snapshot(None).tail(None)), "on disk\nstill on disk\n");
-        assert!(d.join(FILE).exists());
-        log.remove();
     }
 
     #[test]
