@@ -1291,7 +1291,7 @@ mod tests {
             {"mediaType": OCI_MANIFEST, "digest": manifest, "size": manifest_size, "platform": {"os": "linux", "architecture": "arm64"}},
             {"mediaType": OCI_MANIFEST, "digest": absent, "size": 9, "platform": {"os": "linux", "architecture": "amd64"}}]});
         let (index, _) = put(&serde_json::to_vec(&index).unwrap());
-        store.put_image(Image { root: Some(index.clone()), ..store.root_image("alpine:3.23".into(), &index).unwrap() }).unwrap();
+        store.put_image(store.manifest_image("alpine:3.23".into(), &index, &manifest).unwrap().unwrap()).unwrap();
         drop(fixture);
 
         store.add_source(&index, &Reference::parse("alpine:3.23").unwrap()).unwrap();
