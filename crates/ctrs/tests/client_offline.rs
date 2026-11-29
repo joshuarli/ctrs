@@ -491,7 +491,7 @@ fn normalized(text: &str) -> String {
         }
         out.push_str(&collapsed);
     }
-    out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ")
+    out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ")
 }
 
 #[test]

@@ -30,6 +30,7 @@ mod progress;
 mod prune;
 mod ps;
 mod reference;
+mod search;
 mod signals;
 pub mod streams;
 mod system;
@@ -387,7 +388,7 @@ const CONTAINER: &[Command] = &[
     Command { name: "ls", aliases: &["ps", "list"], summary: "List containers", section: Section::Other, serve: Serve::Native(ps::run_ls) },
     Command { name: "pause", aliases: &[], summary: "Pause all processes within one or more containers", section: Section::Other, serve: Serve::Native(container_ops::container_pause) },
     Command { name: "port", aliases: &[], summary: "List port mappings or a specific mapping for the container", section: Section::Other, serve: Serve::Native(container_ops::container_port) },
-    missing("prune", Section::Other, "Remove all stopped containers"),
+    Command { name: "prune", aliases: &[], summary: "Remove all stopped containers", section: Section::Other, serve: Serve::Native(container_ops::container_prune) },
     Command { name: "rename", aliases: &[], summary: "Rename a container", section: Section::Other, serve: Serve::Native(container_ops::container_rename) },
     Command { name: "restart", aliases: &[], summary: "Restart one or more containers", section: Section::Other, serve: Serve::Native(commands::container_restart) },
     Command { name: "rm", aliases: &["remove"], summary: "Remove one or more containers", section: Section::Other, serve: Serve::Native(commands::container_rm) },
@@ -467,7 +468,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "images", aliases: &[], summary: "List images", section: Section::Common, serve: Serve::Native(images::run) },
     Command { name: "login", aliases: &[], summary: "Authenticate to a registry", section: Section::Common, serve: Serve::Native(login::login) },
     Command { name: "logout", aliases: &[], summary: "Log out from a registry", section: Section::Common, serve: Serve::Native(login::logout) },
-    missing("search", Section::Common, "Search Docker Hub for images"),
+    Command { name: "search", aliases: &[], summary: "Search Docker Hub for images", section: Section::Common, serve: Serve::Native(search::search) },
     Command { name: "version", aliases: &[], summary: "Show the Docker version information", section: Section::Common, serve: Serve::Native(version::run) },
     Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Common, serve: Serve::Native(info::run) },
     Command { name: "builder", aliases: &[], summary: "Manage builds", section: Section::Management, serve: Serve::Native(plugins::builder) },

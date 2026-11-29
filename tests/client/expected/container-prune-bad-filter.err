@@ -1,0 +1,5 @@
+invalid argument "nofilter" for "--filter" flag: bad format of filter (expected name=value)
+
+Usage:  docker container prune [OPTIONS]
+
+Run 'docker container prune --help' for more information

@@ -1,0 +1,1 @@
+GET /v1.47/images/search?filters=%7B%22is-official%22%3A%7B%22true%22%3Atrue%7D%2C%22stars%22%3A%7B%223%22%3Atrue%7D%7D&limit=2&term=alpine

@@ -43,3 +43,4 @@ POST /volumes/create 200 volume-c4vol.json
 DELETE /volumes/c4vol 204 removed
 GET /system/df 200 df.json
 GET /events 200 events.json
+GET /images/search 200 search.json

@@ -1,0 +1,1 @@
+POST /v1.47/containers/prune?filters=%7B%22label%22%3A%7B%22a%3Db%22%3Atrue%7D%2C%22until%22%3A%7B%2224h%22%3Atrue%7D%7D

@@ -164,6 +164,9 @@ class FakeEngine:
         if path.endswith("/wait"):
             data = b'{"StatusCode":0}'
             return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        if path == "/images/search":
+            data = json.dumps([{"name": "c4/app", "description": "c7 search", "star_count": 1, "is_official": False}]).encode()
+            return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
         if path == "/images/create":
             self.pulled = True
         if path == "/images/create" or path.endswith("/push"):
@@ -267,6 +270,17 @@ def cases() -> list[Case]:
         Case("run credsStore", ["run", "-d", "-q", ref], config={"credsStore": "c4stub"}, stores={"c4stub": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
         Case("run default store", ["run", "-d", "-q", ref], stores={"osxkeychain" if sys.platform == "darwin" else "secretservice": {REGISTRY: {"ServerURL": REGISTRY, "Username": "c4user", "Secret": "good"}}}),
     ]
+    for label, config, stores, term in [
+        ("docker hub", {"auths": {hub: {"auth": good}, REGISTRY: other}}, {}, "c4/app"),
+        ("docker.io term", {"auths": {hub: {"auth": good}}}, {}, "docker.io/c4/app"),
+        ("registry", {"auths": {REGISTRY: {"auth": good}, hub: other}}, {}, f"{REGISTRY}/c4/app"),
+        ("localhost", {"auths": {"localhost": {"auth": good}}}, {}, "localhost/c4"),
+        ("credsStore", {"credsStore": "c4stub"}, {"c4stub": {hub: {"ServerURL": hub, "Username": "c4user", "Secret": "good"}}}, "c4/app"),
+        ("broken helper", {"credsStore": "c4stub-broken"}, {}, "c4/app"),
+        ("no credentials", {}, {}, "c4/app"),
+    ]:
+        c.append(Case(f"search {label}", ["search", term], config=config, stores=stores))
+    c.append(Case("search DOCKER_AUTH_CONFIG", ["search", "c4/app"], config={}, env={"DOCKER_AUTH_CONFIG": json.dumps({"auths": {hub: {"auth": good}}})}))
     for label, auth in (("base64", "!!!"), ("no colon", base64.b64encode(b"c7nocolon").decode()), ("empty user", base64.b64encode(b":c7").decode())):
         c.append(Case(f"config auth {label} warns", ["pull", "-q", ref], config={"auths": {REGISTRY: {"auth": auth}, "other.test": other}, "psFormat": "{{.ID}}"}))
     for label, text in [

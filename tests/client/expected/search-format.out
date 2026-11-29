@@ -1,0 +1,3 @@
+alpine|11690|[OK]|A minimal Docker image based on Alpine Linux…
+c7/multi-line|3||first line second  third <&> é
+c7/empty|0||

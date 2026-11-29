@@ -1,0 +1,5 @@
+docker: 'docker search' requires 1 argument
+
+Usage:  docker search [OPTIONS] TERM
+
+Run 'docker search --help' for more information

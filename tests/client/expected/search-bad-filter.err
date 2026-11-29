@@ -1,0 +1,5 @@
+invalid argument "nofilter" for "-f, --filter" flag: bad format of filter (expected name=value)
+
+Usage:  docker search [OPTIONS] TERM
+
+Run 'docker search --help' for more information

@@ -74,3 +74,21 @@ system-prune	system prune -f --volumes
 events	events --since 1700000000 --until 1700000100
 events-json	events --since 1700000000 --until 1700000100 --format json
 events-format	events --since 1700000000 --until 1700000100 --filter type=container --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}} {{.Scope}} {{.Time}}'
+search	search alpine
+search-no-trunc	search --no-trunc alpine
+search-json	search --format json alpine
+search-json-no-trunc	search --no-trunc --format json alpine
+search-format	search --format '{{.Name}}|{{.StarCount}}|{{.IsOfficial}}|{{.Description}}' alpine
+search-table-format	search --format 'table {{.Name}}\t{{.IsOfficial}}' alpine
+search-limit-filter	search --limit 2 -f stars=3 -f is-official=true alpine
+search-automated	search -f is-automated=true alpine
+search-negative-limit	search --limit -1 alpine
+search-bad-limit	search --limit x alpine
+search-bad-filter	search -f nofilter alpine
+search-registry	search localhost:5000/c7
+search-no-term	search
+search-two-terms	search a b
+container-prune	container prune -f
+container-prune-filters	container prune -f --filter until=24h --filter label=a=b
+container-prune-bad-filter	container prune -f --filter nofilter
+container-prune-arguments	container prune -f extra

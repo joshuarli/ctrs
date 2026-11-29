@@ -483,3 +483,36 @@ Options:
       --restart string             Restart policy to apply when a
                                    container exits
 ";
+
+const PRUNE: CommandSpec = CommandSpec {
+    path: "container prune",
+    usage: "container prune [OPTIONS]",
+    help: "Remove all stopped containers
+
+Options:
+      --filter filter   Provide filter values (e.g. \"until=<timestamp>\")
+  -f, --force           Do not prompt for confirmation
+",
+    flags: &[Spec::value("filter", None, "filter"), Spec::bool("force", Some('f'))],
+    arity: Arity::None,
+    interspersed: true,
+    older_help: None,
+};
+
+const PRUNE_WARNING: &str = "WARNING! This will remove all stopped containers.\nAre you sure you want to continue?";
+
+/// `container prune`: Docker's `cli/command/container/prune.go`.
+pub fn container_prune(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
+    let Some(parsed) = super::parse_command(cli, &PRUNE, args)? else { return Ok(()) };
+    let filters = super::ps::filters_named(cli, &PRUNE, "--filter", &parsed.all("filter"))?;
+    opts::require_command_version(cli, "container prune", "1.25")?;
+    let filters = super::prune::with_config(cli, filters);
+    if !parsed.bool("force") && !opts::confirm(cli, PRUNE_WARNING)? {
+        return Ok(());
+    }
+    let (space, output) = super::prune::run(cli, super::prune::Kind::Container, false, &filters).map_err(Failure::from)?;
+    if !output.is_empty() {
+        cli.out(&format!("{output}\n"))?;
+    }
+    cli.out(&super::prune::total(space))
+}

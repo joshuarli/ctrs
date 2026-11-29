@@ -309,7 +309,7 @@ impl Value {
             }
             Value::Object(o) => {
                 if let Some(view) = &o.json {
-                    view.json_into(out, escape_html);
+                    view.json_into(out, escape_html || o.marshal == Marshal::SortedEscaped);
                     return;
                 }
                 let (fields, escape): (Vec<&(String, Value)>, bool) = match o.marshal {

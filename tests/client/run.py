@@ -3,7 +3,7 @@
 
     tests/client/run.py --reference unix:///tmp/ref.sock --ctrs unix://$CTRS_SOCKET \
         [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [--out DIR] \
-        [--group c1|c3|c4|all] [--select REGEX]
+        [--group c1|c3|c4|c7|all] [--select REGEX]
 
 Every case runs four times: the pinned Docker CLI and `ctrs client`, each
 against the reference engine and the ctrs engine. Both engines get the same
@@ -53,7 +53,9 @@ C4's `ids` cases absolute timestamps too (`times`);
 `sizes` cases read byte sizes as <size> between the clients on one
 engine, for an imported image whose size varies with the creation time
 its config records; across engines sizes stay compared.
-Every cell's PATH is the stub helper directory and the system
+Lane C7 cases (c7_cases) use the same fields for container prune, search
+(one live Docker Hub query per cell), pruneFilters and the config.json
+formats. Every cell's PATH is the stub helper directory and the system
 directories only; helpers named docker-credential-* resolve only from the
 stubs, and a real helper on that PATH stops the run, so no case can reach
 the owner's keychain.
@@ -546,6 +548,50 @@ def c4_cases() -> list[Case]:
     return c
 
 
+def c7_cases() -> list[Case]:
+    """Lane C7: container prune, search, the config.json formats and
+    pruneFilters. Every prune that removes anything is restricted by a
+    label filter on the command line, so a client that ignored
+    pruneFilters could still remove only the case's own c7-* objects."""
+    c: list[Case] = []
+
+    def add(name: str, *args: str, **kw) -> None:
+        kw.setdefault("times", kw.get("ids", False))
+        c.append(Case(name, list(args), kw.pop("env", {}), group="c7", **kw))
+
+    rm = lambda *names: ["-", "rm", "-f", *names]
+    labelled = lambda name, *labels: ["create", "--name", name, *[a for label in labels for a in ("--label", label)], "{image}", "true"]
+    names = ["ps", "-a", "--filter", "name=c7-", "--format", "{{.Names}}"]
+    for command in ("container prune", "search"):
+        c.append(Case(f"help {command}", [*command.split(), "--help"], {}, help=True, group="c7"))
+    prune_setup = [rm("c7-prune-a", "c7-prune-b"), labelled("c7-prune-a", "c7.prune=yes"), labelled("c7-prune-b", "c7.prune=yes", "c7.keep=1")]
+    prune_cleanup = [rm("c7-prune-a", "c7-prune-b")]
+    add("container prune label", "container", "prune", "-f", "--filter", "label=c7.prune=yes", "--filter", "label!=c7.keep", ids=True, setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune confirmed", "container", "prune", "--filter", "label=c7.prune=yes", "--filter", "label!=c7.keep", stdin="y\n", ids=True, setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune declined", "container", "prune", stdin="n\n", setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune no input", "container", "prune", setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune until", "container", "prune", "-f", "--filter", "label=c7.prune=yes", "--filter", "until=24h", setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune running kept", "container", "prune", "-f", "--filter", "label=c7.prune=yes", setup=[rm("c7-prune-run"), ["run", "-d", "--name", "c7-prune-run", "--label", "c7.prune=yes", "{image}", "sleep", "86400"]], probes=[names], cleanup=[rm("c7-prune-run")])
+    add("container prune pruneFilters label!", "container", "prune", "-f", "--filter", "label=c7.prune=yes", config='{"pruneFilters": ["label!=c7.keep"]}', ids=True, setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune pruneFilters until", "container", "prune", "-f", "--filter", "label=c7.prune=yes", config='{"pruneFilters": ["until=24h"]}', setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    add("container prune pruneFilters yields to the flag", "container", "prune", "-f", "--filter", "label=c7.prune=yes", "--filter", "label!=c7.keep", config='{"pruneFilters": ["label=c7.keep"]}', ids=True, setup=prune_setup, probes=[names], cleanup=prune_cleanup, unordered=True)
+    net_rm = ["-", "network", "rm", "c7net-a", "c7net-b"]
+    net_setup = [net_rm, ["network", "create", "--label", "c7.prune=yes", "c7net-a"], ["network", "create", "--label", "c7.prune=yes", "--label", "c7.keep=1", "c7net-b"]]
+    add("network prune pruneFilters", "network", "prune", "-f", "--filter", "label=c7.prune=yes", config='{"pruneFilters": ["label!=c7.keep"]}', setup=net_setup, probes=[["network", "ls", "--filter", "name=c7net-", "--format", "{{.Name}}"]], cleanup=[net_rm], unordered=True)
+    vol_rm = ["-", "volume", "rm", "-f", "c7vol-a", "c7vol-b"]
+    vol_setup = [vol_rm, ["volume", "create", "--label", "c7.prune=yes", "c7vol-a"], ["volume", "create", "--label", "c7.prune=yes", "--label", "c7.keep=1", "c7vol-b"]]
+    add("volume prune pruneFilters", "volume", "prune", "-a", "-f", "--filter", "label=c7.prune=yes", config='{"pruneFilters": ["label!=c7.keep"]}', setup=vol_setup, probes=[["volume", "ls", "--filter", "name=c7vol-", "--format", "{{.Name}}"]], cleanup=[vol_rm], unordered=True)
+    add("container prune bad filter", "container", "prune", "-f", "--filter", "nofilter")
+    add("ps psFormat", "ps", "-a", "--filter", "name=c1-", config='{"psFormat": "{{.Names}}|{{.Image}}"}')
+    add("ps psFormat overridden", "ps", "-a", "--filter", "name=c1-", "--format", "{{.Names}}", config='{"psFormat": "{{.Image}}"}')
+    add("images imagesFormat", "images", "--filter", "reference=c1/*", config='{"imagesFormat": "{{.Repository}}:{{.Tag}}"}')
+    add("network ls networksFormat", "network", "ls", "--filter", "name=bridge", config='{"networksFormat": "{{.Name}}|{{.Driver}}"}')
+    add("volume ls volumesFormat", "volume", "ls", "--filter", "name=c7vol-a", config='{"volumesFormat": "{{.Name}}|{{.Driver}}"}', setup=[vol_rm, ["volume", "create", "c7vol-a"]], cleanup=[vol_rm])
+    add("search live", "search", "--limit", "2", "--no-trunc", "--format", "{{.Name}}|{{.IsOfficial}}", "alpine", note="Docker Hub, live; one call per cell")
+    add("search bad limit", "search", "--limit", "x", "alpine")
+    return c
+
+
 DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\b")
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
@@ -743,7 +789,7 @@ def main() -> int:
     parser.add_argument("--client", default="target/debug/ctrs")
     parser.add_argument("--out", default=".work/client-cells")
     parser.add_argument("--keep", action="store_true", help="leave the test containers")
-    parser.add_argument("--group", default="all", help="c1, c3, c4 or all")
+    parser.add_argument("--group", default="all", help="c1, c3, c4, c7 or all")
     parser.add_argument("--select", "--case", dest="select", default="", help="run only the cases whose name matches this regular expression")
     parser.add_argument("--port", type=int, default=18080, help="host port c1-web publishes; a ctrs engine publishes on the host, so concurrent runs need different ports")
     parser.add_argument("--registry", default="", help="host:port of a throwaway htpasswd registry both engines reach, for the push, pull and login cases")
@@ -804,7 +850,7 @@ def main() -> int:
     oracle_config = work / "oracle-config"
     oracle_config.mkdir()
     (oracle_config / "config.json").write_text(json.dumps({"auths": {args.registry or "c4-oracle.invalid": {"auth": registry_auth}}}))
-    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
+    selected = [c for c in cases() + stream_cases.cases(Case) + c4_cases() + c7_cases() if (args.group == "all" or c.group == args.group) and re.search(args.select, c.name)]
     rows = []
     totals: dict[str, list[int]] = {cell: [0, 0] for cell in ("engine", "client", "integrated")}
     for case in selected:

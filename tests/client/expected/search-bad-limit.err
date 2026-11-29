@@ -1,0 +1,5 @@
+invalid argument "x" for "--limit" flag: strconv.ParseInt: parsing "x": invalid syntax
+
+Usage:  docker search [OPTIONS] TERM
+
+Run 'docker search --help' for more information
