@@ -220,6 +220,32 @@ then ran every client suite again.
 | `tests/client/plugins.py` | 23 / 0 (1 new, `socket_path_limits`, which fails at the base), with `TMPDIR` under this worktree's `.work/tmp` |
 | `tests/client/create_bodies.py` | 73 / 73 |
 
+### Lane C10 run
+
+Lane C10 made `ctrs client` follow `currentContext` (CTRS-118) and added
+`manifest` over the engine's HTTPS client (CTRS-96) (decisions.md,
+2026-11-29, lane C10), then ran every client suite again.
+
+| Identity | Value |
+| --- | --- |
+| Source | lane `lane/c10-context-manifest`: `9c69373` for the whole four-cell run; `cd406d9` (store files synced, typed transport errors) for the C10 group again, `manifest_auth.py`, `config.py`, `plugins.py` and `cargo test`. Both were built before the lane's rebase onto main's `a312a2b`, as `4106a57` and `26045bb`, which `--version` names; the rebase changed no code |
+| `ctrs client` | `target/debug/ctrs` with a `ctrs-client` link beside it; sha256 `184c20e4b656cee7…` at `9c69373`, `eb82b3aac11bb31f…` at `cd406d9` |
+| Docker CLI | 29.10.0, as above; Homebrew's buildx 0.39.0 as the plugin for the plugin credential cases |
+| Reference engine | Docker Engine 29.5.2 (containerd image store), API 1.54, in the devbox `c10ref` (`examples/devbox` image on an ECR Public `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`) on the lane's private ctrs engine, reached at `unix:///tmp/c10ref.sock` through `tests/client/relay.py` |
+| ctrs engine | that private engine (own `CTRS_DATA_DIR`, `CTRS_SOCKET`, `CTRS_STATE_DIR` and `HOME` under the worktree's `.work/`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.47, `cargo xtask host` and `cargo xtask guest` at `9c69373` (main's D17 engine changes included), guest `Image` `97fbf7cea0fa869b…`, initramfs `d5f1cde93deee4ae…`; it also hosts the devbox |
+| Registries | `registry:2` with htpasswd authentication on the ctrs engine: plain HTTP on the Mac's `127.0.0.1:55110`, relayed to the same `localhost:55110` inside the devbox, and TLS with a self-signed certificate for `localhost` on `127.0.0.1:55111`; both emptied before every registry cell, then refilled by `registry_seed.py` for the manifest cases |
+| Fixtures | `alpine:3.22`, `busybox:1.37` and `registry:2` pulled from ECR Public and tagged on both engines |
+| Isolation | an isolated `DOCKER_CONFIG` and `HOME` for every cell and setup step; the owner's `~/.docker`, whose `currentContext` is `orbstack`, was never read |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 596 cases (62 new, group c10) | Client 595 / 1, the Docker oracle defect C7 recorded (`c3 pty raw mode restored after hangup`). Integrated 510 pass, 84 engine gap, 2 fail: that defect and `c3 logs follow interrupted`, Docker's cancellation race. `stats all streaming table` first failed in the integrated cell (the two clients drew different distinct frames while the busy engine's PID counts moved) and was an engine gap, both clients agreeing, in three reruns. Without C10's 62 cases: client 533 / 1, integrated 448 / 84 / 2 (C9: 443 / 90 / 1) |
+| C10's 62 four-cell cases | 62 / 62 in every cell at `9c69373` and again at `cd406d9`; the client at `eafd336` (main, the lane's base) failed all 62 |
+| `tests/client/manifest_auth.py` | 20 / 20, request by request; the client at `eafd336` failed all 20 |
+| `tests/client/config.py` | 271 / 0 (2 new), 14 of them declared differences, each checked (C7's five `currentContext` and `context use` differences now compare equal); at `eafd336`, 6 of the 18 `currentContext` and `context use` cases fail |
+| `tests/client/plugins.py` | 24 / 24 (`current_context` new, failing at `eafd336`) |
+| `cargo test -p ctrs -p ctrs-image` | 476 / 0: ctrs unit 372, `client_offline` 16, `client_streams` 11, `engine_stop` 1, `help` 4, ctrs-image 72; `client_offline`'s `contexts_resolve_from_the_selected_config_directory` fails at the base |
+
 ## Clean install
 
 `tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
@@ -531,7 +557,8 @@ The precedence is recorded in [decisions.md](decisions.md) (2026-11-28,
 | The commands of lane C3 | | | | the next section |
 | `container prune`: `--filter`, `-f`, the prompt, `pruneFilters` | engine gap | verified | engine gap | ctrs reports `Total reclaimed space: 0B` where Docker counts the container's layer (E43); `cases.txt` `container-prune*` (Docker's answers on the fake engine), four-cell `container prune *` with label-restricted effect probes |
 | `search`: `--filter`, `--format` (table, `json`, templates), `--limit`, `--no-trunc`, the `is-automated` warning, the term's registry credentials | verified | verified | verified | `cases.txt` `search*`, `config.py` `search *` (the `X-Registry-Auth` each client sends), one live Docker Hub query per cell |
-| `manifest`, `plugin`, `checkpoint`, `swarm`, `node`, `service`, `stack`, `secret`, `config` | — | not implemented | not implemented | `manifest`: see the C4 decision (no client-side registry transport) |
+| `manifest` | verified | verified | verified | lane C10; see [Manifest lists](#manifest-lists-lane-c10) |
+| `plugin`, `checkpoint`, `swarm`, `node`, `service`, `stack`, `secret`, `config` | — | not implemented | not implemented | |
 | The commands of lane C4 | | | | [Commands (lane C4)](#commands-lane-c4) |
 
 ## Commands (lane C3)
@@ -613,7 +640,7 @@ the E7 gap.
 | `commit`, `container commit`: `-a`, `-c`, `-m`, `--no-pause`, deprecated `-p` | verified | verified | verified | `commit *` probe author, comment, env and cmd, and run the result |
 | `image prune`: `-a`, `--filter`, `-f`, the confirmation prompt | engine gap | verified | engine gap | `image prune *`, labelled images only; declined and unanswered prompts exit 0 as Docker's cancelled prune; E26 |
 | Large archives | — | verified | verified | a 256 MiB image through `save` (file and stdout), `load`, `export` and `import` on both engines; see the recorded run |
-| `manifest inspect`, `create`, `annotate`, `push`, `rm` | — | not implemented | not implemented | client ticket; decision 2026-11-29 |
+| `manifest inspect`, `create`, `annotate`, `push`, `rm` | verified | verified | verified | lane C10; see [Manifest lists](#manifest-lists-lane-c10) |
 
 ### Networks
 
@@ -673,8 +700,35 @@ the E7 gap.
 | Plugins use the selected credentials | verified | verified | verified | `buildx push *`: auths, credsStore, `DOCKER_AUTH_CONFIG`, `--config` |
 | No secret in stdout or stderr | — | verified | — | `config.py` checks every case |
 | Writes keep the rest of `config.json` | — | intentional | intentional | Docker drops keys it does not know |
-| Web-based Docker Hub login | — | refused | refused | `--username` with `--password-stdin` works |
+| Web-based Docker Hub login | — | refused | refused | `--username` with `--password-stdin` works. Docker's flow is OAuth's device-code grant against `https://login.docker.com/oauth/device/code`, approved in a browser at Docker's identity provider; no local oracle can play that part, so it stays refused (lane C10) |
 | `pruneFilters`, `psFormat`, `imagesFormat`, `networksFormat`, `volumesFormat` | verified, E43 | verified | verified, E43 | four-cell `* pruneFilters *` (container, network and volume prune, `label!` and `until`, a flag's `label!` over the file's `label`) and `* *Format` cases (lane C7) |
+
+### Manifest lists (lane C10)
+
+`manifest` talks to registries, never to the engine, so the engine and
+integrated cells show only that neither client's answer depends on the
+engine. The registry cases run against an htpasswd `registry:2` over
+plain HTTP and another over TLS with a self-signed certificate, both
+refilled with `tests/client/registry_seed.py`'s fixed images before
+every cell; `tests/client/manifest_auth.py` runs both clients against a
+fake bearer-token registry and compares every request it receives.
+
+| Command, option or behavior | Engine | Client | Integrated | Evidence and notes |
+| --- | --- | --- | --- | --- |
+| `manifest inspect`: `--insecure`, `-v`, `--verbose`; Docker and OCI manifests, an OCI index or Docker list (printed as Docker rebuilds it from its entries), a local list or one of its entries, by tag or digest | verified | verified | verified | four-cell `manifest inspect *` (29 cases): the payload as `json.Indent` prints it (a final newline kept), the verbose `types.ImageManifest` with `Raw` in base64 and HTML-escaped nested manifests, `%v` of a manifest whose config blob is gone |
+| `manifest create`: `-a`, `--amend`, `--insecure` | verified | verified | verified | `manifest create *`; the store files `<config>/manifests/<list>/<manifest>` compared byte for byte; refuses a list that exists without `--amend`, and a list as an entry |
+| `manifest annotate`: `--arch`, `--os`, `--os-features`, `--os-version`, `--variant` | verified | verified | verified | `manifest annotate *`; containerd/platforms' checks and their errors |
+| `manifest push`: `--insecure`, `-p`, `--purge`; same repository, another repository (blob mounts, then each manifest by digest), Windows entries | verified | verified | verified | `manifest push *` probe the pushed list in the registry; the plain-HTTP, no-platform, cross-registry and missing-list errors |
+| `manifest rm` | verified | verified | verified | `manifest rm *`: several lists, a missing one, a bad reference, errors joined as `errors.Join` joins them |
+| Usage, help, argument counts, flag errors | verified | verified | verified | `help manifest *`, `manifest alone` (the usage after a blank line, on stderr), unknown command |
+| Endpoints: HTTPS with the platform's trust store; with `--insecure` the certificate unchecked and plain HTTP after it | verified | verified | verified | `* plain http`, `* tls *`; without `--insecure` a plain HTTP registry is `no such manifest` (inspect) or Docker's `server gave HTTP response to HTTPS client` (push), and a self-signed one `x509: certificate signed by unknown authority` |
+| Basic authentication (htpasswd), stored credentials, no or wrong credentials | verified | verified | verified | `* no credentials`, `* wrong password`; credentials come from `config.json`, the helpers and `DOCKER_AUTH_CONFIG` as for `pull` |
+| Bearer tokens: anonymous, account and password, identity token (OAuth refresh), registry token, a realm with its own query, a mount's extra scope, token service errors | — | verified | — | `manifest_auth.py` 20 cases, request by request; one anonymous `inspect` of an ECR Public index matched once by hand |
+| distribution's error bodies: errcode lists (a bare code ends the search, a code with detail moves on), HTML, a 500, several errors | — | verified | — | `manifest_auth.py` `inspect * error*` |
+| Connection errors | — | verified | — | `manifest inspect refused` (`dial tcp ADDRESS: connect: connection refused`, the first address resolved) |
+| Other TLS failures (a name mismatch, an expired certificate) | — | intentional | — | worded by rustls, after `tls: `; Docker words them as Go's `x509` package |
+| `HTTPS_PROXY`, `HTTP_PROXY` | — | refused | — | a request Go would send through a proxy (not loopback, no `NO_PROXY` match) is refused with a message: ctrs's HTTPS stack has no proxy support |
+| `/etc/docker/certs.d/HOST` (a registry's CA and client certificates) | — | not implemented | — | not read; certificates are checked against the platform's trust store only. No cell: the pinned Docker CLI reads only that root-owned directory |
 
 ### Contexts
 
@@ -725,6 +779,9 @@ the E7 gap.
 | A context whose Docker endpoint is not `unix://` (`context create`, `update`, `import`) | written | refused; nothing written |
 | A failed `context import` or `context export` | leaves the metadata read so far, or an empty archive file | leaves nothing |
 | `context rm -f` of the context `DOCKER_CONTEXT` or `--context` selects | clears `currentContext` whatever it names, and rewrites `config.json` | clears `currentContext` only when it names that context |
+| A `manifest` store write | `os.WriteFile` over the file, so a crash can leave part of one | the whole file written in the store's root, synced, then renamed into place |
+| `manifest` through an HTTP proxy | sent through `HTTPS_PROXY` or `HTTP_PROXY` | refused with a message (lane C10) |
+| `manifest` TLS failures other than an unknown authority or a plain HTTP answer | Go's `x509` words | rustls's words |
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
 | An interrupted `logs -f` | exits 130, or 1 with `use of closed network connection`, as its cancellation races | exits 130; `c3 logs follow interrupted` |
 | buildx or Compose missing | `build` and `bake` point at docs.docker.com; `compose` and `buildx` are unknown commands | Docker's words, then one line naming the plugin steps of ctrs's `docs/install.md` (lane C8, CTRS-123); `plugins.py` `missing_plugins_name_the_install_steps` |
