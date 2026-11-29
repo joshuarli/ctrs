@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 69
+Next: 78
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 69
 - **Recommendation:** Create the link in xtask host and every install path (C5), with a clean-install check.
 - **Fix with:** root-cause
 - **Effort:** S
+
+### CTRS-71 · P2 · docker tag makes a separate image record, so RepoTags and RepoDigests miss names
+
+- **Area:** ctrs-image · store
+- **Where:** crates/ctrs-image/src/store.rs tag
+- **Problem:** After docker tag, inspect of either name shows only its own RepoTags; Docker shows every name of the image (C1 E3).
+- **Recommendation:** Aggregate names per image identity in list and inspect.
+- **Fix with:** reference-parity
+- **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
@@ -154,6 +163,60 @@ Next: 69
 - **Fix with:** reference-parity
 - **Effort:** S
 
+### CTRS-69 · P3 · Containers created in the same second list oldest first
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs container list
+- **Problem:** Docker lists newest first using sub-second creation time; ctrs orders same-second containers oldest first (C1 four-cell E1).
+- **Recommendation:** Sort by full-precision Created, newest first.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-70 · P3 · images list Size is compressed, Manifests absent, Containers -1
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs images
+- **Problem:** Docker 29 containerd store reports unpacked Size, a Manifests array and container counts; ctrs differs (C1 E2).
+- **Recommendation:** Report unpacked size and Manifests from the image root, and count containers.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-72 · P3 · SizeRw and SizeRootFs absent for ps -s and inspect -s
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs
+- **Problem:** Docker reports both with size=1; ctrs omits them (C1 E4).
+- **Recommendation:** Compute the container layer and rootfs sizes in the guest.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-74 · P3 · Engine API 1.47 hides 1.48-1.54 features from clients
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs version
+- **Problem:** Clients negotiate 1.47 with ctrs, so features such as image inspect --platform (1.49) are unavailable (C1 E7).
+- **Recommendation:** Raise the advertised API version as each newer field and endpoint is implemented, with per-version tests.
+- **Fix with:** architect
+- **Effort:** L
+
+### CTRS-75 · P3 · Inspect JSON key order and field set differ from Docker types; image ID is the config digest
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs inspect rendering
+- **Problem:** ctrs emits alphabetical keys and a different field set; Docker 29 containerd store reports the index digest as image ID (C1 E8, E9).
+- **Recommendation:** Render inspect through Docker struct field order and set; decide the image ID policy with the root design.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-76 · P3 · ctrs client formatting gaps: images terminal view, struct printing, json re-encoding, image inspect --platform
+
+- **Area:** ctrs client · output
+- **Where:** crates/ctrs/src/docker_client/{images,template,value}.rs
+- **Problem:** images on a terminal lacks legend, colors and width; templates print structs in map form and json keeps engine key order; image inspect --platform is refused (C1 partials).
+- **Recommendation:** Model Docker output types for printing and json; add the terminal view; implement --platform with API 1.49.
+- **Fix with:** reference-parity
+- **Effort:** M
+
 ### CTRS-36 · P4 · docker diff lists the /etc mount points
 
 - **Area:** ctrs-init · copy
@@ -287,5 +350,23 @@ Next: 69
 - **Problem:** Past the 104-byte sun_path limit the CLI runs plugins without DOCKER_CLI_PLUGIN_SOCKET, ignores the first SIGINT and orphans buildx when it dies. ctrs client falls back to the per-user temp dir (C2).
 - **Recommendation:** Keep as an internal upstream draft in a laputa-systems fork per owned-tools; do not post upstream without consent.
 - **Fix with:** bug-report
+- **Effort:** S
+
+### CTRS-73 · P4 · /info lacks Plugins; No such image lacks :latest
+
+- **Area:** ctrs · api
+- **Where:** crates/ctrs/src/daemon/api.rs info, image lookup errors
+- **Problem:** Docker /info has a Plugins object, and its No such image error names the normalized reference with :latest (C1 E5, E6).
+- **Recommendation:** Add Plugins and normalize the reference in the error.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-77 · P4 · ctrs client small gaps: config.json error wording, --debug/--log-level, ps size detection, --version revision
+
+- **Area:** ctrs client
+- **Where:** crates/ctrs/src/docker_client/
+- **Problem:** Go wording for config parse errors, logging output, ps --format size request from evaluated template, and the source revision in --version are not matched.
+- **Recommendation:** Close each against the pinned CLI.
+- **Fix with:** reference-parity
 - **Effort:** S
 
