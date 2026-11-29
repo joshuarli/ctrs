@@ -7,8 +7,8 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init stop volumes logs import build networks names
-# order sizes rootfs info.
+# images limits devices init stop programs volumes logs import build networks
+# names order sizes rootfs info.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -820,6 +820,47 @@ if want stop; then
   fails kill-signal-invalid "invalid signal: BOGUS" $D kill -s BOGUS cs-stop-flag
   $D rmi compat-stopsig:1 >/dev/null 2>&1
   cleanup
+fi
+
+if want programs; then
+  section "programs"
+  # The CLI exits 126 when the error says "permission denied" or "is a
+  # directory" and 127 when it says the program is not there; a program
+  # found but not executable fails after the start, in its own output.
+  status() { "$@" >/dev/null 2>&1; echo "exit $?"; }
+  exec_out() { $D exec "$@" 2>/dev/null; echo "exit $?"; }
+  exec_err() { $D exec "$@" 2>&1 >/dev/null; echo "exit $?"; }
+  oci='OCI runtime exec failed: exec failed: unable to start container process'
+  hint='Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type'
+  fails run-not-executable 'exec: "/etc/hosts": permission denied' $D run --rm "$I" /etc/hosts
+  eq run-not-executable-status "exit 126" status $D run --rm "$I" /etc/hosts
+  fails run-directory 'exec: "/etc": is a directory: permission denied' $D run --rm "$I" /etc
+  eq run-directory-status "exit 126" status $D run --rm "$I" /etc
+  fails run-missing-file 'exec: "/nope": stat /nope: no such file or directory' $D run --rm "$I" /nope
+  eq run-missing-file-status "exit 127" status $D run --rm "$I" /nope
+  fails run-not-on-path 'exec: "nope": executable file not found in $PATH' $D run --rm "$I" nope
+  eq run-not-on-path-status "exit 127" status $D run --rm "$I" nope
+  fails run-under-a-file "exec: \"/etc/hosts/x\": stat /etc/hosts/x: not a directory: $hint" $D run --rm "$I" /etc/hosts/x
+  eq run-under-a-file-status "exit 125" status $D run --rm "$I" /etc/hosts/x
+  named cs-prog-src
+  $D run --name cs-prog-src "$I" sh -c 'printf "#!/nonexistent\n" >/bad.sh; printf "garbage\n" >/garbage; chmod 755 /bad.sh /garbage' >/dev/null
+  $D commit cs-prog-src compat-programs:1 >/dev/null
+  named cs-prog-bad
+  eq run-interpreter-missing "exec /bad.sh: no such file or directory|exit 255" sh -c "$D run --name cs-prog-bad compat-programs:1 /bad.sh 2>&1; echo exit \$?"
+  eq run-interpreter-missing-logged "exec /bad.sh: no such file or directory" $D logs cs-prog-bad
+  eq run-exec-format "exec /garbage: exec format error|exit 255" sh -c "$D run --rm compat-programs:1 /garbage 2>&1; echo exit \$?"
+  named cs-prog
+  $D run -d --name cs-prog compat-programs:1 sleep 300 >/dev/null
+  eq exec-not-executable "$oci: exec: \"/etc/hosts\": permission denied|exit 126" exec_out cs-prog /etc/hosts
+  eq exec-directory "$oci: exec: \"/etc\": is a directory: permission denied|exit 126" exec_out cs-prog /etc
+  eq exec-missing-file "$oci: exec: \"/nope\": stat /nope: no such file or directory|exit 127" exec_out cs-prog /nope
+  eq exec-not-on-path "$oci: exec: \"nope\": executable file not found in \$PATH|exit 127" exec_out cs-prog nope
+  eq exec-not-executable-as-user "$oci: exec: \"/etc/shadow\": permission denied|exit 126" exec_out -u 1000 cs-prog /etc/shadow
+  eq exec-tty-line-end "480d0a" sh -c "$D exec -t cs-prog nope | tail -c 3 | od -An -tx1 | tr -d ' \n'"
+  eq exec-interpreter-missing "exec /bad.sh: no such file or directory|exit 255" exec_err cs-prog /bad.sh
+  eq exec-exec-format "exec /garbage: exec format error|exit 255" exec_err cs-prog /garbage
+  cleanup
+  $D rmi compat-programs:1 >/dev/null 2>&1
 fi
 
 if want volumes; then

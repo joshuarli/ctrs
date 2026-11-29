@@ -1746,9 +1746,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     let (exe, mut argv) = if console && p.init {
         (super::pid1::PATH.to_owned(), [super::pid1::PATH.as_ptr(), c"--".as_ptr()].into_iter().chain(p.argv.iter().map(|a| a.as_ptr())).collect::<Vec<_>>())
     } else {
-        let exe = find_executable(p).unwrap_or_else(|| {
-            fail(&p.argv[0].to_string_lossy(), io::Error::new(io::ErrorKind::NotFound, "executable file not found in $PATH"))
-        });
+        let exe = look_path(&p.argv[0], &p.path_dirs).unwrap_or_else(|e| cannot_run(p, report, &e));
         (exe, p.argv.iter().map(|a| a.as_ptr()).collect())
     };
     argv.push(std::ptr::null());
@@ -1766,7 +1764,10 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     }
     // SAFETY: NULL-terminated arrays of valid C strings that outlive the call.
     unsafe { libc::execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-    fail("exec", io::Error::last_os_error())
+    // runc reports a program it found but could not execute as that
+    // program's own output, and the start succeeds.
+    let e = io::Error::last_os_error();
+    sys::child_exit(2, &format!("exec {}: {}\n", exe.to_string_lossy(), super::hostopts::errno_text(&e)), 255)
 }
 
 /// The container's /proc, /sys, /dev (with the standard device nodes),
@@ -2032,20 +2033,76 @@ fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
     })
 }
 
-fn find_executable(p: &Prepared) -> Option<CString> {
-    let name = p.argv[0].as_bytes();
-    if name.contains(&b'/') {
-        return Some(p.argv[0].clone());
+/// Why a container's program cannot run, in the words Docker shows, and
+/// the exit code Docker gives an exec that fails so.
+#[derive(Debug, PartialEq, Eq)]
+struct NotRunnable {
+    why: String,
+    status: i32,
+}
+
+/// The program to run, found as runc finds it with Go's `exec.LookPath`: a
+/// name with a slash as it is, any other in the first of `path_dirs` that
+/// has it executable.
+fn look_path(name: &CStr, path_dirs: &[Vec<u8>]) -> Result<CString, NotRunnable> {
+    let quoted = format!("{:?}", name.to_string_lossy());
+    let bytes = name.to_bytes();
+    if bytes.contains(&b'/') {
+        return executable(name).map(|()| name.to_owned()).map_err(|(reason, status)| NotRunnable { why: format!("exec: {quoted}: {reason}"), status });
     }
-    p.path_dirs.iter().find_map(|dir| {
-        let mut full = Vec::with_capacity(dir.len() + 1 + name.len());
-        full.extend_from_slice(dir);
-        full.push(b'/');
-        full.extend_from_slice(name);
-        let c = CString::new(full).ok()?;
-        // SAFETY: valid NUL-terminated path.
-        (unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0).then_some(c)
-    })
+    let found = path_dirs.iter().find_map(|dir| {
+        let full = CString::new([dir.as_slice(), b"/", bytes].concat()).ok()?;
+        executable(&full).is_ok().then_some(full)
+    });
+    found.ok_or_else(|| NotRunnable { why: format!("exec: {quoted}: executable file not found in $PATH"), status: 127 })
+}
+
+/// Go's `exec.findExecutable`: why `path` cannot be executed, worded as Go
+/// words it, and Docker's exit code for that.
+fn executable(path: &CStr) -> Result<(), (String, i32)> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = match fs::metadata(std::ffi::OsStr::from_bytes(path.to_bytes())) {
+        Ok(m) => m,
+        Err(e) => {
+            let reason = format!("stat {}: {}", path.to_string_lossy(), super::hostopts::errno_text(&e));
+            return Err(match e.raw_os_error() {
+                Some(libc::ENOENT) => (reason, 127),
+                // Docker's daemon adds this hint to any start that fails with ENOTDIR.
+                Some(libc::ENOTDIR) => (format!("{reason}: Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"), 127),
+                Some(libc::EACCES) => (reason, 126),
+                _ => (reason, 128),
+            });
+        }
+    };
+    if meta.is_dir() {
+        // Go says only "is a directory"; Docker's daemon adds the rest so the
+        // CLI still exits 126, as it did when Go said "permission denied".
+        return Err(("is a directory: permission denied".into(), 126));
+    }
+    // SAFETY: valid NUL-terminated path.
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        // Go reads the mode bits when the check itself is refused, as a
+        // seccomp profile can refuse it.
+        Some(libc::ENOSYS | libc::EPERM) if meta.permissions().mode() & 0o111 != 0 => Ok(()),
+        Some(libc::ENOSYS | libc::EPERM | libc::EACCES) => Err(("permission denied".into(), 126)),
+        _ => Err((super::hostopts::errno_text(&e), 128)),
+    }
+}
+
+/// Ends a child whose program cannot run, saying why where Docker says it:
+/// a start's report, which fails the start, or an exec's output, with the
+/// exit code Docker's daemon gives the exec.
+fn cannot_run(p: &Prepared, report: RawFd, e: &NotRunnable) -> ! {
+    if p.start_report.is_some() {
+        sys::child_exit(report, &format!("ctrs: cannot start container: {}\n", e.why), 127)
+    }
+    // A terminal already turns the newline into the CRLF Docker writes.
+    let end = if p.tty { "\n" } else { "\r\n" };
+    sys::child_exit(1, &format!("OCI runtime exec failed: exec failed: unable to start container process: {}{end}", e.why), e.status)
 }
 
 #[cfg(test)]
@@ -2134,6 +2191,41 @@ mod tests {
         assert_eq!(mode(&vol.join("sub")), 0o700);
         assert_eq!(std::fs::read_link(vol.join("link")).unwrap(), std::path::Path::new("conf"));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Docker's CLI takes its exit code from these words: 126 for
+    /// "permission denied", 127 for a program that is not there.
+    #[test]
+    fn a_program_that_cannot_run_is_worded_as_runc_words_it() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use super::NotRunnable;
+        let dir = std::env::temp_dir().join(format!("ctrs-lookpath-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let file = |name: &str, mode: u32| {
+            let p = dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let plain = file("plain", 0o644);
+        let tool = file("bin/tool", 0o755);
+        file("bin/listed", 0o644);
+        let path = [dir.join("bin").as_os_str().as_bytes().to_vec()];
+        let err = |name: &std::ffi::CStr| super::look_path(name, &path).unwrap_err();
+        let d = dir.display();
+        assert_eq!(err(&c(&plain)), NotRunnable { why: format!("exec: \"{d}/plain\": permission denied"), status: 126 });
+        assert_eq!(err(&c(&dir)), NotRunnable { why: format!("exec: \"{d}\": is a directory: permission denied"), status: 126 });
+        assert_eq!(err(&c(&dir.join("nope"))), NotRunnable { why: format!("exec: \"{d}/nope\": stat {d}/nope: no such file or directory"), status: 127 });
+        let under_a_file = err(&c(&plain.join("x")));
+        assert!(under_a_file.why.starts_with(&format!("exec: \"{d}/plain/x\": stat {d}/plain/x: not a directory: Are you trying to mount")), "{}", under_a_file.why);
+        assert_eq!(under_a_file.status, 127);
+        assert_eq!(err(c"nope"), NotRunnable { why: "exec: \"nope\": executable file not found in $PATH".into(), status: 127 });
+        assert_eq!(err(c"listed"), NotRunnable { why: "exec: \"listed\": executable file not found in $PATH".into(), status: 127 }, "a file on PATH that cannot run is passed over");
+        assert_eq!(super::look_path(c"tool", &path), Ok(c(&tool)));
+        assert_eq!(super::look_path(&c(&tool), &[]), Ok(c(&tool)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A start that fails on a child already gone reports what the child

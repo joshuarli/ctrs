@@ -3384,16 +3384,17 @@ fn container_attrs(c: &Container) -> serde_json::Map<String, serde_json::Value> 
     attrs
 }
 
-/// The exit code Docker records for a container that never started: 127
-/// when the command (or a file it needs) is missing, or a mount puts a
-/// directory on a file; 126 when it may not be run; and 128 for anything
-/// else, such as a network that could not be set up.
+/// The exit code Docker records for a container that never started, read
+/// from the error in Docker's order: 126 when it may not be run, 127 when
+/// the command (or a file it needs) is missing or a mount puts a directory
+/// on a file, and 128 for anything else, such as a network that could not
+/// be set up.
 fn start_exit_code(err: &str) -> i32 {
     let err = err.to_lowercase();
-    if ["executable file not found", "no such file or directory", "system cannot find the file specified", "not a directory"].iter().any(|m| err.contains(m)) {
-        127
-    } else if err.contains("permission denied") {
+    if err.contains("permission denied") || err.contains("is a directory") {
         126
+    } else if ["not a directory", "executable file not found", "no such file or directory", "system cannot find the file specified"].iter().any(|m| err.contains(m)) {
+        127
     } else {
         128
     }
@@ -3820,6 +3821,8 @@ mod start_exit_tests {
         assert_eq!(super::start_exit_code(&io("exec: \"nope\": executable file not found in $PATH")), 127);
         assert_eq!(super::start_exit_code(&io("mount etc/hosts: mount /proc/self/fd/28: Not a directory (os error 20)")), 127);
         assert_eq!(super::start_exit_code(&io("exec /app: Permission denied (os error 13)")), 126);
+        assert_eq!(super::start_exit_code(&io("exec: \"/etc\": is a directory: permission denied")), 126);
+        assert_eq!(super::start_exit_code(&io("exec: \"/nope\": stat /nope: no such file or directory")), 127);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::Conflict("no free address left on network n".into()))), 128);
         assert_eq!(super::start_exit_code(&format!("{:?}", super::Error::NotFound("network x not found".into()))), 128);
     }

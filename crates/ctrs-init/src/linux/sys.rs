@@ -173,14 +173,19 @@ pub fn clear_inheritable_caps() -> io::Result<()> {
     capset(&data)
 }
 
-/// Writes `msg` straight to `fd` and exits without unwinding or running any
-/// destructors. Only for the child between clone and exec.
+/// Writes the agent's start-failure line for `what` to `fd` and exits 127.
+/// Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
-    let msg = format!("ctrs: cannot start container: {what}: {err}\n");
+    child_exit(fd, &format!("ctrs: cannot start container: {what}: {err}\n"), 127)
+}
+
+/// Writes `msg` straight to `fd` and exits with `status` without unwinding
+/// or running any destructors. Only for the child between clone and exec.
+pub fn child_exit(fd: RawFd, msg: &str, status: i32) -> ! {
     // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
-        libc::_exit(127)
+        libc::_exit(status)
     }
 }
 
