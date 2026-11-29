@@ -5,6 +5,7 @@
 pub mod archive;
 pub mod b64;
 pub mod cancel;
+pub mod http_client;
 pub mod reference;
 mod transport;
 pub mod registry;

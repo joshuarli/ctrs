@@ -241,6 +241,7 @@ version = "0.0.0"
 dependencies = [
  "h12tiny-client-sync",
  "http",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

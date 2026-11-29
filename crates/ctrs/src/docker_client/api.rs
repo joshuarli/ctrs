@@ -127,6 +127,12 @@ fn escape_path(text: &str) -> String {
     out
 }
 
+/// The `User-Agent` of every request the client makes, to engines and
+/// registries alike.
+pub fn user_agent() -> String {
+    format!("ctrs-client/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)
+}
+
 /// An engine connection with a negotiated API version. A clone shares the
 /// negotiated version and headers, for a request made on another thread.
 #[derive(Clone)]
@@ -152,7 +158,7 @@ impl Api {
             version: MAX_API_VERSION.to_owned(),
             negotiated: false,
             pinged: false,
-            user_agent: format!("ctrs-client/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
+            user_agent: user_agent(),
             headers: Vec::new(),
             ping: None,
         };

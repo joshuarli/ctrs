@@ -29,6 +29,7 @@ mod info;
 mod inspect;
 mod log;
 mod login;
+mod manifest;
 mod network;
 mod opts;
 pub mod plugins;
@@ -36,6 +37,7 @@ mod progress;
 mod prune;
 mod ps;
 mod reference;
+mod registry_client;
 mod search;
 mod signals;
 pub mod streams;
@@ -491,7 +493,7 @@ pub const COMMANDS: &[Command] = &[
     group("container", Section::Management, "Manage containers", CONTAINER),
     group("context", Section::Management, "Manage contexts", CONTEXT),
     group("image", Section::Management, "Manage images", IMAGE),
-    missing("manifest", Section::Management, "Manage Docker image manifests and manifest lists"),
+    group("manifest", Section::Management, "Manage Docker image manifests and manifest lists", manifest::COMMANDS),
     group("network", Section::Management, "Manage networks", NETWORK),
     missing("plugin", Section::Management, "Manage plugins"),
     group("system", Section::Management, "Manage Docker", SYSTEM),
@@ -623,7 +625,8 @@ fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, a
             }
             return Err(plugins::unknown_command(&cli.program, name));
         }
-        return Err(Failure::general(format!("{}: unknown command: {path} {name}\n\nUsage:  {path}\n\nRun '{path} --help' for more information", cli.program)));
+        let usage = if parents == ["manifest"] { format!("{path} COMMAND") } else { path.clone() };
+        return Err(Failure::general(format!("{}: unknown command: {path} {name}\n\nUsage:  {usage}\n\nRun '{path} --help' for more information", cli.program)));
     };
     match command.serve {
         Serve::Native(handler) => handler(cli, args),
@@ -633,7 +636,8 @@ fn dispatch(cli: &mut Cli, commands: &[Command], parents: &[&str], name: &str, a
             match args.split_first() {
                 None => {
                     let text = group_help(&cli.program, &nested, command);
-                    cli.err(&text)
+                    let lead = if command.name == "manifest" { "\n" } else { "" };
+                    cli.err(&format!("{lead}{text}"))
                 }
                 Some((first, _)) if first == "--help" || first == "-h" => {
                     let text = group_help(&cli.program, &nested, command);
@@ -752,6 +756,9 @@ fn has_native(command: &Command) -> bool {
 
 fn group_help(program: &str, path: &[&str], command: &Command) -> String {
     let path = command_path(program, path);
+    if command.name == "manifest" {
+        return manifest::group_usage(&path);
+    }
     let mut out = format!("Usage:  {path} COMMAND\n\n{}\n\nCommands:\n", command.summary);
     let Serve::Group(children) = command.serve else { return out };
     let mut missing = Vec::new();

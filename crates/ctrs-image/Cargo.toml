@@ -14,6 +14,7 @@ tar = "0.4"
 # Published 0.9.0 plus the response-body shutdown handle used by pull cancellation.
 h12tiny-client-sync = { git = "https://github.com/laputa-systems/smolith", rev = "448a24c7e799681d1a6a33b7668e47bbceb06587", default-features = false, features = ["tls"] }
 http = { version = "1.5.0" }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 
 [features]
 default = []
