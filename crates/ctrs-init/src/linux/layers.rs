@@ -50,17 +50,26 @@ pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> i
     result.map(|unpacked_bytes| LayerStored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64 })
 }
 
-/// A layer install handed to a forked child: the compressed blob is already
-/// staged beside the layer store; the child unpacks and installs it off the
-/// event loop. `seq` makes the staging name unique so two queued jobs for
-/// the same digest cannot overwrite each other's blob.
+/// A layer install handed to a forked child, which unpacks and installs
+/// the compressed blob off the event loop. `seq` makes the staging name
+/// unique so two queued jobs for the same digest cannot overwrite each
+/// other's blob.
 pub struct InstallJob {
     pub seq: u64,
     pub digest: String,
     pub media_type: String,
     pub size: u64,
-    pub blob: PathBuf,
+    pub blob: Blob,
     pub started: Instant,
+}
+
+/// Where an install reads its compressed blob from.
+pub enum Blob {
+    /// Staged beside the layer store from the host connection, and
+    /// removed once the install ends.
+    Staged(PathBuf),
+    /// The host's store file on the Mac share, read where it is.
+    Shared(PathBuf),
 }
 
 /// What the agent reports back for one finished [`InstallJob`]; the
@@ -105,6 +114,10 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
     fs::create_dir_all(&tmp)?;
     let result = (|| -> io::Result<u64> {
         let file = fs::File::open(blob)?;
+        let len = file.metadata()?.len();
+        if len != size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("layer blob is {len} bytes, not {size}")));
+        }
         unpack(&mut file.take(size), media_type, &tmp, size)
     })();
     match result.and_then(|unpacked| install(root, digest, &tmp, &dir(root, digest)?).map(|()| unpacked)) {
@@ -116,13 +129,18 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
     }
 }
 
-/// The forked child's half of a staged install: unpack, install, drop the
-/// staging file. Runs in a copy of the single-threaded agent, like the
-/// `docker cp` children.
+/// The forked child's half of an install: unpack, install, drop a staged
+/// blob. Runs in a copy of the single-threaded agent, like the `docker cp`
+/// children.
 pub fn finish_job(root: &Path, job: &InstallJob) -> io::Result<u64> {
-    let result = install_blob(root, &job.digest, &job.media_type, job.size, &job.blob);
-    let _ = fs::remove_file(&job.blob);
-    result
+    match &job.blob {
+        Blob::Staged(blob) => {
+            let result = install_blob(root, &job.digest, &job.media_type, job.size, blob);
+            let _ = fs::remove_file(blob);
+            result
+        }
+        Blob::Shared(blob) => install_blob(root, &job.digest, &job.media_type, job.size, blob),
+    }
 }
 
 /// Puts an unpacked layer in place: its files reach the disk first, then
@@ -206,7 +224,8 @@ impl<R: Read> Read for Capped<R> {
 
 /// Decoded tar in flight between a compressed layer's decoder and its
 /// untar, in chunks: enough to keep both busy, and a bound on the memory
-/// an install holds. The decoder waits while the queue is full.
+/// an install holds. The decoder waits while the queue is full, and fills
+/// the chunks the untar has read again rather than new ones.
 const DECODED_CHUNKS: usize = 4;
 const DECODED_CHUNK: usize = 1 << 20;
 
@@ -219,10 +238,12 @@ fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compress
         return untar(tar, dest);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(DECODED_CHUNKS);
+    let (read_tx, read_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODED_CHUNKS);
     std::thread::scope(|s| {
         s.spawn(move || {
             loop {
-                let mut chunk = vec![0u8; DECODED_CHUNK];
+                let mut chunk = read_rx.try_recv().unwrap_or_default();
+                chunk.resize(DECODED_CHUNK, 0);
                 let mut filled = 0;
                 while filled < chunk.len() {
                     match tar.read(&mut chunk[filled..]) {
@@ -243,7 +264,7 @@ fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compress
                 }
             }
         });
-        untar(Decoded { rx, chunk: Vec::new(), at: 0, ended: false }, dest)
+        untar(Decoded { rx, read: read_tx, chunk: Vec::new(), at: 0, ended: false }, dest)
     })
 }
 
@@ -252,6 +273,7 @@ fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compress
 /// the end of the tar.
 struct Decoded {
     rx: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    read: std::sync::mpsc::SyncSender<Vec<u8>>,
     chunk: Vec<u8>,
     at: usize,
     ended: bool,
@@ -269,7 +291,8 @@ impl Read for Decoded {
                     return Ok(0);
                 }
                 Ok(Ok(chunk)) => {
-                    self.chunk = chunk;
+                    // A full queue, or a decoder that ended, frees the chunk instead.
+                    let _ = self.read.try_send(std::mem::replace(&mut self.chunk, chunk));
                     self.at = 0;
                 }
                 Ok(Err(e)) => return Err(e),
@@ -737,6 +760,33 @@ mod tests {
         assert!(!present(&root, D1));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A blob on the share is the host's store file: an install reads it
+    /// where it is and leaves it, and one shorter than the size the host
+    /// named installs nothing.
+    #[test]
+    fn shared_blobs_stay_and_a_short_one_installs_nothing() {
+        let root = scratch("shared");
+        let store = scratch("shared-store");
+        let blob = gzip(&layer_blob(&[("file", b"contents")]));
+        let path = store.join("blob");
+        fs::write(&path, &blob).unwrap();
+        let job = |digest: &str, size: u64| InstallJob {
+            seq: 0,
+            digest: digest.to_owned(),
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+            size,
+            blob: Blob::Shared(path.clone()),
+            started: Instant::now(),
+        };
+        assert!(finish_job(&root, &job(D2, blob.len() as u64 + 1)).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        finish_job(&root, &job(D1, blob.len() as u64)).unwrap();
+        assert_eq!(fs::read(dir(&root, D1).unwrap().join("file")).unwrap(), b"contents");
+        assert_eq!(fs::read(&path).unwrap(), blob);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(store).unwrap();
     }
 
     fn send(root: &Path, digest: &str, blob: &[u8]) -> LayerStored {
