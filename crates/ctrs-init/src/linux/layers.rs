@@ -204,14 +204,89 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
-fn unpack(blob: &mut impl Read, media_type: &str, dest: &Path, compressed: u64) -> io::Result<u64> {
-    untar(decoded(blob, media_type, compressed)?, dest)
+/// Decoded tar in flight between a compressed layer's decoder and its
+/// untar, in chunks: enough to keep both busy, and a bound on the memory
+/// an install holds. The decoder waits while the queue is full.
+const DECODED_CHUNKS: usize = 4;
+const DECODED_CHUNK: usize = 1 << 20;
+
+/// Decompressing a layer and writing its files take about as long as each
+/// other, so a compressed layer decodes on a thread of its own while this
+/// one untars; the slower of the two alone sets the time.
+fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compressed: u64) -> io::Result<u64> {
+    let mut tar = decoded(blob, media_type, compressed)?;
+    if !(media_type.ends_with("gzip") || media_type.ends_with("zstd")) {
+        return untar(tar, dest);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(DECODED_CHUNKS);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            loop {
+                let mut chunk = vec![0u8; DECODED_CHUNK];
+                let mut filled = 0;
+                while filled < chunk.len() {
+                    match tar.read(&mut chunk[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            // The untar may have ended, which is why nobody reads it.
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                chunk.truncate(filled);
+                // An empty chunk is the end; a send that fails means the untar ended.
+                if tx.send(Ok(chunk)).is_err() || filled == 0 {
+                    return;
+                }
+            }
+        });
+        untar(Decoded { rx, chunk: Vec::new(), at: 0, ended: false }, dest)
+    })
+}
+
+/// The tar a layer's decoder thread hands over, chunk by chunk, ending at
+/// its empty chunk; a decoder that stops without one is an error, never
+/// the end of the tar.
+struct Decoded {
+    rx: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    chunk: Vec<u8>,
+    at: usize,
+    ended: bool,
+}
+
+impl Read for Decoded {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.ended {
+            return Ok(0);
+        }
+        while self.at == self.chunk.len() {
+            match self.rx.recv() {
+                Ok(Ok(chunk)) if chunk.is_empty() => {
+                    self.ended = true;
+                    return Ok(0);
+                }
+                Ok(Ok(chunk)) => {
+                    self.chunk = chunk;
+                    self.at = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(io::Error::other("the layer's decoder stopped")),
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.at);
+        buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 /// The layer's tar stream, failing once it passes [`expansion_cap`].
-fn decoded<'a>(blob: &'a mut impl Read, media_type: &str, compressed: u64) -> io::Result<Capped<Box<dyn Read + 'a>>> {
+fn decoded<'a>(blob: &'a mut (impl Read + Send), media_type: &str, compressed: u64) -> io::Result<Capped<Box<dyn Read + Send + 'a>>> {
     let buffered = BufReader::with_capacity(256 * 1024, blob);
-    let inner: Box<dyn Read + 'a> = if media_type.ends_with("gzip") {
+    let inner: Box<dyn Read + Send + 'a> = if media_type.ends_with("gzip") {
         Box::new(flate2::read::MultiGzDecoder::new(buffered))
     } else if media_type.ends_with("zstd") {
         Box::new(
