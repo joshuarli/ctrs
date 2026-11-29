@@ -2491,6 +2491,16 @@ for line in sys.stdin:
   # first pull moves the name, the second finds it where it is.
   eq pull-moved-target "1: Pulling from cs/app|Digest: D|Status: Downloaded newer image for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
   eq pull-unchanged-is-up-to-date "1: Pulling from cs/app|Digest: D|Status: Image is up to date for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
+  # A pull shows each layer as Docker 29's containerd store does: none of
+  # the leading ones it has unpacked, and each other one downloaded, then
+  # unpacked, all before the digest.
+  named cs-layers
+  $D run --name cs-layers "$I" sh -c 'echo layer > /layer'
+  $D commit cs-layers "$R/layers:1" >/dev/null
+  $A push -q "$R/layers:1" >/dev/null
+  $D rmi "$R/layers:1" >/dev/null
+  pull_lines() { curl -sS --unix-socket "$SOCK" -X POST -H "X-Registry-Auth: $(auth '{"username":"cs","password":"cspass"}')" "http://engine/v1.47/images/create?fromImage=$R/layers&tag=1" | python3 "$H/pull_progress.py"; }
+  eq pull-progress-layer-lines 'L: Pulling fs layer {}>Download complete {"hidecounts": true}>Pull complete {"hidecounts": true}|1: Pulling from cs/layers|Digest: D|Status: Downloaded newer image for '"$R/layers:1" pull_lines
   # Content keeps the repositories it was pulled from and pushed to, by
   # host without the port, as containerd labels it, and a save names them.
   named cs-src
@@ -2512,7 +2522,7 @@ for line in sys.stdin:
   $A push -q "$R/copy:1" >/dev/null
   eq save-pushed-source '"containerd.io/distribution.source.localhost":"cs/copy,cs/source"' sources "$R/source:1"
   cleanup
-  $D rmi "$R/app:1" "$R/app:2" "$R/source:1" "$R/copy:1" compat-source:1 >/dev/null 2>&1
+  $D rmi "$R/app:1" "$R/app:2" "$R/layers:1" "$R/source:1" "$R/copy:1" compat-source:1 >/dev/null 2>&1
   rm -r "$reg"
 
   section "history and save"

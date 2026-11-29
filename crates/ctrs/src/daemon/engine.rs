@@ -1009,6 +1009,22 @@ pub fn stop_wait(secs: i64) -> Duration {
     if secs < 0 { Duration::from_secs(365 * 86_400) } else { Duration::from_secs(secs as u64) }
 }
 
+/// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
+/// manifest is read, or unpack a layer now in the store.
+pub enum Downloaded {
+    Wake,
+    Layer { digest: String, media_type: String },
+}
+
+/// Where a layer is on its way into the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerUnpack {
+    /// Sent; the guest is unpacking it.
+    Started,
+    /// The guest has it unpacked, now or from before.
+    Done,
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
@@ -2205,6 +2221,12 @@ impl Engine {
     /// without waiting so the guest's parallel installs overlap; replies
     /// are FIFO, so all `has_layer` queries run before the first fetch.
     fn ensure_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
+        self.ensure_layers_with(layers, &|_, _| {})
+    }
+
+    /// [`Engine::ensure_layers`], telling `on` when each layer goes to the
+    /// guest and when the guest has it, now or from before.
+    fn ensure_layers_with<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         let vm = self.vm()?;
         let mut missing = Vec::new();
@@ -2214,13 +2236,19 @@ impl Engine {
             // sent after a fetch would wait behind that fetch's install.
             // Dedup by digest: two fetches for one layer would race the
             // same `.tmp-<digest>` staging directory in the guest.
-            if seen.insert(digest.to_owned()) && !vm.has_layer(digest)? {
+            if !seen.insert(digest.to_owned()) {
+                continue;
+            }
+            if vm.has_layer(digest)? {
+                on(digest, LayerUnpack::Done);
+            } else {
                 missing.push((digest.to_owned(), media_type.to_owned()));
             }
         }
         let send = || -> io::Result<()> {
             let mut deferred = Vec::new();
             for (digest, media_type) in &missing {
+                on(digest, LayerUnpack::Started);
                 let pending = if cfg!(target_os = "linux") {
                     Some(vm.send_layer_defer(digest, media_type, &self.store.blob_path(digest)?)?)
                 } else {
@@ -2231,11 +2259,13 @@ impl Engine {
                     continue;
                 }
                 self.push_layer(digest, media_type)?;
+                on(digest, LayerUnpack::Done);
             }
             for (digest, media_type, rx) in deferred {
                 if VmLink::fetch_reply(rx).is_err() {
                     self.push_layer(&digest, &media_type)?;
                 }
+                on(&digest, LayerUnpack::Done);
             }
             Ok(())
         };
@@ -2260,10 +2290,29 @@ impl Engine {
         self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
-    /// Unpacks every layer of `image` the guest does not have, as Docker's
-    /// containerd store unpacks a pull. Wakes the VM.
-    pub fn unpack(&self, image: &Image) -> io::Result<()> {
-        self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))
+    /// Unpacks a pull's layers in the guest as their downloads finish, as
+    /// containerd's unpacker applies each layer once it is fetched, until
+    /// `downloads` closes at the end of the pull. Layers that finish while
+    /// earlier ones unpack go to the guest together. `on` hears when each
+    /// layer goes to the guest and when the guest has it; after a failure
+    /// no more are sent and the first error is returned.
+    pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
+        let mut failed = None;
+        while let Ok(first) = downloads.recv() {
+            let batch: Vec<(String, String)> = std::iter::once(first)
+                .chain(downloads.try_iter())
+                .filter_map(|d| match d {
+                    Downloaded::Wake => None,
+                    Downloaded::Layer { digest, media_type } => Some((digest, media_type)),
+                })
+                .collect();
+            if failed.is_some() {
+                continue;
+            }
+            let done = if batch.is_empty() { self.vm().map(drop) } else { self.ensure_layers_with(batch.iter().map(|(d, m)| (d.as_str(), m.as_str())), on) };
+            failed = done.err();
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// What each of `image`'s layers takes unpacked, in order, as `du`

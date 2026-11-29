@@ -1477,41 +1477,108 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     let wanted = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux);
     let client = client_for(req);
-    // Docker shows no layer of a manifest whose content is all here.
-    let complete = std::sync::atomic::AtomicBool::new(false);
-    let on_progress = |p: Progress| match p {
-        // Docker says it once the registry has named the image.
-        Progress::Found => line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference})),
-        Progress::Resolved { complete: here, .. } => complete.store(here, std::sync::atomic::Ordering::Relaxed),
-        Progress::Layer { cached: true, .. } => {}
-        Progress::LayerDone { cached: true, .. } if complete.load(std::sync::atomic::Ordering::Relaxed) => {}
-        // Docker's own lines, so `docker pull` draws its bars; `size` is
-        // extra, for the window's overall bar, and the CLI ignores it.
-        Progress::Layer { digest, size, .. } => line(json!({"status": "Pulling fs layer", "progressDetail": {}, "id": short(&digest), "size": size})),
-        Progress::Downloading { digest, got, size } => {
-            line(json!({"status": "Downloading", "progressDetail": {"current": got, "total": size}, "id": short(&digest)}));
-        }
-        Progress::LayerDone { digest, cached, .. } => {
-            let status = if cached { "Already exists" } else { "Pull complete" };
-            line(json!({"status": status, "progressDetail": {}, "id": short(&digest)}));
-        }
-    };
+    let shown = Mutex::new(PullLayers::default());
+    let shown = || shown.lock().unwrap_or_else(|e| e.into_inner());
     let began = std::time::Instant::now();
     let target = |i: &ctrs_image::Image| i.root.clone().unwrap_or_else(|| i.digest.clone());
     let before = engine.image(&reference.short()).ok().flatten().map(|i| target(&i));
     crate::diag::info!("image pull started", image = reference.short(), platform = wanted);
-    let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &job.cancel);
-    // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
-    if let Err(ctrs_image::registry::Error::NoPlatform { available, .. }) = &result {
-        let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
-        if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && ctrs_vmm::rosetta_installed() {
-            line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
-            result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &job.cancel);
+    // Each layer unpacks in the guest once it is down, while the rest
+    // download, as containerd's unpacker applies them.
+    let (result, unpacked) = std::thread::scope(|s| {
+        let (downloads, downloaded) = std::sync::mpsc::sync_channel::<super::engine::Downloaded>(UNPACK_QUEUE);
+        let unpacker = s.spawn(move || {
+            engine.unpack_downloads(&downloaded, &|digest, state| {
+                let mut layers = shown();
+                if layers.hidden.contains(digest) {
+                    return;
+                }
+                match state {
+                    super::engine::LayerUnpack::Started => layers.extracting.push((digest.to_owned(), None)),
+                    super::engine::LayerUnpack::Done => {
+                        layers.extracting.retain(|(d, _)| d != digest);
+                        line(json!({"status": "Pull complete", "progressDetail": {"hidecounts": true}, "id": short(digest)}));
+                    }
+                }
+            })
+        });
+        // Docker's progress ticks every 100 ms and counts a layer's
+        // unpack in whole seconds from the tick that first saw it. A pull
+        // keeps the VM awake: one asleep at boot drops every layer no
+        // image has yet, this pull's among them.
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let ticker = s.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(EXTRACTING_TICK) {
+                engine.touch();
+                for (digest, seen) in &mut shown().extracting {
+                    let seen = seen.get_or_insert_with(std::time::Instant::now);
+                    line(json!({"status": "Extracting", "progressDetail": {"current": 1 + seen.elapsed().as_secs(), "units": "s"}, "id": short(digest)}));
+                }
+            }
+        });
+        let on_progress = |p: Progress| match p {
+            // Docker says it once the registry has named the image.
+            Progress::Found => line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference})),
+            Progress::Resolved { complete, .. } => {
+                *shown() = PullLayers { complete, leading: true, ..PullLayers::default() };
+                // Sent only while the unpacker lives, which outlives this pull.
+                let _ = downloads.send(super::engine::Downloaded::Wake);
+            }
+            Progress::Layer { digest, media_type, size, cached } => {
+                let mut layers = shown();
+                layers.leading &= cached;
+                layers.media.insert(digest.clone(), media_type);
+                // Docker shows no layer of a manifest whose content is all
+                // here, nor the leading ones it already has unpacked.
+                if layers.complete || layers.leading {
+                    layers.hidden.insert(digest);
+                    return;
+                }
+                // Docker's own lines, so `docker pull` draws its bars; `size`
+                // is extra, for the window's overall bar, and the CLI ignores it.
+                line(json!({"status": "Pulling fs layer", "progressDetail": {}, "id": short(&digest), "size": size}));
+            }
+            Progress::Downloading { digest, got, size } => {
+                line(json!({"status": "Downloading", "progressDetail": {"current": got, "total": size}, "id": short(&digest)}));
+            }
+            // Docker shows every blob but indexes, manifests and configs.
+            Progress::Statement { digest, cached } => {
+                if !shown().complete {
+                    let status = if cached { "Already exists" } else { "Download complete" };
+                    line(json!({"status": status, "progressDetail": {"hidecounts": true}, "id": short(&digest)}));
+                }
+            }
+            Progress::LayerDone { digest, cached, .. } => {
+                let media_type = {
+                    let layers = shown();
+                    if !layers.hidden.contains(&digest) {
+                        let status = if cached { "Already exists" } else { "Download complete" };
+                        line(json!({"status": status, "progressDetail": {"hidecounts": true}, "id": short(&digest)}));
+                    }
+                    layers.media.get(&digest).cloned().unwrap_or_default()
+                };
+                // Sent only while the unpacker lives, which outlives this pull.
+                let _ = downloads.send(super::engine::Downloaded::Layer { digest, media_type });
+            }
+        };
+        let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &job.cancel);
+        // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
+        if let Err(ctrs_image::registry::Error::NoPlatform { available, .. }) = &result {
+            let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
+            if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && ctrs_vmm::rosetta_installed() {
+                line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
+                result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &job.cancel);
+            }
         }
-    }
+        drop(downloads);
+        let unpacked = unpacker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        drop(stop);
+        ticker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (result, unpacked)
+    });
     match result {
         Ok(image) => {
-            if let Err(e) = engine.unpack(&image) {
+            if let Err(e) = unpacked {
                 crate::diag::warn!("image pull could not unpack", image = reference.short(), error = e);
                 return Err((500, format!("failed to unpack image: {e}")));
             }
@@ -1545,6 +1612,26 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             Err((500, message))
         }
     }
+}
+
+/// Layers a pull's downloads may have finished before its unpack takes
+/// them; a download that finds it full waits.
+const UNPACK_QUEUE: usize = 128;
+/// How often Docker's pull progress looks at what is unpacking.
+const EXTRACTING_TICK: Duration = Duration::from_millis(100);
+
+/// What a pull shows of its layers, as Docker 29's containerd store shows
+/// them: none when the manifest's content is all here, and none of the
+/// leading layers it has, whose snapshots containerd's unpacker finds.
+#[derive(Default)]
+struct PullLayers {
+    complete: bool,
+    /// Whether every layer so far was here before the pull.
+    leading: bool,
+    media: HashMap<String, String>,
+    hidden: std::collections::HashSet<String>,
+    /// Layers the guest is unpacking, with when a tick first saw each.
+    extracting: Vec<(String, Option<std::time::Instant>)>,
 }
 
 /// What a failed pull most likely means, in words that say what to fix: the

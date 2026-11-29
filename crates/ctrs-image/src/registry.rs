@@ -218,11 +218,15 @@ pub enum Progress {
     /// and whether its config and every layer are, as containerd checks a
     /// manifest's content before a pull fetches any of it.
     Resolved { layers: usize, bytes: u64, cached: usize, complete: bool },
-    /// Each layer, once the manifest is read and before any downloads.
-    Layer { digest: String, size: u64, cached: bool },
+    /// Each layer, in the manifest's order, once the manifest is read and
+    /// before any downloads.
+    Layer { digest: String, media_type: String, size: u64, cached: bool },
     /// Bytes of a layer so far, every half MB or so.
     Downloading { digest: String, got: u64, size: u64 },
     LayerDone { digest: String, bytes: u64, cached: bool },
+    /// A blob of the platform's attestation other than its config, a
+    /// statement, once it is here.
+    Statement { digest: String, cached: bool },
 }
 
 /// What `docker login` saved, as the CLI sends it in `X-Registry-Auth`
@@ -611,7 +615,7 @@ impl Client {
         let complete = cached == layers.len() && store.has_blob(&config.digest, config.size);
         progress(Progress::Resolved { layers: layers.len(), bytes: layers.iter().map(|l| l.size).sum(), cached, complete });
         for l in &layers {
-            progress(Progress::Layer { digest: l.digest.clone(), size: l.size, cached: store.has_blob(&l.digest, l.size) });
+            progress(Progress::Layer { digest: l.digest.clone(), media_type: l.media_type.clone(), size: l.size, cached: store.has_blob(&l.digest, l.size) });
         }
 
         // Download missing layers in parallel, with a fixed number of workers
@@ -680,7 +684,7 @@ impl Client {
             return Err(e);
         }
         let attestation = match attestation {
-            Some(d) => Some((self.fetch_attestation(&lease, reference, &d, cancel).map_err(stopped)?, d)),
+            Some(d) => Some((self.fetch_attestation(&lease, reference, &d, progress, cancel).map_err(stopped)?, d)),
             None => None,
         };
         // The record was verified when the config landed; re-read it for
@@ -732,19 +736,23 @@ impl Client {
     /// The attestation manifest `digest` of the platform a pull selected,
     /// with its config and layers fetched into the store under `lease`, as
     /// containerd fetches it with that platform. Returns its bytes.
-    fn fetch_attestation(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, cancel: &Cancel) -> Result<Vec<u8>, Error> {
+    fn fetch_attestation(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, progress: &(dyn Fn(Progress) + Sync), cancel: &Cancel) -> Result<Vec<u8>, Error> {
         let (bytes, _) = self.manifest(r, digest)?;
         if sha256_digest(&bytes) != digest {
             return Err(Error::Manifest(format!("manifest {digest} failed digest check")));
         }
         let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
-        for blob in m.config.iter().chain(m.layers.iter().flatten()) {
-            if lease.has_blob(&blob.digest, blob.size) {
-                continue;
+        let statements = m.layers.iter().flatten();
+        for (blob, statement) in m.config.iter().map(|c| (c, false)).chain(statements.map(|l| (l, true))) {
+            let cached = lease.has_blob(&blob.digest, blob.size);
+            if !cached {
+                let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
+                if got != blob.size {
+                    return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
+                }
             }
-            let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
-            if got != blob.size {
-                return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
+            if statement {
+                progress(Progress::Statement { digest: blob.digest.clone(), cached });
             }
         }
         Ok(bytes)
@@ -2135,10 +2143,29 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let (host, server) = registry_stub(routes);
         let reference = Reference::parse(&format!("{host}/test/repo:latest")).unwrap();
-        let image = test_client().pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|_| {}).unwrap();
+        let events = Mutex::new(Vec::new());
+        let image = test_client().pull(&store, &reference, &Platform::parse("linux/arm64").unwrap(), &|p| events.lock().unwrap().push(p)).unwrap();
         quit(&host);
         let _ = server.join();
 
+        let events = events.into_inner().unwrap();
+        let statements: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|p| match p {
+                Progress::Statement { digest, cached } => Some((digest.clone(), *cached)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statements, vec![(digest_of(&provenance), false), (digest_of(&sbom), false)], "each statement, not the attestation's config, once it is down: {events:?}");
+        let layers: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|p| match p {
+                Progress::Layer { digest, media_type, .. } => Some((digest.as_str(), media_type.as_str())),
+                _ => None,
+            })
+            .collect();
+        let arm_layer_digest = digest_of(&arm_layer);
+        assert_eq!(layers, vec![(arm_layer_digest.as_str(), "application/vnd.oci.image.layer.v1.tar+gzip")], "each layer with its media type");
         let here = |b: &[u8]| store.blob_path(&digest_of(b)).unwrap().is_file();
         assert_eq!(std::fs::read(store.blob_path(&digest_of(&arm_att)).unwrap()).unwrap(), arm_att, "the attestation as the registry served it");
         assert!([&unknown, &provenance, &sbom].iter().all(|b| here(b)), "its config and statements");
