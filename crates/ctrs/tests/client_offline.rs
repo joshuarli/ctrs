@@ -350,3 +350,158 @@ fn contexts_resolve_from_the_selected_config_directory() {
     assert_eq!(engine.targets().len(), 4);
     let _ = std::fs::remove_dir_all(Path::new(&config));
 }
+
+/// The fixture engine of `tests/client/`: answers from `routes.txt`, as
+/// `fake_engine.py` does for the oracle capture.
+fn fixture_engine() -> FakeEngine {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client/fixtures");
+    let routes: Vec<(String, String, u16, String)> = std::fs::read_to_string(dir.join("routes.txt"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let mut parts = l.splitn(4, ' ');
+            let (m, p, s, r) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            (m.to_owned(), p.to_owned(), s.parse().unwrap(), r.to_owned())
+        })
+        .collect();
+    FakeEngine::start(move |seen| {
+        let head = "Api-Version: 1.47\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n";
+        let path = seen.target.split('?').next().unwrap_or("");
+        let path = path.strip_prefix("/v1.47").unwrap_or(path);
+        if path == "/_ping" {
+            return Answer::raw(format!("HTTP/1.1 200 OK\r\n{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n").as_bytes());
+        }
+        let found = routes.iter().find(|(m, p, _, _)| *m == seen.method && p == path);
+        let (status, body) = match found {
+            Some((_, _, 200, file)) => (200, std::fs::read_to_string(dir.join(file)).unwrap()),
+            Some((_, _, status, message)) => (*status, format!("{{\"message\":{message:?}}}\n")),
+            None => (404, "{\"message\":\"page not found\"}\n".to_owned()),
+        };
+        let reason = if status == 200 { "OK" } else { "Not Found" };
+        Answer::raw(format!("HTTP/1.1 {status} {reason}\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    })
+}
+
+/// Shell words, for `cases.txt`: single and double quotes, no escapes
+/// inside single quotes.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        q => word.push(q),
+                    }
+                }
+            }
+            ' ' | '\t' => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
+}
+
+/// The normalization `tests/client/run.py` declares: relative times and
+/// the padding their width changes; the client's name in messages.
+fn normalized(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let mut words: Vec<String> = Vec::new();
+        let tokens: Vec<&str> = line.split(' ').collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let unit = tokens.get(i + 1).map(|u| u.trim_end_matches(['\n', ',', ')']));
+            let is_unit = unit.is_some_and(|u| matches!(u, "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"));
+            if is_unit && tokens[i].chars().all(|c| c.is_ascii_digit()) && !tokens[i].is_empty() {
+                let rest = &tokens[i + 1][unit.unwrap().len()..];
+                words.push(format!("<duration>{rest}"));
+                i += 2;
+                continue;
+            }
+            words.push(tokens[i].to_owned());
+            i += 1;
+        }
+        let joined = words.join(" ");
+        let mut collapsed = String::new();
+        let mut spaces = 0;
+        for c in joined.chars() {
+            if c == ' ' {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 0 {
+                collapsed.push_str(if spaces > 1 { "  " } else { " " });
+                spaces = 0;
+            }
+            collapsed.push(c);
+        }
+        if spaces > 0 {
+            collapsed.push_str(if spaces > 1 { "  " } else { " " });
+        }
+        out.push_str(&collapsed);
+    }
+    out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ")
+}
+
+#[test]
+fn fixture_cases_match_the_pinned_docker_cli() {
+    let engine = fixture_engine();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client");
+    let cases = std::fs::read_to_string(root.join("cases.txt")).unwrap();
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for line in cases.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let mut columns = line.split('\t');
+        let (name, args) = (columns.next().unwrap(), columns.next().unwrap());
+        let server_only = columns.next() == Some("server");
+        let part = |s: String| if server_only { s.find("Server:").map_or(s.clone(), |at| s[at..].to_owned()) } else { s };
+        let expected = |ext: &str| std::fs::read_to_string(root.join("expected").join(format!("{name}.{ext}"))).unwrap();
+        let mut argv = vec!["-H".to_owned(), engine.host()];
+        argv.extend(words(args));
+        let before = engine.seen().len();
+        let out = client(&argv.iter().map(String::as_str).collect::<Vec<_>>(), &[("TZ", "UTC")]);
+        let requests: Vec<String> = engine.seen()[before..].iter().filter(|s| !s.target.ends_with("/_ping")).map(|s| format!("{} {}\n", s.method, s.target)).collect();
+        let checks = [
+            ("exit", expected("code").trim().to_owned(), out.status.code().unwrap_or(-1).to_string()),
+            ("stdout", normalized(&part(expected("out"))), normalized(&part(text(&out.stdout)))),
+            ("stderr", normalized(&expected("err")), normalized(&text(&out.stderr))),
+            ("requests", expected("requests"), requests.concat()),
+        ];
+        for (what, want, got) in checks {
+            if want != got {
+                failures.push(format!("{name} {what}:\n--- docker 29.10.0\n{want}\n--- ctrs client\n{got}\n=== end {name}"));
+            }
+        }
+        count += 1;
+    }
+    assert!(count >= 25, "cases.txt lists {count} cases");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

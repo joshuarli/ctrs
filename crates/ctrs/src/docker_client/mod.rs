@@ -10,8 +10,15 @@
 pub mod api;
 pub mod endpoint;
 pub mod flags;
+pub mod format;
+mod images;
+mod info;
+mod inspect;
+mod ps;
 pub mod tabwriter;
+pub mod template;
 pub mod transport;
+pub mod value;
 mod version;
 
 use std::ffi::OsStr;
@@ -150,10 +157,12 @@ pub fn parse_globals(program: &str, args: &[String]) -> Result<(GlobalOptions, V
 
 /// The parts of `config.json` this client reads.
 #[derive(Clone, Debug, Default)]
-#[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
 pub struct ConfigFile {
     pub ps_format: Option<String>,
     pub images_format: Option<String>,
+    /// The Docker Hub user name `info` prints, from the `auths` entry for
+    /// `https://index.docker.io/v1/`.
+    pub index_username: Option<String>,
 }
 
 /// One invocation: options, environment, configuration, and the engine
@@ -218,7 +227,6 @@ fn write_or_pipe(out: &mut impl Write, bytes: &[u8]) -> Result<(), Failure> {
 /// How many arguments a command accepts, as its cobra `Args` validator
 /// states it.
 #[derive(Clone, Copy, Debug)]
-#[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
 pub enum Arity {
     None,
     AtMost(usize),
@@ -237,6 +245,10 @@ pub struct CommandSpec {
     pub arity: Arity,
     /// `false` stops flag parsing at the first argument (`run IMAGE ...`).
     pub interspersed: bool,
+    /// Help for an engine below an API version: `(version, help)`. Docker
+    /// hides flags the negotiated version does not support, so its help
+    /// asks the engine first.
+    pub older_help: Option<(&'static str, &'static str)>,
 }
 
 /// Parses a native command's arguments. Returns `None` after printing its
@@ -248,7 +260,16 @@ pub fn parse_command(cli: &mut Cli, spec: &CommandSpec, args: &[String]) -> Resu
     let parsed = flags::parse(spec.flags, args, spec.interspersed).map_err(|e| Failure::usage(&e, &usage, &path))?;
     if parsed.help {
         let deprecated = "Flag shorthand -h has been deprecated, use --help\n".repeat(args.iter().filter(|a| a.as_str() == "-h").count());
-        let text = format!("{deprecated}Usage:  {usage}\n\n{}", spec.help.replace("{program}", &program));
+        let mut help = spec.help;
+        if let Some((version, older)) = spec.older_help
+            && let Ok(api) = cli.api()
+        {
+            api.ping();
+            if api::version_less(api.version(), version) {
+                help = older;
+            }
+        }
+        let text = format!("{deprecated}Usage:  {usage}\n\n{}", help.replace("{program}", &program));
         cli.out(&text)?;
         return Ok(None);
     }
@@ -314,10 +335,10 @@ const CONTAINER: &[Command] = &[
     missing("diff", Section::Other, "Inspect changes to files or directories on a container's filesystem"),
     missing("exec", Section::Other, "Execute a command in a running container"),
     missing("export", Section::Other, "Export a container's filesystem as a tar archive"),
-    missing("inspect", Section::Other, "Display detailed information on one or more containers"),
+    Command { name: "inspect", aliases: &[], summary: "Display detailed information on one or more containers", section: Section::Other, serve: Serve::Native(inspect::run_container) },
     missing("kill", Section::Other, "Kill one or more running containers"),
     missing("logs", Section::Other, "Fetch the logs of a container"),
-    missing("ls", Section::Other, "List containers"),
+    Command { name: "ls", aliases: &["ps", "list"], summary: "List containers", section: Section::Other, serve: Serve::Native(ps::run_ls) },
     missing("pause", Section::Other, "Pause all processes within one or more containers"),
     missing("port", Section::Other, "List port mappings or a specific mapping for the container"),
     missing("prune", Section::Other, "Remove all stopped containers"),
@@ -338,9 +359,9 @@ const IMAGE: &[Command] = &[
     missing("build", Section::Other, "Build an image from a Dockerfile"),
     missing("history", Section::Other, "Show the history of an image"),
     missing("import", Section::Other, "Import the contents from a tarball to create a filesystem image"),
-    missing("inspect", Section::Other, "Display detailed information on one or more images"),
+    Command { name: "inspect", aliases: &[], summary: "Display detailed information on one or more images", section: Section::Other, serve: Serve::Native(inspect::run_image) },
     missing("load", Section::Other, "Load an image from a tar archive or STDIN"),
-    missing("ls", Section::Other, "List images"),
+    Command { name: "ls", aliases: &["list"], summary: "List images", section: Section::Other, serve: Serve::Native(images::run_ls) },
     missing("prune", Section::Other, "Remove unused images"),
     missing("pull", Section::Other, "Download an image from a registry"),
     missing("push", Section::Other, "Upload an image to a registry"),
@@ -352,7 +373,7 @@ const IMAGE: &[Command] = &[
 const SYSTEM: &[Command] = &[
     missing("df", Section::Other, "Show docker disk usage"),
     missing("events", Section::Other, "Get real time events from the server"),
-    missing("info", Section::Other, "Display system-wide information"),
+    Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Other, serve: Serve::Native(info::run_system) },
     missing("prune", Section::Other, "Remove unused data"),
 ];
 
@@ -361,16 +382,16 @@ const SYSTEM: &[Command] = &[
 pub const COMMANDS: &[Command] = &[
     missing("run", Section::Common, "Create and run a new container from an image"),
     missing("exec", Section::Common, "Execute a command in a running container"),
-    missing("ps", Section::Common, "List containers"),
+    Command { name: "ps", aliases: &[], summary: "List containers", section: Section::Common, serve: Serve::Native(ps::run) },
     missing("build", Section::Common, "Build an image from a Dockerfile"),
     missing("pull", Section::Common, "Download an image from a registry"),
     missing("push", Section::Common, "Upload an image to a registry"),
-    missing("images", Section::Common, "List images"),
+    Command { name: "images", aliases: &[], summary: "List images", section: Section::Common, serve: Serve::Native(images::run) },
     missing("login", Section::Common, "Authenticate to a registry"),
     missing("logout", Section::Common, "Log out from a registry"),
     missing("search", Section::Common, "Search Docker Hub for images"),
     Command { name: "version", aliases: &[], summary: "Show the Docker version information", section: Section::Common, serve: Serve::Native(version::run) },
-    missing("info", Section::Common, "Display system-wide information"),
+    Command { name: "info", aliases: &[], summary: "Display system-wide information", section: Section::Common, serve: Serve::Native(info::run) },
     missing("builder", Section::Management, "Manage builds"),
     missing("checkpoint", Section::Management, "Manage checkpoints"),
     group("container", Section::Management, "Manage containers", CONTAINER),
@@ -391,7 +412,7 @@ pub const COMMANDS: &[Command] = &[
     missing("export", Section::Other, "Export a container's filesystem as a tar archive"),
     missing("history", Section::Other, "Show the history of an image"),
     missing("import", Section::Other, "Import the contents from a tarball to create a filesystem image"),
-    missing("inspect", Section::Other, "Return low-level information on Docker objects"),
+    Command { name: "inspect", aliases: &[], summary: "Return low-level information on Docker objects", section: Section::Other, serve: Serve::Native(inspect::run) },
     missing("kill", Section::Other, "Kill one or more running containers"),
     missing("load", Section::Other, "Load an image from a tar archive or STDIN"),
     missing("logs", Section::Other, "Fetch the logs of a container"),
@@ -665,7 +686,13 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(value) => {
             let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat") })
+            let index = value.get("auths").and_then(|a| a.get("https://index.docker.io/v1/"));
+            let field = |key: &str| index.and_then(|i| i.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+            let index_username = match field("auth") {
+                Some(auth) => base64_decode(auth).and_then(|bytes| String::from_utf8(bytes).ok()).map(|text| text.split(':').next().unwrap_or("").to_owned()),
+                None => field("username").map(str::to_owned),
+            };
+            Ok(ConfigFile { ps_format: text("psFormat"), images_format: text("imagesFormat"), index_username: index_username.filter(|u| !u.is_empty()) })
         }
         Err(e) => {
             let text = format!("WARNING: Error parsing config file ({}): {e}\n", path.display());
@@ -673,6 +700,31 @@ fn load_config(cli: &mut Cli) -> Result<ConfigFile, Failure> {
             Ok(ConfigFile::default())
         }
     }
+}
+
+/// Standard base64, as `config.json` stores `auth`.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for c in text.bytes().filter(|c| *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// An OS error as Go prints it: the lowercase `strerror` text, without

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""A fake Docker Engine on a Unix socket: fake_engine.py SOCKET.
+
+Answers from fixtures/routes.txt (see its header) with API version 1.47 and
+logs each request line to SOCKET.log. capture.sh runs the pinned Docker CLI
+against it to record the expected output that crates/ctrs/tests/
+client_offline.rs checks `ctrs client` against, with the same fixtures.
+"""
+
+import json
+import os
+import re
+import socket
+import sys
+import threading
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent / "fixtures"
+
+
+def routes() -> list[tuple[str, str, int, str]]:
+    out = []
+    for line in (HERE / "routes.txt").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        method, path, status, rest = line.split(" ", 3)
+        out.append((method, path, int(status), rest))
+    return out
+
+
+def answer(method: str, target: str) -> bytes:
+    head = "Api-Version: 1.47\r\nOstype: linux\r\nServer: Docker/29.5.2 (linux)\r\n"
+    path = re.sub(r"^/v[0-9.]+", "", target.split("?", 1)[0])
+    if path == "/_ping":
+        body = b"" if method == "HEAD" else b"OK"
+        return f"HTTP/1.1 200 OK\r\n{head}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n".encode() + body
+    for m, p, status, rest in routes():
+        if m == method and p == path:
+            if status == 200:
+                body = (HERE / rest).read_bytes()
+                return f"HTTP/1.1 200 OK\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+            body = json.dumps({"message": rest}).encode() + b"\n"
+            return f"HTTP/1.1 {status} Not Found\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    body = json.dumps({"message": "page not found"}).encode() + b"\n"
+    return f"HTTP/1.1 404 Not Found\r\n{head}Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+def serve(conn: socket.socket, log) -> None:
+    buf = b""
+    with conn:
+        while True:
+            while b"\r\n\r\n" not in buf:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                buf += data
+            head, buf = buf.split(b"\r\n\r\n", 1)
+            method, target, _ = head.split(b"\r\n", 1)[0].decode().split(" ", 2)
+            if not target.endswith("/_ping"):
+                log.write(f"{method} {target}\n")
+                log.flush()
+            conn.sendall(answer(method, target))
+
+
+def main() -> None:
+    sock = sys.argv[1]
+    try:
+        os.unlink(sock)
+    except FileNotFoundError:
+        pass
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(sock)
+    listener.listen(16)
+    log = open(sock + ".log", "a")
+    while True:
+        conn, _ = listener.accept()
+        threading.Thread(target=serve, args=(conn, log), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

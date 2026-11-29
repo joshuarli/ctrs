@@ -1,0 +1,4 @@
+IMAGE                  ID             DISK USAGE   CONTENT SIZE   EXTRA
+localhost:5000/pg:16   9c7a54a9a43c        438MB             0B        
+nginx:1.27             5ef79149e0ec        195MB           68MB   U    
+nginx:latest           5ef79149e0ec        195MB           68MB   U    

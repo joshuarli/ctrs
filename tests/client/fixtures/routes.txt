@@ -1,0 +1,16 @@
+# METHOD PATH STATUS FIXTURE-OR-MESSAGE. The path is matched without its
+# /vX.Y prefix and query; the first match wins. A 404 line answers with
+# {"message": ...} as the reference engine words it.
+GET /containers/json 200 containers.json
+GET /images/json 200 images.json
+GET /info 200 info.json
+GET /version 200 version.json
+GET /containers/web/json 200 container-web.json
+GET /images/web/json 404 No such image: web
+GET /images/nginx:1.27/json 200 image-nginx.json
+GET /containers/nginx:1.27/json 404 No such container: nginx:1.27
+GET /containers/missing/json 404 No such container: missing
+GET /images/missing/json 404 No such image: missing:latest
+GET /networks/missing 404 network missing not found
+GET /volumes/missing 404 get missing: no such volume
+GET /plugins/missing/json 404 Error response from daemon: plugin missing found

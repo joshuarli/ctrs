@@ -37,7 +37,6 @@ pub struct Ping {
 
 /// An API call that failed. The message is Docker's text.
 #[derive(Debug)]
-#[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
 pub enum ApiError {
     /// The engine could not be reached.
     Connect(String),
@@ -55,7 +54,6 @@ impl ApiError {
         }
     }
 
-    #[expect(dead_code, reason = "interface for the commands and plugin host that follow")]
     pub fn is_not_found(&self) -> bool {
         matches!(self, ApiError::Status { status: 404, .. })
     }
@@ -82,7 +80,6 @@ impl Query {
         Query(Vec::new())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "interface for the commands and plugin host that follow"))]
     pub fn push(&mut self, key: &str, value: impl Into<String>) {
         self.0.push((key.to_owned(), value.into()));
     }

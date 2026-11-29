@@ -1,0 +1,3 @@
+GET /v1.47/containers/web/json
+GET /v1.47/containers/nginx:1.27/json
+GET /v1.47/images/nginx:1.27/json
