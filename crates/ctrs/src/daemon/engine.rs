@@ -2443,7 +2443,6 @@ impl Engine {
             let prior = BeforeStart { started: c.started, finished: c.finished };
             c.status = Status::Running;
             c.started = Some(SystemTime::now());
-            c.finished = None;
             c.exit_code = 0;
             c.error.clear();
             c.oom_killed = false;
@@ -2674,7 +2673,7 @@ impl Engine {
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
-        match vm.run(&id, &layers, &argv, &spec.env, &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
+        match vm.run(&id, &layers, &argv, &daemon_environment(&spec.env, &hostname, spec.tty), &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
                 if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
                     c.pid = pid;
@@ -3821,12 +3820,7 @@ impl Engine {
                 opts.push(super::hostopts::console_line(size));
             }
             exec_security = (security, caps, opts);
-            let mut env = st.containers.get(&container_id).map(|c| c.spec.env.clone()).unwrap_or_default();
-            for e in &config.env {
-                let key = e.split('=').next().unwrap_or_default();
-                env.retain(|x| x.split('=').next() != Some(key));
-                env.push(e.clone());
-            }
+            let env = st.containers.get(&container_id).map(|c| replace_or_append(daemon_environment(&c.spec.env, &configured_hostname(&st, c), config.tty), &config.env)).unwrap_or_default();
             (container_id, config, env)
         };
         // Paused by the idle watch since the exec was made: started frozen, it
@@ -4054,6 +4048,41 @@ fn start_exit_code(err: &str) -> i32 {
 /// Docker's exit code for a start whose error it does not recognize; any
 /// other is the request's fault, which Docker answers with 400.
 const START_FAILED_UNKNOWN: i32 = 128;
+
+const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn daemon_environment(config_env: &[String], hostname: &str, tty: bool) -> Vec<String> {
+    let mut defaults = vec![DEFAULT_PATH.to_owned(), format!("HOSTNAME={hostname}")];
+    if tty {
+        defaults.push("TERM=xterm".to_owned());
+    }
+    replace_or_append(defaults, config_env)
+}
+
+fn replace_or_append(mut defaults: Vec<String>, overrides: &[String]) -> Vec<String> {
+    let at: HashMap<String, usize> = defaults.iter().enumerate().map(|(i, e)| (e.split('=').next().unwrap_or_default().to_owned(), i)).collect();
+    for value in overrides {
+        match value.split_once('=') {
+            None => {
+                if let Some(&i) = at.get(value.as_str()) {
+                    defaults[i].clear();
+                }
+            }
+            Some((key, _)) => match at.get(key) {
+                Some(&i) => defaults[i].clone_from(value),
+                None => defaults.push(value.clone()),
+            },
+        }
+    }
+    defaults.retain(|e| !e.is_empty());
+    defaults
+}
+
+fn configured_hostname(st: &State, c: &Container) -> String {
+    let joined = c.spec.network_mode.strip_prefix("container:").and_then(|t| resolve(st, t).ok()).and_then(|t| st.containers.get(&t));
+    let c = joined.unwrap_or(c);
+    if c.spec.hostname.is_empty() { c.short_id().to_owned() } else { c.spec.hostname.clone() }
+}
 
 const RUNC_CREATE_FAILED: &str = "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: ";
 
@@ -4539,6 +4568,15 @@ mod net_opts_tests {
         assert_eq!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "1"})), None, ""), ["hostloopback=init"]);
         assert!(super::net_opts(&spec(serde_json::json!({"dev.ctrs.builder": "0"})), None, "").is_empty());
         assert!(super::net_opts(&spec(serde_json::json!({})), None, "").is_empty());
+    }
+
+    #[test]
+    fn a_process_environment_is_built_as_mobys_create_daemon_environment() {
+        let config: Vec<String> = ["B=2", "A=1", "PATH=/bin", "TERM", "A=3"].map(String::from).into();
+        assert_eq!(super::daemon_environment(&config, "h", true), ["PATH=/bin", "HOSTNAME=h", "B=2", "A=1", "A=3"]);
+        assert_eq!(super::daemon_environment(&config[..2], "h", false), ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=h", "B=2", "A=1"]);
+        let exec: Vec<String> = ["C=3", "B", "HOSTNAME=x", "NOPE"].map(String::from).into();
+        assert_eq!(super::replace_or_append(super::daemon_environment(&config[..2], "h", false), &exec), ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=x", "A=1", "C=3"]);
     }
 
     #[test]

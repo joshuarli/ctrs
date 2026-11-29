@@ -1480,6 +1480,18 @@ fn resolve_server(host: &str) -> Option<String> {
     addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).map(|a| a.ip().to_string())
 }
 
+fn merged_env(given: Vec<String>, proxy: Vec<String>, image: &[String]) -> Vec<String> {
+    let key = |e: &str| e.split('=').next().unwrap_or_default().to_owned();
+    let proxy = proxy.into_iter().filter(|p| !image.iter().any(|i| key(i) == key(p)));
+    let mut env = given;
+    for e in proxy.chain(image.iter().cloned()) {
+        if !env.iter().any(|x| key(x) == key(&e)) {
+            env.push(e);
+        }
+    }
+    env
+}
+
 /// Bind propagation modes, as `-v` and `--mount` name them.
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
 
@@ -2322,20 +2334,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
     }
     let (entrypoint, cmd) = merge_entry_cmd(strings(&body["Entrypoint"]), strings(&body["Cmd"]), &image.config.entrypoint, &image.config.cmd);
-    let mut env = image.config.env.clone();
-    // Settings → Network → "Pass to containers": the proxy, unless set here.
-    let given = strings(&body["Env"]).unwrap_or_default();
-    for p in super::proxy::container_env() {
-        let key = p.split('=').next().unwrap_or_default();
-        if !given.iter().chain(&env).any(|e| e.split('=').next() == Some(key)) {
-            env.push(p);
-        }
-    }
-    for e in given {
-        let key = e.split('=').next().unwrap_or_default().to_owned();
-        env.retain(|x| x.split('=').next() != Some(key.as_str()));
-        env.push(e);
-    }
+    let env = merged_env(strings(&body["Env"]).unwrap_or_default(), super::proxy::container_env(), &image.config.env);
     let pick = |field: &str, fallback: &str| match body[field].as_str() {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => fallback.to_owned(),
@@ -3754,6 +3753,15 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn env_is_the_containers_own_then_the_images_it_does_not_set() {
+        let given = vec!["B=2".to_owned(), "PATH=/x".into(), "B=3".into()];
+        let proxy = vec!["HTTP_PROXY=http://p".to_owned(), "LANG=proxy".into(), "B=proxy".into()];
+        let image = ["PATH=/img".to_owned(), "LANG=C.UTF-8".into(), "TZ=UTC".into()];
+        assert_eq!(merged_env(given, proxy, &image), ["B=2", "PATH=/x", "B=3", "HTTP_PROXY=http://p", "LANG=C.UTF-8", "TZ=UTC"]);
+        assert_eq!(merged_env(Vec::new(), Vec::new(), &image), image);
+    }
 
     #[test]
     fn early_build_error_survives_an_unfinished_upload() {

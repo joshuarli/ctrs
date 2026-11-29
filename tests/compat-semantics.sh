@@ -698,6 +698,19 @@ if want fields; then
   named cs-decl-merged
   $D create --name cs-decl-merged -P --stop-signal USR1 -v /extra -p 9000 -p 9001:9001/udp --tmpfs /t compat-declared:1 true >/dev/null
   eq inspect-declared-merged '{"9000/tcp":[{"HostIp":"","HostPort":""}],"9001/udp":[{"HostIp":"","HostPort":"9001"}]} {"53/udp":{},"8080/tcp":{},"9000/tcp":{},"9001/udp":{}} {"/extra":{},"/imgvol":{}} {"/t":""} "USR1" true' $D inspect -f "$declared" cs-decl-merged
+  # Config.Env is moby's merge: the container's own variables, then the
+  # image's it does not set. A process gets PATH and HOSTNAME first, each
+  # taking the container's value, then the rest in that order, and an
+  # exec's own after those; runc adds HOME last. The API is used so the
+  # client's order of -e does not matter.
+  named cs-env-order
+  api POST "/containers/create?name=cs-env-order" "{\"Image\":\"$I\",\"Env\":[\"B=2\",\"A=1\",\"PATH=/bin:/usr/bin\"],\"Cmd\":[\"sleep\",\"300\"]}" >/dev/null
+  named cs-env-image
+  api POST "/containers/create?name=cs-env-image" "{\"Image\":\"$I\",\"Env\":[\"B=2\",\"A=1\"]}" >/dev/null
+  eq env-container-first '["B=2","A=1","PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]' $D inspect -f '{{json .Config.Env}}' cs-env-image
+  $D start cs-env-order >/dev/null
+  eq env-process-order "PATH HOSTNAME B A HOME " $D exec cs-env-order sh -c 'tr "\0" "\n" </proc/1/environ | cut -d= -f1 | tr "\n" " "'
+  eq env-exec-order "PATH HOSTNAME B A C HOME " $D exec -e C=3 cs-env-order sh -c 'tr "\0" "\n" </proc/$$/environ | cut -d= -f1 | tr "\n" " "'
   cleanup
   $D rmi compat-declared:1 >/dev/null 2>&1
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1
@@ -740,8 +753,19 @@ if want commit; then
   eq commit-merges-image-config '{"53/udp":{},"7000/tcp":{}} {"/imgvol":{},"/own":{}} "SIGQUIT" {"both":"container","from.image":"1"}' $D image inspect -f "$committed" compat-commit:merged
   $D commit --change 'STOPSIGNAL SIGINT' --change 'LABEL own=2' cs-commit-own compat-commit:change >/dev/null
   eq commit-change-over-container-config '{"7000/tcp":{},"8080/tcp":{}} {"/own":{}} "SIGINT" {"own":"2"}' $D image inspect -f "$committed" compat-commit:change
+  # Docker's containerd store records the container's Cmd, joined by
+  # spaces, as the commit's history entry; the entrypoint is left out.
+  newest_history() { $D history --no-trunc --format '{{.CreatedBy}}|{{.Comment}}' "$1" | head -n 1; }
+  named cs-commit-hist
+  $D run --name cs-commit-hist "$I" sh -c 'echo x > /f' >/dev/null
+  $D commit -m kept cs-commit-hist compat-commit:hist >/dev/null
+  eq commit-history-is-the-command "sh -c echo x > /f|kept" newest_history compat-commit:hist
+  named cs-commit-entry
+  $D create --name cs-commit-entry --entrypoint /bin/echo "$I" hi there >/dev/null
+  $D commit cs-commit-entry compat-commit:entry >/dev/null
+  eq commit-history-leaves-out-the-entrypoint "hi there|" newest_history compat-commit:entry
   cleanup
-  for t in new cp base own merged change; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
+  for t in new cp base own merged change hist entry; do $D rmi -f "compat-commit:$t" >/dev/null 2>&1; done
 fi
 
 if want images; then
@@ -1028,6 +1052,15 @@ if want state; then
   gone="${init_failed}exec: \"sh\": executable file not found in \$PATH"
   fails start-failure-after-run-says-why "Error response from daemon: $gone" $D start cs-state-gone
   eq start-failure-after-run-keeps-times "exited 127 $ran $gone" $D inspect -f "$failed_state" cs-state-gone
+  # A start keeps the last run's FinishedAt until the container stops again.
+  named cs-state-again
+  $D run -d --name cs-state-again "$I" sleep 300 >/dev/null
+  $D stop -t 0 cs-state-again >/dev/null
+  stopped_at=$($D inspect -f '{{.State.FinishedAt}}' cs-state-again)
+  $D start cs-state-again >/dev/null
+  eq start-keeps-finished-at "running $stopped_at" $D inspect -f '{{.State.Status}} {{.State.FinishedAt}}' cs-state-again
+  $D restart -t 0 cs-state-again >/dev/null
+  matches restart-finished-at-is-the-stop '^running 2[0-9]{3}-' $D inspect -f '{{.State.Status}} {{.State.FinishedAt}}' cs-state-again
   cleanup
 fi
 

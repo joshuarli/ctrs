@@ -282,7 +282,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let now = time::rfc3339(std::time::SystemTime::now());
     let comment = req.query("comment").unwrap_or_default();
     let mut hist = cfg["history"].as_array().cloned().unwrap_or_default();
-    let mut step = json!({"created": now, "created_by": format!("docker commit {}", &id[..12]), "comment": comment});
+    let mut step = json!({"created": now, "created_by": spec.cmd.join(" "), "comment": comment});
     if unchanged {
         step["empty_layer"] = true.into();
     }
