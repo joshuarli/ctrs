@@ -1102,7 +1102,7 @@ t commit-runs "hi" $D run --rm ctrs-test/committed:1
 t commit-env "CTRS=1" $D run --rm ctrs-test/committed:1 env
 t commit-whiteout "gone" bash -c "$D run --rm ctrs-test/committed:1 sh -c 'test -e /etc/motd || echo gone'"
 if $CTRS_ENGINE; then
-  t history "docker commit" $D history ctrs-test/committed:1
+  t history "sleep 120" $D history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1
 else
   code history 0 bash -c "id=\$($D image inspect -f '{{.Id}}' ctrs-test/committed:1) && top=\$($D history -q --no-trunc ctrs-test/committed:1 | head -1) && [[ -n \$id && \$top == \$id ]]"
 fi
