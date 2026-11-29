@@ -30,6 +30,8 @@ mod service;
 #[cfg(unix)]
 mod docker;
 #[cfg(unix)]
+mod docker_client;
+#[cfg(unix)]
 mod help;
 
 const USAGE: &str = "\
@@ -40,6 +42,7 @@ usage: ctrs COMMAND          docker's commands, on ctrs: ctrs run, ps, exec,
        ctrs start | stop | restart CONTAINER                  as docker does
        ctrs status                                          engine status
        ctrs build-with [docker|ctrs]   which builder docker build uses
+       ctrs client COMMAND               the native Docker-compatible client
        ctrs diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]
        ctrs diag report [--out PATH]     a support file: logs and crashes, tokens taken out";
 
@@ -53,6 +56,10 @@ Procedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/inst
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some(cli_client!()) {
+        return docker_client::main(&args[1..]);
+    }
     #[cfg(unix)]
     if let Some(text) = help::requested(&args) {
         print!("{text}");

@@ -1,0 +1,352 @@
+//! `ctrs client` against a fake engine on a Unix socket: no engine, no
+//! network and no Docker CLI. Expected text is Docker CLI 29.10.0's for the
+//! same responses (captured with the pinned CLI against the same fake
+//! answers), with `docker` read as `ctrs client`.
+
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// One request as the fake engine saw it.
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+/// An answer: raw bytes written in pieces, with a pause between pieces so
+/// the client sees fragmented reads.
+struct Answer {
+    pieces: Vec<Vec<u8>>,
+}
+
+impl Answer {
+    fn raw(bytes: &[u8]) -> Self {
+        Answer { pieces: vec![bytes.to_vec()] }
+    }
+
+    fn json(status: &str, body: &str) -> Self {
+        Answer::raw(format!("HTTP/1.1 {status}\r\nApi-Version: 1.47\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    }
+
+    /// A chunked body, cut into pieces at awkward places.
+    fn chunked(body: &str) -> Self {
+        let mut wire = b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in body.as_bytes().chunks(7) {
+            wire.extend_from_slice(format!("{:x};ext=1\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nTrailer: x\r\n\r\n");
+        Answer { pieces: wire.chunks(5).map(<[u8]>::to_vec).collect() }
+    }
+}
+
+type Respond = dyn Fn(&Seen) -> Answer + Send + Sync;
+
+struct FakeEngine {
+    socket: PathBuf,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ctrs-co-{}-{}-{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A socket path short enough for `sun_path` on macOS (104 bytes).
+fn socket_path(tag: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/ctrs-co-{}-{}-{tag}.sock", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+impl FakeEngine {
+    fn start(respond: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Self {
+        let socket = socket_path("engine");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let respond: Arc<Respond> = Arc::new(respond);
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (log, respond) = (Arc::clone(&log), Arc::clone(&respond));
+                std::thread::spawn(move || serve(stream, &log, &*respond));
+            }
+        });
+        FakeEngine { socket, seen }
+    }
+
+    fn host(&self) -> String {
+        format!("unix://{}", self.socket.display())
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn targets(&self) -> Vec<String> {
+        self.seen().into_iter().map(|s| format!("{} {}", s.method, s.target)).collect()
+    }
+}
+
+impl Drop for FakeEngine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn serve(stream: UnixStream, log: &Mutex<Vec<Seen>>, respond: &Respond) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
+        let mut headers = Vec::new();
+        let mut length = 0;
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                return;
+            }
+            let h = h.trim_end();
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                headers.push((k.to_owned(), v.trim().to_owned()));
+            }
+        }
+        let mut body = vec![0; length];
+        let _ = reader.read_exact(&mut body);
+        let seen = Seen { method, target, headers };
+        log.lock().unwrap().push(seen.clone());
+        let answer = respond(&seen);
+        for piece in answer.pieces {
+            if writer.write_all(&piece).is_err() {
+                return;
+            }
+            let _ = writer.flush();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if seen.target.ends_with("/_ping") {
+            continue;
+        }
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+}
+
+/// The ping every client sends first: HEAD with no body.
+fn ping(api: &str) -> Answer {
+    Answer::raw(format!("HTTP/1.1 200 OK\r\nApi-Version: {api}\r\nOstype: linux\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n").as_bytes())
+}
+
+/// Runs `ctrs client ARGS` with an empty environment plus `env`.
+fn client(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let home = scratch("home");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctrs"));
+    cmd.arg("client").args(args).env_clear().env("HOME", &home).env("CTRS_SOCKET", "/nonexistent/ctrs-default.sock").env("DOCKER_CONFIG", home.join("docker-config"));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    out
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn assert_exit(out: &Output, code: i32) {
+    assert_eq!(out.status.code(), Some(code), "stdout: {}\nstderr: {}", text(&out.stdout), text(&out.stderr));
+}
+
+const VERSION_BODY: &str = r#"{"Platform":{"Name":"Docker Engine - Community"},"Components":[{"Name":"Engine","Version":"29.5.2","Details":{"ApiVersion":"1.54","Arch":"arm64","BuildTime":"2026-10-01T10:20:30.000000000+00:00","Experimental":"false","GitCommit":"abc1234","GoVersion":"go1.25.4","KernelVersion":"6.12.0","MinAPIVersion":"1.40","Os":"linux"}},{"Name":"containerd","Version":"v2.2.0","Details":{"GitCommit":"1234567"}}],"Version":"29.5.2","ApiVersion":"1.54","MinAPIVersion":"1.40","GitCommit":"abc1234","GoVersion":"go1.25.4","Os":"linux","Arch":"arm64","KernelVersion":"6.12.0","BuildTime":"2026-10-01T10:20:30.000000000+00:00"}"#;
+
+fn version_engine(api: &'static str, answer: fn() -> Answer) -> FakeEngine {
+    FakeEngine::start(move |seen| if seen.target == "/_ping" { ping(api) } else { answer() })
+}
+
+#[test]
+fn help_is_offline_and_reaches_the_right_stream() {
+    let out = client(&["--help"], &[]);
+    assert_exit(&out, 0);
+    assert!(out.stderr.is_empty());
+    let help = text(&out.stdout);
+    assert!(help.starts_with("Usage:  ctrs client [OPTIONS] COMMAND\n"), "{help}");
+    assert!(help.contains("\n  version     Show the Docker version information\n"));
+    assert!(help.contains("Not implemented yet"));
+    let bare = client(&[], &[]);
+    assert_exit(&bare, 0);
+    assert!(bare.stdout.is_empty());
+    assert_eq!(text(&bare.stderr), help);
+    let out = client(&["help", "version"], &[]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).starts_with("Usage:  ctrs client version [OPTIONS]\n\nShow the Docker version information\n\nOptions:\n  -f, --format string"));
+    let out = client(&["version", "-h"], &[]);
+    assert!(text(&out.stdout).starts_with("Flag shorthand -h has been deprecated, use --help\nUsage:  ctrs client version [OPTIONS]\n"));
+    let out = client(&["help", "bogus"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "unknown help topic: bogus\n");
+}
+
+#[test]
+fn flag_boundaries_keep_command_arguments() {
+    let out = client(&["run", "alpine", "--help"], &[]);
+    assert_exit(&out, 1);
+    assert!(out.stdout.is_empty(), "run IMAGE --help must not print help");
+    assert_eq!(text(&out.stderr), "ctrs client: ctrs client run is not implemented yet; it does not fall back to Docker\n");
+    let out = client(&["--", "version", "--help"], &[]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).starts_with("Usage:  ctrs client version [OPTIONS]"));
+    let out = client(&["version", "--", "--help"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "ctrs client: 'ctrs client version' accepts no arguments\n\nUsage:  ctrs client version [OPTIONS]\n\nRun 'ctrs client version --help' for more information\n");
+    let out = client(&["--bogus", "version"], &[]);
+    assert_exit(&out, 125);
+    assert_eq!(text(&out.stderr), "unknown flag: --bogus\n\nUsage:  ctrs client [OPTIONS] COMMAND [ARG...]\n\nRun 'ctrs client --help' for more information\n");
+    let out = client(&["version", "--bogus"], &[]);
+    assert_exit(&out, 125);
+    assert_eq!(text(&out.stderr), "unknown flag: --bogus\n\nUsage:  ctrs client version [OPTIONS]\n\nRun 'ctrs client version --help' for more information\n");
+    let out = client(&["bogus"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "ctrs client: unknown command: ctrs client bogus\n\nRun 'ctrs client --help' for more information\n");
+    let out = client(&["container", "bogus"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "ctrs client: unknown command: ctrs client container bogus\n\nUsage:  ctrs client container\n\nRun 'ctrs client container --help' for more information\n");
+}
+
+#[test]
+fn missing_and_refused_sockets_fail_with_dockers_words() {
+    let out = client(&["-H", "unix:///nonexistent/x.sock", "version"], &[]);
+    assert_exit(&out, 1);
+    assert!(text(&out.stdout).starts_with("Client: ctrs\n Version:           "));
+    assert_eq!(text(&out.stderr), "failed to connect to the docker API at unix:///nonexistent/x.sock; check if the path is correct and if the daemon is running: dial unix /nonexistent/x.sock: connect: no such file or directory\n");
+    let out = client(&["version"], &[]);
+    assert_exit(&out, 1);
+    assert!(text(&out.stderr).starts_with("failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock;"), "the ctrs socket is the default: {}", text(&out.stderr));
+    let refused = socket_path("refused");
+    drop(UnixListener::bind(&refused).unwrap());
+    let host = format!("unix://{}", refused.display());
+    let out = client(&["version"], &[("DOCKER_HOST", &host)]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), format!("Cannot connect to the Docker daemon at {host}. Is the docker daemon running?\n"));
+    let _ = std::fs::remove_file(&refused);
+    let out = client(&["-H", "tcp://127.0.0.1:2375", "version"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "ctrs client: tcp:// endpoints are not supported, only unix:// sockets (tcp://127.0.0.1:2375)\n");
+    let out = client(&["-H", "unix:///a.sock", "--context", "x", "version"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "conflicting options: cannot specify both --host and --context\n");
+}
+
+#[test]
+fn api_version_negotiates_down_and_honors_the_override() {
+    let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));
+    let out = client(&["-H", &engine.host(), "version"], &[]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).contains("\n API version:       1.47 (downgraded from 1.57)\n"), "{}", text(&out.stdout));
+    let out = client(&["-H", &engine.host(), "version"], &[("DOCKER_API_VERSION", "1.99")]);
+    assert_exit(&out, 0);
+    let out = client(&["-H", &engine.host(), "version"], &[("DOCKER_API_VERSION", "v1.45")]);
+    assert_exit(&out, 0);
+    assert_eq!(engine.targets(), ["HEAD /_ping", "GET /v1.47/version", "HEAD /_ping", "GET /v1.47/version", "HEAD /_ping", "GET /v1.45/version"]);
+    let seen = engine.seen();
+    let host_header = seen[1].headers.iter().find(|(k, _)| k == "Host").map(|(_, v)| v.as_str());
+    assert_eq!(host_header, Some("api.moby.localhost"));
+    let out = client(&["-H", &engine.host(), "version"], &[("DOCKER_API_VERSION", "abc")]);
+    assert_exit(&out, 1);
+    assert!(out.stdout.is_empty());
+    assert_eq!(text(&out.stderr), "Failed to initialize: invalid API version (abc): must be formatted <major>.<minor>\n");
+    let old = version_engine("1.24", || Answer::json("200 OK", VERSION_BODY));
+    let out = client(&["-H", &old.host(), "version"], &[]);
+    assert_exit(&out, 0);
+    assert_eq!(old.targets(), ["HEAD /_ping", "HEAD /_ping", "GET /v1.57/version"], "a server below 1.40 is not negotiated with");
+}
+
+#[test]
+fn version_renders_fragmented_chunked_answers() {
+    let engine = version_engine("1.54", || Answer::chunked(VERSION_BODY));
+    let out = client(&["-H", &engine.host(), "version"], &[]);
+    assert_exit(&out, 0);
+    let stdout = text(&out.stdout);
+    let server = stdout.split_once("\n\n").map(|(_, s)| s).unwrap();
+    assert_eq!(server, "Server: Docker Engine - Community\n Engine:\n  Version:          29.5.2\n  API version:      1.54 (minimum version 1.40)\n  Go version:       go1.25.4\n  Git commit:       abc1234\n  Built:            Thu Oct  1 10:20:30 2026\n  OS/Arch:          linux/arm64\n  Experimental:     false\n containerd:\n  Version:          v2.2.0\n  GitCommit:        1234567\n");
+    assert!(stdout.contains("\n API version:       1.54 (downgraded from 1.57)\n"));
+}
+
+#[test]
+fn malformed_truncated_and_error_answers_fail_like_docker() {
+    let garbage = version_engine("1.47", || Answer::raw(b"garbage\r\n\r\n"));
+    let out = client(&["-H", &garbage.host(), "version"], &[]);
+    assert_exit(&out, 1);
+    let url = format!("http://{}/v1.47/version", garbage.socket.display().to_string().replace('/', "%2F"));
+    assert_eq!(text(&out.stderr), format!("Get \"{url}\": net/http: HTTP/1.x transport connection broken: malformed HTTP response \"garbage\".\n* Are you trying to connect to a TLS-enabled daemon without TLS?\n"));
+    let truncated = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"Version\":"));
+    let out = client(&["-H", &truncated.host(), "version"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "unexpected EOF\n");
+    let bad_chunk = version_engine("1.47", || Answer::raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"));
+    let out = client(&["-H", &bad_chunk.host(), "version"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "invalid byte in chunk length\n");
+    let not_found = version_engine("1.47", || Answer::json("404 Not Found", r#"{"message":"page not found"}"#));
+    let out = client(&["-H", &not_found.host(), "version"], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stderr), "Error response from daemon: page not found\n");
+    let text_error = version_engine("1.47", || Answer::raw(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nboom\n"));
+    let out = client(&["-H", &text_error.host(), "version"], &[]);
+    assert_eq!(text(&out.stderr), "Error response from daemon: boom\n");
+    let empty = version_engine("1.47", || Answer::raw(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"));
+    let out = client(&["-H", &empty.host(), "version"], &[]);
+    let url = format!("http://{}/v1.47/version", empty.socket.display().to_string().replace('/', "%2F"));
+    assert_eq!(text(&out.stderr), format!("request returned 500 Internal Server Error for API route and version {url}, check if the server supports the requested API version\n"));
+}
+
+#[test]
+fn contexts_resolve_from_the_selected_config_directory() {
+    let engine = version_engine("1.47", || Answer::json("200 OK", VERSION_BODY));
+    let config = scratch("contexts");
+    let id = "806fa28dc2ea0084c31fdd36efe5853804e8b573bae351792af8775cfd2af744";
+    let meta = config.join("contexts/meta").join(id);
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(meta.join("meta.json"), format!(r#"{{"Name":"nonexist","Metadata":{{}},"Endpoints":{{"docker":{{"Host":"{}","SkipTLSVerify":false}}}}}}"#, engine.host())).unwrap();
+    let config_arg = config.to_string_lossy().into_owned();
+    let out = client(&["--config", &config_arg, "--context", "nonexist", "version"], &[]);
+    assert_exit(&out, 0);
+    assert!(text(&out.stdout).contains("\n Context:           nonexist\n"), "{}", text(&out.stdout));
+    let out = client(&["version"], &[("DOCKER_CONFIG", &config_arg), ("DOCKER_CONTEXT", "nonexist")]);
+    assert_exit(&out, 0);
+    std::fs::write(config.join("config.json"), r#"{"currentContext":"nonexist"}"#).unwrap();
+    let out = client(&["version"], &[("DOCKER_CONFIG", &config_arg)]);
+    assert_exit(&out, 1);
+    assert!(text(&out.stderr).starts_with("failed to connect to the docker API at unix:///nonexistent/ctrs-default.sock;"), "currentContext must not select an engine: {}", text(&out.stderr));
+    assert_eq!(engine.targets().len(), 4);
+    let _ = std::fs::remove_dir_all(Path::new(&config));
+}
