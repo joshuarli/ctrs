@@ -220,11 +220,11 @@ fn prompt_for_credentials(cli: &mut Cli, user: &mut String, password: &mut Strin
         }
     }
     if password.trim().is_empty() {
+        let echo = EchoOff::new();
         if server_address == auth::INDEX_SERVER {
             cli.err(&opts::plain_note(opts::NOTE, "A Personal Access Token (PAT) can be used instead.\nTo create a PAT, visit https://app.docker.com/settings\n\n"))?;
         }
         cli.out("Password: ")?;
-        let echo = EchoOff::new();
         *password = read_line();
         drop(echo);
         cli.out("\n")?;

@@ -166,6 +166,9 @@ class Case:
     # (intentional): compare its output with that endpoint read as
     # Docker's, and column padding collapsed.
     default_endpoint: bool = False
+    # Run on a terminal: each (prompt, answer) types the answer once the
+    # prompt has appeared; stdout and stderr are the one transcript.
+    tty: list = field(default_factory=list)
 
 
 def cases() -> list[Case]:
@@ -191,6 +194,10 @@ def cases() -> list[Case]:
         Case("login DOCKER_AUTH_CONFIG", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={}, stdin="good\n", env={"DOCKER_AUTH_CONFIG": json.dumps({"auths": {REGISTRY: {"auth": good}}})}),
         Case("login password flag", ["login", REGISTRY, "-u", "c4user", "-p", "good"], config={}),
         Case("login no tty", ["login", REGISTRY], config={}),
+        Case("login prompts on a terminal", ["login", REGISTRY], config={}, tty=[("Username: ", "c4user"), ("Password: ", "good")]),
+        Case("login prompts with a default user", ["login", REGISTRY], config={"auths": {REGISTRY: {"auth": base64.b64encode(b"c4user:c4-wrong").decode()}}}, tty=[("Username (c4user): ", ""), ("Password: ", "good")]),
+        Case("login prompts for the password", ["login", REGISTRY, "-u", "c4user"], config={}, tty=[("Password: ", "token")]),
+        Case("login empty username on a terminal", ["login", REGISTRY], config={}, tty=[("Username: ", "")]),
         Case("login keeps known keys", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={"psFormat": "{{.ID}}", "auths": {"other.test": other}, "HttpHeaders": {"X-C4": "1"}, "currentContext": "default"}, stdin="good\n"),
         Case("login keeps unknown keys", ["login", REGISTRY, "-u", "c4user", "--password-stdin"], config={"x-c4-custom": {"b": [1, 2]}, "auths": {"other.test": dict(other, email="c4@example.com")}}, stdin="good\n",
              intentional="ctrs client keeps keys Docker does not know and every other entry as it was; Docker rewrites config.json from its Go type and drops them"),
@@ -285,7 +292,10 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
         full += ["-H", f"unix://{engine.path}"]
     full += case.args
     before = len(engine.seen)
-    p = subprocess.run(full, env=env, input=case.stdin.encode(), capture_output=True, timeout=60, check=False)
+    if case.tty:
+        p = on_terminal(full, env, case.tty)
+    else:
+        p = subprocess.run(full, env=env, input=case.stdin.encode(), capture_output=True, timeout=60, check=False)
     norm = lambda t: program_name(t.decode(errors="replace")).replace(str(cell), "{cell}")
     cfg = config / "config.json"
     stores = {f.name: json.loads(f.read_text()) for f in sorted(stubs.glob("store-*.json"))}
@@ -301,6 +311,38 @@ def run_cell(argv: list[str], case: Case, cell: Path, stubs: Path, engine: FakeE
     }
 
 
+def on_terminal(argv: list[str], env: dict, script: list) -> subprocess.CompletedProcess:
+    """Runs argv with a pseudo-terminal as stdin, stdout and stderr, and
+    answers each prompt once it has appeared."""
+    import pty
+    import select
+    import time
+
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    transcript = b""
+    pending = list(script)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.2)
+        if ready:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            transcript += data
+        if pending and pending[0][0].encode() in transcript.split(b"\n")[-1]:
+            os.write(master, pending.pop(0)[1].encode() + b"\r")
+        if proc.poll() is not None and not ready:
+            break
+    proc.wait(timeout=10)
+    os.close(master)
+    return subprocess.CompletedProcess(argv, proc.returncode, transcript.replace(b"\r\n", b"\n"), b"")
+
+
 def comparable(result: dict) -> dict:
     view = {k: v for k, v in result.items() if k != "config_text"}
     cfg = view["config"]
@@ -310,10 +352,10 @@ def comparable(result: dict) -> dict:
     return view
 
 
-def leaks(result: dict, stdin: str, args: list[str]) -> list[str]:
+def leaks(result: dict, stdin: str, args: list[str], typed: list) -> list[str]:
     found = []
     for secret in SECRETS:
-        if secret not in stdin and secret not in args and secret != "c4-identity-token":
+        if secret not in stdin and secret not in args and secret not in [answer for _, answer in typed] and secret != "c4-identity-token":
             continue
         for stream in ("stdout", "stderr"):
             if secret in result[stream]:
@@ -355,7 +397,7 @@ def main() -> int:
     for i, case in enumerate(c for c in cases() if re.search(args.case, c.name)):
         docker = run_cell([args.docker], case, work / f"{i}-docker", stubs, engine, base_env)
         ours = run_cell([client, "client"], case, work / f"{i}-client", stubs, engine, base_env)
-        problems = leaks(ours, case.stdin, case.args)
+        problems = leaks(ours, case.stdin, case.args, case.tty)
         if case.intentional:
             if case.name == "login keeps unknown keys":
                 kept = isinstance(ours["config"], dict) and ours["config"].get("x-c4-custom") == case.config["x-c4-custom"] and ours["config"]["auths"].get("other.test") == case.config["auths"]["other.test"]

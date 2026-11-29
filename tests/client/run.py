@@ -18,8 +18,9 @@ under test. Cells, as docs/roadmap.md defines them:
 Comparison is on exit status, stdout and stderr. Declared normalizations,
 and nothing else: the client's name in usage and help text (`docker` reads
 as `ctrs client`); relative times ("3 minutes ago", "Up 2 hours") and the
-column padding they change; across engines also object IDs and absolute
-timestamps. Per case, and declared in cases(): a client section that is the
+column padding they change; containerd's temporary mount names; across
+engines also object IDs and absolute timestamps (event `time` fields
+included). Per case, and declared in cases(): a client section that is the
 client's own identity is left out ("server" part); rows Docker orders by Go
 map iteration compare as a multiset; output that prints the engine's own
 identity (version, kernel, OS) is not compared across engines, so its
@@ -496,7 +497,7 @@ def c4_cases() -> list[Case]:
     add("buildx push DOCKER_AUTH_CONFIG", *build, config="{}", env={"DOCKER_AUTH_CONFIG": '{"auths": {"{registry}": {"auth": "{registry_auth}"}}}'}, **plug)
     add("buildx push no credentials", *build, config="{}", **plug)
     add("buildx push selected config", "--config", "{tmp}/selected", *build, config="{}",
-        setup=[["@sh", "mkdir -p {tmp}/selected/cli-plugins && cp {plugins}/docker-buildx {tmp}/selected/cli-plugins/ && printf '%s' '" + auths + "' > {tmp}/selected/config.json"]], **plug)
+        setup=[["@sh", "mkdir -p {tmp}/selected/cli-plugins && ln -s {plugins}/docker-buildx {tmp}/selected/cli-plugins/docker-buildx && printf '%s' '" + auths + "' > {tmp}/selected/config.json"]], **plug)
     return c
 
 
@@ -504,6 +505,7 @@ DURATION = re.compile(r"\b(\d+|About an?|Less than a) (second|seconds|minute|min
 PADDING = re.compile(r" {2,}")
 HEX_ID = re.compile(r"\b[0-9a-f]{64}\b|\b[0-9a-f]{12}\b")
 TEMP_MOUNT = re.compile(r"containerd-mount\d+")
+JSON_TIME = re.compile(r'"(time|timeNano)":\d+')
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?( [A-Z]{2,5})?")
 
 
@@ -521,6 +523,7 @@ def normalize(text: str, ids: bool, times: bool | None = None) -> str:
         text = HEX_ID.sub("<id>", text)
     if ids if times is None else times:
         text = TIMESTAMP.sub("<time>", text)
+        text = JSON_TIME.sub(r'"\1":<time>', text)
     return PADDING.sub("  ", text)
 
 
@@ -723,7 +726,7 @@ def main() -> int:
     stub_helpers(stubs)
     if args.plugins:
         (config_dir / "cli-plugins").mkdir()
-        shutil.copy2(Path(args.plugins) / "docker-buildx", config_dir / "cli-plugins" / "docker-buildx")
+        (config_dir / "cli-plugins" / "docker-buildx").symlink_to((Path(args.plugins) / "docker-buildx").resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "CTRS_SOCKET"))}
     env.update({"DOCKER_CONFIG": str(config_dir), "TZ": "UTC", "TMPDIR": str(work), "HOME": str(work), "PATH": os.pathsep.join([str(stubs), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])})
     refuse_real_helpers(env["PATH"], stubs)
@@ -786,7 +789,7 @@ def main() -> int:
                 cell.mkdir()
                 values["tmp"] = str(cell)
                 cell_config = cell / "config"
-                shutil.copytree(config_dir, cell_config)
+                shutil.copytree(config_dir, cell_config, symlinks=True)
                 if case.config is not None:
                     (cell_config / "config.json").write_text(expand([case.config], values)[0])
                 for f in stubs.glob("store-*.json"):
@@ -831,6 +834,8 @@ def main() -> int:
                 for stream, text in (("out", r.out if not case.stdout_tar else tar_listing(r.raw)), ("err", r.err), ("effects", r.extra)):
                     (out / f"{slug}.{who}-{label}.{stream}").write_text(text)
                 (out / f"{slug}.{who}-{label}.code").write_text(f"{r.code}\n")
+        for cell in work.glob("cell-*"):
+            shutil.rmtree(cell, ignore_errors=True)
         ref = results["docker-reference"]
         engine_ok = case.identity or compare(ref, results["docker-ctrs"], case, across_engines=True)
         client_ok = compare(ref, results["client-reference"], case, across_engines=False)
