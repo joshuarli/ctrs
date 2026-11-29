@@ -399,16 +399,6 @@ def profile(w: World) -> str:
 '''
 
 
-def docker_on_linux() -> list[str]:
-    """Every Docker program or socket on this host."""
-    found = []
-    for top in ('/bin', '/sbin', '/usr', '/opt', '/root', '/home', '/etc', '/var', '/lib', '/srv', '/mnt', '/tmp', '/run'):
-        for dirpath, _, files in os.walk(top):
-            found += [os.path.join(dirpath, f) for f in files if f in ('docker', 'dockerd', 'containerd', 'docker-init', 'docker-proxy')]
-    found += [p for p in ('/var/run/docker.sock', '/run/docker.sock') if os.path.lexists(p)]
-    return found
-
-
 # --- the candidate ---------------------------------------------------------------
 
 def env(w: World) -> dict[str, str]:
@@ -1164,7 +1154,7 @@ def main() -> int:
         if shutil.which('strace') is None:
             print('strace is needed to record the candidate\'s execs', file=sys.stderr)
             return 2
-        found = docker_on_linux()
+        found = plugins_build.docker_on_linux()
         if found:
             print(f'Docker is installed here, so this is no clean installation: {found}', file=sys.stderr)
             return 2

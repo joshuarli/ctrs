@@ -131,6 +131,16 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock = s
 
 
+def docker_on_linux() -> list[str]:
+    """Every Docker program or socket on this host."""
+    found = []
+    for top in ('/bin', '/sbin', '/usr', '/opt', '/root', '/home', '/etc', '/var', '/lib', '/srv', '/mnt', '/tmp', '/run'):
+        for dirpath, _, files in os.walk(top):
+            found += [os.path.join(dirpath, f) for f in files if f in ('docker', 'dockerd', 'containerd', 'docker-init', 'docker-proxy')]
+    found += [p for p in ('/var/run/docker.sock', '/run/docker.sock') if os.path.lexists(p)]
+    return found
+
+
 class Engine:
     """The harness's own Engine API client: it checks results; it is not a candidate."""
 

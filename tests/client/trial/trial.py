@@ -3,12 +3,13 @@
 
     tests/client/trial/trial.py --ctrs unix://CTRS_SOCKET --reference unix://REFERENCE_SOCKET \
         [--client target/release/ctrs] [--docker /opt/homebrew/bin/docker] \
-        [--work .work/trial] [--project NAME]... [--cell ctrs|reference]... [--rev NAME=REV]...
+        [--work .work/trial] [--sources ~/repos] [--project NAME]... \
+        [--cell ctrs|reference]... [--rev NAME=REV]...
 
-It runs on Apple silicon macOS. Each project in PROJECTS is cloned with
-`git clone --local` from ~/repos/NAME and checked out at its pinned
-revision (or --rev), once per cell, and its own Docker workflow runs in
-that clone. The cells:
+It runs on Apple silicon macOS and on arm64 Linux. Each project in
+PROJECTS is cloned with `git clone --local` from SOURCES/NAME (--sources,
+default ~/repos) and checked out at its pinned revision (or --rev), once
+per cell, and its own Docker workflow runs in that clone. The cells:
 
   ctrs       `ctrs client` (--client) against a private ctrs engine (--ctrs)
   reference  the Docker CLI 29.10.0 (--docker) against Docker Engine 29.5.2
@@ -19,12 +20,17 @@ PATH that execs `CLIENT client` or the Docker CLI, as an alias would. Each
 cell has its own HOME, a DOCKER_CONFIG holding an empty config.json and
 the pinned Compose v5.5.0 and buildx v0.39.0 (tests/client/plugins_build.py
 PINS, the same bytes in both cells), a short TMPDIR (tests/client/scratch.py),
-DOCKER_HOST naming its engine, and LANG=C; nothing else is inherited. Every
-step runs under a sandbox-exec profile that refuses any executable named
-docker but the cell's own, every docker-credential-* helper,
-/var/run/docker.sock and OrbStack's sockets, reads and writes of the user's
-~/.docker, ~/.orbstack and ~/.local/share/ctrs, and writes to the
-keychains. So the ctrs cell cannot run a Docker CLI or reach another engine.
+DOCKER_HOST naming its engine, and LANG=C; nothing else is inherited. On
+macOS every step runs under a sandbox-exec profile that refuses any
+executable named docker but the cell's own, every docker-credential-*
+helper, /var/run/docker.sock and OrbStack's sockets, reads and writes of
+the user's ~/.docker, ~/.orbstack and ~/.local/share/ctrs, and writes to
+the keychains. So the ctrs cell cannot run a Docker CLI or reach another
+engine. On Linux the steps run as they are, and the ctrs cell runs only
+on a host with no Docker program or socket (plugins_build.docker_on_linux,
+the cell's own shim aside), so the two cells run on two hosts, each with
+--cell and the endpoint of its own engine only, and the second run
+compares with the first's results copied into its WORK/results.
 
 The reference engine runs in a devbox on the ctrs engine (README.md); a bind
 mount's source must exist inside it at the same path, so the devbox mounts
@@ -33,10 +39,10 @@ mount's source must exist inside it at the same path, so the devbox mounts
 Compared, per step: the exit status and the facts the step names, read
 through the Engine API of the cell's engine (image config, tags, layer
 count), from files the step leaves (image archives, built binaries) and
-from its output, with the clone, the cell's home and sha256 digests
-normalized. Wall time is recorded, not compared. Raw outputs and facts go
-to WORK/results/PROJECT/STEP/CELL/, the comparison to WORK/results.json,
-and the table to stdout. A cell's facts from an earlier run are compared
+from its output, with the clone, the cell's home, its engine's socket and
+sha256 digests normalized. Wall time is recorded, not compared. Raw
+outputs and facts go to WORK/results/PROJECT/STEP/CELL/, the comparison
+to WORK/results.json, and the table to stdout. A cell's facts from an earlier run are compared
 when --cell runs only the other one. Exits 0 when every step's facts
 agree, 1 otherwise, 2 on usage errors.
 """
@@ -68,9 +74,10 @@ import scratch
 
 REPO = HERE.parents[2]
 REFERENCE_ENGINE = '29.5.2'
+PLATFORMS = (('Darwin', 'arm64'), ('Linux', 'aarch64'))
+MACOS = platform.system() == 'Darwin'
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-SOURCES = USER_HOME / 'repos'
 CELLS = ('ctrs', 'reference')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 CONFIG_FIELDS = ('Entrypoint', 'Cmd', 'Env', 'WorkingDir', 'User', 'StopSignal', 'ExposedPorts',
@@ -99,7 +106,7 @@ class Ctx:
     run: Run
 
     def normalized(self, text: str) -> str:
-        text = text.replace(str(self.clone), '<clone>').replace(str(self.cell.home), '<home>')
+        text = text.replace(str(self.clone), '<clone>').replace(str(self.cell.home), '<home>').replace(str(self.cell.endpoint), '<socket>')
         return four_cell.program_name(DIGEST.sub('sha256:<digest>', text))
 
 
@@ -312,8 +319,11 @@ class Cell:
         shim.write_text(f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n')
         shim.chmod(0o755)
         program = Path(argv[0])
-        self.profile = self.root / 'profile.sb'
-        self.profile.write_text(profile(sorted({shim.resolve(), program, program.resolve()})))
+        self.sandbox: list[str] = []
+        if MACOS:
+            sandbox = self.root / 'profile.sb'
+            sandbox.write_text(profile(sorted({shim.resolve(), program, program.resolve()})))
+            self.sandbox = ['/usr/bin/sandbox-exec', '-f', str(sandbox)]
         self.tmp = scratch.Short(f'c5b{name[:3]}')
 
     def env(self) -> dict[str, str]:
@@ -326,16 +336,16 @@ class Cell:
             'LANG': 'C',
         }
 
-    def clone(self, project: str, revision: str) -> Path:
+    def clone(self, sources: Path, project: str, revision: str) -> Path:
         dest = self.src / project
-        subprocess.run(['git', 'clone', '--quiet', '--local', '--no-checkout', str(SOURCES / project), str(dest)], check=True)
+        subprocess.run(['git', 'clone', '--quiet', '--local', '--no-checkout', str(sources / project), str(dest)], check=True)
         subprocess.run(['git', '-C', str(dest), '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', revision], check=True)
         return dest.resolve()
 
     def run(self, command: str, cwd: Path, art: Path, timeout: float) -> Run:
         start = time.monotonic()
         with (art / 'out').open('wb') as out, (art / 'err').open('wb') as err:
-            p = subprocess.Popen(['/usr/bin/sandbox-exec', '-f', str(self.profile), '/bin/sh', '-c', command],
+            p = subprocess.Popen([*self.sandbox, '/bin/sh', '-c', command],
                                  cwd=cwd, env=self.env(), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                  start_new_session=True)
             try:
@@ -361,8 +371,8 @@ def stop(p: subprocess.Popen) -> None:
             p.wait()
 
 
-def run_cell(cell: Cell, project: Project, revision: str, results: Path) -> None:
-    clone = cell.clone(project.name, revision)
+def run_cell(cell: Cell, sources: Path, project: Project, revision: str, results: Path) -> None:
+    clone = cell.clone(sources, project.name, revision)
     for step in project.steps:
         art = results / project.name / step.name / cell.name
         shutil.rmtree(art, ignore_errors=True)
@@ -433,60 +443,66 @@ def docker_version(docker: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Run the owner projects\' Docker workflows in the ctrs and reference cells.')
-    parser.add_argument('--ctrs', required=True, help='unix:// endpoint of the private ctrs engine')
-    parser.add_argument('--reference', required=True, help='unix:// endpoint of the reference Docker Engine')
+    parser.add_argument('--ctrs', help='unix:// endpoint of the private ctrs engine, for the ctrs cell')
+    parser.add_argument('--reference', help='unix:// endpoint of the reference Docker Engine, for the reference cell')
     parser.add_argument('--client', default=str(REPO / 'target/release/ctrs'), help='the ctrs binary, with its ctrs-client link beside it')
     parser.add_argument('--docker', default='/opt/homebrew/bin/docker', help=f'the Docker CLI {plugins_build.ORACLE_VERSION}')
     parser.add_argument('--work', default=str(REPO / '.work/trial'), help='clones, homes and results; the devbox mounts it at this path')
+    parser.add_argument('--sources', default=str(USER_HOME / 'repos'), help='the directory holding a checkout of each project, cloned with --local')
     parser.add_argument('--project', action='append', choices=[p.name for p in PROJECTS])
     parser.add_argument('--cell', action='append', choices=CELLS)
     parser.add_argument('--rev', action='append', default=[], metavar='NAME=REV')
     args = parser.parse_args()
+    selected = [c for c in CELLS if not args.cell or c in args.cell]
+    work = Path(args.work).resolve()
     try:
-        if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
-            raise Usage('the trial runs on Apple silicon macOS: its cells run under sandbox-exec with darwin-arm64 plugins')
-        ctrs, reference = unix(args.ctrs), unix(args.reference)
+        if (platform.system(), platform.machine()) not in PLATFORMS:
+            raise Usage('the trial runs on Apple silicon macOS and arm64 Linux, the platforms of the pinned plugins')
+        given = {'ctrs': args.ctrs, 'reference': args.reference}
+        if missing := [name for name in selected if not given[name]]:
+            raise Usage(f'the {" and ".join(missing)} cell needs --{" and --".join(missing)}')
+        endpoint = {name: unix(given[name]) for name in selected}
         revisions = dict(r.split('=', 1) for r in args.rev)
         if unknown := revisions.keys() - {p.name for p in PROJECTS}:
             raise Usage(f'--rev names no project: {", ".join(sorted(unknown))}')
         client, docker = Path(args.client).resolve(), Path(args.docker)
-        if (version := docker_version(docker)) != plugins_build.ORACLE_VERSION:
+        if 'reference' in selected and (version := docker_version(docker)) != plugins_build.ORACLE_VERSION:
             raise Usage(f'{docker} is Docker CLI {version}; the trial needs {plugins_build.ORACLE_VERSION}')
-        if not (client.parent / 'ctrs-client').exists():
+        if 'ctrs' in selected and not (client.parent / 'ctrs-client').exists():
             raise Usage(f'{client.parent / "ctrs-client"} is missing; `cargo xtask host` makes it')
+        if not MACOS and 'ctrs' in selected and (found := [f for f in plugins_build.docker_on_linux() if not Path(f).is_relative_to(work / 'ctrs')]):
+            raise Usage(f'Docker is on this host ({", ".join(found)}); on Linux the ctrs cell runs where it is not, and the reference cell on another host')
     except Usage as e:
         print(f'trial.py: {e}', file=sys.stderr)
         return 2
     engines = {}
-    for name, path in (('ctrs', ctrs), ('reference', reference)):
+    for name, path in endpoint.items():
         try:
             engines[name] = plugins_build.Engine(path).version()
         except OSError as e:
             print(f'trial.py: the {name} engine at unix://{path} does not answer: {e}', file=sys.stderr)
             return 1
-    if (engines['ctrs'].get('Platform') or {}).get('Name') != 'Ctrs':
+    if 'ctrs' in engines and (engines['ctrs'].get('Platform') or {}).get('Name') != 'Ctrs':
         raise SystemExit(f'{args.ctrs} is not a ctrs engine: {engines["ctrs"].get("Platform")}')
-    if engines['reference'].get('Version') != REFERENCE_ENGINE:
+    if 'reference' in engines and engines['reference'].get('Version') != REFERENCE_ENGINE:
         raise SystemExit(f'{args.reference} is Docker Engine {engines["reference"].get("Version")}; the trial needs {REFERENCE_ENGINE}')
-    work = Path(args.work).resolve()
     results = work / 'results'
     plugins = install_plugins(work / 'plugins')
     projects = [p for p in PROJECTS if not args.project or p.name in args.project]
     argv = {'ctrs': [str(client), 'client'], 'reference': [str(docker)]}
-    endpoint = {'ctrs': ctrs, 'reference': reference}
-    selected = [c for c in CELLS if not args.cell or c in args.cell]
     cells = [Cell(name, endpoint[name], argv[name], work, plugins) for name in selected]
     try:
         for project in projects:
             for cell in cells:
-                run_cell(cell, project, revisions.get(project.name, project.revision), results)
+                run_cell(cell, Path(args.sources), project, revisions.get(project.name, project.revision), results)
     finally:
         for cell in cells:
             cell.tmp.close()
     rows, agree = compare(projects, results)
     identity = {
-        'client': {'path': str(client), 'sha256': sha256(client)},
-        'docker': {'path': str(docker.resolve()), 'version': plugins_build.ORACLE_VERSION, 'sha256': sha256(docker.resolve())},
+        **({'client': {'path': str(client), 'sha256': sha256(client)}} if 'ctrs' in selected else {}),
+        **({'docker': {'path': str(docker.resolve()), 'version': plugins_build.ORACLE_VERSION, 'sha256': sha256(docker.resolve())}} if 'reference' in selected else {}),
+        'platform': f'{platform.system()} {platform.machine()} {platform.release()}',
         'plugins': {p.name: sha256(p) for p in sorted(plugins.iterdir())},
         'engines': {name: {k: v.get(k) for k in ('Version', 'ApiVersion', 'Os', 'Arch', 'KernelVersion')} for name, v in engines.items()},
         'projects': {p.name: revisions.get(p.name, p.revision) for p in projects},
