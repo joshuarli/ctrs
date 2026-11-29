@@ -2381,6 +2381,10 @@ for line in sys.stdin:
   eq pull-no-credentials-status 500 pull_status "" "" 1
   fails_as pull-wrong-credentials "Error response from daemon: unknown: failed to resolve reference \"$R/app:1\": unexpected status from HEAD request to http://localhost:$port/v2/cs/app/manifests/1: 401 Unauthorized" $X pull "$R/app:1"
   eq pull-wrong-credentials-status 500 pull_status cs nope 1
+  # The push left the platform's manifest where the tag had the index: the
+  # first pull moves the name, the second finds it where it is.
+  eq pull-moved-target "1: Pulling from cs/app|Digest: D|Status: Downloaded newer image for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
+  eq pull-unchanged-is-up-to-date "1: Pulling from cs/app|Digest: D|Status: Image is up to date for $R/app:1|$R/app:1" norm $A pull "$R/app:1"
   cleanup
   $D rmi "$R/app:1" "$R/app:2" >/dev/null 2>&1
   rm -r "$reg"

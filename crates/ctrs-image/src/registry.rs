@@ -214,7 +214,10 @@ fn ok(resp: crate::transport::Response, url: &str) -> Result<crate::transport::R
 pub enum Progress {
     /// The registry has the reference: its manifest or index is here.
     Found,
-    Resolved { layers: usize, bytes: u64, cached: usize },
+    /// The manifest's layers and their bytes, how many of them are here,
+    /// and whether its config and every layer are, as containerd checks a
+    /// manifest's content before a pull fetches any of it.
+    Resolved { layers: usize, bytes: u64, cached: usize, complete: bool },
     /// Each layer, once the manifest is read and before any downloads.
     Layer { digest: String, size: u64, cached: bool },
     /// Bytes of a layer so far, every half MB or so.
@@ -605,7 +608,8 @@ impl Client {
             .collect();
         let lease = store.lease();
         let cached = layers.iter().filter(|l| store.has_blob(&l.digest, l.size)).count();
-        progress(Progress::Resolved { layers: layers.len(), bytes: layers.iter().map(|l| l.size).sum(), cached });
+        let complete = cached == layers.len() && store.has_blob(&config.digest, config.size);
+        progress(Progress::Resolved { layers: layers.len(), bytes: layers.iter().map(|l| l.size).sum(), cached, complete });
         for l in &layers {
             progress(Progress::Layer { digest: l.digest.clone(), size: l.size, cached: store.has_blob(&l.digest, l.size) });
         }

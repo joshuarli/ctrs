@@ -1384,10 +1384,14 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     let wanted = req.query("platform").filter(|p| !p.is_empty()).and_then(Platform::parse).unwrap_or_else(Platform::host_linux);
     let client = client_for(req);
+    // Docker shows no layer of a manifest whose content is all here.
+    let complete = std::sync::atomic::AtomicBool::new(false);
     let on_progress = |p: Progress| match p {
         // Docker says it once the registry has named the image.
         Progress::Found => line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference})),
-        Progress::Resolved { .. } | Progress::Layer { cached: true, .. } => {}
+        Progress::Resolved { complete: here, .. } => complete.store(here, std::sync::atomic::Ordering::Relaxed),
+        Progress::Layer { cached: true, .. } => {}
+        Progress::LayerDone { cached: true, .. } if complete.load(std::sync::atomic::Ordering::Relaxed) => {}
         // Docker's own lines, so `docker pull` draws its bars; `size` is
         // extra, for the window's overall bar, and the CLI ignores it.
         Progress::Layer { digest, size, .. } => line(json!({"status": "Pulling fs layer", "progressDetail": {}, "id": short(&digest), "size": size})),
@@ -1400,6 +1404,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         }
     };
     let began = std::time::Instant::now();
+    let target = |i: &ctrs_image::Image| i.root.clone().unwrap_or_else(|| i.digest.clone());
+    let before = engine.image(&reference.short()).ok().flatten().map(|i| target(&i));
     crate::diag::info!("image pull started", image = reference.short(), platform = wanted);
     let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &job.cancel);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
@@ -1418,7 +1424,8 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             }
             // Docker reports the digest it was asked for: the index's, if any.
             line(json!({"status": format!("Digest: {}", image.index_digest.as_ref().unwrap_or(&image.digest))}));
-            line(json!({"status": format!("Status: Downloaded newer image for {}", image.name)}));
+            let status = if before.as_ref() == Some(&target(&image)) { "Image is up to date" } else { "Downloaded newer image" };
+            line(json!({"status": format!("Status: {status} for {}", image.name)}));
             engine.emit_image("pull", &image.config_digest, &image.name);
             crate::diag::info!("image pulled", image = reference.short(), ms = began.elapsed().as_millis());
             Ok(())
