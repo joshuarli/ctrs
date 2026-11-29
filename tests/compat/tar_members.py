@@ -19,8 +19,10 @@
                                 index.json and manifest.json
   tar_members.py root           each manifest `docker save`'s index.json
                                 names: its media type, its key order, whether
-                                it is indented, its config's media type and
-                                its layers' media types
+                                it is indented, then its config's and its
+                                layers' media types, or for an index each
+                                entry's media type with its config's and
+                                its artifact type
   tar_members.py layers         each layer `docker save`'s manifest.json
                                 names: how it is compressed, from its bytes
                                 (gzip, zstd or tar), its size and digest,
@@ -137,6 +139,13 @@ def root() -> None:
         raw = files["blobs/sha256/" + entry["digest"].removeprefix("sha256:")]
         manifest = json.loads(raw, object_pairs_hook=dict)
         form = "indented" if raw.startswith(b"{\n") else "compact"
+        if "manifests" in manifest:
+            children = []
+            for m in manifest["manifests"]:
+                child = json.loads(files.get("blobs/sha256/" + m["digest"].removeprefix("sha256:"), b"{}"))
+                children.append(" ".join(filter(None, (m["mediaType"], child.get("config", {}).get("mediaType"), child.get("artifactType")))))
+            print(f"{entry['mediaType']} {keys(manifest)} {form} {','.join(children)}")
+            continue
         layer_types = ",".join(layer["mediaType"] for layer in manifest["layers"])
         print(f"{entry['mediaType']} {keys(manifest)} {form} {manifest['config']['mediaType']} {layer_types}")
 

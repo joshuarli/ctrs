@@ -534,6 +534,12 @@ const CARRY_ATTRS: &[&str] = &[
     "prefer-nondist-layers",
     "registry.insecure",
 ];
+/// The compatibility version dockerd's BuildKit (v0.30) builds at when the
+/// client names none, BuildKit's `CompatibilityVersion015`. At 0.31, the
+/// default of later BuildKits, an image export uses OCI media types and
+/// makes attestation manifests OCI artifacts; at 0.15 it uses Docker media
+/// types unless attestations or annotations need OCI ones.
+const MOBY_COMPATIBILITY_VERSION: u64 = 20;
 /// Attributes that only steer how moby reports or unpacks its result:
 /// buildx sends `prefer-image-digest` with every docker-driver export and
 /// `unpack=false` with `type=registry`.
@@ -679,6 +685,10 @@ fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Sol
     }
     for em in &appended {
         put_bytes(&mut out, 13, em);
+    }
+    if !fields.iter().any(|f| f.field == 16) {
+        put_key(&mut out, 16, 0);
+        put_varint(&mut out, MOBY_COMPATIBILITY_VERSION);
     }
     SolvePlan::Rewrite { msg: out, loads }
 }
@@ -1676,7 +1686,31 @@ mod tests {
         let (exporters, fields, loads) = rewritten(plan(&solve(&[("moby", &[("name", "docker.io/library/app"), ("prefer-image-digest", "true")])], &[])));
         assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]))]);
         assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec!["app:latest".into()], names: vec!["docker.io/library/app".into()] }]);
-        assert_eq!(fields, vec![1, 5, 13], "the deprecated exporter fields go; the rest stay");
+        assert_eq!(fields, vec![1, 5, 13, 16], "the deprecated exporter fields go; the rest stay");
+    }
+
+    /// A store export builds at dockerd's BuildKit's compatibility version
+    /// unless the client named one: Docker media types without
+    /// attestations, and attestation manifests that are not artifacts.
+    #[test]
+    fn a_moby_export_builds_at_dockerds_compatibility_version() {
+        let compatibility = |msg: &[u8]| {
+            let SolvePlan::Rewrite { msg, .. } = plan(msg) else { panic!("not rewritten") };
+            let fields = parse_fields(&msg).unwrap();
+            fields
+                .iter()
+                .filter(|f| f.field == 16)
+                .map(|f| {
+                    let mut at = f.content.0;
+                    varint(&msg, &mut at).unwrap()
+                })
+                .collect::<Vec<u64>>()
+        };
+        assert_eq!(compatibility(&solve(&[("moby", &[])], &[])), [20]);
+        let mut named = solve(&[("moby", &[])], &[]);
+        put_key(&mut named, 16, 0);
+        put_varint(&mut named, 30);
+        assert_eq!(compatibility(&named), [30]);
     }
 
     #[test]
@@ -1720,7 +1754,7 @@ mod tests {
         put_bytes(&mut m, 3, b"moby");
         put_bytes(&mut m, 4, &entry("name", "app"));
         let (exporters, fields, loads) = rewritten(plan(&m));
-        assert_eq!(fields, vec![13]);
+        assert_eq!(fields, vec![13, 16]);
         assert_eq!(exporters[0].0, "image");
         assert_eq!(loads[0].tags, vec!["app:latest".to_owned()]);
     }

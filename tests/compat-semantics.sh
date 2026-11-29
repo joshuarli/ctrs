@@ -2647,7 +2647,15 @@ for line in sys.stdin:
   printf 'FROM %s\nRUN echo built > /built\n' "$I" >"$built_ctx/Dockerfile"
   $D build -q --provenance=false -t compat-saved:built "$built_ctx" >/dev/null 2>&1
   eq save-built-annotations "config.digest,io.containerd.image.name,org.opencontainers.image.ref.name" annotation_keys compat-saved:built
-  $D rmi compat-saved:built >/dev/null 2>&1
+  # dockerd's BuildKit exports Docker media types unless attestations need
+  # OCI ones, and its attestation manifest is an image manifest, not an
+  # artifact.
+  docker_layer=application/vnd.docker.image.rootfs.diff.tar.gzip
+  eq save-built-root "application/vnd.docker.distribution.manifest.v2+json schemaVersion,mediaType,config,layers indented application/vnd.docker.container.image.v1+json $docker_layer,$docker_layer" saved_root compat-saved:built
+  $D build -q -t compat-saved:attested "$built_ctx" >/dev/null 2>&1
+  oci_child="application/vnd.oci.image.manifest.v1+json application/vnd.oci.image.config.v1+json"
+  eq save-attested-root "application/vnd.oci.image.index.v1+json schemaVersion,mediaType,manifests indented $oci_child,$oci_child" saved_root compat-saved:attested
+  $D rmi compat-saved:built compat-saved:attested >/dev/null 2>&1
   rm -r "$built_ctx"
   cleanup
 fi
