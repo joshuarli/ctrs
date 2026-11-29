@@ -562,6 +562,16 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
             }
         }
     }
+    // Docker's proxy answers containers at their gateway, as at any other
+    // address of the host, on a port published on every IPv4 address. In
+    // the VM the guest kernel forwards those connections and datagrams.
+    let every_address: Vec<ctrs_proto::Publish<'_>> = udp
+        .iter()
+        .map(|(b, ip, port, _)| (true, b, ip, *port))
+        .chain(listeners.iter().map(|(b, ip, port, _)| (false, b, ip, *port)))
+        .filter(|(_, _, ip, _)| *ip == "0.0.0.0")
+        .map(|(udp, b, _, port)| ctrs_proto::Publish { id, udp, host_ip: [0; 4], host_port: port, to_ip: target_ip, to_port: b.container_port })
+        .collect();
     for (b, ip, port, sock) in udp {
         let (wake_r, wake_w) = pipe()?;
         fw.wake.push(wake_w);
@@ -572,11 +582,8 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         })?);
         fw.bound.push((b, ip, port));
     }
-    // Docker's proxy answers containers at their gateway, as at any other
-    // address of the host, on a port published on every IPv4 address. In
-    // the VM the guest kernel forwards those connections.
     if cfg!(target_os = "macos") && target_ip != [127, 0, 0, 1] {
-        match publish_gateway(&vm, id, &listeners, target_ip) {
+        match publish_gateway(&vm, id, &every_address) {
             Ok(true) => fw.gateway = Some((vm.clone(), id.to_owned())),
             Ok(false) => {}
             Err(e) => crate::diag::warn!("published ports not forwarded from the bridge gateways", id = &id[..id.len().min(12)], error = e),
@@ -609,21 +616,18 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
     Ok(fw)
 }
 
-/// Asks the agent to forward connections from containers to any address of
-/// the guest at each listener's port on every IPv4 address (host address
-/// 0.0.0.0 in the guest's terms) to the container. All or nothing; false
-/// when no listener is on every address.
-fn publish_gateway(vm: &VmLink, id: &str, listeners: &BoundSockets<TcpListener>, target_ip: [u8; 4]) -> io::Result<bool> {
-    let mut any = false;
-    for (b, _, port, _) in listeners.iter().filter(|(_, ip, ..)| ip == "0.0.0.0") {
-        let publish = ctrs_proto::Publish { id, udp: false, host_ip: [0; 4], host_port: *port, to_ip: target_ip, to_port: b.container_port };
-        if let Err(e) = vm.publish(publish) {
+/// Asks the agent to forward what containers send to any address of the
+/// guest at these ports, TCP and UDP ports published on every IPv4 address
+/// (host address 0.0.0.0 in the guest's terms), to the container. All or
+/// nothing; false when there are none.
+fn publish_gateway(vm: &VmLink, id: &str, every_address: &[ctrs_proto::Publish<'_>]) -> io::Result<bool> {
+    for publish in every_address {
+        if let Err(e) = vm.publish(*publish) {
             let _ = vm.unpublish(id);
             return Err(e);
         }
-        any = true;
     }
-    Ok(any)
+    Ok(!every_address.is_empty())
 }
 
 /// Asks the agent to forward a guest port to each container port, from the

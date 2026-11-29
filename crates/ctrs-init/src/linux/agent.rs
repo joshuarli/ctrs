@@ -911,9 +911,10 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::Publish(p)) => {
-                    // In the VM: from the Mac over the NAT network, TCP only.
+                    // In the VM: TCP from the Mac over the NAT network, or
+                    // TCP and UDP from the bridges (host address 0.0.0.0).
                     let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map(|l| l.gateway);
-                    if !host_process && (p.udp || gateway.is_none()) {
+                    if !host_process && ((p.udp && p.host_ip != [0; 4]) || gateway.is_none()) {
                         Msg::Error("published ports are relayed on this platform").encode(&mut out);
                     } else {
                         let d = super::netlink::Dnat { udp: p.udp, host_ip: p.host_ip, host_port: p.host_port, to_ip: p.to_ip, to_port: p.to_port };

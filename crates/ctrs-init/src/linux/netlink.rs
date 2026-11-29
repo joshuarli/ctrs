@@ -20,6 +20,7 @@ const NLM_F_CREATE: u16 = 0x400;
 
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
+const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
@@ -28,6 +29,8 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_MASTER: u16 = 10;
+const IFLA_PROTINFO: u16 = 12;
+const IFLA_BRPORT_MODE: u16 = 4;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_INFO_KIND: u16 = 1;
@@ -242,7 +245,20 @@ pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std:
         m.attr(IFLA_ADDRESS, &mac);
     }
     m.end().end().end();
-    nl.request(&mut [m])
+    nl.request(&mut [m])?;
+    nl.request(&mut [hairpin(index_of(host)?)])
+}
+
+/// Hairpin mode on bridge port `index`: the bridge may send a frame back out
+/// of the port it came in by. A container's connection to its own published
+/// port at the gateway is DNATed back to it on the same bridge (bridged
+/// DNAT, br_netfilter), so it leaves by the port it arrived on.
+fn hairpin(index: i32) -> Msg {
+    let mut info = ifinfo(index, 0, 0);
+    info[0] = libc::AF_BRIDGE as u8;
+    let mut m = Msg::new(RTM_SETLINK, NLM_F_ACK);
+    m.raw(&info).nest(IFLA_PROTINFO).attr(IFLA_BRPORT_MODE, &[1]).end();
+    m
 }
 
 pub fn delete_link(nl: &mut Netlink, name: &str) -> io::Result<()> {
@@ -456,6 +472,28 @@ fn dns_redirect_rule(addr: [u8; 4]) -> Msg {
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
     rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &53u16.to_be_bytes()).end().end().end();
     rule.nest(1).attr_str(1, "redir").nest(2).attr_be32(1, 1).end().end();
+    rule.end();
+    rule
+}
+
+/// `iifname "ctrs*" udp dport 53 fib daddr . iif type local accept`: DNS
+/// for the gateway of the bridge it came in by stays with the embedded DNS
+/// there, which is the nameserver of the default bridge's containers, when
+/// a UDP port 53 published on every address is forwarded from the bridges.
+fn own_gateway_dns_rule() -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "prerouting");
+    rule.nest(4);
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, BRIDGE_PREFIX).end().end().end();
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_UDP as u8]).end().end().end();
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+    // fib daddr . iif type => reg 1 (RESULT = ADDRTYPE 3, FLAGS = DADDR 2 | IIF 8); cmp eq RTN_LOCAL
+    rule.nest(1).attr_str(1, "fib").nest(2).attr_be32(1, 1).attr_be32(2, 3).attr_be32(3, 2 | 8).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &2u32.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 0).nest(2).nest(2).attr_be32(1, libc::NF_ACCEPT as u32).end().end().end().end();
     rule.end();
     rule
 }
@@ -867,10 +905,11 @@ pub fn remove_nat() -> io::Result<()> {
 /// Mac reaches over the NAT network, so they match only connections from
 /// the uplink's gateway `gateway` (the Mac itself): other VMs on the NAT
 /// network, or the LAN routed through the Mac, never reach a container.
-/// Those with host address 0.0.0.0 are instead the Mac's ports published on
-/// every address, as containers reach them at the guest's own addresses:
-/// they match only connections from the bridges, and the container serving
-/// one sees the connection come from its gateway.
+/// Those with host address 0.0.0.0 are instead the Mac's TCP and UDP ports
+/// published on every address, as containers reach them at the guest's own
+/// addresses: they match only packets from the bridges, and the container
+/// serving one sees them come from its gateway. UDP port 53 at a bridge's
+/// own gateway stays the embedded DNS.
 #[allow(clippy::too_many_arguments)]
 pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
@@ -930,9 +969,18 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
     msgs.extend(forward_filter(bridges));
     msgs.extend(localnet_guard());
     msgs.push(host_relay_guard(host_port));
-    let (from_bridges, from_mac): (Vec<&Dnat>, Vec<&Dnat>) = dnat.iter().filter(|d| !d.udp).partition(|d| d.host_ip == [0; 4]);
+    let from_mac: Vec<&Dnat> = dnat.iter().filter(|d| d.host_ip != [0; 4] && !d.udp).collect();
+    let mut from_bridges: Vec<&Dnat> = dnat.iter().filter(|d| d.host_ip == [0; 4]).collect();
     for d in &from_mac {
         msgs.push(dnat_rule_from("prerouting", d, Source::Peer { iif: uplink_index, saddr: gateway }));
+    }
+    let dns = |d: &&Dnat| d.udp && d.host_port == 53;
+    if from_bridges.iter().any(dns) {
+        // Without fib the gateways are not known apart, so DNS keeps all of them.
+        match local {
+            None => msgs.push(own_gateway_dns_rule()),
+            Some(_) => from_bridges.retain(|d| !dns(d)),
+        }
     }
     for d in &from_bridges {
         msgs.extend(dnat_rules_from("prerouting", d, Source::Bridges, local));
@@ -1224,6 +1272,32 @@ mod tests {
         assert_eq!(f.len(), forward_filter(&bridges).len());
         assert!(f[1..].iter().all(|m| !names(m).contains(&"fib".to_owned())), "no nft_fib_ipv6 needed");
         assert!(f.iter().all(|m| m.buf[16] == libc::NFPROTO_IPV6 as u8));
+    }
+
+    #[test]
+    fn a_container_port_sends_frames_back_out_of_itself() {
+        let m = hairpin(7);
+        assert_eq!(u16::from_ne_bytes([m.buf[4], m.buf[5]]), RTM_SETLINK);
+        // ifinfomsg: AF_BRIDGE, then the port's index
+        assert_eq!(m.buf[16], libc::AF_BRIDGE as u8);
+        assert_eq!(i32::from_ne_bytes(m.buf[20..24].try_into().unwrap()), 7);
+        let a = attrs(&m.buf[32..]);
+        assert_eq!(get(&attrs(get(&a, IFLA_PROTINFO)), IFLA_BRPORT_MODE), &[1], "hairpin on");
+    }
+
+    #[test]
+    fn dns_for_a_bridges_own_gateway_is_never_forwarded() {
+        let r = own_gateway_dns_rule();
+        assert_eq!(names(&r), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "fib", "cmp", "immediate"]);
+        let e = exprs(&r);
+        assert_eq!(be32(get(&e[0].1, 2)), 6, "meta iifname");
+        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), BRIDGE_PREFIX);
+        assert_eq!(get(&attrs(get(&e[3].1, 3)), 1), &[libc::IPPROTO_UDP as u8]);
+        assert_eq!(get(&attrs(get(&e[5].1, 3)), 1), &53u16.to_be_bytes());
+        // fib daddr . iif type: local on the interface it came in by
+        assert_eq!((be32(get(&e[6].1, 2)), be32(get(&e[6].1, 3))), (3, 2 | 8));
+        assert_eq!(get(&attrs(get(&e[7].1, 3)), 1), &2u32.to_ne_bytes(), "RTN_LOCAL");
+        assert_eq!(verdict(&r), libc::NF_ACCEPT as u32);
     }
 
     #[test]

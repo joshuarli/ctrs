@@ -511,6 +511,16 @@ t port-gateway "Welcome to nginx" $D run --rm alpine wget -qO- -T 5 "http://$BRI
 $D network create pubnet >/dev/null
 t port-gateway-other-network "Welcome to nginx" $D run --rm --network pubnet alpine sh -c 'wget -qO- -T 5 "http://$(ip route | awk "/default/ {print \$3}"):18180"'
 t port-gateway-peer "$BRIDGE_GW - " bash -c "$D logs pub 2>/dev/null | grep 'GET / ' | tail -1"
+t port-gateway-self "Welcome to nginx" $D exec pub wget -qO- -T 5 "http://$BRIDGE_GW:18180"
+# The same for UDP: the server answers each datagram with the peer it saw.
+UDP_PONG_MOUNT="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)/udp_pong.py:/udp_pong.py:ro"
+udp_up() { for _ in $(seq 50); do $D exec "$1" python3 /udp_pong.py ask 127.0.0.1 5300 >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+$D run -d --name pubudp -p 18187:5300/udp -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up pubudp
+t port-gateway-udp "pong $BRIDGE_GW" $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" 18187
+t port-gateway-udp-other-network "pong $BRIDGE_GW" $D run --rm --network pubnet -v "$UDP_PONG_MOUNT" python:3.13-alpine sh -c 'python3 /udp_pong.py ask "$(ip route | awk "/default/ {print \$3}")" 18187'
+t port-gateway-udp-self "pong $BRIDGE_GW" $D exec pubudp python3 /udp_pong.py ask "$BRIDGE_GW" 18187
+$D run -d --name publoudp -p 127.0.0.1:18188:5300/udp -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py serve 5300 >/dev/null; udp_up publoudp
+code port-gateway-udp-not-loopback-binding 1 $D run --rm -v "$UDP_PONG_MOUNT" python:3.13-alpine python3 /udp_pong.py ask "$BRIDGE_GW" 18188
 $D run -d --name publo -p 127.0.0.1:18184:80 nginx:alpine >/dev/null; nginx_up publo
 code port-gateway-not-loopback-binding 1 $D run --rm alpine wget -qO- -T 3 "http://$BRIDGE_GW:18184"
 # Another program's listener on the other form of the address: macOS binds
@@ -524,7 +534,7 @@ kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 stand_in 127.0.0.1 18186
 t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p 18186:80 nginx:alpine
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
-$D rm -f pub pub2 puball pub6 publo pubshared pubshared2 >/dev/null
+$D rm -f pub pub2 puball pub6 publo pubudp publoudp pubshared pubshared2 >/dev/null
 $D network rm pubnet >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 http://localhost:18180
 
