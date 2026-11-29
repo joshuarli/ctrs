@@ -1000,7 +1000,18 @@ chmod +x "$REG/cfg/docker-credential-ctrsfile"
 $D run --rm httpd:2.4-alpine htpasswd -Bbn ctrsuser ctrspass > "$REG/htpasswd" 2>/dev/null
 $D run -d --name reg -p 5055:5000 -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=ctrs -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
 ready http://localhost:5055/v2/
-R="env DOCKER_CONFIG=$REG/cfg PATH=$REG/cfg:$PATH $D"
+# The registry's client: the scratch config and its credential helper, one
+# word wherever a check names it, so no PATH entry is split on its spaces.
+mkdir -p "$REG/bin"
+cat > "$REG/bin/reg-docker" <<'WRAP'
+#!/bin/sh
+exec env DOCKER_CONFIG="$REG_CFG" PATH="$REG_CFG:$PATH" docker "$@"
+WRAP
+chmod +x "$REG/bin/reg-docker"
+export REG_CFG="$REG/cfg"
+REG_SAVED_PATH=$PATH
+export PATH="$REG/bin:$PATH"
+R=reg-docker
 t login-wrong "401 Unauthorized" bash -c "echo nope | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
 t login "Login Succeeded" bash -c "echo ctrspass | $R login localhost:5055 -u ctrsuser --password-stdin 2>&1"
 t push "digest: sha256:" bash -c "$R tag alpine localhost:5055/team/alp:1 && $R push localhost:5055/team/alp:1 2>&1"
@@ -1026,7 +1037,9 @@ if $CTRS_ENGINE; then
 else
   t push-failed-no-digest "404" curl -sS -o /dev/null -w '%{http_code}' --user ctrsuser:ctrspass http://localhost:5055/v2/team/alp/manifests/2
 fi
-$D rmi localhost:5055/team/alp:2 >/dev/null 2>&1; $D rm -f reg >/dev/null; scratch_remove "$REG"
+$D rmi localhost:5055/team/alp:2 >/dev/null 2>&1; $D rm -f reg >/dev/null
+export PATH="$REG_SAVED_PATH"; unset REG_CFG
+scratch_remove "$REG"
 
 section "registry: every tag, and a tag that moved"
 $D run -d --name reg-tags -p 5056:5000 registry:2 >/dev/null
