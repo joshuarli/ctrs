@@ -5,7 +5,7 @@
 //! ps -a` survives a daemon restart. Every state change notifies one
 //! condition variable, which is what `wait` blocks on.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -164,9 +164,6 @@ pub struct Spec {
     /// `-p` bindings.
     #[serde(default)]
     pub ports: Vec<super::ports::Binding>,
-    /// TCP ports the image (or `--expose`) declares; picks the domain's port.
-    #[serde(default)]
-    pub exposed: Vec<u16>,
     /// Bind mounts as the guest takes them: `source\ttarget\tflags`, where
     /// `source` is a path inside the VM.
     #[serde(default)]
@@ -286,6 +283,34 @@ pub struct Spec {
     /// GroupAdd as given; see [`super::hostopts`].
     #[serde(default)]
     pub host_opts: serde_json::Value,
+    #[serde(default)]
+    pub declared: Declared,
+}
+
+/// What inspect shows of the create request and the image's config as
+/// Docker keeps them in the container's: the effects are in the other
+/// fields of [`Spec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Declared {
+    /// `HostConfig.PortBindings`: each `80/tcp` key's bindings as given.
+    pub port_bindings: BTreeMap<String, Vec<HostPort>>,
+    pub publish_all_ports: bool,
+    /// `Config.ExposedPorts`, the image's included.
+    pub exposed_ports: BTreeSet<String>,
+    /// `Config.Volumes`, the image's included.
+    pub volumes: BTreeSet<String>,
+    /// `HostConfig.Tmpfs`: each mount point's options as given.
+    pub tmpfs: BTreeMap<String, String>,
+    /// `Config.StopSignal` as given, else the image's; empty for neither.
+    pub stop_signal: String,
+}
+
+/// One binding in `HostConfig.PortBindings`, its fields as given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPort {
+    pub host_ip: String,
+    pub host_port: String,
 }
 
 /// One `--link name:alias`.

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use ctrs_image::{Client, Platform, Progress, Reference};
 use ctrs_proto::Stream;
 
-use super::engine::{Container, Engine, Error, ExecConfig, RestartPolicy, Spec, Status};
+use super::engine::{Container, Declared, Engine, Error, ExecConfig, HostPort, RestartPolicy, Spec, Status};
 use super::filters::Filters;
 use super::http::{self, Request};
 use super::time;
@@ -1698,18 +1698,25 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"Volumes": list, "Warnings": []}))
 }
 
-/// The TCP ports an image declares (EXPOSE) plus `--expose`.
-fn exposed_ports(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Vec<u16> {
-    let mut keys: Vec<String> = body["ExposedPorts"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    if let Ok(bytes) = engine.store.read_config(&image.config_digest)
-        && let Ok(cfg) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(m) = cfg["config"]["ExposedPorts"].as_object() {
-                keys.extend(m.keys().cloned());
-            }
-    let mut ports: Vec<u16> = keys.iter().filter(|k| k.ends_with("/tcp") || !k.contains('/')).filter_map(|k| k.split('/').next()?.parse().ok()).collect();
-    ports.sort_unstable();
-    ports.dedup();
-    ports
+/// What inspect shows of a create request and its image's config as
+/// given, merged as Docker merges them at create (moby `daemon/commit.go`
+/// `merge`).
+fn declared(body: &Value, image_cfg: &Value) -> Declared {
+    let host = &body["HostConfig"];
+    let keys = |v: &Value| v.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect::<Vec<_>>();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let port_bindings = host["PortBindings"].as_object().into_iter().flatten().map(|(port, list)| {
+        let bindings = list.as_array().into_iter().flatten().map(|b| HostPort { host_ip: text(&b["HostIp"]), host_port: text(&b["HostPort"]) }).collect();
+        (port.clone(), bindings)
+    });
+    Declared {
+        port_bindings: port_bindings.collect(),
+        publish_all_ports: host["PublishAllPorts"].as_bool().unwrap_or(false),
+        exposed_ports: keys(&body["ExposedPorts"]).into_iter().chain(keys(&image_cfg["config"]["ExposedPorts"])).collect(),
+        volumes: keys(&body["Volumes"]).into_iter().chain(keys(&image_cfg["config"]["Volumes"])).collect(),
+        tmpfs: host["Tmpfs"].as_object().into_iter().flatten().map(|(dst, opts)| (dst.clone(), text(opts))).collect(),
+        stop_signal: [&body["StopSignal"], &image_cfg["config"]["StopSignal"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty()).unwrap_or_default().to_owned(),
+    }
 }
 
 /// What is published right now: Docker's `Ports` list for `ps`.
@@ -2217,6 +2224,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => fallback.to_owned(),
     };
+    let declared = declared(&body, &image_cfg);
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -2244,11 +2252,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         masked_paths,
         readonly_paths,
         hostname: body["Hostname"].as_str().unwrap_or_default().to_owned(),
-        stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
-            // The image's STOPSIGNAL.
-            let cfg: Value = serde_json::from_slice(&engine.store.read_config(&image.config_digest).ok()?).ok()?;
-            cfg["config"]["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal)
-        }),
+        stop_signal: Some(declared.stop_signal.as_str()).filter(|s| !s.is_empty()).map(signal),
         stop_timeout: body["StopTimeout"].as_i64(),
         healthcheck,
         shell: strings(&body["Shell"]).filter(|s| !s.is_empty()).or_else(|| strings(&image_cfg["config"]["Shell"])).unwrap_or_default(),
@@ -2271,7 +2275,6 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         aliases,
         extra_hosts,
         ports,
-        exposed: exposed_ports(&body, engine, &image),
         host_opts,
         mounts: mounts.guest,
         mount_info: mounts.info,
@@ -2284,6 +2287,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             },
             max_retries: host["RestartPolicy"]["MaximumRetryCount"].as_u64().unwrap_or(0) as u32,
         },
+        declared,
     };
     if !matches!(spec.restart.name.as_str(), "no" | "always" | "unless-stopped" | "on-failure") {
         return Err(Error::BadRequest(format!("invalid restart policy {}", spec.restart.name)));
@@ -2683,7 +2687,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
 fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
-    json!({
+    let mut v = json!({
         "Id": c.id,
         "Created": time::rfc3339(c.created),
         "Path": argv.first().cloned().unwrap_or_default(),
@@ -2725,7 +2729,17 @@ fn inspect(c: &Container, nets: &[super::network::Network]) -> Value {
         "HostConfig": host_config(c),
         "NetworkSettings": network_settings(c, nets),
         "Mounts": c.spec.mount_info,
-    })
+    });
+    let declared = &c.spec.declared;
+    let set = |keys: &std::collections::BTreeSet<String>| Value::Object(keys.iter().map(|k| (k.clone(), json!({}))).collect());
+    if !declared.exposed_ports.is_empty() {
+        v["Config"]["ExposedPorts"] = set(&declared.exposed_ports);
+    }
+    v["Config"]["Volumes"] = if declared.volumes.is_empty() { Value::Null } else { set(&declared.volumes) };
+    if !declared.stop_signal.is_empty() {
+        v["Config"]["StopSignal"] = declared.stop_signal.clone().into();
+    }
+    v
 }
 
 /// Inspect's `HostConfig`.
@@ -2756,8 +2770,15 @@ fn host_config(c: &Container) -> Value {
         "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
         "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
         "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
-
+        "PortBindings": c.spec.declared.port_bindings.iter().map(|(port, list)| {
+            let list: Vec<Value> = list.iter().map(|b| json!({"HostIp": b.host_ip, "HostPort": b.host_port})).collect();
+            (port.clone(), Value::from(list))
+        }).collect::<serde_json::Map<_, _>>(),
+        "PublishAllPorts": c.spec.declared.publish_all_ports,
     });
+    if !c.spec.declared.tmpfs.is_empty() {
+        v["Tmpfs"] = json!(c.spec.declared.tmpfs);
+    }
     if let (Some(all), Value::Object(resources)) = (v.as_object_mut(), resources_json(c)) {
         all.extend(resources);
     }

@@ -651,7 +651,26 @@ if want fields; then
   $D run --name cs-diff "$I" true >/dev/null
   eq dockerenv-not-in-diff "" sh -c "$D diff cs-diff | grep dockerenv || true"
   eq volume-driver-local "ok" $D run --rm --volume-driver local -v cs-vd:/v "$I" sh -c 'touch /v/x && echo ok'
+  # Inspect shows the ports, volumes, tmpfs mounts and stop signal the
+  # request and the image declared, merged as Docker merges them at create.
+  named cs-decl-src
+  $D run --name cs-decl-src "$I" true >/dev/null
+  $D commit --change 'EXPOSE 8080 53/udp' --change 'VOLUME /imgvol' --change 'STOPSIGNAL SIGQUIT' cs-decl-src compat-declared:1 >/dev/null
+  declared='{{json .HostConfig.PortBindings}} {{json .Config.ExposedPorts}} {{json .Config.Volumes}} {{json .HostConfig.Tmpfs}} {{json .Config.StopSignal}} {{.HostConfig.PublishAllPorts}}'
+  named cs-decl-none
+  $D create --name cs-decl-none "$I" true >/dev/null
+  eq inspect-declared-none '{} null null null "" false' $D inspect -f "$declared" cs-decl-none
+  named cs-decl-opts
+  $D create --name cs-decl-opts -p 127.0.0.1:18391:80/tcp --expose 7000-7001 -v /c3vol --tmpfs /c3tmp:size=1m "$I" true >/dev/null
+  eq inspect-declared-options '{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"18391"}]} {"7000/tcp":{},"7001/tcp":{},"80/tcp":{}} {"/c3vol":{}} {"/c3tmp":"size=1m"} "" false' $D inspect -f "$declared" cs-decl-opts
+  named cs-decl-image
+  $D create --name cs-decl-image compat-declared:1 true >/dev/null
+  eq inspect-declared-image '{} {"53/udp":{},"8080/tcp":{}} {"/imgvol":{}} null "SIGQUIT" false' $D inspect -f "$declared" cs-decl-image
+  named cs-decl-merged
+  $D create --name cs-decl-merged -P --stop-signal USR1 -v /extra -p 9000 -p 9001:9001/udp --tmpfs /t compat-declared:1 true >/dev/null
+  eq inspect-declared-merged '{"9000/tcp":[{"HostIp":"","HostPort":""}],"9001/udp":[{"HostIp":"","HostPort":"9001"}]} {"53/udp":{},"8080/tcp":{},"9000/tcp":{},"9001/udp":{}} {"/extra":{},"/imgvol":{}} {"/t":""} "USR1" true' $D inspect -f "$declared" cs-decl-merged
   cleanup
+  $D rmi compat-declared:1 >/dev/null 2>&1
   $D volume rm -f cs-vf cs-vd >/dev/null 2>&1
 fi
 
