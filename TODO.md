@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 148
+Next: 152
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -9,15 +9,6 @@ Next: 148
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
-
-### CTRS-118 · P2 · Owner decision: should ctrs client follow config.json currentContext?
-
-- **Area:** ctrs client · endpoints
-- **Where:** crates/ctrs/src/docker_client/endpoint.rs; docs/decisions.md C7 entry
-- **Problem:** Docker follows currentContext. The OrbStack installer sets currentContext to orbstack on this Mac, so following it would make a plain ctrs client command target OrbStack instead of ctrs. ctrs client ignores it for endpoint selection while context ls/show still report it, a visible mismatch.
-- **Recommendation:** Owner decided 2026-11-29: follow it as Docker does (docs/decisions.md). Implement resolveContextName's order and update the C7 config cases.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-147 · P2 · Promote ctrs to the owner docker engine and client on macOS and Linux
 
@@ -154,15 +145,6 @@ Next: 148
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-96 · P3 · ctrs client refused or missing: manifest, context create/export/import/rm/update, Hub web login, container prune, search
-
-- **Area:** ctrs client
-- **Where:** crates/ctrs/src/docker_client/
-- **Problem:** manifest needs a client registry transport over HTTPS (no TLS dependency yet); the others are unimplemented.
-- **Recommendation:** Owner decided 2026-11-29: reuse the HTTPS client ctrs already ships (docs/decisions.md). Implement manifest and the remaining refusals against the oracle.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### CTRS-99 · P3 · Layers unpack at first use, so an unused image lists no unpacked size
 
 - **Area:** ctrs · images
@@ -189,6 +171,24 @@ Next: 148
 - **Recommendation:** Replace the time_t uses with the types libc now recommends, then keep the aarch64 clippy run in lane proof.
 - **Fix with:** root-cause
 - **Effort:** S
+
+### CTRS-148 · P3 · manifest ignores /etc/docker/certs.d registry CA and client certificates
+
+- **Area:** client · registry
+- **Where:** docker_client/registry_client.rs
+- **Problem:** Docker reads /etc/docker/certs.d/HOST for a registry CA and client certificate; ctrs client manifest does not (C10). No oracle cell exists because Docker reads only that root-owned directory.
+- **Recommendation:** Read certs.d as Docker does and test with a private TLS registry whose CA is only there.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-149 · P3 · Client registry requests have no HTTP(S)_PROXY support
+
+- **Area:** client · registry
+- **Where:** ctrs-image http_client, docker_client manifest
+- **Problem:** Go sends manifest requests through HTTPS_PROXY/HTTP_PROXY; ctrs refuses them with a message because its HTTPS stack has no proxy support (C10). The engine also ignores proxy settings.
+- **Recommendation:** Add CONNECT proxy support to the shared HTTPS client, honoring NO_PROXY as Go does.
+- **Fix with:** reference-parity
+- **Effort:** M
 
 ### CTRS-45 · P4 · compat-buildx leaves pushed localhost tags in the engine
 
@@ -493,6 +493,24 @@ Next: 148
 - **Where:** tests/client/run.py
 - **Problem:** Without the ctrs-client link beside the client binary, plugin cases fail one by one instead of the harness refusing to start (C9).
 - **Recommendation:** Check for the link at startup and exit with a named error.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-150 · P4 · Client TLS failures use rustls wording, not Go
+
+- **Area:** client · registry
+- **Where:** ctrs-image http_client errors
+- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10).
+- **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-151 · P4 · stats all streaming table case flaky under a busy ctrs engine
+
+- **Area:** tests · client
+- **Where:** tests/client/run.py stats group
+- **Problem:** Failed once in the integrated cell while the engine also hosted the devbox and registries; three reruns agreed (C10).
+- **Recommendation:** Root-cause the timing dependency before deciding between a harness fix and an engine fix.
 - **Fix with:** root-cause
 - **Effort:** S
 
