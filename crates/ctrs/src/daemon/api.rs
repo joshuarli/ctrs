@@ -2,6 +2,7 @@
 //! `rm`, `images`, `pull`, `rmi`, `version` and `info` use. Anything else
 //! answers 404 with a message saying Ctrs does not support it yet.
 
+use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -470,34 +471,77 @@ pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
 
 /// `GET /images/json`, as Docker's containerd store lists: each name is
 /// filtered on its own, then the names that pass make one row per image.
+/// API 1.47 has `Containers` -1, and `Manifests` only when asked for.
 fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["reference", "dangling", "label"])?;
     let list = engine.store.images()?;
     let passed = list.iter().filter(|i| f.any("reference", |p| reference_matches(p, &i.name)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
-    let mut rows: Vec<(i64, Value)> = ctrs_image::store::by_identity(passed)
+    let named = ctrs_image::store::by_identity(passed);
+    let unpacked = if named.is_empty() { HashMap::new() } else { engine.unpacked_sizes() };
+    let users = engine.each(|c| Some((c.spec.image_id.clone(), c.id.clone())));
+    let mut rows: Vec<(i64, Value)> = named
         .iter()
         .map(|names| {
             let i = row_image(names);
             let created = time::parse_unix(&i.created);
-            let row = json!({
+            let (manifests, size) = manifest_rows(&engine.store.manifest_summaries(i), &unpacked, &users);
+            let mut row = json!({
                 "Id": i.config_digest,
                 "ParentId": "",
                 "RepoTags": repo_tags(names),
                 "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
                 "Created": created,
-                "Size": i.size,
+                "Size": size,
                 "SharedSize": -1,
-                "VirtualSize": i.size,
+                "VirtualSize": size,
                 "Labels": image_labels(engine, i),
                 "Containers": -1,
                 // Not Docker's: when this image arrived here, for the window.
                 "Pulled": i.pulled_at,
             });
+            if req.flag("manifests") {
+                row["Manifests"] = Value::Array(manifests);
+            }
             (created, row)
         })
         .collect();
     rows.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
     Ok(Value::Array(rows.into_iter().map(|(_, row)| row).collect()))
+}
+
+/// An image's `Manifests` in the list, and its size: each manifest's
+/// content that is here, plus, for an image manifest whose layers the
+/// guest has all unpacked, their unpacked size. `users` are the
+/// containers, by the config of the image each was made from.
+fn manifest_rows(summaries: &[ctrs_image::store::ManifestSummary], unpacked: &HashMap<String, u64>, users: &[(String, String)]) -> (Vec<Value>, u64) {
+    use ctrs_image::store::ManifestKind;
+    let mut size = 0;
+    let rows = summaries
+        .iter()
+        .map(|m| {
+            let mut total = m.content;
+            let mut row = json!({"ID": m.digest, "Descriptor": m.descriptor, "Available": m.available, "Size": {"Content": m.content}, "Kind": "unknown"});
+            match &m.kind {
+                ManifestKind::Image { platform, config, layers } => {
+                    let layers_size: Option<u64> = layers.iter().map(|l| unpacked.get(l).copied()).sum();
+                    let unpacked_size = if m.available { layers_size.unwrap_or(0) } else { 0 };
+                    let containers: Vec<&str> = if m.available { users.iter().filter(|(image, _)| image == config).map(|(_, id)| id.as_str()).collect() } else { Vec::new() };
+                    total += unpacked_size;
+                    row["Kind"] = json!("image");
+                    row["ImageData"] = json!({"Platform": platform, "Size": {"Unpacked": unpacked_size}, "Containers": if containers.is_empty() { Value::Null } else { json!(containers) }});
+                }
+                ManifestKind::Attestation { of } => {
+                    row["Kind"] = json!("attestation");
+                    row["AttestationData"] = json!({"For": of});
+                }
+                ManifestKind::Unknown => {}
+            }
+            row["Size"]["Total"] = json!(total);
+            size += total;
+            row
+        })
+        .collect();
+    (rows, size)
 }
 
 /// `RepoTags`: every name of one image's records, none for a dangling one,
@@ -540,7 +584,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         "RepoTags": repo_tags(&names),
         "RepoDigests": digests,
         "Created": i.created,
-        "Size": i.size,
+        "Size": engine.store.inspect_size(&i),
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
         "Variant": cfg["variant"].as_str().unwrap_or_default(),
         "Os": "linux",
@@ -3424,6 +3468,28 @@ mod tests {
         assert_eq!(body.len(), length);
         assert!(body.contains("classic builder API"), "{body}");
         assert!(uploaded.is_ok(), "upload lost the early response connection: {uploaded:?}");
+    }
+
+    #[test]
+    fn an_images_size_adds_unpacked_layers_only_when_all_are_unpacked() {
+        use ctrs_image::store::{ManifestKind, ManifestSummary};
+        let summary = |digest: &str, available: bool, content: u64, kind: ManifestKind| ManifestSummary { digest: digest.into(), descriptor: json!({"digest": digest}), available, content, kind };
+        let image = |layers: &[&str]| ManifestKind::Image { platform: json!({"os": "linux", "architecture": "arm64"}), config: "sha256:cfg".into(), layers: layers.iter().map(|l| l.to_string()).collect() };
+        let summaries = [
+            summary("sha256:arm64", true, 100, image(&["sha256:l1", "sha256:l2"])),
+            summary("sha256:half", true, 50, image(&["sha256:l1", "sha256:l3"])),
+            summary("sha256:amd64", false, 0, image(&[])),
+            summary("sha256:att", true, 7, ManifestKind::Attestation { of: "sha256:arm64".into() }),
+        ];
+        let unpacked = HashMap::from([("sha256:l1".to_owned(), 1000), ("sha256:l2".to_owned(), 2000)]);
+        let users = [("sha256:cfg".to_owned(), "c1".to_owned()), ("sha256:other".to_owned(), "c2".to_owned())];
+        let (rows, size) = manifest_rows(&summaries, &unpacked, &users);
+        assert_eq!(size, 100 + 3000 + 50 + 7, "a manifest whose layers are not all unpacked counts its content only");
+        assert_eq!(rows[0]["Size"], json!({"Content": 100, "Total": 3100}));
+        assert_eq!(rows[0]["ImageData"], json!({"Platform": {"os": "linux", "architecture": "arm64"}, "Size": {"Unpacked": 3000}, "Containers": ["c1"]}));
+        assert_eq!(rows[1]["ImageData"]["Size"]["Unpacked"], 0);
+        assert_eq!((&rows[2]["Available"], &rows[2]["ImageData"]["Containers"]), (&json!(false), &Value::Null), "an absent manifest is used by nobody");
+        assert_eq!((&rows[3]["Kind"], &rows[3]["AttestationData"], rows[3].get("ImageData")), (&json!("attestation"), &json!({"For": "sha256:arm64"}), None));
     }
 
     #[test]

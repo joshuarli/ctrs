@@ -7,7 +7,8 @@
 #   CTRS_SOCKET=/var/run/docker.sock tests/compat-semantics.sh   # the reference
 #
 # Sections: resources update namespaces security seccomp logging mounts fields
-# images limits devices init volumes logs import build networks names order.
+# images limits devices init volumes logs import build networks names order
+# sizes.
 # The engine host's root mount must be shared, as on Docker Desktop, in the
 # ctrs VM and in a dind host after `mount --make-rshared /`. Needs docker,
 # curl and a fetch of Docker's default seccomp profile. Exits non-zero if any
@@ -975,6 +976,22 @@ if want order; then
   eq ps-latest "cs-ord-6" $D ps -l --filter name=cs-ord- --format '{{.Names}}'
   newest() { api GET "/containers/json?limit=$1&filters=%7B%22name%22%3A%5B%22cs-ord-%22%5D%7D" | grep -oE '"Names":\["/cs-ord-[0-9]"' | tr -d '"[/' | cut -d: -f2; }
   eq ps-limit-api "cs-ord-6|cs-ord-5" newest 2
+  cleanup
+fi
+
+if want sizes; then
+  section "image sizes"
+  # API 1.47 as Docker 29's containerd store answers it: an image's Size is
+  # its content plus its unpacked layers, Manifests come when asked for and
+  # show which containers use them (the CLI's in-use mark), and Containers
+  # is -1 before API 1.51.
+  named cs-size
+  $D run -d --name cs-size "$I" sleep 300 >/dev/null
+  sizes=$(python3 "$H/image_sizes.py" "$SOCK" "$I" "$($D inspect -f '{{.Id}}' cs-size)")
+  for c in list size image absent attestations inspect; do
+    eq "image-size-$c" "$c yes" sh -c 'printf "%s\n" "$1" | grep "^$2 "' _ "$sizes" "$c"
+  done
+  eq image-in-use-mark "U" sh -c "$D images '$I' | awk 'NR == 2 { print \$NF }'"
   cleanup
 fi
 

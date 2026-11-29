@@ -1117,14 +1117,21 @@ struct PushedManifest {
 fn record_upload(store: &Store, image: &Image) -> Result<Upload, Error> {
     let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
     let blobs = image.layers.iter().map(|l| (l.digest.clone(), l.size)).chain(std::iter::once((image.config_digest.clone(), config_size))).collect();
+    let bytes = record_manifest(store, image)?;
+    Ok(Upload { blobs, manifests: vec![PushedManifest { media_type: OCI_MANIFEST.to_owned(), bytes }] })
+}
+
+/// The OCI manifest `docker push` sends for an image with no root, made
+/// from its record: the only manifest ctrs has for a commit or an import.
+pub fn record_manifest(store: &Store, image: &Image) -> io::Result<Vec<u8>> {
+    let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
     let manifest = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": OCI_MANIFEST,
         "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
         "layers": image.layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
     });
-    let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
-    Ok(Upload { blobs, manifests: vec![PushedManifest { media_type: OCI_MANIFEST.to_owned(), bytes }] })
+    serde_json::to_vec(&manifest).map_err(io::Error::other)
 }
 
 /// `root` as stored, after every manifest it lists and their blobs; None

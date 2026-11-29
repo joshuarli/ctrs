@@ -707,6 +707,12 @@ pub struct Engine {
     /// Serialises sending layers, so two creates of a new image don't send
     /// the same layers twice.
     layers: Mutex<()>,
+    /// Counts the changes to the guest's unpacked layers: each send of
+    /// layers it did not have, and each boot, which deletes unused ones.
+    layers_changed: std::sync::atomic::AtomicU64,
+    /// The bytes each layer the guest has unpacked takes, by blob digest,
+    /// and the value of `layers_changed` when the guest measured them.
+    unpacked: Mutex<(Option<u64>, HashMap<String, u64>)>,
     /// Whether the guest's virtiofs share takes layer blobs (`/mnt/mac`).
     /// Cleared for good on the first fetch that cannot be read, so a VM
     /// without the share pays one failed round trip, not one per layer.
@@ -739,6 +745,10 @@ pub struct Engine {
     /// `docker events`: recent ones for `--since`, and who is listening.
     events: Mutex<Events>,
 }
+
+/// How long an image list waits for the guest to measure its layers
+/// before it reports the sizes it knew.
+const UNPACKED_WAIT: Duration = Duration::from_secs(10);
 
 /// Events kept for `docker events --since`.
 const RECENT_EVENTS: usize = 512;
@@ -801,6 +811,8 @@ impl Engine {
             state: Mutex::default(),
             changed: Condvar::new(),
             layers: Mutex::new(()),
+            layers_changed: std::sync::atomic::AtomicU64::new(0),
+            unpacked: Mutex::new((None, HashMap::new())),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
             saving: Mutex::new(()),
@@ -901,6 +913,7 @@ impl Engine {
             }
             Err(e) => crate::diag::warn!("kept every unpacked layer: images unreadable", error = e),
         }
+        self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
         self.expected_vm_stop.store(false, std::sync::atomic::Ordering::SeqCst);
         *link = Some(vm.clone());
@@ -1669,25 +1682,63 @@ impl Engine {
                 missing.push((digest.to_owned(), media_type.to_owned()));
             }
         }
-        let mut deferred = Vec::new();
-        for (digest, media_type) in &missing {
-            let pending = if cfg!(target_os = "linux") {
-                Some(vm.send_layer_defer(digest, media_type, &self.store.blob_path(digest)?)?)
-            } else {
-                self.defer_layer_fetch(&vm, digest, media_type)?
-            };
-            if let Some(rx) = pending {
-                deferred.push((digest.clone(), media_type.clone(), rx));
-                continue;
+        let send = || -> io::Result<()> {
+            let mut deferred = Vec::new();
+            for (digest, media_type) in &missing {
+                let pending = if cfg!(target_os = "linux") {
+                    Some(vm.send_layer_defer(digest, media_type, &self.store.blob_path(digest)?)?)
+                } else {
+                    self.defer_layer_fetch(&vm, digest, media_type)?
+                };
+                if let Some(rx) = pending {
+                    deferred.push((digest.clone(), media_type.clone(), rx));
+                    continue;
+                }
+                self.push_layer(digest, media_type)?;
             }
-            self.push_layer(digest, media_type)?;
-        }
-        for (digest, media_type, rx) in deferred {
-            if VmLink::fetch_reply(rx).is_err() {
-                self.push_layer(&digest, &media_type)?;
+            for (digest, media_type, rx) in deferred {
+                if VmLink::fetch_reply(rx).is_err() {
+                    self.push_layer(&digest, &media_type)?;
+                }
             }
+            Ok(())
+        };
+        let sent = send();
+        if !missing.is_empty() {
+            self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok(())
+        sent
+    }
+
+    /// The bytes each layer the guest has unpacked takes, by blob digest,
+    /// as `du` counts them: what Docker reports as an image's unpacked
+    /// size. The guest measures them again only after a layer may have
+    /// come or gone, and only while it is awake; otherwise this is what it
+    /// said last, none before it first answers.
+    pub fn unpacked_sizes(&self) -> HashMap<String, u64> {
+        let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
+        let current = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).0 == Some(now);
+        if !current {
+            let _ = self.measure_usage(UNPACKED_WAIT);
+        }
+        self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// What the guest's layers, containers and volumes take on disk, as the
+    /// `KIND NAME BYTES` lines of `Msg::Usage`, measured now; None while the
+    /// VM sleeps or if it does not answer within `wait`.
+    pub fn measure_usage(&self, wait: Duration) -> Option<Vec<String>> {
+        let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
+        let lines = self.awake()?.usage(wait)?;
+        let sizes = lines
+            .iter()
+            .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                ["l", hex, bytes] => Some((format!("sha256:{hex}"), bytes.parse().ok()?)),
+                _ => None,
+            })
+            .collect();
+        *self.unpacked.lock().unwrap_or_else(|e| e.into_inner()) = (Some(now), sizes);
+        Some(lines)
     }
 
     /// The share path and size for `digest`'s store blob when the virtiofs

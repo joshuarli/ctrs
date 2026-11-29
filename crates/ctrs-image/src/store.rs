@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_CONFIG: u64 = 16 << 20;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
@@ -35,6 +35,10 @@ use crate::registry::Platform;
 const ATTESTATION: &str = "attestation-manifest";
 pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub(crate) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+/// The config media types of an image, as containerd tells an image's
+/// manifest from another artifact's.
+const IMAGE_CONFIGS: [&str; 2] = ["application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Layer {
@@ -196,6 +200,31 @@ pub enum Previous {
     /// Its record goes and its blobs stay, as BuildKit's image exporter
     /// forgets it when it names a build's result.
     Forgotten,
+}
+
+/// One manifest of an image, as Docker's containerd store summarizes it
+/// for `docker images`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestSummary {
+    pub digest: String,
+    /// Its descriptor as its index lists it, or the root's own.
+    pub descriptor: Value,
+    /// The manifest, its config and every layer are here.
+    pub available: bool,
+    /// The bytes of it that are here: the manifest, its config, its layers.
+    pub content: u64,
+    pub kind: ManifestKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManifestKind {
+    /// An image for `platform`; `config` and `layers` are empty when its
+    /// manifest is not here.
+    Image { platform: Value, config: String, layers: Vec<String> },
+    /// An attestation of the image manifest `of`.
+    Attestation { of: String },
+    /// Anything else, such as a manifest whose config is not an image's.
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -465,6 +494,120 @@ impl Store {
         image.index_digest = (manifest != root).then(|| root.to_owned());
         image.root = Some(root.to_owned());
         Ok(Some(image))
+    }
+
+    /// Every manifest `image`'s root reaches, in the order its indexes list
+    /// them, as Docker's containerd store walks an image's target. An image
+    /// without a root, or whose root is not here, has the manifest a push of
+    /// it would send.
+    pub fn manifest_summaries(&self, image: &Image) -> Vec<ManifestSummary> {
+        let root = image.root.as_deref().and_then(|r| Some((r, self.read_manifest(r).ok()?)));
+        let Some((root, m)) = root else { return self.record_summary(image).into_iter().collect() };
+        let mut out = Vec::new();
+        if m["manifests"].is_array() {
+            self.index_summaries(&m, &mut BTreeSet::from([root.to_owned()]), &mut out);
+        } else {
+            out.push(self.manifest_summary(json!({"mediaType": media_type(&m, None), "digest": root, "size": self.blob_len(root).unwrap_or(0)}), root));
+        }
+        out
+    }
+
+    fn index_summaries(&self, index: &Value, seen: &mut BTreeSet<String>, out: &mut Vec<ManifestSummary>) {
+        for entry in index["manifests"].as_array().into_iter().flatten() {
+            let Some(digest) = entry["digest"].as_str() else { continue };
+            if !seen.insert(digest.to_owned()) {
+                continue;
+            }
+            let listed = entry["mediaType"].as_str().unwrap_or_default();
+            match self.read_manifest(digest) {
+                Ok(m) if m["manifests"].is_array() => self.index_summaries(&m, seen, out),
+                _ if listed == OCI_INDEX || listed == DOCKER_LIST => {}
+                _ => out.push(self.manifest_summary(entry.clone(), digest)),
+            }
+        }
+    }
+
+    fn manifest_summary(&self, descriptor: Value, digest: &str) -> ManifestSummary {
+        let m = self.read_manifest(digest).ok();
+        let here = |d: &str| self.blob_path(d).is_ok_and(|p| p.is_file());
+        let (mut content, mut available) = (0, false);
+        let (mut config, mut layers) = (String::new(), Vec::new());
+        if let Some(m) = &m {
+            content += self.blob_len(digest).unwrap_or(0);
+            let blobs: Vec<&Value> = std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).collect();
+            available = blobs.iter().all(|b| b["digest"].as_str().is_some_and(here));
+            content += blobs.iter().filter(|b| b["digest"].as_str().is_some_and(here)).filter_map(|b| b["size"].as_u64()).sum::<u64>();
+            config = m["config"]["digest"].as_str().unwrap_or_default().to_owned();
+            layers = m["layers"].as_array().into_iter().flatten().filter_map(|l| l["digest"].as_str()).map(str::to_owned).collect();
+        }
+        let annotations = &descriptor["annotations"];
+        let kind = if annotations["vnd.docker.reference.type"].as_str() == Some(ATTESTATION) {
+            match annotations["vnd.docker.reference.digest"].as_str() {
+                Some(of) => ManifestKind::Attestation { of: of.to_owned() },
+                None => ManifestKind::Unknown,
+            }
+        } else if m.as_ref().is_some_and(|m| m["config"]["mediaType"].as_str().is_some_and(|t| !IMAGE_CONFIGS.contains(&t))) {
+            ManifestKind::Unknown
+        } else {
+            let platform = if descriptor["platform"].is_object() { descriptor["platform"].clone() } else { self.config_platform(&config) };
+            ManifestKind::Image { platform, config, layers }
+        };
+        ManifestSummary { digest: digest.to_owned(), descriptor, available, content, kind }
+    }
+
+    /// The summary of the manifest a push of a rootless `image` sends, made
+    /// from its record and counted as if it were here; None if its config
+    /// is not here.
+    fn record_summary(&self, image: &Image) -> Option<ManifestSummary> {
+        let bytes = crate::registry::record_manifest(self, image).ok()?;
+        let digest = sha256_digest(&bytes);
+        let present: Vec<&Layer> = image.layers.iter().filter(|l| self.blob_path(&l.digest).is_ok_and(|p| p.is_file())).collect();
+        let config_size = self.blob_len(&image.config_digest)?;
+        Some(ManifestSummary {
+            descriptor: json!({"mediaType": OCI_MANIFEST, "digest": digest, "size": bytes.len()}),
+            digest,
+            available: present.len() == image.layers.len(),
+            content: bytes.len() as u64 + config_size + present.iter().map(|l| l.size).sum::<u64>(),
+            kind: ManifestKind::Image {
+                platform: self.config_platform(&image.config_digest),
+                config: image.config_digest.clone(),
+                layers: image.layers.iter().map(|l| l.digest.clone()).collect(),
+            },
+        })
+    }
+
+    /// The OCI platform an image config names, as Docker reads it from a
+    /// config for a manifest its index lists without one.
+    fn config_platform(&self, config: &str) -> Value {
+        let cfg: Value = self.read_config(config).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let mut p = json!({"architecture": cfg["architecture"].as_str().unwrap_or_default(), "os": cfg["os"].as_str().unwrap_or_default()});
+        for (key, field) in [("os.version", "os.version"), ("variant", "variant")] {
+            if let Some(v) = cfg[field].as_str().filter(|v| !v.is_empty()) {
+                p[key] = json!(v);
+            }
+        }
+        p
+    }
+
+    /// `image`'s size as Docker's image inspect counts it: its root when
+    /// that is an index, then its own manifest, its config and its layers,
+    /// whether or not they are here. Without a root, the manifest a push
+    /// would send stands for its own.
+    pub fn inspect_size(&self, image: &Image) -> u64 {
+        let layers: u64 = image.layers.iter().map(|l| l.size).sum();
+        let config = self.blob_len(&image.config_digest).unwrap_or(0);
+        let manifests = match image.root.as_deref().filter(|r| self.blob_path(r).is_ok_and(|p| p.is_file())) {
+            Some(root) => match self.root_identity(root, &image.config_digest) {
+                (manifest, Some(index)) => self.blob_len(&index).unwrap_or(0) + self.blob_len(&manifest).unwrap_or(0),
+                (manifest, None) => self.blob_len(&manifest).unwrap_or(0),
+            },
+            None => crate::registry::record_manifest(self, image).map_or(0, |b| b.len() as u64),
+        };
+        manifests + config + layers
+    }
+
+    fn blob_len(&self, digest: &str) -> Option<u64> {
+        Some(fs::metadata(self.blob_path(digest).ok()?).ok()?.len())
     }
 
     /// The registry identity of an image whose root is `root`: the manifest
@@ -1301,5 +1444,50 @@ mod tests {
         assert_eq!(digests, [Some(format!("c1/tagged@{}", h('i'))), Some(format!("alpine@{}", h('i'))), Some(format!("localhost:5000/q@{}", h('i')))]);
         assert_eq!(groups[0][0].repo_digest(), None, "a tag into another repository has no registry digest until a push");
         assert_eq!(groups[1].iter().map(|i| i.name_digest()).collect::<Vec<_>>(), [None, None, None], "a commit keeps no manifest to name");
+    }
+
+    #[test]
+    fn an_images_manifests_count_what_is_here_as_dockers_store_does() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-summary-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (config, config_size) = put(&serde_json::to_vec(&json!({"os": "linux", "architecture": "arm64", "variant": "v8", "config": {}})).unwrap());
+        let (layer, layer_size) = put(b"layer");
+        let m = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": {"mediaType": IMAGE_CONFIGS[0], "digest": config, "size": config_size}, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": layer_size}]})).unwrap();
+        let (manifest, manifest_size) = put(&m);
+        let absent = format!("sha256:{}", "e".repeat(64));
+        let attestation = format!("sha256:{}", "f".repeat(64));
+        let entries = json!([
+            {"mediaType": OCI_MANIFEST, "digest": absent, "size": 500, "platform": {"os": "linux", "architecture": "amd64"}},
+            {"mediaType": OCI_MANIFEST, "digest": manifest, "size": manifest_size},
+            {"mediaType": OCI_MANIFEST, "digest": attestation, "size": 800, "annotations": {"vnd.docker.reference.type": ATTESTATION, "vnd.docker.reference.digest": manifest}},
+        ]);
+        let (index, index_size) = put(&serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": entries})).unwrap());
+        let image = store.manifest_image("app:1".into(), &index, &manifest).unwrap().unwrap();
+
+        let summaries = store.manifest_summaries(&image);
+        assert_eq!(summaries.iter().map(|m| m.digest.as_str()).collect::<Vec<_>>(), [absent.as_str(), manifest.as_str(), attestation.as_str()], "in index order");
+        let (amd64, here, att) = (&summaries[0], &summaries[1], &summaries[2]);
+        assert_eq!((amd64.available, amd64.content), (false, 0));
+        assert_eq!(amd64.kind, ManifestKind::Image { platform: json!({"os": "linux", "architecture": "amd64"}), config: String::new(), layers: Vec::new() });
+        assert_eq!((here.available, here.content), (true, manifest_size + config_size + layer_size));
+        assert_eq!(here.kind, ManifestKind::Image { platform: json!({"os": "linux", "architecture": "arm64", "variant": "v8"}), config: config.clone(), layers: vec![layer.clone()] }, "a platform its index does not name comes from its config");
+        assert_eq!((att.available, att.content, &att.kind), (false, 0, &ManifestKind::Attestation { of: manifest.clone() }));
+        assert_eq!(store.inspect_size(&image), index_size + manifest_size + config_size + layer_size, "the index, then the image's own manifest, config and layers");
+        assert_eq!(store.inspect_size(&image.tagged("other/app:1".into())), store.inspect_size(&image), "a tag in another repository is the same image");
+
+        let committed = Image { name: "app:2".into(), digest: config.clone(), index_digest: None, root: None, ..image.clone() };
+        let pushed = crate::registry::record_manifest(&store, &committed).unwrap();
+        let [record] = &store.manifest_summaries(&committed)[..] else { panic!("one manifest for an image without a root") };
+        assert_eq!((record.digest.as_str(), record.descriptor["size"].as_u64()), (sha256_digest(&pushed).as_str(), Some(pushed.len() as u64)), "the manifest a push of it sends");
+        assert_eq!((record.available, record.content), (true, pushed.len() as u64 + config_size + layer_size));
+        assert_eq!(store.inspect_size(&committed), record.content);
+        drop(fixture);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
