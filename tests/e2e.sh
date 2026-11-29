@@ -952,7 +952,7 @@ docker buildx rm -f "$BX" >/dev/null 2>&1
 section "registry: login, push, pull"
 REG=$(scratch_dir); export DOCKER_CONFIG_SAVED=${DOCKER_CONFIG:-}
 # A throwaway client config: no keychain, nothing of the user's touched.
-mkdir -p "$REG/cfg"; ln -s ~/.docker/cli-plugins "$REG/cfg/cli-plugins"; mkdir -p "$REG/cfg/contexts"
+mkdir -p "$REG/cfg"; ln -s "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins" "$REG/cfg/cli-plugins"; mkdir -p "$REG/cfg/contexts"
 # macOS's docker CLI falls back to the osxkeychain helper even when credsStore
 # is unset, so give the scratch config its own file-backed helper instead.
 cat > "$REG/cfg/config.json" <<'CFG'
