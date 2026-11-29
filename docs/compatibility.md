@@ -21,7 +21,7 @@ The status shown is the one at the recorded revision. Kubernetes is excluded.
 | Identity | Value |
 | --- | --- |
 | ctrs | Latest recorded Compose and Dev Containers runs: `785ca09`. e2e, buildx and `tests/compat-semantics.sh` runs: D24 lane head `b082f5d` (wire protocol 11) with the 2026-11-28 iocost `Image`: e2e 560/560 with Compose v5.5.0, buildx default 180/180, container 138/138, compat-semantics 854/855 on ctrs, the one miss a public.ecr.aws 429 that passes on rerun. The reference's last full compat-semantics run, at the D19 head, was 762/764 from the Mac; its two misses read host paths through the devbox share, and those sections pass 103/103 with the devbox's own CLI. The initial Compose/ecosystem/e2e run was at `8354088`; that initial Compose run used a guest kernel built 2026-11-16, which predates `guest/kernel/patches/0006`–`0017`. Suite-specific identities are listed below. |
-| ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.47 |
+| ctrs engine | Private data root, 6 CPUs, 6144 MiB; API 1.54 (1.40 minimum) |
 | Reference engine | Docker Engine 29.5.2 (Alpine 3.23 `docker-engine-29.5.2-r0`, containerd 2.2.0, runc 1.4.4), containerd image store (`io.containerd.snapshotter.v1`), API 1.54; the dockerd of an `examples/devbox` container on the same ctrs guest kernel, reached by the Mac client at `tcp://127.0.0.1:23750` through a ctrs published port |
 | docker CLI | 29.10.0 |
 | Compose | v5.5.0 |
@@ -143,7 +143,7 @@ not establish native-client support.
 | import of bzip2, xz and zstd archives | verified | compat-semantics `import-bzip2`, `import-xz`, `import-xz-cut`, `import-zstd`; `import-layer-bzip2-gzipped`, `import-layer-xz-gzipped`, `import-layer-zstd-kept`; `import-bzip2-cut` | decoded by the engine host's `bzip2`, `xz` and `zstd` programs from PATH (macOS ships only `bzip2`); a corrupt bzip2 or zstd stream is worded by that program, not Go's decoder; a cut bzip2 stream fails as `unexpected EOF` |
 | history, inspect | verified | e2e `history*`, `image-inspect-*`; compat-semantics `image-name-*`, `image-path-*`; `import-no-variant`, `inspect-*` | an empty `Variant` is omitted; image ID policy and `Metadata` differ (CTRS-178) |
 | search | verified | e2e `search*` | |
-| image list `Size`, `Manifests`, `Containers` at API 1.47 | verified | compat-semantics `image-size-*`; `image-size-unpacked-at-pull`, `import-size-unpacked` | pulled and imported images count their unpacked layers |
+| image list `Size`, `Manifests`, `Containers` at API 1.47 to 1.54 | verified | compat-semantics `image-size-*`; `image-size-unpacked-at-pull`, `import-size-unpacked`; compat-semantics `api-*` | pulled and imported images count their unpacked layers; `Containers` is counted from 1.51 (-1 before), `Descriptor` from 1.48, `identity` from 1.54 |
 | missing-image errors (`x:latest`, platform wording) | verified | compat-semantics `no-such-image-*` | |
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*`; compat-semantics `images-reference-*` | `reference` matches as Go's `path.Match` does, registry ports included |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
@@ -195,7 +195,9 @@ not establish native-client support.
 | Volume drivers other than local | refused | `api.rs` `volume_create` | |
 | `/_ping`, `/version`, `/info`, `/auth` | verified | e2e engine section, `login*`; compat-semantics `ping-*`, `info-swarm-inactive` | `/info` `ContainersPaused` always 0; `Swarm.LocalNodeState` is `inactive` |
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
-| A request for an API version newer than 1.47 | verified | `http::version_tests` | 400 "client version 1.99 is too new. Maximum supported API version is 1.47"; ctrs serves 1.47 semantics (Docker 29: 1.54), so features after 1.47 are unavailable |
+| A request for an API version outside 1.40–1.54 | verified | `http::version_tests`; compat-semantics `api-version-*` | refused in moby's words (JSON 400; plain text below 1.24) |
+| Each API version's request and response, 1.40–1.54 | verified | compat-semantics `api` section (99 checks against the reference at 1.47 to 1.54) | responses are written in moby's field order; older behaviour is kept behind each version, as moby keeps it |
+| API 1.48–1.53 features: non-zero `GwPriority`, `save`/`load --platform`, `rmi --platform`, image mounts; `Identity` signature and build parts | refused | compat-semantics `api-*` refusal checks | refused with an error rather than ignored (CTRS-193 to 197) |
 | HTTP `Connection: close` and HTTP/1.0 | verified | `conformance/http/connection-close.py`; `http::persistence_tests` | ctrs answers `HTTP/1.1` where Docker answers `HTTP/1.0`, and streams chunked to HTTP/1.0 clients |
 | events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code`; compat-semantics `events-until-replays`, `engine` section (engine stop and start: kill, stop, die and a clean end; `on-failure` restarts at start) | `daemon`, `scope` filters accepted, not applied |
 | system df | verified | e2e `system-df*` | |

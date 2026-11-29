@@ -6,7 +6,7 @@ Verified against git state after CTRS-06/07 deletions. This is a reading map, no
 
 | Crate | Role |
 | --- | --- |
-| `ctrs` | host daemon + CLI (`crates/ctrs/src/`); Docker Engine API 1.47 on a local Unix socket; external `docker` CLI delegation |
+| `ctrs` | host daemon + CLI (`crates/ctrs/src/`); Docker Engine API 1.54 (minimum 1.40) on a local Unix socket; external `docker` CLI delegation |
 | `ctrs-init` | guest agent (PID 1): clone3, cgroups v2, namespaces, mounts, seccomp, netlink, exec/reap |
 | `ctrs-vmm` | VMM backends: `apple.rs` (macOS, Virtualization.framework, `VZNATNetworkDeviceAttachment`) and `process.rs` (Linux native, agent as root child, vsock↔unix sockets) |
 | `ctrs-proto` | bounded host↔guest wire protocol + version negotiation |
@@ -33,7 +33,7 @@ describes the current implementation, not a requirement to retain it.
 
 ## Host daemon, `crates/ctrs/src/daemon/`
 
-- `api.rs` — Docker Engine API 1.47 surface; request routing, ~30 resource families. ctrs-specific routes: guest IP, resources, proxy setting, system df.
+- `api.rs` — Docker Engine API 1.54 surface, versioned down to 1.40 as moby versions it; request routing, ~30 resource families. ctrs-specific routes: guest IP, resources, proxy setting, system df.
 - `http.rs` — hand-written HTTP/1.1: keep-alive, Content-Length + chunked, chunked responses, upgrades for `attach`; thread-per-connection; `MAX_BODY` 8 MiB for JSON endpoints, streamed bodies at any size.
 - `engine.rs` — the container lifecycle state machine (create→start→stop→remove), persisted records; `ops.rs` — API-facing operations; `filters.rs`, `names.rs`, `time.rs`, `logfile.rs`, `health.rs` — supporting pieces.
 - `network.rs` — user networks + IPAM state. `ports.rs` — published TCP/UDP; `dns.rs` — the guest-relay resolver path (`serve_relay` over vsock; the `*.ctrs.local` loopback server is gone); `proxy.rs` — proxy config for registry pulls; `mirror.rs` — registry mirror config; `hostetc.rs`, `hostopts.rs` — host configuration touchpoints.

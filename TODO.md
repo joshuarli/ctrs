@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 193
+Next: 201
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -73,15 +73,6 @@ Next: 193
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-74 · P3 · Engine API 1.47 hides 1.48-1.54 features from clients
-
-- **Area:** ctrs · api
-- **Where:** crates/ctrs/src/daemon/api.rs version
-- **Problem:** Clients negotiate 1.47 with ctrs, so features such as image inspect --platform (1.49) are unavailable (C1 E7).
-- **Recommendation:** Raise the advertised API version as each newer field and endpoint is implemented, with per-version tests.
-- **Fix with:** architect
-- **Effort:** L
-
 ### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
 
 - **Area:** tests · reference
@@ -127,6 +118,42 @@ Next: 193
 - **Fix with:** architect
 - **Effort:** M
 
+### CTRS-193 · P3 · GwPriority: implement Docker 28 gateway choice
+
+- **Area:** engine · networks
+- **Where:** endpoint setup, routing
+- **Problem:** Non-zero GwPriority (API 1.48) is refused: Docker 28 chooses the default gateway by priority then network name and moves it on connect and disconnect (D23).
+- **Recommendation:** Implement the gateway choice in the guest routing and remove the refusal; check multi-network containers against the reference.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-194 · P3 · save and load --platform are refused
+
+- **Area:** engine · images
+- **Where:** save, load
+- **Problem:** API 1.48 platform selection for save and load is refused; Docker writes and reads per-platform archives (D23).
+- **Recommendation:** Implement per-platform archives.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-195 · P3 · rmi --platform is refused
+
+- **Area:** engine · images
+- **Where:** image remove
+- **Problem:** API 1.50 image remove platforms is refused; Docker removes per-platform content (D23).
+- **Recommendation:** Implement per-platform content removal in the store.
+- **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-196 · P3 · Image mounts (--mount type=image) are refused
+
+- **Area:** engine · mounts
+- **Where:** create mounts, guest mount kinds
+- **Problem:** API 1.48 image mounts are refused; they need a new guest mount kind (D23).
+- **Recommendation:** Add an image mount kind backed by the unpacked layers, read-only, as Docker does.
+- **Fix with:** reference-parity
+- **Effort:** M
+
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
 
 - **Area:** upstream · docker cli
@@ -151,42 +178,6 @@ Next: 193
 - **Where:** ctrs-image http_client errors
 - **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake. C12 matched Go for webpki-verified failures (all of Linux; macOS with certs.d or SSL_CERT_FILE) and proxied non-TLS answers. Remaining: macOS platform-verifier wording and the direct-connection non-TLS answer, both waiting on smolith's verifier hook and first-record access (laputa-systems/smolith TODO, filed 2026-11-29); the lead decided against a direct h12tiny-tls-system dependency.
 - **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-167 · P4 · Container ancestor filter treats a registry port as a tag
-
-- **Area:** engine · filters
-- **Where:** container list ancestor filter
-- **Problem:** D20 fixed the images reference filter with a Go path.Match port; the container ancestor filter still uses the old matcher.
-- **Recommendation:** Use the same matcher.
-- **Fix with:** deduplicate
-- **Effort:** S
-
-### CTRS-170 · P4 · tests/e2e.sh depends on PATH bash keeping exported functions
-
-- **Area:** tests · e2e
-- **Where:** tests/e2e.sh export -f pty/scratch_* and bash -c subshells
-- **Problem:** e2e exports functions (export -f) and runs bash -c from PATH. The owner ~/.local/bin/bash is deliberately a /bin/sh wrapper that drops exported functions, so e2e breaks unless lanes put another bash first on PATH (D20).
-- **Recommendation:** Run subshells with "$BASH" (the interpreter running e2e) instead of PATH bash, or stop relying on exported functions; then run e2e with the owner PATH unchanged.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-171 · P4 · exec with unreadable DetachKeys runs; Docker refuses with 400 (E48)
-
-- **Area:** engine · exec
-- **Where:** daemon exec create
-- **Problem:** Docker refuses an exec whose DetachKeys cannot be parsed with 400; ctrs runs it (C12).
-- **Recommendation:** Validate DetachKeys as moby does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-172 · P4 · stats pids_stats lacks limit
-
-- **Area:** engine · stats
-- **Where:** daemon stats
-- **Problem:** Docker includes pids_stats.limit; ctrs omits it (C12).
-- **Recommendation:** Report the pids limit.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -226,24 +217,6 @@ Next: 193
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-179 · P4 · Start refusals Docker makes earlier: exec -u unknown user, workdir that is a file
-
-- **Area:** engine · lifecycle
-- **Where:** exec create, container create
-- **Problem:** Docker refuses exec -u with an unknown user before attaching (ctrs fails in-stream) and a working directory that is a file at create (ctrs fails at start) (D21).
-- **Recommendation:** Move both checks to Docker points.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-180 · P4 · Engine accepts API 1.24 to 1.39, which Docker 29 refuses
-
-- **Area:** engine · api
-- **Where:** API version negotiation
-- **Problem:** Docker 29 refuses API versions below 1.40; ctrs accepts 1.24 to 1.39 (D21).
-- **Recommendation:** Refuse them with Docker wording.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-188 · P4 · Client RSS limit counts the ssh helper the client reaps
 
 - **Area:** tests · client
@@ -277,6 +250,42 @@ Next: 193
 - **Where:** daemon gRPC proxy
 - **Problem:** The proxy rewrites only solves with a moby export to compatibility 0.15, because it reads only each stream first message and cannot tell other RPCs from a SolveRequest (D24).
 - **Recommendation:** Decode the method path to identify Solve and rewrite every export type.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-197 · P4 · Image Identity lacks Signature and Build parts
+
+- **Area:** engine · images
+- **Where:** image inspect Identity
+- **Problem:** API 1.53 Identity carries only Pull (D23).
+- **Recommendation:** Fill Signature from referrers (D24) and Build from build records.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-198 · P4 · D23 small gaps: attach detach keys, h12tiny pilot version, ImageManifestDescriptor after rmi, plain-500 error model
+
+- **Area:** engine · api
+- **Where:** attach, h12tiny pilot, container inspect, error types
+- **Problem:** Attach accepts detach keys Docker refuses with 400; the h12tiny pilot drops the request API version; ImageManifestDescriptor disappears once the image is removed; moby plain-500 refusals ride on Error::Io (D23).
+- **Recommendation:** Match each; give plain refusals their own error variant.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-199 · P4 · client reports broken pipe when an upload is refused early
+
+- **Area:** client · streams
+- **Where:** docker_client streamed uploads
+- **Problem:** When the engine refuses a streamed upload early (load --platform on ctrs) ctrs client prints broken pipe instead of the engine error (D23).
+- **Recommendation:** Read the response on write failure and report it, as the Docker CLI does.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-200 · P4 · compat-semantics said helper uses a fixed temp file; a daemon unit test is flaky
+
+- **Area:** tests
+- **Where:** tests/compat-semantics.sh said; crates/ctrs daemon tests
+- **Problem:** said writes $TMPDIR/cs-said, so concurrent runs sharing TMPDIR collide; one unnamed daemon unit test failed once in six runs under load (D23).
+- **Recommendation:** Use mktemp in said; identify and root-cause the flaky test.
 - **Fix with:** root-cause
 - **Effort:** S
 
