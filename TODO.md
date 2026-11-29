@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 182
+Next: 187
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -91,23 +91,23 @@ Next: 182
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-166 · P3 · Pull progress lacks Download complete/Extracting and unpack is not overlapped
+### CTRS-182 · P3 · Merge the client cp decoder into the engine decoder
 
-- **Area:** engine · pull
-- **Where:** pull progress, Engine::unpack
-- **Problem:** Since CTRS-99 a pull unpacks before completing: postgres:17-alpine pull went 255 to 1,122 ms (pull plus first run unchanged). Progress has no Download complete or Extracting lines, Pull complete comes before the unpack, and the unpack starts only after every layer downloads (D20).
-- **Recommendation:** Unpack each layer as it finishes downloading and emit Docker progress lines in its order; measure against the D20 numbers.
-- **Fix with:** make-it-fast
-- **Effort:** M
-
-### CTRS-168 · P3 · cp into a container refuses bzip2, xz and zstd uploads
-
-- **Area:** engine · archive
-- **Where:** daemon archive PUT; docker_client commands/tar.rs
-- **Problem:** Docker decodes compressed uploads; ctrs refuses them. Import now decodes them with host programs (D20), and the client has its own decoder for cp out.
-- **Recommendation:** Share one decoder between import and cp, and merge the client tar.rs decoder with it.
+- **Area:** client · archive
+- **Where:** docker_client/commands/tar.rs; daemon import decoder
+- **Problem:** Since D22 the engine decodes bzip2, xz and zstd for import and cp uploads with host programs; the client keeps its own decoder for cp out, two owners of one fact.
+- **Recommendation:** Share one decoder module between client and engine.
 - **Fix with:** deduplicate
 - **Effort:** S
+
+### CTRS-183 · P3 · Large-layer pull still about 1 s awake
+
+- **Area:** perf · pull
+- **Where:** agent blob copy, guest unpack
+- **Problem:** After D22 a postgres:17-alpine pull from a local registry takes about 942 ms awake (Docker-comparable work, but D20 base was 255 ms before unpack-at-pull): 600–900 ms decoding the 110 MB layer, 100–140 ms copying it from the share in the agent main loop, 90–130 ms syncfs.
+- **Recommendation:** Read the blob straight from the share instead of copying it in the agent main loop, then stream a large layer into the guest while it downloads; measure paired against D22.
+- **Fix with:** make-it-fast
+- **Effort:** M
 
 ### CTRS-67 · P4 · Plugins over non-unix endpoints
 
@@ -145,15 +145,6 @@ Next: 182
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-165 · P4 · save writes a config.digest annotation Docker omits
-
-- **Area:** engine · images
-- **Where:** docker save index.json
-- **Problem:** For a pulled or committed manifest root ctrs writes a config.digest annotation; Docker writes none there (D20).
-- **Recommendation:** Drop it to match.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-167 · P4 · Container ancestor filter treats a registry port as a tag
 
 - **Area:** engine · filters
@@ -161,15 +152,6 @@ Next: 182
 - **Problem:** D20 fixed the images reference filter with a Go path.Match port; the container ancestor filter still uses the old matcher.
 - **Recommendation:** Use the same matcher.
 - **Fix with:** deduplicate
-- **Effort:** S
-
-### CTRS-169 · P4 · Import stores layers uncompressed where Docker stores gzip
-
-- **Area:** engine · images
-- **Where:** import
-- **Problem:** Docker stores imported layers gzip-compressed (zstd kept); ctrs stores uncompressed tar, so listed sizes differ (D20).
-- **Recommendation:** Store as Docker does.
-- **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-170 · P4 · tests/e2e.sh depends on PATH bash keeping exported functions
@@ -279,4 +261,31 @@ Next: 182
 - **Recommendation:** Route harness pulls through a local pull-through mirror and pick run.py ports dynamically.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### CTRS-184 · P4 · commit stores uncompressed layers and commit/import save no index.json
+
+- **Area:** engine · images
+- **Where:** commit, save
+- **Problem:** Docker gzips committed layers; ctrs stores uncompressed tar. A commit or import has no root, so docker save writes no index.json where Docker writes the full OCI layout (D22).
+- **Recommendation:** Gzip committed layers and give commits and imports a root.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-185 · P4 · Pulls skip registry referrers; provenance=false stores OCI manifest
+
+- **Area:** engine · images
+- **Where:** pull, BuildKit export
+- **Problem:** Docker save lists referrers (io.containerd.manifest.subject) fetched at pull; ctrs fetches none. A BuildKit build with --provenance=false stores an OCI manifest where Docker stores Docker v2 (D22).
+- **Recommendation:** Fetch referrers as the containerd store does; match the manifest media type.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-186 · P4 · Cut bzip2 archive fails as exit status 2 with no text
+
+- **Area:** engine · import
+- **Where:** host-program decoder
+- **Problem:** bzip2 -q prints nothing for a cut stream, so ctrs reports exit status 2: where Docker says unexpected EOF (D22).
+- **Recommendation:** Report a truncated stream as unexpected EOF.
+- **Fix with:** reference-parity
+- **Effort:** S
 
