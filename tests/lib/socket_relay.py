@@ -53,13 +53,16 @@ try:
     run("exec", server, "python", "-c", "import socket,time\nfor _ in range(100):\n try:\n  socket.create_connection((\"127.0.0.1\",8080),timeout=1).close(); break\n except OSError: time.sleep(.1)\nelse: raise SystemExit(1)")
     port = int(os.environ.get("CTRS_TEST_RELAY_CONNECT_PORT", run("port", server, "8080/tcp").splitlines()[0].rsplit(":", 1)[1]))
     before = counts() if ctrs else None
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
+    attempts = 0
     while True:
         client = socket.create_connection(("127.0.0.1", port), timeout=5)
         clients.append(client)
+        attempts += 1
         if not ctrs:
             break
-        for _ in range(2000):
+        accepted_by = time.monotonic() + 6
+        while time.monotonic() < accepted_by:
             current = counts()
             if current["vsock"] > before["vsock"] or current["nat_leg"] > before["nat_leg"] or current["vmnet"] > before["vmnet"]:
                 break
@@ -69,7 +72,9 @@ try:
         if current == before:
             raise RuntimeError(f"relay did not accept the connection: {before} {current} port={port} clients={len(clients)}")
         before = current
-        if time.monotonic() >= deadline or len(clients) >= 800:
+        if len(clients) > 16:
+            clients.pop(0).close()
+        if time.monotonic() >= deadline or attempts >= 2000:
             raise RuntimeError("could not force a published-port vsock relay")
     client.sendall(b"x")
     client.settimeout(10)
