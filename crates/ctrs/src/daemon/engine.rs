@@ -2471,7 +2471,7 @@ impl Engine {
                 if matches!(c.status, Status::Running | Status::Restarting) {
                     Vec::new()
                 } else {
-                    c.spec.bind_sources().filter(|b| !b.made_when_missing).filter_map(|b| Some((PathBuf::from(super::api::shared_source(b.guest)?), b.given.to_owned()))).collect()
+                    c.spec.bind_sources().filter(|b| !b.made_when_missing).filter_map(|b| Some((PathBuf::from(super::api::host_source(b.guest)?), b.given.to_owned()))).collect()
                 }
             };
             if let Some((_, given)) = checked.iter().find(|(path, _)| matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)) {

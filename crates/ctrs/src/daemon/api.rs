@@ -1503,6 +1503,12 @@ pub(super) fn shared_source(guest: &str) -> Option<&str> {
     guest.strip_prefix(MAC_ROOT).filter(|rest| !MAC_ROOT.is_empty() && rest.starts_with('/'))
 }
 
+/// Where the engine host keeps a bind's source, for the daemon to look at:
+/// the Mac's path under the shares, and on a Linux host the path itself.
+pub(super) fn host_source(guest: &str) -> Option<&str> {
+    if cfg!(target_os = "macos") { shared_source(guest) } else { Some(guest) }
+}
+
 /// Where the guest finds a host path given for a bind: the Mac's own under
 /// the shares, else the VM's (on Linux, the host's).
 fn guest_bind_source(src: &str) -> String {
