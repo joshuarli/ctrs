@@ -1579,7 +1579,7 @@ struct LoginRefused {
 /// `https://` first when it has no scheme of its own.
 fn server_host(address: &str) -> String {
     let url = if address.starts_with("https://") || address.starts_with("http://") { address.to_owned() } else { format!("https://{address}") };
-    let authority = Url::parse(&url).map(|u| u.authority).unwrap_or_default();
+    let authority = Url::parse(&url).expect("the address has a scheme").authority;
     authority.rsplit('@').next().unwrap_or("").to_owned()
 }
 

@@ -304,34 +304,49 @@ fn login_without_an_engine_answer_asks_the_registry_itself() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let plain_port = plain.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in plain.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut buf = [0; 4096];
-            let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"c11\"\r\nContent-Length: 2\r\n\r\n{}");
-        }
-    });
     let refusal = |port: u16, cause: &str| {
         let error = format!("Get \"https://127.0.0.1:{port}/v2/\": {cause}");
         let logged = format!("time=\"<time>\" level=info msg=\"Error logging in to endpoint, trying next endpoint\" endpoint=\"{{https://127.0.0.1:{port} 0xc000010000}}\" error={error:?}");
         format!("WARNING! Using --password via the CLI is insecure. Use --password-stdin.\n{logged}\n{error}\n")
     };
     let clock = |stderr: &[u8]| text(stderr).lines().map(|l| if l.starts_with("time=\"") { format!("time=\"<time>\"{}", &l[l.find(" level=").unwrap()..]) } else { l.to_owned() }).map(|l| l + "\n").collect::<String>();
+    let login = |engine: &str, port: u16| client(&["-H", engine, "login", "-u", "c11", "-p", "pw", &format!("127.0.0.1:{port}")], &[]);
     let not_http = version_engine("1.47", || Answer::raw(b"NOT HTTP\r\n\r\n"));
-    for (engine, port, cause) in [
-        ("unix:///nonexistent/x.sock".to_owned(), closed, format!("dial tcp 127.0.0.1:{closed}: connect: connection refused")),
-        ("unix:///nonexistent/x.sock".to_owned(), plain_port, "http: server gave HTTP response to HTTPS client".to_owned()),
-        (not_http.host(), closed, format!("dial tcp 127.0.0.1:{closed}: connect: connection refused")),
-    ] {
-        let out = client(&["-H", &engine, "login", "-u", "c11", "-p", "pw", &format!("127.0.0.1:{port}")], &[]);
+    let refused = format!("dial tcp 127.0.0.1:{closed}: connect: connection refused");
+    for (engine, port, cause) in [("unix:///nonexistent/x.sock".to_owned(), closed, refused.clone()), (not_http.host(), closed, refused)] {
+        let out = login(&engine, port);
         assert_exit(&out, 1);
         assert_eq!((text(&out.stdout), clock(&out.stderr)), (String::new(), refusal(port, &cause)), "{engine} to port {port}");
     }
+    let out = std::thread::scope(|s| {
+        let run = s.spawn(|| login("unix:///nonexistent/x.sock", plain_port));
+        answer_one_plain_http(&plain);
+        run.join().unwrap()
+    });
+    assert_exit(&out, 1);
+    assert_eq!((text(&out.stdout), clock(&out.stderr)), (String::new(), refusal(plain_port, "http: server gave HTTP response to HTTPS client")), "a plain HTTP registry");
     let refuses = version_engine("1.47", || Answer::json("401 Unauthorized", r#"{"message":"login attempt to http://127.0.0.1:9/v2/ failed with status: 401 Unauthorized"}"#));
     let out = client(&["-H", &refuses.host(), "login", "-u", "c11", "-p", "pw", &format!("127.0.0.1:{closed}")], &[]);
     assert_exit(&out, 1);
     assert_eq!(text(&out.stderr), "WARNING! Using --password via the CLI is insecure. Use --password-stdin.\nError response from daemon: login attempt to http://127.0.0.1:9/v2/ failed with status: 401 Unauthorized\n");
+}
+
+/// Answers the one connection a login makes to a plain HTTP registry, as
+/// an HTTP server answers a TLS handshake it cannot read.
+fn answer_one_plain_http(listener: &std::net::TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("the client never reached the plain HTTP registry: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    let mut buf = [0; 4096];
+    let _ = stream.read(&mut buf);
+    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request").unwrap();
 }
 
 /// What Docker CLI 29.10.0 printed for socket paths at and past the

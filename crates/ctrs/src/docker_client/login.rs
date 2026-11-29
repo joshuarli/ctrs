@@ -11,6 +11,7 @@
 use std::io::BufRead;
 use std::io::Read;
 
+use super::api::Api;
 use super::api::ApiError;
 use super::api::Query;
 use super::auth;
@@ -292,16 +293,17 @@ impl Drop for EchoOff {
 /// `POST /auth`: the engine's status line and any identity token. The
 /// outer error is the client's own, before any request.
 fn registry_login(cli: &mut Cli, auth: &AuthConfig) -> Result<Result<(String, String), ApiError>, Failure> {
-    let body = auth.json();
     let api = cli.api()?;
-    let answer = (|| {
-        let mut response = api.request("POST", "/auth", &Query::new(), RequestBody::Bytes { content_type: "application/json", data: body.as_bytes() })?;
-        let bytes = response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?;
-        let value = parse_json(&bytes).map_err(|e| ApiError::Protocol(e.0))?;
-        let text = |key: &str| value.get(key).map(|v| v.text().to_owned()).unwrap_or_default();
-        Ok((text("Status"), text("IdentityToken")))
-    })();
-    Ok(answer)
+    Ok(post_auth(api, auth))
+}
+
+fn post_auth(api: &mut Api, auth: &AuthConfig) -> Result<(String, String), ApiError> {
+    let body = auth.json();
+    let mut response = api.request("POST", "/auth", &Query::new(), RequestBody::Bytes { content_type: "application/json", data: body.as_bytes() })?;
+    let bytes = response.body.read_to_end_limited(1 << 20).map_err(|e| ApiError::body(&e))?;
+    let value = parse_json(&bytes).map_err(|e| ApiError::Protocol(e.0))?;
+    let text = |key: &str| value.get(key).map(|v| v.text().to_owned()).unwrap_or_default();
+    Ok((text("Status"), text("IdentityToken")))
 }
 
 /// `loginClientSide`: the registry checks the credentials, and Docker's
