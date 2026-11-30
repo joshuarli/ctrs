@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 222
+Next: 224
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -9,6 +9,24 @@ Next: 222
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
 - **Effort:** M
+
+### CTRS-222 · P2 · Container starts intermittently fail with "switch user" and an errno setuid never returns
+
+- **Area:** engine · containers
+- **Where:** crates/ctrs-init/src/linux/container.rs:1948 (setgroups/setgid/setuid in the container child); crates/ctrs-init/src/linux/agent.rs (threads the agent starts)
+- **Problem:** On the owner's macOS engine (build db14ef9) nine container starts on 2026-11-30 failed with `runc create failed: unable to start container process: error during container init: switch user: No such file or directory (os error 2)`, `Not a directory (os error 20)` or `File exists (os error 17)` (daemon.log 16:33, 17:32, 19:20-19:21 UTC), for alpine, debian and the ctrs builder image alike, while other starts around them succeeded; a retry a second later works. setgroups, setgid and setuid do not return those errnos. musl implements set*id with __synccall, which misbehaves in a raw-clone'd child when the parent process has other threads (the constraint fsnotify.rs documents), and the agent runs its usage measurement on a thread (`usage_tx`), so a start that overlaps a measurement is the leading suspect. Not yet reproduced on demand.
+- **Recommendation:** Reproduce by starting containers in a loop while `docker system df` or `docker history` run concurrently against an isolated engine; if confirmed, make the container child switch ids with raw syscalls (SYS_setgroups/setresgid/setresuid, as the child is single-threaded) or move the measurement off a thread, and keep the loop as a regression check.
+- **Fix with:** root-cause
+- **Effort:** M
+
+### CTRS-223 · P2 · Move the guest kernel to the latest stable line
+
+- **Area:** guest kernel · security
+- **Where:** guest/kernel/build.sh (KVER 6.18.58), guest/kernel/ctrs.config, guest/kernel/patches/0001-0019, guest/kernel/SOURCE_OFFER.md
+- **Problem:** The guest runs 6.18.58; kernel.org lists stable 7.3.7, 7.2.15 and longterm 6.18.66 (2026-11-30). The owner wants the guest on the latest kernel for security fixes. Measured by the CTRS-20 lane: 7.2.15 and 7.3.7 build and boot with ctrs's patches rebased, but ctrs.config does not apply unchanged on 7.x (on arm64 CONFIG_PREEMPT_VOLUNTARY needs !ARCH_HAS_PREEMPT_LAZY since v7.0; MEMORY_BALLOON, BALLOON_COMPACTION and NF_CT_PROTO_UDPLITE are gone), and 10 of the 19 patches need rebasing or dropping on 7.3.7 (0014-0018, the fsnotify watch-recovery and virtiofs patches, reject every or most hunks). 6.18.66 applies all but 0017 (one hunk) and still needs 0019. A non-LTS line means re-porting the patches every stable cycle.
+- **Recommendation:** Decide the line (latest stable 7.3.y, re-ported each cycle, or longterm 6.18.y point releases); port the config (preemption model) and patches, dropping 0019 where upstream 118a2cf4 is present; requalify with tests/kernel-features.sh, tests/sched-fifo-progress.sh, e2e bind-inotify-* and the full e2e and compat-semantics suites; record the decision and update SOURCE_OFFER.md.
+- **Fix with:** architect
+- **Effort:** L
 
 ### CTRS-14 · P3 · Kache hashes the sparse guest disk during Rust builds
 
