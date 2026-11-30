@@ -687,10 +687,12 @@ fn images(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
 
 /// moby's `Identity` of an image: the repositories its root was pulled
 /// from or pushed to, by containerd's `distribution.source` labels, each
-/// named as `ParseNormalizedNamed` names it. ctrs verifies no signatures
-/// and records no build references, so those parts are never there.
+/// named as `ParseNormalizedNamed` names it, and the builds that made it,
+/// by build ref in order (`daemon/containerd/image_identity.go`). ctrs
+/// verifies no signatures, so `Signature` is never there.
 fn image_identity(engine: &Engine, image: &ctrs_image::Image) -> Option<Value> {
-    let labels = engine.store.source_labels(image.root.as_deref()?).ok()?;
+    let root = image.root.as_deref()?;
+    let labels = engine.store.source_labels(root).unwrap_or_default();
     let mut pulled: Vec<String> = Vec::new();
     for (key, repos) in &labels {
         let Some(host) = key.strip_prefix("containerd.io/distribution.source.") else { continue };
@@ -702,7 +704,18 @@ fn image_identity(engine: &Engine, image: &ctrs_image::Image) -> Option<Value> {
             }
         }
     }
-    (!pulled.is_empty()).then(|| json!({"Pull": pulled.iter().map(|r| json!({"Repository": r})).collect::<Vec<_>>()}))
+    let builds = engine.store.builds(root).unwrap_or_default();
+    if pulled.is_empty() && builds.is_empty() {
+        return None;
+    }
+    let mut identity = serde_json::Map::new();
+    if !pulled.is_empty() {
+        identity.insert("Pull".into(), json!(pulled.iter().map(|r| json!({"Repository": r})).collect::<Vec<_>>()));
+    }
+    if !builds.is_empty() {
+        identity.insert("Build".into(), json!(builds.iter().map(|(build_ref, created)| json!({"Ref": build_ref, "CreatedAt": created})).collect::<Vec<_>>()));
+    }
+    Some(Value::Object(identity))
 }
 
 /// An image's `Manifests` rows, its size and how many containers its
@@ -5391,6 +5404,37 @@ mod network_option_tests {
         for bad in ["bogus", "ctrl-", "ctrl-~", "ctrl-a,,", "ctrl-P", "del"] {
             assert_eq!(detach_key_bytes(bad), None, "Docker 29 refuses {bad:?}");
         }
+    }
+
+    /// moby's `Identity`: the repositories a root was pulled from, and the
+    /// builds that made it, by ref in order (daemon/containerd/
+    /// image_identity.go); none when both are empty.
+    #[test]
+    fn an_images_identity_names_its_builds_and_its_pulls() {
+        let root_dir = std::env::temp_dir().join(format!("ctrs-identity-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root_dir).unwrap()).unwrap();
+        let root = format!("sha256:{}", "6".repeat(64));
+        let image = ctrs_image::Image {
+            name: "app:latest".into(),
+            digest: root.clone(),
+            index_digest: None,
+            config_digest: format!("sha256:{}", "7".repeat(64)),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: Some(root.clone()),
+        };
+        assert_eq!(image_identity(&engine, &image), None, "neither a pull nor a build");
+        engine.store.add_build(&root, "refb", "2026-11-30T10:00:00Z").unwrap();
+        engine.store.add_build(&root, "refa", "2026-11-30T09:00:00Z").unwrap();
+        assert_eq!(
+            image_identity(&engine, &image),
+            Some(json!({"Build": [{"Ref": "refa", "CreatedAt": "2026-11-30T09:00:00Z"}, {"Ref": "refb", "CreatedAt": "2026-11-30T10:00:00Z"}]}))
+        );
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 
     /// Reads one answer's head and its announced body, leaving the

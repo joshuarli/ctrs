@@ -172,12 +172,12 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-197 · P4 · Image Identity lacks Signature and Build parts
+### CTRS-197 · P4 · Image Identity lacks the Signature part
 
 - **Area:** engine · images
 - **Where:** image inspect Identity
-- **Problem:** API 1.53 Identity carries only Pull (D23).
-- **Recommendation:** Fill Signature from referrers (D24) and Build from build records.
+- **Problem:** API 1.53 Identity carries Pull and (since 2026-11-30) Build, but not Signature: moby fills it only by verifying sigstore bundles and simple signing (daemon/containerd image_identity.go imageIdentity policyVerifier), which needs a signature-verification dependency ctrs does not have (D23).
+- **Recommendation:** Decide whether to take a sigstore verification dependency (vet maintenance, weight, license); if yes, fill Signature from referrers (D24) as moby does; if no, record the refusal as permanent in docs/compatibility.md.
 - **Fix with:** reference-parity
 - **Effort:** S
 

@@ -834,6 +834,9 @@ struct Load {
     repo: String,
     tags: Vec<String>,
     names: Vec<String>,
+    /// The solve's `Ref`, which dockerd's exporter keeps as the image's
+    /// build reference (`daemon/internal/builder-next/exporter`).
+    build_ref: String,
 }
 
 /// Exporter attributes carried unchanged to BuildKit's image exporter:
@@ -924,14 +927,14 @@ fn exporter_message(attrs: &[(String, String)]) -> Vec<u8> {
 /// The standalone-BuildKit `image` exporter for one `moby` export:
 /// pushes to the mirror (`store`) and to the user's names (`push`) in one
 /// exporter, so the store and the registry get the same manifest.
-fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Result<(Vec<u8>, Option<Load>), String> {
+fn translate_moby(m: &MobyExport, build_ref: &str, mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Result<(Vec<u8>, Option<Load>), String> {
     let mut targets = Vec::new();
     let mut load = None;
     if m.store {
         let tags = m.names.iter().map(|n| local_tag(n)).collect::<Result<Vec<_>, _>>()?;
         let target = mirror().ok_or("ctrs's image mirror is not listening, so the build cannot load into its image store; the daemon log says why")?;
         targets.push(target.push_ref);
-        load = Some(Load { repo: target.repo, tags, names: m.names.clone() });
+        load = Some(Load { repo: target.repo, tags, names: m.names.clone(), build_ref: build_ref.to_owned() });
     }
     if m.push {
         if m.names.is_empty() {
@@ -991,6 +994,12 @@ fn plan_exports(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>, solv
         put_varint(&mut out, DOCKERD_COMPATIBILITY_VERSION);
         return SolvePlan::Rewrite { msg: out, loads: Vec::new() };
     }
+    let build_ref = fields
+        .iter()
+        .find(|f| f.field == 1 && f.wire == 2)
+        .and_then(|f| std::str::from_utf8(&msg[f.content.0..f.content.1]).ok())
+        .unwrap_or_default()
+        .to_owned();
     let mut replaced = HashMap::new();
     let mut appended = Vec::new();
     let mut loads = Vec::new();
@@ -1002,7 +1011,7 @@ fn plan_exports(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>, solv
             Ok(m) => m,
             Err(e) => return SolvePlan::Refuse(e),
         };
-        let (em, load) = match translate_moby(&m, mirror) {
+        let (em, load) = match translate_moby(&m, &build_ref, mirror) {
             Ok(t) => t,
             Err(e) => return SolvePlan::Refuse(e),
         };
@@ -1501,6 +1510,24 @@ fn annotate_exported(engine: &Engine, images: &[ctrs_image::Image]) {
     }
 }
 
+/// Keeps the solve's `Ref` as each stored image's build reference, as
+/// dockerd's exporter labels its content with `moby/build.ref.REF` and
+/// `{"createdAt": ...}` for the time the build ran
+/// (`daemon/internal/builder-next/exporter/wrapper.go`), which image
+/// inspect's `Identity.Build` reports.
+fn record_builds(engine: &Engine, images: &[ctrs_image::Image], build_ref: &str) {
+    if build_ref.is_empty() {
+        return;
+    }
+    let created = super::time::rfc3339(std::time::SystemTime::now());
+    for image in images {
+        let Some(root) = image.root.as_deref().filter(|r| !r.is_empty()) else { continue };
+        if let Err(e) = engine.store.add_build(root, build_ref, &created) {
+            crate::diag::warn!("builder could not keep its image's build reference", error = e);
+        }
+    }
+}
+
 /// Tags what a successful rewritten solve pushed to the mirror and
 /// returns its response, with the stored image named in it, as the
 /// gRPC-framed bytes to relay. An image a tag held is forgotten, as
@@ -1512,6 +1539,7 @@ fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
             Ok(images) => {
                 config = config.or_else(|| images.first().map(|i| i.config_digest.clone()));
                 annotate_exported(engine, &images);
+                record_builds(engine, &images, &load.build_ref);
             }
             Err(err) => crate::diag::warn!("builder retag failed", error = err),
         }
@@ -2127,6 +2155,39 @@ mod tests {
         out
     }
 
+    /// dockerd's exporter labels what a solve stored with the solve's
+    /// `Ref` and the time it ran (daemon/internal/builder-next/exporter/
+    /// wrapper.go), which image inspect's `Identity.Build` reports.
+    #[test]
+    fn a_solve_keeps_its_ref_with_the_image_it_stored() {
+        let root_dir = std::env::temp_dir().join(format!("ctrs-build-ref-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root_dir).unwrap()).unwrap();
+        let root = format!("sha256:{}", "8".repeat(64));
+        let image = ctrs_image::Image {
+            name: "app:latest".into(),
+            digest: root.clone(),
+            index_digest: None,
+            config_digest: format!("sha256:{}", "9".repeat(64)),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: Some(root.clone()),
+        };
+        record_builds(&engine, std::slice::from_ref(&image), "ref7");
+        let builds = engine.store.builds(&root).unwrap();
+        assert_eq!(builds.keys().collect::<Vec<_>>(), vec!["ref7"]);
+        let created = &builds["ref7"];
+        assert!(created.len() > 20 && created.ends_with('Z'), "an RFC 3339 stamp: {created}");
+        // A solve that named no ref keeps none, and an image with no root has none to keep it on.
+        record_builds(&engine, std::slice::from_ref(&image), "");
+        assert_eq!(engine.store.builds(&root).unwrap().len(), 1);
+        record_builds(&engine, &[ctrs_image::Image { root: None, ..image }], "ref8");
+        std::fs::remove_dir_all(root_dir).unwrap();
+    }
+
     /// The relay reads each request's `:path`, so a `Control/Solve` of any
     /// exporter is rewritten and every other RPC's message is relayed byte
     /// for byte.
@@ -2226,7 +2287,7 @@ mod tests {
     fn a_tagged_load_goes_to_the_mirror_and_keeps_the_latest_tag() {
         let (exporters, fields, loads) = rewritten(plan(&solve(&[("moby", &[("name", "docker.io/library/app"), ("prefer-image-digest", "true")])], &[])));
         assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]))]);
-        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec!["app:latest".into()], names: vec!["docker.io/library/app".into()] }]);
+        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec!["app:latest".into()], names: vec!["docker.io/library/app".into()], build_ref: "ref1".into() }]);
         assert_eq!(fields, vec![1, 5, 13, 16], "the deprecated exporter fields go; the rest stay");
     }
 
@@ -2258,7 +2319,7 @@ mod tests {
     fn an_untagged_build_loads_without_tags() {
         let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[])], &[])));
         assert_eq!(exporters, vec![("image".into(), attrs(&[("name", &format!("{MIRROR}1")), ("push", "true")]))]);
-        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec![], names: vec![] }]);
+        assert_eq!(loads, vec![Load { repo: "b1".into(), tags: vec![], names: vec![], build_ref: "ref1".into() }]);
     }
 
     #[test]
@@ -2363,7 +2424,7 @@ mod tests {
         let index = format!("sha256:{}", "1".repeat(64));
         let config = format!("sha256:{}", "2".repeat(64));
         let given = response(&[("containerimage.digest", &index), ("image.name", &format!("{MIRROR}1,localhost:5000/app:v1"))]);
-        let load = |names: &[&str]| Load { repo: "b1".into(), tags: Vec::new(), names: names.iter().map(|n| n.to_string()).collect() };
+        let load = |names: &[&str]| Load { repo: "b1".into(), tags: Vec::new(), names: names.iter().map(|n| n.to_string()).collect(), build_ref: String::new() };
         let got = rewrite_response(&given, &[load(&["localhost:5000/app:v1"])], Some(&config)).unwrap();
         assert_eq!(response_map(&got), attrs(&[("containerimage.config.digest", &config), ("containerimage.digest", &index), ("image.name", "localhost:5000/app:v1")]));
         // Untagged: moby reports no name; a config digest BuildKit gave stays.

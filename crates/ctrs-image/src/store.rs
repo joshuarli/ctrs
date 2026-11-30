@@ -272,9 +272,14 @@ type Annotations = BTreeMap<String, BTreeMap<String, String>>;
 /// Each manifest's kept registry referrers: subject digest → manifests.
 type Referrers = BTreeMap<String, BTreeSet<String>>;
 
+/// The builds that produced each manifest root: digest → build ref →
+/// the time it ran (RFC 3339 with nanoseconds).
+type Builds = BTreeMap<String, BTreeMap<String, String>>;
+
 const SOURCES: &str = "sources.json";
 const ANNOTATIONS: &str = "annotations.json";
 const REFERRERS: &str = "referrers.json";
+const BUILDS: &str = "buildrefs.json";
 
 /// A registry's host as containerd keys its source labels, the host of
 /// `dummy://REGISTRY`: without the port, and an IPv6 address without its
@@ -376,6 +381,12 @@ impl Store {
             if annotations.len() != annotated {
                 self.write_doc(ANNOTATIONS, &annotations)?;
             }
+            let mut builds: Builds = self.read_doc(BUILDS)?;
+            let built = builds.len();
+            builds.retain(|digest, _| here(digest));
+            if builds.len() != built {
+                self.write_doc(BUILDS, &builds)?;
+            }
             let before = referrers.clone();
             referrers.retain(|subject, of| {
                 of.retain(|r| here(r));
@@ -466,6 +477,26 @@ impl Store {
     /// The annotations of the descriptor `root` was stored under.
     pub fn root_annotations(&self, root: &str) -> io::Result<BTreeMap<String, String>> {
         Ok(self.read_doc::<Annotations>(ANNOTATIONS)?.remove(root).unwrap_or_default())
+    }
+
+    /// Keeps that the build `build_ref` made `root`, run at `created`
+    /// (RFC 3339), as dockerd's exporter labels its content
+    /// (`moby/build.ref.REF` = `{"createdAt": ...}`) and as image
+    /// inspect's `Identity.Build` reports it.
+    pub fn add_build(&self, root: &str, build_ref: &str, created: &str) -> io::Result<()> {
+        let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Builds = self.read_doc(BUILDS)?;
+        let refs = all.entry(root.to_owned()).or_default();
+        if refs.get(build_ref) == Some(&created.to_owned()) {
+            return Ok(());
+        }
+        refs.insert(build_ref.to_owned(), created.to_owned());
+        self.write_doc(BUILDS, &all)
+    }
+
+    /// The builds that made `root`, each with the time it ran.
+    pub fn builds(&self, root: &str) -> io::Result<BTreeMap<String, String>> {
+        Ok(self.read_doc::<Builds>(BUILDS)?.remove(root).unwrap_or_default())
     }
 
     /// One of the store's JSON documents beside the image index; absent
@@ -1260,6 +1291,33 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"do not touch");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_file(&outside).unwrap();
+    }
+
+    /// A build's reference is kept with the manifest root it stored, in
+    /// the order moby reports them, and goes when that root does.
+    #[test]
+    fn a_builds_ref_stays_with_its_root_and_goes_with_it() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-builds-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let digest = format!("sha256:{}", "4".repeat(64));
+        assert!(store.builds(&digest).unwrap().is_empty());
+        store.add_build(&digest, "refb", "2026-11-30T10:00:00Z").unwrap();
+        store.add_build(&digest, "refa", "2026-11-30T09:00:00Z").unwrap();
+        let got: Vec<_> = store.builds(&digest).unwrap().into_iter().collect();
+        assert_eq!(got, vec![("refa".to_owned(), "2026-11-30T09:00:00Z".to_owned()), ("refb".to_owned(), "2026-11-30T10:00:00Z".to_owned())]);
+        // A root the store no longer holds keeps no builds: anything a
+        // collection frees is forgotten with it.
+        let blob = b"x".to_vec();
+        let other = sha256_digest(&blob);
+        let lease = store.lease();
+        let mut writer = lease.blob_writer(&other).unwrap();
+        io::Write::write_all(&mut writer, &blob).unwrap();
+        writer.finish().unwrap();
+        assert!(!store.builds(&digest).unwrap().is_empty(), "the build stays while its root does");
+        // The lease's end collects, freeing the blob and with it the builds.
+        drop(lease);
+        assert!(store.builds(&digest).unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
