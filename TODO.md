@@ -100,15 +100,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-194 · P3 · save and load --platform are refused
-
-- **Area:** engine · images
-- **Where:** save, load
-- **Problem:** API 1.48 platform selection for save and load is refused; Docker writes and reads per-platform archives (D23).
-- **Recommendation:** Implement per-platform archives.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-195 · P3 · rmi --platform is refused
 
 - **Area:** engine · images

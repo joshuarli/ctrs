@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::reference::Reference;
-use crate::store::{Image, Layer, Lease, OCI_CONFIG, OCI_INDEX, OCI_MANIFEST, RunConfig, Store};
+use crate::store::{Image, Layer, Lease, ManifestKind, ManifestSummary, OCI_CONFIG, OCI_INDEX, OCI_MANIFEST, RunConfig, Store};
 
 /// The annotation containerd gives a referrer's descriptor: the digest of
 /// the manifest it refers to.
@@ -118,6 +118,15 @@ pub fn read_tar(src: impl Read, out: impl Write) -> Result<String, IngestError> 
 /// crafted archive cannot park up to MAX_TOTAL bytes in the store by
 /// failing late.
 pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
+    load_selected(store, archive, None)
+}
+
+/// Reads an archive into the store as [`load`] does, keeping the platforms
+/// `want` picks—`docker load --platform`. The manifest those platforms name
+/// is the image's root, as a save of one platform names it, and whatever no
+/// record reaches is collected; an archive that provides none of them
+/// records nothing.
+pub fn load_selected(store: &Store, archive: impl Read, want: Option<&dyn Fn(&Value) -> bool>) -> io::Result<Vec<Image>> {
     struct Ends<R> {
         inner: R,
         ended: bool,
@@ -132,7 +141,7 @@ pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
     let lease = store.lease();
     let mut loaded: Vec<Image> = Vec::new();
     let mut input = Ends { inner: archive, ended: false };
-    let result = load_inner(&lease, &mut input, &mut loaded);
+    let result = load_inner(&lease, &mut input, want, &mut loaded);
     result.map(|()| loaded).map_err(|e| match e.kind() {
         io::ErrorKind::Other | io::ErrorKind::UnexpectedEof if input.ended => io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"),
         _ => e,
@@ -141,7 +150,7 @@ pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
 
 /// The load itself: read every regular file into the store, then verify the
 /// manifest and record its images.
-fn load_inner(lease: &Lease, archive: impl Read, loaded: &mut Vec<Image>) -> io::Result<()> {
+fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) -> bool>, loaded: &mut Vec<Image>) -> io::Result<()> {
     let store = lease.store();
     let mut total: u64 = 0;
     let mut tar = tar::Archive::new(archive);
@@ -180,11 +189,11 @@ fn load_inner(lease: &Lease, archive: impl Read, loaded: &mut Vec<Image>) -> io:
     // Docker's containerd store names every platform and attestation in
     // index.json and only the host platform in manifest.json.
     let roots = match &oci_index {
-        Some(bytes) => oci_roots(store, bytes)?,
+        Some(bytes) => oci_roots(store, bytes, want)?,
         None => Vec::new(),
     };
     let Some(manifest) = manifest else {
-        if roots.is_empty() {
+        if roots.is_empty() && want.is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unrecognized image format"));
         }
         for root in roots {
@@ -201,6 +210,13 @@ fn load_inner(lease: &Lease, archive: impl Read, loaded: &mut Vec<Image>) -> io:
         let (config_digest, _) = lookup(m["Config"].as_str().unwrap_or_default())?;
         let config: Value = serde_json::from_slice(&store.read_config(&config_digest)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
+        // A load of a platform records that platform alone: another's entry
+        // is no image here.
+        if let Some(want) = want
+            && !want(&crate::store::config_platform_of(&config))
+        {
+            continue;
+        }
         let mut layers = Vec::new();
         for l in m["Layers"].as_array().into_iter().flatten() {
             let (digest, size) = lookup(l.as_str().unwrap_or_default())?;
@@ -242,8 +258,10 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 
 /// The roots index.json names, each with the record for this machine's
 /// platform, or its first one. Every platform and attestation stays in the
-/// store with the root.
-fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
+/// store with the root. A load of a platform takes that platform's manifest
+/// as the root, as a save of one platform names it, and names no root whose
+/// platform is not there.
+fn oci_roots(store: &Store, index_json: &[u8], want: Option<&dyn Fn(&Value) -> bool>) -> io::Result<Vec<OciRoot>> {
     let index: Value = serde_json::from_slice(index_json).map_err(|e| invalid(format!("index.json: {e}")))?;
     let mut roots = Vec::new();
     let mut referrers: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
@@ -266,6 +284,14 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
             .filter(|(k, _)| *k != "io.containerd.image.name" && *k != "org.opencontainers.image.ref.name")
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect();
+        let root = match want {
+            None => digest.to_owned(),
+            Some(want) => match chosen_manifest(store, digest, want)? {
+                Some(chosen) => chosen,
+                None => continue,
+            },
+        };
+        let digest = root.as_str();
         if !store.blob_path(digest)?.is_file() {
             return Err(invalid(format!("archive is missing {digest}")));
         }
@@ -273,7 +299,10 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
         if crate::store::image_entries(&content).any(|m| m["manifests"].is_array() || m["mediaType"].as_str().is_some_and(|t| t.contains("index") || t.contains("manifest.list"))) {
             return Err(invalid(format!("index {digest} nests another index, which ctrs does not load")));
         }
-        let image = store.root_image(String::new(), digest).map_err(|e| invalid(format!("archive root {digest}: {e}")))?;
+        let image = store.root_image(String::new(), digest).map_err(|e| match want {
+            Some(_) => invalid(format!("requested platform(s) found, but some content is missing: {e}")),
+            None => invalid(format!("archive root {digest}: {e}")),
+        })?;
         store.annotate_root(digest, kept)?;
         roots.push(OciRoot { image, name });
     }
@@ -283,49 +312,100 @@ fn oci_roots(store: &Store, index_json: &[u8]) -> io::Result<Vec<OciRoot>> {
     Ok(roots)
 }
 
+/// The manifest of a root `root` names for a platform `want` picks: the root
+/// itself when it is a manifest for it, else the first image manifest its
+/// index lists for one; None when it names no such platform.
+fn chosen_manifest(store: &Store, root: &str, want: &dyn Fn(&Value) -> bool) -> io::Result<Option<String>> {
+    let m = store.read_manifest(root)?;
+    if m["manifests"].is_null() {
+        let config = m["config"]["digest"].as_str().unwrap_or_default();
+        let platform = store.read_config(config).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|cfg| crate::store::config_platform_of(&cfg)).unwrap_or(Value::Null);
+        return Ok(want(&platform).then(|| root.to_owned()));
+    }
+    for entry in crate::store::image_entries(&m) {
+        if want(&store.listed_platform(entry)) {
+            return Ok(entry["digest"].as_str().map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// Which platforms of an image a saved archive holds.
+pub enum SavePlatforms<'a> {
+    /// Every platform and attestation the image's root reaches, as the store
+    /// has them.
+    All,
+    /// The ones `want` picks, as `docker save --platform` asks. `single` is
+    /// the request that named one platform: its manifest is then the
+    /// archive's root, as moby's exporter writes one (`index.json` names the
+    /// manifest, not the index).
+    Only { want: &'a dyn Fn(&Value) -> bool, single: bool },
+}
+
+impl std::fmt::Debug for SavePlatforms<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SavePlatforms::All => f.write_str("All"),
+            SavePlatforms::Only { single, .. } => f.debug_struct("Only").field("single", single).finish(),
+        }
+    }
+}
+
 /// Writes `images` as one archive `docker load` reads back: Docker's
 /// `manifest.json` for each image's platform and, for images kept with
 /// their root, an OCI layout whose `index.json` names that root, with
 /// every blob it reaches that the store has, as Docker's containerd store
 /// writes it.
 pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> {
+    save_selected(store, images, SavePlatforms::All, out)
+}
+
+/// Writes `images` as [`save`] does, holding the platforms `platforms`
+/// picks: only their manifests, configs and layers, as moby's `ExportImage`
+/// narrows an archive with containerd's `archive.WithPlatform`.
+pub fn save_selected(store: &Store, images: &[Image], platforms: SavePlatforms<'_>, out: impl Write) -> io::Result<()> {
     let mut tar = tar::Builder::new(out);
     let mut written: Vec<String> = Vec::new();
     let mut manifest = Vec::new();
     let mut index = Vec::new();
     let mut referrers = std::collections::BTreeMap::new();
     let blob = |d: &str| format!("blobs/sha256/{}", d.strip_prefix("sha256:").unwrap_or(d));
-    for image in images {
-        let Some(root) = image.root.as_deref() else { continue };
-        for d in store.root_blobs(root) {
-            if !written.contains(&d) && store.blob_path(&d)?.is_file() {
-                written.push(d);
+    let exported = images.iter().map(|i| export_of(store, i, &platforms)).collect::<io::Result<Vec<Exported>>>()?;
+    for e in &exported {
+        for d in &e.blobs {
+            if !written.contains(d) && store.blob_path(d)?.is_file() {
+                written.push(d.clone());
             }
         }
-        index.push(index_entry(store, image, root)?);
-        for (subject, referrer) in store.root_referrers(root)? {
-            referrers.insert(referrer.clone(), referrer_entry(store, &subject, &referrer)?);
+        if let Some(descriptor) = &e.descriptor {
+            index.push(descriptor.clone());
+        }
+        for root in &e.roots {
+            for (subject, referrer) in store.root_referrers(root)? {
+                referrers.insert(referrer.clone(), referrer_entry(store, &subject, &referrer)?);
+            }
         }
     }
     index.extend(referrers.into_values());
     // Images that share a config are one entry with several tags.
-    let mut by_config: Vec<(&Image, Vec<String>)> = Vec::new();
-    for i in images {
-        match by_config.iter_mut().find(|(first, _)| first.config_digest == i.config_digest) {
-            Some((_, tags)) => tags.push(i.name.clone()),
-            None => by_config.push((i, if i.is_dangling() { vec![] } else { vec![i.name.clone()] })),
+    let mut by_config: Vec<(&str, &[Layer], Vec<String>)> = Vec::new();
+    for e in &exported {
+        let Some((config, layers, tags)) = &e.legacy else { continue };
+        match by_config.iter_mut().find(|(first, _, _)| *first == config.as_str()) {
+            Some((_, _, held)) => held.extend(tags.iter().cloned()),
+            None => by_config.push((config.as_str(), layers.as_slice(), tags.clone())),
         }
     }
-    for (image, tags) in &by_config {
-        for d in std::iter::once(&image.config_digest).chain(image.layers.iter().map(|l| &l.digest)) {
-            if !written.contains(d) {
-                written.push(d.clone());
+    for (config, layers, tags) in &by_config {
+        for d in std::iter::once(*config).chain(layers.iter().map(|l| l.digest.as_str())) {
+            if !written.iter().any(|w| w == d) {
+                written.push(d.to_owned());
             }
         }
         manifest.push(SavedImage {
-            config: blob(&image.config_digest),
+            config: blob(config),
             repo_tags: (!tags.is_empty()).then(|| tags.iter().map(|t| tagged(t)).collect()),
-            layers: image.layers.iter().map(|l| blob(&l.digest)).collect(),
+            layers: layers.iter().map(|l| blob(&l.digest)).collect(),
         });
     }
     // As containerd's exporter writes the layout: its directories, then
@@ -361,6 +441,80 @@ struct SavedImage {
     layers: Vec<String>,
 }
 
+/// One image's place in a saved archive: the descriptor `index.json` names,
+/// the blobs to write, the roots whose referrers go with it, and the record
+/// `manifest.json` is written from.
+struct Exported {
+    descriptor: Option<Descriptor>,
+    blobs: Vec<String>,
+    roots: Vec<String>,
+    legacy: Option<(String, Vec<Layer>, Vec<String>)>,
+}
+
+/// What `image` holds in an archive of `platforms`.
+fn export_of(store: &Store, image: &Image, platforms: &SavePlatforms<'_>) -> io::Result<Exported> {
+    let tags = if image.is_dangling() { Vec::new() } else { vec![image.name.clone()] };
+    let own = || Some((image.config_digest.clone(), image.layers.clone(), tags.clone()));
+    let Some(root) = image.root.as_deref() else {
+        // A record with no root here (a commit, an import) is the manifest a
+        // push of it sends: only manifest.json carries it, whatever platform
+        // was asked for.
+        let blobs: Vec<String> = std::iter::once(image.config_digest.clone()).chain(image.layers.iter().map(|l| l.digest.clone())).filter(|d| store.blob_path(d).is_ok_and(|p| p.is_file())).collect();
+        return Ok(Exported { descriptor: None, blobs, roots: Vec::new(), legacy: own() });
+    };
+    let SavePlatforms::Only { want, single } = platforms else {
+        return Ok(Exported { descriptor: Some(index_entry(store, image, root)?), blobs: store.root_blobs(root).into_iter().collect(), roots: vec![root.to_owned()], legacy: own() });
+    };
+    // The manifests of a root whose platform was asked for, in the order its
+    // index lists them, as containerd's exporter walks an image's target.
+    let chosen: Vec<ManifestSummary> = store
+        .manifest_summaries(image)
+        .into_iter()
+        .filter(|m| m.available && matches!(&m.kind, ManifestKind::Image { platform, .. } if want(platform)))
+        .collect();
+    if chosen.is_empty() {
+        // A platform the image does not have here: the archive names the root
+        // and carries no more of it, as containerd's exporter skips content
+        // it does not have.
+        return Ok(Exported { descriptor: Some(index_entry(store, image, root)?), blobs: vec![root.to_owned()], roots: vec![root.to_owned()], legacy: own() });
+    }
+    // manifest.json names the first platform exported, as containerd's
+    // manifestsRecord writes the one its exporter chose.
+    let legacy = store.manifest_image(image.name.clone(), root, &chosen[0].digest)?.map(|r| (r.config_digest, r.layers, tags));
+    let (descriptor, blobs, roots) = if *single {
+        let first = &chosen[0];
+        (Some(narrowed_entry(store, image, &first.descriptor, &first.digest)?), store.root_blobs(&first.digest).into_iter().collect(), vec![first.digest.clone()])
+    } else {
+        let mut blobs = vec![root.to_owned()];
+        let mut roots = vec![root.to_owned()];
+        for m in &chosen {
+            blobs.extend(store.root_blobs(&m.digest));
+            roots.push(m.digest.clone());
+        }
+        (Some(index_entry(store, image, root)?), blobs, roots)
+    };
+    Ok(Exported { descriptor, blobs, roots, legacy })
+}
+
+/// index.json's entry for one manifest of an image, as containerd's exporter
+/// lists a requested platform: the descriptor its index lists, with the
+/// image's name appended.
+fn narrowed_entry(store: &Store, image: &Image, listed: &Value, digest: &str) -> io::Result<Descriptor> {
+    let mut annotations: std::collections::BTreeMap<String, String> = listed["annotations"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
+    if let Some(r) = Reference::parse(&image.name).ok().filter(|r| !r.is_digest() && !image.is_dangling()) {
+        annotations.insert("io.containerd.image.name".into(), format!("{}/{}:{}", r.registry, r.repository, r.reference));
+        annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
+    }
+    annotations.extend(store.source_labels(digest)?);
+    let content = store.read_manifest(digest)?;
+    let media_type = listed["mediaType"].as_str().map(str::to_owned).unwrap_or_else(|| crate::store::media_type(&content, None));
+    let size = match listed["size"].as_u64() {
+        Some(size) => size,
+        None => std::fs::metadata(store.blob_path(digest)?)?.len(),
+    };
+    Ok(Descriptor { media_type, digest: digest.to_owned(), size, annotations, platform: listed["platform"].is_object().then(|| listed["platform"].clone()), artifact_type: None })
+}
+
 /// `index.json`, its fields in the order of the OCI types Docker writes.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -370,7 +524,7 @@ struct Layout {
     manifests: Vec<Descriptor>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Descriptor {
     media_type: String,
@@ -378,6 +532,8 @@ struct Descriptor {
     size: u64,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     annotations: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact_type: Option<String>,
 }
@@ -395,7 +551,7 @@ fn index_entry(store: &Store, image: &Image, root: &str) -> io::Result<Descripto
         annotations.insert("org.opencontainers.image.ref.name".into(), r.reference.clone());
     }
     annotations.extend(store.source_labels(root)?);
-    Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations, artifact_type: None })
+    Ok(Descriptor { media_type, digest: root.to_owned(), size, annotations, platform: None, artifact_type: None })
 }
 
 /// index.json's entry for a referrer kept with `subject`, as containerd's
@@ -408,6 +564,7 @@ fn referrer_entry(store: &Store, subject: &str, referrer: &str) -> io::Result<De
         digest: referrer.to_owned(),
         size: std::fs::metadata(store.blob_path(referrer)?)?.len(),
         annotations: std::collections::BTreeMap::from([(SUBJECT.to_owned(), subject.to_owned())]),
+        platform: None,
         artifact_type: m["artifactType"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
     })
 }
@@ -1128,6 +1285,78 @@ mod tests {
             assert_eq!(blob_count(&dir), 0, "removing the image frees all its root holds");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// The platforms a save holds: `docker save --platform` writes the
+    /// manifest it was asked for as the root, with its config and layers
+    /// alone, and every platform asked for with the image's index.
+    #[test]
+    fn a_saved_platform_holds_that_platform_alone() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let amd = l.image("amd64");
+        let arm = l.image("arm64");
+        let index = l.index(vec![amd.clone(), arm.clone()]);
+        let root = index["digest"].as_str().unwrap().to_owned();
+        load(&store, l.tar(index, Some("docker.io/library/multi:latest"), None).as_slice()).unwrap();
+        let image = store.find("multi:latest").unwrap().unwrap();
+        let arm64 = |p: &Value| p["architecture"] == json!("arm64");
+        let names = |tarball: &[u8]| -> Vec<String> { tar::Archive::new(tarball).entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect() };
+        let path_of = |d: &Value| format!("blobs/sha256/{}", &d["digest"].as_str().unwrap()[7..]);
+        let (arm_manifest, amd_manifest) = (path_of(&arm), path_of(&amd));
+        let arm_manifest_digest = arm["digest"].as_str().unwrap().to_owned();
+
+        let mut one = Vec::new();
+        save_selected(&store, std::slice::from_ref(&image), SavePlatforms::Only { want: &arm64, single: true }, &mut one).unwrap();
+        let saved = saved_index(&one);
+        assert_eq!(saved["manifests"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["manifests"][0]["digest"], json!(arm_manifest_digest), "the platform's manifest is the root");
+        assert_eq!(saved["manifests"][0]["platform"], json!({"os": "linux", "architecture": "arm64"}));
+        assert_eq!(saved["manifests"][0]["annotations"]["io.containerd.image.name"], json!("docker.io/library/multi:latest"));
+        let held = names(&one);
+        assert!(held.contains(&arm_manifest), "{held:?}");
+        assert!(!held.contains(&amd_manifest) && !held.iter().any(|n| n.ends_with(&root[7..])), "the other platform and the index stay out: {held:?}");
+        assert_eq!(held.iter().filter(|n| n.starts_with("blobs/sha256/") && n.len() > "blobs/sha256/".len()).count(), 3, "that manifest, its config and its layer");
+
+        let mut both = Vec::new();
+        let any = |_: &Value| true;
+        save_selected(&store, std::slice::from_ref(&image), SavePlatforms::Only { want: &any, single: false }, &mut both).unwrap();
+        assert_eq!(saved_index(&both)["manifests"][0]["digest"], json!(root), "several platforms keep the image's index");
+        let held = names(&both);
+        assert!(held.contains(&arm_manifest) && held.contains(&amd_manifest), "{held:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `docker load --platform` records that platform alone: its manifest is
+    /// the image's root and nothing else the archive held stays.
+    #[test]
+    fn a_load_of_a_platform_keeps_that_platform_alone() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut l = Layout::new();
+        let amd = l.image("amd64");
+        let arm = l.image("arm64");
+        let index = l.index(vec![amd.clone(), arm.clone()]);
+        let root = index["digest"].as_str().unwrap().to_owned();
+        let archive = l.tar(index, Some("docker.io/library/one:latest"), None);
+        let arm64 = |p: &Value| p["architecture"] == json!("arm64");
+        let loaded = load_selected(&store, archive.as_slice(), Some(&arm64)).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let image = store.find("one:latest").unwrap().unwrap();
+        assert_eq!((image.platform.as_str(), image.digest.as_str(), image.root.as_deref()), ("linux/arm64", arm["digest"].as_str().unwrap(), Some(arm["digest"].as_str().unwrap())));
+        assert!(!store.blob_path(&root).unwrap().is_file(), "the archive's index went with the platform not kept");
+        assert!(!store.blob_path(amd["digest"].as_str().unwrap()).unwrap().is_file(), "the other platform's manifest too");
+        assert_eq!(blob_count(&dir), 3, "that platform's manifest, its config and its layer");
+
+        // An archive that provides none of the platforms records nothing.
+        let windows = |p: &Value| p["os"] == json!("windows");
+        let mut again = Layout::new();
+        let amd = again.image("amd64");
+        let archive = again.tar(amd, Some("docker.io/library/one:latest"), None);
+        assert!(load_selected(&store, archive.as_slice(), Some(&windows)).unwrap().is_empty());
+        assert!(store.find("one:latest").unwrap().is_some(), "the image already here stays");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A save writes a root's descriptor as it was stored, as Docker's

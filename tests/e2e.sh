@@ -931,6 +931,108 @@ t load-stdin "Loaded image" "$BASH" -c "$D rmi ctrs-test/alp:v1 >/dev/null; $D l
 code load-garbage 1 "$BASH" -c "echo nope | $D load"
 $D rmi ctrs-test/alp:v1 >/dev/null 2>&1; scratch_remove "$IMD"
 
+section "images: one platform of a multi-platform image"
+# A two-platform image built here, so no registry is needed: one index over a
+# linux/amd64 and a linux/arm64 manifest, each with its own config and layer,
+# in the layout `docker save` writes. `save --platform` writes the one
+# platform and `load --platform` keeps the one platform (CTRS-194).
+MPD=$(scratch_dir)
+cat > "$MPD/mp.py" <<'PYMP'
+import hashlib, io, json, os, sys, tarfile
+
+MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+CONFIG = "application/vnd.oci.image.config.v1+json"
+INDEX = "application/vnd.oci.image.index.v1+json"
+
+
+def build(out):
+    files = {}
+
+    def blob(data):
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        files["blobs/sha256/" + digest[7:]] = data
+        return digest
+
+    descriptors = []
+    for arch in ("amd64", "arm64"):
+        layer = ("layer-" + arch).encode()
+        config = json.dumps({"os": "linux", "architecture": arch, "created": "2026-01-01T00:00:00Z",
+                             "config": {"Cmd": ["/bin/sh"]},
+                             "rootfs": {"type": "layers",
+                                        "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]}}).encode()
+        cfg, lay = blob(config), blob(layer)
+        manifest = json.dumps({"schemaVersion": 2, "mediaType": MANIFEST,
+                               "config": {"mediaType": CONFIG, "digest": cfg, "size": len(config)},
+                               "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                                           "digest": lay, "size": len(layer)}]}).encode()
+        digest = blob(manifest)
+        descriptors.append({"mediaType": MANIFEST, "digest": digest, "size": len(manifest),
+                            "platform": {"os": "linux", "architecture": arch}})
+    index = json.dumps({"schemaVersion": 2, "mediaType": INDEX, "manifests": descriptors}).encode()
+    root = blob(index)
+    files["oci-layout"] = b'{"imageLayoutVersion":"1.0.0"}'
+    files["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [{
+        "mediaType": INDEX, "digest": root, "size": len(index),
+        "annotations": {"io.containerd.image.name": "docker.io/library/ctrs-test/mp:1",
+                        "org.opencontainers.image.ref.name": "1"}}]}).encode()
+    with tarfile.open(os.path.join(out, "mp.tar"), "w") as tar:
+        for name, data in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+
+
+def describe(path):
+    """roots, the root's kind, and the blobs by kind: one line, no digests."""
+    with tarfile.open(path) as tar:
+        roots = json.load(tar.extractfile("index.json"))["manifests"]
+        kinds = {}
+        for member in tar.getmembers():
+            if not (member.isfile() and member.name.startswith("blobs/sha256/")):
+                continue
+            data = tar.extractfile(member).read()
+            try:
+                doc = json.loads(data)
+            except ValueError:
+                doc = None
+            kind = "opaque"
+            if isinstance(doc, dict):
+                if "manifests" in doc:
+                    kind = "index"
+                elif "config" in doc and "layers" in doc:
+                    kind = "manifest"
+                elif "architecture" in doc:
+                    kind = "config:" + doc["architecture"]
+            kinds[kind] = kinds.get(kind, 0) + 1
+        platform = (roots[0].get("platform") or {})
+        root = roots[0].get("mediaType", "")
+        kind = "index" if "index" in root else "manifest"
+        if platform:
+            kind += "/" + platform.get("architecture", "")
+        print("roots=%d root=%s blobs=%s" % (len(roots), kind, ",".join("%s=%d" % (k, kinds[k]) for k in sorted(kinds))))
+
+
+if sys.argv[1] == "build":
+    build(sys.argv[2])
+else:
+    describe(sys.argv[2])
+PYMP
+python3 "$MPD/mp.py" build "$MPD"
+t mp-built "roots=1 root=index blobs=config:amd64=1,config:arm64=1,index=1,manifest=2,opaque=2" python3 "$MPD/mp.py" describe "$MPD/mp.tar"
+$D rmi -f ctrs-test/mp:1 >/dev/null 2>&1
+t mp-load "Loaded image: ctrs-test/mp:1" $D load -i "$MPD/mp.tar"
+t mp-whole "$(python3 "$MPD/mp.py" describe "$MPD/mp.tar")" "$BASH" -c "'$D' save -o '$MPD/whole.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/whole.tar'"
+t mp-save-platform "roots=1 root=manifest/arm64 blobs=config:arm64=1,manifest=1,opaque=1" "$BASH" -c "'$D' save --platform linux/arm64 -o '$MPD/arm.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/arm.tar'"
+t mp-save-missing "does not provide the specified platform (linux/arm/v7)" $D save --platform linux/arm/v7 -o "$MPD/none.tar" ctrs-test/mp:1
+$D rmi -f ctrs-test/mp:1 >/dev/null 2>&1
+t mp-load-platform "Loaded image: ctrs-test/mp:1" $D load --platform linux/arm64 -i "$MPD/mp.tar"
+t mp-loaded-one-platform "roots=1 root=manifest blobs=config:arm64=1,manifest=1,opaque=1" "$BASH" -c "'$D' save -o '$MPD/kept.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/kept.tar'"
+$D rmi -f ctrs-test/mp:1 >/dev/null 2>&1
+t mp-load-missing "no images providing the requested platform(s) found: [linux/arm/v7]" $D load --platform linux/arm/v7 -i "$MPD/mp.tar"
+$D image prune -f --filter label=ctrs-e2e=mp >/dev/null 2>&1
+scratch_remove "$MPD"
+
 section "images: dangling"
 # An image that loses its last name to a tag, a commit or a load, or to
 # `rmi -f` while a container uses it, stays as <none>:<none>: dangling=true

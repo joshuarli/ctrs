@@ -225,19 +225,23 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             return pull(req, engine, w);
         }
         ("POST", "/images/load") => {
-            if let Err(e) = platform_archive_refusal(req, "load") {
-                http::close_after_answer();
-                error(w, e)?;
-                return Ok(Next::Close);
-            }
-            return image_load(req, engine, w, r);
+            let platforms = match requested_platforms(req, "platform", "1.48", "1.52") {
+                Ok(platforms) => platforms,
+                Err(e) => {
+                    http::close_after_answer();
+                    error(w, e)?;
+                    return Ok(Next::Close);
+                }
+            };
+            return image_load(req, engine, &platforms, w, r);
         }
         ("GET", "/images/get") => {
-            if let Err(e) = platform_archive_refusal(req, "save") {
-                return reply(w, Err(e), 200);
-            }
+            let platforms = match requested_platforms(req, "platform", "1.48", "1.52") {
+                Ok(platforms) => platforms,
+                Err(e) => return reply(w, Err(e), 200),
+            };
             let names: Vec<String> = req.queries("names").map(str::to_owned).collect();
-            return image_save(engine, &names, w);
+            return image_save(engine, &names, &platforms, w);
         }
         ("POST", "/containers/create") => {
             if let Some(made) = super::builder::create_for_buildx(engine, req.query("name")) {
@@ -264,10 +268,11 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             }
         } else if let Some(name) = rest.strip_suffix("/get") {
             if m == "GET" {
-                if let Err(e) = platform_archive_refusal(req, "save") {
-                    return reply(w, Err(e), 200);
-                }
-                return image_save(engine, &[name.to_owned()], w);
+                let platforms = match requested_platforms(req, "platform", "1.48", "1.52") {
+                    Ok(platforms) => platforms,
+                    Err(e) => return reply(w, Err(e), 200),
+                };
+                return image_save(engine, &[name.to_owned()], &platforms, w);
             }
         } else if let Some(name) = rest.strip_suffix("/push") {
             if m == "POST" {
@@ -1036,17 +1041,10 @@ pub(super) fn platform_image(engine: &Engine, image: &ctrs_image::Image, p: &Oci
     })
 }
 
-/// Saving or loading one platform of an image, from API 1.48, writes or
-/// reads only that platform's manifest; ctrs's archives hold the whole
-/// image, so a platform it is asked for is refused, never ignored.
-fn platform_archive_refusal(req: &Request, what: &str) -> Result<(), Error> {
-    match requested_platforms(req, "platform", "1.48", "1.52")?.as_slice() {
-        [] => Ok(()),
-        platforms => Err(Error::BadRequest(format!(
-            "ctrs cannot {what} one platform of an image yet ({}): {what} it whole, without --platform",
-            platforms.iter().map(OciPlatform::format_all).collect::<Vec<_>>().join(", ")
-        ))),
-    }
+/// The platforms a request names, as moby's errors list them: Go's `%v` of
+/// a `[]string` of `platforms.FormatAll`.
+fn platform_names(platforms: &[OciPlatform]) -> String {
+    format!("[{}]", platforms.iter().map(OciPlatform::format_all).collect::<Vec<_>>().join(" "))
 }
 
 /// containerd's `platforms.Normalize` for the architectures it renames.
@@ -1201,9 +1199,23 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
     Ok(Some(name))
 }
 
-/// `docker load`: an image archive, streamed into the store.
-fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
-    let loaded = ctrs_image::archive::load(&engine.store, http::Body::new(req, r));
+/// `docker load`: an image archive, streamed into the store, holding the
+/// platforms the request names (Docker's from API 1.48), else every platform
+/// the archive names.
+fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
+    let body = http::Body::new(req, r);
+    let loaded = if platforms.is_empty() {
+        ctrs_image::archive::load(&engine.store, body)
+    } else {
+        ctrs_image::archive::load_selected(&engine.store, body, Some(&want))
+    };
+    // As moby's LoadImage, an archive that provides none of the platforms
+    // asked for is an error once the import is done, in the stream.
+    let loaded = match (loaded, platforms.is_empty()) {
+        (Ok(images), false) if images.is_empty() => Err(io::Error::new(io::ErrorKind::NotFound, format!("no images providing the requested platform(s) found: {}", platform_names(platforms)))),
+        (loaded, _) => loaded,
+    };
     match loaded {
         Ok(images) => {
             http::begin_stream(w, 200, "application/json")?;
@@ -1415,14 +1427,30 @@ fn import_platform(p: &str) -> Result<(String, Option<String>), Error> {
     Ok((arch.to_owned(), variant))
 }
 
-/// `docker save`: the named images as one archive.
-fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Result<Next> {
+/// `docker save`: the named images as one archive, holding the platforms the
+/// request names (Docker's from API 1.48), else every platform the store has.
+fn image_save(engine: &Engine, names: &[String], platforms: &[OciPlatform], w: &mut UnixStream) -> io::Result<Next> {
+    let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
     let mut images = Vec::new();
     for n in names {
-        match find_image(engine, n) {
-            Ok(i) => images.push(i),
+        let image = match find_image(engine, n) {
+            Ok(image) => image,
             Err(e) => return reply(w, Err(e), 200),
+        };
+        // moby's ExportImage answers a platform the image does not provide
+        // with "no suitable export target found", before the archive starts.
+        if let Some(missing) = platforms.iter().find(|asked| platform_image(engine, &image, asked).is_none()) {
+            return reply(
+                w,
+                Err(Error::NotFound(format!(
+                    "no suitable export target found: image with reference {} was found but does not provide the specified platform ({})",
+                    familiar(&image.name),
+                    missing.format_all()
+                ))),
+                200,
+            );
         }
+        images.push(image);
     }
     http::begin_stream(w, 200, "application/x-tar")?;
     struct Chunked<'a>(&'a mut UnixStream);
@@ -1436,7 +1464,12 @@ fn image_save(engine: &Engine, names: &[String], w: &mut UnixStream) -> io::Resu
         }
     }
     let out = io::BufWriter::with_capacity(256 * 1024, Chunked(w));
-    ctrs_image::archive::save(&engine.store, &images, out)?;
+    let chosen = match platforms.len() {
+        0 => ctrs_image::archive::SavePlatforms::All,
+        1 => ctrs_image::archive::SavePlatforms::Only { want: &want, single: true },
+        _ => ctrs_image::archive::SavePlatforms::Only { want: &want, single: false },
+    };
+    ctrs_image::archive::save_selected(&engine.store, &images, chosen, out)?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
@@ -5447,4 +5480,284 @@ mod resource_tests {
             assert!(check_platform_fields(&ok).is_ok(), "{ok}");
         }
     }
+}
+
+
+/// `docker save --platform` and `docker load --platform` over the API,
+/// against a store holding one image with a linux/amd64 and a linux/arm64
+/// manifest over one index.
+#[cfg(test)]
+mod platform_archive_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+    const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+    const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ctrs-platform-{name}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn blob(files: &mut Vec<(String, Vec<u8>)>, bytes: &[u8]) -> String {
+        let digest = ctrs_image::store::sha256_digest(bytes);
+        files.push((format!("blobs/sha256/{}", &digest[7..]), bytes.to_vec()));
+        digest
+    }
+
+    /// One platform's config, layer and manifest: the manifest's digest with
+    /// its size, then the config's and the layer's digests.
+    fn platform(files: &mut Vec<(String, Vec<u8>)>, arch: &str) -> (String, u64, String, String) {
+        let config = serde_json::to_vec(&json!({"os": "linux", "architecture": arch, "created": "2026-01-01T00:00:00Z", "config": {"Cmd": ["/bin/true"]}, "rootfs": {"type": "layers", "diff_ids": []}})).unwrap();
+        let layer = format!("layer-{arch}").into_bytes();
+        let config_digest = blob(files, &config);
+        let layer_digest = blob(files, &layer);
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": OCI_CONFIG, "digest": config_digest, "size": config.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest, "size": layer.len()}],
+        }))
+        .unwrap();
+        let digest = blob(files, &manifest);
+        (digest, manifest.len() as u64, config_digest, layer_digest)
+    }
+
+    /// An OCI layout archive of one named image whose index lists a
+    /// linux/amd64 and a linux/arm64 manifest, as `docker save` of a
+    /// multi-platform image writes it.
+    struct Multi {
+        tar: Vec<u8>,
+        index: String,
+        /// Each platform's manifest, config and layer, by architecture.
+        platforms: [(String, String, String, String); 2],
+    }
+
+    fn multi_platform(name: &str) -> Multi {
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut platforms = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            let (manifest, size, config, layer) = platform(&mut files, arch);
+            descriptors.push(json!({"mediaType": OCI_MANIFEST, "digest": manifest, "size": size, "platform": {"os": "linux", "architecture": arch}}));
+            platforms.push((arch.to_owned(), manifest, config, layer));
+        }
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": descriptors})).unwrap();
+        let index_digest = blob(&mut files, &index);
+        let root = json!({"mediaType": OCI_INDEX, "digest": index_digest, "size": index.len(), "annotations": {"io.containerd.image.name": format!("docker.io/library/{name}:latest"), "org.opencontainers.image.ref.name": "latest"}});
+        files.push(("oci-layout".into(), br#"{"imageLayoutVersion":"1.0.0"}"#.to_vec()));
+        files.push(("index.json".into(), serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [root]})).unwrap()));
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in &files {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            builder.append_data(&mut h, path, data.as_slice()).unwrap();
+        }
+        let [amd, arm] = platforms.try_into().ok().unwrap();
+        Multi { tar: builder.into_inner().unwrap(), index: index_digest, platforms: [amd, arm] }
+    }
+
+    /// A JSON platform as a query value.
+    fn platform_query(json: &str) -> String {
+        json.bytes().map(|b| match b { b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(), _ => format!("%{b:02X}") }).collect()
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let end = find(data, b"\r\n")?;
+            let size = usize::from_str_radix(std::str::from_utf8(&data[..end]).ok()?, 16).ok()?;
+            data = &data[end + 2..];
+            if size == 0 {
+                return Some(out);
+            }
+            if data.len() < size + 2 {
+                return None;
+            }
+            out.extend_from_slice(&data[..size]);
+            data = &data[size + 2..];
+        }
+    }
+
+    /// One request over a socket pair, answering its status and body.
+    fn request(engine: &Arc<Engine>, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let engine = engine.clone();
+        let serving = std::thread::spawn(move || serve(server, engine));
+        let head = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len());
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(body).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let answer = loop {
+            if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+                let rest = &buf[pos + 4..];
+                if status == 204 || status == 304 {
+                    break (status, Vec::new());
+                }
+                if head.contains("transfer-encoding: chunked") {
+                    if let Some(body) = dechunk(rest) {
+                        break (status, body);
+                    }
+                } else if let Some(length) = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|n| n.trim().parse::<usize>().ok())
+                    && rest.len() >= length
+                {
+                    break (status, rest[..length].to_vec());
+                }
+            }
+            let n = client.read(&mut chunk).unwrap();
+            assert!(n > 0, "the connection closed before the answer ended: {:?}", String::from_utf8_lossy(&buf));
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        drop(client);
+        serving.join().unwrap().unwrap();
+        answer
+    }
+
+    fn member_names(tarball: &[u8]) -> Vec<String> {
+        tar::Archive::new(tarball).entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect()
+    }
+
+    fn member(tarball: &[u8], name: &str) -> Vec<u8> {
+        let mut archive = tar::Archive::new(tarball);
+        let mut entries = archive.entries().unwrap().map(Result::unwrap);
+        let mut e = entries.find(|e| e.path().unwrap().to_str() == Some(name)).unwrap_or_else(|| panic!("{name}"));
+        let mut b = Vec::new();
+        e.read_to_end(&mut b).unwrap();
+        b
+    }
+
+    fn saved_index(tarball: &[u8]) -> Value {
+        serde_json::from_slice(&member(tarball, "index.json")).unwrap()
+    }
+
+    fn blob_path(digest: &str) -> String {
+        format!("blobs/sha256/{}", digest.strip_prefix("sha256:").unwrap_or(digest))
+    }
+
+    /// An engine holding the two-platform image, as `docker load` of the
+    /// multi-platform archive leaves it.
+    fn loaded(name: &str) -> (Arc<Engine>, std::path::PathBuf, Multi) {
+        let dir = scratch(name);
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let mp = multi_platform(name);
+        let (status, body) = request(&engine, "POST", "/images/load", &mp.tar);
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("Loaded image: "), "{}", String::from_utf8_lossy(&body));
+        let image = engine.store.find(&format!("{name}:latest")).unwrap().unwrap();
+        assert_eq!(image.root.as_deref(), Some(mp.index.as_str()), "a whole load keeps the index as the root");
+        (engine, dir, mp)
+    }
+
+    #[test]
+    fn a_save_of_one_platform_writes_that_platform_alone() {
+        let (engine, dir, mp) = loaded("saveone");
+        let (arm, arm_config, arm_layer) = (&mp.platforms[1].1, &mp.platforms[1].2, &mp.platforms[1].3);
+        let (amd, amd_config, amd_layer) = (&mp.platforms[0].1, &mp.platforms[0].2, &mp.platforms[0].3);
+        let target = format!("/v1.48/images/get?names=saveone:latest&platform={}", platform_query(r#"{"os":"linux","architecture":"arm64"}"#));
+        let (status, tarball) = request(&engine, "GET", &target, b"");
+        assert_eq!(status, 200);
+        let index = saved_index(&tarball);
+        assert_eq!(index["manifests"].as_array().unwrap().len(), 1, "{index}");
+        assert_eq!(index["manifests"][0]["digest"], json!(arm), "index.json names the platform's manifest, not the index");
+        assert_eq!(index["manifests"][0]["platform"], json!({"os": "linux", "architecture": "arm64"}));
+        assert_eq!(index["manifests"][0]["annotations"]["io.containerd.image.name"], json!("docker.io/library/saveone:latest"));
+        let mut want = vec![blob_path(arm), blob_path(arm_config), blob_path(arm_layer)];
+        want.sort();
+        let mut blobs: Vec<String> = member_names(&tarball).into_iter().filter(|m| m.starts_with("blobs/sha256/") && m.len() > "blobs/sha256/".len()).collect();
+        blobs.sort();
+        assert_eq!(blobs, want, "that platform's manifest, config and layer alone");
+        for other in [amd, amd_config, amd_layer, &mp.index] {
+            assert!(!member_names(&tarball).contains(&blob_path(other)), "{other} is not written");
+        }
+        let legacy: Value = serde_json::from_slice(&member(&tarball, "manifest.json")).unwrap();
+        assert_eq!(legacy, json!([{"Config": blob_path(arm_config), "RepoTags": ["saveone:latest"], "Layers": [blob_path(arm_layer)]}]), "manifest.json names the platform too");
+
+        // Two platforms from API 1.52 are the index, holding both.
+        let target = format!(
+            "/v1.52/images/get?names=saveone:latest&platform={}&platform={}",
+            platform_query(r#"{"os":"linux","architecture":"amd64"}"#),
+            platform_query(r#"{"os":"linux","architecture":"arm64"}"#)
+        );
+        let (status, tarball) = request(&engine, "GET", &target, b"");
+        assert_eq!(status, 200);
+        assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(mp.index), "several platforms keep the index");
+        for d in [amd, arm, amd_config, arm_config] {
+            assert!(member_names(&tarball).contains(&blob_path(d)), "{d} is written");
+        }
+        // Before API 1.48 a platform is not read, as moby ignores it there.
+        let target = format!("/v1.47/images/get?names=saveone:latest&platform={}", platform_query(r#"{"os":"linux","architecture":"arm64"}"#));
+        let (status, tarball) = request(&engine, "GET", &target, b"");
+        assert_eq!(status, 200);
+        assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(mp.index), "an older API saves the image whole");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_of_a_platform_the_image_lacks_is_refused_as_moby_does() {
+        let (engine, dir, _mp) = loaded("savemissing");
+        let target = format!("/v1.48/images/get?names=savemissing:latest&platform={}", platform_query(r#"{"os":"linux","architecture":"arm","variant":"v7"}"#));
+        let (status, body) = request(&engine, "GET", &target, b"");
+        assert_eq!(status, 404);
+        assert_eq!(
+            String::from_utf8_lossy(&body).trim_end(),
+            "{\"message\":\"no suitable export target found: image with reference savemissing:latest was found but does not provide the specified platform (linux/arm/v7)\"}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_load_of_one_platform_keeps_that_platform_alone() {
+        let dir = scratch("loadone");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let mp = multi_platform("loadone");
+        let (amd, amd_config, amd_layer) = (&mp.platforms[0].1, &mp.platforms[0].2, &mp.platforms[0].3);
+        let (arm, arm_config, arm_layer) = (&mp.platforms[1].1, &mp.platforms[1].2, &mp.platforms[1].3);
+        let target = format!("/v1.48/images/load?platform={}", platform_query(r#"{"os":"linux","architecture":"amd64"}"#));
+        let (status, body) = request(&engine, "POST", &target, &mp.tar);
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("Loaded image: loadone:latest"), "{}", String::from_utf8_lossy(&body));
+        let image = engine.store.find("loadone:latest").unwrap().unwrap();
+        assert_eq!((image.platform.as_str(), image.digest.as_str()), ("linux/amd64", amd.as_str()));
+        assert_eq!(image.root.as_deref(), Some(amd.as_str()), "the platform's manifest is the root, as a save of it names it");
+        for d in [amd, amd_config, amd_layer] {
+            assert!(engine.store.blob_path(d).unwrap().is_file(), "{d} stays");
+        }
+        for d in [arm, arm_config, arm_layer, &mp.index] {
+            assert!(!engine.store.blob_path(d).unwrap().is_file(), "{d} is collected");
+        }
+        // Saving it whole holds the platform the load kept.
+        let (status, tarball) = request(&engine, "GET", "/images/get?names=loadone:latest", b"");
+        assert_eq!(status, 200);
+        assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(amd));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_load_of_a_platform_the_archive_lacks_records_nothing() {
+        let dir = scratch("loadmissing");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let mp = multi_platform("loadmissing");
+        let target = format!("/v1.48/images/load?platform={}", platform_query(r#"{"os":"linux","architecture":"arm","variant":"v7"}"#));
+        let (status, body) = request(&engine, "POST", &target, &mp.tar);
+        assert_eq!(status, 200, "moby answers in the stream, the status already sent");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("no images providing the requested platform(s) found: [linux/arm/v7]"), "{text}");
+        assert!(engine.store.find("loadmissing:latest").unwrap().is_none(), "nothing is recorded");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

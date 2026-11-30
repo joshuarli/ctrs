@@ -755,13 +755,21 @@ impl Store {
     /// config for a manifest its index lists without one.
     fn config_platform(&self, config: &str) -> Value {
         let cfg: Value = self.read_config(config).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-        let mut p = json!({"architecture": cfg["architecture"].as_str().unwrap_or_default(), "os": cfg["os"].as_str().unwrap_or_default()});
-        for (key, field) in [("os.version", "os.version"), ("variant", "variant")] {
-            if let Some(v) = cfg[field].as_str().filter(|v| !v.is_empty()) {
-                p[key] = json!(v);
-            }
+        config_platform_of(&cfg)
+    }
+
+    /// The platform an index entry names: the one it lists, else the one its
+    /// manifest's config names, as Docker reads a config for a manifest its
+    /// index lists without one. Null when neither is here.
+    pub(crate) fn listed_platform(&self, entry: &Value) -> Value {
+        if entry["platform"].is_object() {
+            return entry["platform"].clone();
         }
-        p
+        let manifest = entry["digest"].as_str().and_then(|d| self.read_manifest(d).ok());
+        match manifest.as_ref().and_then(|m| m["config"]["digest"].as_str()) {
+            Some(config) => self.config_platform(config),
+            None => Value::Null,
+        }
     }
 
     /// `image`'s size as Docker's image inspect counts it: its root when
@@ -1020,6 +1028,18 @@ fn keep_unnamed(images: &mut Vec<Image>, image: &Image) {
     let dangling = image.untagged();
     images.retain(|i| i.name != dangling.name);
     images.push(dangling);
+}
+
+/// The OCI platform an image config names, as Docker reads it from a config
+/// for a manifest its index lists without one.
+pub(crate) fn config_platform_of(cfg: &Value) -> Value {
+    let mut p = json!({"architecture": cfg["architecture"].as_str().unwrap_or_default(), "os": cfg["os"].as_str().unwrap_or_default()});
+    for (key, field) in [("os.version", "os.version"), ("variant", "variant")] {
+        if let Some(v) = cfg[field].as_str().filter(|v| !v.is_empty()) {
+            p[key] = json!(v);
+        }
+    }
+    p
 }
 
 /// A manifest's or index's media type: its own, else the one its index
