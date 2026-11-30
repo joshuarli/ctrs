@@ -757,13 +757,22 @@ impl Endpoint {
     }
 }
 
-/// The MAC an interface on `ip` gets unless its endpoint asks for one:
-/// `02:42` then the address, so a container that takes over a freed
-/// address takes over its MAC, and neighbour tables that still hold the
-/// old container's entry reach the new one. moby 28 gives a random MAC and
-/// announces it with unsolicited ARP, which ctrs does not send.
-fn interface_mac(asked: &str, ip: [u8; 4]) -> String {
-    if asked.is_empty() { format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", ip[0], ip[1], ip[2], ip[3]) } else { asked.to_ascii_lowercase() }
+/// The MAC an interface gets unless its endpoint asks for one: a fresh
+/// random, locally administered unicast address at each start or connect,
+/// as moby 28's `netutils.GenerateRandomMAC` makes it. An address is reused
+/// at once and the MAC is not, so the guest announces it with unsolicited
+/// ARP and NA (Docker 28 does too) and neighbours update their entries.
+fn interface_mac(asked: &str) -> String {
+    if !asked.is_empty() {
+        return asked.to_ascii_lowercase();
+    }
+    let mut b = [0u8; 6];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut b)).is_err() {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes();
+        b[..6].copy_from_slice(&t[..6]);
+    }
+    b[0] = (b[0] & 0xfe) | 0x02;
+    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
 impl ExtraEndpoint {
@@ -2868,7 +2877,7 @@ impl Engine {
         }
         let bridged = flags & (run_flags::NET_HOST | run_flags::NET_NONE) == 0 && joined.is_none();
         let mut opts = net_opts(&spec, joined.as_deref(), &domainname);
-        let primary = Endpoint::new(if bridged { interface_mac(&spec.mac_address, ip) } else { String::new() });
+        let primary = Endpoint::new(if bridged { interface_mac(&spec.mac_address) } else { String::new() });
         if bridged && spec.mac_address.is_empty() {
             opts.push(format!("{}={}", ctrs_proto::net_opts::MAC, primary.mac));
         }
@@ -3523,7 +3532,7 @@ impl Engine {
         let (name, hostname) = self.lock().containers.get(id).map(|c| (c.name.clone(), c.short_id().to_owned())).unwrap_or_default();
         let mut names = vec![name, hostname];
         names.extend(extra.aliases.iter().cloned());
-        let endpoint = Endpoint::new(interface_mac(&extra.mac_address, ip));
+        let endpoint = Endpoint::new(interface_mac(&extra.mac_address));
         let mut opts = vec![
             format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac),
             format!("{}={}", GW_PRIORITY, extra.gw_priority),
@@ -5064,6 +5073,23 @@ mod event_order_tests {
         });
         assert_eq!(sent(&events), ["start", "die", "start", "die"]);
         assert!(super::lock_events(&events).unannounced.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod interface_mac_tests {
+    #[test]
+    fn a_generated_mac_is_random_and_locally_administered() {
+        let a = super::interface_mac("");
+        let b = super::interface_mac("");
+        assert_ne!(a, b, "the same MAC twice");
+        for mac in [&a, &b] {
+            assert_eq!(mac.split(':').count(), 6, "{mac}");
+            let first = u8::from_str_radix(&mac[..2], 16).expect("hex");
+            assert_eq!(first & 0x01, 0, "{mac} is multicast");
+            assert_eq!(first & 0x02, 0x02, "{mac} is not locally administered");
+        }
+        assert_eq!(super::interface_mac("02:42:AC:11:00:02"), "02:42:ac:11:00:02", "an asked-for MAC is kept as given");
     }
 }
 

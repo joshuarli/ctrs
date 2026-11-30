@@ -151,13 +151,10 @@ pub fn ip6_str(a: [u8; 16]) -> String {
     std::net::Ipv6Addr::from(a).to_string()
 }
 
-/// The MAC a container gets on an address unless one is asked for, made
-/// from that address as Docker does (`02:42` then the four bytes). A
-/// container that takes over a freed address then takes over its MAC too,
-/// so the host and the other containers, which may still hold the old
-/// container's entry in their neighbour tables, reach the new one at once.
-/// With a random MAC they would send to the old one until the entry expired,
-/// several seconds, and connections through a published port failed.
+/// The MAC a container gets on an address when its settings carry none
+/// (the host always sends one now: random per start, as Docker 28 makes
+/// it): `02:42` then the four bytes. Only a host too old to send a MAC uses
+/// it.
 pub fn mac_for(ip: [u8; 4]) -> [u8; 6] {
     [0x02, 0x42, ip[0], ip[1], ip[2], ip[3]]
 }
@@ -785,8 +782,10 @@ fn netns_inode(f: &std::fs::File) -> u64 {
 }
 
 /// Notes the endpoint on `host_ifname` and gives the container the default
-/// routes its endpoints' priorities ask for.
-fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, endpoint: GatewayEndpoint) -> io::Result<()> {
+/// routes its endpoints' priorities ask for. `mac` is the interface's, and
+/// `index` its index in the container's namespace.
+#[expect(clippy::too_many_arguments, reason = "an endpoint's namespace, interface, addresses and priority are set up together")]
+fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, endpoint: GatewayEndpoint, index: i32, mac: [u8; 6], ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>) -> io::Result<()> {
     let netns = netns_inode(netns);
     {
         let mut gateways = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,6 +796,13 @@ fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str,
     if let Err(e) = apply_gateways(&ns) {
         forget_endpoint(host_ifname);
         return Err(e);
+    }
+    // Docker 28 announces every endpoint's address as it comes up, so that a
+    // neighbour that still holds the address's last MAC (an address is
+    // reused at once, with a new random MAC) updates its entry now instead
+    // of losing the container's packets until the entry expires.
+    if let Err(e) = announce(&ns, index, mac, ip, ip6) {
+        eprintln!("ctrs-init: announcing the endpoint's address: {e}");
     }
     Ok(())
 }
@@ -853,6 +859,94 @@ fn with_retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
         }
     }
     Err(last.expect("ENETUNREACH is retried"))
+}
+
+/// Docker 28's gratuitous ARP: an ARP request for the sender's own address,
+/// broadcast, with the target's MAC zero and its address the sender's
+/// (moby's `l2disco.UnsolARP`).
+pub fn arp_announcement(mac: [u8; 6], ip: [u8; 4]) -> [u8; 28] {
+    let mut p = [0u8; 28];
+    p[0..2].copy_from_slice(&[0x00, 0x01]); // Ethernet
+    p[2..4].copy_from_slice(&[0x08, 0x00]); // IPv4
+    p[4] = 6; // hardware address length
+    p[5] = 4; // protocol address length
+    p[6..8].copy_from_slice(&[0x00, 0x01]); // request
+    p[8..14].copy_from_slice(&mac);
+    p[14..18].copy_from_slice(&ip);
+    p[24..28].copy_from_slice(&ip);
+    p
+}
+
+/// Docker 28's unsolicited Neighbour Advertisement: an NA for the sender's
+/// own address with the solicited and router flags clear and override set,
+/// carrying its link-layer address, sent to ff02::1 (moby's `l2disco.UnsolNA`).
+pub fn na_announcement(mac: [u8; 6], ip: [u8; 16]) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[0] = 136; // Neighbour Advertisement
+    p[4] = 0x20; // override, not solicited, not a router
+    p[8..24].copy_from_slice(&ip);
+    p[24] = 2; // target link-layer address option
+    p[25] = 1; // in units of 8 octets
+    p[26..32].copy_from_slice(&mac);
+    p
+}
+
+/// Sends the endpoint's gratuitous ARP and unsolicited NA in the
+/// container's namespace.
+fn announce(netns: &std::fs::File, index: i32, mac: [u8; 6], ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>) -> io::Result<()> {
+    netlink::in_netns(netns, || {
+        if let Some(ip) = ip {
+            // SAFETY: plain socket setup; the fd is owned immediately.
+            let fd = unsafe { sys::check(libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) as _, "ARP socket")? };
+            // SAFETY: a fresh descriptor that nothing else owns.
+            let sock = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            // SAFETY: sockaddr_ll is plain data; all-zero is valid.
+            let mut to: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            to.sll_family = libc::AF_PACKET as u16;
+            to.sll_protocol = (libc::ETH_P_ARP as u16).to_be();
+            to.sll_ifindex = index;
+            to.sll_hatype = libc::ARPHRD_ETHER;
+            to.sll_halen = 6;
+            to.sll_addr[..6].copy_from_slice(&[0xff; 6]);
+            let pkt = arp_announcement(mac, ip);
+            // SAFETY: sending a buffer we own to a valid sockaddr_ll.
+            let n = unsafe { libc::sendto(sock.as_raw_fd(), pkt.as_ptr().cast(), pkt.len(), 0, (&to as *const libc::sockaddr_ll).cast(), std::mem::size_of::<libc::sockaddr_ll>() as u32) };
+            sys::check(n as _, "unsolicited ARP")?;
+        }
+        if let Some(ip6) = ip6 {
+            // SAFETY: plain socket setup; the fd is owned immediately.
+            let fd = unsafe { sys::check(libc::socket(libc::AF_INET6, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_ICMPV6) as _, "NA socket")? };
+            // SAFETY: a fresh descriptor that nothing else owns.
+            let sock = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let set = |opt, val: &libc::c_int| {
+                // SAFETY: setsockopt with a c_int of the stated length.
+                unsafe { libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IPV6, opt, std::ptr::from_ref(val).cast(), std::mem::size_of::<libc::c_int>() as u32) }
+            };
+            let ifindex = index;
+            let hops: libc::c_int = 255; // RFC 4861: ND is one hop
+            if set(libc::IPV6_MULTICAST_IF, &ifindex) != 0 || set(libc::IPV6_MULTICAST_HOPS, &hops) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: sockaddr_in6 is plain data; all-zero is valid.
+            let mut src: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            src.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            src.sin6_addr.s6_addr = ip6;
+            // SAFETY: binding to an address the interface has.
+            sys::check(unsafe { libc::bind(sock.as_raw_fd(), (&src as *const libc::sockaddr_in6).cast(), std::mem::size_of::<libc::sockaddr_in6>() as u32) as _ }, "NA bind")?;
+            // SAFETY: sockaddr_in6 is plain data; all-zero is valid.
+            let mut to: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            to.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            to.sin6_addr.s6_addr[0] = 0xff;
+            to.sin6_addr.s6_addr[1] = 0x02;
+            to.sin6_addr.s6_addr[15] = 0x01; // ff02::1, all nodes
+            to.sin6_scope_id = index as u32;
+            let pkt = na_announcement(mac, ip6);
+            // SAFETY: sending a buffer we own to a valid sockaddr_in6.
+            let n = unsafe { libc::sendto(sock.as_raw_fd(), pkt.as_ptr().cast(), pkt.len(), 0, (&to as *const libc::sockaddr_in6).cast(), std::mem::size_of::<libc::sockaddr_in6>() as u32) };
+            sys::check(n as _, "unsolicited NA")?;
+        }
+        Ok(())
+    })
 }
 
 /// Gives a freshly cloned container its network: a veth pair whose peer
@@ -935,7 +1029,7 @@ fn plug_in(bridge_index: i32, netns: &std::fs::File, pid: libc::pid_t, host_ifna
         gw4: (!internal && !no_ipv4 && gateway != [0; 4]).then_some(gateway),
         gw6: v6.filter(|v| !internal && v.has_gateway()).map(|v| v.gateway),
     };
-    register_endpoint(netns, pid, host_ifname, endpoints)?;
+    register_endpoint(netns, pid, host_ifname, endpoints, index, mac, (!no_ipv4).then_some(ip), v6.map(|v| v.ip))?;
     Ok(())
 }
 
@@ -1101,6 +1195,33 @@ mod tests {
         // ... and its disconnect puts the default route back.
         eps.pop();
         assert_eq!(gateway_endpoints(&eps), (Some(0), None), "the first network's gateway is the default again");
+    }
+
+    #[test]
+    fn the_announcements_are_dockers_bytes_for_byte() {
+        // moby docker-v29.5.2 daemon/libnetwork/internal/l2disco/unsol_arp_linux.go
+        assert_eq!(
+            arp_announcement([0x02, 0x42, 0xac, 0x11, 0x00, 0x02], [172, 17, 0, 2]),
+            [
+                0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01, // Ethernet, IPv4, 6, 4, request
+                0x02, 0x42, 0xac, 0x11, 0x00, 0x02, // sender MAC
+                0xac, 0x11, 0x00, 0x02, // sender IP
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // target MAC
+                0xac, 0x11, 0x00, 0x02, // target IP
+            ]
+        );
+        // .../unsol_na_linux.go
+        let ip6: [u8; 16] = [0xfd, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        assert_eq!(
+            na_announcement([0x02, 0x42, 0xac, 0x11, 0x00, 0x02], ip6),
+            [
+                0x88, 0x00, 0x00, 0x00, // NA, code 0, checksum (the kernel's)
+                0x20, 0x00, 0x00, 0x00, // override, not solicited, not a router
+                0xfd, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, // target
+                0x02, 0x01, // target link-layer address, 8 octets
+                0x02, 0x42, 0xac, 0x11, 0x00, 0x02,
+            ]
+        );
     }
 
     #[test]

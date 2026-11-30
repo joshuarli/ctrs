@@ -1389,6 +1389,36 @@ code gw-priority-ipv6-disconnect 0 "$BASH" -c "$D network disconnect gw62 gwp6 &
 $D rm -f gwp gwt gwc gwp6 >/dev/null
 $D network rm gw1 gw2 gwa gwb gw61 gw62 >/dev/null
 
+section "MAC addresses and address announcements"
+# Docker 28 gives each endpoint a random, locally administered MAC at every
+# start (unless --mac-address was given) and announces it with unsolicited
+# ARP (and NA for IPv6), so a neighbour that still holds the address's last
+# MAC updates its entry at once rather than losing packets until it expires.
+$D network create --subnet 10.247.0.0/24 macnet >/dev/null
+$D run -d --name mac1 --network macnet --ip 10.247.0.2 alpine sleep 300 >/dev/null
+MAC1=$($D inspect -f '{{.NetworkSettings.Networks.macnet.MacAddress}}' mac1)
+t random-mac-locally-administered "ok" "$BASH" -c "m='$MAC1'; b=\$((0x\${m:0:2})); [ \$((b & 1)) -eq 0 ] && [ \$((b & 2)) -eq 2 ] && echo ok"
+t random-mac-the-interface "$MAC1" $D exec mac1 cat /sys/class/net/eth0/address
+$D restart -t 1 mac1 >/dev/null
+MAC2=$($D inspect -f '{{.NetworkSettings.Networks.macnet.MacAddress}}' mac1)
+t random-mac-new-each-start "ok" "$BASH" -c "[ '$MAC1' != '$MAC2' ] && echo ok"
+t random-mac-new-the-interface "$MAC2" $D exec mac1 cat /sys/class/net/eth0/address
+t given-mac-kept "02:42:0a:f7:00:05" "$BASH" -c "$D run -d --name macfixed --network macnet --ip 10.247.0.5 --mac-address 02:42:0a:f7:00:05 alpine sleep 300 >/dev/null && $D inspect -f '{{.NetworkSettings.Networks.macnet.MacAddress}}' macfixed"
+# A neighbour that learned the address's old MAC reaches the restarted
+# container at once: its gratuitous ARP is what updates the entry.
+$D run -d --name macobs --network macnet --ip 10.247.0.3 alpine sleep 300 >/dev/null
+$D exec macobs ping -c 1 -W 2 10.247.0.2 >/dev/null
+$D restart -t 1 mac1 >/dev/null
+t unsolicited-arp "1 packets received" $D exec macobs ping -c 1 -W 1 10.247.0.2
+$D network create --ipv6 --subnet fd00:db8:40::/64 --gateway fd00:db8:40::1 macnet6 >/dev/null
+$D run -d --name mac61 --network macnet6 --ip6 fd00:db8:40::2 alpine sleep 300 >/dev/null
+$D run -d --name macobs6 --network macnet6 --ip6 fd00:db8:40::3 alpine sleep 300 >/dev/null
+$D exec macobs6 ping -6 -c 1 -W 2 fd00:db8:40::2 >/dev/null
+$D restart -t 1 mac61 >/dev/null
+t unsolicited-na "1 packets received" $D exec macobs6 ping -6 -c 1 -W 1 fd00:db8:40::2
+$D rm -f mac1 macfixed macobs mac61 macobs6 >/dev/null
+$D network rm macnet macnet6 >/dev/null
+
 section "events, prune, system df, search"
 t events "start" "$BASH" -c "($D events --filter container=evt --format '{{.Action}}' & p=\$!; sleep 0.5; $D run --name evt alpine true >/dev/null; sleep 0.5; kill \$p) 2>/dev/null"
 # The CLI rounds --since/--until durations to whole seconds; -1s is "a second from now".

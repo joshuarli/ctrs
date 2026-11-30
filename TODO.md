@@ -145,15 +145,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-176 · P4 · Random MACs need unsolicited ARP/NA as Docker 28 sends
-
-- **Area:** engine · networks
-- **Where:** ctrs-init endpoint setup
-- **Problem:** Docker gives each endpoint a random MAC per start and announces it with unsolicited ARP and NA; ctrs derives the MAC from the IP because random MACs broke e2e port-gateway-udp without the announcements (D21).
-- **Recommendation:** Send gratuitous ARP and unsolicited NA at endpoint up, then switch to random MACs.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 
 - **Area:** engine · api
