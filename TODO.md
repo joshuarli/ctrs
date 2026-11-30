@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 208
+Next: 210
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -305,5 +305,23 @@ Next: 208
 - **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
 - **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
 - **Fix with:** make-it-fast
+- **Effort:** S
+
+### CTRS-208 · P4 · compat-semantics mirror-blob depends on suite order
+
+- **Area:** tests · mirrors
+- **Where:** tests/compat-semantics.sh mirror section; transfer setup pulls httpd:2.4-alpine
+- **Problem:** In a full run the transfer section pulls httpd:2.4-alpine first, so the mirrors section sees only manifest GETs and mirror-blob fails (full proof run on 5ba45f5, 972/973).
+- **Recommendation:** Use an image no other section pulls, or clear it from the mirror cache before the check.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-209 · P4 · compat-semantics skips xz and zstd import checks when the tools are off PATH
+
+- **Area:** tests · import
+- **Where:** tests/compat-semantics.sh import-xz, import-xz-cut, import-zstd
+- **Problem:** The checks skip silently when xz or zstd are missing from the suite PATH, so a proof run can pass without them (full proof run on 5ba45f5 skipped 3).
+- **Recommendation:** Fail with a named prerequisite instead of skipping, or locate the programs the engine host uses.
+- **Fix with:** root-cause
 - **Effort:** S
 
