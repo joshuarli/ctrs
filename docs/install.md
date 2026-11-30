@@ -246,8 +246,8 @@ What differs from macOS, and what that means:
   connections in user space; a container reaching a published port sees
   the server's bridge gateway, as Docker's userland proxy shows.
 - There is no guest to boot: `ctrs-init` runs beside the daemon as the
-  agent, and its log line `cannot open /proc/ctrs/fsnotify` is expected on
-  a Linux host (CTRS-212).
+  agent. Bind-mount changes reach containers through the host kernel's own
+  inotify, so the agent relays no change events.
 - `docker history`'s per-layer sizes are read from the agent's measurement
   of the layer store; a layer changed outside the change counter can make
   the first measurement stale (CTRS-213).

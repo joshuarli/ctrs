@@ -72,12 +72,18 @@ impl Queue {
     }
 }
 
-pub fn start() -> Fsnotify {
+/// Starts the writer in the VM. An agent on a Linux host gets none: its
+/// containers see host changes through the host kernel's own inotify, and
+/// no host change stream is relayed to it.
+pub fn start(host_process: bool) -> Fsnotify {
+    if host_process {
+        return Fsnotify::off();
+    }
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         eprintln!("ctrs-init: no fsnotify pipe: {}", io::Error::last_os_error());
-        return Fsnotify { pipe: None, queue: RefCell::default(), lost: Cell::new(0) };
+        return Fsnotify::off();
     }
     // SAFETY: pipe2 succeeded, so both descriptors are fresh and ours.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
@@ -93,7 +99,7 @@ pub fn start() -> Fsnotify {
         }
         pid if pid < 0 => {
             eprintln!("ctrs-init: no fsnotify writer: {}", io::Error::last_os_error());
-            Fsnotify { pipe: None, queue: RefCell::default(), lost: Cell::new(0) }
+            Fsnotify::off()
         }
         _ => {
             drop(read);
@@ -137,6 +143,10 @@ fn write_events(read: OwnedFd) {
 }
 
 impl Fsnotify {
+    fn off() -> Fsnotify {
+        Fsnotify { pipe: None, queue: RefCell::default(), lost: Cell::new(0) }
+    }
+
     pub fn send(&self, events: ctrs_proto::FsEvents<'_>) {
         if self.pipe.is_none() {
             return;
@@ -226,5 +236,12 @@ mod tests {
         let mut q = Queue::default();
         assert!(!q.push(vec![b'x'; libc::PIPE_BUF + 1]));
         assert!(!q.flush(|_| Err(io::ErrorKind::BrokenPipe.into())));
+    }
+
+    #[test]
+    fn a_host_process_starts_no_writer() {
+        let f = start(true);
+        assert!(f.pipe.is_none());
+        assert!(!f.waiting());
     }
 }

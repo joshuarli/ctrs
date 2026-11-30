@@ -343,7 +343,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     let mut relays: Vec<super::relay::Relay> = Vec::new();
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
-    let fsnotify = super::fsnotify::start();
+    let fsnotify = super::fsnotify::start(super::transport::is_host_process());
     let mut nat_relay: Option<super::relay::NatRelay> = None;
     let mut nat_legs_retry: Option<std::time::Instant> = None;
     let mut next_leg_id: u16 = 0;

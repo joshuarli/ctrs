@@ -154,15 +154,6 @@ Next: 216
 - **Fix with:** bug-report
 - **Effort:** S
 
-### CTRS-212 · P3 · The agent on a Linux host forks a writer for a fsnotify file the host has no `/proc` entry for
-
-- **Area:** bind mounts · fsnotify · Linux host
-- **Where:** `crates/ctrs-init/src/linux/fsnotify.rs` `start()`; host-process path
-- **Problem:** On a Linux host the guest kernel's `/proc/ctrs/fsnotify` does not exist, so every agent boot prints `ctrs-init: cannot open /proc/ctrs/fsnotify: No such file or directory (os error 2)` from a forked child that then sits reading a pipe nobody writes to (it inherits the agent's data-root lock descriptor, which is how the stale-agent diagnosis in CTRS-211 found it). Nothing needs it: a Linux host's containers see the host's filesystem through the host's own inotify, and no host-side FSEvents stream is relayed.
-- **Recommendation:** Skip `fsnotify::start()` (and its fork) when `transport::is_host_process()`, and say in the Linux notes that bind-mount changes reach containers through the host's inotify.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-213 · P3 · `docker history` fails when the layer-size cache misses a layer that changed without bumping the counter
 
 - **Area:** engine · images
