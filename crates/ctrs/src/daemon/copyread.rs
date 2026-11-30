@@ -183,11 +183,15 @@ mod tests {
             let mut ack = [0u8; 8];
             guest.read_exact(&mut ack)?;
             guest.write_all(&data[window..])?;
+            guest.shutdown(std::net::Shutdown::Write)?;
+            let mut rest = Vec::new();
+            guest.read_to_end(&mut rest)?;
             Ok(u64::from_be_bytes(ack))
         });
         window_sent.recv_timeout(Duration::from_secs(20)).expect("the window was read with nothing taken");
         let mut got = Vec::new();
         r.read_to_end(&mut got).unwrap();
+        drop(r);
         let acked = sender.join().unwrap().unwrap();
         assert!((COPY_WINDOW / 4..=COPY_WINDOW).contains(&acked), "acknowledged {acked}");
         assert_eq!(got.len(), window + more);
