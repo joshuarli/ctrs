@@ -48,7 +48,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// [`Limits`], which a 9 agent reads short and would drop from `Update`.
 /// 11 added the owner to [`CopySpec`], which a 10 agent ignores, so it
 /// would leave the archive's owners where `docker cp -a` names a user.
-pub const PROTOCOL: u16 = 11;
+/// 12 added `RelayDial`, which an 11 agent would answer "bad frame" to,
+/// taken as the reply to the next request.
+pub const PROTOCOL: u16 = 12;
 
 // A view decoded from one frame and used in place, never stored: boxing
 // the big variants would cost an allocation per frame.
