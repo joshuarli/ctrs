@@ -3,6 +3,8 @@
 use std::process::ExitCode;
 
 #[cfg(unix)]
+mod archive_decode;
+#[cfg(unix)]
 #[macro_use]
 mod cli_names;
 

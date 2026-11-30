@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::archive_decode::{self, Caller, Compression, Failed, Undecoded};
 use ctrs_image::{Client, Platform, Progress, Reference};
 use ctrs_proto::Stream;
 
@@ -1259,11 +1260,11 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         let lease = engine.store.lease();
         // As moby's saveArchive: a gzip or zstd archive is the layer as it
         // came, and the tar of any other is gzipped; the diff ID is the
-        // tar's digest either way.
+        // tar's digest either way. The detection reads go-archive's magic
+        // numbers only, as `DetectCompression` does.
         use std::io::Read;
         let mut body = body;
-        let mut head = Vec::with_capacity(6);
-        (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
+        let head = archive_decode::head(&mut *body, 6).map_err(Error::Io)?;
         let compression = Compression::of(&head);
         let body = io::Cursor::new(head).chain(body);
         let mut blob = lease.ingest().map_err(Error::Io)?;
@@ -1349,141 +1350,17 @@ impl<R: io::Read, W: io::Write> io::Read for Kept<R, W> {
     }
 }
 
-/// Why an archive's tar could not be read: the decoder that ran over it
-/// failed, in the words it said it with, or reading the tar did.
-enum Undecoded<E> {
-    Decoder(String),
-    Read(E),
-}
-
-/// How an archive `docker import` or `docker cp` sends is compressed, from
-/// its first 6 bytes, as go-archive's `DetectCompression` tells it; any
-/// other is tar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Compression {
-    Tar,
-    Gzip,
-    Bzip2,
-    Xz,
-    Zstd,
-}
-
-impl Compression {
-    fn of(head: &[u8]) -> Compression {
-        match head {
-            [0x1f, 0x8b, 0x08, ..] => Compression::Gzip,
-            [b'B', b'Z', b'h', ..] => Compression::Bzip2,
-            [0xfd, b'7', b'z', b'X', b'Z', 0x00, ..] => Compression::Xz,
-            [0x28, 0xb5, 0x2f, 0xfd, ..] => Compression::Zstd,
-            _ => Compression::Tar,
-        }
-    }
-}
-
 /// What `read` makes of the tar inside an archive's body, as go-archive's
-/// `DecompressStream` hands it over: tar as it is, gzip unpacked in this
-/// process, and bzip2, xz and zstd through `PROGRAM -d -c -q` on the
-/// engine's `PATH`, as Docker runs xz. Docker decodes bzip2 and zstd
-/// itself; ctrs has no decoder of its own for them, so it runs theirs and
-/// says so when there is none. A decoder that fails fails the read with
-/// its exit status and what it wrote to standard error. `read` runs on
-/// another thread while a program decodes.
+/// `DecompressStream` hands it over: the decoding is
+/// [`archive_decode::decode`]'s, shared with the client's `docker cp`; an
+/// archive the engine host has no program for is a bad request. `read` runs
+/// on another thread while a program decodes.
 fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: impl FnOnce(&mut dyn io::Read) -> Result<T, E> + Send) -> Result<Result<T, Undecoded<E>>, Error> {
-    use std::io::Read;
-    let mut head = Vec::with_capacity(6);
-    (&mut body).take(6).read_to_end(&mut head).map_err(Error::Io)?;
-    let program = match Compression::of(&head) {
-        Compression::Gzip => return Ok(read(&mut flate2::read::MultiGzDecoder::new(io::Cursor::new(head).chain(body))).map_err(Undecoded::Read)),
-        Compression::Bzip2 => "bzip2",
-        Compression::Xz => "xz",
-        Compression::Zstd => "zstd",
-        Compression::Tar => return Ok(read(&mut io::Cursor::new(head).chain(body)).map_err(Undecoded::Read)),
-    };
-    let spawned = std::process::Command::new(program)
-        .args(["-d", "-c", "-q"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => Reaped(child),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let exec = format!("exec: \"{program}\": executable file not found in $PATH");
-            return Err(Error::BadRequest(if program == "xz" { exec } else { format!("ctrs reads a {program}-compressed archive with {program} on the engine's PATH, and there is none ({exec})") }));
-        }
-        Err(e) => return Err(Error::Io(e)),
-    };
-    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.0.stdin.take(), child.0.stdout.take(), child.0.stderr.take()) else {
-        return Err(Error::Io(io::Error::other(format!("{program}: no pipes"))));
-    };
-    let failed: Mutex<Option<String>> = Mutex::new(None);
-    let (fed, result) = std::thread::scope(|s| {
-        let reader = s.spawn(|| {
-            let result = read(&mut Decoded { program, stdout, child: &mut child.0, stderr: &mut stderr, failed: &failed });
-            let _ = child.0.kill();
-            result
-        });
-        let fed = io::copy(&mut io::Cursor::new(head).chain(body), &mut stdin);
-        drop(stdin);
-        (fed, reader.join())
-    });
-    let result = result.map_err(|_| Error::Io(io::Error::other(format!("the {program} reader panicked"))))?;
-    match fed {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(Error::Io(e)),
-        _ => {}
-    }
-    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some(why) => Ok(Err(Undecoded::Decoder(why))),
-        None => Ok(result.map_err(Undecoded::Read)),
-    }
-}
-
-/// A decoder process, killed and waited for however its import ends.
-struct Reaped(std::process::Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A decoder's output: at its end, the decoder's exit, and what it wrote
-/// to standard error if it failed, as go-archive's `cmdStream` ends it.
-struct Decoded<'a> {
-    program: &'a str,
-    stdout: std::process::ChildStdout,
-    child: &'a mut std::process::Child,
-    stderr: &'a mut std::process::ChildStderr,
-    failed: &'a Mutex<Option<String>>,
-}
-
-impl io::Read for Decoded<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stdout.read(buf)?;
-        if n > 0 || buf.is_empty() {
-            return Ok(n);
-        }
-        let mut said = String::new();
-        let _ = self.stderr.read_to_string(&mut said);
-        let status = self.child.wait()?;
-        if status.success() {
-            return Ok(0);
-        }
-        let why = match status.code() {
-            // bzip2 -q exits 2 without a word only when its stream ends
-            // early; Go's compress/bzip2, which Docker decodes with, says
-            // io.ErrUnexpectedEOF.
-            Some(2) if self.program == "bzip2" && said.is_empty() => "unexpected EOF".to_owned(),
-            // BusyBox's bzip2 (Alpine's, and so a Linux host's) says the same
-            // of a cut stream, as `bzip2: bunzip error -3`, and exits 1.
-            Some(_) if self.program == "bzip2" && said.starts_with("bzip2: bunzip error") => "unexpected EOF".to_owned(),
-            Some(c) => format!("exit status {c}: {said}"),
-            None => format!("signal: killed: {said}"),
-        };
-        *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
-        Err(io::Error::other(why))
-    }
+    let head = archive_decode::head(&mut *body, 6).map_err(Error::Io)?;
+    archive_decode::decode(head, body, Caller::Engine, |stream| Ok(Box::new(flate2::read::MultiGzDecoder::new(stream))), read).map_err(|failed| match failed {
+        Failed::Missing(message) => Error::BadRequest(message),
+        Failed::Io(e) => Error::Io(e),
+    })
 }
 
 /// An import URL that did not answer with its content, in Docker's words.

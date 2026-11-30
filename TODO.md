@@ -73,15 +73,6 @@ Next: 216
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-182 · P3 · Merge the client cp decoder into the engine decoder
-
-- **Area:** client · archive
-- **Where:** docker_client/commands/tar.rs; daemon import decoder
-- **Problem:** Since D22 the engine decodes bzip2, xz and zstd for import and cp uploads with host programs; the client keeps its own decoder for cp out, two owners of one fact.
-- **Recommendation:** Share one decoder module between client and engine.
-- **Fix with:** deduplicate
-- **Effort:** S
-
 ### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
 
 - **Area:** engine · streams

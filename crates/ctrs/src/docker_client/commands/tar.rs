@@ -425,130 +425,28 @@ fn ustar_block(h: &Header, prefix: &[u8], name: &[u8]) -> [u8; BLOCK] {
     b
 }
 
-/// What go-archive's `compression.Detect` finds at an archive's start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Compression {
-    None,
-    Bzip2,
-    Gzip,
-    Xz,
-    Zstd,
-}
-
-fn detect(head: &[u8]) -> Compression {
-    let skippable = head.len() >= 8 && u32::from_le_bytes([head[0], head[1], head[2], head[3]]) & 0xffff_fff0 == 0x184d_2a50;
-    if head.starts_with(&[0x42, 0x5a, 0x68]) {
-        Compression::Bzip2
-    } else if head.starts_with(&[0x1f, 0x8b, 0x08]) {
-        Compression::Gzip
-    } else if head.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
-        Compression::Xz
-    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || skippable {
-        Compression::Zstd
-    } else {
-        Compression::None
+/// `Untar` over an archive the engine sent: go-archive's
+/// `DecompressStream`, the decoding the engine's import and uploads share
+/// ([`crate::archive_decode`]), then [`unpack`] into `dest`. A decoder the
+/// host has no program for, and one that fails, fail the copy with Docker's
+/// words.
+pub fn unpack_stream(content: impl Read + Send + 'static, dest: &Path, rebases: &[Rebase]) -> Result<(), super::super::Failure> {
+    let failed = |e: io::Error| super::super::Failure::general(super::super::errno_text(&e));
+    let mut body: Box<dyn Read + Send> = Box::new(content);
+    let head = crate::archive_decode::head(&mut *body, crate::archive_decode::HEAD).map_err(failed)?;
+    match crate::archive_decode::decode(head, body, crate::archive_decode::Caller::Client, gunzip, |tar| unpack(tar, dest, rebases)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(crate::archive_decode::Undecoded::Read(e))) => Err(failed(e)),
+        Ok(Err(crate::archive_decode::Undecoded::Decoder(why))) => Err(failed(io::Error::other(why))),
+        Err(crate::archive_decode::Failed::Missing(message)) => Err(failed(io::Error::other(message))),
+        Err(crate::archive_decode::Failed::Io(e)) => Err(failed(e)),
     }
 }
 
-/// go-archive's `DecompressStream`, which `Untar` reads an archive
-/// through: plain tar as it is, gzip in this process as Go decodes it, xz
-/// through the `xz`
-/// executable on `PATH` as Docker runs it. Docker decompresses bzip2 and
-/// zstd in process; this client has no decoder of its own for them, so it
-/// runs `bzip2` or `zstd` from `PATH` the same way, and says so when
-/// there is none.
-pub fn decompress<R: Read + Send + 'static>(mut src: R) -> io::Result<Box<dyn Read + Send>> {
-    let mut head = Vec::with_capacity(10);
-    while head.len() < 10 {
-        let mut buf = [0u8; 10];
-        let n = match src.read(&mut buf[..10 - head.len()]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if n == 0 {
-            break;
-        }
-        head.extend_from_slice(&buf[..n]);
-    }
-    let kind = detect(&head);
-    let stream = io::Cursor::new(head).chain(src);
-    match kind {
-        Compression::None => Ok(Box::new(stream)),
-        Compression::Gzip => Ok(Box::new(super::inflate::Gunzip::new(stream)?)),
-        Compression::Xz => Ok(Box::new(Filter::spawn("xz", stream).map_err(|e| missing("xz", e, None))?)),
-        Compression::Bzip2 => Ok(Box::new(Filter::spawn("bzip2", stream).map_err(|e| missing("bzip2", e, Some("bzip2")))?)),
-        Compression::Zstd => Ok(Box::new(Filter::spawn("zstd", stream).map_err(|e| missing("zstd", e, Some("zstd")))?)),
-    }
-}
-
-/// The error for a decompressor that could not start: Go's `exec` words
-/// for one that is not on `PATH`, and for `bzip2` and `zstd`, which Docker
-/// decodes itself, what this client lacks.
-fn missing(program: &str, e: io::Error, in_docker: Option<&str>) -> io::Error {
-    if e.kind() != io::ErrorKind::NotFound {
-        return e;
-    }
-    let exec = format!("exec: \"{program}\": executable file not found in $PATH");
-    match in_docker {
-        None => io::Error::other(exec),
-        Some(format) => io::Error::other(format!("ctrs client decompresses a {format} archive from the engine with {program} on PATH, and there is none ({exec}); it does not fall back to Docker")),
-    }
-}
-
-/// `PROGRAM -d -c -q` with the archive on its standard input, as
-/// go-archive's `cmdStream` runs `xz`: its output is the archive, and a
-/// failure is the exit status and what it wrote to standard error.
-struct Filter {
-    child: std::process::Child,
-    stdout: std::process::ChildStdout,
-    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
-    feeder: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Filter {
-    fn spawn(program: &str, mut input: impl Read + Send + 'static) -> io::Result<Filter> {
-        use std::process::Stdio;
-        let mut child = std::process::Command::new(program).args(["-d", "-c", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
-            return Err(io::Error::other(format!("{program}: no pipes")));
-        };
-        let feeder = std::thread::spawn(move || {
-            let _ = io::copy(&mut input, &mut stdin);
-        });
-        let stderr = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text);
-            text
-        });
-        Ok(Filter { child, stdout, stderr: Some(stderr), feeder: Some(feeder) })
-    }
-}
-
-impl Read for Filter {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stdout.read(buf)?;
-        if n > 0 || buf.is_empty() {
-            return Ok(n);
-        }
-        let status = self.child.wait()?;
-        let text = self.stderr.take().and_then(|t| t.join().ok()).unwrap_or_default();
-        if let Some(feeder) = self.feeder.take() {
-            let _ = feeder.join();
-        }
-        if status.success() {
-            return Ok(0);
-        }
-        let code = status.code().map_or_else(|| "signal".to_owned(), |c| format!("exit status {c}"));
-        Err(io::Error::other(format!("{code}: {}", String::from_utf8_lossy(&text))))
-    }
-}
-
-impl Drop for Filter {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+/// Go's `compress/gzip`, which is what the client decodes a gzip archive
+/// with, as Docker's client does.
+fn gunzip(body: Box<dyn Read + '_>) -> io::Result<Box<dyn Read + '_>> {
+    Ok(Box::new(super::inflate::Gunzip::new(body)?))
 }
 
 /// The end of an archive: two zero blocks.

@@ -341,8 +341,7 @@ fn copy_to(content: impl Read + Send + 'static, src: &str, src_is_dir: bool, reb
     };
     let failed = |e: std::io::Error| Failure::general(super::super::errno_text(&e));
     if rebases.is_empty() {
-        let content = tar::decompress(content).map_err(failed)?;
-        return tar::unpack(content, Path::new(&clean(&target)), &rebases).map_err(failed);
+        return tar::unpack_stream(content, Path::new(&clean(&target)), &rebases);
     }
     tar::unpack(content, Path::new(&clean(&target)), &rebases).map_err(failed)
 }
