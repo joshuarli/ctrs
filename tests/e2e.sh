@@ -1359,6 +1359,36 @@ t disconnect-dns-gone "bad address" $D run --rm --network nb alpine wget -qO- -T
 t compose-multi-net "PONG" "$BASH" -c "d=\$(scratch_dir); printf 'services:\n  db:\n    image: redis:7-alpine\n    networks: [back]\n  app:\n    image: redis:7-alpine\n    command: sh -c \"sleep 1; redis-cli -h db ping; sleep 30\"\n    networks: [front, back]\nnetworks:\n  front: {}\n  back: {}\n' > \$d/compose.yaml; cd \$d && $D compose -p ctrsnet up -d >/dev/null 2>&1; sleep 3; $D compose -p ctrsnet logs app; $D compose -p ctrsnet down >/dev/null 2>&1; scratch_remove \"\$d\""
 $D rm -f multi >/dev/null; $D network rm na nb >/dev/null
 
+section "gateway priority"
+# Docker 28 gives the container's default gateway to the endpoint with the
+# highest GwPriority -- the lexicographically first network name on a tie --
+# and moves the default route when a network is connected or disconnected.
+# The CLI's `run` has no --gw-priority, so the create-time case drives the API.
+$D network create --subnet 10.243.0.0/24 --gateway 10.243.0.1 gw1 >/dev/null
+$D network create --subnet 10.244.0.0/24 --gateway 10.244.0.1 gw2 >/dev/null
+$D run -d --name gwp --network gw1 alpine sleep 300 >/dev/null
+t gw-priority-start "default via 10.243.0.1" $D exec gwp ip -4 route show default
+code gw-priority-connect 0 "$BASH" -c "$D network connect --gw-priority 10 gw2 gwp && [ \"\$($D exec gwp sh -c \"ip -4 route show default | awk '{print \\\$3}'\")\" = 10.244.0.1 ]"
+code gw-priority-disconnect 0 "$BASH" -c "$D network disconnect gw2 gwp && [ \"\$($D exec gwp sh -c \"ip -4 route show default | awk '{print \\\$3}'\")\" = 10.243.0.1 ]"
+# Equal priorities: the first network name, whichever was connected last.
+$D network create --subnet 10.245.0.0/24 --gateway 10.245.0.1 gwa >/dev/null
+$D network create --subnet 10.246.0.0/24 --gateway 10.246.0.1 gwb >/dev/null
+$D run -d --name gwt --network gwb alpine sleep 300 >/dev/null
+code gw-priority-tie 0 "$BASH" -c "$D network connect gwa gwt && [ \"\$($D exec gwt sh -c \"ip -4 route show default | awk '{print \\\$3}'\")\" = 10.245.0.1 ]"
+# At create, Docker 28 reads GwPriority (API 1.48+); the two endpoints are
+# created together and the higher one is the default from the start.
+t gw-priority-create "10.245.0.1" "$BASH" -c "curl -s --unix-socket '$SOCK' -X POST -H 'Content-Type: application/json' -d '{\"Image\":\"alpine\",\"Cmd\":[\"sleep\",\"300\"],\"NetworkingConfig\":{\"EndpointsConfig\":{\"gwa\":{\"GwPriority\":5},\"gwb\":{\"GwPriority\":1}}}}' 'http://d/v1.48/containers/create?name=gwc' >/dev/null && $D start gwc >/dev/null && $D exec gwc sh -c \"ip -4 route show default | awk '{print \\\$3}'\""
+t gw-priority-inspect "5 1" "$BASH" -c "$D inspect -f '{{.NetworkSettings.Networks.gwa.GwPriority}} {{.NetworkSettings.Networks.gwb.GwPriority}}' gwc"
+# IPv6 too: the chosen endpoint's IPv6 gateway is the default route, and it
+# moves back when that network is disconnected.
+$D network create --ipv6 --subnet fd00:db8:30::/64 --gateway fd00:db8:30::1 gw61 >/dev/null
+$D network create --ipv6 --subnet fd00:db8:31::/64 --gateway fd00:db8:31::1 gw62 >/dev/null
+$D run -d --name gwp6 --network gw61 alpine sleep 300 >/dev/null
+code gw-priority-ipv6 0 "$BASH" -c "$D network connect --gw-priority 3 gw62 gwp6 && [ \"\$($D exec gwp6 sh -c \"ip -6 route show default | awk '{print \\\$3}'\")\" = fd00:db8:31::1 ]"
+code gw-priority-ipv6-disconnect 0 "$BASH" -c "$D network disconnect gw62 gwp6 && [ \"\$($D exec gwp6 sh -c \"ip -6 route show default | awk '{print \\\$3}'\")\" = fd00:db8:30::1 ]"
+$D rm -f gwp gwt gwc gwp6 >/dev/null
+$D network rm gw1 gw2 gwa gwb gw61 gw62 >/dev/null
+
 section "events, prune, system df, search"
 t events "start" "$BASH" -c "($D events --filter container=evt --format '{{.Action}}' & p=\$!; sleep 0.5; $D run --name evt alpine true >/dev/null; sleep 0.5; kill \$p) 2>/dev/null"
 # The CLI rounds --since/--until durations to whole seconds; -1s is "a second from now".

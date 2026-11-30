@@ -728,9 +728,136 @@ pub fn remove_host_network() {
     let _ = ipv6_forwarding(false);
 }
 
+/// `gwpriority=<n>`: the endpoint's `GwPriority`, the tie-break-free first
+/// key of the default-gateway choice Docker 28 makes (`Endpoint.Less`).
+pub const GW_PRIORITY: &str = "gwpriority";
+/// `netname=<network>`: the network's name, the last key of that choice.
+pub const NETWORK: &str = "netname";
+
+/// One of a container's endpoints, as the default-gateway choice sees it:
+/// where it is, the network it is on, its priority, and the gateways it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayEndpoint {
+    /// The interface's name in the container.
+    pub ifname: String,
+    pub network: String,
+    pub priority: i64,
+    /// No default route at all (`--internal`, `gateway_mode=isolated`).
+    pub internal: bool,
+    pub gw4: Option<[u8; 4]>,
+    pub gw6: Option<[u8; 16]>,
+}
+
+/// The endpoints that provide a container's IPv4 and IPv6 default gateway,
+/// as indices into `eps`, in moby's `Endpoint.Less` order: the highest
+/// `GwPriority` first; on a tie an endpoint that is not on a `docker_gw_bridge`
+/// first (ctrs has none); then one that is not `internal`; then one with both
+/// gateways before one with one before one with none; then network name.
+/// `Sandbox.getGatewayEndpoint` takes the first endpoint of each family.
+pub fn gateway_endpoints(eps: &[GatewayEndpoint]) -> (Option<usize>, Option<usize>) {
+    let gateways = |e: &GatewayEndpoint| usize::from(e.gw4.is_some()) + usize::from(e.gw6.is_some());
+    let mut order: Vec<usize> = (0..eps.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&eps[a], &eps[b]);
+        b.priority.cmp(&a.priority).then_with(|| a.internal.cmp(&b.internal)).then_with(|| gateways(b).cmp(&gateways(a))).then_with(|| a.network.cmp(&b.network))
+    });
+    let first = |has: fn(&GatewayEndpoint) -> bool| order.iter().copied().find(|&i| has(&eps[i]));
+    (first(|e| e.gw4.is_some()), first(|e| e.gw6.is_some()))
+}
+
+/// A registered endpoint: which namespace it is in, whose process to enter
+/// it by, and the endpoint itself.
+struct Registered {
+    netns: u64,
+    pid: libc::pid_t,
+    endpoint: GatewayEndpoint,
+}
+
+/// The endpoints of running containers, by host-side veth. Kept so that a
+/// disconnected endpoint's default route can move to the next one with the
+/// container still running: the host knows the priorities of all its
+/// endpoints and the guest only has to apply the choice again.
+static GATEWAYS: std::sync::Mutex<Vec<(String, Registered)>> = std::sync::Mutex::new(Vec::new());
+
+fn netns_inode(f: &std::fs::File) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().map_or(0, |m| m.ino())
+}
+
+/// Notes the endpoint on `host_ifname` and gives the container the default
+/// routes its endpoints' priorities ask for.
+fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, endpoint: GatewayEndpoint) -> io::Result<()> {
+    let netns = netns_inode(netns);
+    {
+        let mut gateways = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
+        gateways.retain(|(v, _)| v != host_ifname);
+        gateways.push((host_ifname.to_owned(), Registered { netns, pid, endpoint }));
+    }
+    let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
+    if let Err(e) = apply_gateways(&ns) {
+        forget_endpoint(host_ifname);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn forget_endpoint(host_ifname: &str) -> Option<Registered> {
+    let mut gateways = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
+    gateways.iter().position(|(v, _)| v == host_ifname).map(|i| gateways.remove(i).1)
+}
+
+/// Applies the default-gateway choice to every endpoint in `netns`: the
+/// default routes go on the endpoints `gateway_endpoints` picks, or nowhere
+/// when none has a gateway of that family.
+fn apply_gateways(netns: &std::fs::File) -> io::Result<()> {
+    let ino = netns_inode(netns);
+    let eps: Vec<GatewayEndpoint> = GATEWAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, r)| r.netns == ino)
+        .map(|(_, r)| r.endpoint.clone())
+        .collect();
+    if eps.is_empty() {
+        return Ok(());
+    }
+    let (gw4, gw6) = gateway_endpoints(&eps);
+    let mut nl = Netlink::open_in(netns)?;
+    let index_of = |ifname: &str| netlink::index_in(netns, ifname).ok();
+    if let (Some(i), Some(gateway)) = (gw4, gw4.and_then(|i| eps[i].gw4))
+        && let Some(index) = index_of(&eps[i].ifname)
+    {
+        with_retry(|| netlink::set_default_route(&mut nl, index, gateway))?;
+    }
+    if let (Some(i), Some(gateway)) = (gw6, gw6.and_then(|i| eps[i].gw6))
+        && let Some(index) = index_of(&eps[i].ifname)
+    {
+        with_retry(|| netlink::set_default_route6(&mut nl, index, gateway))?;
+    }
+    Ok(())
+}
+
+/// Runs a route request, asking again while the kernel says ENETUNREACH: for
+/// a moment a new veth's bridge port may not forward yet, so the gateway is
+/// not yet reachable through it (moby waits for a route the same way before
+/// it sends an NA).
+fn with_retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut last = None;
+    for attempt in 0..50 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => last = Some(e),
+            r => return r,
+        }
+    }
+    Err(last.expect("ENETUNREACH is retried"))
+}
+
 /// Gives a freshly cloned container its network: a veth pair whose peer
-/// appears inside the container's namespace as eth0 with `ip`, a default
-/// route through the bridge, and loopback up.
+/// appears inside the container's namespace as eth0 with `ip`, the default
+/// route the container's priorities choose, and loopback up.
 #[allow(clippy::too_many_arguments)]
 pub fn attach_container(
     bridges: &mut Bridges,
@@ -743,38 +870,40 @@ pub fn attach_container(
     mac: Option<[u8; 6]>,
     v6: Option<Ip6>,
     plug: Plug,
+    opts: ctrs_proto::StrList<'_>,
     iface: &Iface<'_>,
 ) -> io::Result<()> {
-    attach(bridges, bridge, host_ifname, pid, 0, ip, prefix, gateway, mac, v6, plug, iface)
+    attach(bridges, bridge, host_ifname, pid, ip, prefix, gateway, mac, v6, plug, opts, iface)
 }
 
-/// Plugs the container into `bridge` as `eth{n}`. Only `eth0` gets the
-/// default route; more networks add their subnets, as with Docker. The
-/// first network with IPv6 gives the IPv6 default route. An `internal`
-/// network gives no default route at all, so traffic beyond it fails at
-/// once (unreachable), as with Docker. On a network without IPv6 the
+/// Plugs the container into `bridge` as `eth{n}`. The default route goes to
+/// the endpoint the container's priorities pick, not to `eth0`: every
+/// endpoint is noted and the choice is made again, so a `network connect`
+/// or `disconnect` on a running container moves it, as Docker 28 does. An
+/// `internal` network's endpoint has no gateway, so traffic beyond it fails
+/// at once (unreachable), as with Docker. On a network without IPv6 the
 /// interface has IPv6 off (no link-local address), as Docker does. On an
-/// IPv6-only network `ip` is only the name the container is kept by (its
-/// MAC is made from it): neither the interface nor the bridge gets it.
+/// IPv6-only network `ip` is only the name the container is kept by: neither
+/// the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
-pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
+pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
     let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| ((u32::from_be_bytes(ip) & mask).to_be_bytes(), prefix));
     let bridge_index = bridges.ensure(bridge, (plug.bridge_has_ipv4() && gateway != [0; 4]).then_some(gateway), prefix, v6, unmasked)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
-    plug_in(bridge_index, &netns, host_ifname, n, ip, prefix, gateway, mac, v6, plug, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
+    plug_in(bridge_index, &netns, pid, host_ifname, ip, prefix, gateway, mac, v6, plug, opts, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plug_in(bridge_index: i32, netns: &std::fs::File, host_ifname: &str, n: u32, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, iface: &Iface<'_>) -> io::Result<()> {
+fn plug_in(bridge_index: i32, netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
     let Plug { internal, no_ipv4, mtu, isolated, .. } = plug;
-    let mac = Some(mac.unwrap_or_else(|| mac_for(ip)));
+    let mac = mac.unwrap_or_else(|| mac_for(ip));
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     // A stopped container's veth may still hold this address and MAC.
     delete_retired(&mut host);
     let ifname = iface.name.as_str();
     let port = if isolated { netlink::Port::Isolated } else { netlink::Port::Open };
-    netlink::create_veth(&mut host, host_ifname, bridge_index, netns, mtu.unwrap_or(CONTAINER_MTU), ifname, mac, port).map_err(|e| match e.raw_os_error() {
+    netlink::create_veth(&mut host, host_ifname, bridge_index, netns, mtu.unwrap_or(CONTAINER_MTU), ifname, Some(mac), port).map_err(|e| match e.raw_os_error() {
         // The kernel judges the container side's name as it makes the pair,
         // where libnetwork renames it after: say it as the rename.
         Some(libc::EEXIST | libc::ERANGE | libc::EINVAL) => io::Error::new(e.kind(), format!("error renaming interface \"{host_ifname}\" to \"{ifname}\": {}", super::hostopts::errno_text(&e))),
@@ -797,13 +926,22 @@ fn plug_in(bridge_index: i32, netns: &std::fs::File, host_ifname: &str, n: u32, 
         netlink::add_address6(&mut inner, index, v.ip, v.prefix)?;
     }
     netlink::set_up(&mut inner, index)?;
-    if n == 0 && !internal && !no_ipv4 && gateway != [0; 4] {
-        netlink::add_default_route(&mut inner, index, gateway)?;
-    }
-    if let Some(v) = v6.filter(|v| !internal && v.has_gateway()) {
-        netlink::add_default_route6(&mut inner, index, v.gateway)?;
-    }
+    drop(inner);
+    let endpoints = GatewayEndpoint {
+        ifname: ifname.to_owned(),
+        network: opt(opts, NETWORK).unwrap_or_default().to_owned(),
+        priority: opt(opts, GW_PRIORITY).and_then(|p| p.parse().ok()).unwrap_or(0),
+        internal,
+        gw4: (!internal && !no_ipv4 && gateway != [0; 4]).then_some(gateway),
+        gw6: v6.filter(|v| !internal && v.has_gateway()).map(|v| v.gateway),
+    };
+    register_endpoint(netns, pid, host_ifname, endpoints)?;
     Ok(())
+}
+
+/// The first value of the `key=value` option `key`, if any.
+fn opt<'a>(opts: ctrs_proto::StrList<'a>, key: &'a str) -> Option<&'a str> {
+    ctrs_proto::net_opts::values(opts, key).next()
 }
 
 /// Host-side veths of stopped containers, deleted by the next `attach`.
@@ -818,6 +956,9 @@ static RETIRED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 /// to the old namespace, and that answered with resets (a download that
 /// broke mid-TLS or stalled).
 pub fn retire(veths: &[String]) {
+    for v in veths {
+        forget_endpoint(v);
+    }
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(veths);
 }
 
@@ -840,7 +981,7 @@ pub fn attach_extra(bridges: &mut Bridges, id: &str, pid: libc::pid_t, ifname: &
     let _ = detach(&host_if);
     let mac = ctrs_proto::net_opts::values(n.opts, ctrs_proto::net_opts::MAC).next().and_then(parse_mac);
     let iface = Iface::from_opts(n.opts, num);
-    attach(bridges, n.bridge, &host_if, pid, num, n.ip, n.prefix, n.gateway, mac, Ip6::from_opts(n.opts), Plug::from_opts(n.opts), &iface)?;
+    attach(bridges, n.bridge, &host_if, pid, n.ip, n.prefix, n.gateway, mac, Ip6::from_opts(n.opts), Plug::from_opts(n.opts), n.opts, &iface)?;
     Ok(host_if)
 }
 
@@ -863,10 +1004,23 @@ pub fn extra_dns(dns: &mut super::dns::Dns, pid: libc::pid_t, n: &ctrs_proto::Ne
     Ok(())
 }
 
-/// Unplugs a container's extra network by its host-side veth.
+/// Unplugs a container's extra network by its host-side veth, and gives the
+/// container the default route its remaining endpoints now ask for.
 pub fn detach(host_ifname: &str) -> io::Result<()> {
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
-    netlink::delete_link(&mut host, host_ifname)
+    let dropped = forget_endpoint(host_ifname);
+    let r = netlink::delete_link(&mut host, host_ifname);
+    if let Some(Registered { netns, pid, .. }) = dropped
+        && GATEWAYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, g)| g.netns == netns)
+    {
+        match std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| io::Error::new(e.kind(), format!("network namespace: {e}"))).and_then(|ns| apply_gateways(&ns)) {
+            Ok(()) => {}
+            // The container is exiting: its namespace, and its routes, go with it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("ctrs-init: moving the default route off {host_ifname}: {e}"),
+        }
+    }
+    r
 }
 
 /// The LISTEN lines of a process's network namespace, IPv4 and IPv6, as the
@@ -893,6 +1047,61 @@ pub fn route(dst: [u8; 4], prefix: u8, via: [u8; 4], add: bool) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An endpoint with an IPv4 gateway (and one of IPv6 too, when `v6`).
+    fn ep(ifname: &str, network: &str, priority: i64, internal: bool, v4: bool, v6: bool) -> GatewayEndpoint {
+        GatewayEndpoint {
+            ifname: ifname.to_owned(),
+            network: network.to_owned(),
+            priority,
+            internal,
+            gw4: (v4 && !internal).then_some([10, 0, 0, 1]),
+            gw6: (v6 && !internal).then_some([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        }
+    }
+
+    #[test]
+    fn the_highest_gateway_priority_wins() {
+        let eps = [ep("eth0", "alpha", 0, false, true, false), ep("eth1", "zulu", 10, false, true, true)];
+        assert_eq!(gateway_endpoints(&eps), (Some(1), Some(1)), "the higher priority is the default gateway, whatever eth it is");
+        let eps = [ep("eth0", "zulu", 10, false, true, true), ep("eth1", "alpha", 0, false, true, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(0), Some(0)));
+        let eps = [ep("eth0", "alpha", -1, false, true, false), ep("eth1", "zulu", -5, false, true, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(0), None), "a negative priority is still a priority");
+    }
+
+    #[test]
+    fn a_priority_tie_goes_to_the_first_network_name() {
+        let eps = [ep("eth0", "zulu", 7, false, true, false), ep("eth1", "alpha", 7, false, true, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(1), None));
+        // The name decides across families too: the first network with an
+        // IPv6 gateway is the IPv6 one, which may not be the IPv4 one.
+        let eps = [ep("eth0", "zulu", 0, false, false, true), ep("eth1", "alpha", 0, false, true, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(1), Some(0)));
+    }
+
+    #[test]
+    fn internal_endpoints_and_those_without_a_gateway_come_last() {
+        // A higher-priority internal (or gateway-less) network provides no
+        // default route: the highest-ranked endpoint with one does.
+        let eps = [ep("eth0", "alpha", 0, false, true, false), ep("eth1", "zulu", 10, true, false, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(0), None));
+        // Both families before one, as moby's Endpoint.Less counts them.
+        let eps = [ep("eth0", "alpha", 0, false, true, false), ep("eth1", "zulu", 0, false, true, true)];
+        assert_eq!(gateway_endpoints(&eps), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn the_gateway_is_chosen_again_on_connect_and_disconnect() {
+        let mut eps = vec![ep("eth0", "alpha", 0, false, true, false)];
+        assert_eq!(gateway_endpoints(&eps), (Some(0), None), "the only endpoint is the gateway");
+        // `docker network connect` of a higher-priority network.
+        eps.push(ep("eth1", "zulu", 5, false, true, true));
+        assert_eq!(gateway_endpoints(&eps), (Some(1), Some(1)), "the connected network's gateway becomes the default");
+        // ... and its disconnect puts the default route back.
+        eps.pop();
+        assert_eq!(gateway_endpoints(&eps), (Some(0), None), "the first network's gateway is the default again");
+    }
 
     #[test]
     fn ipv6_settings_come_from_the_options() {

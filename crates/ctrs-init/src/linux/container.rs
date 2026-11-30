@@ -545,7 +545,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         let v6 = net::Ip6::from_opts(spec.net.opts);
         let plug = net::Plug::from_opts(spec.net.opts);
         let iface = net::Iface::from_opts(spec.net.opts, 0);
-        net::attach_container(net.bridges, spec.net.bridge, &host_if, pid, spec.net.ip, spec.net.prefix, spec.net.gateway, mac, v6, plug, &iface)
+        net::attach_container(net.bridges, spec.net.bridge, &host_if, pid, spec.net.ip, spec.net.prefix, spec.net.gateway, mac, v6, plug, spec.net.opts, &iface)
             .map_err(|e| kill_child(io::Error::new(e.kind(), format!("failed to set up container networking: {e}"))))?;
         veths.push(host_if);
         let attaches: Vec<Vec<u8>> = net_opts::values(spec.net.opts, net_opts::ATTACH)

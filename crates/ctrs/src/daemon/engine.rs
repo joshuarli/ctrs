@@ -339,6 +339,10 @@ pub struct Spec {
     /// keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_driver_opts: Option<BTreeMap<String, String>>,
+    /// `GwPriority` of the endpoint on `network_mode`: the endpoint with the
+    /// highest one provides the container's default gateway.
+    #[serde(default)]
+    pub gw_priority: i64,
     /// `--dns`, `--dns-search`, `--dns-option`.
     #[serde(default)]
     pub dns: Vec<String>,
@@ -665,6 +669,10 @@ pub struct ExtraNetwork {
     /// The request's `DriverOpts`, kept as Docker keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_opts: Option<BTreeMap<String, String>>,
+    /// `GwPriority`: the endpoint with the highest one provides the
+    /// container's default gateway (API 1.48+).
+    #[serde(default)]
+    pub gw_priority: i64,
 }
 
 /// A running container's interface on a bridge network: `slot` names its
@@ -678,6 +686,11 @@ struct Iface {
 }
 
 const ENDPOINT_IFNAME: &str = "com.docker.network.endpoint.ifname";
+/// The guest's default-gateway choice reads these additive network options
+/// (crates/ctrs-init/src/linux/net.rs): the endpoint's `GwPriority` and the
+/// network's name, for moby's `Endpoint.Less` order.
+const GW_PRIORITY: &str = "gwpriority";
+const NETWORK_NAME: &str = "netname";
 pub(super) const ENDPOINT_SYSCTLS: &str = "com.docker.network.endpoint.sysctls";
 
 impl Iface {
@@ -2859,6 +2872,12 @@ impl Engine {
         if bridged && spec.mac_address.is_empty() {
             opts.push(format!("{}={}", ctrs_proto::net_opts::MAC, primary.mac));
         }
+        if bridged && let Some(n) = &net {
+            // The guest picks the default-gateway endpoint by these, as
+            // moby's Endpoint.Less orders them; see net::gateway_endpoints.
+            opts.push(format!("{}={}", GW_PRIORITY, spec.gw_priority));
+            opts.push(format!("{}={}", NETWORK_NAME, n.name));
+        }
         if joined.is_none()
             && let Some(c) = self.lock().containers.get_mut(&id)
         {
@@ -3505,7 +3524,11 @@ impl Engine {
         let mut names = vec![name, hostname];
         names.extend(extra.aliases.iter().cloned());
         let endpoint = Endpoint::new(interface_mac(&extra.mac_address, ip));
-        let mut opts = vec![format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac)];
+        let mut opts = vec![
+            format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac),
+            format!("{}={}", GW_PRIORITY, extra.gw_priority),
+            format!("{}={}", NETWORK_NAME, net.name),
+        ];
         if let (Some(a), Some(v)) = (ip6, &net.v6) {
             opts.push(format!("{}={}/{}", ctrs_proto::net_opts::IP6, super::network::ip6_str(a), v.prefix));
             opts.push(format!("{}={}", ctrs_proto::net_opts::GW6, super::network::ip6_str(v.gateway)));

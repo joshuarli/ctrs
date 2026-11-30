@@ -737,10 +737,14 @@ fn search(req: &Request) -> Result<Value, Error> {
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
     let b = body(req)?;
     let container = b["Container"].as_str().unwrap_or_default();
-    super::api::check_gw_priority(req, &b["EndpointConfig"], network)?;
     let mut endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
     if !req.api_at_least("1.54") {
         endpoint.mac_address.clear();
+    }
+    // moby resets the field on create before 1.48, and the CLI at those
+    // versions never sends it; keep every endpoint equal there.
+    if !req.api_at_least("1.48") {
+        endpoint.gw_priority = 0;
     }
     if let Some(e) = super::engine::endpoint_settings_error(endpoint.driver_opts.as_ref()) {
         return Err(Error::BadRequest(e));

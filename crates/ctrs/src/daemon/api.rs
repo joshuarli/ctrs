@@ -2943,6 +2943,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut ipv4_address = String::new();
     let mut ipv6_address = String::new();
     let mut mac_address = String::new();
+    let mut gw_priority = 0i64;
     let mut endpoint_driver_opts = None;
     if let Some(eps) = body["NetworkingConfig"]["EndpointsConfig"].as_object() {
         for (net, ep) in eps {
@@ -2954,8 +2955,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
             let found = engine.lock_net().find(net).cloned();
             let canonical = found.as_ref().map_or_else(|| net.clone(), |n| n.name.clone());
-            check_gw_priority(req, ep, net)?;
-            let requested = endpoint(ep, canonical.clone())?;
+            // Before API 1.48 all endpoints have the same priority, as moby
+            // resets the field; the endpoint's is kept only after it.
+            let mut requested = endpoint(ep, canonical.clone())?;
+            if !req.api_at_least("1.48") {
+                requested.gw_priority = 0;
+            }
             if let Some(e) = super::engine::endpoint_settings_error(requested.driver_opts.as_ref()) {
                 return Err(Error::BadRequest(format!("invalid config for network {net}: {e}")));
             }
@@ -2970,6 +2975,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 aliases.extend(names);
                 ipv4_address = ip;
                 ipv6_address = ip6;
+                gw_priority = requested.gw_priority;
                 endpoint_driver_opts = requested.driver_opts;
                 if !mac.is_empty() {
                     mac_address = mac;
@@ -3105,6 +3111,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         ipv4_address,
         ipv6_address,
         mac_address,
+        gw_priority,
         endpoint_driver_opts,
         dns: strings(&host["Dns"]).unwrap_or_default(),
         dns_search: strings(&host["DnsSearch"]).unwrap_or_default(),
@@ -3235,17 +3242,6 @@ fn backfill_port_bindings(body: &mut Value, req: &Request) -> Option<String> {
         *bindings = json!([{"HostIp": "", "HostPort": ""}]);
     }
     (req.api_at_least("1.52") && !unbound.is_empty()).then(|| format!("Following container port(s) have an empty list of port-bindings: {}. Such bindings will be discarded in a future version.", unbound.join(", ")))
-}
-
-/// An endpoint's `GwPriority`: before API 1.48 every endpoint has the
-/// same, as moby resets it; ctrs routes a container through its first
-/// network and refuses a priority it would not honour.
-pub(super) fn check_gw_priority(req: &Request, ep: &Value, network: &str) -> Result<(), Error> {
-    match ep["GwPriority"].as_i64().unwrap_or(0) {
-        0 => Ok(()),
-        _ if !req.api_at_least("1.48") => Ok(()),
-        p => Err(Error::BadRequest(format!("GwPriority {p} for network {network}: ctrs does not choose a container's default gateway by priority; its first network's gateway is the default route"))),
-    }
 }
 
 /// moby's `handleMACAddressBC`: a create's container-wide `MacAddress`,
@@ -3409,7 +3405,16 @@ pub(super) fn endpoint(ep: &Value, name: String) -> Result<super::engine::ExtraN
         ),
         _ => return Err(Error::BadRequest("invalid DriverOpts: must be an object of strings".into())),
     };
-    Ok(super::engine::ExtraNetwork { name, aliases: strings(&ep["Aliases"]).unwrap_or_default(), ipv4_address, ipv6_address, mac_address, aliases_listed: ep["Aliases"].is_array(), driver_opts })
+    Ok(super::engine::ExtraNetwork {
+        name,
+        aliases: strings(&ep["Aliases"]).unwrap_or_default(),
+        ipv4_address,
+        ipv6_address,
+        mac_address,
+        aliases_listed: ep["Aliases"].is_array(),
+        driver_opts,
+        gw_priority: ep["GwPriority"].as_i64().unwrap_or(0),
+    })
 }
 
 pub(super) fn endpoint_address(ep: &Value) -> Result<(String, String, String), Error> {
@@ -3536,7 +3541,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
     }
     let running = c.status == Status::Running;
     let mut out = serde_json::Map::new();
-    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>| {
+    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>, gw_priority: i64| {
         let net = networks.iter().find(|n| n.name == name || n.id == name);
         let endpoint = c.endpoints.get(name).filter(|_| running);
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
@@ -3552,7 +3557,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
                 "IPAMConfig": ipam_config(want4, want6),
                 "Links": null,
                 "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
-                "GwPriority": 0,
+                "GwPriority": gw_priority,
                 "MacAddress": endpoint.map_or("", |e| e.mac.as_str()),
                 "DriverOpts": driver_opts.map_or(Value::Null, |o| json!(o)),
                 "NetworkID": c.endpoint_networks.get(name).cloned().unwrap_or_default(),
@@ -3567,10 +3572,10 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             }),
         );
     };
-    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref());
+    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref(), c.spec.gw_priority);
     for x in &c.spec.extra_networks {
         let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip);
-        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref());
+        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref(), x.gw_priority);
     }
     Value::Object(out)
 }

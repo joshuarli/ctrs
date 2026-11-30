@@ -91,15 +91,6 @@ Next: 216
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-193 · P3 · GwPriority: implement Docker 28 gateway choice
-
-- **Area:** engine · networks
-- **Where:** endpoint setup, routing
-- **Problem:** Non-zero GwPriority (API 1.48) is refused: Docker 28 chooses the default gateway by priority then network name and moves it on connect and disconnect (D23).
-- **Recommendation:** Implement the gateway choice in the guest routing and remove the refusal; check multi-network containers against the reference.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-196 · P3 · Image mounts (--mount type=image) are refused
 
 - **Area:** engine · mounts

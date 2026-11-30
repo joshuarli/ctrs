@@ -339,21 +339,6 @@ pub fn add_address6(nl: &mut Netlink, index: i32, addr: [u8; 16], prefix: u8) ->
 
 /// The IPv6 default route through `gateway` on `index`. The first network
 /// with IPv6 a container joins keeps it: a second one is EEXIST, left be.
-pub fn add_default_route6(nl: &mut Netlink, index: i32, gateway: [u8; 16]) -> io::Result<()> {
-    let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
-    let mut rt = [0u8; 12];
-    rt[0] = libc::AF_INET6 as u8;
-    rt[4] = libc::RT_TABLE_MAIN;
-    rt[5] = libc::RTPROT_BOOT;
-    rt[6] = libc::RT_SCOPE_UNIVERSE;
-    rt[7] = libc::RTN_UNICAST;
-    m.raw(&rt).attr(RTA_GATEWAY, &gateway).attr_u32(RTA_OIF, index as u32);
-    match nl.request(&mut [m]) {
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-        r => r,
-    }
-}
-
 pub fn add_default_route(nl: &mut Netlink, index: i32, gateway: [u8; 4]) -> io::Result<()> {
     let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE);
     // struct rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type, flags.
@@ -368,6 +353,34 @@ pub fn add_default_route(nl: &mut Netlink, index: i32, gateway: [u8; 4]) -> io::
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
         r => r,
     }
+}
+
+/// Makes `gateway` the interface's default route, replacing any other: how
+/// the container's default gateway moves between endpoints.
+pub fn set_default_route(nl: &mut Netlink, index: i32, gateway: [u8; 4]) -> io::Result<()> {
+    let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+    // struct rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type, flags.
+    let mut rt = [0u8; 12];
+    rt[0] = libc::AF_INET as u8;
+    rt[4] = libc::RT_TABLE_MAIN;
+    rt[5] = libc::RTPROT_BOOT;
+    rt[6] = libc::RT_SCOPE_UNIVERSE;
+    rt[7] = libc::RTN_UNICAST;
+    m.raw(&rt).attr(RTA_GATEWAY, &gateway).attr_u32(RTA_OIF, index as u32);
+    nl.request(&mut [m])
+}
+
+/// Makes `gateway` the interface's default IPv6 route, replacing any other.
+pub fn set_default_route6(nl: &mut Netlink, index: i32, gateway: [u8; 16]) -> io::Result<()> {
+    let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+    let mut rt = [0u8; 12];
+    rt[0] = libc::AF_INET6 as u8;
+    rt[4] = libc::RT_TABLE_MAIN;
+    rt[5] = libc::RTPROT_BOOT;
+    rt[6] = libc::RT_SCOPE_UNIVERSE;
+    rt[7] = libc::RTN_UNICAST;
+    m.raw(&rt).attr(RTA_GATEWAY, &gateway).attr_u32(RTA_OIF, index as u32);
+    nl.request(&mut [m])
 }
 
 /// Adds (or replaces) the route `dst/prefix via gateway`, or removes it.
