@@ -163,33 +163,6 @@ Next: 211
 - **Fix with:** bug-report
 - **Effort:** S
 
-### CTRS-204 · P3 · Agent accept paths dial vsock blocking inside the poll loop
-
-- **Area:** guest · agent
-- **Where:** ctrs-init relay.rs accept_engine, accept_ssh_agent
-- **Problem:** PID 1 uses a blocking transport::dial (2 s default timeout) inside its single poll loop, so a slow dial stalls every other relay and the control link.
-- **Recommendation:** Use dial_within or a non-blocking connect driven by the poll loop.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-205 · P3 · Flaky under host load: remote log unreachable test and data-root lock test
-
-- **Area:** tests · engine
-- **Where:** daemon::logfile::remote::tests::unreachable_destinations_fail_as_docker_words_it; daemon::tests::the_second_lock_is_refused
-- **Problem:** Each failed once in four full runs on a busy host (freed ephemeral port reused; data-root flock inherited by a concurrently forked child) and passed 20 of 20 alone (D25).
-- **Recommendation:** Hold the port while testing refusal; open the lock fd close-on-exec or test it in a child without concurrent forks.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-206 · P3 · Published-port vsock fallback has almost no e2e coverage
-
-- **Area:** tests · ports
-- **Where:** tests/e2e.sh published-port cases; daemon NAT leg selection
-- **Problem:** A full e2e run sent 3 of 158 published connections over the vsock fallback; covering it needed a source edit that disables NAT legs (D28).
-- **Recommendation:** Add a supported test setting that turns NAT legs off and run the published-port, host.docker.internal, Compose and UDP sections both ways.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
 
 - **Area:** upstream · docker cli
@@ -298,15 +271,6 @@ Next: 211
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-199 · P4 · client reports broken pipe when an upload is refused early
-
-- **Area:** client · streams
-- **Where:** docker_client streamed uploads
-- **Problem:** When the engine refuses a streamed upload early (load --platform on ctrs) ctrs client prints broken pipe instead of the engine error (D23).
-- **Recommendation:** Read the response on write failure and report it, as the Docker CLI does.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-207 · P4 · Measure the guest-initiated fallback relay
 
 - **Area:** perf · ports
@@ -314,23 +278,5 @@ Next: 211
 - **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
 - **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
 - **Fix with:** make-it-fast
-- **Effort:** S
-
-### CTRS-208 · P4 · compat-semantics mirror-blob depends on suite order
-
-- **Area:** tests · mirrors
-- **Where:** tests/compat-semantics.sh mirror section; transfer setup pulls httpd:2.4-alpine
-- **Problem:** In a full run the transfer section pulls httpd:2.4-alpine first, so the mirrors section sees only manifest GETs and mirror-blob fails (full proof run on 5ba45f5, 972/973).
-- **Recommendation:** Use an image no other section pulls, or clear it from the mirror cache before the check.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-209 · P4 · compat-semantics skips xz and zstd import checks when the tools are off PATH
-
-- **Area:** tests · import
-- **Where:** tests/compat-semantics.sh import-xz, import-xz-cut, import-zstd
-- **Problem:** The checks skip silently when xz or zstd are missing from the suite PATH, so a proof run can pass without them (full proof run on 5ba45f5 skipped 3).
-- **Recommendation:** Fail with a named prerequisite instead of skipping, or locate the programs the engine host uses.
-- **Fix with:** root-cause
 - **Effort:** S
 
