@@ -50,23 +50,16 @@ jobs:
       - name: Test
         run: make test
 
-  arm64-compat:
-    name: ARM64 qualification (AMD64 to ARM64)
+  arm64-compat-build:
+    name: ARM64 qualification build (native AMD64)
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # The qualification RUN steps for arm64 execute under a binfmt handler;
-      # ubuntu runners ship none by default. This does not (and cannot) prove
-      # handler independence — the runner reports which backend served each
-      # build; handler-free proof stays Needs environment.
-      - name: Register QEMU binfmt handlers
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Install Rust toolchain
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
@@ -74,21 +67,117 @@ jobs:
           rustup toolchain install --profile minimal "$channel"
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ubuntu-26.04-arm64-qual
+          key: ubuntu-26.04-arm64-qual-build
+      - name: Build the Linux engine (native AMD64)
+        env:
+          CARGO_ENCODED_RUSTFLAGS: ''
+        run: |
+          cargo xtask linux --arch amd64
+          tar -C target -cf linux-x86_64.tar linux-x86_64/release/ctrs linux-x86_64/release/ctrs-init linux-x86_64/release/ctrs-client
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-compat-engine
+          path: linux-x86_64.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  arm64-compat:
+    name: ARM64 qualification (${{ matrix.cases }})
+    needs: arm64-compat-build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # The runner's cases each start their own isolated engine, but its port
+    # allocation is check-then-use and only safe serially within one host
+    # (tests/lib/isolated-env.sh), so each case gets its own runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        cases:
+          - environment compatibility
+          - platform
+          - identity
+          - lifecycle
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install --profile minimal "$channel"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ubuntu-26.04-arm64-qual-case-${{ strategy.job-index }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The qualification RUN steps for arm64 execute under a binfmt handler;
+      # ubuntu runners ship none by default. This does not (and cannot) prove
+      # handler independence — the runner reports which backend served each
+      # build; handler-free proof stays Needs environment.
+      - name: Register QEMU binfmt handlers
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Install pinned kache
         run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
       - uses: laputa-systems/buildlib/setup@4ed2e0a1e0a5d23911ffccdd97349d30a7885f01 # v0.3.2
         with:
           tools: jaq
           lock: .github/tools.lock.json
-      - name: Build the Linux engine (native AMD64)
-        env:
-          CARGO_ENCODED_RUSTFLAGS: ''
-        run: cargo xtask linux --arch amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm64-compat-engine
+      - name: Unpack the Linux engine
+        run: |
+          mkdir -p target
+          tar -C target -xf linux-x86_64.tar
+          rm linux-x86_64.tar
       - name: Run the ARM64 qualification runner
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
-        run: bash tests/arm64-build.sh --case environment --case compatibility --case platform --case cross --case identity --case lifecycle
+          CASES: ${{ matrix.cases }}
+        run: |
+          args=()
+          for c in $CASES; do args+=(--case "$c"); done
+          bash tests/arm64-build.sh "${args[@]}"
+
+  arm64-compat-cross:
+    name: ARM64 qualification (cross)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # The cross case builds the engine for both architectures itself, so it
+    # starts at once instead of waiting for the shared build.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install --profile minimal "$channel"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ubuntu-26.04-arm64-qual-cross
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The qualification RUN steps for arm64 execute under a binfmt handler;
+      # ubuntu runners ship none by default. This does not (and cannot) prove
+      # handler independence — the runner reports which backend served each
+      # build; handler-free proof stays Needs environment.
+      - name: Register QEMU binfmt handlers
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Install pinned kache
+        run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
+      - uses: laputa-systems/buildlib/setup@4ed2e0a1e0a5d23911ffccdd97349d30a7885f01 # v0.3.2
+        with:
+          tools: jaq
+          lock: .github/tools.lock.json
+      - name: Run the ARM64 qualification runner
+        env:
+          CARGO_ENCODED_RUSTFLAGS: ''
+        run: bash tests/arm64-build.sh --case cross
 
   linux-musl:
     name: Test (Linux ${{ matrix.arch }} musl)
