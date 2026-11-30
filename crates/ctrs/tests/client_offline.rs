@@ -333,6 +333,30 @@ fn login_without_an_engine_answer_asks_the_registry_itself() {
     assert_eq!(text(&out.stderr), "WARNING! Using --password via the CLI is insecure. Use --password-stdin.\nError response from daemon: login attempt to http://127.0.0.1:9/v2/ failed with status: 401 Unauthorized\n");
 }
 
+/// An upload the engine refuses before it has read all of it: the client
+/// must show the engine's answer, as Docker's client does, not the failed
+/// write that follows it (CTRS-199). ctrs's engine answers `load --platform`
+/// with an error as soon as it reads the query and closes.
+#[test]
+fn a_refused_upload_prints_the_engines_answer_not_the_coming_broken_pipe() {
+    const REFUSAL: &str = r#"{"message":"error while loading image: requested platform linux/amd64 is not in the archive"}"#;
+    fn refused() -> Answer {
+        Answer::json("400 Bad Request", REFUSAL)
+    }
+    let engine = version_engine("1.54", refused);
+    let dir = scratch("load");
+    let archive = dir.join("image.tar");
+    // More than the sockets between the client and the engine hold, so the
+    // upload is still being written when the engine's answer comes back.
+    std::fs::write(&archive, vec![0u8; 8 << 20]).unwrap();
+    let out = client(&["-H", &engine.host(), "load", "--platform", "linux/amd64", "-i", archive.to_str().unwrap()], &[]);
+    assert_exit(&out, 1);
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(text(&out.stderr), "Error response from daemon: error while loading image: requested platform linux/amd64 is not in the archive\n");
+    assert_eq!(engine.targets().iter().filter(|t| t.contains("/images/load")).count(), 1, "the upload is offered once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Answers the one connection a login makes to a plain HTTP registry, as
 /// an HTTP server answers a TLS handshake it cannot read.
 fn answer_one_plain_http(listener: &std::net::TcpListener) {

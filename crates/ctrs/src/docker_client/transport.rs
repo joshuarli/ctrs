@@ -38,6 +38,11 @@ const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The Docker CLI's dial timeout for a TLS engine (`ClientOpts`).
 const TLS_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a body whose write failed waits for the answer the engine may
+/// already have sent: it is in the socket already, so this only bounds a
+/// connection that broke in some other way.
+const REFUSED_BODY_ANSWER: Duration = Duration::from_secs(2);
+
 /// The keep-alive period moby sets on TCP engine connections.
 const KEEPALIVE: libc::c_int = 30;
 
@@ -359,11 +364,30 @@ impl Transport {
     /// Sends `request` on a new connection and reads the response head.
     /// `deadline` bounds the dial, a TLS handshake and each read of the head
     /// and body; `None` waits as long as the server takes.
+    ///
+    /// A streamed body the engine answers before it has read all of it — a
+    /// `load --platform` it refuses, say — closes the connection under the
+    /// upload, so the write fails with `EPIPE`. The engine's answer is what
+    /// the Docker CLI shows, and it is in the socket already: read it, and
+    /// report the write only when there is none (CTRS-199).
     pub fn send(&self, request: Request<'_, '_>, deadline: Option<Duration>) -> Result<Response, TransportError> {
         let stream = self.dialer.connect(deadline).map_err(TransportError::Connect)?;
         stream.set_read_timeout(deadline).map_err(TransportError::Io)?;
         let head_only = request.method == "HEAD";
-        write_request(&stream, self.dialer.host_header(), request).map_err(TransportError::Io)?;
+        let streamed_body = matches!(request.body, RequestBody::Stream { .. });
+        if let Err(write_error) = write_request(&stream, self.dialer.host_header(), request) {
+            if streamed_body {
+                // The answer is read even when the timeout cannot be set:
+                // macOS refuses `SO_RCVTIMEO` on a socket whose peer has
+                // gone, which is exactly the case here, and such a socket
+                // reads at once.
+                let _ = stream.set_read_timeout(Some(deadline.unwrap_or(REFUSED_BODY_ANSWER)));
+                if let Ok(response) = read_response(BufReader::new(stream), head_only) {
+                    return Ok(response);
+                }
+            }
+            return Err(TransportError::Io(write_error));
+        }
         read_response(BufReader::new(stream), head_only)
     }
 }

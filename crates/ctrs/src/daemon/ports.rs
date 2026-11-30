@@ -120,6 +120,16 @@ fn vmnet_enabled() -> bool {
     *VMNET.get_or_init(|| std::env::var_os("CTRS_VMNET").is_some())
 }
 
+/// The NAT relay is off, for the tests that need the vsock fallback:
+/// `CTRS_TEST_NO_NAT_LEGS` makes every published-port connection take the
+/// guest-initiated vsock path, and `host.docker.internal` the vsock
+/// `HOST_PORT` path, so a run covers both (CTRS-206). Documented in
+/// docs/development.md; it changes no wire format and no default.
+pub fn nat_legs_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("CTRS_TEST_NO_NAT_LEGS").is_some())
+}
+
 fn nat_usable() -> bool {
     if !vmnet_enabled() {
         return false;
@@ -895,7 +905,7 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
             Err(e) => crate::diag::debug!("no vsock stream for a NAT leg; the connection uses vsock alone", error = e),
         }
     }
-    if let Some(addr) = nat.filter(|_| nat_usable() && nat_budget()) {
+    if let Some(addr) = nat.filter(|_| !nat_legs_disabled() && nat_usable() && nat_budget()) {
         match TcpStream::connect_timeout(&addr, NAT_CONNECT) {
             Ok(guest) => {
                 NAT_TIMEOUTS.store(0, Ordering::Relaxed);
@@ -960,6 +970,9 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
 /// An idle published-port leg the agent opened over the NAT network, if
 /// one is open and the network's connection budget allows a new one.
 fn take_leg() -> Option<(u16, TcpStream)> {
+    if nat_legs_disabled() {
+        return None;
+    }
     let mut legs = NAT_LEGS.lock().unwrap_or_else(|e| e.into_inner());
     while let Some((id, leg)) = legs.pop() {
         if !leg_open(&leg) {

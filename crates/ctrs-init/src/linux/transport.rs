@@ -125,11 +125,19 @@ pub fn dial_within(port: u32, timeout: std::time::Duration) -> io::Result<OwnedF
     }
 }
 
-pub fn dial_nonblocking(port: u32) -> io::Result<OwnedFd> {
+/// A host connection whose connect has been started without waiting.
+pub struct Dialing {
+    pub fd: OwnedFd,
+    /// The connect may still be in progress; the caller's poll loop
+    /// finishes it (`connected`) instead of waiting here.
+    pub pending: bool,
+}
+
+pub fn dial_nonblocking(port: u32) -> io::Result<Dialing> {
     if host_dir().is_some() {
         let sock = dial(port)?;
         sys::set_nonblocking(sock.as_raw_fd())?;
-        return Ok(sock);
+        return Ok(Dialing { fd: sock, pending: false });
     }
     // SAFETY: socket(2) takes no pointers.
     let fd = sys::check(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) } as _, "vsock socket")?;
@@ -150,7 +158,7 @@ pub fn dial_nonblocking(port: u32) -> io::Result<OwnedFd> {
             return Err(e);
         }
     }
-    Ok(sock)
+    Ok(Dialing { fd: sock, pending: true })
 }
 
 /// The host's own DNS servers, for a host process (no DHCP lease to ask).

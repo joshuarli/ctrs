@@ -143,6 +143,16 @@ cleanup() {
 
 cleanup
 
+# /ctrs/relays counts each published connection by the path it took: the
+# agent-opened NAT leg, the VM's NAT network, or the guest-initiated vsock
+# fallback. CTRS_TEST_NO_NAT_LEGS turns the NAT paths off for a run
+# (docs/development.md), which is how the fallback gets covered (CTRS-206).
+LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib
+relay_counts() {
+  curl -fsS --unix-socket "$SOCK" http://engine/ctrs/relays |
+    python3 -c 'import json, sys; c = json.load(sys.stdin)["published"]; print(c["nat_leg"], c["vmnet"], c["vsock"])'
+}
+
 # Host ports this run publishes, free when it starts, so suites run side by
 # side on one host do not meet on them.
 read -r PORT_PUB PORT_V6ONLY PORT_LO PORT_SHARED_ANY PORT_SHARED_LO PORT_UDP PORT_LO_UDP PORT_NETNS PORT_COMPOSE PORT_DNS PORT_REG PORT_REG_TAGS \
@@ -498,6 +508,8 @@ t ipv6-rm "v6sub" $D network rm v6sub
 $D network rm v6net >/dev/null
 
 section "published ports"
+relays_before=""
+if $CTRS_ENGINE; then relays_before=$(relay_counts) || echo "e2e: no relay counts before the published ports"; fi
 $D run -d --name pub -p "$PORT_PUB:80" nginx:alpine >/dev/null; ready "http://localhost:$PORT_PUB"
 t port-curl "Welcome to nginx" curl -s -m 5 "http://localhost:$PORT_PUB"
 t port-ps "0.0.0.0:$PORT_PUB->80/tcp" $D ps --filter name=pub --format '{{.Ports}}'
@@ -545,6 +557,17 @@ kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 $D rm -f pub pub2 puball pub6 publo pubudp publoudp pubshared pubshared2 >/dev/null
 $D network rm pubnet >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 "http://localhost:$PORT_PUB"
+# Every connection above went over one of the engine's relay paths, and with
+# CTRS_TEST_NO_NAT_LEGS the engine has no NAT legs, so all of them took the
+# guest-initiated vsock fallback (CTRS-206).
+if $CTRS_ENGINE; then
+  relays_after=$(relay_counts) || relays_after=""
+  if [ -n "${CTRS_TEST_NO_NAT_LEGS:-}" ]; then
+    t port-relays-no-nat-legs "ok" python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" no-nat-legs
+  else
+    t port-relays-counted "ok" python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" counted
+  fi
+fi
 
 section "host.docker.internal"
 HTTP_ADDR=$BRIDGE_GW

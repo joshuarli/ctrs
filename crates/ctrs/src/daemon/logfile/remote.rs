@@ -1329,9 +1329,10 @@ pub(super) mod tests {
 
     #[test]
     fn unreachable_destinations_fail_as_docker_words_it() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        drop(l);
+        // A port below the ephemeral range that refuses now: a port freed by
+        // dropping an ephemeral listener is handed to the next program that
+        // asks for one, and under load that program answered here (CTRS-205).
+        let addr = crate::daemon::closed_loopback();
         let e = Sink::open(&config("syslog", &[("syslog-address", &format!("tcp://{addr}"))]), &ctx()).err().unwrap();
         assert_eq!(e, format!("dial tcp {addr}: connect: connection refused"));
         assert_eq!(syslog_address("http://x"), Err("unsupported scheme: 'http'".into()));

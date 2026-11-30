@@ -101,13 +101,18 @@ fn prepare_root(root: &Path) -> io::Result<()> {
 /// One engine per data root: an `flock(2)` on `<root>/.lock`, held for the
 /// daemon's life. Without it two engines on the same root interleave blob
 /// and image writes and both silently corrupt the store.
+///
+/// The descriptor is close-on-exec, so a child the engine starts does not
+/// keep the lock after its exec; a forked child holds it until then, which
+/// `daemon::tests::the_second_lock_is_refused` runs in a child of its own to
+/// stay clear of.
 fn root_lock(root: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
         .open(root.join(".lock"))?;
     // SAFETY: flock on a descriptor this function owns; the lock dies with it.
@@ -123,6 +128,25 @@ fn root_lock(root: &Path) -> io::Result<OwnedFd> {
 /// move private state into a directory another user can prepare.
 pub fn state_dir() -> io::Result<PathBuf> {
     diag::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))
+}
+
+/// A loopback address nothing answers on, refused now and for the rest of
+/// the test: the lowest port below the ephemeral range that refuses a
+/// connection. A port freed by dropping an ephemeral listener is handed
+/// straight back to the next program that asks for one, so a test that dials
+/// it fails under load when that program answers (CTRS-205). Ports below
+/// 1024 need root to bind on macOS, and the scan skips any port that does
+/// answer or does not refuse promptly.
+#[cfg(test)]
+pub(crate) fn closed_loopback() -> String {
+    for port in 1..=1023u16 {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return addr.to_string(),
+            _ => continue,
+        }
+    }
+    panic!("no loopback port below 1024 refuses a connection");
 }
 
 /// `~/.local/share/ctrs/run/docker.sock`, beside OrbStack's `~/.orbstack/run/docker.sock`.
@@ -363,15 +387,29 @@ mod tests {
 
     #[test]
     fn the_second_lock_is_refused() {
-        let parent = scratch("held");
-        let root = parent.join("data");
-        prepare_root(&root).unwrap();
-        let first = root_lock(&root).unwrap();
-        let err = root_lock(&root).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(first);
-        root_lock(&root).unwrap();
-        let _ = std::fs::remove_dir_all(&parent);
+        // A lock this process takes is inherited by every child another
+        // test forks until that child execs, and an inherited descriptor
+        // holds the `flock` just as this one does; under load a sibling's
+        // child outlived the release below (CTRS-205). The sequence wants
+        // a process whose only forks are its own, so it runs in one.
+        if std::env::var_os("CTRS_TEST_ROOT_LOCK_CHILD").is_some() {
+            let parent = scratch("held");
+            let root = parent.join("data");
+            prepare_root(&root).unwrap();
+            let first = root_lock(&root).unwrap();
+            let err = root_lock(&root).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            drop(first);
+            root_lock(&root).unwrap();
+            let _ = std::fs::remove_dir_all(&parent);
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::the_second_lock_is_refused", "--nocapture"])
+            .env("CTRS_TEST_ROOT_LOCK_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(child.success(), "the lock sequence passed in a child of its own");
     }
 
     #[test]

@@ -1426,7 +1426,9 @@ impl Engine {
         vm.listen(super::ports::HOST_BOUND_FRAMED_PORT, Box::new(super::ports::serve_host_bound_framed))?;
         // The same connections over the VM's NAT network, which carries
         // guest-to-Mac bytes about three times faster than vsock.
-        if cfg!(target_os = "macos") {
+        // `CTRS_TEST_NO_NAT_LEGS` leaves it unannounced, so published ports
+        // and host.docker.internal use the vsock paths (CTRS-206).
+        if cfg!(target_os = "macos") && !super::ports::nat_legs_disabled() {
             super::ports::start_nat_host_bound(Arc::downgrade(&vm));
         }
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.

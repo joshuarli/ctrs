@@ -1683,8 +1683,12 @@ with tarfile.open(sys.argv[1], "w") as t:
     fails import-xz-cut "Error response from daemon: exit status 1: xz: (stdin): Unexpected end of input" $D import "$imp/cut.tar.xz" compat-import:bad
     $D rmi -f compat-import:xz >/dev/null 2>&1
   else
-    skip import-xz "no xz here to make the archive"
-    skip import-xz-cut "no xz here to make the archive"
+    # A proof run must not pass without them (CTRS-209): the engine runs the
+    # host's xz and zstd, so a host without one is a broken suite, not a
+    # shorter one.
+    fail import-xz "xz on PATH" "xz is not on this host; install xz and run the section again"
+    fail import-layer-xz-gzipped "xz on PATH" "xz is not on this host; install xz and run the section again"
+    fail import-xz-cut "xz on PATH" "xz is not on this host; install xz and run the section again"
   fi
   if command -v zstd >/dev/null 2>&1; then
     zstd -q -c "$imp/rootfs.tar" >"$imp/rootfs.tar.zst"
@@ -1694,7 +1698,8 @@ with tarfile.open(sys.argv[1], "w") as t:
     eq import-layer-zstd-kept "$(kept zstd "$imp/rootfs.tar.zst")" layer_of compat-import:zst
     $D rmi -f compat-import:zst >/dev/null 2>&1
   else
-    skip import-zstd "no zstd here to make the archive"
+    fail import-zstd "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
+    fail import-layer-zstd-kept "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
   fi
   fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
   bad_layer=sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$imp/bad.tar")
@@ -3223,7 +3228,12 @@ if want mirrors && [ -n "${CTRS_TEST_MIRROR_SOCKET:-}" ]; then
   mirror_get_ok() {
     awk -v first="$mirror_first_line" -v path="$1" 'NR >= first && index($0, "GET " path) && index($0, "\" 200 ") {found=1} END {if (found) print "200"; else exit 1}' "$TMPDIR/cs-mirror-after"
   }
-  mirror_image=${CTRS_TEST_MIRROR_IMAGE:-httpd:2.4-alpine}
+  # A Docker Hub image no other section pulls: pulling one through the mirror
+  # is only proof that the mirror served its blobs when the engine under test
+  # does not already have them, and the transfer section pulls
+  # httpd:2.4-alpine from another registry, which leaves the same blobs in
+  # the store (CTRS-208).
+  mirror_image=${CTRS_TEST_MIRROR_IMAGE:-alpine:3.22}
   mirror_repo=${mirror_image%%:*}
   mirror_url="http://${CTRS_TEST_MIRROR:?set CTRS_TEST_MIRROR}/"
   eq mirror-info "$mirror_url" $D info --format '{{range .RegistryConfig.Mirrors}}{{.}}{{end}}'

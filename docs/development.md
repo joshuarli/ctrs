@@ -187,14 +187,35 @@ running the suite. The compatibility helpers use modern type annotations.
 To run the `mirrors` section, configure the engine under test with
 `CTRS_REGISTRY_MIRRORS=http://localhost:PORT` and set
 `CTRS_TEST_MIRROR_SOCKET` to the socket of the engine running the cache.
-`CTRS_TEST_MIRROR_IMAGE` selects a Docker Hub image not yet stored by the
-engine under test, so the cache log can prove that blobs were downloaded.
-The section stops and restarts the cache to check upstream fallback.
+`CTRS_TEST_MIRROR_IMAGE` selects the Docker Hub image the check pulls, and
+the cache log then proves that the mirror served its manifest and its blobs.
+Its default, `alpine:3.22`, is an image no other section pulls: the engine
+fetches a blob from the mirror only when its store does not already hold it,
+so a section that ran earlier and pulled the same content (the transfer
+section pulls httpd:2.4-alpine from another registry) leaves the checks
+seeing manifest requests alone. For the same reason the section wants a data
+root that has not pulled the image before. The section stops and restarts the
+cache to check upstream fallback.
 
 For a Docker reference inside a devbox, relay the mirror port to its
 loopback address so the same reference reaches the mirror from both engines.
 The architecture pull, network probes and public seccomp profile still use
 their public endpoints.
+
+### Test-only engine settings
+
+These are read once, when the engine boots, and exist so a suite can cover
+a path the default does not take. They change no default and no on-disk or
+wire format.
+
+| Variable | Effect |
+| --- | --- |
+| `CTRS_TEST_NO_NAT_LEGS` | The engine announces no NAT relay: published ports take the guest-initiated vsock fallback instead of an agent-opened NAT leg or the VM's NAT network, and `host.docker.internal` uses its vsock path. Set it on `ctrs daemon` and on `tests/e2e.sh`; the suite then expects every published connection in its count (`GET /ctrs/relays`) to be a vsock one (CTRS-206). |
+
+```sh
+CTRS_TEST_NO_NAT_LEGS=1 CTRS_DATA_DIR=... CTRS_SOCKET=... ./target/release/ctrs daemon &
+CTRS_TEST_NO_NAT_LEGS=1 CTRS_SOCKET=... tests/e2e.sh
+```
 
 ## Running beside OrbStack
 
