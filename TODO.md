@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 216
+Next: 222
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -23,8 +23,8 @@ Next: 216
 
 - **Area:** Needs environment · build wrapper
 - **Where:** guest/out/data.img; kache rustc wrapper
-- **Problem:** After cargo xtask disk creates a 1 TiB sparse image, kache reads it during an unrelated ctrs-proto compilation, delaying the build; lsof showed the wrapper reading guest/out/data.img.
-- **Recommendation:** Exclude generated guest assets from the wrapper input walk; restore the disk before running the engine.
+- **Problem:** After cargo xtask disk creates a 1 TiB sparse image, kache reads it during an unrelated ctrs-proto compilation, delaying the build; lsof showed the wrapper reading guest/out/data.img. Reproduced 2026-11-30: a cold `cargo build -p ctrs-proto` took 623 s with kache-engine holding guest/out/data.img open. Root cause is kache's workspace tree guard hashing every file by content; fixed in joshuarli/kache#198 (key files of 64 MiB or more by identity: 1.5 s, nothing under guest/out opened). Until it is merged and installed, keep data.img out of the tree for engine work (CTRS_GUEST_DIR pointing at a directory under .work) or build with KACHE_DISABLED=1.
+- **Recommendation:** Merge joshuarli/kache#198, install the kache that carries it, and confirm a cold cargo build -p ctrs-proto with guest/out/data.img present opens nothing under guest/out; then close. KACH-91 tracks the same cap for declared build-script input directories.
 - **Fix with:** root-cause
 - **Effort:** S
 
@@ -100,6 +100,33 @@ Next: 216
 - **Fix with:** none
 - **Effort:** S
 
+### CTRS-217 · P3 · Agent take-over treats an empty or unparsable agent.lock as a live engine and trusts a recorded pid
+
+- **Area:** engine · service · Linux host
+- **Where:** crates/ctrs-init/src/linux/mod.rs take_over_from
+- **Problem:** take_over reads the holder's pid from agent.lock; an empty or unparsable file is treated as a live engine, and the recorded pid is signalled (SIGTERM, SIGKILL) without checking it is still the process holding the lock, so a reused pid could be an unrelated process. Found while fixing CTRS-211.
+- **Recommendation:** Identify the holder from the lock itself (/proc/locks or F_OFD_GETLK) rather than the file's text before signalling, and treat an unreadable file as unknown, not live.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-218 · P3 · docker load re-points a name to a rootless record when manifest.json names another platform than index.json
+
+- **Area:** engine · images
+- **Where:** crates/ctrs-image/src/archive.rs load_inner (the roots.iter().find(config_digest) fallback in the manifest.json loop)
+- **Problem:** Loading an archive carrying both index.json and a manifest.json whose entry names a different platform than the archive's host-platform record (for example a multi-platform docker save taken on another architecture) re-points the name to a rootless record built from that config, losing the index root: image inspect reports that platform with Descriptor = its manifest and no Manifests. Found by the CTRS-194 lane.
+- **Recommendation:** Prefer the index root for a name both files give; add a load test with a two-platform archive saved on the other architecture.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-219 · P3 · Adding a new endpoint's default route fails intermittently with ENETUNREACH under load
+
+- **Area:** engine · networks
+- **Where:** crates/ctrs-init/src/linux/net.rs gateway selection (the 2 s retry around the default route)
+- **Problem:** With GwPriority gateway selection (CTRS-193) the agent sometimes gets ENETUNREACH adding a fresh endpoint's default route on a heavily loaded host; the lane added a retry of up to 2 s and did not isolate the cause (likely the route added before the interface's address or link is up).
+- **Recommendation:** Find the ordering that makes the gateway unreachable (address and link state at route time), fix the order, and remove the retry.
+- **Fix with:** root-cause
+- **Effort:** S
+
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
@@ -161,5 +188,32 @@ Next: 216
 - **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
 - **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
 - **Fix with:** make-it-fast
+- **Effort:** S
+
+### CTRS-216 · P4 · Image-mount overlays stay mounted until the agent restarts
+
+- **Area:** engine · mounts
+- **Where:** crates/ctrs-init/src/linux/volmount.rs image mounts (/run/ctrs/image-mounts/<config digest>)
+- **Problem:** Each image used by a --mount type=image gets a read-only overlay in the agent's /run/ctrs/image-mounts, mounted once and never unmounted while the agent runs; moby unmounts an image mount with its container. Distinct image mounts accumulate mounts (tmpfs, so nothing survives a restart).
+- **Recommendation:** Reference-count the overlay per container and unmount it when the last container using it is removed; add a check that the mount is gone after the container is.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-220 · P4 · Client: --umask range, hooks after a failed client init, zstd skippable frames
+
+- **Area:** client
+- **Where:** crates/ctrs/src/docker_client/commands/copts.rs (--umask), network commands' hook path, crates/ctrs/src/archive_decode.rs zstd detection
+- **Problem:** Found by the CTRS-189 lane against Docker CLI 29.10.0: ctrs client accepts only --umask 0000-0777 where Docker accepts any octal; network commands run plugin hooks after a client-initialization failure, where Docker does not; zstd skippable-frame detection deviates from go-archive's DetectCompression.
+- **Recommendation:** Match Docker for each, with offline cases against the pinned CLI.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### CTRS-221 · P4 · cargo clippy --features h12tiny fails on three lints
+
+- **Area:** build · lint
+- **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
+- **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
+- **Recommendation:** Fix the three lints and lint the feature build too.
+- **Fix with:** none
 - **Effort:** S
 
