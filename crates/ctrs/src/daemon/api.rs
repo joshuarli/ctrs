@@ -1994,7 +1994,7 @@ fn pull_hint(e: &ctrs_image::registry::Error, registry: &str, proxy: Option<&str
     use ctrs_image::registry::Error;
     let name = if registry == "docker.io" || registry.ends_with(".docker.io") { "Docker Hub".to_owned() } else { registry.to_owned() };
     match e {
-        Error::Http(m) => {
+        Error::Http(m) | Error::Unreachable(m) => {
             let m = m.to_ascii_lowercase();
             let refused = m.contains("refused") || m.contains("reset") || m.contains("unexpected eof") || m.contains("broken pipe");
             let timeout = m.contains("timeout") || m.contains("timed out");

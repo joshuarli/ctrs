@@ -163,15 +163,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-177 · P4 · Pull network-failure wording
-
-- **Area:** engine · pull
-- **Where:** pull error chain
-- **Problem:** Pull network-failure wording differs from moby (rest of CTRS-162, D21).
-- **Recommendation:** Match moby wording.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 
 - **Area:** engine · api

@@ -43,6 +43,9 @@ pub enum Error {
     NoBasicCredentials,
     /// The registry turned the password down.
     CredentialsRefused,
+    /// The request never reached the registry, in the words moby's
+    /// containerd resolver uses (`failed to do request: Head "URL": ...`).
+    Unreachable(String),
     /// The registry's `/v2/` answered a login with `status`, not 200.
     LoginRefused { url: String, status: u16 },
     Io(io::Error),
@@ -65,7 +68,7 @@ impl fmt::Display for Error {
                 write!(f, "no {wanted} image; available: {}", available.join(", "))
             }
             Error::Manifest(e) => write!(f, "unexpected manifest: {e}"),
-            Error::NotFound(e) | Error::Unresolved(e) => write!(f, "{e}"),
+            Error::NotFound(e) | Error::Unresolved(e) | Error::Unreachable(e) => write!(f, "{e}"),
             Error::NoBasicCredentials => write!(f, "authorization failed: no basic auth credentials"),
             Error::CredentialsRefused => write!(f, "unauthorized: incorrect username or password"),
             Error::LoginRefused { url, status } => write!(f, "login attempt to {url} failed with status: {status} {}", status_text(*status)),
@@ -466,7 +469,7 @@ const BLOB_TRIES: u32 = 5;
 /// answer that will be the same next time.
 fn transient(e: &Error) -> bool {
     match e {
-        Error::Http(_) => true,
+        Error::Http(_) | Error::Unreachable(_) => true,
         Error::Status { status, .. } => *status >= 500 || *status == 408 || *status == 429,
         Error::Io(e) => {
             matches!(
@@ -492,6 +495,7 @@ fn stale(e: &Error) -> bool {
         // The backend connects fresh each time, so only a failure before any
         // bytes were sent is worth one automatic retry.
         Error::Http(msg) => msg.starts_with("h12tiny Connect:") || msg.starts_with("h12tiny Timeout:"),
+        Error::Unreachable(_) => true,
         _ => false,
     }
 }
@@ -648,7 +652,10 @@ impl Client {
         let _on = cancel.enter();
         let stopped = |e: Error| if cancel.is_cancelled() { Error::Cancelled } else { e };
         self.warm_up(reference, "pull").map_err(stopped)?;
-        let (bytes, media_type) = self.manifest(reference, &reference.reference).map_err(|e| not_found(stopped(e), reference))?;
+        let (bytes, media_type) = self
+            .manifest(reference, &reference.reference)
+            .map_err(|e| not_found(stopped(e), reference))
+            .map_err(|e| resolve_failed(e, reference))?;
         // A pull by digest must get exactly that content, whether it is a
         // single manifest or a multi-arch index. Without this, a registry
         // could answer a pinned digest with any index naming any children.
@@ -1571,6 +1578,16 @@ fn not_found(e: Error, r: &Reference) -> Error {
     }
 }
 
+/// moby's chain for the pull that never reached the registry: containerd's
+/// client names the reference it could not resolve (`client/pull.go`), so
+/// the resolve's own words follow it.
+fn resolve_failed(e: Error, r: &Reference) -> Error {
+    match e {
+        Error::Unreachable(chain) => Error::Unresolved(format!("failed to resolve reference {:?}: {chain}", r.full())),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1650,6 +1667,20 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!("ctrs-{tag}-{}-{seq}", std::process::id()))
+    }
+
+    /// The whole chain a pull shows: containerd's client names the
+    /// reference it could not resolve (client/pull.go).
+    #[test]
+    fn a_pull_that_cannot_be_resolved_names_the_reference_and_the_request() {
+        let r = Reference::parse("docker.io/library/app:latest").unwrap();
+        let e = Error::Unreachable(r#"failed to do request: Head "https://192.0.2.1/v2/library/app/manifests/latest": dial tcp 192.0.2.1:443: connect: connection refused"#.into());
+        assert_eq!(
+            resolve_failed(e, &r).to_string(),
+            r#"failed to resolve reference "docker.io/library/app:latest": failed to do request: Head "https://192.0.2.1/v2/library/app/manifests/latest": dial tcp 192.0.2.1:443: connect: connection refused"#
+        );
+        // Every other failure keeps its own words.
+        assert_eq!(resolve_failed(Error::Cancelled, &r).to_string(), "pull cancelled");
     }
 
     #[test]

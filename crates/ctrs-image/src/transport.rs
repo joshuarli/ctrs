@@ -15,6 +15,7 @@
 //! (`bytes`/`text`) or streamed (`into_reader`, for blobs).
 
 use std::io::{self, Read};
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -219,9 +220,13 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
             builder = builder.header(name, value);
         }
 
+        let failed = |e: h12tiny_client_sync::Error| match unreachable(method, &url, &e) {
+            Some(chain) => Error::Unreachable(chain),
+            None => Error::from(e),
+        };
         let buffered = |builder: http::request::Builder, bytes: Vec<u8>| -> Result<http::Response<h12tiny_client_sync::ResponseBody>, Error> {
             let request = builder.body(bytes).map_err(|e| Error::Http(e.to_string()))?;
-            h12.client.request(request).map_err(Error::from)
+            h12.client.request(request).map_err(failed)
         };
 
         let response = match &mut body {
@@ -251,7 +256,7 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
                     builder = builder.header(CONTENT_TYPE, *ct);
                 }
                 let request = builder.body(f).map_err(|e| Error::Http(e.to_string()))?;
-                h12.client.request_streaming(request, len, None).map_err(Error::from)?
+                h12.client.request_streaming(request, len, None).map_err(failed)?
             }
         };
 
@@ -289,4 +294,138 @@ impl From<h12tiny_client_sync::Error> for Error {
     fn from(e: h12tiny_client_sync::Error) -> Self {
         Error::Http(format!("h12tiny {:?}: {e}", e.kind()))
     }
+}
+
+/// The request's host and port, as the dial needs them.
+fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (host, port.parse().ok()?),
+        _ => (authority, default),
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    Some((host.to_owned(), port))
+}
+
+/// Go's `net/http` names a request's error with its method capitalized
+/// (`urlErrorOp`): `Head "URL": <net error>`.
+fn go_method(method: &str) -> String {
+    let mut bytes = method.to_ascii_lowercase().into_bytes();
+    if let Some(first) = bytes.first_mut() {
+        first.make_ascii_uppercase();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| method.to_owned())
+}
+
+/// The reason a dial failed, as Go's `syscall` errors word it; None for a
+/// failure neither names.
+fn dial_reason(e: Option<&(dyn std::error::Error + 'static)>) -> Option<&'static str> {
+    let kind = e.and_then(|e| e.downcast_ref::<io::Error>()).map(io::Error::kind);
+    match kind {
+        Some(io::ErrorKind::ConnectionRefused) => Some("connect: connection refused"),
+        Some(io::ErrorKind::NetworkUnreachable) => Some("connect: network is unreachable"),
+        Some(io::ErrorKind::HostUnreachable) => Some("connect: no route to host"),
+        Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Some("i/o timeout"),
+        _ => None,
+    }
+}
+
+/// The name `io` could not look up says so in its words: Go's
+/// `net.DNSError` for the same failure is `lookup HOST: no such host`
+/// (with no nameserver, as a resolver that reports none writes it).
+fn lookup_failed(e: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    let text = e.map(|e| e.to_string()).unwrap_or_default().to_ascii_lowercase();
+    ["failed to lookup", "name or service not known", "nodename nor servname", "temporary failure in name resolution", "no address associated"].iter().any(|w| text.contains(w))
+}
+
+/// moby's words for a pull whose request never reached the registry:
+/// containerd's client wraps its resolve with `failed to resolve
+/// reference %q` (`client/pull.go`), and its docker resolver wraps a
+/// failed request with `failed to do request: %w`
+/// (`core/remotes/docker/resolver.go`), over Go's `http.Client.Do` error,
+/// `Head "URL": dial tcp ADDR: connect: connection refused`. None for a
+/// failure that is not the connection's, and for TLS, which keeps the
+/// transport's wording rather than Go's `crypto/tls` text.
+fn unreachable(method: &str, url: &str, e: &h12tiny_client_sync::Error) -> Option<String> {
+    unreachable_chain(method, url, e.kind(), std::error::Error::source(e))
+}
+
+fn unreachable_chain(method: &str, url: &str, kind: h12tiny_client_sync::ErrorKind, source: Option<&(dyn std::error::Error + 'static)>) -> Option<String> {
+    let (host, port) = url_host_port(url)?;
+    let cause = match kind {
+        h12tiny_client_sync::ErrorKind::Connect if lookup_failed(source) => format!("dial tcp: lookup {host}: no such host"),
+        h12tiny_client_sync::ErrorKind::Connect | h12tiny_client_sync::ErrorKind::Timeout => {
+            let reason = match kind {
+                h12tiny_client_sync::ErrorKind::Timeout => "i/o timeout",
+                _ => dial_reason(source)?,
+            };
+            match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
+                Some(addr) => format!("dial tcp {addr}: {reason}"),
+                None => format!("dial tcp: lookup {host}: no such host"),
+            }
+        }
+        _ => return None,
+    };
+    Some(format!("failed to do request: {} {url:?}: {cause}", go_method(method)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h12tiny_client_sync::ErrorKind;
+
+    /// A connection the transport cannot open reaches the pull as moby's
+    /// chain, not as the transport's own kind name. Port 1 is below the
+    /// ephemeral range, so only root could have bound it.
+    #[test]
+    fn a_refused_connection_reads_as_moby_words_it() {
+        let t = Transport::test_h12tiny(Duration::from_secs(5));
+        let url = "http://127.0.0.1:1/v2/library/app/manifests/latest";
+        let Err(err) = t.send(Request::get(url.into())) else { panic!("port 1 answered") };
+        assert_eq!(
+            err.to_string(),
+            format!(r#"failed to do request: Get "{url}": dial tcp 127.0.0.1:1: connect: connection refused"#),
+        );
+    }
+
+    /// Go's words for a pull that never reached the registry, as containerd
+    /// reports it: `failed to resolve reference "REF"` (client/pull.go),
+    /// `failed to do request: %w` (core/remotes/docker/resolver.go), and
+    /// `Head "URL": <net error>` (net/http's url.Error).
+    #[test]
+    fn a_pull_that_cannot_reach_the_registry_reads_as_moby_word_it() {
+        let ref_url = "https://192.0.2.1/v2/library/app/manifests/latest";
+        let words = |kind, source: &(dyn std::error::Error + 'static)| unreachable_chain("HEAD", ref_url, kind, Some(source));
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            words(ErrorKind::Connect, &refused).unwrap(),
+            r#"failed to do request: Head "https://192.0.2.1/v2/library/app/manifests/latest": dial tcp 192.0.2.1:443: connect: connection refused"#
+        );
+        let timeout = io::Error::from(io::ErrorKind::TimedOut);
+        assert_eq!(
+            words(ErrorKind::Timeout, &timeout).unwrap(),
+            r#"failed to do request: Head "https://192.0.2.1/v2/library/app/manifests/latest": dial tcp 192.0.2.1:443: i/o timeout"#
+        );
+        let unreachable = io::Error::from(io::ErrorKind::NetworkUnreachable);
+        assert!(words(ErrorKind::Connect, &unreachable).unwrap().ends_with("dial tcp 192.0.2.1:443: connect: network is unreachable"));
+        // A name Go cannot look up names no address: `dial tcp: lookup HOST: no such host`.
+        let lookup = io::Error::other("failed to lookup address information: Name or service not known");
+        assert_eq!(
+            unreachable_chain("GET", "https://registry.example.invalid/v2/", ErrorKind::Connect, Some(&lookup)).unwrap(),
+            r#"failed to do request: Get "https://registry.example.invalid/v2/": dial tcp: lookup registry.example.invalid: no such host"#
+        );
+        // TLS keeps the transport's wording, not Go's crypto/tls and x509 text.
+        let tls = io::Error::other("invalid peer certificate");
+        assert_eq!(unreachable_chain("HEAD", ref_url, ErrorKind::Tls, Some(&tls)), None);
+        // And a port the URL names is the one Go prints.
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert!(unreachable_chain("HEAD", "http://127.0.0.1:5000/v2/x/manifests/1", ErrorKind::Connect, Some(&refused)).unwrap().ends_with("dial tcp 127.0.0.1:5000: connect: connection refused"));
+    }
+
 }
