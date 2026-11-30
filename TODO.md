@@ -136,15 +136,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-203 · P3 · Upstream draft: VZ vsock device stalls all connections on one full host socket
-
-- **Area:** upstream · Apple
-- **Where:** Virtualization.framework VZVirtioSocketDevice connectToPort
-- **Problem:** While a connectToPort connection host socket is full, VZ stops servicing every vsock connection and holds a vCPU (CTRS-187); listener-accepted connections only hold one credit.
-- **Recommendation:** Write an Apple Feedback draft with the minimal reproduction from the CTRS-187 decisions entry; the owner decides whether to send it.
-- **Fix with:** bug-report
-- **Effort:** S
-
 ### CTRS-213 · P3 · `docker history` fails when the layer-size cache misses a layer that changed without bumping the counter
 
 - **Area:** engine · images
