@@ -1031,6 +1031,67 @@ pub enum LayerUnpack {
     Done,
 }
 
+/// The bytes the guest last said each layer it has unpacked takes, and the
+/// value of `layers_changed` its answer is from.
+///
+/// The answer is only ever from a measurement this process asked for after
+/// reading that value (`measure`): the agent measures one snapshot at a
+/// time and answers only the request that started it, so a second request
+/// would wait for, and be answered with, the first one's older sizes. That
+/// is why one measurement runs at a time.
+#[derive(Default)]
+struct Unpacked {
+    measured: Mutex<Measured>,
+    /// Held across a measurement, so no two run at once.
+    asking: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Measured {
+    /// The `layers_changed` value the sizes are from, once the guest has
+    /// measured them.
+    at: Option<u64>,
+    sizes: HashMap<String, u64>,
+}
+
+impl Unpacked {
+    /// Whether the sizes are what the guest has now: measured after the last
+    /// change to its layer store. A layer that arrived without a bump leaves
+    /// this true with a map that lacks it, which `measure` cannot produce
+    /// from a later store state: an answer is asked for after the value is
+    /// read, and any write from then on bumps the counter past it.
+    fn current(&self, changed: u64) -> bool {
+        self.measured.lock().unwrap_or_else(|e| e.into_inner()).at == Some(changed)
+    }
+
+    fn sizes(&self) -> HashMap<String, u64> {
+        self.measured.lock().unwrap_or_else(|e| e.into_inner()).sizes.clone()
+    }
+
+    /// Asks the guest for its measurements, one request at a time, and keeps
+    /// the per-layer sizes it names against `changed` as it read it before
+    /// asking. Returns the lines it said, None if it did not answer in time.
+    fn measure(&self, changed: &std::sync::atomic::AtomicU64, wait: Duration, ask: &dyn Fn(Duration) -> Option<Vec<String>>) -> Option<Vec<String>> {
+        let _one_at_a_time = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        let at = changed.load(std::sync::atomic::Ordering::SeqCst);
+        let lines = ask(wait)?;
+        let sizes = layer_sizes_of(&lines);
+        *self.measured.lock().unwrap_or_else(|e| e.into_inner()) = Measured { at: Some(at), sizes };
+        Some(lines)
+    }
+}
+
+/// The per-layer sizes in a `Msg::Usage` reply's lines, by blob digest.
+fn layer_sizes_of(lines: &[String]) -> HashMap<String, u64> {
+    lines
+        .iter()
+        .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            ["l", hex, bytes] => Some((format!("sha256:{hex}"), bytes.parse().ok()?)),
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     pub registry_mirrors: ctrs_image::registry::RegistryMirrors,
@@ -1059,7 +1120,7 @@ pub struct Engine {
     layers_changed: std::sync::atomic::AtomicU64,
     /// The bytes each layer the guest has unpacked takes, by blob digest,
     /// and the value of `layers_changed` when the guest measured them.
-    unpacked: Mutex<(Option<u64>, HashMap<String, u64>)>,
+    unpacked: Unpacked,
     /// Whether the guest's virtiofs share takes layer blobs (`/mnt/mac`).
     /// Cleared for good on the first fetch that cannot be read, so a VM
     /// without the share pays one failed round trip, not one per layer.
@@ -1359,7 +1420,7 @@ impl Engine {
             changed: Condvar::new(),
             layers: Mutex::new(()),
             layers_changed: std::sync::atomic::AtomicU64::new(0),
-            unpacked: Mutex::new((None, HashMap::new())),
+            unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
             saving: Mutex::new(()),
@@ -2299,11 +2360,10 @@ impl Engine {
     /// said last, none before it first answers.
     pub fn unpacked_sizes(&self) -> HashMap<String, u64> {
         let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
-        let current = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).0 == Some(now);
-        if !current && let Some(vm) = self.awake() {
+        if !self.unpacked.current(now) && let Some(vm) = self.awake() {
             let _ = self.measure_usage(&vm, UNPACKED_WAIT);
         }
-        self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+        self.unpacked.sizes()
     }
 
     /// Unpacks every layer of `image` the guest does not have, as Docker's
@@ -2343,28 +2403,12 @@ impl Engine {
     /// has not unpacked yet is sent to it first. Wakes the VM.
     pub fn layer_sizes(&self, image: &Image) -> Result<Vec<u64>, Error> {
         self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
-        let mut unpacked = self.unpacked_sizes();
-        if image.layers.iter().any(|l| !unpacked.contains_key(&l.digest)) {
-            // The sizes are cached against the layer store's change counter,
-            // and something that changes the store without bumping it (a
-            // commit, a build) can leave a layer out while the cache still
-            // counts as current. Measure once more before giving up: these
-            // are `history`'s sizes, not a container's.
-            self.forget_unpacked_sizes();
-            unpacked = self.unpacked_sizes();
-        }
+        let unpacked = self.unpacked_sizes();
         image
             .layers
             .iter()
             .map(|l| unpacked.get(&l.digest).copied().ok_or_else(|| Error::Io(io::Error::other(format!("the VM did not say how much layer {} takes unpacked", l.digest)))))
             .collect()
-    }
-
-    /// Drops the cached per-layer sizes, so the next `unpacked_sizes` asks
-    /// the guest again.
-    fn forget_unpacked_sizes(&self) {
-        let mut guard = self.unpacked.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = None;
     }
 
     /// Each container's SizeRw and SizeRootFs, by id: what its writable
@@ -2385,7 +2429,7 @@ impl Engine {
                 .collect()
         };
         let (rw, init) = (measured("c"), measured("i"));
-        let unpacked = self.unpacked.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+        let unpacked = self.unpacked.sizes();
         Some(
             self.each(|c| {
                 let rw = rw.get(c.id.as_str()).copied().unwrap_or(0);
@@ -2401,17 +2445,7 @@ impl Engine {
     /// `KIND NAME BYTES` lines of `Msg::Usage`, measured now; None if the
     /// guest does not answer within `wait`.
     fn measure_usage(&self, vm: &VmLink, wait: Duration) -> Option<Vec<String>> {
-        let now = self.layers_changed.load(std::sync::atomic::Ordering::SeqCst);
-        let lines = vm.usage(wait)?;
-        let sizes = lines
-            .iter()
-            .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-                ["l", hex, bytes] => Some((format!("sha256:{hex}"), bytes.parse().ok()?)),
-                _ => None,
-            })
-            .collect();
-        *self.unpacked.lock().unwrap_or_else(|e| e.into_inner()) = (Some(now), sizes);
-        Some(lines)
+        self.unpacked.measure(&self.layers_changed, wait, &|wait| vm.usage(wait))
     }
 
     /// The share path and size for `digest`'s store blob when the virtiofs
@@ -5061,5 +5095,126 @@ mod image_named_tests {
         assert!(found(&format!("sha256:{}", "e".repeat(64))).is_some_and(|n| n.starts_with("sha256:d")));
         assert_eq!(found("aaaa"), None, "shorter than 12 is no id");
         assert_eq!(found("ffffffffffff"), None);
+    }
+}
+
+#[cfg(test)]
+mod unpacked_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar};
+
+    /// A layer digest line's blob hex, 64 characters as the guest's is.
+    fn hex(b: u8) -> String {
+        format!("sha256:{}", (b as char).to_string().repeat(64))
+    }
+
+    /// The agent's `Msg::Usage` measurement, as `agent.rs` runs it: one
+    /// snapshot at a time, taken when the request arrives, and no answer of
+    /// its own to a request that arrives while one runs (the `measuring`
+    /// flag), so the frame that comes next is the running measurement's.
+    /// A measurement takes a moment, as a `du` of the store does.
+    struct Guest {
+        layers: Mutex<Vec<(String, u64)>>,
+        measuring: Mutex<bool>,
+        started: Condvar,
+        frames: Mutex<(u64, Option<Vec<String>>)>,
+        arrived: Condvar,
+    }
+
+    impl Guest {
+        fn new(layers: &[(u8, u64)]) -> Guest {
+            Guest {
+                layers: Mutex::new(layers.iter().map(|(b, size)| (hex(*b), *size)).collect()),
+                measuring: Mutex::new(false),
+                started: Condvar::new(),
+                frames: Mutex::new((0, None)),
+                arrived: Condvar::new(),
+            }
+        }
+
+        /// A layer landing in the store, whatever writes it.
+        fn add_layer(&self, b: u8, size: u64) {
+            self.layers.lock().unwrap_or_else(|e| e.into_inner()).push((hex(b), size));
+        }
+
+        /// Returns once a measurement is running, so a test can change the
+        /// store while it does.
+        fn wait_until_measuring(&self) {
+            let g = self.measuring.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.started.wait_timeout_while(g, Duration::from_secs(5), |m| !*m).unwrap_or_else(|e| e.into_inner());
+        }
+
+        fn ask(&self, wait: Duration) -> Option<Vec<String>> {
+            let asked = self.frames.lock().unwrap_or_else(|e| e.into_inner()).0;
+            {
+                let mut measuring = self.measuring.lock().unwrap_or_else(|e| e.into_inner());
+                if !*measuring {
+                    *measuring = true;
+                    let lines: Vec<String> = self.layers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(h, size)| format!("l {} {size}", h.trim_start_matches("sha256:"))).collect();
+                    self.started.notify_all();
+                    drop(measuring);
+                    std::thread::sleep(Duration::from_millis(200));
+                    let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+                    frames.0 += 1;
+                    frames.1 = Some(lines);
+                    *self.measuring.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    self.arrived.notify_all();
+                }
+            }
+            let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let (frames, _) = self.arrived.wait_timeout_while(frames, wait, |f| f.0 == asked).unwrap_or_else(|e| e.into_inner());
+            if frames.0 == asked { None } else { frames.1.clone() }
+        }
+    }
+
+    /// A layer landing in the store is counted as a change, so the sizes
+    /// measured before it are not current: `docker history` measures again
+    /// instead of reporting a store it no longer has.
+    #[test]
+    fn a_store_write_leaves_the_cached_sizes_not_current() {
+        let guest = Guest::new(&[(b'a', 1 << 20)]);
+        let changed = AtomicU64::new(0);
+        let unpacked = Unpacked::default();
+        let lines = unpacked.measure(&changed, Duration::from_secs(5), &|w| guest.ask(w)).expect("the guest answered");
+        assert_eq!(lines.len(), 1);
+        assert!(unpacked.current(0));
+        assert_eq!(unpacked.sizes().get(&hex(b'a')).copied(), Some(1 << 20), "the sizes are the ones the guest named");
+
+        // `ensure_layers` after installing a layer in the guest.
+        guest.add_layer(b'b', 2 << 20);
+        changed.fetch_add(1, Ordering::SeqCst);
+        assert!(!unpacked.current(1), "sizes measured before a layer arrived count as current");
+        assert_eq!(unpacked.sizes().len(), 1, "and are kept, not thrown away");
+        unpacked.measure(&changed, Duration::from_secs(5), &|w| guest.ask(w)).expect("the guest answered");
+        assert!(unpacked.current(1));
+        assert_eq!(unpacked.sizes().get(&hex(b'b')).copied(), Some(2 << 20));
+    }
+
+    /// A store write while the guest is measuring cannot leave a current
+    /// cache that lacks the new layer: the agent answers one measurement at
+    /// a time, so a request made while one runs is answered with the older
+    /// sizes, and caching them as measured after the write loses the layer
+    /// for good — the first full e2e run's `history` failure.
+    #[test]
+    fn a_store_write_during_a_measurement_is_in_the_next_sizes() {
+        let guest = Arc::new(Guest::new(&[(b'a', 1 << 20)]));
+        let changed = Arc::new(AtomicU64::new(0));
+        let unpacked = Arc::new(Unpacked::default());
+
+        let first = {
+            let (guest, changed, unpacked) = (guest.clone(), changed.clone(), unpacked.clone());
+            std::thread::spawn(move || unpacked.measure(&changed, Duration::from_secs(5), &|w| guest.ask(w)))
+        };
+        guest.wait_until_measuring();
+        // A layer written into the store, and the counter `ensure_layers`
+        // bumps for it, while the guest is still measuring.
+        guest.add_layer(b'b', 2 << 20);
+        changed.fetch_add(1, Ordering::SeqCst);
+        let second = unpacked.measure(&changed, Duration::from_secs(5), &|w| guest.ask(w));
+        assert_eq!(second.map(|l| l.len()), Some(2), "the guest answered the second request with a measurement of its own");
+        assert_eq!(unpacked.sizes().get(&hex(b'b')).copied(), Some(2 << 20), "the sizes count as current without the layer the store got while they were measured");
+        assert!(unpacked.current(1));
+        assert_eq!(first.join().unwrap().map(|l| l.len()), Some(1), "the first measurement started before the layer arrived");
     }
 }

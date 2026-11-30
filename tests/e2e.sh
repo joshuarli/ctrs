@@ -1226,6 +1226,9 @@ t cap-commit-file-caps-refused "operation not permitted" $D run --rm --network h
 $D rm -f capc >/dev/null; $D rmi ctrs-test/fcaps:1 >/dev/null 2>&1
 if $CTRS_ENGINE; then
   t history "sleep 120" $D history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1
+  # Again, on the sizes the first measured: a cache keyed to the layer store
+  # that misses a layer it counts as current made this fail (CTRS-213).
+  t history-again "sleep 120" $D history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1
 else
   code history 0 "$BASH" -c "id=\$($D image inspect -f '{{.Id}}' ctrs-test/committed:1) && top=\$($D history -q --no-trunc ctrs-test/committed:1 | head -1) && [[ -n \$id && \$top == \$id ]]"
 fi

@@ -136,15 +136,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-213 · P3 · `docker history` fails when the layer-size cache misses a layer that changed without bumping the counter
-
-- **Area:** engine · images
-- **Where:** `crates/ctrs/src/daemon/engine.rs` `layer_sizes`/`measure_usage`/`unpacked_sizes`
-- **Problem:** On threadripper in the third full `tests/e2e.sh` run, `docker history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1` (the committed image in the rename/diff/export/commit/history section) failed with `the VM did not say how much layer sha256:9dedfd5ca6a5ebe1b98969bc448d0ece5d739901f08e600eb081aaae2446de91 takes unpacked`, although `/var/lib/ctrs/layers/9dedfd5c….done` exists and the same command passed in the two runs before it. The sizes are cached as `(layers_changed, map)`; a layer written to the store by something that does not bump `layers_changed` (a commit, a build through BuildKit, a prune) leaves the map incomplete while the cache still counts as current, so no second measurement happens. `layer_sizes` now drops the cache and measures once more before failing, which is defensive only; the counter's gaps are not fixed and no regression test reproduces the original miss.
-- **Recommendation:** Bump `layers_changed` from every writer of the layer store, or key the cached sizes to the store's contents; add a `history` case to the e2e commit section that runs twice.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
 
 - **Area:** tests · Linux host kernel

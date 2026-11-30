@@ -248,9 +248,6 @@ What differs from macOS, and what that means:
 - There is no guest to boot: `ctrs-init` runs beside the daemon as the
   agent. Bind-mount changes reach containers through the host kernel's own
   inotify, so the agent relays no change events.
-- `docker history`'s per-layer sizes are read from the agent's measurement
-  of the layer store; a layer changed outside the change counter can make
-  the first measurement stale (CTRS-213).
 - Added capabilities are effective for the container's first process only
   when it runs as root: a non-root user with `--cap-add NET_BIND_SERVICE`
   still cannot bind a port below 1024, as with Docker (run as root, give the
