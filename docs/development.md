@@ -191,11 +191,12 @@ To run the `mirrors` section, configure the engine under test with
 the cache log then proves that the mirror served its manifest and its blobs.
 Its default, `alpine:3.22`, is an image no other section pulls: the engine
 fetches a blob from the mirror only when its store does not already hold it,
-so a section that ran earlier and pulled the same content (the transfer
-section pulls httpd:2.4-alpine from another registry) leaves the checks
-seeing manifest requests alone. For the same reason the section wants a data
-root that has not pulled the image before. The section stops and restarts the
-cache to check upstream fallback.
+so an image another section pulled earlier leaves the checks seeing manifest
+requests alone. The transfer section pulls `httpd:2.4-alpine`, which shares
+its base layer, so the same image or a tag another section uses would hide
+the blob request (CTRS-208). The section also removes the image from the
+engine before it pulls it, so the order it runs in does not decide what it
+sees. The section stops and restarts the cache to check upstream fallback.
 
 For a Docker reference inside a devbox, relay the mirror port to its
 loopback address so the same reference reaches the mirror from both engines.
@@ -210,7 +211,7 @@ wire format.
 
 | Variable | Effect |
 | --- | --- |
-| `CTRS_TEST_NO_NAT_LEGS` | The engine announces no NAT relay: published ports take the guest-initiated vsock fallback instead of an agent-opened NAT leg or the VM's NAT network, and `host.docker.internal` uses its vsock path. Set it on `ctrs daemon` and on `tests/e2e.sh`; the suite then expects every published connection in its count (`GET /ctrs/relays`) to be a vsock one (CTRS-206). |
+| `CTRS_TEST_NO_NAT_LEGS` | The engine starts no NAT relay and takes no NAT leg or VM NAT network connection, so published ports use the guest-initiated vsock fallback and `host.docker.internal` uses its vsock path. Set it on `ctrs daemon` and on `tests/e2e.sh`, which then fails unless every published and `host.docker.internal` connection in the run took a vsock path, and reads the counts from `GET /ctrs/relays` (CTRS-206). |
 
 ```sh
 CTRS_TEST_NO_NAT_LEGS=1 CTRS_DATA_DIR=... CTRS_SOCKET=... ./target/release/ctrs daemon &

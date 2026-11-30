@@ -143,14 +143,19 @@ cleanup() {
 
 cleanup
 
-# /ctrs/relays counts each published connection by the path it took: the
-# agent-opened NAT leg, the VM's NAT network, or the guest-initiated vsock
-# fallback. CTRS_TEST_NO_NAT_LEGS turns the NAT paths off for a run
-# (docs/development.md), which is how the fallback gets covered (CTRS-206).
+# /ctrs/relays counts connections by the path each took: a published
+# connection over the agent's NAT leg, the VM's NAT network or the
+# guest-initiated vsock fallback, and a host.docker.internal connection over
+# the NAT relay or vsock. CTRS_TEST_NO_NAT_LEGS leaves the engine no NAT path
+# at all (docs/development.md), which is how the fallback gets covered
+# (CTRS-206).
 LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib
 relay_counts() {
   curl -fsS --unix-socket "$SOCK" http://engine/ctrs/relays |
-    python3 -c 'import json, sys; c = json.load(sys.stdin)["published"]; print(c["nat_leg"], c["vmnet"], c["vsock"])'
+    python3 -c 'import json, sys
+c = json.load(sys.stdin)
+p, h = c["published"], c["host_bound"]
+print(p["nat_leg"], p["vmnet"], p["vsock"], h["nat"], h["vsock"])'
 }
 
 # Host ports this run publishes, free when it starts, so suites run side by
@@ -509,7 +514,7 @@ $D network rm v6net >/dev/null
 
 section "published ports"
 relays_before=""
-if $CTRS_ENGINE; then relays_before=$(relay_counts) || echo "e2e: no relay counts before the published ports"; fi
+if [[ $CTRS_ENGINE == true ]]; then relays_before=$(relay_counts) || echo "e2e: no relay counts before the published ports"; fi
 $D run -d --name pub -p "$PORT_PUB:80" nginx:alpine >/dev/null; ready "http://localhost:$PORT_PUB"
 t port-curl "Welcome to nginx" curl -s -m 5 "http://localhost:$PORT_PUB"
 t port-ps "0.0.0.0:$PORT_PUB->80/tcp" $D ps --filter name=pub --format '{{.Ports}}'
@@ -557,19 +562,25 @@ kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 $D rm -f pub pub2 puball pub6 publo pubudp publoudp pubshared pubshared2 >/dev/null
 $D network rm pubnet >/dev/null
 code port-closed-after-stop 7 curl -s -m 2 "http://localhost:$PORT_PUB"
-# Every connection above went over one of the engine's relay paths, and with
-# CTRS_TEST_NO_NAT_LEGS the engine has no NAT legs, so all of them took the
-# guest-initiated vsock fallback (CTRS-206).
-if $CTRS_ENGINE; then
+# Every connection above took one of the engine's relay paths, and with
+# CTRS_TEST_NO_NAT_LEGS the engine has none of the NAT ones, so all of them
+# took the guest-initiated vsock fallback (CTRS-206).
+if [[ $CTRS_ENGINE == true ]]; then
   relays_after=$(relay_counts) || relays_after=""
   if [ -n "${CTRS_TEST_NO_NAT_LEGS:-}" ]; then
-    t port-relays-no-nat-legs "ok" python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" no-nat-legs
+    relays=$(python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" no-nat-legs)
+    printf '  port relays: %s\n' "$relays"
+    t port-relays-no-nat-legs "ok" printf '%s\n' "$relays"
   else
-    t port-relays-counted "ok" python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" counted
+    relays=$(python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" counted)
+    printf '  port relays: %s\n' "$relays"
+    t port-relays-counted "ok" printf '%s\n' "$relays"
   fi
 fi
 
 section "host.docker.internal"
+relays_before=""
+if [[ $CTRS_ENGINE == true ]]; then relays_before=$(relay_counts) || echo "e2e: no relay counts before host.docker.internal"; fi
 HTTP_ADDR=$BRIDGE_GW
 if $MAC_VM; then HTTP_ADDR=127.0.0.1; fi
 HTTP_DIR=$(scratch_dir)
@@ -586,6 +597,14 @@ if $MAC_VM; then
 t host-internal-hostnet "Directory listing" $D run --rm --network host alpine wget -qO- http://host.docker.internal:18999/
 else
   skip host-internal-hostnet 'requires the macOS Ctrs VM loopback relay'
+fi
+# With CTRS_TEST_NO_NAT_LEGS the engine never announces its NAT relay, so
+# host.docker.internal reaches the Mac over vsock (CTRS-206).
+if [[ $CTRS_ENGINE == true && -n "${CTRS_TEST_NO_NAT_LEGS:-}" ]]; then
+  relays_after=$(relay_counts) || relays_after=""
+  relays=$(python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" host-no-nat-legs)
+  printf '  host relays: %s\n' "$relays"
+  t host-internal-vsock "ok" printf '%s\n' "$relays"
 fi
 kill "$HTTP_PID" 2>/dev/null
 scratch_remove "$HTTP_DIR"
