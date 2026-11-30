@@ -4145,6 +4145,10 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
 }
 
 fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    if let Err(e) = attach_detach_keys(req) {
+        error(w, e)?;
+        return Ok(Next::KeepAlive);
+    }
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
     let (id, tty, rx) = match engine.attach(key) {
         Ok(v) => v,
@@ -4160,6 +4164,17 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
+}
+
+/// moby's `daemon.ContainerAttach` reads `detachKeys` through
+/// `term.ToBytes` before it looks the container up, and refuses keys it
+/// cannot read as an invalid parameter (`daemon/attach.go`).
+fn attach_detach_keys(req: &Request) -> Result<Vec<u8>, Error> {
+    let keys = req.query("detachKeys").unwrap_or_default();
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    detach_key_bytes(keys).ok_or_else(|| Error::BadRequest(format!("Invalid detach keys ({keys}) provided")))
 }
 
 /// Copies the client's side of a hijacked connection into the process's
@@ -5376,6 +5391,51 @@ mod network_option_tests {
         for bad in ["bogus", "ctrl-", "ctrl-~", "ctrl-a,,", "ctrl-P", "del"] {
             assert_eq!(detach_key_bytes(bad), None, "Docker 29 refuses {bad:?}");
         }
+    }
+
+    /// Reads one answer's head and its announced body, leaving the
+    /// connection's next request unread.
+    fn read_answer(client: &mut UnixStream) -> String {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = io::Read::read(client, &mut buf).unwrap();
+            assert_ne!(n, 0, "the engine closed before it answered");
+            got.extend_from_slice(&buf[..n]);
+            let Some(head_end) = got.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+            let length: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+            if got.len() >= head_end + 4 + length {
+                return String::from_utf8_lossy(&got[..head_end + 4 + length]).into_owned();
+            }
+        }
+    }
+
+    /// moby's `daemon.ContainerAttach` reads `detachKeys` through
+    /// `term.ToBytes` before it looks the container up, so keys it cannot
+    /// read are an invalid parameter whatever the name is.
+    #[test]
+    fn attach_refuses_the_detach_keys_docker_refuses() {
+        let root = std::env::temp_dir().join(format!("ctrs-attach-keys-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let answer = |engine: std::sync::Arc<Engine>, request: &'static str| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            io::Write::write_all(&mut client, request.as_bytes()).unwrap();
+            let serving = std::thread::spawn(move || serve(server, engine));
+            let response = read_answer(&mut client);
+            drop(client);
+            serving.join().unwrap().unwrap();
+            response
+        };
+        let refused = answer(engine.clone(), "POST /v1.54/containers/nope/attach?detachKeys=bogus&stream=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        assert!(refused.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{refused}");
+        assert!(refused.ends_with("{\"message\":\"Invalid detach keys (bogus) provided\"}\n"), "{refused}");
+        assert!(refused.contains("Content-Type: application/json"), "{refused}");
+        // Keys `term.ToBytes` reads are taken, so only the name fails then.
+        let missing = answer(engine, "POST /v1.54/containers/nope/attach?detachKeys=ctrl-p,ctrl-q&stream=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"), "MISSING={missing} REFUSED={refused}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

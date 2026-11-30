@@ -108,7 +108,7 @@ not establish native-client support.
 | --- | --- | --- | --- |
 | start, stop, restart, kill | verified | e2e lifecycle section; compat-semantics `start-*`, `kill-*`, `start-failure-*`, `finishedat-*` | a start keeps `FinishedAt`; a failed first start stays `created` with zero times, a later one stays `exited` with its last run's times, both with `State.Error`; start of a running or restarting container answers 304, paused 409; only SIGKILL or the stop signal calls off a restart |
 | wait (`not-running`) | verified | e2e `wait`; compose `exit-code-from` | `next-exit`, `removed` unqualified |
-| attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code` | `/attach/ws` refused (not routed) |
+| attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code`; `api::tests::attach_refuses_the_detach_keys_docker_refuses` | `/attach/ws` refused (not routed); a `detachKeys` moby/term cannot read is refused 400 `Invalid detach keys (KEYS) provided` before the container is looked up, as moby's `ContainerAttach` does |
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex`; compat-semantics `exec-unknown-user` | an unknown `-u` user fails in moby's words, in-stream where Docker refuses before attaching |
 | logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
 | logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps have microsecond resolution, the macOS clock's (CTRS-175) |
@@ -198,6 +198,7 @@ not establish native-client support.
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
 | A request for an API version outside 1.40–1.54 | verified | `http::version_tests`; compat-semantics `api-version-*` | refused in moby's words (JSON 400; plain text below 1.24) |
 | Each API version's request and response, 1.40–1.54 | verified | compat-semantics `api` section (99 checks against the reference at 1.47 to 1.54) | responses are written in moby's field order; older behaviour is kept behind each version, as moby keeps it |
+| The `h12tiny` pilot (build feature, off by default) | verified | `h12tiny::tests::the_pilot_keeps_the_requests_api_version` | the buffered requests the pilot routes keep the `/v1.xx` version their path names, as the incumbent parser does, so version-specific responses are the client's |
 | API 1.48–1.53 features: non-zero `GwPriority`, image mounts; `Identity` signature and build parts | refused | compat-semantics `api-*` refusal checks | refused with an error rather than ignored (CTRS-193, CTRS-196, CTRS-197); `save`/`load --platform` and `rmi --platform` are served (CTRS-194, CTRS-195) |
 | HTTP `Connection: close` and HTTP/1.0 | verified | `conformance/http/connection-close.py`; `http::persistence_tests` | ctrs answers `HTTP/1.1` where Docker answers `HTTP/1.0`, and streams chunked to HTTP/1.0 clients |
 | events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code`; compat-semantics `events-until-replays`, `engine` section (engine stop and start: kill, stop, die and a clean end; `on-failure` restarts at start) | `daemon`, `scope` filters accepted, not applied |

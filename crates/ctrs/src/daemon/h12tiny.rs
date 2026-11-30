@@ -96,6 +96,26 @@ impl hyper::body::Body for Full {
     }
 }
 
+/// The crate-internal request for one h12tiny request: the path's
+/// `/v1.xx` prefix becomes the request's API version, as the incumbent
+/// parser keeps it, so every version-specific response is the client's.
+fn routed_request(method: &str, target: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> io::Result<http::Request> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (api, path) = http::split_version(path);
+    let query: Vec<(String, String)> = query
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (http::percent_decode(k), http::percent_decode(v))
+        })
+        .collect();
+    let qrefs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    http::Request::internal(method, path, &qrefs, body)
+        .with_headers(headers)
+        .map(|r| r.at_version(api))
+}
+
 #[derive(Clone)]
 struct Pilot {
     engine: Arc<Engine>,
@@ -133,22 +153,10 @@ impl hyper::service::Service<hyper::Request<Incoming>> for Pilot {
 
             let method = parts.method.to_string();
             let target = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/").to_owned();
-            let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-            let path = http::strip_version(path).to_owned();
-            let query: Vec<(String, String)> = query
-                .split('&')
-                .filter(|kv| !kv.is_empty())
-                .map(|kv| {
-                    let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                    (http::percent_decode(k), http::percent_decode(v))
-                })
-                .collect();
-            let qrefs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let headers: Vec<(String, String)> = parts.headers.iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())).collect();
             // The pilot only handles buffered bodies; route()'s reader is
             // never consulted for them.
-            let internal = http::Request::internal(&method, &path, &qrefs, body)
-                .with_headers(headers)
+            let internal = routed_request(&method, &target, headers, body)
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("framing: {e}").into() })?;
             let body_for_r = internal.body.clone();
             let mut r = BufReader::new(Cursor::new(body_for_r));
@@ -205,4 +213,26 @@ pub fn serve_conn(conn: UnixStream, engine: Arc<Engine>) -> io::Result<()> {
     let builder = h12tiny_server::conn::auto::Builder::new(exec).http1_only();
     let conn = builder.serve_connection(io, service);
     futures_lite::future::block_on(conn).map_err(|e| io::Error::other(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pilot routes at the version the client asked, as the incumbent
+    /// parser does, so a `/v1.47` request gets 1.47's responses.
+    #[test]
+    fn the_pilot_keeps_the_requests_api_version() {
+        let r = routed_request("GET", "/v1.47/containers/json?all=1", Vec::new(), Vec::new()).unwrap();
+        assert_eq!(r.path, "/containers/json");
+        assert_eq!(r.query("all"), Some("1"));
+        assert!(r.api_at_least("1.47"), "1.47 is served at 1.47");
+        assert!(!r.api_at_least("1.48"), "1.47 is not served at 1.48");
+        // An unversioned path is the newest version, as moby's default is.
+        let newest = routed_request("GET", "/containers/json", Vec::new(), Vec::new()).unwrap();
+        assert!(newest.api_at_least("1.54"));
+        // The version refusal is the incumbent's too: 1.23 is below the minimum.
+        let old = routed_request("GET", "/v1.23/containers/json", Vec::new(), Vec::new()).unwrap();
+        assert!(!old.api_at_least("1.40"), "the pilot must see the version it was asked at");
+    }
 }

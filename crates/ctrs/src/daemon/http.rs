@@ -141,6 +141,14 @@ impl Request {
     pub fn at_api(self, v: &str) -> Request {
         Request { api_version: Some(v.to_owned()), ..self }
     }
+
+    /// The request at the version its path named, as the incumbent parser
+    /// keeps it for the same client (`h12tiny::routed_request`).
+    #[cfg(feature = "h12tiny")]
+    pub(crate) fn at_version(mut self, v: Option<&str>) -> Request {
+        self.api_version = v.map(str::to_owned);
+        self
+    }
 }
 
 /// The JSON stream types moby offers for events and logs, in its order.
@@ -552,14 +560,8 @@ impl Read for Body<'_> {
     }
 }
 
-/// `/v1.47/containers/json` → `/containers/json`.
-#[cfg(feature = "h12tiny")]
-pub(crate) fn strip_version(path: &str) -> &str {
-    split_version(path).1
-}
-
 /// `/v1.47/containers/json` → (`1.47`, `/containers/json`).
-fn split_version(path: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_version(path: &str) -> (Option<&str>, &str) {
     if let Some(rest) = path.strip_prefix("/v")
         && let Some(i) = rest.find('/')
         && rest[..i].bytes().all(|b| b.is_ascii_digit() || b == b'.')

@@ -199,12 +199,12 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-198 · P4 · D23 small gaps: attach detach keys, h12tiny pilot version, ImageManifestDescriptor after rmi, plain-500 error model
+### CTRS-198 · P4 · D23 small gaps: ImageManifestDescriptor after rmi, plain-500 error model
 
 - **Area:** engine · api
 - **Where:** attach, h12tiny pilot, container inspect, error types
-- **Problem:** Attach accepts detach keys Docker refuses with 400; the h12tiny pilot drops the request API version; ImageManifestDescriptor disappears once the image is removed; moby plain-500 refusals ride on Error::Io (D23).
-- **Recommendation:** Match each; give plain refusals their own error variant.
+- **Problem:** ImageManifestDescriptor disappears from container inspect once the image is removed (moby keeps it); moby plain-500 refusals ride on Error::Io (D23). Attach detach keys and the h12tiny pilot version were fixed on 2026-11-30.
+- **Recommendation:** Record the manifest descriptor in the container record at create (an additive optional field; record format is a stable contract, so decide the field first) and give plain refusals their own error variant (needs a match arm in crates/ctrs/src/daemon/builder.rs:1480 as well as api.rs).
 - **Fix with:** reference-parity
 - **Effort:** S
 
