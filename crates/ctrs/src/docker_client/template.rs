@@ -1884,21 +1884,15 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         };
         let ty = types.get(next).map_or("", String::as_str);
         next += 1;
-        let body = if verb == 'T' { ty.to_owned() } else { super::gofmt::print(arg, ty, verb, &flags, precision, &format_verb).unwrap_or_else(|| format_verb(verb, arg, ty, &flags, precision)) };
-        let width: usize = width.parse().unwrap_or(0);
-        let len = body.chars().count();
-        if len >= width {
+        let width: Option<usize> = if width.is_empty() { None } else { width.parse().ok() };
+        if verb != 'T'
+            && let Some(body) = super::gofmt::print(arg, ty, verb, &flags, width, precision, &format_verb)
+        {
             out.push_str(&body);
-        } else if flags.contains('-') {
-            out.push_str(&body);
-            out.push_str(&" ".repeat(width - len));
-        } else if flags.contains('0') && matches!(verb, 'd' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X') {
-            let (sign, digits) = if body.starts_with(['-', '+']) { body.split_at(1) } else { ("", body.as_str()) };
-            let _ = write!(out, "{sign}{}{digits}", "0".repeat(width - len));
-        } else {
-            out.push_str(&" ".repeat(width - len));
-            out.push_str(&body);
+            continue;
         }
+        let body = if verb == 'T' { ty.to_owned() } else { format_verb(verb, arg, ty, &flags, width, precision) };
+        out.push_str(&pad(&body, width, &flags));
     }
     if next < args.len() {
         out.push_str("%!(EXTRA ");
@@ -1907,6 +1901,30 @@ fn sprintf(format: &str, args: &[Value], types: &[String]) -> String {
         out.push(')');
     }
     out
+}
+
+/// Go's `fmt` padding of one value: to `width`, with zeros when the `0` flag
+/// is given and `-` is not, else spaces; a sign and a `0x`, `0X`, `0b` or
+/// `0o` prefix stay in front of the zeros.
+pub fn pad(body: &str, width: Option<usize>, flags: &str) -> String {
+    let Some(width) = width.filter(|w| *w > 0) else { return body.to_owned() };
+    let len = body.chars().count();
+    if len >= width {
+        return body.to_owned();
+    }
+    let fill = width - len;
+    if flags.contains('-') {
+        return format!("{body}{}", " ".repeat(fill));
+    }
+    if !flags.contains('0') {
+        return format!("{}{body}", " ".repeat(fill));
+    }
+    let (sign, rest) = match body.as_bytes().first() {
+        Some(b'-' | b'+' | b' ') => body.split_at(1),
+        _ => ("", body),
+    };
+    let (prefix, digits) = ["0x", "0X", "0b", "0o"].iter().find_map(|p| rest.strip_prefix(p).map(|digits| (&rest[..2], digits))).unwrap_or(("", rest));
+    format!("{sign}{prefix}{}{digits}", "0".repeat(fill))
 }
 
 /// Go's `intFromArg`: the next argument as a `*` width or precision, when
@@ -1925,7 +1943,7 @@ fn int_from_arg(args: &[Value], types: &[String], next: &mut usize) -> Option<i6
 
 /// One verb of `fmt` on an argument of Go type `ty`: a `Stringer`'s text for
 /// `%v %s %q %x %X` (`handleMethods`), else by the value's kind.
-fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option<usize>) -> String {
+fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, width: Option<usize>, precision: Option<usize>) -> String {
     use super::gotype::{Data, Go};
     let shown = match arg {
         Value::Go(g) if let Go::Text(t) = &**g => match &t.data {
@@ -1935,7 +1953,7 @@ fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option
         },
         _ => arg.sprint(),
     };
-    let bad = || format!("%!{verb}({ty}={shown})");
+    let bad = || format!("%!{verb}({ty}={})", pad(&shown, width, flags));
     let typed = match arg {
         Value::Number(n) => n.parse::<i64>().map(Value::Int).or_else(|_| n.parse::<f64>().map(Value::Float)).unwrap_or_else(|_| arg.clone()),
         Value::Go(g) if let Go::Text(t) = &**g => match &t.data {
@@ -1950,7 +1968,7 @@ fn format_verb(verb: char, arg: &Value, ty: &str, flags: &str, precision: Option
                     'x' => bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
                     'X' => bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(if flags.contains(' ') { " " } else { "" }),
                     'v' | 'd' => format!("[{}]", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(" ")),
-                    _ => format!("[{}]", bytes.iter().map(|b| format_verb(verb, &Value::Int(i64::from(*b)), "uint8", flags, precision)).collect::<Vec<_>>().join(" ")),
+                    _ => format!("[{}]", bytes.iter().map(|b| format_verb(verb, &Value::Int(i64::from(*b)), "uint8", flags, width, precision)).collect::<Vec<_>>().join(" ")),
                 };
             }
             _ => return bad(),
@@ -2273,6 +2291,49 @@ mod tests {
         assert_eq!(run("{{$x := 1}}{{$x = 2}}{{$x}} {{pad \"a\" 1 2}}. {{truncate \"abcdef\" 3}} {{title \"hello world\"}}", &d).unwrap(), "2  a  . abc Hello World");
         assert_eq!(run("  {{- .Name -}}  \n", &d).unwrap(), "/web");
         assert_eq!(run("{{/* note */}}{{eq .State.Pid 0}}", &d).unwrap(), "true");
+    }
+
+    /// Go 1.27's `fmt` pads each value of a struct, slice or map to the
+    /// width, not the composite, and a bad verb pads the value inside its
+    /// `%!verb(type=)`. The answers below are Go's, over the types the
+    /// engine's JSON makes (`docker inspect` prints the same, `cases.txt`
+    /// `c13-printf-width*`).
+    #[test]
+    fn a_width_pads_every_value_of_a_composite() {
+        let raw = super::super::value::parse_json(
+            br#"{"Name":"/web","State":{"Status":"running","Running":true,"Pid":4242},"Config":{"Env":["A=1","B=2"],"Cmd":["n","g"],"Labels":{"b":"2","a":"1"}},"HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":3}}}"#,
+        )
+        .unwrap();
+        let c = super::super::gotype::typed(Some(&raw), super::super::gotypes::CONTAINER_INSPECT);
+        let shown = |t: &str| run(t, &c).unwrap();
+        assert_eq!(shown("{{printf \"%6v\" .State}}"), "&{running   true  false  false  false  false   4242      0                       <nil>}");
+        assert_eq!(shown("{{printf \"%6v\" .HostConfig.RestartPolicy}}"), "{on-failure      3}");
+        assert_eq!(shown("{{printf \"%6#v\" .HostConfig.RestartPolicy}}"), "{%!#(container.RestartPolicyMode=on-failure) %!#(int=     3)}v");
+        assert_eq!(shown("{{printf \"%6v\" .Config.Env}}"), "[   A=1    B=2]");
+        assert_eq!(shown("{{printf \"%6v\" .Config.Labels}}"), "map[     a:     1      b:     2]");
+        assert_eq!(shown("{{printf \"%6q\" .Config.Cmd}}"), "[   \"n\"    \"g\"]");
+        assert_eq!(shown("{{printf \"%-6v\" .HostConfig.RestartPolicy}}"), "{on-failure 3     }");
+        assert_eq!(shown("{{printf \"%05d\" .State.Pid}}"), "04242");
+    }
+
+    /// A `*time.Location` prints its own fields under a verb that calls no
+    /// `String` method: Go 1.27's `time.Location` as `%d` reads it, for the
+    /// UTC and the fixed zone a parsed offset makes, as the pinned Docker
+    /// CLI 29.10.0 answers `cases.txt` `c13-printf-location-utc`.
+    #[test]
+    fn a_location_prints_its_fields_under_a_bad_verb() {
+        let location = |created: &[u8]| {
+            let raw = super::super::value::parse_json(created).unwrap();
+            super::super::gotype::typed(Some(&raw), super::super::gotypes::NETWORK_INSPECT)
+        };
+        let utc = location(br#"{"Name":"x","Created":"2026-03-01T10:20:30.5Z"}"#);
+        assert_eq!(run("{{printf \"%v\" .Created.Location}}", &utc).unwrap(), "UTC");
+        assert_eq!(run("{{printf \"%d\" .Created.Location}}", &utc).unwrap(), "&{%!d(string=UTC) [] [] %!d(string=) 0 0 0}");
+        assert_eq!(run("{{printf \"%6d\" .Created.Location}}", &utc).unwrap(), "&{%!d(string=   UTC) [] [] %!d(string=      )      0      0      0}");
+        // The fixed zone's cache holds its one zone, and the pointer Go
+        // prints as a number is the address this client prints as one.
+        let fixed = location(br#"{"Name":"x","Created":"2026-03-01T10:20:30.5+05:30"}"#);
+        assert_eq!(run("{{printf \"%d\" .Created.Location}}", &fixed).unwrap(), "&{%!d(string=) [{%!d(string=) 19800 %!d(bool=false)}] [{-9223372036854775808 0 %!d(bool=false) %!d(bool=false)}] %!d(string=) -9223372036854775808 9223372036854775807 824633786368}");
     }
 
     #[test]

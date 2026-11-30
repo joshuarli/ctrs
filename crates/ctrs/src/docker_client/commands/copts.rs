@@ -673,7 +673,7 @@ fn check_iops_device(value: &str) -> Result<(), String> {
 
 /// `opts.GpuOpts.Set`: a CSV record of `count`, `driver`, `device`,
 /// `capabilities` and `options`, a bare value being the count.
-fn gpu_request(value: &str) -> Result<Value, String> {
+pub(crate) fn gpu_request(value: &str) -> Result<Value, String> {
     if value.is_empty() {
         return Err("EOF".to_owned());
     }
@@ -852,7 +852,7 @@ fn healthcheck(parsed: &Parsed) -> Result<Option<Value>, String> {
     Ok(Some(json!({"Test": test, "Interval": interval, "Timeout": timeout, "StartPeriod": start_period, "StartInterval": start_interval, "Retries": retries})))
 }
 
-fn ulimit(value: &str) -> Result<(String, i64, i64), String> {
+pub(crate) fn ulimit(value: &str) -> Result<(String, i64, i64), String> {
     const NAMES: [&str; 15] = ["core", "cpu", "data", "fsize", "locks", "memlock", "msgqueue", "nice", "nofile", "nproc", "rss", "rtprio", "rttime", "sigpending", "stack"];
     let Some((name, limits)) = value.split_once('=') else { return Err(format!("invalid ulimit argument: {value}")) };
     if !NAMES.contains(&name) {
@@ -872,7 +872,7 @@ fn ulimit(value: &str) -> Result<(String, i64, i64), String> {
 }
 
 /// `opts.MountOpt.Set`: one `--mount` value as an API `Mount`.
-fn mount(value: &str, cwd: &Path) -> Result<Value, String> {
+pub(crate) fn mount(value: &str, cwd: &Path) -> Result<Value, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("value is empty".to_owned());

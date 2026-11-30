@@ -16,7 +16,7 @@ pub const VERSION_INFO: u16 = 252;
 pub const DOCKER_INFO: u16 = 261;
 pub const PLUGIN: u16 = 265;
 
-pub static TYPES: [Type; 268] = [
+pub static TYPES: [Type; 275] = [
     Type::new("container.InspectResponse", Kind::Struct(&[
         Field::new("ID", "Id", 1),
         Field::new("Created", "Created", 1),
@@ -1231,6 +1231,33 @@ pub static TYPES: [Type; 268] = [
         Field::new("Features", "Features", 193).omitempty(),
     ])),
     Type::new("error", Kind::Any),
+    // Go's `time.Location`, which the client holds as the zone of an instant
+    // (its own fields print under a verb that calls no `String` method), and
+    // the zone and transition it holds.
+    Type::new("time.Location", Kind::Struct(&[
+        Field::new("name", "", 1),
+        Field::new("zone", "", 270),
+        Field::new("tx", "", 273),
+        Field::new("extend", "", 1),
+        Field::new("cacheStart", "", 36),
+        Field::new("cacheEnd", "", 36),
+        Field::new("cacheZone", "", 274),
+    ])),
+    Type::new("*time.Location", Kind::Ptr(268)),
+    Type::new("[]time.zone", Kind::Slice(271)),
+    Type::new("time.zone", Kind::Struct(&[
+        Field::new("name", "", 1),
+        Field::new("offset", "", 7),
+        Field::new("isDST", "", 6),
+    ])),
+    Type::new("time.zoneTrans", Kind::Struct(&[
+        Field::new("when", "", 36),
+        Field::new("index", "", 108),
+        Field::new("isStd", "", 6),
+        Field::new("isUtc", "", 6),
+    ])),
+    Type::new("[]time.zoneTrans", Kind::Slice(272)),
+    Type::new("*time.zone", Kind::Ptr(271)),
 ];
 
 /// The methods of the types methods return that are not in [`TYPES`].

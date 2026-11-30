@@ -197,3 +197,6 @@ c13-printf-bad-verb-internals	inspect --format '{{printf "%q" .}}' web	routes=ro
 c13-printf-star	inspect --format '{{printf "%*d|%-*d|%.*f|%*.*f|%*d|%.*d|%*d|" 5 42 5 42 2 3.14159 8 3 2.5 "x" 1 "y" 2 -4 1}}' web	routes=routes-c9.txt
 c13-printf-float-verbs	inspect --format '{{printf "%E|%G|%10.3E|%G|%#x|%#X|%#b|%#o|%#x|%q|%q|%q|%q" 1234.5678 1234.5678 0.000123 1e21 255 255 5 8 "ab" 39 34 10 65}}' web	routes=routes-c9.txt
 c13-printf-pointer	inspect --format '{{printf "%p|%p|%p|%p" .State .Config.Env .Config.Labels 1}}' web	routes=routes-c9.txt
+c13-printf-width	inspect --format '{{printf "%6v" .State}}|{{printf "%6v" .State.Status}}|{{printf "%6v" .Config.Env}}|{{printf "%6v" .State.Pid}}|{{printf "%6v" .NetworkSettings.Ports}}|{{printf "%6v" .HostConfig.RestartPolicy}}' web	routes=routes-c9.txt
+c13-printf-width-sharp	inspect --format '{{printf "%6#v" .HostConfig.RestartPolicy}}|{{printf "%6q" .Config.Cmd}}|{{printf "%6x" .HostConfig.Ulimits}}' web	routes=routes-c9.txt
+c13-printf-location-utc	network inspect --format '{{printf "%d" .Created.Location}}|{{printf "%v" .Created.Location}}|{{printf "%6d" .Created.Location}}' c4net

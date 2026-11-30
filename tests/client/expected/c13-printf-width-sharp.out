@@ -1,0 +1,1 @@
+{%!#(container.RestartPolicyMode=on-failure) %!#(int=     3)}v|["nginx"   "-g" "daemon off;"]|[6e6f66696c653d313032343a32303438]

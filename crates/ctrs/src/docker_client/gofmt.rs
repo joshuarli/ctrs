@@ -14,15 +14,15 @@ use super::gotypes::TYPES;
 use super::template::go_quote;
 use super::value::Value;
 
-/// Formats one scalar: a verb, the value, its Go type name, the flags and
-/// the precision.
-pub type Scalar<'a> = &'a dyn Fn(char, &Value, &str, &str, Option<usize>) -> String;
+/// Formats one scalar: a verb, the value, its Go type name, the flags, the
+/// width and the precision.
+pub type Scalar<'a> = &'a dyn Fn(char, &Value, &str, &str, Option<usize>, Option<usize>) -> String;
 
 /// `arg` printed with `verb` when it needs its Go type to be printed: a
 /// struct, pointer, slice, array, map or interface under any verb but a
 /// plain `%v`, any value under `%#v`, and a pointer, slice or map under
 /// `%p`. `None` leaves the argument to the scalar formatter.
-pub fn print(arg: &Value, ty: &str, verb: char, flags: &str, precision: Option<usize>, scalar: Scalar<'_>) -> Option<String> {
+pub fn print(arg: &Value, ty: &str, verb: char, flags: &str, width: Option<usize>, precision: Option<usize>, scalar: Scalar<'_>) -> Option<String> {
     let index = type_index(ty)?;
     let sharp_v = verb == 'v' && flags.contains('#');
     let plus_v = verb == 'v' && flags.contains('+');
@@ -30,11 +30,11 @@ pub fn print(arg: &Value, ty: &str, verb: char, flags: &str, precision: Option<u
     if verb == 'p' {
         return pointer_kind(index).then(|| address(arg, index).map_or_else(|| "0x0".to_owned(), str::to_owned));
     }
-    if !sharp_v && !(composite && (verb != 'v' || plus_v)) {
+    if !sharp_v && !(composite && (verb != 'v' || plus_v || width.is_some())) {
         return None;
     }
     let flags: String = if verb == 'v' { flags.chars().filter(|c| !matches!(c, '+' | '#')).collect() } else { flags.to_owned() };
-    let mut printer = Printer { verb, plus_v, sharp_v, erroring: false, flags: &flags, precision, scalar, out: String::new() };
+    let mut printer = Printer { verb, plus_v, sharp_v, erroring: false, flags: &flags, width, precision, scalar, out: String::new() };
     printer.value(arg, Some(index), 0);
     Some(printer.out)
 }
@@ -65,6 +65,8 @@ struct Printer<'a> {
     /// Printing a bad verb's argument, when Go calls no `String` method.
     erroring: bool,
     flags: &'a str,
+    /// Go's width, which pads each value of a composite, not the composite.
+    width: Option<usize>,
     precision: Option<usize>,
     scalar: Scalar<'a>,
     out: String,
@@ -72,13 +74,18 @@ struct Printer<'a> {
 
 impl Printer<'_> {
     fn scalar(&mut self, value: &Value, type_name: &str) {
-        let text = (self.scalar)(self.verb, value, type_name, self.flags, self.precision);
-        self.out.push_str(&text);
+        let text = (self.scalar)(self.verb, value, type_name, self.flags, self.width, self.precision);
+        self.out.push_str(&super::template::pad(&text, self.width, self.flags));
+    }
+
+    /// A leaf this printer formats itself, padded as Go pads one.
+    fn leaf(&mut self, text: &str) {
+        self.out.push_str(&super::template::pad(text, self.width, self.flags));
     }
 
     /// `badVerb` for a value printed at depth 0 with `%v`.
     fn bad_verb(&mut self, value: &Value, index: u16) {
-        let mut shown = Printer { verb: 'v', plus_v: false, sharp_v: false, erroring: true, flags: "", precision: None, scalar: self.scalar, out: String::new() };
+        let mut shown = Printer { verb: 'v', plus_v: false, sharp_v: false, erroring: true, flags: "", width: self.width, precision: None, scalar: self.scalar, out: String::new() };
         shown.value(value, Some(index), 0);
         let _ = write!(self.out, "%!{}({}={})", self.verb, TYPES[index as usize].name, shown.out);
     }
@@ -97,18 +104,27 @@ impl Printer<'_> {
         }
         match t.kind {
             Kind::Bool => self.scalar(value, t.name),
-            Kind::Int if self.sharp_v => self.out.push_str(&integer(value).to_string()),
-            Kind::Uint if self.sharp_v => {
-                let _ = write!(self.out, "{:#x}", integer(value));
-            }
+            Kind::Int if self.sharp_v => self.leaf(&integer(value).to_string()),
+            Kind::Uint if self.sharp_v => self.leaf(&format!("{:#x}", integer(value))),
             Kind::Int | Kind::Uint => self.scalar(value, t.name),
-            Kind::Str if self.sharp_v => self.out.push_str(&go_quote(value.text())),
+            Kind::Str if self.sharp_v => self.leaf(&go_quote(value.text())),
             Kind::Str => self.scalar(value, t.name),
             Kind::Any => match value {
-                Value::Nil | Value::Unset => self.out.push_str(if self.sharp_v { "interface {}(nil)" } else { "<nil>" }),
+                Value::Nil | Value::Unset => self.leaf(if self.sharp_v { "interface {}(nil)" } else { "<nil>" }),
                 other => self.dynamic(other),
             },
             Kind::Struct(fields) => {
+                let built;
+                let value = match value {
+                    Value::Go(g) => match &**g {
+                        Go::Text(text) if let Data::Location(loc) = &text.data => {
+                            built = location(loc);
+                            &built
+                        }
+                        _ => value,
+                    },
+                    _ => value,
+                };
                 let Value::Object(object) = value else { return self.scalar(value, t.name) };
                 if self.sharp_v {
                     self.out.push_str(t.name);
@@ -167,7 +183,13 @@ impl Printer<'_> {
                 self.out.push(if self.sharp_v { '}' } else { ']' });
             }
             Kind::Map(key, elem) => self.map(value, index, key, elem, depth),
-            Kind::Special(special) if self.sharp_v => self.special_syntax(value, special, t.name),
+            Kind::Special(special) if self.sharp_v => {
+                let mut shown = String::new();
+                std::mem::swap(&mut self.out, &mut shown);
+                self.special_syntax(value, special, t.name);
+                std::mem::swap(&mut self.out, &mut shown);
+                self.leaf(&shown);
+            }
             Kind::Special(_) if self.erroring || !matches!(self.verb, 'v' | 's' | 'x' | 'X' | 'q') => self.internals(value, t.name),
             Kind::Special(_) => self.scalar(value, t.name),
         }
@@ -177,11 +199,11 @@ impl Printer<'_> {
     /// which holds no pointer.
     fn dynamic(&mut self, value: &Value) {
         match value {
-            Value::Nil | Value::Unset => self.out.push_str(if self.sharp_v { "interface {}(nil)" } else { "<nil>" }),
+            Value::Nil | Value::Unset => self.leaf(if self.sharp_v { "interface {}(nil)" } else { "<nil>" }),
             Value::Bool(_) => self.scalar(value, "bool"),
             Value::Float(_) | Value::Number(_) | Value::Int(_) if self.sharp_v => self.scalar_v(value, "float64"),
             Value::Float(_) | Value::Number(_) | Value::Int(_) => self.scalar(value, "float64"),
-            Value::Str(s) if self.sharp_v => self.out.push_str(&go_quote(s)),
+            Value::Str(s) if self.sharp_v => self.leaf(&go_quote(s)),
             Value::Str(_) => self.scalar(value, "string"),
             Value::List(items) => {
                 if self.sharp_v {
@@ -218,7 +240,7 @@ impl Printer<'_> {
 
     /// A float64 under `%#v`, which Go prints as `%g` does.
     fn scalar_v(&mut self, value: &Value, type_name: &str) {
-        let text = (self.scalar)('v', value, type_name, "", None);
+        let text = (self.scalar)('v', value, type_name, "", None, None);
         self.out.push_str(&text);
     }
 
@@ -226,10 +248,8 @@ impl Printer<'_> {
     fn pointer(&mut self, value: &Value, index: u16, set: bool) {
         let name = TYPES[index as usize].name;
         match self.verb {
-            'v' if self.sharp_v => {
-                let _ = write!(self.out, "({name})({})", if set { ADDRESS } else { "nil" });
-            }
-            'v' => self.out.push_str(if set { ADDRESS } else { "<nil>" }),
+            'v' if self.sharp_v => self.leaf(&format!("({name})({})", if set { ADDRESS } else { "nil" })),
+            'v' => self.leaf(if set { ADDRESS } else { "<nil>" }),
             'b' | 'o' | 'd' | 'x' | 'X' => {
                 let at = if set { i64::from_str_radix(ADDRESS.trim_start_matches("0x"), 16).unwrap_or(0) } else { 0 };
                 self.scalar(&Value::Int(at), "uintptr");
@@ -426,6 +446,29 @@ fn integer(value: &Value) -> i64 {
         Value::Float(f) => *f as i64,
         _ => 0,
     }
+}
+
+/// The fields of Go's `time.Location`, which the client holds as the zone of
+/// an instant: its name, and for a fixed zone the one zone and transition
+/// `time.FixedZone` makes. The local zone's tables are the host's tzdata,
+/// which this client reads only for the zone's name.
+fn location(loc: &super::gotime::Loc) -> Value {
+    use super::value::{Marshal, Missing, Object};
+    use std::rc::Rc;
+    let object = |type_name: &str, fields: Vec<(&str, Value)>| {
+        Value::Object(Rc::new(Object { type_name: type_name.to_owned(), fields: fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(), methods: Vec::new(), missing: Missing::Error, marshal: Marshal::Fields, json: None, display: None, embedded: Vec::new() }))
+    };
+    let (name, zone, tx, start, end, cached) = match loc {
+        super::gotime::Loc::Utc => ("UTC".to_owned(), Vec::new(), Vec::new(), 0, 0, false),
+        super::gotime::Loc::Local => (super::gotime::location_name(*loc), Vec::new(), Vec::new(), 0, 0, false),
+        super::gotime::Loc::Fixed(offset) => {
+            let zone = object("time.zone", vec![("name", Value::Str(String::new())), ("offset", Value::Int(i64::from(*offset))), ("isDST", Value::Bool(false))]);
+            let tx = object("time.zoneTrans", vec![("when", Value::Int(i64::MIN)), ("index", Value::Int(0)), ("isStd", Value::Bool(false)), ("isUtc", Value::Bool(false))]);
+            (String::new(), vec![zone], vec![tx], i64::MIN, i64::MAX, true)
+        }
+    };
+    let cache_zone = if cached { Value::Go(Rc::new(Go::Ptr(271, Some(Value::Nil)))) } else { Value::Nil };
+    object("time.Location", vec![("name", Value::Str(name.clone())), ("zone", Value::List(zone)), ("tx", Value::List(tx)), ("extend", Value::Str(String::new())), ("cacheStart", Value::Int(start)), ("cacheEnd", Value::Int(end)), ("cacheZone", cache_zone)])
 }
 
 /// `time.Time.GoString`.

@@ -856,6 +856,36 @@ def hook_message(err: str) -> str:
     return after
 
 
+def case_hook_flag_values(c: Case) -> None:
+    """flagValue of a flag given more than once and of `run` and `create`'s
+    own option types, as the pinned CLI and this client read pflag's
+    Value.String after the command ran (lane C13, CTRS-189). No engine is
+    needed: each command fails at its absent socket with its flags parsed.
+    """
+    c.plugin(c.extra, 'probe')
+    runs = [
+        ('run', ['run', '-l', 'a=b', '-l', 'c=d', '--memory', '1m', '--memory-reservation', '2g', '--shm-size', '1000', '--cpus', '1.5', '--cpu-shares', '010', '--health-interval', '90s', '--health-timeout', '1h2m', '--ip', '10.0.0.2', '--sysctl', 'net.ipv4.ip_forward=1', '--ulimit', 'nofile=1024:2048', '--ulimit', 'nproc=1:2', '--umask', '0022', '--mount', 'type=bind,src=/tmp,dst=/x', '--mount', 'type=volume,src=v,dst=/y', '--gpus', 'all', '--tmpfs', '/a', '--tmpfs', '/b', '--dns', '1.1.1.1', '--dns', '8.8.8.8', '--network', 'host', '--annotation', 'a=b', '--annotation', 'c=d', 'alpine'],
+         ['label', 'memory', 'memory-reservation', 'shm-size', 'cpus', 'cpu-shares', 'health-interval', 'health-timeout', 'ip', 'sysctl', 'ulimit', 'umask', 'mount', 'gpus', 'tmpfs', 'dns', 'network', 'annotation']),
+        ('create', ['create', '-l', 'a=b', '-l', 'c=d', '--memory', '3m', '--cpus', '0.5', 'alpine'], ['label', 'memory', 'cpus']),
+        ('ps', ['ps', '--filter', 'status=running', '--filter', 'label=a', '--filter', 'name=x'], ['filter']),
+        ('volume create', ['volume', 'create', '--label', 'a=b', '--opt', 'a=b', '--opt', 'c=d', 'v1'], ['label', 'opt']),
+        ('image save', ['image', 'save', '--platform', 'linux/amd64', '--platform', 'linux/arm64', 'x'], ['platform']),
+        ('context create', ['context', 'create', '--docker', 'host=tcp://1.2.3.4:2375', '--docker', 'ca=/x', 'c9'], ['docker']),
+        ('network connect', ['network', 'connect', '--alias', 'a', '--alias', 'b', '--link-local-ip', '1.2.3.4', '--link-local-ip', '5.6.7.8', '--ip', '10.0.0.9', 'net1', 'c1'], ['alias', 'link-local-ip', 'ip']),
+        ('network create', ['network', 'create', '--subnet', '10.1.0.0/16', '--subnet', '10.2.0.0/16', '--gateway', '10.1.0.1', '--gateway', '10.2.0.1', '--ip-range', '10.1.5.7/24', '--aux-address', 'a=1.2.3.4', 'net1'], ['subnet', 'gateway', 'ip-range', 'aux-address']),
+    ]
+    differ = []
+    for hooks, argv, flags in runs:
+        template = '|'.join(f'{f}={{{{flagValue "{f}"}}}}' for f in flags)
+        c.config({'features': {'hooks': 'true'}, 'plugins': {'probe': {'hooks': hooks, 'error-hooks': hooks}}})
+        env = c.env(STUB_HOOK_PROBE=json.dumps({'Type': 0, 'Template': template}), DOCKER_HOST=f'unix://{c.world.short_tmp}/absent.sock')
+        got = {which: hook_message(on_terminal(c, which, argv, env)[2]).strip() for which in ('docker', 'ctrs')}
+        if got['docker'] != got['ctrs']:
+            differ.append(f'{hooks}:\n  docker: {got["docker"]!r}\n  ctrs:   {got["ctrs"]!r}')
+    if differ:
+        raise Fail('flagValue differs:\n' + '\n'.join(differ))
+
+
 def case_hook_flag_defaults(c: Case) -> None:
     """flagValue of every flag of each command, none of them given: the
     value pflag's Value.String gives after the command ran, its default

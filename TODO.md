@@ -208,15 +208,6 @@ Next: 216
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-189 · P4 · Hook flagValue for repeated and run/create flags; printf Location and width leftovers
-
-- **Area:** client
-- **Where:** docker_client hooks, template fmt
-- **Problem:** flagValue for repeated flags and run/create flags differs; printf of *time.Location internals and per-value width padding differ (C13).
-- **Recommendation:** Match Docker for each.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-192 · P4 · docker-driver builds with --output type=docker|oci|tar|local keep BuildKit 0.31 defaults
 
 - **Area:** engine · builder

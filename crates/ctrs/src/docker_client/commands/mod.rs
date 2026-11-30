@@ -4,7 +4,7 @@
 //! module names the oracle source it follows.
 
 mod attach;
-mod copts;
+pub(crate) mod copts;
 mod cp;
 mod exec;
 mod inflate;
