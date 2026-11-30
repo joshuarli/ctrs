@@ -102,10 +102,12 @@ fn prepare_root(root: &Path) -> io::Result<()> {
 /// daemon's life. Without it two engines on the same root interleave blob
 /// and image writes and both silently corrupt the store.
 ///
-/// The descriptor is close-on-exec, so a child the engine starts does not
-/// keep the lock after its exec; a forked child holds it until then, which
-/// `daemon::tests::the_second_lock_is_refused` runs in a child of its own to
-/// stay clear of.
+/// The descriptor is close-on-exec, so a child the engine execs keeps the
+/// lock only between the `fork` and the `exec`; on Linux, where `exec` keeps
+/// a descriptor that is not close-on-exec, that is the difference between a
+/// child holding the lock for its life and not at all.
+/// `daemon::tests::the_second_lock_is_refused` runs the sequence in a child
+/// of its own, where no other test's forks can hold the lock.
 fn root_lock(root: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -130,13 +132,13 @@ pub fn state_dir() -> io::Result<PathBuf> {
     diag::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))
 }
 
-/// A loopback address nothing answers on, refused now and for the rest of
-/// the test: the lowest port below the ephemeral range that refuses a
-/// connection. A port freed by dropping an ephemeral listener is handed
-/// straight back to the next program that asks for one, so a test that dials
-/// it fails under load when that program answers (CTRS-205). Ports below
-/// 1024 need root to bind on macOS, and the scan skips any port that does
-/// answer or does not refuse promptly.
+/// A loopback address that refuses connections and keeps refusing them for
+/// as long as the test runs: the lowest port below the ephemeral range that
+/// refuses a connection now. A port freed by dropping an ephemeral listener
+/// is handed straight back to the next program that asks for one, and under
+/// load that program answered where a test expected a refusal (CTRS-205).
+/// Nothing but root binds a port under 1024, no test here does, and the scan
+/// skips any port that answers or does not refuse promptly.
 #[cfg(test)]
 pub(crate) fn closed_loopback() -> String {
     for port in 1..=1023u16 {
@@ -385,31 +387,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 
+    /// A second engine on the same data root is refused, and the root is
+    /// free again once the first lets go.
+    fn lock_sequence() {
+        let parent = scratch("held");
+        let root = parent.join("data");
+        prepare_root(&root).unwrap();
+        let first = root_lock(&root).unwrap();
+        let err = root_lock(&root).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(first);
+        root_lock(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
     #[test]
     fn the_second_lock_is_refused() {
-        // A lock this process takes is inherited by every child another
-        // test forks until that child execs, and an inherited descriptor
-        // holds the `flock` just as this one does; under load a sibling's
-        // child outlived the release below (CTRS-205). The sequence wants
-        // a process whose only forks are its own, so it runs in one.
+        // A `fork` duplicates every descriptor the process holds, and a
+        // duplicated lock descriptor holds the `flock` just as this one does
+        // until that child goes: `access`'s tests fork children of their own
+        // that outlive the release below, which failed this test once in four
+        // full runs on a busy host (CTRS-205). The sequence wants a process
+        // whose only forks are its own, so it runs in one, and this test
+        // holds a forked child open across it to keep that true.
         if std::env::var_os("CTRS_TEST_ROOT_LOCK_CHILD").is_some() {
-            let parent = scratch("held");
-            let root = parent.join("data");
-            prepare_root(&root).unwrap();
-            let first = root_lock(&root).unwrap();
-            let err = root_lock(&root).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-            drop(first);
-            root_lock(&root).unwrap();
-            let _ = std::fs::remove_dir_all(&parent);
+            lock_sequence();
             return;
+        }
+        // SAFETY: the child sleeps and then ends with `_exit`, touching no
+        // lock or allocator state that a `fork` in a threaded process leaves
+        // behind.
+        let holder = unsafe { libc::fork() };
+        assert!(holder >= 0, "fork: {}", std::io::Error::last_os_error());
+        if holder == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // SAFETY: `_exit` ends the forked child without running the
+            // parent's destructors.
+            unsafe { libc::_exit(0) };
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "daemon::tests::the_second_lock_is_refused", "--nocapture"])
             .env("CTRS_TEST_ROOT_LOCK_CHILD", "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(child.success(), "the lock sequence passed in a child of its own");
+        // SAFETY: waiting for the child this test forked; it is reaped here
+        // whether or not the assertions below hold.
+        unsafe { libc::waitpid(holder, std::ptr::null_mut(), 0) };
+        let ran = String::from_utf8_lossy(&child.stdout).into_owned();
+        assert!(child.status.success(), "the lock sequence passed in a child of its own:\n{ran}\n{}", String::from_utf8_lossy(&child.stderr));
+        assert!(ran.contains("1 passed"), "the child ran the sequence itself:\n{ran}");
     }
 
     #[test]
