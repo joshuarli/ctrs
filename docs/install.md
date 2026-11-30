@@ -24,14 +24,13 @@ mkdir -p "$HOME/.local/bin" "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 install -m 755 ctrs-aarch64-apple-darwin "$HOME/.local/bin/ctrs"
 ln -sf ctrs "$HOME/.local/bin/ctrs-client"
 tar -xzf ctrs-guest-aarch64.tar.gz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
-export CTRS_GUEST_DIR="${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 export PATH="$HOME/.local/bin:$PATH"
 ctrs engine start
 ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
 
-Add `$HOME/.local/bin` to `PATH` and export `CTRS_GUEST_DIR` in your shell
-profile. Outside a checkout, ctrs does not automatically look in the install
+Add `$HOME/.local/bin` to `PATH`. Outside a checkout, ctrs reads its guest
+files from `~/.local/share/ctrs/guest` unless `CTRS_GUEST_DIR` names another
 directory. The archive restores the 1 TiB disk template as a sparse file on
 APFS. Use a filesystem that supports sparse files and has room for the data
 written by the engine.
@@ -52,8 +51,8 @@ Requirements and notes:
   identity, keep the entitlement or the engine is useless.
 - The guest kernel, initramfs and disk template are required assets.
   Source builds place them in `guest/out/` (gitignored). A `ctrs` run from its checkout
-  finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`,
-  which must hold `Image`, `initramfs.cpio` and the data disk template
+  finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`, or
+  `~/.local/share/ctrs/guest` when it is unset, which must hold `Image`, `initramfs.cpio` and the data disk template
   `data.img`.
 - Intel Macs: cross-build with `--arch x86_64` (`cargo xtask host --arch
   x86_64`, kernel via `cargo xtask kernel --arch x86_64`); x86-64 is
