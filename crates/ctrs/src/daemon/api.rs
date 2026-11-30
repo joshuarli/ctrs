@@ -1120,13 +1120,10 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
 fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
     let force = req.flag("force");
     let platforms = requested_platforms(req, "platforms", "1.50", "1.50")?;
-    let i = find_image(engine, name)?;
     if !platforms.is_empty() {
-        return Err(Error::BadRequest(format!(
-            "ctrs cannot remove one platform's content of an image yet ({}): remove the image whole",
-            platforms.iter().map(OciPlatform::format_all).collect::<Vec<_>>().join(", ")
-        )));
+        return remove_platforms(engine, name, &platforms, force);
     }
+    let i = find_image(engine, name)?;
     let all = engine.store.images()?;
     let names: Vec<ctrs_image::Image> = ctrs_image::store::names_of(&all, &i).into_iter().cloned().collect();
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
@@ -1173,6 +1170,55 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     }
     engine.emit_image("delete", &i.config_digest, &i.name);
     out.push(json!({"Deleted": i.config_digest}));
+    Ok(Value::Array(out))
+}
+
+/// `docker rmi --platform`, as Docker's containerd store deletes one: the
+/// content of the platforms named goes — each manifest with its config and
+/// layers — and the image, its other platforms and its names stay, which
+/// `ImageDelete` needs `force` for. A platform it does not provide is a
+/// 404 naming it.
+fn remove_platforms(engine: &Engine, name: &str, platforms: &[OciPlatform], force: bool) -> Result<Value, Error> {
+    if !force {
+        return Err(Error::BadRequest("Content will be removed from all images referencing this variant. Use —-force to force delete.".into()));
+    }
+    use ctrs_image::store::ManifestKind;
+    let image = find_image(engine, name)?;
+    let target = image.root.clone().unwrap_or_else(|| image.digest.clone());
+    let mut out = Vec::new();
+    let mut own_gone = false;
+    for p in platforms {
+        let curated = platform_image(engine, &image, p).ok_or_else(|| {
+            Error::NotFound(format!(
+                "failed to delete platform {} for image {target}: image with reference {} was found but does not provide the specified platform ({})",
+                p.format_all(),
+                familiar(&image.name),
+                p.format_all()
+            ))
+        })?;
+        engine.store.free_platform(&image, &curated.digest)?;
+        own_gone |= curated.config_digest == image.config_digest;
+        out.push(json!({"Deleted": curated.digest}));
+    }
+    // The record's own platform may be the one that went: point it at a
+    // platform whose content is still here, as a pull of that platform would,
+    // so the image keeps running and saving.
+    if own_gone
+        && let Some(root) = image.root.as_deref()
+    {
+        let gone = |m: &ctrs_image::store::ManifestSummary| platforms.iter().any(|p| matches!(&m.kind, ManifestKind::Image { platform, .. } if p.matches(platform)));
+        let remaining: Vec<ctrs_image::store::ManifestSummary> = engine.store.manifest_summaries(&image).into_iter().filter(|m| m.available && !gone(m)).collect();
+        let host = Platform::host_linux();
+        let found = remaining
+            .iter()
+            .find(|m| matches!(&m.kind, ManifestKind::Image { platform, .. } if platform["os"].as_str() == Some(host.os.as_str()) && platform["architecture"].as_str() == Some(host.architecture.as_str())))
+            .or_else(|| remaining.first());
+        if let Some(m) = found
+            && let Some(kept) = engine.store.manifest_image(image.name.clone(), root, &m.digest)?
+        {
+            engine.store.put_image(kept)?;
+        }
+    }
     Ok(Value::Array(out))
 }
 
@@ -5483,9 +5529,9 @@ mod resource_tests {
 }
 
 
-/// `docker save --platform` and `docker load --platform` over the API,
-/// against a store holding one image with a linux/amd64 and a linux/arm64
-/// manifest over one index.
+/// `docker save --platform`, `docker load --platform` and
+/// `docker rmi --platform` over the API, against a store holding one image
+/// with a linux/amd64 and a linux/arm64 manifest over one index.
 #[cfg(test)]
 mod platform_archive_tests {
     use super::*;
@@ -5760,4 +5806,66 @@ mod platform_archive_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn an_rmi_of_one_platform_frees_that_platform_alone() {
+        let (engine, dir, mp) = loaded("rmione");
+        let image = engine.store.find("rmione:latest").unwrap().unwrap();
+        let own = image.platform.clone();
+        let own_arch = own.trim_start_matches("linux/").to_owned();
+        let (mine, mine_config, mine_layer) = {
+            let (_, manifest, config, layer) = mp.platforms.iter().find(|(arch, ..)| *arch == own_arch).expect("the record's platform is one of the two");
+            (manifest.clone(), config.clone(), layer.clone())
+        };
+        let (other_arch, other, other_config, other_layer) = {
+            let (arch, manifest, config, layer) = mp.platforms.iter().find(|(arch, ..)| *arch != own_arch).expect("the other platform");
+            (arch.clone(), manifest.clone(), config.clone(), layer.clone())
+        };
+        let query = |arch: &str| platform_query(&format!(r#"{{"os":"linux","architecture":"{arch}"}}"#));
+
+        // Without force, moby's words for what it would remove.
+        let (status, body) = request(&engine, "DELETE", &format!("/v1.50/images/rmione:latest?platforms={}", query(&own_arch)), b"");
+        assert_eq!(status, 400);
+        assert_eq!(String::from_utf8_lossy(&body).trim_end(), "{\"message\":\"Content will be removed from all images referencing this variant. Use —-force to force delete.\"}");
+
+        // Its own platform's content goes; the image stays, pointing at the
+        // platform that is still here.
+        let (status, body) = request(&engine, "DELETE", &format!("/v1.50/images/rmione:latest?platforms={}&force=1", query(&own_arch)), b"");
+        assert_eq!(status, 200);
+        assert_eq!(String::from_utf8_lossy(&body).trim_end(), format!("[{{\"Deleted\":\"{mine}\"}}]"));
+        for d in [&mine, &mine_config, &mine_layer] {
+            assert!(!engine.store.blob_path(d).unwrap().is_file(), "{d} is freed");
+        }
+        for d in [&other, &other_config, &other_layer] {
+            assert!(engine.store.blob_path(d).unwrap().is_file(), "{d} stays");
+        }
+        let kept = engine.store.find("rmione:latest").unwrap().expect("the image stays");
+        assert_eq!((kept.platform.as_str(), kept.digest.as_str()), (format!("linux/{other_arch}").as_str(), other.as_str()));
+        assert_eq!(kept.root.as_deref(), Some(mp.index.as_str()), "the image keeps its root");
+        // What is left is what a save of it holds, the image whole.
+        let (status, tarball) = request(&engine, "GET", "/images/get?names=rmione:latest", b"");
+        assert_eq!(status, 200);
+        assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(mp.index));
+        assert!(member_names(&tarball).contains(&blob_path(&other)), "the platform that stayed is saved");
+        assert!(!member_names(&tarball).contains(&blob_path(&mine)), "the one removed is not");
+
+        // A platform the image does not provide is a 404 naming it.
+        let (status, body) = request(&engine, "DELETE", &format!("/v1.50/images/rmione:latest?platforms={}&force=1", platform_query(r#"{"os":"linux","architecture":"arm","variant":"v7"}"#)), b"");
+        assert_eq!(status, 404);
+        assert_eq!(
+            String::from_utf8_lossy(&body).trim_end(),
+            format!("{{\"message\":\"failed to delete platform linux/arm/v7 for image {}: image with reference rmione:latest was found but does not provide the specified platform (linux/arm/v7)\"}}", mp.index)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_platform_remove_before_api_1_50_removes_the_image_whole() {
+        let (engine, dir, mp) = loaded("rmiold");
+        let (status, body) = request(&engine, "DELETE", &format!("/v1.49/images/rmiold:latest?platforms={}", platform_query(r#"{"os":"linux","architecture":"amd64"}"#)), b"");
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains(r#"{"Untagged":"rmiold:latest"}"#), "{}", String::from_utf8_lossy(&body));
+        assert!(engine.store.find("rmiold:latest").unwrap().is_none(), "before 1.50 the platform is not read");
+        assert!(!engine.store.blob_path(&mp.index).unwrap().is_file(), "the image went whole");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

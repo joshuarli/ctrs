@@ -100,15 +100,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-195 · P3 · rmi --platform is refused
-
-- **Area:** engine · images
-- **Where:** image remove
-- **Problem:** API 1.50 image remove platforms is refused; Docker removes per-platform content (D23).
-- **Recommendation:** Implement per-platform content removal in the store.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-196 · P3 · Image mounts (--mount type=image) are refused
 
 - **Area:** engine · mounts

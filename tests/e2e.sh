@@ -935,7 +935,8 @@ section "images: one platform of a multi-platform image"
 # A two-platform image built here, so no registry is needed: one index over a
 # linux/amd64 and a linux/arm64 manifest, each with its own config and layer,
 # in the layout `docker save` writes. `save --platform` writes the one
-# platform and `load --platform` keeps the one platform (CTRS-194).
+# platform, `load --platform` keeps the one platform, and `rmi --platform`
+# frees that platform's content and leaves the image (CTRS-194, CTRS-195).
 MPD=$(scratch_dir)
 cat > "$MPD/mp.py" <<'PYMP'
 import hashlib, io, json, os, sys, tarfile
@@ -1025,6 +1026,11 @@ t mp-load "Loaded image: ctrs-test/mp:1" $D load -i "$MPD/mp.tar"
 t mp-whole "$(python3 "$MPD/mp.py" describe "$MPD/mp.tar")" "$BASH" -c "'$D' save -o '$MPD/whole.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/whole.tar'"
 t mp-save-platform "roots=1 root=manifest/arm64 blobs=config:arm64=1,manifest=1,opaque=1" "$BASH" -c "'$D' save --platform linux/arm64 -o '$MPD/arm.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/arm.tar'"
 t mp-save-missing "does not provide the specified platform (linux/arm/v7)" $D save --platform linux/arm/v7 -o "$MPD/none.tar" ctrs-test/mp:1
+t mp-rmi-force-required "Use —-force to force delete." $D rmi --platform linux/amd64 ctrs-test/mp:1
+t mp-rmi-platform "Deleted: sha256:" $D rmi -f --platform linux/amd64 ctrs-test/mp:1
+t mp-rmi-keeps-image "ctrs-test/mp" $D images --format '{{.Repository}}:{{.Tag}}' ctrs-test/mp:1
+t mp-rmi-other-platform "roots=1 root=manifest/arm64 blobs=config:arm64=1,manifest=1,opaque=1" "$BASH" -c "'$D' save --platform linux/arm64 -o '$MPD/arm2.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/arm2.tar'"
+t mp-rmi-platform-gone "does not provide the specified platform (linux/amd64)" $D save --platform linux/amd64 -o "$MPD/gone.tar" ctrs-test/mp:1
 $D rmi -f ctrs-test/mp:1 >/dev/null 2>&1
 t mp-load-platform "Loaded image: ctrs-test/mp:1" $D load --platform linux/arm64 -i "$MPD/mp.tar"
 t mp-loaded-one-platform "roots=1 root=manifest blobs=config:arm64=1,manifest=1,opaque=1" "$BASH" -c "'$D' save -o '$MPD/kept.tar' ctrs-test/mp:1 && python3 '$MPD/mp.py' describe '$MPD/kept.tar'"

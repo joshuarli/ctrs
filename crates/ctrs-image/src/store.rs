@@ -772,6 +772,51 @@ impl Store {
         }
     }
 
+    /// Frees one platform's content of `image`, as Docker's containerd store
+    /// deletes a platform: the manifest `manifest` names, with its config and
+    /// layers, unless another image record reaches them. A record whose
+    /// platform has no manifest here (a commit, an import) is freed from its
+    /// own config and layers. Answers whether anything went.
+    pub fn free_platform(&self, image: &Image, manifest: &str) -> io::Result<bool> {
+        let freed = {
+            let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let content = self.platform_content(image, manifest);
+            let leases = self.leases();
+            let mut keep: BTreeSet<String> = leases.held.values().flatten().cloned().collect();
+            let referrers: Referrers = self.read_doc(REFERRERS)?;
+            for other in self.images()?.iter().filter(|i| i.identity() != image.identity()) {
+                keep.extend(self.reachable(other, &referrers)?);
+            }
+            let mut freed = false;
+            for digest in &content {
+                if keep.contains(digest) {
+                    continue;
+                }
+                match fs::remove_file(self.blob_path(digest)?) {
+                    Ok(()) => freed = true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            freed
+        };
+        if freed {
+            let _ = self.collect();
+        }
+        Ok(freed)
+    }
+
+    /// The blobs one platform of `image` is: the manifest `manifest` names
+    /// with its config and layers, or the record's own config and layers for
+    /// a record with no manifest here.
+    fn platform_content(&self, image: &Image, manifest: &str) -> BTreeSet<String> {
+        let here = self.read_manifest(manifest).ok().filter(|m| m["config"]["digest"].is_string());
+        match here {
+            Some(m) => std::iter::once(manifest.to_owned()).chain(std::iter::once(&m["config"]).chain(m["layers"].as_array().into_iter().flatten()).filter_map(|b| b["digest"].as_str()).map(str::to_owned)).collect(),
+            None => std::iter::once(image.config_digest.clone()).chain(image.layers.iter().map(|l| l.digest.clone())).collect(),
+        }
+    }
+
     /// `image`'s size as Docker's image inspect counts it: its root when
     /// that is an index, then its own manifest, its config and its layers,
     /// whether or not they are here. Without a root, the manifest a push
