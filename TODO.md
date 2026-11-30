@@ -10,15 +10,6 @@ Next: 216
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-147 · P2 · Promote ctrs to the owner docker engine and client on Linux
-
-- **Area:** client · install · fleet
-- **Where:** ~/usr/bin docker shim; stuff fleet/policy/owned-tools.toml; ~/.agents instructions; docs/install.md
-- **Problem:** macOS is done: usr installs release-08ce635 with `sh sync tools ctrs` (tools/sync/ctrs.pin.json), the darwin layer links a `docker` launcher that runs `ctrs client` against the ctrs engine socket with ctrs's owned-tool footer, PATH puts ~/.local/bin ahead of sentry-devenv and OrbStack, and agent instructions state that docker is ctrs. The owner's Mac runs that release (wire protocol 12, API 1.54). Linux is not switched: the only synced Linux host, lisa, runs production containers on Docker Engine, and the server profile installs no ctrs.
-- **Recommendation:** Follow usr USR-161 (owner decision on lisa's services, then a server-profile ctrs install, an OpenRC engine service, a per-project migration and moving the launcher to the base layer).
-- **Fix with:** orchestrate
-- **Effort:** M
-
 ### CTRS-211 · P2 · A restart can meet the previous agent's data-root lock while that agent is in uninterruptible I/O
 
 - **Area:** engine · service · Linux host
