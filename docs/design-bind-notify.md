@@ -230,6 +230,11 @@ root-only workload under a bind mount would re-look-up those entries
 instead of caching them; the cost was not measured. Handing a new inode
 its parent's cached identity instead needs no extra round trip but names a
 user for a file root created.
+A second consequence: because a reply naming root no longer replaces a
+non-root cached owner, a root process in the guest that chowns a user's
+file to root keeps seeing the user as its owner until the entry is
+evicted. Apple's server never reported a file's real owner, so no answer
+it gives could show that change either.
 
 ## Remaining questions
 
