@@ -1212,6 +1212,18 @@ t commit "sha256:" $D commit -c 'CMD ["cat","/added"]' -c 'ENV CTRS=1' ren2 ctrs
 t commit-runs "hi" $D run --rm ctrs-test/committed:1
 t commit-env "CTRS=1" $D run --rm ctrs-test/committed:1 env
 t commit-whiteout "gone" "$BASH" -c "$D run --rm ctrs-test/committed:1 sh -c 'test -e /etc/motd || echo gone'"
+# CTRS-215: a commit's layer tar carries the file capabilities its container's
+# own files had. The binary is setcap'd in the container's writable layer
+# (ctrs-test/fcap only lends it setcap), so nothing but the commit's tar can
+# put the capability in the image. Bound as uid 10001 under
+# no-new-privileges: only the file's own capability reaches port 80, as with
+# runc and as the BuildKit image above does.
+code commit-file-caps-setcap 0 $D run -d --name capc ctrs-test/fcap sh -c 'cp $(readlink -f /usr/bin/python3) /bindpy && setcap cap_net_bind_service=+ep /bindpy && touch /ready && sleep 300'
+t commit-file-caps-ready "ready" "$BASH" -c "for i in \$(seq 100); do $D exec capc test -f /ready && break; sleep 0.2; done; $D exec capc ls /ready"
+code commit-file-caps 0 $D commit capc ctrs-test/fcaps:1
+t cap-commit-file-caps "bound 0000000000000400" $D run --rm --network host --user 10001:10001 --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges ctrs-test/fcaps:1 /bindpy -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 80)); print("bound", open("/proc/self/status").read().split("CapPrm:")[1].split()[0])'
+t cap-commit-file-caps-refused "operation not permitted" $D run --rm --network host --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges ctrs-test/fcaps:1 /bindpy -c 'print(1)'
+$D rm -f capc >/dev/null; $D rmi ctrs-test/fcaps:1 >/dev/null 2>&1
 if $CTRS_ENGINE; then
   t history "sleep 120" $D history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1
 else

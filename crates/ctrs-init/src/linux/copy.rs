@@ -409,13 +409,16 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
     if ft.is_socket() {
         return Ok(());
     }
+    // Every entry, as moby reads it before it knows the kind.
+    let cap = file_capability(src);
+    let cap = cap.as_deref();
     if !ft.is_dir() && meta.nlink() > 1 {
         match links.0.entry((meta.dev(), meta.ino())) {
             std::collections::hash_map::Entry::Occupied(first) => {
                 let mut h = header(meta);
                 h.set_entry_type(tar::EntryType::Link);
                 h.set_size(0);
-                return append_raw(b, &mut h, name, Some(first.get()), io::empty());
+                return append_raw(b, &mut h, name, Some(first.get()), cap, io::empty());
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(name.to_path_buf());
@@ -425,32 +428,73 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
     if ft.is_file() {
         let mut h = header(meta);
         let mut f = fs::File::open(src)?;
-        return append_raw(b, &mut h, name, None, &mut f);
+        return append_raw(b, &mut h, name, None, cap, &mut f);
     }
     if ft.is_dir() || ft.is_symlink() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
         let mut h = header(meta);
         h.set_size(0);
         if ft.is_symlink() {
-            return append_raw(b, &mut h, name, Some(&fs::read_link(src)?), io::empty());
+            return append_raw(b, &mut h, name, Some(&fs::read_link(src)?), cap, io::empty());
         }
         if ft.is_dir() {
-            return append_raw(b, &mut h, &dir_name(name), None, io::empty());
+            return append_raw(b, &mut h, &dir_name(name), None, cap, io::empty());
         }
         if ft.is_char_device() || ft.is_block_device() {
             let rdev = meta.rdev();
             h.set_device_major(libc::major(rdev))?;
             h.set_device_minor(libc::minor(rdev))?;
         }
-        return append_raw(b, &mut h, name, None, io::empty());
+        return append_raw(b, &mut h, name, None, cap, io::empty());
     }
     Ok(())
+}
+
+/// The file capability an entry carries, as moby's tar writer carries it:
+/// the one extended attribute `docker cp`, `docker export` and `docker
+/// commit` put in an archive. go-archive's `ReadSecurityXattrToTarHeader`
+/// (v0.2.0, archive.go:226-252), run by `addTarFile` for every entry
+/// (archive.go:296, changes.go:415), reads `security.capability` without
+/// following a link and records it as `SCHILY.xattr.security.capability`.
+/// A v3 blob's root id names the user namespace the archive was built in
+/// and means nothing to a reader, so it goes back to v2's 20 bytes.
+fn file_capability(src: &std::path::Path) -> Option<Vec<u8>> {
+    let c = sys::cstr(src).ok()?;
+    let name = c"security.capability";
+    // SAFETY: a valid NUL-terminated path and name; a null buffer with a
+    // zero size asks for the value's length.
+    let size = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return None;
+    }
+    let mut cap = vec![0u8; size as usize];
+    // SAFETY: a buffer of exactly the length just asked for.
+    let n = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), cap.as_mut_ptr().cast(), cap.len()) };
+    if n < 0 {
+        return None;
+    }
+    cap.truncate(n as usize);
+    Some(capability_v2(cap))
+}
+
+/// `cap` in the form moby writes: `VFS_CAP_REVISION_3` (24 bytes, whose last
+/// four name a root id) as `VFS_CAP_REVISION_2` (20 bytes). Both are the
+/// magic's fourth byte, little-endian.
+fn capability_v2(mut cap: Vec<u8>) -> Vec<u8> {
+    const VFS_CAP_REVISION_2: u8 = 2;
+    const VFS_CAP_REVISION_3: u8 = 3;
+    const VFS_CAP_REVISION_2_SIZE: usize = 20;
+    if cap.len() > 3 && cap[3] == VFS_CAP_REVISION_3 {
+        cap[3] = VFS_CAP_REVISION_2;
+        cap.truncate(VFS_CAP_REVISION_2_SIZE);
+    }
+    cap
 }
 
 /// Appends `h` named `name`, and linked to `link`, byte for byte as Go's
 /// archive/tar writes them, where the tar crate drops `.` components and
 /// refuses a leading `/`. A name or link too long for its field goes first
 /// as a GNU long-name or long-link entry.
-fn append_raw(b: &mut tar::Builder<impl Write>, h: &mut tar::Header, name: &std::path::Path, link: Option<&std::path::Path>, data: impl io::Read) -> io::Result<()> {
+fn append_raw(b: &mut tar::Builder<impl Write>, h: &mut tar::Header, name: &std::path::Path, link: Option<&std::path::Path>, cap: Option<&[u8]>, data: impl io::Read) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let mut long = |kind: tar::EntryType, bytes: &[u8]| -> io::Result<()> {
         let mut ext = tar::Header::new_gnu();
@@ -468,19 +512,60 @@ fn append_raw(b: &mut tar::Builder<impl Write>, h: &mut tar::Header, name: &std:
         let n = bytes.len().min(field.len());
         field[..n].copy_from_slice(&bytes[..n]);
     };
-    let name = name.as_os_str().as_bytes();
+    let name_bytes = name.as_os_str().as_bytes();
     if let Some(link) = link.map(|l| l.as_os_str().as_bytes()) {
         if link.len() > h.as_old().linkname.len() {
             long(tar::EntryType::GNULongLink, link)?;
         }
         put(&mut h.as_old_mut().linkname, link);
     }
-    if name.len() > h.as_old().name.len() {
-        long(tar::EntryType::GNULongName, name)?;
+    if name_bytes.len() > h.as_old().name.len() {
+        long(tar::EntryType::GNULongName, name_bytes)?;
     }
-    put(&mut h.as_old_mut().name, name);
+    if let Some(cap) = cap {
+        pax_xattr(b, name, b"security.capability", cap)?;
+    }
+    put(&mut h.as_old_mut().name, name_bytes);
     h.set_cksum();
     b.append(h, data)
+}
+
+/// Writes the pax extended header that gives the entry after it one
+/// `SCHILY.xattr.*` record, as Go's archive/tar does for a header whose
+/// `PAXRecords` hold one.
+fn pax_xattr(b: &mut tar::Builder<impl Write>, name: &std::path::Path, key: &[u8], value: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut body = b" SCHILY.xattr.".to_vec();
+    body.extend_from_slice(key);
+    body.push(b'=');
+    body.extend_from_slice(value);
+    body.push(b'\n');
+    // The record's length counts itself, the space and the newline: a pax
+    // record is `"%d %s=%s\n"` with that `%d`.
+    let mut len = body.len() + 1;
+    loop {
+        let total = len.to_string().len() + body.len();
+        if total == len {
+            break;
+        }
+        len = total;
+    }
+    let mut record = len.to_string().into_bytes();
+    record.extend_from_slice(&body);
+    let mut ext = tar::Header::new_gnu();
+    {
+        let name = name.as_os_str().as_bytes();
+        let base = name.rsplit(|c| *c == b'/').next().unwrap_or(name);
+        let long = [b"PaxHeaders.0/" as &[u8], base].concat();
+        let field = &mut ext.as_old_mut().name;
+        let n = long.len().min(field.len());
+        field[..n].copy_from_slice(&long[..n]);
+    }
+    ext.set_mode(0o644);
+    ext.set_size(record.len() as u64);
+    ext.set_entry_type(tar::EntryType::XHeader);
+    ext.set_cksum();
+    b.append(&ext, record.as_slice())
 }
 
 /// A directory's member name as moby's `canonicalTarName` writes it, with
@@ -955,6 +1040,69 @@ mod tests {
         assert_eq!(fs::metadata(d.join("t/h")).unwrap().ino(), fs::metadata(d.join("t/f")).unwrap().ino());
         assert!(fs::metadata(&d).unwrap().mtime() >= before, "the destination keeps its own times");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The file capabilities an entry carries, as the archive records them.
+    fn archived_xattrs(bytes: &[u8], wanted: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in tar::Archive::new(bytes).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path_bytes() != wanted.as_bytes() {
+                continue;
+            }
+            let Some(exts) = entry.pax_extensions().unwrap() else { continue };
+            for e in exts.flatten() {
+                out.push((String::from_utf8_lossy(e.key_bytes()).into_owned(), e.value_bytes().to_vec()));
+            }
+        }
+        out
+    }
+
+    /// A committed layer is this writer's output, and moby's tar writer puts
+    /// the file capability in it as `SCHILY.xattr.security.capability`
+    /// (`ReadSecurityXattrToTarHeader`, go-archive v0.2.0 archive.go:226):
+    /// without it a commit's image loses the capabilities the container's
+    /// files had. `security.capability` is root-only, as CI runs.
+    #[test]
+    fn a_file_capability_reaches_the_archive_as_a_pax_xattr() {
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        let dir = std::env::temp_dir().join(format!("ctrs-copy-caps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plain"), b"x").unwrap();
+        fs::write(dir.join("bindpy"), b"#!/bin/sh\n").unwrap();
+        // VFS_CAP_REVISION_2 with VFS_CAP_FLAGS_EFFECTIVE, CAP_NET_BIND_SERVICE
+        // (bit 10) permitted and effective.
+        let cap = vec![1, 0, 0, 2, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if root {
+            let c = sys::cstr(dir.join("bindpy")).unwrap();
+            // SAFETY: valid path, name, buffer and length.
+            let n = unsafe { libc::lsetxattr(c.as_ptr(), c"security.capability".as_ptr(), cap.as_ptr().cast(), cap.len(), 0) };
+            assert_eq!(n, 0, "setcap: {}", io::Error::last_os_error());
+        }
+        let mut b = tar::Builder::new(Vec::new());
+        append_tree(&mut b, &dir, std::path::Path::new("d"), &mut Links::default()).unwrap();
+        let bytes = b.into_inner().unwrap();
+        assert_eq!(archived_xattrs(&bytes, "d/plain"), [], "an entry without a capability gets no record");
+        if root {
+            assert_eq!(archived_xattrs(&bytes, "d/bindpy"), [("SCHILY.xattr.security.capability".to_owned(), cap)]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A v3 capability names the user namespace the archive was built in by
+    /// its root id, so moby writes it as v2's 20 bytes.
+    #[test]
+    fn a_revision_3_capability_is_written_as_revision_2() {
+        let mut v3 = vec![1, 0, 0, 3, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        v3.extend_from_slice(&1000u32.to_le_bytes());
+        let v2 = capability_v2(v3.clone());
+        assert_eq!(v2.len(), 20);
+        assert_eq!(v2[..4], [1, 0, 0, 2]);
+        assert_eq!(capability_v2(v2.clone()), v2, "a v2 blob is already what moby writes");
+        let short = vec![1, 0, 0];
+        assert_eq!(capability_v2(short.clone()), short, "too short to read the revision from");
     }
 
     #[test]
