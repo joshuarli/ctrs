@@ -749,7 +749,8 @@ case_platform() {
   local tag_json
   tag_json=$(isoc "curl -s --unix-socket ${SOCK#unix://} -w '\n%{http_code}' -X POST 'http://localhost/containers/create?platform=linux/amd64&name=rt-mismatch-$$' -H 'Content-Type: application/json' -d '{\"Image\": \"$tag\"}'")
   case "$tag_json" in
-    *"for linux/amd64"*) ok "create with platform=linux/amd64 against an arm64 image is refused: $(head -1 <<< "$tag_json")" ;;
+    *"does not provide the specified platform (linux/amd64)"*'
+404') ok "create with platform=linux/amd64 against an arm64 image is refused: $(head -1 <<< "$tag_json")" ;;
     *) miss "create mismatch: want the daemon's platform refusal, got: $tag_json"; plat_rc=1 ;;
   esac
   tag_json=$(isoc "curl -s --unix-socket ${SOCK#unix://} -w '\n%{http_code}' -X POST 'http://localhost/containers/create?platform=linux/arm64&name=rt-match-$$' -H 'Content-Type: application/json' -d '{\"Image\": \"$tag\"}'")
@@ -781,10 +782,15 @@ case_platform() {
   local load_out loaded_id
   if load_out=$(isoc "docker load < /root/export.oci.tar" 2>&1); then
     loaded_id=$(sed -n 's/^Loaded image ID: //p' <<< "$load_out" | head -1)
-    case "$(isoc "docker image inspect --format '{{.Architecture}}' $loaded_id" 2>&1)" in
-      arm64) ok "multi-platform OCI load kept, arm64 by default: $loaded_id" ;;
-      *) miss "multi-platform OCI load: no arm64 image $loaded_id ($load_out)"; plat_rc=1 ;;
-    esac
+    local engine_arch default_arch arm_arch
+    engine_arch=$(isoc "docker version --format '{{.Server.Arch}}'" 2>&1)
+    default_arch=$(isoc "docker image inspect --format '{{.Architecture}}' $loaded_id" 2>&1)
+    arm_arch=$(isoc "docker image inspect --platform linux/arm64 --format '{{.Architecture}}' $loaded_id" 2>&1)
+    if [ "$default_arch" = "$engine_arch" ] && [ "$arm_arch" = arm64 ]; then
+      ok "multi-platform OCI load kept arm64 and defaults to the engine's $engine_arch: $loaded_id"
+    else
+      miss "multi-platform OCI load $loaded_id: default '$default_arch' (engine $engine_arch), arm64 '$arm_arch' ($load_out)"; plat_rc=1
+    fi
     isoc "docker rmi -f $loaded_id" >/dev/null 2>&1 || true
   else
     miss "multi-platform OCI load failed: $load_out"; plat_rc=1
@@ -1361,10 +1367,10 @@ case_compatibility() {
     meta=$(iso_engine_cmd "docker image inspect -f '{{.Os}}/{{.Architecture}}' $tag" 2>&1) || { miss "inspect $tag ($meta)"; return 1; }
     [ "$meta" = "linux/$arch_expect" ] && ok "image metadata $tag → $meta" || { miss "image metadata $tag → $meta (want linux/$arch_expect)"; return 1; }
     local cid
-    cid=$(iso_engine_cmd "docker create --name elfcheck-$$-$RANDOM $tag" 2>&1) || { miss "docker create $tag ($cid)"; return 1; }
+    cid=$(iso_engine_cmd "docker create --name elfcheck-$$-$RANDOM $tag") || { miss "docker create $tag"; return 1; }
     cid=$(echo "$cid" | tr -d '\r')
     local tmpbase="/tmp/efface-$$-$RANDOM-$(basename "$elfpath")"
-    if ! iso_engine_cmd "docker cp $cid:$elfpath $tmpbase" >/dev/null 2>&1; then
+    if ! iso_engine_cmd "docker cp $cid:$elfpath $tmpbase"; then
       printf '  FAIL compat elf %s %s %s: nested docker cp %s failed\n' "$entry" "$df" "$platform" "$elfpath"
       iso_engine_cmd "docker rm -f $cid" >/dev/null 2>&1
       ISO_PRESERVE=1
