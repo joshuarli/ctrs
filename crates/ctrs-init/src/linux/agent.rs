@@ -309,7 +309,6 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     // listener would only be a port open to the LAN and a clash with any
     // host service on it.
     let host_bound = if host_process { None } else { Some(super::relay::listen_host_bound(net::HOST_RELAY_PORT)?) };
-    let framed = super::relay::listen_framed()?;
     let ssh_agent = super::relay::listen_ssh_agent()?;
     // The engine's API for containers that mount the docker socket (VM only).
     let engine_api = if host_process {
@@ -359,7 +358,6 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         }
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: host_bound.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
@@ -510,12 +508,6 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             }
             if pfd.fd == forward.as_raw_fd() {
                 while let Some(r) = super::relay::accept(&forward) {
-                    relays.push(r);
-                }
-                continue;
-            }
-            if pfd.fd == framed.as_raw_fd() {
-                while let Some(r) = super::relay::accept_framed(&framed) {
                     relays.push(r);
                 }
                 continue;
@@ -747,6 +739,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     nat_relay = Some(super::relay::NatRelay { addr, port, token });
                     nat_legs_retry = None;
                 }
+                Ok(Msg::RelayDial { token, ip, port }) => relays.extend(super::relay::dial_back(token, ip, port)),
                 Ok(Msg::Ping(v)) => Msg::Pong(v).encode(&mut out),
                 Ok(Msg::Shutdown) => {
                     if host_process {

@@ -34,11 +34,10 @@ use super::vmlink::VmLink;
 const RELAY_PORT: u32 = 1025;
 /// …and for forwarded UDP, one stream per client address.
 const UDP_RELAY_PORT: u32 = 1029;
-/// Forwarded connections whose replies come back framed, so their end is
-/// a frame and not the stream's half-close, which Virtualization.framework
-/// sometimes drops; agents before it have only `RELAY_PORT`.
-const RELAY_FRAMED_PORT: u32 = 1030;
-static NO_FRAMED_RELAY: AtomicBool = AtomicBool::new(false);
+const DIAL_WAIT: Duration = Duration::from_secs(5);
+type DialSender = std::sync::mpsc::SyncSender<ctrs_vmm::VsockStream>;
+static DIALS: Mutex<BTreeMap<[u8; 16], DialSender>> = Mutex::new(BTreeMap::new());
+static DIAL_READS: AtomicUsize = AtomicUsize::new(0);
 /// A UDP client quiet this long has its session closed, as conntrack does.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const TCP_IDLE: Duration = Duration::from_secs(300);
@@ -822,23 +821,49 @@ fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::Vsock
     Ok(guest)
 }
 
-/// `open_relay` on the agent's framed port, where it has one; true if so.
-fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(ctrs_vmm::VsockStream, bool)> {
-    if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
-        match vm.connect(RELAY_FRAMED_PORT) {
-            Ok(guest) => {
-                let mut header = [0u8; 6];
-                header[..4].copy_from_slice(&ip);
-                header[4..].copy_from_slice(&port.to_be_bytes());
-                std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
-                return Ok((guest, true));
-            }
-            // An older agent: nothing listens there.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => NO_FRAMED_RELAY.store(true, Ordering::Relaxed),
-            Err(e) => return Err(e),
-        }
+fn dial_back(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::VsockStream> {
+    let mut token = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    DIALS.lock().unwrap_or_else(|e| e.into_inner()).insert(token, tx);
+    let guest = vm.relay_dial(token, ip, port).and_then(|()| rx.recv_timeout(DIAL_WAIT).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the agent did not dial back")));
+    DIALS.lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+    guest
+}
+
+struct DialRead;
+
+impl Drop for DialRead {
+    fn drop(&mut self) {
+        DIAL_READS.fetch_sub(1, Ordering::AcqRel);
     }
-    Ok((open_relay(vm, ip, port)?, false))
+}
+
+fn dial_read() -> Option<DialRead> {
+    let permit = DialRead;
+    (DIAL_READS.fetch_add(1, Ordering::AcqRel) < MAX_TCP_SESSIONS).then_some(permit)
+}
+
+pub fn serve_relay_dial(stream: ctrs_vmm::VsockStream) {
+    let Some(permit) = dial_read() else { return };
+    let _ = std::thread::Builder::new().name("ctrs-conn-dial".into()).spawn(move || {
+        let _permit = permit;
+        let mut token = [0u8; 16];
+        let read = socket_timeouts(stream.fd.as_raw_fd(), DIAL_WAIT).and_then(|()| std::fs::File::from(stream.fd.try_clone()?).read_exact(&mut token));
+        if read.is_err() {
+            return;
+        }
+        let waiting = DIALS.lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+        if let Some(tx) = waiting {
+            let _ = tx.send(stream);
+        }
+    });
+}
+
+fn reset(client: &TcpStream) {
+    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+    // SAFETY: setsockopt with a linger of the stated size on a socket we own.
+    unsafe { libc::setsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
 }
 
 fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
@@ -860,7 +885,7 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         match open_relay(vm, [0; 4], id) {
             Ok(up) => {
                 count(&RELAYS.published_nat_leg);
-                socket_timeouts(up.fd.as_raw_fd())?;
+                socket_timeouts(up.fd.as_raw_fd(), TCP_IDLE)?;
                 vsock_buffers(up.fd.as_raw_fd());
                 let r = relay_leg(client, leg, std::fs::File::from(up.fd.try_clone()?), ip, port);
                 // The vsock connection is released on the VM's queue.
@@ -897,9 +922,16 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
             Err(_) => {}
         }
     }
-    let (guest, framed) = open_framed_relay(vm, ip, port)?;
+    let guest = match dial_back(vm, ip, port) {
+        Ok(guest) => guest,
+        Err(e) => {
+            crate::diag::info!("reset a published connection: no relay stream from the agent", error = e);
+            reset(&client);
+            return Err(e);
+        }
+    };
     count(&RELAYS.published_vsock);
-    socket_timeouts(guest.fd.as_raw_fd())?;
+    socket_timeouts(guest.fd.as_raw_fd(), TCP_IDLE)?;
     vsock_buffers(guest.fd.as_raw_fd());
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
@@ -913,13 +945,13 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
         r
     })?;
-    let down_res = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write).map(|_| false) };
+    let down_res = copy_frames(&mut from_guest, &mut client_write);
     if matches!(down_res, Ok(true)) {
         note_refused(ip, port);
     }
     let _ = client_write.shutdown(Shutdown::Write);
     let up_res = up.join();
-    crate::diag::debug!("port relay ended", ms = relay_start.elapsed().as_millis(), framed = framed, down = format!("{down_res:?}"), up = format!("{up_res:?}"));
+    crate::diag::debug!("port relay ended", ms = relay_start.elapsed().as_millis(), down = format!("{down_res:?}"), up = format!("{up_res:?}"));
     // `guest` drops here: the vsock connection is released on the VM's queue.
     drop(guest);
     Ok(())
@@ -1091,7 +1123,7 @@ fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
     }
 }
 
-/// What the agent sends on `RELAY_FRAMED_PORT`: `u32 len | bytes` frames,
+/// What the agent sends on a `Msg::RelayDial` stream: `u32 len | bytes` frames,
 /// an empty one last.
 #[derive(Default)]
 struct Deframer {
@@ -1256,10 +1288,10 @@ fn vsock_buffers(fd: std::os::fd::RawFd) {
     }
 }
 
-fn socket_timeouts(fd: std::os::fd::RawFd) -> io::Result<()> {
+fn socket_timeouts(fd: std::os::fd::RawFd, idle: Duration) -> io::Result<()> {
     let timeout = libc::timeval {
-        tv_sec: TCP_IDLE.as_secs() as _,
-        tv_usec: 0,
+        tv_sec: idle.as_secs() as _,
+        tv_usec: idle.subsec_micros() as _,
     };
     // SAFETY: timeout is valid for the duration of both calls on an owned socket.
     let result = unsafe {
@@ -1277,7 +1309,7 @@ pub const HOST_ADDR: &str = "198.19.248.254";
 /// bytes arrive unframed (guests before `HOST_BOUND_FRAMED_PORT`).
 pub const HOST_BOUND_PORT: u32 = 1026;
 /// vsock port the guest dials for host-bound connections: the container's
-/// bytes arrive as `RELAY_FRAMED_PORT` frames, because Virtualization.framework
+/// bytes arrive as `Msg::RelayDial` frames, because Virtualization.framework
 /// drops the guest's vsock half-close after bulk data.
 pub const HOST_BOUND_FRAMED_PORT: u32 = 1032;
 

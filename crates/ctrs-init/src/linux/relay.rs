@@ -13,13 +13,6 @@ pub const PORT: u32 = 1025;
 /// Forwarded UDP: the same header, then datagrams framed as `u16 len | bytes`
 /// both ways on one stream per client address.
 pub const UDP_PORT: u32 = 1029;
-/// Forwarded TCP as on `PORT`, but what the container sends comes back
-/// framed as `u32 len | bytes`, and an empty frame is its end. The Mac
-/// side learns the end from that frame, not from the stream's half-close:
-/// Virtualization.framework drops a guest's vsock half-close that follows
-/// data too closely (a few in a thousand under concurrent connections), and
-/// the client then waits for an end that never comes.
-pub const FRAMED_PORT: u32 = 1030;
 /// Largest UDP payload.
 const MAX_DATAGRAM: usize = 65_507;
 const BUF: usize = 64 * 1024;
@@ -121,7 +114,10 @@ pub struct Relay {
     down: Pipe,
     pub dead: bool,
     udp: bool,
-    /// The container's bytes go to the host in frames (`FRAMED_PORT`).
+    /// The container's bytes go to the host as `u32 len | bytes` frames,
+    /// and an empty frame is their end: Virtualization.framework drops a
+    /// guest's vsock half-close that follows data too closely (a few in a
+    /// thousand under concurrent connections).
     framed: bool,
     /// The backend connect failed; a refusal marker still owes the host.
     refusing: bool,
@@ -135,6 +131,7 @@ pub struct Relay {
     up_src: Option<OwnedFd>,
     /// A vsock stream that carries the client bytes for leg `attach`.
     attach: Option<u16>,
+    dial: Option<[u8; 16]>,
 }
 
 pub fn listen_udp() -> io::Result<OwnedFd> {
@@ -146,13 +143,13 @@ pub fn accept_udp(listener: &OwnedFd) -> Option<Relay> {
     accept(listener).map(|r| Relay { udp: true, ..r })
 }
 
-pub fn listen_framed() -> io::Result<OwnedFd> {
-    listen_vsock(FRAMED_PORT)
-}
-
-/// A forwarded TCP client whose replies go back framed.
-pub fn accept_framed(listener: &OwnedFd) -> Option<Relay> {
-    accept(listener).map(|r| Relay { framed: true, ..r })
+pub fn dial_back(token: [u8; 16], ip: [u8; 4], port: u16) -> Option<Relay> {
+    let host = super::transport::dial_nonblocking(ctrs_proto::RELAY_DIAL_PORT).ok()?;
+    let (target, refusing) = match connect(ip, port) {
+        Ok(t) => (Some(t), false),
+        Err(_) => (None, true),
+    };
+    Some(Relay { host, target, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing, leg: false, leg_id: 0, up_src: None, attach: None, dial: Some(token) })
 }
 
 pub fn accept(listener: &OwnedFd) -> Option<Relay> {
@@ -163,7 +160,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None })
 }
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
@@ -222,6 +219,10 @@ fn would_block(e: &io::Error) -> bool {
 impl Relay {
     /// (fd, events) pairs to poll for this relay.
     pub fn interest(&self, out: &mut Vec<libc::pollfd>) {
+        if self.dial.is_some() {
+            out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: libc::POLLOUT, revents: 0 });
+            return;
+        }
         let reading_up = self.up.wants_input(false);
         // A leg's host side carries only its header up; the client's bytes
         // come from `up_src`.
@@ -302,6 +303,18 @@ impl Relay {
     }
 
     fn try_step(&mut self) -> io::Result<()> {
+        if let Some(token) = self.dial {
+            if !connected(self.host.as_raw_fd())? {
+                return Ok(());
+            }
+            // SAFETY: a 16-byte write from a local buffer to a socket we own.
+            let n = unsafe { libc::write(self.host.as_raw_fd(), token.as_ptr().cast(), token.len()) };
+            if n != token.len() as isize {
+                self.dead = true;
+                return Ok(());
+            }
+            self.dial = None;
+        }
         if self.refusing {
             // A `u32::MAX` frame length is the refusal marker: it precedes
             // the stream's end so the host can stop relaying retries to a
@@ -610,7 +623,7 @@ fn listen_tcp(ip: [u8; 4], port: u16) -> io::Result<OwnedFd> {
 }
 
 /// The host side listens on this vsock port for host-bound connections
-/// whose container bytes arrive framed, as on `FRAMED_PORT`: after bulk
+/// whose container bytes arrive framed: after bulk
 /// data Virtualization.framework drops the guest's vsock half-close, and
 /// the Mac service would wait for an end that never comes.
 pub const HOST_FRAMED_VSOCK_PORT: u32 = 1032;
@@ -666,14 +679,14 @@ fn dial_nat(nat: &NatRelay, kind: u8, target: [u8; 6]) -> Option<OwnedFd> {
 /// A published-port leg: the Mac hands it the next client connection by
 /// opening a vsock stream to `PORT` with the header `0.0.0.0` and the leg's
 /// id, then sending the container's `ip[4] port[2]` on the leg. The
-/// container's bytes go back on the leg, framed as on `FRAMED_PORT`: TCP
+/// container's bytes go back on the leg, framed: TCP
 /// over the NAT network carries them several times faster than vsock does
 /// from the guest to the Mac, while vsock carries the Mac's bytes to the
 /// guest faster than the NAT network.
 pub fn dial_leg(nat: &NatRelay, id: u16) -> Option<Relay> {
     let [hi, lo] = id.to_be_bytes();
     let host = dial_nat(nat, NAT_PUBLISHED_LEG, [hi, lo, 0, 0, 0, 0])?;
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing: false, leg: true, leg_id: id, up_src: None, attach: None })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing: false, leg: true, leg_id: id, up_src: None, attach: None, dial: None })
 }
 
 pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], nat: Option<&NatRelay>) -> Option<Relay> {
@@ -697,7 +710,7 @@ pub fn accept_loopback(listener: &OwnedFd, nat: Option<&NatRelay>) -> Option<Rel
         return Some(to_mac_loopback(client, port, nat));
     }
     match connect(ip, port) {
-        Ok(target) => Some(Relay { host: client, target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None }),
+        Ok(target) => Some(Relay { host: client, target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None }),
         Err(_) => Some(Relay::dead_one(client)),
     }
 }
@@ -739,7 +752,7 @@ fn to_mac_loopback(client: OwnedFd, port: u16, nat: Option<&NatRelay>) -> Relay 
     let mut target = [127, 0, 0, 1, 0, 0];
     target[4..].copy_from_slice(&port.to_be_bytes());
     if let Some(host) = nat.and_then(|nat| dial_nat(nat, NAT_HOST_BOUND, target)) {
-        return Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None };
+        return Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None };
     }
     let Ok(host) = dial_host(HOST_FRAMED_VSOCK_PORT) else { return Relay::dead_one(client) };
     // SAFETY: a 6-byte write to a just-connected stream; the socket buffer is empty.
@@ -764,7 +777,31 @@ fn to_mac_loopback(client: OwnedFd, port: u16, nat: Option<&NatRelay>) -> Relay 
         leg_id: 0,
         up_src: None,
         attach: None,
+        dial: None,
     }
+}
+
+fn connected(fd: RawFd) -> io::Result<bool> {
+    let mut err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: SO_ERROR fills an int of the stated size.
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut err).cast(), &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match err {
+        0 => {}
+        libc::EINPROGRESS | libc::EALREADY => return Ok(false),
+        e => return Err(io::Error::from_raw_os_error(e)),
+    }
+    // SAFETY: sockaddr_storage is plain data; all-zero is valid.
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut sl = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: getpeername fills at most `sl` bytes of `sa`.
+    if unsafe { libc::getpeername(fd, (&raw mut sa).cast(), &mut sl) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ENOTCONN) { Ok(false) } else { Err(e) }
 }
 
 fn dial_host(port: u32) -> io::Result<OwnedFd> {
@@ -774,7 +811,7 @@ fn dial_host(port: u32) -> io::Result<OwnedFd> {
 impl Relay {
     /// A relay that only exists to close `fd` on the next sweep.
     fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None }
+        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None }
     }
 }
 
@@ -821,7 +858,7 @@ pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None })
 }
 
 /// The engine's own API, for containers that mount the docker socket
@@ -865,7 +902,7 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None })
 }
 
 #[cfg(test)]
@@ -968,6 +1005,65 @@ mod tests {
         let (sent, got, spliced) = relay_bytes(64 * 1024, false);
         assert!(!spliced);
         assert!(got == sent);
+    }
+
+    fn dialed_back(reply: Option<&'static [u8]>) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let (near, far) = pair();
+        let (target, refusing, server) = match reply {
+            Some(reply) => {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = std::thread::spawn(move || listener.accept().unwrap().0.write_all(reply).unwrap());
+                (Some(super::connect([127, 0, 0, 1], port).unwrap()), false, Some(server))
+            }
+            None => (None, true, None),
+        };
+        let mut relay = super::Relay { target, refusing, framed: true, dial: Some([7; 16]), ..super::Relay::dead_one(near) };
+        relay.dead = false;
+        // SAFETY: half-closing a socket we own.
+        assert_eq!(unsafe { libc::shutdown(far.as_raw_fd(), libc::SHUT_WR) }, 0);
+        // SAFETY: the reader owns this end; blocking reads are what it wants.
+        assert_eq!(unsafe { libc::fcntl(far.as_raw_fd(), libc::F_SETFL, 0) }, 0);
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            std::fs::File::from(far).read_to_end(&mut out).unwrap();
+            out
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !relay.dead {
+            assert!(std::time::Instant::now() < deadline, "the relay never finished");
+            let mut fds = Vec::new();
+            relay.interest(&mut fds);
+            // SAFETY: `fds` is a valid pollfd array of the given length.
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+            relay.step();
+        }
+        drop(relay);
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+        reader.join().unwrap()
+    }
+
+    #[test]
+    fn a_dial_back_sends_its_token_then_the_containers_bytes_framed_or_its_refusal() {
+        let got = dialed_back(Some(b"hi"));
+        assert_eq!(got[..16], [7; 16]);
+        let (mut payload, mut rest) = (Vec::new(), &got[16..]);
+        loop {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            rest = &rest[4..];
+            if len == 0 {
+                break;
+            }
+            payload.extend_from_slice(&rest[..len]);
+            rest = &rest[len..];
+        }
+        assert_eq!((payload.as_slice(), rest), (&b"hi"[..], &[][..]));
+        let refused = dialed_back(None);
+        assert_eq!(refused[..16], [7; 16]);
+        assert_eq!(refused[16..], u32::MAX.to_be_bytes());
     }
 
     #[test]

@@ -302,6 +302,10 @@ impl VmLink {
         self.send(|o| Msg::HostRelay { addr, port, token }.encode(o))
     }
 
+    pub fn relay_dial(&self, token: [u8; 16], ip: [u8; 4], port: u16) -> io::Result<()> {
+        self.send(|o| Msg::RelayDial { token, ip, port }.encode(o))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn send_fs_events(&self, events: &[ctrs_proto::FsEvent<'_>]) -> bool {
         let mut pending = events;

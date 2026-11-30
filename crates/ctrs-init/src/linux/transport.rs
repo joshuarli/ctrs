@@ -125,6 +125,34 @@ pub fn dial_within(port: u32, timeout: std::time::Duration) -> io::Result<OwnedF
     }
 }
 
+pub fn dial_nonblocking(port: u32) -> io::Result<OwnedFd> {
+    if host_dir().is_some() {
+        let sock = dial(port)?;
+        sys::set_nonblocking(sock.as_raw_fd())?;
+        return Ok(sock);
+    }
+    // SAFETY: socket(2) takes no pointers.
+    let fd = sys::check(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) } as _, "vsock socket")?;
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    let sock = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    sys::sock_buffers(sock.as_raw_fd(), 4 << 20);
+    sys::vsock_stream_buffer(sock.as_raw_fd(), 16 << 20);
+    // SAFETY: sockaddr_vm is plain data; all-zero is valid.
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_cid = VMADDR_CID_HOST;
+    addr.svm_port = port;
+    // SAFETY: `addr` is a sockaddr_vm of the stated length, alive for the call.
+    let r = unsafe { libc::connect(sock.as_raw_fd(), (&raw const addr).cast(), std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t) };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(e);
+        }
+    }
+    Ok(sock)
+}
+
 /// The host's own DNS servers, for a host process (no DHCP lease to ask).
 /// systemd-resolved's stub (127.0.0.53) is skipped for its upstreams.
 pub fn host_dns() -> Vec<[u8; 4]> {

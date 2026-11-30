@@ -1445,6 +1445,9 @@ impl Engine {
         if cfg!(target_os = "macos") {
             vm.listen(ctrs_proto::DNS_RELAY_PORT, Box::new(super::dns::serve_relay))?;
         }
+        if cfg!(target_os = "macos") {
+            vm.listen(ctrs_proto::RELAY_DIAL_PORT, Box::new(super::ports::serve_relay_dial))?;
+        }
         // Everything else on the guest's disk belongs to containers that are gone.
         let keep: Vec<String> = self.lock().containers.keys().cloned().collect();
         vm.retain(&keep)?;

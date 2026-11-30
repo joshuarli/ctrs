@@ -186,6 +186,16 @@ pub enum Msg<'a> {
     /// connections on the VM's NAT network at `addr:port`. Each connection
     /// opens with `token`, then the target's IPv4 address and big-endian port.
     HostRelay { addr: [u8; 4], port: u16, token: [u8; 16] },
+    /// Host → guest, no reply: connect to the container at `ip:port` and
+    /// dial the host's [`RELAY_DIAL_PORT`], sending `token` first. The
+    /// connection then carries a published-port client's bytes up and the
+    /// container's back in `u32 BE len | bytes` frames, ended by an empty
+    /// frame, or a `u32::MAX` length alone when the connect was refused.
+    /// Virtualization.framework stops every vsock connection of a VM while
+    /// it cannot write a host-initiated connection's guest bytes into that
+    /// connection's full host socket; for a guest-initiated one it holds
+    /// back only that connection's bytes.
+    RelayDial { token: [u8; 16], ip: [u8; 4], port: u16 },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -203,6 +213,9 @@ pub const EXEC_PORT: u32 = 1031;
 /// the VM's gateway resolver didn't answer as `u16 len | query`, as DNS over
 /// TCP frames it, and gets `u16 len | reply` back: one lookup per connection.
 pub const DNS_RELAY_PORT: u32 = 1037;
+
+/// vsock port the host listens on for the connections `Msg::RelayDial` asks for.
+pub const RELAY_DIAL_PORT: u32 = 1038;
 
 
 pub mod copy_op {
@@ -973,6 +986,7 @@ mod kind {
     pub const LAYER_FETCH: u16 = 76;
     pub const HOST_FS_EVENTS: u16 = 77;
     pub const HOST_RELAY: u16 = 78;
+    pub const RELAY_DIAL: u16 = 79;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,6 +1163,7 @@ impl Msg<'_> {
         match *self {
             Msg::HostFsEvents { events } => frame(out, kind::HOST_FS_EVENTS, |o| { put_u32(o, events.count); o.extend_from_slice(events.raw); }),
             Msg::HostRelay { addr, port, token } => frame(out, kind::HOST_RELAY, |o| { o.extend_from_slice(&addr); o.extend_from_slice(&port.to_le_bytes()); o.extend_from_slice(&token); }),
+            Msg::RelayDial { token, ip, port } => frame(out, kind::RELAY_DIAL, |o| { o.extend_from_slice(&token); o.extend_from_slice(&ip); o.extend_from_slice(&port.to_le_bytes()); }),
             Msg::Hello(h) => frame(out, kind::HELLO, |o| {
                 o.extend_from_slice(&h.protocol.to_le_bytes());
                 for v in [h.init_start_ns, h.ready_ns, h.mem_total_kib, h.mem_available_kib] {
@@ -1440,6 +1455,11 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             port: r.u16()?,
             token: r.take(16)?.try_into().map_err(|_| DecodeError::Truncated)?,
         },
+        kind::RELAY_DIAL => Msg::RelayDial {
+            token: r.take(16)?.try_into().map_err(|_| DecodeError::Truncated)?,
+            ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?,
+            port: r.u16()?,
+        },
         kind::HELLO => Msg::Hello(Hello {
             protocol: r.u16()?,
             init_start_ns: r.u64()?,
@@ -1609,6 +1629,7 @@ mod tests {
         assert_eq!(decoded.iter().collect::<Vec<_>>(), events);
         round(Msg::HostFsEvents { events: decoded });
         round(Msg::HostRelay { addr: [192, 168, 64, 1], port: 50123, token: [7; 16] });
+        round(Msg::RelayDial { token: [9; 16], ip: [172, 17, 0, 2], port: 8080 });
         let long = "x".repeat(MAX_FRAME - HEADER - 4 - 5);
         let batch = [FsEvent { kind: FsEventKind::Modified, path: &long }, FsEvent { kind: FsEventKind::Removed, path: "/b" }];
         let mut limited = Vec::new();
