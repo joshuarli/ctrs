@@ -224,10 +224,15 @@ from a second shell, through the Docker CLI against that socket:
 
 | Suite | Result |
 | --- | --- |
-| `cargo test --workspace` (musl, native) | passed |
-| `tests/e2e.sh` | 525 passed, 0 failed, 3 skipped |
-| `tests/compat-semantics.sh` | n/a |
-| `tests/linux-host.sh` | n/a |
+| `cargo test --workspace` (musl, native, as root) | 677 passed, 0 failed |
+| `tests/e2e.sh` (Docker CLI 29.9, Compose 5.5.0, buildx 0.39.0) | 529 passed, 0 failed, 31 skipped |
+| `tests/compat-semantics.sh` | 965 passed, 0 failed, 9 skipped |
+| `tests/linux-host.sh` | 28 passed, 0 failed |
+
+The skips are the macOS-only cases (the VM's host-side relays, its loopback
+netstat, the host DNS relay and `--pid host` host loopback) plus, on a Linux
+host, the kernel-feature and tool checks the host itself cannot satisfy,
+each skipped with the host fact named.
 
 What differs from macOS, and what that means:
 
@@ -246,6 +251,13 @@ What differs from macOS, and what that means:
 - `docker history`'s per-layer sizes are read from the agent's measurement
   of the layer store; a layer changed outside the change counter can make
   the first measurement stale (CTRS-213).
+- Added capabilities are effective for the container's first process only
+  when it runs as root: a non-root user with `--cap-add NET_BIND_SERVICE`
+  still cannot bind a port below 1024, as with Docker (run as root, give the
+  binary file capabilities, or lower the host's
+  `net.ipv4.ip_unprivileged_port_start`).
+- A restart of the service waits for the engine's agent to exit, which can
+  take tens of seconds on a busy disk ([openrc.md](openrc.md)).
 
 ## Uninstall
 

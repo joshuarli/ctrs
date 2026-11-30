@@ -5013,11 +5013,21 @@ mod event_order_tests {
 #[cfg(test)]
 mod cpu_default_tests {
     #[test]
-    fn default_leaves_one_mac_cpu_with_a_floor_of_two() {
-        assert_eq!(super::default_cpus(10), 9);
-        assert_eq!(super::default_cpus(16), 15);
-        assert_eq!(super::default_cpus(3), 2);
-        assert_eq!(super::default_cpus(1), 2);
+    fn default_leaves_one_mac_cpu_with_a_floor_of_two_and_a_linux_host_none() {
+        if cfg!(target_os = "macos") {
+            // The Mac keeps one for itself and the VM's own work.
+            assert_eq!(super::default_cpus(10), 9);
+            assert_eq!(super::default_cpus(16), 15);
+            assert_eq!(super::default_cpus(3), 2);
+            assert_eq!(super::default_cpus(1), 2);
+        } else {
+            // A Linux host's containers are the only users of its CPUs, and
+            // the kernel's cpuset for them is all of them.
+            assert_eq!(super::default_cpus(10), 10);
+            assert_eq!(super::default_cpus(16), 16);
+            assert_eq!(super::default_cpus(3), 3);
+            assert_eq!(super::default_cpus(1), 1);
+        }
     }
 
     #[test]

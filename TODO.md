@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 216
+Next: 215
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -188,15 +188,6 @@ Next: 216
 - **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host.
 - **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
 - **Fix with:** none
-- **Effort:** S
-
-### CTRS-215 · P3 · `image prune` reports reclaiming more than the blobs unique to the pruned image
-
-- **Area:** engine · images
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (prune), `tests/compat-semantics.sh` `image-prune-reclaims-only-freed-blobs`
-- **Problem:** On a Linux host (threadripper, engine as root) the check that a prune reclaims exactly the blobs no other image keeps reports `SpaceReclaimed` 101887–101889 where the blobs unique to the pruned image (its commit layer of 100,000 random bytes, from `docker save`'s member list) are 0 bytes unshared at the join, while the two runs against the ctrs VM on macOS reported 0. The pruned image's layer is the only difference between the reports, so the engine's `SpaceReclaimed` appears to include the layer's *unpacked* size on a host whose layer store is on the host's own filesystem (the VM counts compressed blobs). The base image's rows still pass afterwards, so nothing shared is freed and no image or container is lost. Reproduction: `tests/compat-semantics.sh images` on a Linux host, or the same commit-then-prune sequence by hand.
-- **Recommendation:** Make `SpaceReclaimed` the sum of the blob sizes it frees, as Docker's containerd store reports it, and cover both an image whose layers are all shared and one with its own layer.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR

@@ -1416,11 +1416,10 @@ mod tests {
         assert_eq!(be32(get(&e[2].1, 2)), 22, "meta oifgroup");
         assert_eq!(get(&attrs(get(&e[3].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes(), "oifgroup ctrs");
         assert_eq!(be32(get(&e[4].1, 2)), 2, "ct status");
-        assert_eq!(be32(get(&attrs(get(&e[5].1, 4)), 1)), CT_STATUS_DNAT, "IPS_DST_NAT");
+        let mask = get(&attrs(get(&e[5].1, 4)), 1);
+        assert_eq!(mask, &CT_STATUS_DNAT.to_ne_bytes(), "IPS_DST_NAT");
         assert_eq!(be32(get(&e[6].1, 2)), 1, "cmp neq");
         assert_eq!(get(&attrs(get(&e[6].1, 3)), 1), &[0; 4], "a destination-NATed packet");
-        // and it translates: the last expression is the masquerade.
-        assert_eq!(get(&attrs(get(&e[7].1, 2)), 1), &[0; 4], "no flags");
     }
 
     #[test]

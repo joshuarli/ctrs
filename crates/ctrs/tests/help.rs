@@ -73,10 +73,14 @@ fn help_after_native_options_is_offline() {
 fn status_json_keeps_its_output_and_exit_code_when_stopped() {
     let home = std::env::temp_dir().join(format!("ctrs-help-status-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
+    // A socket path that cannot exist, so "stopped" holds on a host that
+    // runs an engine of its own (a Linux host's engine is machine-wide, and
+    // the client would otherwise find it whatever HOME says).
     let result = Command::new(env!("CARGO_BIN_EXE_ctrs"))
         .args(["status", "--json"])
         .env_clear()
         .env("HOME", &home)
+        .env("CTRS_SOCKET", home.join("no-engine.sock"))
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(1));

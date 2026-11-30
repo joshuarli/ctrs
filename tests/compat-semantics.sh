@@ -72,8 +72,9 @@ have_io_weight=1
 have_nfs_client=0
 if [ "$LINUX_HOST" = 1 ]; then
   [ -f /sys/fs/cgroup/io.weight ] || have_io_weight=0
-  grep -qx nfs /proc/filesystems 2>/dev/null && have_nfs_client=1
-  [ -d /proc/fs/nfs ] && have_nfs_client=1
+  # The client may be built in, loaded, or a module the mount would load.
+  { grep -qx nfs /proc/filesystems 2>/dev/null || grep -q '^nfs ' /proc/modules 2>/dev/null ||
+    ls /lib/modules/"$(uname -r)"/kernel/fs/nfs/nfs.ko* >/dev/null 2>&1; } && have_nfs_client=1
 fi
 PASS=0
 FAIL=0
@@ -346,12 +347,12 @@ if want resources; then
   fi
   eq device-read-bps "$vda rbps=1048576 wbps=max riops=max wiops=max" $D run --rm --device-read-bps "$DISK":1mb "$I" cat /sys/fs/cgroup/io.max
   eq device-read-bps-slows-reads "slowed" $D run --rm --device "$DISK":"$DISK":r --device-read-bps "$DISK":1mb "$I" \
-    sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
+    sh -c "s=\$(date +%s); dd if=$DISK of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ \$((\$(date +%s) - s)) -ge 2 ] && echo slowed"
   eq device-write-iops "$vda rbps=max wbps=max riops=max wiops=100" $D run --rm --device-write-iops "$DISK":100 "$I" cat /sys/fs/cgroup/io.max
   eq device-write-iops-slows-writes "slowed" $D run --rm --device-write-iops "$DISK":100 "$I" \
     sh -c 's=$(date +%s); dd if=/dev/zero of=/f bs=4k count=300 oflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
   eq device-limits-unlimited "unlimited" $D run --rm --device "$DISK":"$DISK":r "$I" \
-    sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -lt 2 ] && echo unlimited'
+    sh -c "s=\$(date +%s); dd if=$DISK of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ \$((\$(date +%s) - s)) -lt 2 ] && echo unlimited"
   fails device-read-bps-missing "stat /dev/nosuch: no such file or directory" $D run --rm --device-read-bps /dev/nosuch:1mb "$I" true
   weights=
   for s in 2 10 512 1024 4096 262143; do
@@ -1004,6 +1005,10 @@ if want images; then
   # A prune reclaims the blobs it frees: a layer another image keeps stays,
   # and is not counted.
   named cs-prune-src
+  # An earlier run of this section that was interrupted leaves its image
+  # behind, and the prune below is labelled for it: remove its own leftovers
+  # first, so the bytes it reclaims are the ones it made.
+  $D rmi compat-prune:1 >/dev/null 2>&1 || :
   $D run --name cs-prune-src "$I" sh -c 'head -c 100000 /dev/urandom > /p'
   $D commit -c 'LABEL compat.prune=yes' cs-prune-src compat-prune:1 >/dev/null
   $D rm cs-prune-src >/dev/null
@@ -1014,7 +1019,9 @@ if want images; then
     printf '%s\n' "$saved_blobs_list" | LC_ALL=C sort >"$2"
   }
   saved_blobs compat-prune:1 "$TMPDIR/cs-prune-blobs" && saved_blobs "$I" "$TMPDIR/cs-base-blobs" || exit 1
-  unshared=$(LC_ALL=C join -v1 "$TMPDIR/cs-prune-blobs" "$TMPDIR/cs-base-blobs" | awk '{ s += $2 } END { print s + 0 }')
+  # The blobs only the pruned image names, by size. awk, not join: Alpine's
+  # busybox has no join, and a missing one read as "nothing is shared".
+  unshared=$(awk 'NR == FNR { base[$1] = 1; next } !($1 in base) { s += $2 } END { print s + 0 }' "$TMPDIR/cs-base-blobs" "$TMPDIR/cs-prune-blobs")
   rm -f "$TMPDIR/cs-prune-blobs" "$TMPDIR/cs-base-blobs"
   reclaimed() { api POST "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%2C%22label%22%3A%5B%22compat.prune%3Dyes%22%5D%7D" | grep -oE '"SpaceReclaimed":[0-9]+' | cut -d: -f2; }
   eq image-prune-reclaims-only-freed-blobs "$unshared" reclaimed
@@ -2113,7 +2120,7 @@ if want copy; then
   # given: "/" for the root, "." for dir/., the name for anything else.
   named cs-cp-names
   $D create --name cs-cp-names "$I" true >/dev/null
-  cp_names() { $D cp "cs-cp-names:$1" - | tar -tf - | head -3; }
+  cp_names() { $D cp "cs-cp-names:$1" - | tar -tf - 2>/dev/null | head -3; }
   eq cp-root-member-names "/|/.dockerenv|/bin/" cp_names /
   eq cp-dot-member-names "./|./alpine-release|./apk/" cp_names /etc/.
   # docker cp and export archive a hard link as a link to the name its
