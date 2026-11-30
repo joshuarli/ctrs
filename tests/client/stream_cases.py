@@ -23,6 +23,7 @@ bytes when stdout is an archive (`stdout_tar`; the bytes are the engine's,
 which differ between engines).
 """
 
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -32,6 +33,7 @@ import select
 import signal
 import struct
 import subprocess
+import sys
 import tarfile
 import termios
 import threading
@@ -334,6 +336,85 @@ def tar_listing(data: bytes, times: bool) -> str:
         return f"<not a tar archive: {type(e).__name__}> {len(data)} bytes\n"
 
 
+def usage_peak(usage: object) -> int:
+    """One `wait4` rusage's `ru_maxrss` in bytes, which charges the whole
+    tree the reaper waited for."""
+    maxrss = getattr(usage, "ru_maxrss", 0)
+    return int(maxrss) if os.uname().sysname == "Darwin" else int(maxrss) * 1024
+
+
+class PeakRSS:
+    """The peak resident memory of one process on its own.
+
+    `wait4`'s `ru_maxrss` charges a process the memory of every child it
+    reaped; an `ssh://` client's `ssh` buffers much of the stream (about
+    245 MiB on a large copy) and this client reaps it where Docker exits
+    without reaping it, so the kernel's own high-water mark for the process
+    (macOS's `ri_lifetime_max_phys_footprint`, Linux's `VmHWM`, neither of
+    which any child adds to) is read while the process runs. The mark only
+    grows, so the last reading before the process exits is its peak.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.peak = 0
+
+    def sample(self) -> None:
+        value = self._read()
+        if value is not None and value > self.peak:
+            self.peak = value
+
+    def _read(self) -> int | None:
+        if sys.platform == "darwin":
+            return _darwin_peak(self.pid)
+        if sys.platform.startswith("linux"):
+            return _linux_peak(self.pid)
+        return None
+
+
+def _linux_peak(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+class _RusageInfoV4(ctypes.Structure):
+    """`struct rusage_info_v4`, up to the field read."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        *((name, ctypes.c_uint64) for name in (
+            "ri_user_time", "ri_system_time", "ri_pkg_idle_wakeups", "ri_interrupt_wkups", "ri_pageins",
+            "ri_wired_size", "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime",
+            "ri_proc_exit_abstime", "ri_child_user_time", "ri_child_system_time",
+            "ri_child_pkg_idle_wakeups", "ri_child_interrupt_wkups", "ri_child_pageins",
+            "ri_child_elapsed_abstime", "ri_diskio_bytesread", "ri_diskio_byteswritten",
+            "ri_cpu_time_qos_default", "ri_cpu_time_qos_maintenance", "ri_cpu_time_qos_background",
+            "ri_cpu_time_qos_utility", "ri_cpu_time_qos_legacy", "ri_cpu_time_qos_user_initiated",
+            "ri_cpu_time_qos_user_interactive", "ri_billed_system_time", "ri_serviced_system_time",
+            "ri_logical_writes", "ri_lifetime_max_phys_footprint")),
+    ]
+
+
+_libproc: ctypes.CDLL | None = None
+
+
+def _darwin_peak(pid: int) -> int | None:
+    global _libproc
+    if _libproc is None:
+        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        _libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    info = _RusageInfoV4()
+    if _libproc.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+        return None
+    return int(info.ri_lifetime_max_phys_footprint)
+
+
 def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: float, signals: list[tuple[float, str]]) -> tuple[int, bytes, bytes, int]:
     outs: dict[str, bytes] = {}
 
@@ -359,8 +440,10 @@ def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: f
         time.sleep(max(0.0, at - (time.monotonic() - start)))
         if p.poll() is None:
             p.send_signal(getattr(signal, name))
+    rss = PeakRSS(p.pid)
     deadline = start + timeout
     while True:
+        rss.sample()
         pid, status, usage = os.wait4(p.pid, os.WNOHANG)
         if pid:
             break
@@ -373,8 +456,7 @@ def wait_with_rusage(p: subprocess.Popen[bytes], stdin: bytes | None, timeout: f
     writer.join()
     for r in readers:
         r.join()
-    rss = usage.ru_maxrss if os.uname().sysname == "Darwin" else usage.ru_maxrss * 1024
-    return p.returncode, outs.get("out", b""), outs.get("err", b""), rss
+    return p.returncode, outs.get("out", b""), outs.get("err", b""), rss.peak or usage_peak(usage)
 
 
 def run_signalled(argv: list[str], env: dict[str, str], timeout: float, stdin: bytes | None, cwd: str | None, signals: list[tuple[float, str]], Run: "type[Run]") -> "Run":

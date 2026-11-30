@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -64,6 +65,53 @@ class PluginEntrypoint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PeakRss(unittest.TestCase):
+    """The RSS a cell is limited by is the client's own, not a helper's.
+
+    `wait4` charges a process the memory of every child it reaped: the
+    `ssh://` client reaps an OpenSSH that buffers much of the stream (~245
+    MiB on a large copy), which -H ssh cells of run.py measure. The peak
+    read while the client runs covers no child, so a 200 MiB grandchild the
+    client waited for is not charged to it.
+    """
+
+    GRANDCHILD = """
+import os, time
+hog = os.fork()
+if hog == 0:
+    data = bytearray(200 * 1024 * 1024)
+    for at in range(0, len(data), 4096):
+        data[at] = 1
+    os._exit(0)
+os.waitpid(hog, 0)
+time.sleep(1.0)
+"""
+
+    def test_a_reaped_helper_is_not_the_clients_memory(self) -> None:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - the child execs or dies
+            try:
+                os.execv(sys.executable, [sys.executable, "-c", self.GRANDCHILD])
+            finally:
+                os._exit(127)
+        peak = stream_cases.PeakRSS(pid)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            peak.sample()
+            reaped, status, usage = os.wait4(pid, os.WNOHANG)
+            if reaped:
+                break
+            time.sleep(0.02)
+        else:  # pragma: no cover - a run that hangs is a broken environment
+            os.kill(pid, 9)
+            self.fail("the child never exited")
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        charged = stream_cases.usage_peak(usage)
+        self.assertGreaterEqual(charged, 190 << 20, f"wait4 charges the reaped helper to the client: {charged >> 20} MiB")
+        self.assertGreater(peak.peak, 0, "the client's own peak was read")
+        self.assertLess(peak.peak, 100 << 20, f"the client's own peak stays its own: {peak.peak >> 20} MiB")
 
 
 class KeptRows(unittest.TestCase):

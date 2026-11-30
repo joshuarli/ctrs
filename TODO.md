@@ -199,15 +199,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-188 · P4 · Client RSS limit counts the ssh helper the client reaps
-
-- **Area:** tests · client
-- **Where:** tests/client/run.py RSS measurement
-- **Problem:** OpenSSH buffers about the whole stream (~245 MiB) and wait4 charges it to ctrs because ctrs reaps ssh, while Docker exits without reaping it (C13).
-- **Recommendation:** Measure the client process alone, or reap the helper as Docker does.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-192 · P4 · docker-driver builds with --output type=docker|oci|tar|local keep BuildKit 0.31 defaults
 
 - **Area:** engine · builder
