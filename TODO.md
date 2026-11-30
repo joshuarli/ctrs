@@ -91,15 +91,6 @@ Next: 216
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-196 · P3 · Image mounts (--mount type=image) are refused
-
-- **Area:** engine · mounts
-- **Where:** create mounts, guest mount kinds
-- **Problem:** API 1.48 image mounts are refused; they need a new guest mount kind (D23).
-- **Recommendation:** Add an image mount kind backed by the unpacked layers, read-only, as Docker does.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
 
 - **Area:** tests · Linux host kernel

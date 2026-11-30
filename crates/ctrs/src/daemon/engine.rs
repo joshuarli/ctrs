@@ -2934,7 +2934,10 @@ impl Engine {
                 return Err(e);
             }
         };
-        if let Err(e) = self.restore_layers(&layers) {
+        // An image mount's layers are the container's to keep too: the
+        // guest stacks them into the mount's overlay before the program runs.
+        let needed: Vec<String> = layers.iter().cloned().chain(spec.mounts.iter().filter_map(|m| super::api::image_mount_layers(m)).flatten().map(str::to_owned)).collect();
+        if let Err(e) = self.restore_layers(&needed) {
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }

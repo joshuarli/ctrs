@@ -442,7 +442,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
         }
     }
-    prepared.mounts = parse_mounts(spec.mounts).map_err(cleanup)?;
+    prepared.mounts = parse_mounts(&paths.layers, spec.mounts).map_err(cleanup)?;
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
     // (that container already has them), keep what they have.
@@ -1259,36 +1259,84 @@ impl Propagation {
     }
 }
 
-/// `source\ttarget\tflags` entries. Flags: `ro` (with `ro-nonrec` or
-/// `ro-rec`), `create` (make the source directory), `copyup`, `nonrec`, a
-/// propagation (`rprivate`, `rshared`, `rslave` and their non-recursive
-/// forms), `tmpfs` (source ignored) and tmpfs options and flags (`noexec`,
-/// `exec`, `nosuid`, …; later ones win). A volume with driver options adds
-/// `\ttype\tdevice\tflags(hex)\tdata`, and is mounted at its source
-/// first; after those (empty without a driver) may come a subpath of the
-/// volume to mount instead of all of it.
-fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
-    let mut out = Vec::with_capacity(list.len());
-    for m in list.iter() {
+/// One `mounts` entry, as the daemon wrote it.
+struct Entry<'a> {
+    source: &'a str,
+    /// Relative to the container root.
+    target: CString,
+    flags: Vec<&'a str>,
+    /// The fields after the flags: the kind's own.
+    tail: Vec<&'a str>,
+}
+
+impl<'a> Entry<'a> {
+    fn parse(m: &'a str) -> io::Result<Self> {
         let mut parts = m.split('\t');
-        let (Some(src), Some(target)) = (parts.next(), parts.next()) else {
+        let (Some(source), Some(target)) = (parts.next(), parts.next()) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount {m}")));
         };
-        let flags: Vec<&str> = parts.next().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
         if !target.starts_with('/') || target.split('/').any(|c| c == "..") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {target}")));
         }
         let rel = target.trim_start_matches('/');
-        let target = CString::new(if rel.is_empty() { "." } else { rel })?;
-        let ro = flags.contains(&"ro");
-        if flags.contains(&"tmpfs") {
+        Ok(Entry {
+            source,
+            target: CString::new(if rel.is_empty() { "." } else { rel })?,
+            flags: parts.next().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect(),
+            tail: parts.collect(),
+        })
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.flags.contains(&flag)
+    }
+
+    /// The image's layer digests, top first, and the subpath of it to mount
+    /// instead of all of it: an image mount (`--mount type=image`).
+    fn image(&self) -> Option<(&'a str, Option<&'a str>)> {
+        self.has("image").then(|| (self.tail.first().copied().unwrap_or_default(), self.tail.get(1).copied().filter(|s| !s.is_empty())))
+    }
+
+    /// A volume with driver options: the filesystem, the device, mount(2)'s
+    /// flags in hex and its data, all to mount at the source first.
+    fn driver(&self) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
+        let kind = self.tail.first().copied().filter(|k| !k.is_empty())?;
+        Some((kind, self.tail.get(1).copied()?, self.tail.get(2).copied()?, self.tail.get(3).copied().unwrap_or("")))
+    }
+
+    /// A subpath of the source to mount instead of all of it: after a
+    /// driver's fields, or an image's layers.
+    fn subpath(&self) -> Option<&'a str> {
+        let at = if self.has("image") { 1 } else { 4 };
+        self.tail.get(at).copied().filter(|s| !s.is_empty())
+    }
+}
+
+/// `source\ttarget\tflags` entries. Flags: `ro` (with `ro-nonrec` or
+/// `ro-rec`), `create` (make the source directory), `copyup`, `nonrec`, a
+/// propagation (`rprivate`, `rshared`, `rslave` and their non-recursive
+/// forms), `tmpfs` (source ignored) and tmpfs options and flags (`noexec`,
+/// `exec`, `nosuid`, …; later ones win), and `image` (the source is where
+/// the image's layers are stacked read-only, the field after the flags
+/// being their digests). A volume with driver options adds
+/// `\ttype\tdevice\tflags(hex)\tdata`, and is mounted at its source
+/// first; after those (empty without a driver) may come a subpath of the
+/// volume to mount instead of all of it, as an image may have after its
+/// layers.
+fn parse_mounts(layer_store: &Path, list: StrList<'_>) -> io::Result<Vec<Mount>> {
+    let mut out = Vec::with_capacity(list.len());
+    for m in list.iter() {
+        let e = Entry::parse(m)?;
+        let (src, flags) = (e.source, &e.flags);
+        let ro = e.has("ro");
+        if e.has("tmpfs") {
             let opts: Vec<&str> = flags.iter().copied().filter(|f| f.contains('=')).collect();
             let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
-            let tmpfs_flags = tmpfs_flags(&flags);
+            let tmpfs_flags = tmpfs_flags(flags);
             let ro = tmpfs_flags & libc::MS_RDONLY != 0;
             out.push(Mount {
                 source: None,
-                target,
+                target: e.target,
                 ro,
                 ro_kind: ReadOnly::Recursive,
                 dir: true,
@@ -1303,13 +1351,15 @@ fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
         }
         // A missing source becomes a directory, as Docker does; one that is
         // there already (a file such as /etc/hostname, too) is used as it is.
-        if flags.contains(&"create") && fs::symlink_metadata(src).is_err() {
+        if e.has("create") && fs::symlink_metadata(src).is_err() {
             fs::create_dir_all(src)?;
         }
-        let (kind, device, mflags, data, subpath) = (parts.next().filter(|k| !k.is_empty()), parts.next(), parts.next(), parts.next(), parts.next());
-        if let (Some(kind), Some(device), Some(mflags)) = (kind, device, mflags) {
-            super::volmount::ensure(src, kind, device, mflags, data.unwrap_or(""))?;
+        if let Some((digests, _)) = e.image() {
+            super::volmount::ensure_image(layer_store, src, digests)?;
+        } else if let Some((kind, device, mflags, data)) = e.driver() {
+            super::volmount::ensure(src, kind, device, mflags, data)?;
         }
+        let subpath = e.subpath();
         let meta = fs::metadata(src).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => io::Error::new(e.kind(), format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")),
             _ => io::Error::new(e.kind(), format!("mount source {src}: {e}")),
@@ -1324,9 +1374,9 @@ fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
         if propagation != Propagation::Private {
             check_shared(&source, propagation)?;
         }
-        let (dir, tree) = match subpath.filter(|s| !s.is_empty()) {
+        let (dir, tree) = match subpath {
             Some(sub) => {
-                // Looked up inside the volume, so its links cannot lead out.
+                // Looked up inside the volume or image, so its links cannot lead out.
                 let root = inroot::open_root(Path::new(src))?;
                 let found = inroot::open(root.as_fd(), Path::new(sub), Last::Exists)
                     .map_err(|e| io::Error::new(e.kind(), format!("cannot access path {src}/{sub}: lstat {src}/{sub}: {}", super::hostopts::errno_text(&e))))?;
@@ -1336,14 +1386,15 @@ fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
             None if propagation != Propagation::Private => (meta.is_dir(), Some(clone_tree(None, &source, recursive)?)),
             None => (meta.is_dir(), None),
         };
-        let ro_kind = if flags.contains(&"ro-nonrec") {
+        let ro_kind = if e.has("ro-nonrec") {
             ReadOnly::TopOnly
-        } else if flags.contains(&"ro-rec") {
+        } else if e.has("ro-rec") {
             ReadOnly::ForceRecursive
         } else {
             ReadOnly::Recursive
         };
-        out.push(Mount { source: Some(source), target, ro, ro_kind, dir, copy_up: flags.contains(&"copyup"), tmpfs_opts: None, tmpfs_flags: 0, recursive, propagation, tree });
+        let copy_up = e.has("copyup");
+        out.push(Mount { source: Some(source), target: e.target, ro, ro_kind, dir, copy_up, tmpfs_opts: None, tmpfs_flags: 0, recursive, propagation, tree });
     }
     // Parents before what's under them, as Docker sorts mounts: the CLI sends
     // `-v` in no set order, and `/app/node_modules` mounted before `/app`
@@ -2474,6 +2525,32 @@ mod tests {
         assert_eq!(super::start_failure("hello from the program\n"), None);
         assert_eq!(super::start_failure("ctrs: cannot start container: \n"), None);
         assert_eq!(super::start_failure(""), None);
+    }
+
+    /// An image mount is the agent's to stack: read-only, from the image's
+    /// layers top first, with an optional directory or file of it alone.
+    #[test]
+    fn an_image_mount_keeps_its_layers_and_subpath_apart_from_a_drivers() {
+        let image = super::Entry::parse("/run/ctrs/image-mounts/ab\t/img\tro,image\tsha256:11,sha256:22\tetc").unwrap();
+        assert_eq!(image.image(), Some(("sha256:11,sha256:22", Some("etc"))));
+        assert_eq!(image.subpath(), Some("etc"));
+        assert!(image.has("ro") && !image.has("create"));
+        assert_eq!(image.target.to_str().unwrap(), "img", "mounted under the container root");
+        assert_eq!(image.driver(), None, "no driver mount of its own");
+        let whole = super::Entry::parse("/run/ctrs/image-mounts/ab\t/img\tro,image\tsha256:11").unwrap();
+        assert_eq!(whole.image(), Some(("sha256:11", None)));
+        assert_eq!(whole.subpath(), None);
+        // A volume is not an image mount, and its driver fields are not layers.
+        let volume = super::Entry::parse("/var/lib/ctrs/volumes/v/_data\t/v\tcreate,copyup\tnfs4\tserver:/x\t1\taddr=10.0.0.1\tbox").unwrap();
+        assert_eq!(volume.image(), None);
+        assert_eq!(volume.driver(), Some(("nfs4", "server:/x", "1", "addr=10.0.0.1")));
+        assert_eq!(volume.subpath(), Some("box"), "after the driver's fields");
+        let bind = super::Entry::parse("/mnt/mac/x\t/etc\tcreate,ro").unwrap();
+        assert_eq!((bind.image(), bind.driver(), bind.subpath()), (None, None, None));
+        // Bad entries are refused before anything is mounted.
+        assert!(super::Entry::parse("only-a-source").is_err());
+        assert!(super::Entry::parse("p\timg\tro,image\tsha256:11").is_err());
+        assert!(super::Entry::parse("p\t/a/../b\tro,image\tsha256:11").is_err());
     }
 
     #[test]

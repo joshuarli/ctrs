@@ -1142,7 +1142,10 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
     let other_names = names.iter().any(|o| o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| held.contains(&c.spec.image_id).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
+    // A container holds an image it runs, and one it mounts (`--mount
+    // type=image`): Docker refuses to remove either.
+    let mounts_it = |c: &super::engine::Container| c.spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten().any(|d| held.contains(d));
+    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| (held.contains(&c.spec.image_id) || mounts_it(c)).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
     let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {
         return match (by_name, *running, force) {
@@ -2085,7 +2088,8 @@ const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 /// A container's mounts, worked out at create time.
 struct Mounts {
-    /// For the guest: `source\ttarget\tflags`.
+    /// For the guest: `source\ttarget\tflags`, and the kind's own fields
+    /// after those (see `image_mount_line` and `volumes::guest_mount_fields`).
     guest: Vec<String>,
     /// Docker's `Mounts` for inspect.
     info: Vec<Value>,
@@ -2316,10 +2320,16 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         let src = src.as_str();
         let dst = m["Target"].as_str().unwrap_or("");
         let ro = m["ReadOnly"].as_bool().unwrap_or(false);
-        for (options, owner) in [("BindOptions", "bind"), ("VolumeOptions", "volume"), ("TmpfsOptions", "tmpfs")] {
-            if !m[options].is_null() && kind != owner && matches!(kind, "bind" | "volume" | "tmpfs") {
+        for (options, owner) in [("BindOptions", "bind"), ("VolumeOptions", "volume"), ("ImageOptions", "image"), ("TmpfsOptions", "tmpfs")] {
+            if !m[options].is_null() && kind != owner && matches!(kind, "bind" | "volume" | "image" | "tmpfs") {
                 return Err(Error::BadRequest(format!("{options} must not be specified on mount type {kind:?}")));
             }
+        }
+        // Another image's filesystem, read-only; it has no driver mount of
+        // its own to make at the source, and no volume to create.
+        if kind == "image" {
+            image_mount(engine, m, &mut out)?;
+            continue;
         }
         let invalid = |why: String| Error::BadRequest(format!("invalid mount config for type {kind:?}: {why}"));
         let extra = match kind {
@@ -2446,6 +2456,71 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         }
     }
     Ok(out)
+}
+
+/// Where the guest stacks a read-only overlay of an image's unpacked
+/// layers for `--mount type=image`: one per image, shared by every
+/// container that mounts it, in the agent's tmpfs.
+fn image_mount_path(config_digest: &str) -> String {
+    let hex: String = config_digest.rsplit(':').next().unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("/run/ctrs/image-mounts/{hex}")
+}
+
+/// The guest's line for an image mount: where the agent stacks the image's
+/// layers read-only, the target, the `image` flag with `ro`, the image's
+/// layer digests top first (`,` between) and, in the field after, the
+/// subpath of the image to mount instead of all of it.
+fn image_mount_line(path: &str, target: &str, layers: &[ctrs_image::Layer], subpath: Option<&str>) -> String {
+    let digests: Vec<&str> = layers.iter().map(|l| l.digest.as_str()).collect();
+    let mut line = format!("{path}\t{target}\tro,image\t{}", digests.join(","));
+    if let Some(sub) = subpath {
+        line.push('\t');
+        line.push_str(sub);
+    }
+    line
+}
+
+/// The layer digests of one of the guest's image mount lines, top first;
+/// None for any other mount.
+pub(super) fn image_mount_layers(line: &str) -> Option<impl Iterator<Item = &str>> {
+    let mut fields = line.split('\t');
+    let image = fields.nth(2).is_some_and(|flags| flags.split(',').any(|f| f == "image"));
+    image.then(|| fields.next().unwrap_or_default().split(',').filter(|d| !d.is_empty()))
+}
+
+/// `--mount type=image` (API 1.48): another image's filesystem at the
+/// target, read-only (moby `daemon/volumes.go`, `api/types/mount`). Docker
+/// gets the image from its store alone (no pull) and makes a read-only
+/// layer from it at create, so the guest has its layers before the start.
+fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts) -> Result<(), Error> {
+    let invalid = |why: &str| Error::BadRequest(format!("invalid mount config for type \"image\": {why}"));
+    let (source, target) = (m["Source"].as_str().unwrap_or(""), m["Target"].as_str().unwrap_or(""));
+    if target.is_empty() {
+        return Err(invalid("field Target must not be empty"));
+    }
+    if target == "/" {
+        return Err(invalid("invalid specification: destination can't be '/'"));
+    }
+    if !target.starts_with('/') {
+        return Err(invalid(&format!("invalid mount path: '{target}' mount path must be absolute")));
+    }
+    if source.is_empty() {
+        return Err(invalid("field Source must not be empty"));
+    }
+    // Docker's check is filepath.IsLocal: no absolute path, no `..`.
+    let subpath = m["ImageOptions"]["Subpath"].as_str().filter(|s| !s.is_empty());
+    if let Some(sub) = subpath && (sub.starts_with('/') || sub.split('/').any(|c| c == "..") || sub.contains(['\t', '\n'])) {
+        return Err(invalid("subpath must be a relative path within the volume"));
+    }
+    let image = find_image(engine, source)?;
+    engine.unpack(&image).map_err(Error::Io)?;
+    let path = image_mount_path(&image.config_digest);
+    out.guest.push(image_mount_line(&path, target, &image.layers, subpath));
+    out.info.push(json!({
+        "Type": "image", "Name": source, "Source": path, "Destination": target,
+        "Driver": "", "Mode": "", "RW": false, "Propagation": "rprivate",
+    }));
+    Ok(())
 }
 
 fn volume_json(v: &super::volumes::Volume) -> Value {
@@ -4860,6 +4935,76 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn an_image_mount_is_a_read_only_overlay_of_the_images_layers() {
+        let layer = |digest: &str| ctrs_image::store::Layer { digest: digest.into(), size: 0, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() };
+        let layers = [layer("sha256:11"), layer("sha256:22")];
+        // Top first, as the guest stacks them, and read-only however it was asked for.
+        assert_eq!(image_mount_line("/run/ctrs/image-mounts/abc", "/img", &layers, None), "/run/ctrs/image-mounts/abc\t/img\tro,image\tsha256:11,sha256:22");
+        assert_eq!(
+            image_mount_line("/run/ctrs/image-mounts/abc", "/img", &layers, Some("etc")),
+            "/run/ctrs/image-mounts/abc\t/img\tro,image\tsha256:11,sha256:22\tetc"
+        );
+        // One mount per image, in the agent's tmpfs, named by the image's config.
+        assert_eq!(image_mount_path("sha256:abc123"), "/run/ctrs/image-mounts/abc123");
+        // A start reads them back out to make sure the guest still has them.
+        let line = image_mount_line("/run/ctrs/image-mounts/abc", "/img", &layers, Some("etc"));
+        assert_eq!(image_mount_layers(&line).unwrap().collect::<Vec<_>>(), ["sha256:11", "sha256:22"]);
+        assert!(image_mount_layers("/mnt/mac/x\t/etc\tcreate").is_none());
+        assert!(image_mount_layers("tmpfs\t/t\ttmpfs,noexec").is_none());
+    }
+
+    #[test]
+    fn image_mounts_are_validated_as_docker_does() {
+        let root = std::env::temp_dir().join(format!("ctrs-image-mount-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let reject = |m: Value, why: &str| -> String {
+            let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
+            let e = image_mount(&engine, &m, &mut out).err().unwrap_or_else(|| panic!("{why} was accepted"));
+            assert!(out.guest.is_empty() && out.info.is_empty(), "{why} mounts nothing");
+            match e {
+                Error::BadRequest(m) | Error::NotFound(m) => m,
+                other => panic!("{why}: {other:?}"),
+            }
+        };
+        assert_eq!(reject(json!({}), "no target"), "invalid mount config for type \"image\": field Target must not be empty");
+        assert_eq!(reject(json!({"Target": "/"}), "the root"), "invalid mount config for type \"image\": invalid specification: destination can't be '/'");
+        assert_eq!(reject(json!({"Target": "img"}), "a relative target"), "invalid mount config for type \"image\": invalid mount path: 'img' mount path must be absolute");
+        assert_eq!(reject(json!({"Target": "/img"}), "no source"), "invalid mount config for type \"image\": field Source must not be empty");
+        for sub in ["/etc", "../etc", "a/../../etc"] {
+            let m = json!({"Target": "/img", "Source": "alpine", "ImageOptions": {"Subpath": sub}});
+            assert_eq!(reject(m, sub), "invalid mount config for type \"image\": subpath must be a relative path within the volume");
+        }
+        // Docker looks the image up in its store alone: no pull, and the CLI's
+        // cue to pull is the create's 404.
+        let missing = json!({"Type": "image", "Source": "ctrs-none", "Target": "/img"});
+        let e = image_mount(&engine, &missing, &mut Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() }).err().unwrap();
+        assert!(matches!(e, Error::NotFound(ref m) if m == "No such image: ctrs-none:latest"), "{e:?}");
+        let image = ctrs_image::Image {
+            name: "busybox:latest".into(),
+            digest: String::new(),
+            index_digest: None,
+            config_digest: format!("sha256:{}", "c".repeat(64)),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: None,
+        };
+        // Another kind's options on an image mount, and image options on another kind.
+        let extra = |kind: &str, options: &str| {
+            let mut m = json!({"Type": kind, "Source": "/x", "Target": "/y"});
+            m[options] = json!({});
+            mounts(&json!({"HostConfig": {"Mounts": [m]}}), &engine, &image).err()
+        };
+        assert!(matches!(extra("image", "BindOptions"), Some(Error::BadRequest(ref m)) if m == "BindOptions must not be specified on mount type \"image\""));
+        assert!(matches!(extra("bind", "ImageOptions"), Some(Error::BadRequest(ref m)) if m == "ImageOptions must not be specified on mount type \"bind\""));
+        assert!(matches!(extra("volume", "ImageOptions"), Some(Error::BadRequest(ref m)) if m == "ImageOptions must not be specified on mount type \"volume\""));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn env_is_the_containers_own_then_the_images_it_does_not_set() {

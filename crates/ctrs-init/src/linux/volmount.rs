@@ -7,9 +7,14 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::path::Path;
 
 /// Where volumes live; nothing outside it is ever mounted over.
 const ROOT: &str = "/var/lib/ctrs/volumes/";
+
+/// Where containers' image mounts are stacked; nothing outside it is ever
+/// mounted over either.
+const IMAGES: &str = "/run/ctrs/image-mounts/";
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
@@ -78,6 +83,53 @@ fn hide_password(data: &str) -> String {
     data.split(',').map(|w| if w.starts_with("password=") { "password=********" } else { w }).collect::<Vec<_>>().join(",")
 }
 
+/// Stacks an image's unpacked layers, read-only, at `path`: what a
+/// container binds in for `--mount type=image`, as Docker's read-only layer
+/// made from an image is. `digests` are the image's layer digests, top
+/// first, `,` between. Mounted once per image and kept while the agent
+/// runs, as a volume's driver mount is.
+pub fn ensure_image(layer_store: &Path, path: &str, digests: &str) -> io::Result<()> {
+    if !path.starts_with(IMAGES) || path.split('/').any(|c| c == "..") {
+        return Err(invalid("image mount outside the image mount store"));
+    }
+    if mounted(path) {
+        return Ok(());
+    }
+    // An image can hold the same layer twice, and the store keeps it once:
+    // overlayfs refuses a directory listed twice, with ELOOP.
+    let mut lower: Vec<String> = Vec::new();
+    for digest in digests.split(',').filter(|d| !d.is_empty()) {
+        if !super::layers::present(layer_store, digest) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer {digest} is not unpacked")));
+        }
+        let dir = super::layers::dir(layer_store, digest)?.display().to_string();
+        if !lower.contains(&dir) {
+            lower.push(dir);
+        }
+    }
+    fs::create_dir_all(path)?;
+    // An image without layers mounts as the empty directory it is.
+    if lower.is_empty() {
+        return Ok(());
+    }
+    // overlayfs wants an upper directory or two lower ones, and an empty
+    // directory below a single layer hides nothing.
+    if lower.len() == 1 {
+        let empty = format!("{IMAGES}empty");
+        fs::create_dir_all(&empty)?;
+        lower.push(empty);
+    }
+    let data = CString::new(format!("lowerdir={}", lower.join(":"))).map_err(|_| invalid("image mount path contains NUL"))?;
+    let target = CString::new(path).map_err(|_| invalid("image mount path contains NUL"))?;
+    // SAFETY: valid NUL-terminated strings; overlay takes its options as data.
+    let r = unsafe { libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), libc::MS_RDONLY, data.as_ptr().cast()) };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("error while mounting image at '{path}': mount overlay:{path}: {}", super::hostopts::errno_text(&e))));
+    }
+    Ok(())
+}
+
 /// Unmounts whatever is mounted at a volume's path before its data is
 /// deleted, so removing a volume never deletes the NFS export or the host
 /// folder behind it. False if something is still mounted there.
@@ -106,5 +158,16 @@ mod tests {
     fn only_inside_the_volume_store() {
         assert!(ensure("/etc", "tmpfs", "tmpfs", "0", "").is_err());
         assert!(ensure("/var/lib/ctrs/volumes/../../etc/_data", "tmpfs", "tmpfs", "0", "").is_err());
+    }
+
+    #[test]
+    fn image_mounts_only_under_the_image_mount_store() {
+        let layers = std::path::Path::new("/var/lib/ctrs/layers");
+        assert!(ensure_image(layers, "/etc", "sha256:11").is_err());
+        assert!(ensure_image(layers, "/run/ctrs/image-mounts/../../etc", "sha256:11").is_err());
+        // The layer store is looked at before anything is mounted.
+        let err = ensure_image(layers, "/run/ctrs/image-mounts/ab", "sha256:11").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), "layer sha256:11 is not unpacked");
     }
 }

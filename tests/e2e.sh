@@ -770,6 +770,27 @@ t vol-rm "tvol" $D volume rm tvol thtml tempty
 t vol-create "made-vol" $D volume create made-vol
 t tmpfs "size=10240k" $D run --rm --tmpfs /scratch:size=10m alpine sh -c 'mount | grep scratch'
 t tmpfs-mount "tmpfs on /t" $D run --rm --mount type=tmpfs,target=/t alpine sh -c 'mount | grep " /t "'
+# Another image's filesystem, read-only, at a target (API 1.48): the guest
+# stacks the mounted image's unpacked layers, not the container image's.
+t image-mount "alpine" $D run --rm --mount type=image,source=alpine:latest,target=/img busybox sh -c 'grep -q "^NAME=\"Alpine Linux\"" /img/etc/os-release && echo alpine'
+t image-mount-ro "Read-only file system" $D run --rm --mount type=image,source=alpine:latest,target=/img busybox sh -c 'echo x > /img/nope'
+t image-mount-list "alpine-release" $D run --rm --mount type=image,source=alpine:latest,target=/img busybox ls /img/etc
+t image-mount-subpath "alpine-release" $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=etc busybox ls /img
+t image-mount-subpath-file "file" $D run --rm --mount type=image,source=alpine:latest,target=/release,image-subpath=etc/alpine-release busybox sh -c 'test -s /release && echo file'
+t image-mount-twice "same" $D run --rm --mount type=image,source=alpine:latest,target=/a --mount type=image,source=alpine:latest,target=/b busybox sh -c '[ "$(cat /a/etc/alpine-release)" = "$(cat /b/etc/alpine-release)" ] && echo same'
+$D run -d --name e2e-imgmount --mount type=image,source=alpine:latest,target=/img busybox sleep 30 >/dev/null
+t image-mount-inspect "image:alpine:latest:/img:false" $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}:{{.RW}}{{end}}' e2e-imgmount
+$D rm -f e2e-imgmount >/dev/null
+t image-mount-subpath-missing "cannot access path" $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=nope busybox true
+code image-mount-relative-subpath 125 $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=../etc busybox true
+t image-mount-relative-subpath-why "subpath must be a relative path within the volume" $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=../etc busybox true
+# An image that is not here is the create's error, as Docker's: the CLI does
+# not pull a mounted image.
+t image-mount-missing "No such image: ctrs-e2e-none:latest" $D run --rm --mount type=image,source=ctrs-e2e-none,target=/img busybox true
+# Docker keeps an image a container mounts: it cannot be removed under it.
+$D run -d --name e2e-imgkeep --mount type=image,source=busybox,target=/b alpine sleep 30 >/dev/null
+t image-mount-image-in-use "is using its referenced image" $D rmi busybox
+$D rm -f e2e-imgkeep >/dev/null
 t anon-from-image "volume:/var/lib/postgresql/data" "$BASH" -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to
