@@ -184,7 +184,88 @@ Ruled out:
 
 The defect is in the guest kernel's scheduler (Linux 6.18.58): after a
 running thread switches itself into SCHED_FIFO, its CPU stops preempting it
-until it blocks. No ctrs setting or option causes this. A fix needs the
-upstream scheduler change identified, then a patch or kernel update. Until
-then a program avoids the stall by blocking once after it changes its own
-policy. Both tested orderings did that.
+until it blocks. No ctrs setting or option causes this. Until the fix below,
+a program avoids the stall by blocking once after it changes its own policy.
+Both tested orderings did that.
+
+### CTRS-20 follow-up (2026-11-30): which kernel, and the fix
+
+Host: the same 18-core Apple silicon Mac, busy (load 8 to 20). Engines: one
+private daemon at a time, each with its own `CTRS_DATA_DIR`, `CTRS_STATE_DIR`,
+`CTRS_SOCKET` and `CTRS_GUEST_DIR` under `.work/`, 17 vCPUs. Each kernel was
+built with `guest/kernel/build.sh` through `cargo xtask kernel`'s Docker
+arguments in a per-version `ctrs-kbuild-<version>` volume, so no build touched
+another version's tree or `/Users/josh/repos/ctrs/guest/out`. The guest printed
+its own `uname -r` (`docker info --format '{{.KernelVersion}}'` reports ctrs's
+`6.18-ctrs`, not the guest's). All runs are
+`docker run --rm --cap-add SYS_NICE -v "$PWD/tests:/t:ro" alpine:3.22 sh
+/t/sched-fifo-progress.sh 12`.
+
+| kernel | config | pair | pair-sleep | saturate |
+| --- | --- | --- | --- | --- |
+| 6.18.58, the shipped KVER: the `Image` in the main checkout's `guest/out` (sha256 `97fbf7c…`, built 2026-11-28) | ctrs.config | 8 of 12 stalled (4 ok) | 12 ok | 12 ok (one 12-trial run also missed one at 3000 ms, host load) |
+| 6.18.58 + patch 0019 | ctrs.config | 0 of 12 | 12 ok | 12 ok |
+| 6.18.58 + patch 0019, second run | ctrs.config | 0 of 12 | 12 ok | 12 ok |
+| 6.18.66, latest 6.18.y, patches 0001–0018 (0004 dropped, 0017 one hunk rebased: it is in 6.18.66) | ctrs.config | 8 of 12 stalled | 12 ok | 12 ok |
+| 6.18.66, `CONFIG_PREEMPT_LAZY=y` instead of `CONFIG_PREEMPT_VOLUNTARY=y` | test-only config | 8 of 12 stalled | 12 ok | 12 ok |
+| 7.2.15, the ctrs patches that still apply to it (0001, 0003–0009, 0011) | `CONFIG_PREEMPT_LAZY=y`, forced by 7.x's Kconfig (see below) | 0 of 12 | 12 ok | 12 ok |
+| 7.3.7, patches 0001, 0003, 0005–0009 | `CONFIG_PREEMPT_LAZY=y` | 0 of 12 | 12 ok | 12 ok |
+
+The fix build differs from that `Image` by this tree's patches, of which only
+0019 touches `kernel/sched/`; the others are `virtio`, `vsock`, `net` and
+`fs/fuse`, and 0018 (`fs/fuse/inode.c`, file ownership) postdates the
+released binary.
+
+The latest 6.18.y does not carry the fix, so a KVER bump does not fix this. A
+7.x bump is out of scope for the ticket: since v7.0, `CONFIG_PREEMPT_VOLUNTARY`
+depends on `!ARCH_HAS_PREEMPT_LAZY` and arm64 has `ARCH_HAS_PREEMPT_LAZY`, so
+`ctrs.config` cannot build there unchanged (`CONFIG_MEMORY_BALLOON`,
+`CONFIG_BALLOON_COMPACTION` and `CONFIG_NF_CT_PROTO_UDPLITE` are gone too), and
+10 of the 18 patches do not apply to 7.3.7 (`0002`, `0004` (already
+upstream), `0010`, and `0012`–`0018`).
+
+What the guest showed (a throwaway kernel in `.work/tmp` with
+`printk_ratelimited` in `wakeup_preempt()`, `__resched_curr()`, `__schedule()`,
+`sched_change_end()` and `exit_to_user_mode_loop()`; never committed):
+
+```text
+CTRS20 wakeup cpu=16 p=fifo/79 donor=fifo/89 same=1 above=0 need=0 nr=3
+CTRS20 sched cpu=16 prev=fifo/89 next=fifo/79 nr=2 rt_nr=2 hnr=0 mode=0
+CTRS20 userloop cpu=16 pid=193 comm=fifo prio=89 ti=802 need=1 lazy=0 on_cpu=1
+CTRS20 resched-skip cpu=16 curr=fifo/89 tif=1 need=1
+```
+
+The wakeup reaches `wakeup_preempt()` with the FIFO 20 waiter (prio 79) over
+the FIFO 10 owner (89), in the same class, and `__resched_curr()` is asked for
+the owner; early on the owner does return to user space with
+`TIF_NEED_RESCHED` and schedules (the waiter runs, 5,900 times a trial), and
+then the switches stop while the wakeups continue: each one sets
+`TIF_NEED_RESCHED` again or is skipped by `__resched_curr()`'s "already set"
+test, and the owner spins on. `pair-sleep`, whose one 1 ms sleep after the
+policy change forces one schedule, never stalls. So the class change itself is
+what leaves the runqueue unable to preempt later wakeups, and the change never
+asks for a reschedule: `switched_to_rt()` compares `p->prio` with `rq->curr`,
+which for the running task is itself, and `check_preempt_equal_prio()` returns
+at once for a task pinned to one CPU.
+
+Fix: `guest/kernel/patches/0019-sched-resched-after-a-class-change.patch`.
+`check_class_changed()` asks for a reschedule when a queued task's
+`sched_class` changed. It is a backport of the hole upstream closed in
+`sched_change_end()` — commit `118a2cf4ced60777a2408001e2b4838fed1cea55`,
+"sched/core: Call wakeup_preempt() for queued tasks during class change" (v7.3,
+backported to v7.2.13) — adapted to 6.18, which has no `rq->next_class` and
+dispatches `wakeup_preempt()` on the donor's class, so the running task cannot
+be told apart from the woken one there. The neighbouring v7.2.6 fix
+`fa02b2868420d9f33d64ddcb15ef0f96880b2a6d` ("sched/core: Fix inter-class
+wakeup_preempt()") and the 7.2.13 one are both in 7.2.15, which no longer
+stalls; the 6.18 line carries neither.
+
+Verification: the patched 6.18.58 kernel is `cargo xtask kernel`'s build of
+this tree (`guest/kernel/patches` 0001–0019, `Image` sha256 `6b62ec7be7c4…`,
+the shipped one `97fbf7cea0fa…`), booted on a private engine; two runs of
+`tests/sched-fifo-progress.sh 12` reported `pair: 12 ok, 0 stalled`,
+`pair-sleep: 12 ok`, `saturate: 12 ok`, exit 0. The stock 6.18.58 kernel on an
+engine of its own stalled 8 of 12 in the same session. Unverified: the 16 KiB
+eram variant and the x86-64 bzImage were not built; the patch is unconditional
+for every class change (an extra reschedule request, never a missed one) and
+was not run against `tests/e2e.sh`.
