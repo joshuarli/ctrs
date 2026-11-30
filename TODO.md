@@ -181,15 +181,6 @@ Next: 216
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-192 · P4 · docker-driver builds with --output type=docker|oci|tar|local keep BuildKit 0.31 defaults
-
-- **Area:** engine · builder
-- **Where:** daemon gRPC proxy
-- **Problem:** The proxy rewrites only solves with a moby export to compatibility 0.15, because it reads only each stream first message and cannot tell other RPCs from a SolveRequest (D24).
-- **Recommendation:** Decode the method path to identify Solve and rewrite every export type.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-197 · P4 · Image Identity lacks Signature and Build parts
 
 - **Area:** engine · images

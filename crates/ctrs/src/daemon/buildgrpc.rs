@@ -489,6 +489,324 @@ impl Sids {
     }
 }
 
+// --- the client's header blocks -----------------------------------------------
+
+/// The `Control/Solve` method path, as buildx's docker driver names it in
+/// the request's `:path` (buildkit's `control.proto`, service
+/// `moby.buildkit.v1.Control`).
+const SOLVE_PATH: &str = "/moby.buildkit.v1.Control/Solve";
+
+/// One header block's fields, as (name, value).
+type HeaderFields = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The client's HPACK encoder state, mirrored so each request's `:path`
+/// can be read and the relay can tell a `Solve` from every other RPC. Both
+/// hops relay header blocks verbatim — each side's dynamic table sees the
+/// same block sequence — so only the client's blocks are decoded here.
+struct Headers {
+    /// Newest entry first, as the table indexes them (RFC 7541 §2.3.2).
+    dynamic: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    size: usize,
+    max: usize,
+    /// A block that did not decode leaves the table out of step with the
+    /// client's encoder, so no later block is trusted to name a path.
+    broken: bool,
+}
+
+impl Headers {
+    fn new() -> Headers {
+        Headers { dynamic: std::collections::VecDeque::new(), size: 0, max: HPACK_TABLE_MAX, broken: false }
+    }
+
+    /// The `:path` one header block names, if the block decodes.
+    fn path(&mut self, block: &[u8]) -> Option<String> {
+        if self.broken {
+            return None;
+        }
+        let fields = match self.block(block) {
+            Ok(fields) => fields,
+            Err(()) => {
+                self.broken = true;
+                return None;
+            }
+        };
+        fields.into_iter().find(|(name, _)| name == b":path").map(|(_, value)| String::from_utf8_lossy(&value).into_owned())
+    }
+
+    /// One header block's fields, in order (RFC 7541 §3.2); `Err` for a
+    /// block the decoder does not implement.
+    fn block(&mut self, block: &[u8]) -> Result<HeaderFields, ()> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < block.len() {
+            let first = *block.get(i).ok_or(())?;
+            if first & 0x80 != 0 {
+                let (index, next) = hpack_int(block, i, 7)?;
+                i = next;
+                out.push(self.lookup(index as usize)?);
+            } else if first & 0xc0 == 0x40 || first & 0xf0 == 0x00 || first & 0xf0 == 0x10 {
+                let prefix = if first & 0xc0 == 0x40 { 6 } else { 4 };
+                let (index, mut next) = hpack_int(block, i, prefix)?;
+                let name = if index == 0 {
+                    let (name, after) = hpack_string(block, next)?;
+                    next = after;
+                    name
+                } else {
+                    self.lookup(index as usize)?.0
+                };
+                let (value, after) = hpack_string(block, next)?;
+                i = after;
+                if first & 0xc0 == 0x40 {
+                    self.insert(name.clone(), value.clone());
+                }
+                out.push((name, value));
+            } else if first & 0xe0 == 0x20 {
+                let (max, next) = hpack_int(block, i, 5)?;
+                i = next;
+                self.max = (max as usize).min(HPACK_TABLE_MAX);
+                self.evict();
+            } else {
+                return Err(());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The static table first, then the dynamic one, both 1-based.
+    fn lookup(&self, index: usize) -> Result<(Vec<u8>, Vec<u8>), ()> {
+        if index == 0 {
+            return Err(());
+        }
+        if let Some((name, value)) = HPACK_STATIC.get(index - 1) {
+            return Ok((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+        }
+        let (name, value) = self.dynamic.get(index - HPACK_STATIC.len() - 1).ok_or(())?;
+        Ok((name.clone(), value.clone()))
+    }
+
+    /// Adds an entry the client indexed, evicting what no longer fits
+    /// (RFC 7541 §4.4); an entry larger than the table empties it.
+    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
+        let entry = name.len() + value.len() + 32;
+        if entry > self.max {
+            self.dynamic.clear();
+            self.size = 0;
+            return;
+        }
+        self.dynamic.push_front((name, value));
+        self.size += entry;
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.size > self.max {
+            let Some((name, value)) = self.dynamic.pop_back() else { break };
+            self.size -= name.len() + value.len() + 32;
+        }
+    }
+}
+
+/// The largest dynamic table a header block may name, the default
+/// SETTINGS_HEADER_TABLE_SIZE of RFC 7540 §6.5.2, which is what a gRPC
+/// server advertises.
+const HPACK_TABLE_MAX: usize = 4096;
+
+/// RFC 7541 §5.1: an integer whose first `prefix` bits sit in `block[i]`.
+fn hpack_int(block: &[u8], i: usize, prefix: u32) -> Result<(u64, usize), ()> {
+    let first = *block.get(i).ok_or(())?;
+    let mut i = i + 1;
+    let mask = (1u16 << prefix) as u8 - 1;
+    let mut value = (first & mask) as u64;
+    if value < mask as u64 {
+        return Ok((value, i));
+    }
+    let mut shift = 0u32;
+    loop {
+        let byte = *block.get(i).ok_or(())?;
+        i += 1;
+        value = value.checked_add(((byte & 0x7f) as u64) << shift).ok_or(())?;
+        if byte & 0x80 == 0 {
+            return Ok((value, i));
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err(());
+        }
+    }
+}
+
+/// RFC 7541 §5.2: a string literal, Huffman-coded when its first bit is
+/// set, and the offset just past it.
+fn hpack_string(block: &[u8], i: usize) -> Result<(Vec<u8>, usize), ()> {
+    let huffman = block.get(i).is_some_and(|b| b & 0x80 != 0);
+    let (len, start) = hpack_int(block, i, 7)?;
+    let end = start.checked_add(len as usize).ok_or(())?;
+    let bytes = block.get(start..end).ok_or(())?;
+    Ok((if huffman { huffman_decode(bytes)? } else { bytes.to_vec() }, end))
+}
+
+/// The string `input` codes (RFC 7541 §5.2) with the code of Appendix B.
+fn huffman_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    let (mut code, mut bits) = (0u32, 0u32);
+    for byte in input {
+        for bit in (0..8).rev() {
+            code = (code << 1) | ((byte >> bit) & 1) as u32;
+            bits += 1;
+            match HUFFMAN.iter().position(|&(c, l)| l as u32 == bits && c == code) {
+                Some(256) => return Err(()),
+                Some(symbol) => {
+                    out.push(symbol as u8);
+                    code = 0;
+                    bits = 0;
+                }
+                None if bits >= 30 => return Err(()),
+                None => {}
+            }
+        }
+    }
+    // What is left is padding: the leading bits of EOS, fewer than a byte.
+    if bits > 7 || code != (1u32 << bits) - 1 {
+        return Err(());
+    }
+    Ok(out)
+}
+
+/// The Huffman code of RFC 7541 Appendix B: each symbol's code and its
+/// bit length, the last entry EOS.
+const HUFFMAN: [(u32, u8); 257] = [
+    (0x1ff8, 13), (0x7fffd8, 23), (0xfffffe2, 28), (0xfffffe3, 28),
+    (0xfffffe4, 28), (0xfffffe5, 28), (0xfffffe6, 28), (0xfffffe7, 28),
+    (0xfffffe8, 28), (0xffffea, 24), (0x3ffffffc, 30), (0xfffffe9, 28),
+    (0xfffffea, 28), (0x3ffffffd, 30), (0xfffffeb, 28), (0xfffffec, 28),
+    (0xfffffed, 28), (0xfffffee, 28), (0xfffffef, 28), (0xffffff0, 28),
+    (0xffffff1, 28), (0xffffff2, 28), (0x3ffffffe, 30), (0xffffff3, 28),
+    (0xffffff4, 28), (0xffffff5, 28), (0xffffff6, 28), (0xffffff7, 28),
+    (0xffffff8, 28), (0xffffff9, 28), (0xffffffa, 28), (0xffffffb, 28),
+    (0x14, 6), (0x3f8, 10), (0x3f9, 10), (0xffa, 12),
+    (0x1ff9, 13), (0x15, 6), (0xf8, 8), (0x7fa, 11),
+    (0x3fa, 10), (0x3fb, 10), (0xf9, 8), (0x7fb, 11),
+    (0xfa, 8), (0x16, 6), (0x17, 6), (0x18, 6),
+    (0x0, 5), (0x1, 5), (0x2, 5), (0x19, 6),
+    (0x1a, 6), (0x1b, 6), (0x1c, 6), (0x1d, 6),
+    (0x1e, 6), (0x1f, 6), (0x5c, 7), (0xfb, 8),
+    (0x7ffc, 15), (0x20, 6), (0xffb, 12), (0x3fc, 10),
+    (0x1ffa, 13), (0x21, 6), (0x5d, 7), (0x5e, 7),
+    (0x5f, 7), (0x60, 7), (0x61, 7), (0x62, 7),
+    (0x63, 7), (0x64, 7), (0x65, 7), (0x66, 7),
+    (0x67, 7), (0x68, 7), (0x69, 7), (0x6a, 7),
+    (0x6b, 7), (0x6c, 7), (0x6d, 7), (0x6e, 7),
+    (0x6f, 7), (0x70, 7), (0x71, 7), (0x72, 7),
+    (0xfc, 8), (0x73, 7), (0xfd, 8), (0x1ffb, 13),
+    (0x7fff0, 19), (0x1ffc, 13), (0x3ffc, 14), (0x22, 6),
+    (0x7ffd, 15), (0x3, 5), (0x23, 6), (0x4, 5),
+    (0x24, 6), (0x5, 5), (0x25, 6), (0x26, 6),
+    (0x27, 6), (0x6, 5), (0x74, 7), (0x75, 7),
+    (0x28, 6), (0x29, 6), (0x2a, 6), (0x7, 5),
+    (0x2b, 6), (0x76, 7), (0x2c, 6), (0x8, 5),
+    (0x9, 5), (0x2d, 6), (0x77, 7), (0x78, 7),
+    (0x79, 7), (0x7a, 7), (0x7b, 7), (0x7ffe, 15),
+    (0x7fc, 11), (0x3ffd, 14), (0x1ffd, 13), (0xffffffc, 28),
+    (0xfffe6, 20), (0x3fffd2, 22), (0xfffe7, 20), (0xfffe8, 20),
+    (0x3fffd3, 22), (0x3fffd4, 22), (0x3fffd5, 22), (0x7fffd9, 23),
+    (0x3fffd6, 22), (0x7fffda, 23), (0x7fffdb, 23), (0x7fffdc, 23),
+    (0x7fffdd, 23), (0x7fffde, 23), (0xffffeb, 24), (0x7fffdf, 23),
+    (0xffffec, 24), (0xffffed, 24), (0x3fffd7, 22), (0x7fffe0, 23),
+    (0xffffee, 24), (0x7fffe1, 23), (0x7fffe2, 23), (0x7fffe3, 23),
+    (0x7fffe4, 23), (0x1fffdc, 21), (0x3fffd8, 22), (0x7fffe5, 23),
+    (0x3fffd9, 22), (0x7fffe6, 23), (0x7fffe7, 23), (0xffffef, 24),
+    (0x3fffda, 22), (0x1fffdd, 21), (0xfffe9, 20), (0x3fffdb, 22),
+    (0x3fffdc, 22), (0x7fffe8, 23), (0x7fffe9, 23), (0x1fffde, 21),
+    (0x7fffea, 23), (0x3fffdd, 22), (0x3fffde, 22), (0xfffff0, 24),
+    (0x1fffdf, 21), (0x3fffdf, 22), (0x7fffeb, 23), (0x7fffec, 23),
+    (0x1fffe0, 21), (0x1fffe1, 21), (0x3fffe0, 22), (0x1fffe2, 21),
+    (0x7fffed, 23), (0x3fffe1, 22), (0x7fffee, 23), (0x7fffef, 23),
+    (0xfffea, 20), (0x3fffe2, 22), (0x3fffe3, 22), (0x3fffe4, 22),
+    (0x7ffff0, 23), (0x3fffe5, 22), (0x3fffe6, 22), (0x7ffff1, 23),
+    (0x3ffffe0, 26), (0x3ffffe1, 26), (0xfffeb, 20), (0x7fff1, 19),
+    (0x3fffe7, 22), (0x7ffff2, 23), (0x3fffe8, 22), (0x1ffffec, 25),
+    (0x3ffffe2, 26), (0x3ffffe3, 26), (0x3ffffe4, 26), (0x7ffffde, 27),
+    (0x7ffffdf, 27), (0x3ffffe5, 26), (0xfffff1, 24), (0x1ffffed, 25),
+    (0x7fff2, 19), (0x1fffe3, 21), (0x3ffffe6, 26), (0x7ffffe0, 27),
+    (0x7ffffe1, 27), (0x3ffffe7, 26), (0x7ffffe2, 27), (0xfffff2, 24),
+    (0x1fffe4, 21), (0x1fffe5, 21), (0x3ffffe8, 26), (0x3ffffe9, 26),
+    (0xffffffd, 28), (0x7ffffe3, 27), (0x7ffffe4, 27), (0x7ffffe5, 27),
+    (0xfffec, 20), (0xfffff3, 24), (0xfffed, 20), (0x1fffe6, 21),
+    (0x3fffe9, 22), (0x1fffe7, 21), (0x1fffe8, 21), (0x7ffff3, 23),
+    (0x3fffea, 22), (0x3fffeb, 22), (0x1ffffee, 25), (0x1ffffef, 25),
+    (0xfffff4, 24), (0xfffff5, 24), (0x3ffffea, 26), (0x7ffff4, 23),
+    (0x3ffffeb, 26), (0x7ffffe6, 27), (0x3ffffec, 26), (0x3ffffed, 26),
+    (0x7ffffe7, 27), (0x7ffffe8, 27), (0x7ffffe9, 27), (0x7ffffea, 27),
+    (0x7ffffeb, 27), (0xffffffe, 28), (0x7ffffec, 27), (0x7ffffed, 27),
+    (0x7ffffee, 27), (0x7ffffef, 27), (0x7fffff0, 27), (0x3ffffee, 26),
+    (0x3fffffff, 30),
+];
+
+/// The HPACK static table (RFC 7541 Appendix A).
+const HPACK_STATIC: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
 // --- SolveRequest rewrite -----------------------------------------------------
 
 /// What one `Solve` asks of the docker driver's `moby` exporter, which
@@ -535,11 +853,12 @@ const CARRY_ATTRS: &[&str] = &[
     "registry.insecure",
 ];
 /// The compatibility version dockerd's BuildKit (v0.30) builds at when the
-/// client names none, BuildKit's `CompatibilityVersion015`. At 0.31, the
-/// default of later BuildKits, an image export uses OCI media types and
-/// makes attestation manifests OCI artifacts; at 0.15 it uses Docker media
-/// types unless attestations or annotations need OCI ones.
-const MOBY_COMPATIBILITY_VERSION: u64 = 20;
+/// client names none, BuildKit's `CompatibilityVersion015`, and the one
+/// every solve ctrs forwards asks for: at 0.31, the default of the managed
+/// BuildKit (v0.35), an image export uses OCI media types and makes
+/// attestation manifests OCI artifacts; at 0.15 it uses Docker media types
+/// unless attestations or annotations need OCI ones.
+const DOCKERD_COMPATIBILITY_VERSION: u64 = 20;
 /// Attributes that only steer how moby reports or unpacks its result:
 /// buildx sends `prefer-image-digest` with every docker-driver export and
 /// `unpack=false` with `type=registry`.
@@ -629,12 +948,25 @@ fn translate_moby(m: &MobyExport, mirror: &mut dyn FnMut() -> Option<PushTarget>
     Ok((exporter_message(&attrs), load))
 }
 
-/// Plans a SolveRequest: every `moby` exporter becomes an `image` export
-/// in the same position (BuildKit names an exporter's session targets by
-/// its index), and the deprecated single-exporter fields go, as BuildKit
-/// ignores them once `Exporters` is set. `mirror` hands out one push
-/// target per stored export.
+/// Plans a message of a `Control/Solve` stream: every `moby` exporter
+/// becomes an `image` export in the same position (BuildKit names an
+/// exporter's session targets by its index), the deprecated single-exporter
+/// fields go, as BuildKit ignores them once `Exporters` is set, and a solve
+/// with no `moby` export is still pinned to dockerd's compatibility version,
+/// whatever its exporter (`docker`, `oci`, `tar`, `local` or `image`) names.
+/// `mirror` hands out one push target per stored export.
 fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> SolvePlan {
+    plan_exports(msg, mirror, true)
+}
+
+/// Plans a message whose stream's path could not be read: one carrying a
+/// `moby` exporter is still a docker-driver solve, and every other RPC's
+/// message passes through untouched.
+fn plan_unread(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> SolvePlan {
+    plan_exports(msg, mirror, false)
+}
+
+fn plan_exports(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>, solve: bool) -> SolvePlan {
     let Some(fields) = parse_fields(msg) else { return SolvePlan::Forward };
     let mut exporters = Vec::new();
     for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.field == 13 && f.wire == 2) {
@@ -648,7 +980,16 @@ fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Sol
         exporters.push((None, "moby".to_owned(), attrs));
     }
     if !exporters.iter().any(|(_, kind, _)| kind == "moby") {
-        return SolvePlan::Forward;
+        if !solve || fields.iter().any(|f| f.field == 16) {
+            return SolvePlan::Forward;
+        }
+        let mut out = Vec::with_capacity(msg.len() + 3);
+        for f in &fields {
+            out.extend_from_slice(&msg[f.start..f.end]);
+        }
+        put_key(&mut out, 16, 0);
+        put_varint(&mut out, DOCKERD_COMPATIBILITY_VERSION);
+        return SolvePlan::Rewrite { msg: out, loads: Vec::new() };
     }
     let mut replaced = HashMap::new();
     let mut appended = Vec::new();
@@ -688,7 +1029,7 @@ fn plan_solve(msg: &[u8], mirror: &mut dyn FnMut() -> Option<PushTarget>) -> Sol
     }
     if !fields.iter().any(|f| f.field == 16) {
         put_key(&mut out, 16, 0);
-        put_varint(&mut out, MOBY_COMPATIBILITY_VERSION);
+        put_varint(&mut out, DOCKERD_COMPATIBILITY_VERSION);
     }
     SolvePlan::Rewrite { msg: out, loads }
 }
@@ -972,6 +1313,13 @@ fn relay_c2b_run<R: Read>(
     // Client stream ids whose first gRPC message was already relayed;
     // only that message is eligible for the Solve rewrite.
     let mut seen_first: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // The client's HPACK encoder, mirrored to read each request's `:path`,
+    // and each stream's answer: `true` for a `Control/Solve`, `false` for
+    // any other RPC, absent while the path is unread.
+    let mut headers = Headers::new();
+    let mut solves: HashMap<u32, bool> = HashMap::new();
+    // A header block still arriving in CONTINUATION frames, by stream.
+    let mut hblocks: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut refused_builder_sid: HashMap<u32, u32> = HashMap::new();
     loop {
         if dead.load(Ordering::Relaxed) {
@@ -1014,6 +1362,22 @@ fn relay_c2b_run<R: Read>(
                 let (block, _) = strip_flags(&f.payload, f.flags);
                 let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
                 let end_headers = f.flags & FL_END_HEADERS != 0;
+                // The request's path says whether it is a `Control/Solve`;
+                // a trailer block names none, keeping the stream's answer.
+                // A block that does not decode leaves every later one
+                // unread, and the relay falls back to the first message's
+                // exporters.
+                if f.ftype == F_HEADERS {
+                    hblocks.insert(f.sid, block.clone());
+                } else if let Some(acc) = hblocks.get_mut(&f.sid) {
+                    acc.extend_from_slice(&block);
+                }
+                if end_headers
+                    && let Some(done) = hblocks.remove(&f.sid)
+                    && let Some(path) = headers.path(&done)
+                {
+                    solves.insert(f.sid, path == SOLVE_PATH);
+                }
                 // A refused stream's header blocks still reach BuildKit:
                 // its HPACK decoder must see every block the client encoded.
                 let b = match refused_builder_sid.get(&f.sid) {
@@ -1030,13 +1394,15 @@ fn relay_c2b_run<R: Read>(
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
                     s.open_b(f.sid)
                 };
-                if seen_first.contains(&f.sid) {
+                if seen_first.contains(&f.sid) || solves.get(&f.sid) == Some(&false) {
                     send_data(&be_ep, &be_send, b, &data, end)?;
                     continue;
                 }
-                // Every stream's first bytes are one gRPC message; buffer
-                // until it completes so a SolveRequest can be inspected.
-                // Later messages on the same stream pass through below.
+                // A Solve stream's first bytes are one gRPC message; buffer
+                // until it completes so the request can be rewritten. A
+                // stream whose path could not be read is buffered the same
+                // way, for a `moby` exporter that identifies it. Later
+                // messages on the same stream pass through.
                 let (mut buf, mut ended) = cbuf.remove(&f.sid).unwrap_or_default();
                 buf.extend_from_slice(&data);
                 ended |= end;
@@ -1048,11 +1414,13 @@ fn relay_c2b_run<R: Read>(
                         let rest = &buf[take..];
                         let mut targets = Vec::new();
                         let plan = if msg.len() >= 5 && msg[0] == 0 {
-                            plan_solve(&msg[5..msg.len().min(5 + mlen)], &mut || {
+                            let mut mirror = || {
                                 let target = super::mirror::push_target(&engine);
                                 targets.extend(target.as_ref().map(|t| t.repo.clone()));
                                 target
-                            })
+                            };
+                            let body = &msg[5..msg.len().min(5 + mlen)];
+                            if solves.get(&f.sid) == Some(&true) { plan_solve(body, &mut mirror) } else { plan_unread(body, &mut mirror) }
                         } else {
                             SolvePlan::Forward
                         };
@@ -1064,7 +1432,10 @@ fn relay_c2b_run<R: Read>(
                                 emit.push(0);
                                 emit.extend_from_slice(&(new_msg.len() as u32).to_be_bytes());
                                 emit.extend_from_slice(&new_msg);
-                                pending.lock().unwrap_or_else(|e| e.into_inner()).insert(b, loads);
+                                // Only a stored image's response is rewritten.
+                                if !loads.is_empty() {
+                                    pending.lock().unwrap_or_else(|e| e.into_inner()).insert(b, loads);
+                                }
                             }
                             SolvePlan::Refuse(why) => {
                                 for repo in &targets {
@@ -1094,6 +1465,8 @@ fn relay_c2b_run<R: Read>(
                     (b, f.sid)
                 };
                 cbuf.remove(&c);
+                hblocks.remove(&c);
+                solves.remove(&c);
                 for load in pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&b).into_iter().flatten() {
                     super::builder::discard_pushed(&engine, &load.repo);
                 }
@@ -1660,6 +2033,12 @@ mod tests {
         })
     }
 
+    /// A message whose stream's `:path` could not be read: only a `moby`
+    /// exporter identifies it as the docker driver's solve.
+    fn unread(msg: &[u8]) -> SolvePlan {
+        plan_exports(msg, &mut || None, false)
+    }
+
     type Exporters = Vec<(String, Vec<(String, String)>)>;
 
     /// The rewritten request's exporters and the fields it kept.
@@ -1679,6 +2058,168 @@ mod tests {
             SolvePlan::Refuse(why) => why,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    /// Header blocks Go's own HPACK encoder (golang.org/x/net/http2/hpack)
+    /// made for two gRPC requests of one connection: every string is
+    /// Huffman-coded, and the second block names its common headers through
+    /// dynamic-table indexes.
+    const SOLVE_BLOCK: &[u8] = &[
+        0x45, 0x97, 0x62, 0x93, 0xc7, 0xe9, 0x78, 0xed, 0x35, 0x12, 0x75, 0x32,
+        0x57, 0xee, 0x15, 0xef, 0x1e, 0xa4, 0xd8, 0x7a, 0x18, 0xdc, 0x7a, 0x3b,
+        0x97, 0x83, 0x86, 0x41, 0x8a, 0x08, 0x9d, 0x5c, 0x0b, 0x81, 0x70, 0xdc,
+        0x08, 0x99, 0x6b, 0x5f, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26, 0x3d,
+        0x4c, 0x4d, 0x65, 0x64, 0x7a, 0x8a, 0x9a, 0xca, 0xc8, 0xb4, 0xc7, 0x60,
+        0x2b, 0xb8, 0xf2, 0xe0, 0x40, 0x02, 0x74, 0x65, 0x86, 0x4d, 0x83, 0x35,
+        0x05, 0xb1, 0x1f, 0x40, 0x8e, 0x9a, 0xca, 0xc8, 0xb0, 0xc8, 0x42, 0xd6,
+        0x95, 0x8b, 0x51, 0x0f, 0x21, 0xaa, 0x9b, 0x83, 0x9b, 0xd9, 0xab,
+    ];
+    const STATUS_BLOCK: &[u8] = &[
+        0x45, 0x98, 0x62, 0x93, 0xc7, 0xe9, 0x78, 0xed, 0x35, 0x12, 0x75, 0x32,
+        0x57, 0xee, 0x15, 0xef, 0x1e, 0xa4, 0xd8, 0x7a, 0x18, 0xdc, 0x91, 0xa6,
+        0xd4, 0x7f, 0x83, 0x86, 0xc3, 0xc2, 0xc1, 0xc0, 0xbf,
+    ];
+    /// One encoder's next blocks: a sensitive header (never indexed) and
+    /// then, after its own dynamic table shrank, a block that begins with
+    /// the size update.
+    const SENSITIVE_BLOCK: &[u8] = &[
+        0x83, 0x45, 0x9b, 0x62, 0x93, 0xc7, 0xe9, 0x78, 0xed, 0x35, 0x12, 0x75,
+        0x32, 0x57, 0xee, 0x15, 0xef, 0x1e, 0xa4, 0xd8, 0x7a, 0x18, 0xce, 0x64,
+        0x27, 0x91, 0xec, 0xea, 0x5b, 0x11, 0x1f, 0x08, 0x87, 0xba, 0x51, 0xd8,
+        0x5b, 0x14, 0x1c, 0x64, 0x5f, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26,
+        0x3d, 0x4c, 0x4d, 0x65, 0x64,
+    ];
+    const RESIZED_BLOCK: &[u8] = &[
+        0x20, 0x83, 0x05, 0x96, 0x62, 0x93, 0xc7, 0xe9, 0x78, 0xed, 0x35, 0x12,
+        0x75, 0x32, 0x57, 0xee, 0x15, 0xef, 0x1e, 0xa4, 0xd8, 0x7a, 0x18, 0xc9,
+        0x54, 0xa7, 0x0f, 0x10, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26, 0x3d,
+        0x4c, 0x4d, 0x65, 0x64,
+    ];
+
+    /// The relay tells a `Control/Solve` from every other RPC by decoding
+    /// the request's `:path`, which needs the client's dynamic table and
+    /// the Huffman code, not just its first message.
+    #[test]
+    fn the_requests_path_names_its_method() {
+        let mut headers = Headers::new();
+        assert_eq!(headers.path(SOLVE_BLOCK).as_deref(), Some(SOLVE_PATH));
+        assert_eq!(headers.path(STATUS_BLOCK).as_deref(), Some("/moby.buildkit.v1.Control/Status"));
+        let mut headers = Headers::new();
+        assert_eq!(headers.path(SENSITIVE_BLOCK).as_deref(), Some("/moby.buildkit.v1.Control/ListWorkers"));
+        assert_eq!(headers.path(RESIZED_BLOCK).as_deref(), Some("/moby.buildkit.v1.Control/Info"), "a size update empties the table");
+    }
+
+    fn h2_frame(ftype: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+        let mut f = frame_header(payload.len(), ftype, flags, sid).to_vec();
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// The frames one hop received, as (type, flags, stream, payload).
+    fn frames(mut bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        while bytes.len() >= 9 {
+            let len = ((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | bytes[2] as usize;
+            let sid = u32::from_be_bytes([bytes[5] & 0x7f, bytes[6], bytes[7], bytes[8]]);
+            out.push((bytes[3], bytes[4], sid, bytes[9..9 + len].to_vec()));
+            bytes = &bytes[9 + len..];
+        }
+        out
+    }
+
+    /// The relay reads each request's `:path`, so a `Control/Solve` of any
+    /// exporter is rewritten and every other RPC's message is relayed byte
+    /// for byte.
+    #[test]
+    fn the_relay_rewrites_a_solve_and_forwards_another_rpc() {
+        let root = std::env::temp_dir().join(format!("ctrs-buildgrpc-relay-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let solve_message = solve(&[("docker", &[("name", "app")])], &[]);
+        let other_message = response(&[("containerimage.digest", "sha256:00")]);
+        let mut client = Vec::new();
+        client.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS, 1, SOLVE_BLOCK));
+        client.extend_from_slice(&h2_frame(F_DATA, FL_END_STREAM, 1, &grpc_frame(&solve_message)));
+        client.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS, 3, STATUS_BLOCK));
+        client.extend_from_slice(&h2_frame(F_DATA, FL_END_STREAM, 3, &grpc_frame(&other_message)));
+        let (builder, mut relayed) = UnixStream::pair().unwrap();
+        let (client_side, _client_read) = UnixStream::pair().unwrap();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let relay = relay_c2b_run(
+            FrameReader::new(std::io::Cursor::new(client), Vec::new()),
+            Arc::new(Endpoint::new(builder)),
+            Arc::new(Endpoint::new(client_side)),
+            Arc::new(Win::new()),
+            Arc::new(Win::new()),
+            Arc::new(Mutex::new(Sids::new())),
+            pending.clone(),
+            engine,
+            Arc::new(AtomicBool::new(false)),
+        );
+        relay.unwrap();
+        let mut got = Vec::new();
+        relayed.read_to_end(&mut got).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let frames = frames(&got);
+        assert_eq!(frames.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(), vec![(F_HEADERS, 1), (F_DATA, 1), (F_HEADERS, 3), (F_DATA, 3)], "each request's two frames");
+        assert_eq!(frames[0].3, SOLVE_BLOCK, "header blocks are relayed verbatim");
+        let rewritten = &frames[1].3;
+        assert_eq!(u32::from_be_bytes([rewritten[1], rewritten[2], rewritten[3], rewritten[4]]) as usize, solve_message.len() + 3, "the compatibility version field is added");
+        let fields = parse_fields(&rewritten[5..]).unwrap();
+        let version = fields.iter().find(|f| f.field == 16).unwrap();
+        let mut at = version.content.0;
+        assert_eq!(varint(&rewritten[5..], &mut at), Some(DOCKERD_COMPATIBILITY_VERSION));
+        assert!(fields.iter().any(|f| f.field == 13), "the docker export stays in place");
+        assert!(pending.lock().unwrap().is_empty(), "nothing was stored, so no response is rewritten");
+        assert_eq!(frames[3].3, grpc_frame(&other_message), "another RPC's message is relayed as it is");
+    }
+
+    #[test]
+    fn an_unreadable_block_is_not_trusted_afterwards() {
+        let mut headers = Headers::new();
+        assert_eq!(headers.path(&[0xff, 0x00]), None, "an index past the table");
+        assert!(headers.broken);
+        assert_eq!(headers.path(SOLVE_BLOCK), None, "later blocks may index a table this decoder no longer has");
+    }
+
+    /// dockerd's BuildKit (v0.30) builds every solve at compatibility
+    /// version 0.15 unless the client names one; the managed BuildKit
+    /// (v0.35) defaults to 0.31, which stores OCI media types and
+    /// attestation artifacts where Docker stores Docker's.
+    #[test]
+    fn every_exporter_builds_at_dockerds_compatibility_version() {
+        let compatibility = |p: SolvePlan| match p {
+            SolvePlan::Rewrite { msg, .. } => parse_fields(&msg)
+                .unwrap()
+                .iter()
+                .filter(|f| f.field == 16)
+                .map(|f| {
+                    let mut at = f.content.0;
+                    varint(&msg, &mut at).unwrap()
+                })
+                .collect::<Vec<u64>>(),
+            other => panic!("not rewritten: {other:?}"),
+        };
+        for (kind, attrs) in [
+            ("docker", vec![("name", "app")]),
+            ("oci", vec![]),
+            ("tar", vec![]),
+            ("local", vec![("dest", "/out")]),
+            ("image", vec![("name", "app"), ("push", "true")]),
+        ] {
+            let msg = solve(&[(kind, &attrs)], &[]);
+            assert_eq!(compatibility(plan(&msg)), [20], "{kind}");
+            let (exporters, _, loads) = rewritten(plan(&msg));
+            assert_eq!((exporters[0].0.as_str(), exporters[0].1.clone(), loads.len()), (kind, attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), 0), "{kind} keeps its exporter and stores nothing");
+            assert_eq!(unread(&msg), SolvePlan::Forward, "only a read `:path` makes a message a solve's");
+            let mut named = msg.clone();
+            put_key(&mut named, 16, 0);
+            put_varint(&mut named, 30);
+            assert_eq!(plan(&named), SolvePlan::Forward, "a version the client names is the client's");
+        }
+        // A `moby` export still becomes an image export into the store.
+        let (exporters, _, loads) = rewritten(plan(&solve(&[("moby", &[("name", "app")])], &[])));
+        assert_eq!(exporters[0].0, "image");
+        assert_eq!(loads.len(), 1);
     }
 
     #[test]
@@ -1744,7 +2285,7 @@ mod tests {
             solve(&[("oci", &[]), ("local", local)], &[("platform", "linux/amd64,linux/arm64")]),
             solve(&[("image", &[("name", "app"), ("push", "true")])], &[]),
         ] {
-            assert_eq!(plan(&forwarded), SolvePlan::Forward);
+            assert_eq!(unread(&forwarded), SolvePlan::Forward);
         }
     }
 
