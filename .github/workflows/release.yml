@@ -125,8 +125,8 @@ jobs:
               cp target/dist/ctrs ctrs-${{ matrix.target }}
               cp target/dist/ctrs-init ctrs-init-${{ matrix.target }}
               for bin in ctrs-${{ matrix.target }} ctrs-init-${{ matrix.target }}; do
-                readelf -l "$bin" | grep -q INTERP && { echo "$bin has a dynamic ELF interpreter" >&2; exit 1; }
-                readelf -d "$bin" | grep -q NEEDED && { echo "$bin has a dynamic library dependency" >&2; exit 1; }
+                if readelf -l "$bin" | grep -q INTERP; then echo "$bin has a dynamic ELF interpreter" >&2; exit 1; fi
+                if readelf -d "$bin" | grep -q NEEDED; then echo "$bin has a dynamic library dependency" >&2; exit 1; fi
               done
               cargo test --workspace --lib
             '
@@ -150,8 +150,8 @@ jobs:
           cp target/aarch64-unknown-linux-musl/dist/ctrs ctrs-${{ matrix.target }}
           cp target/aarch64-unknown-linux-musl/dist/ctrs-init ctrs-init-${{ matrix.target }}
           for bin in ctrs-${{ matrix.target }} ctrs-init-${{ matrix.target }}; do
-            readelf -l "$bin" | grep -q INTERP && { echo "$bin has a dynamic ELF interpreter" >&2; exit 1; }
-            readelf -d "$bin" | grep -q NEEDED && { echo "$bin has a dynamic library dependency" >&2; exit 1; }
+            if readelf -l "$bin" | grep -q INTERP; then echo "$bin has a dynamic ELF interpreter" >&2; exit 1; fi
+            if readelf -d "$bin" | grep -q NEEDED; then echo "$bin has a dynamic library dependency" >&2; exit 1; fi
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
