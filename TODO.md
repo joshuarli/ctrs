@@ -10,12 +10,12 @@ Next: 210
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-147 · P2 · Promote ctrs to the owner docker engine and client on macOS and Linux
+### CTRS-147 · P2 · Promote ctrs to the owner docker engine and client on Linux
 
 - **Area:** client · install · fleet
 - **Where:** ~/usr/bin docker shim; stuff fleet/policy/owned-tools.toml; ~/.agents instructions; docs/install.md
-- **Problem:** Owner direction 2026-11-29: when ctrs client is done (C5 trial passes and C10 lands), ctrs becomes the owner official Docker engine and client on macOS and Linux. Today docker on PATH resolves to ~/.local/share/sentry-devenv/bin/docker, ahead of OrbStack xbin, and agents assume stock Docker.
-- **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes. Owner direction 2026-11-29: every project, Sentry's included, uses ctrs once promoted; promotion waits until the open ctrs tickets are fixed (lanes D20, D21, C12).
+- **Problem:** macOS is done: usr installs release-08ce635 with `sh sync tools ctrs` (tools/sync/ctrs.pin.json), the darwin layer links a `docker` launcher that runs `ctrs client` against the ctrs engine socket with ctrs's owned-tool footer, PATH puts ~/.local/bin ahead of sentry-devenv and OrbStack, and agent instructions state that docker is ctrs. The owner's Mac runs that release (wire protocol 12, API 1.54). Linux is not switched: the only synced Linux host, lisa, runs production containers on Docker Engine, and the server profile installs no ctrs.
+- **Recommendation:** Follow usr USR-161 (owner decision on lisa's services, then a server-profile ctrs install, an OpenRC engine service, a per-project migration and moving the launcher to the base layer).
 - **Fix with:** orchestrate
 - **Effort:** M
 
