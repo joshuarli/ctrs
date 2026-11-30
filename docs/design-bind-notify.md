@@ -185,6 +185,52 @@ descriptors return after the guest drops its caches. The walk check fails
 on the 0001–0016 kernel and passes with 0017, on a fresh boot and right
 after `tests/watch-recovery.sh`.
 
+## File owner (2026-11-30)
+
+Virtualization.framework's virtiofs server names the process that issued
+the request as the owner of every file in the share: the same host file
+reads back as the asking container's uid, and the guest caches whatever
+the last lookup named. The inode cache is shared by every container on the
+share, so a lookup made with root's credentials changes what every other
+user sees. ctrs makes such lookups itself: `/proc/ctrs/fsnotify` resolves
+each reported path in the writing agent's context, and the recovery walk
+resolves retained names from a workqueue, both as root. A non-root
+container then saw its own files as root's, and the kernel refused its
+`chmod` with EPERM and a create in such a directory with EACCES, until a
+non-root lookup refreshed the inode. The host's reconciliation makes it a
+burst: one lost notification walks up to 20,000 changed entries, each a
+root lookup, which is how zig-build's concurrent matrix saw 99 failures
+(CTRS-210).
+
+Kernel patch 0018 keeps the owner that the file's own users need: an
+attribute reply that names uid 0 no longer overwrites a non-root cached
+owner, and an entry introduced or refreshed by such a reply is left stale,
+so the next lookup by the process that really uses the file names that
+user. Root needs no cached owner for its own checks (`CAP_FOWNER`,
+`CAP_DAC_OVERRIDE`), and non-root lookups keep their present effect, so
+what a real access names does not change. Nothing about the wire, the
+mount options or `default_permissions` moves: the kernel still enforces
+the mode bits the server reports for the asking process.
+
+`tests/bind-owner.sh` holds the host's loss gate over 25,000 creates under
+a bind mount, lifts it so the host reconciles past its 20,000-entry limit,
+and keeps a non-root container installing, renaming and chmod'ing files
+throughout; it also checks that one root lookup cannot take a file from
+the user that created it. Both parts fail on the 0001–0017 kernel and pass
+with 0018.
+
+**Landing 0018 needs guest-asset scope.** The patch is written and proven
+but is not part of lane D30's change (`crates/`, `tests/`, `docs/`,
+`TODO.md`); it waits at `guest/kernel/patches/0018-fuse-virtiofs-keep-file-owner.patch`
+for a lane that may rebuild the kernel. Until that build, `tests/bind-owner.sh`
+fails, which is the reproduction. One trade-off belongs to that decision:
+leaving an entry stale costs the next access one LOOKUP, and an inode that
+only root has looked at stays root's until a user looks at it, so a
+root-only workload under a bind mount would re-look-up those entries
+instead of caching them; the cost was not measured. Handing a new inode
+its parent's cached identity instead needs no extra round trip but names a
+user for a file root created.
+
 ## Remaining questions
 
 - **Ordering and latency.** W12-watch's missed/stale counts and

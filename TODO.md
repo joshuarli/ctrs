@@ -19,15 +19,6 @@ Next: 211
 - **Fix with:** orchestrate
 - **Effort:** M
 
-### CTRS-210 · P2 · fchmodat on a bind mount fails with EPERM after mount reconciliation hits its entry limit
-
-- **Area:** Bind mounts · virtiofs
-- **Where:** macOS engine at fa1b4ed, private engine on m1-max (CTRS_ROSETTA=off); bind mount of a large build tree
-- **Problem:** During zig-build's arm64 functional matrix (Zig's `zig build test-functional`, two concurrent containers writing tens of thousands of cache files under a bind-mounted checkout), 99 steps failed with Zig's `failed to enable executable permissions: PermissionDenied`, i.e. `fchmodat(dirfd, path, 0744, 0)` returned EPERM on a just-linked `test.wasm` in the bind mount. The host copy of that file afterwards shows mode 0755. While the failures happened the daemon logged `bind mount change notifications were lost; the guest revalidates` and `bind mount reconciliation reached its entry limit` (limit 20000). Isolated probes in a fresh container (create, write, rename, then chmod; fchmod on O_WRONLY and O_RDONLY fds) all succeed, so the failure needs the overflowed-reconciliation state.
-- **Recommendation:** Reproduce by writing more than 20000 files under a bind mount from one container while another chmods freshly renamed files there, and check whether the guest serves stale attributes or ownership after reconciliation overflows. A chmod must not fail with EPERM on a file the container user owns; either keep attributes coherent past the limit or invalidate them on overflow.
-- **Fix with:** none
-- **Effort:** M
-
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
 - **Area:** Needs environment · ARM64 qualification
