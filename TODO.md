@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 224
+Next: 228
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -118,6 +118,24 @@ Next: 224
 - **Fix with:** root-cause
 - **Effort:** S
 
+### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
+
+- **Area:** bind mounts · virtiofs
+- **Where:** tests/e2e.sh bind-create-0200; guest/kernel/patches/0003, 0011, 0018 (FUSE create/owner paths)
+- **Problem:** e2e bind-create-0200 (root chmod of a new mode-0200 file on a Mac bind mount) fails intermittently with EACCES: 1 of 30 trials on the 7.3.7 guest and 6 of 30 on 6.18.58 (CTRS-223 lane, 2026-11-30).
+- **Recommendation:** Trace the FUSE requests of a failing trial (permission check against a stale attribute after create) and fix the guest patch or the host's virtiofs answer; keep a looped regression check.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-225 · P3 · Re-creating a name within ~0.5 s of a Mac-side delete fails with ENOENT
+
+- **Area:** bind mounts · virtiofs
+- **Where:** guest/kernel/patches/0007 (negative entry timeout), 0012-0016 (watch recovery)
+- **Problem:** In a container, creating a file whose name was deleted on the Mac less than about 0.5 s earlier fails with ENOENT: 8 of 8 trials on both 6.18.58 and 7.3.7; 0 of 8 after 1.5 s (CTRS-223 lane, 2026-11-30).
+- **Recommendation:** Find the cached negative or stale entry that answers the create and invalidate it on the host change event; add an e2e case for delete-then-create.
+- **Fix with:** root-cause
+- **Effort:** S
+
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
@@ -205,6 +223,24 @@ Next: 224
 - **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
 - **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
 - **Recommendation:** Fix the three lints and lint the feature build too.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
+
+- **Area:** tests · bind mounts
+- **Where:** tests/watch-recovery.sh
+- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30).
+- **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-227 · P4 · Recheck conformance fixtures that describe 6.18.58 behaviour on 7.3.7
+
+- **Area:** tests · conformance
+- **Where:** conformance/fixtures/netns-localnet.sh:7, conformance/fixtures/README.md:26
+- **Problem:** Two conformance fixtures state guest behaviour as observed on Linux 6.18.58; the guest moved to 7.3.7 (CTRS-223) and they were not re-run.
+- **Recommendation:** Run the fixtures on the 7.3.7 guest and update the stated behaviour and version.
 - **Fix with:** none
 - **Effort:** S
 
