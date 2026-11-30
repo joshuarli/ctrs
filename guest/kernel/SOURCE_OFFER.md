@@ -7,9 +7,10 @@ rebuild the shipped kernel exactly.
 
 The exact upstream tarball is:
 
-`https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-<version>.tar.xz`
+`https://cdn.kernel.org/pub/linux/kernel/v<major>.x/linux-<version>.tar.xz`
 
-where `<version>` is the `KVER` pinned in `guest/kernel/build.sh`. The archive
+where `<version>` is the `KVER` pinned in `guest/kernel/build.sh` (7.3.7) and
+`<major>` is its first number. The archive
 with the ctrs patches already applied is reproducible from this checkout with:
 
 ```sh

@@ -19,15 +19,6 @@ Next: 224
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-223 · P2 · Move the guest kernel to the latest stable line
-
-- **Area:** guest kernel · security
-- **Where:** guest/kernel/build.sh (KVER 6.18.58), guest/kernel/ctrs.config, guest/kernel/patches/0001-0019, guest/kernel/SOURCE_OFFER.md
-- **Problem:** The guest runs 6.18.58; kernel.org lists stable 7.3.7, 7.2.15 and longterm 6.18.66 (2026-11-30). The owner wants the guest on the latest kernel for security fixes. Measured by the CTRS-20 lane: 7.2.15 and 7.3.7 build and boot with ctrs's patches rebased, but ctrs.config does not apply unchanged on 7.x (on arm64 CONFIG_PREEMPT_VOLUNTARY needs !ARCH_HAS_PREEMPT_LAZY since v7.0; MEMORY_BALLOON, BALLOON_COMPACTION and NF_CT_PROTO_UDPLITE are gone), and 10 of the 19 patches need rebasing or dropping on 7.3.7 (0014-0018, the fsnotify watch-recovery and virtiofs patches, reject every or most hunks). 6.18.66 applies all but 0017 (one hunk) and still needs 0019. A non-LTS line means re-porting the patches every stable cycle.
-- **Recommendation:** Decide the line (latest stable 7.3.y, re-ported each cycle, or longterm 6.18.y point releases); port the config (preemption model) and patches, dropping 0019 where upstream 118a2cf4 is present; requalify with tests/kernel-features.sh, tests/sched-fifo-progress.sh, e2e bind-inotify-* and the full e2e and compat-semantics suites; record the decision and update SOURCE_OFFER.md.
-- **Fix with:** architect
-- **Effort:** L
-
 ### CTRS-14 · P3 · Kache hashes the sparse guest disk during Rust builds
 
 - **Area:** Needs environment · build wrapper

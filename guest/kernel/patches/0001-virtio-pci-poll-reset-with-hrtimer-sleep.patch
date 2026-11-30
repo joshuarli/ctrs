@@ -4,15 +4,15 @@
 # Polling with a 10-50 us hrtimer sleep cuts ~30 ms from boot.
 --- a/drivers/virtio/virtio_pci_modern.c
 +++ b/drivers/virtio/virtio_pci_modern.c
-@@ -556,7 +556,7 @@
+@@ -562,7 +562,7 @@
  	 * including MSI-X interrupts, if any.
  	 */
  	while (vp_modern_get_status(mdev))
 -		msleep(1);
 +		usleep_range(10, 50);
  
- 	vp_modern_avq_cleanup(vdev);
- 
+ 	/* Flush pending VQ/configuration callbacks. */
+ 	vp_synchronize_vectors(vdev);
 --- a/drivers/virtio/virtio_pci_modern_dev.c
 +++ b/drivers/virtio/virtio_pci_modern_dev.c
 @@ -535,10 +535,10 @@

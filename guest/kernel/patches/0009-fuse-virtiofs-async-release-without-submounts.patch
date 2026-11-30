@@ -5,7 +5,7 @@
 # none) releases in the background, as other FUSE transports do.
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
-@@ -380,7 +380,8 @@
+@@ -385,7 +385,8 @@
  	 * before commencing with fs shutdown doesn't work if submounts are
  	 * used.
  	 */

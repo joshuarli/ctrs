@@ -8,7 +8,7 @@
 # Runs inside a Debian container and writes /out/Image (/out/Image-16k) or
 # /out/bzImage, with the kernel's .config beside it.
 set -eu
-KVER="${KVER:-6.18.58}"
+KVER="${KVER:-7.3.7}"
 KARCH="${KARCH:-arm64}"
 KPAGES="${KPAGES:-4k}"
 case "$KARCH-$KPAGES" in
@@ -25,7 +25,7 @@ case "$KARCH-$(uname -m)" in
 esac
 apt-get update -qq && apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev dwarves curl xz-utils python3 $pkgs >/dev/null
 cd /build
-[ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz" | tar xJ; }
+[ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; curl -fsSL -o "linux-$KVER.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz" && tar xJf "linux-$KVER.tar.xz" && rm "linux-$KVER.tar.xz"; }
 cd "linux-$KVER"
 # ctrs's kernel patches. On a cached tree, reverse them newest first (later
 # patches change files earlier ones create), then apply them all in order.

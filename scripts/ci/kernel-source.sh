@@ -12,7 +12,7 @@ kver=$(sed -n 's/^KVER="${KVER:-\([^}]*\)}"/\1/p' guest/kernel/build.sh)
 [ -n "$kver" ] || { echo "could not read KVER from guest/kernel/build.sh" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kver.tar.xz" -o "$tmp/linux.tar.xz"
+curl -fsSL --retry 3 "https://cdn.kernel.org/pub/linux/kernel/v${kver%%.*}.x/linux-$kver.tar.xz" -o "$tmp/linux.tar.xz"
 tar -xJf "$tmp/linux.tar.xz" -C "$tmp"
 cd "$tmp/linux-$kver"
 for patch in "$root"/guest/kernel/patches/*.patch; do
@@ -23,7 +23,7 @@ cp "$root/guest/kernel/build.sh" "$root/guest/kernel/ctrs.config" "$root/guest/k
 cp -R "$root/guest/kernel/patches" ctrs/
 printf '%s\n' \
   "ctrs guest kernel corresponding source" \
-  "Upstream: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kver.tar.xz" \
+  "Upstream: https://cdn.kernel.org/pub/linux/kernel/v${kver%%.*}.x/linux-$kver.tar.xz" \
   "All patches in ctrs/patches have already been applied to this tree." \
   "Build with ctrs/build.sh as described in the ctrs repository." > ctrs/SOURCE
 mkdir -p "$(dirname "$out")"

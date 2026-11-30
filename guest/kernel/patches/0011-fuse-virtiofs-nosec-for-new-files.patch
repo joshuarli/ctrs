@@ -6,7 +6,7 @@
 # refresh and the VFS on any security.* setxattr.
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -733,6 +733,9 @@
+@@ -922,6 +922,9 @@
  		goto out_err;
  	}
  	kfree(forget);
@@ -14,5 +14,5 @@
 +	    !(inode->i_mode & (S_ISUID | S_ISGID)))
 +		inode->i_flags |= S_NOSEC;
  	d_instantiate(entry, inode);
- 	entry->d_time = epoch;
+ 	fuse_dentry_set_epoch(entry, epoch);
  	fuse_change_entry_timeout(entry, &outentry);

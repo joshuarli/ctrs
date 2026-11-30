@@ -549,7 +549,7 @@ mod tests {
         for option in ["CONFIG_SCHED_MC", "CONFIG_ARM64_USE_LSE_ATOMICS", "CONFIG_UPROBE_EVENTS", "CONFIG_PREEMPT", "CONFIG_HZ_1000"] {
             assert!(!config.lines().any(|l| l.trim() == format!("{option}=y")), "{option} is enabled");
         }
-        assert!(config.lines().any(|l| l.trim() == "CONFIG_PREEMPT_VOLUNTARY=y"));
+        assert!(config.lines().any(|l| l.trim() == "CONFIG_PREEMPT_LAZY=y"));
         assert!(config.lines().any(|l| l.trim() == "CONFIG_ARM64_4K_PAGES=y"), "the default kernel keeps 4 KiB pages");
         let pages = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest/kernel/ctrs-16k.config")).unwrap();
         let set: Vec<&str> = pages.lines().filter(|l| l.starts_with("CONFIG_")).collect();

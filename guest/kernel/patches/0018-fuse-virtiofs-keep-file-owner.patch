@@ -11,9 +11,68 @@
 # CAP_DAC_OVERRIDE), and an entry introduced or refreshed by such a reply is
 # left stale so the next lookup by the user that really uses the file names
 # that user.
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -360,6 +360,23 @@
+ }
+ 
+ /*
++ * Apple's virtiofs server names the process that issued the request as the
++ * owner of every file in the share, so a reply that names root says nothing
++ * about the file: it came from a lookup made with root's credentials (the
++ * agent's change notifications, the watch-recovery walk, or any root
++ * process). Such an entry is left stale, so the next lookup -- by the
++ * process that really uses the file -- names that user instead, and that
++ * user's chmod or create is not refused for as long as the answer would
++ * otherwise be cached.
++ */
++static bool fuse_entry_named_by_root(struct inode *dir, struct inode *inode,
++				     const struct fuse_entry_out *outarg)
++{
++	return inode && !strcmp(dir->i_sb->s_type->name, "virtiofs") &&
++	       outarg->attr.uid == 0;
++}
++
++/*
+  * Same as fuse_invalidate_entry_cache(), but also try to remove the
+  * dentry from the hash
+  */
+@@ -469,7 +486,10 @@
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
+-		fuse_change_entry_timeout(entry, &outarg);
++		if (fuse_entry_named_by_root(dir, inode, &outarg))
++			fuse_invalidate_entry_cache(entry);
++		else
++			fuse_change_entry_timeout(entry, &outarg);
+ 		fuse_dentry_set_epoch(entry, epoch);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+@@ -559,7 +579,10 @@
+ 	forget_all_cached_acls(inode);
+ 	fuse_change_attributes(inode, &outarg.attr, NULL,
+ 			       ATTR_TIMEOUT(&outarg), attr_version);
+-	fuse_change_entry_timeout(entry, &outarg);
++	if (fuse_entry_named_by_root(dir, inode, &outarg))
++		fuse_invalidate_entry_cache(entry);
++	else
++		fuse_change_entry_timeout(entry, &outarg);
+ 	return 0;
+ }
+ 
+@@ -819,7 +842,7 @@
+ 
+ 	entry = newent ? newent : entry;
+ 	fuse_dentry_set_epoch(entry, epoch);
+-	if (outarg_valid)
++	if (outarg_valid && !fuse_entry_named_by_root(dir, inode, &outarg))
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	else
+ 		fuse_invalidate_entry_cache(entry);
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
-@@ -369,6 +369,24 @@
+@@ -355,6 +355,24 @@
  	inode->i_ino     = fuse_squash_ino(attr->ino);
  	inode->i_mode    = (inode->i_mode & S_IFMT) | (attr->mode & 07777);
  	set_nlink(inode, attr->nlink);
@@ -38,62 +97,3 @@
  	inode->i_uid     = make_kuid(fc->user_ns, attr->uid);
  	inode->i_gid     = make_kgid(fc->user_ns, attr->gid);
  	inode->i_blocks  = attr->blocks;
---- a/fs/fuse/dir.c
-+++ b/fs/fuse/dir.c
-@@ -172,6 +172,23 @@
- }
- 
- /*
-+ * Apple's virtiofs server names the process that issued the request as the
-+ * owner of every file in the share, so a reply that names root says nothing
-+ * about the file: it came from a lookup made with root's credentials (the
-+ * agent's change notifications, the watch-recovery walk, or any root
-+ * process). Such an entry is left stale, so the next lookup -- by the
-+ * process that really uses the file -- names that user instead, and that
-+ * user's chmod or create is not refused for as long as the answer would
-+ * otherwise be cached.
-+ */
-+static bool fuse_entry_named_by_root(struct inode *dir, struct inode *inode,
-+				     const struct fuse_entry_out *outarg)
-+{
-+	return inode && !strcmp(dir->i_sb->s_type->name, "virtiofs") &&
-+	       outarg->attr.uid == 0;
-+}
-+
-+/*
-  * Same as fuse_invalidate_entry_cache(), but also try to remove the
-  * dentry from the hash
-  */
-@@ -281,7 +298,10 @@
- 		fuse_change_attributes(inode, &outarg.attr, NULL,
- 				       ATTR_TIMEOUT(&outarg),
- 				       attr_version);
--		fuse_change_entry_timeout(entry, &outarg);
-+		if (fuse_entry_named_by_root(dir, inode, &outarg))
-+			fuse_invalidate_entry_cache(entry);
-+		else
-+			fuse_change_entry_timeout(entry, &outarg);
- 		entry->d_time = epoch;
- 	} else if (inode) {
- 		fi = get_fuse_inode(inode);
-@@ -371,7 +391,10 @@
- 	forget_all_cached_acls(inode);
- 	fuse_change_attributes(inode, &outarg.attr, NULL,
- 			       ATTR_TIMEOUT(&outarg), attr_version);
--	fuse_change_entry_timeout(entry, &outarg);
-+	if (fuse_entry_named_by_root(dir, inode, &outarg))
-+		fuse_invalidate_entry_cache(entry);
-+	else
-+		fuse_change_entry_timeout(entry, &outarg);
- 	return 0;
- }
- 
-@@ -629,7 +652,7 @@
- 
- 	entry = newent ? newent : entry;
- 	entry->d_time = epoch;
--	if (outarg_valid)
-+	if (outarg_valid && !fuse_entry_named_by_root(dir, inode, &outarg))
- 		fuse_change_entry_timeout(entry, &outarg);
- 	else
- 		fuse_invalidate_entry_cache(entry);

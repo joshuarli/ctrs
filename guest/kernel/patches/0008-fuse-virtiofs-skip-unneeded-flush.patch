@@ -6,14 +6,14 @@
 # lock support) FLUSH has nothing left to do, so skip it on virtiofs.
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
-@@ -484,6 +484,10 @@
- 
- 	err = 0;
+@@ -491,6 +491,10 @@
  	if (fm->fc->no_flush)
-+		goto inval_attr_out;
-+
-+	if (fm->fc->no_lock && !locks_inode_context(inode) &&
-+	    !strcmp(inode->i_sb->s_type->name, "virtiofs"))
  		goto inval_attr_out;
  
++	if (fm->fc->no_lock && !locks_inode_context(inode) &&
++	    !strcmp(inode->i_sb->s_type->name, "virtiofs"))
++		goto inval_attr_out;
++
  	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.fh = ff->fh;
+ 	inarg.lock_owner = fuse_lock_owner_id(fm->fc, id);

@@ -484,7 +484,7 @@ fn kernel_version() -> String {
     GUEST_KERNEL.to_owned()
 }
 
-const GUEST_KERNEL: &str = "6.18-ctrs";
+const GUEST_KERNEL: &str = "7.3-ctrs";
 
 #[cfg(target_os = "linux")]
 fn linux_kernel_release() -> Option<String> {

@@ -1,6 +1,6 @@
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -306,12 +306,13 @@
+@@ -494,12 +494,13 @@
   * change: 1 if the guest changed the inode and the host's entry maps the
   * name to the same node with the cached (valid) size, mtime and ctime; 0
   * if it is the same node but otherwise (the cached attributes are
@@ -18,7 +18,7 @@
  	struct inode *inode = d_inode(entry);
  	struct fuse_forget_link *forget;
  	struct fuse_entry_out outarg;
-@@ -322,27 +323,36 @@
+@@ -510,26 +511,36 @@
  	bool same;
  	int err;
  
@@ -34,13 +34,12 @@
 -		return -1;
 +		return -ENOMEM;
  	attr_version = fuse_get_attr_version(fm->fc);
--	fuse_lookup_init(fm->fc, &args, get_node_id(dir), &entry->d_name,
--			 &outarg);
-+	fuse_lookup_init(fm->fc, &args, get_node_id(dir), name, &outarg);
+-	fuse_lookup_init(&args, get_node_id(dir), &entry->d_name, &outarg);
++	fuse_lookup_init(&args, get_node_id(dir), name, &outarg);
  	err = fuse_simple_request(fm, &args);
 +	if (read_seqcount_retry(&entry->d_seq, seq)) {
 +		if (!err && outarg.nodeid)
-+			fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
++			fuse_chan_queue_forget(fm->fc->chan, forget, outarg.nodeid, 1);
 +		else
 +			kfree(forget);
 +		return -EAGAIN;
@@ -51,24 +50,22 @@
 +		return err ? err : -ENOENT;
 +	}
 +	if (fuse_invalid_attr(&outarg.attr)) {
-+		fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
++		fuse_chan_queue_forget(fm->fc->chan, forget, outarg.nodeid, 1);
 +		return -EIO;
  	}
  	if (outarg.nodeid != get_node_id(inode) ||
 -	    fuse_invalid_attr(&outarg.attr) ||
  	    fuse_stale_inode(inode, outarg.generation, &outarg.attr)) {
- 		fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
+ 		fuse_chan_queue_forget(fm->fc->chan, forget, outarg.nodeid, 1);
 -		return -1;
 +		return -ESTALE;
  	}
  	spin_lock(&fi->lock);
  	fi->nlookup++;
-@@ -364,6 +374,30 @@
- 			       ATTR_TIMEOUT(&outarg), attr_version);
- 	fuse_change_entry_timeout(entry, &outarg);
+@@ -553,6 +564,30 @@
  	return 0;
-+}
-+
+ }
+ 
 +int fuse_host_entry_state(struct dentry *entry)
 +{
 +	struct name_snapshot name;
@@ -91,9 +88,11 @@
 +	release_dentry_name_snapshot(&name);
 +	dput(parent);
 +	return ret;
- }
- 
++}
++
  /*
+  * The host could not vouch for its change notifications (they were
+  * coalesced or dropped): every cached dentry is revalidated with the host
 --- a/fs/proc/ctrs_fsnotify.c
 +++ b/fs/proc/ctrs_fsnotify.c
 @@ -26,10 +26,12 @@
@@ -388,7 +387,7 @@
 +		}
 +	}
 +	if (recovery_active)
-+		queue_delayed_work(system_unbound_wq, &recovery_work, err ? HZ : 0);
++		queue_delayed_work(system_dfl_wq, &recovery_work, err ? HZ : 0);
 +	mutex_unlock(&recovery_mutex);
 +}
 +
@@ -402,7 +401,7 @@
 +		recovery_root.dentry = path->dentry->d_sb->s_root;
 +		path_get(&recovery_root);
 +		recovery_active = true;
-+		queue_delayed_work(system_unbound_wq, &recovery_work, 0);
++		queue_delayed_work(system_dfl_wq, &recovery_work, 0);
 +	}
 +	mutex_unlock(&recovery_mutex);
 +}

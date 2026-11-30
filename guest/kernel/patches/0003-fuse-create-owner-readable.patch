@@ -8,7 +8,7 @@
 # every FUSE mount in the guest; elsewhere the end result is the same.
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -640,6 +640,7 @@
+@@ -835,6 +835,7 @@
  	struct fuse_file *ff;
  	int epoch, err;
  	bool trunc = flags & O_TRUNC;
@@ -16,7 +16,7 @@
  
  	/* Userspace expects S_IFREG in create mode */
  	BUG_ON((mode & S_IFMT) != S_IFREG);
-@@ -658,6 +659,16 @@
+@@ -852,6 +853,16 @@
  	if (!fm->fc->dont_mask)
  		mode &= ~current_umask();
  
@@ -33,7 +33,7 @@
  	flags &= ~O_NOCTTY;
  	memset(&inarg, 0, sizeof(inarg));
  	memset(&outentry, 0, sizeof(outentry));
-@@ -729,6 +740,16 @@
+@@ -923,6 +934,16 @@
  			truncate_pagecache(inode, 0);
  		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
  			invalidate_inode_pages2(inode->i_mapping);
