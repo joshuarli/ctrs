@@ -179,6 +179,21 @@ pub fn clear_inheritable_caps() -> io::Result<()> {
     capset(&data)
 }
 
+/// After a switch to a non-root user with `PR_SET_KEEPCAPS`: the permitted
+/// and effective sets become the container's capabilities (`mask`, bit N
+/// for capability N) within what the process still holds, and the
+/// inheritable set stays empty, as runc leaves a non-root container user.
+pub fn keep_user_caps(mask: u64) -> io::Result<()> {
+    let mut data = capget()?;
+    for (i, word) in data.iter_mut().enumerate() {
+        let allowed = (mask >> (32 * i)) as u32;
+        word.permitted &= allowed;
+        word.effective = word.permitted;
+        word.inheritable = 0;
+    }
+    capset(&data)
+}
+
 /// Writes the agent's start-failure line for `what` to `fd` and exits 127.
 /// Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {

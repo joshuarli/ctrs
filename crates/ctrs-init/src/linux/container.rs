@@ -1880,11 +1880,27 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     };
     super::seccomp::install(filter).unwrap_or_else(|e| fail("seccomp", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
+    // runc keeps the container's capabilities across the switch to a
+    // non-root user: its permitted and effective sets are the container's,
+    // so a program whose file capabilities grant one of them (caddy and
+    // coredns images `setcap cap_net_bind_service`) gets it at exec even
+    // under no-new-privileges, which only refuses gains beyond what the
+    // process already held. A plain setuid empties both sets.
+    let keep_caps = uid != 0 && (p.privileged || p.caps != 0);
+    if keep_caps {
+        // SAFETY: a plain prctl; exec clears the flag again.
+        if unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) } != 0 {
+            fail("capabilities", io::Error::last_os_error());
+        }
+    }
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
             fail("switch user", io::Error::last_os_error());
         }
+    }
+    if keep_caps {
+        sys::keep_user_caps(if p.privileged { u64::MAX } else { p.caps }).unwrap_or_else(|e| fail("capabilities", e));
     }
     if enter_as_user && let Err(e) = chdir(&p.cwd) {
         if console {
