@@ -90,6 +90,10 @@ kernel, `guest/out/Image-16k`, beside the default one. Its config is
 builds in its own `ctrs-kbuild-16k` volume. Release artifacts do not include
 it.
 
+The release workflow builds the arm64 guest assets at the release commit.
+It packages them with `.github/workflows/scripts/package-guest.py`, preserving
+the sparse disk template. See [Install](install.md) for the release procedure.
+
 ## Use
 
 ```sh

@@ -1,36 +1,43 @@
 # Installing ctrs
 
-ctrs is not distributed as an installer; there is no pkg, no Homebrew tap,
-no systemd package, and no launchd service by default. You build or copy a
-single binary and run it. Everything ctrs writes lives in one private data
-root.
+ctrs runs without an installer or a default service. The macOS release
+contains the signed host binary and the guest assets.
 
 ## macOS (Apple Silicon)
 
-Build from source:
+Set `tag` to a release tag and run these commands in an empty directory. The
+binary and guest archive must come from the same release.
 
 ```sh
-cargo xtask host    # target/release/ctrs, ad-hoc signed with com.apple.security.virtualization,
-                    # and target/release/ctrs-client -> ctrs
-```
-
-or use a locally built `.work/release/ctrs-aarch64-apple-darwin` artifact
-from this repository (local builds only — there is no public download yet;
-see `docs/evidence/release.md` for its sha256 and entitlements).
-
-Then install the binary, its link and the guest assets, and start the
-engine:
-
-```sh
-mkdir -p ~/.local/bin ~/.local/share/ctrs/guest
-cp target/release/ctrs ~/.local/bin/ctrs       # or any directory on PATH
-ln -sf ctrs ~/.local/bin/ctrs-client           # beside ctrs; see "The ctrs-client link"
-cp guest/out/Image guest/out/initramfs.cpio ~/.local/share/ctrs/guest/
-cp -c guest/out/data.img ~/.local/share/ctrs/guest/   # an APFS clone of the sparse template
-export CTRS_GUEST_DIR=~/.local/share/ctrs/guest       # and in your shell profile
-ctrs engine start                              # or: ctrs daemon &
+set -eu
+tag=release-REPLACE_WITH_COMMIT
+base="https://github.com/joshuarli/ctrs/releases/download/$tag"
+curl -fLO "$base/SHA256SUMS"
+curl -fLO "$base/ctrs-aarch64-apple-darwin.zip"
+curl -fLO "$base/ctrs-guest-aarch64.tar.gz"
+awk '$2 == "ctrs-aarch64-apple-darwin.zip" { host++; print }
+     $2 == "ctrs-guest-aarch64.tar.gz" { guest++; print }
+     END { if (host != 1 || guest != 1) exit 1 }' SHA256SUMS > install.sha256
+shasum -a 256 -c install.sha256
+unzip ctrs-aarch64-apple-darwin.zip
+mkdir -p "$HOME/.local/bin" "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
+install -m 755 ctrs-aarch64-apple-darwin "$HOME/.local/bin/ctrs"
+ln -sf ctrs "$HOME/.local/bin/ctrs-client"
+tar -xzf ctrs-guest-aarch64.tar.gz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
+export CTRS_GUEST_DIR="${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
+export PATH="$HOME/.local/bin:$PATH"
+ctrs engine start
 ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
+
+Add `$HOME/.local/bin` to `PATH` and export `CTRS_GUEST_DIR` in your shell
+profile. Outside a checkout, ctrs does not automatically look in the install
+directory. The archive restores the 1 TiB disk template as a sparse file on
+APFS. Use a filesystem that supports sparse files and has room for the data
+written by the engine.
+
+To build from source, run `cargo xtask host`, `cargo xtask kernel`,
+`cargo xtask guest` and `cargo xtask disk`. See [Development](development.md).
 
 `ctrs client` is the engine's Docker-compatible client; Compose and buildx
 need [their plugins](#installing-the-client-plugins). No Docker CLI is
@@ -43,9 +50,8 @@ Requirements and notes:
   entitlement — the guest VM will not start without it. `cargo xtask host`
   does this for you (ad-hoc signature). If you re-sign with your own
   identity, keep the entitlement or the engine is useless.
-- The guest kernel and initramfs are required assets: build them with
-  `cargo xtask kernel`, `cargo xtask guest` (see `docs/development.md`).
-  They land in `guest/out/` (gitignored). A `ctrs` run from its checkout
+- The guest kernel, initramfs and disk template are required assets.
+  Source builds place them in `guest/out/` (gitignored). A `ctrs` run from its checkout
   finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`,
   which must hold `Image`, `initramfs.cpio` and the data disk template
   `data.img`.
@@ -179,9 +185,8 @@ cargo xtask linux --arch amd64   # target/linux-x86_64/release, with the same li
 cargo xtask linux --arch arm64   # cross-compiled on the build platform (Linux hosts)
 ```
 
-or use the locally prepared x86_64/aarch64 Linux artifacts recorded in
-`docs/evidence/release.md` (local builds only — there is no public download
-yet; see its sha256s). The binaries need a host with:
+or download the Linux binaries and `SHA256SUMS` from the same release.
+Verify their checksums before installing them. The binaries need a host with:
 
 - a kernel with clone3, cgroup v2, overlayfs, and nf_tables/rtnetlink
   (roughly 5.3+; the agent hand-encodes its netlink/nftables messages —
