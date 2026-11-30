@@ -100,15 +100,6 @@ Next: 216
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
-
-- **Area:** upstream · docker cli
-- **Where:** docker/cli cli-plugins/socket/socket.go (v29.10.0)
-- **Problem:** Past the 104-byte sun_path limit the CLI runs plugins without DOCKER_CLI_PLUGIN_SOCKET, ignores the first SIGINT and orphans buildx when it dies. ctrs client falls back to the per-user temp dir (C2).
-- **Recommendation:** Keep as an internal upstream draft in a laputa-systems fork per owned-tools; do not post upstream without consent.
-- **Fix with:** bug-report
-- **Effort:** S
-
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
