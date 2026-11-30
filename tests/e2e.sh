@@ -1037,6 +1037,12 @@ else
   skip_cases 'checks the macOS Ctrs BuildKit DNS relay' build-resolvconf build-no-public-resolver
 fi
 t build-dns "Address" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN nslookup example.com\n' > Dockerfile.lookup && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lookup . 2>&1"
+# A non-root user keeps the container's capabilities until exec, so a
+# program with file capabilities (caddy's and coredns's images setcap
+# cap_net_bind_service) gets them even under no-new-privileges, as with
+# runc. The host network keeps the kernel's unprivileged port floor.
+t cap-user-file-caps "bound 0000000000000400" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN apk add --no-cache libcap-setcap python3 >/dev/null && cp \$(readlink -f /usr/bin/python3) /usr/local/bin/bindpy && setcap cap_net_bind_service=+ep /usr/local/bin/bindpy\n' > Dockerfile.fcap && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.fcap -t ctrs-test/fcap . >/dev/null 2>&1 && $D run --rm --network host --user 10001:10001 --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges ctrs-test/fcap /usr/local/bin/bindpy -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 80)); print(\"bound\", open(\"/proc/self/status\").read().split(\"CapPrm:\")[1].split()[0])'"
+t cap-user-file-caps-refused "operation not permitted" $D run --rm --network host --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges ctrs-test/fcap /usr/local/bin/bindpy -c 'print(1)'
 t build-fails "exit code: 3" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
 printf 'FROM alpine\nENTRYPOINT ["/bin/echo"]\nCMD ["hello-from-image"]\n' > "$BD/Dockerfile.ep"
 code build-ep-cmd 0 env BUILDX_BUILDER="$BX" $D build -f "$BD/Dockerfile.ep" -t ctrs-test/ep-cmd "$BD"
@@ -1319,12 +1325,6 @@ t cap-add-net-admin "ok" "$BASH" -c "$D run --rm --cap-add NET_ADMIN alpine sh -
 t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
 t cap-inspect "NET_ADMIN]" "$BASH" -c "$D create --name capi --cap-add NET_ADMIN alpine >/dev/null; $D inspect -f '{{.HostConfig.CapAdd}}' capi; $D rm capi >/dev/null"
 code cap-unknown 125 $D run --rm --cap-add NOPE alpine true
-# A non-root user keeps the container's capabilities until exec, so a
-# program with file capabilities (caddy's and coredns's images setcap
-# cap_net_bind_service) gets them even under no-new-privileges, as with
-# runc. The host network keeps the kernel's unprivileged port floor.
-t cap-user-file-caps "bound 0000000000000400" "$BASH" -c "cd $BD && printf 'FROM alpine\nRUN apk add --no-cache libcap-setcap python3 >/dev/null && cp \$(readlink -f /usr/bin/python3) /usr/local/bin/bindpy && setcap cap_net_bind_service=+ep /usr/local/bin/bindpy\n' > Dockerfile.fcap && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build -f Dockerfile.fcap -t ctrs-test/fcap . >/dev/null 2>&1 && $D run --rm --network host --user 10001:10001 --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges ctrs-test/fcap /usr/local/bin/bindpy -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 80)); print(\"bound\", open(\"/proc/self/status\").read().split(\"CapPrm:\")[1].split()[0])'"
-t cap-user-file-caps-refused "operation not permitted" $D run --rm --network host --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges ctrs-test/fcap /usr/local/bin/bindpy -c 'print(1)'
 t read-only "Read-only file system" $D run --rm --read-only alpine touch /x
 t read-only-tmpfs "ok" "$BASH" -c "$D run --rm --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x && echo ok'"
 t read-only-volume "ok" "$BASH" -c "$D run --rm --read-only -v rovol:/data alpine sh -c 'touch /data/x && echo ok'; $D volume rm rovol >/dev/null"

@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 215
+Next: 216
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -188,6 +188,15 @@ Next: 215
 - **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host.
 - **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
 - **Fix with:** none
+- **Effort:** S
+
+### CTRS-215 · P3 · docker commit drops file capabilities (security.capability xattr)
+
+- **Area:** engine · images
+- **Where:** commit's layer diff and tar writer; seen on the native Linux engine (threadripper) at lane L1
+- **Problem:** A container that runs `setcap cap_net_bind_service=+ep` on a binary and is then committed yields an image whose binary has no file capabilities: running it as uid 10001 with --cap-add NET_BIND_SERVICE and no-new-privileges, a bind to port 80 on the host network fails with EACCES. The same binary built by BuildKit (RUN setcap in a Dockerfile) keeps its capability, so image unpack honours the xattr and only commit loses it. Docker's commit keeps xattrs in the layer tar (SCHILY.xattr.security.capability).
+- **Recommendation:** Carry security.* xattrs (at least security.capability) into commit's layer tar as PAX SCHILY.xattr records, and add an e2e case that commits a setcap'd binary and binds a low port with it.
+- **Fix with:** commit tar writer
 - **Effort:** S
 
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
