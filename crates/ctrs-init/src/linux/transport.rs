@@ -183,18 +183,64 @@ pub fn dial_nonblocking(port: u32) -> io::Result<Dialing> {
 }
 
 /// The host's own DNS servers, for a host process (no DHCP lease to ask).
-/// systemd-resolved's stub (127.0.0.53) is skipped for its upstreams.
+/// systemd-resolved's stub (127.0.0.53) is skipped for its upstreams: the
+/// agent asks them from the host's namespace, so a loopback address works
+/// there, but a container given it would ask itself.
 pub fn host_dns() -> Vec<[u8; 4]> {
+    resolvers(false)
+}
+
+/// The host's own DNS servers, loopback ones included: the agent asks them
+/// from the host's namespace, on the machine itself. A host whose
+/// /etc/resolv.conf names only 127.0.0.1 (unbound, dnsmasq, a stub) has
+/// nothing a container could use, and `host_dns` is then empty.
+pub fn host_dns_local() -> Vec<[u8; 4]> {
+    resolvers(true)
+}
+
+fn resolvers(loopback: bool) -> Vec<[u8; 4]> {
     let parse = |path: &str| -> Vec<[u8; 4]> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.strip_prefix("nameserver"))
             .filter_map(|ip| ip.trim().parse::<std::net::Ipv4Addr>().ok())
-            .filter(|ip| !ip.is_loopback())
+            .filter(|ip| loopback || !ip.is_loopback())
             .map(|ip| ip.octets())
             .collect()
     };
     let direct = parse("/etc/resolv.conf");
     if direct.is_empty() { parse("/run/systemd/resolve/resolv.conf") } else { direct }
+}
+
+/// The resolvers a host process's embedded DNS server forwards to: those a
+/// container may use, or, when the host has none of those (a loopback-only
+/// /etc/resolv.conf), the machine's own; and when it has none at all, the
+/// public resolver a container's resolv.conf falls back to, so lookups on a
+/// user network answer rather than time out.
+pub fn upstream(container: &[[u8; 4]], local: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    if !container.is_empty() {
+        return container.to_vec();
+    }
+    if !local.is_empty() {
+        return local.to_vec();
+    }
+    vec![[1, 1, 1, 1]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upstream;
+
+    #[test]
+    fn a_host_without_a_usable_nameserver_still_resolves() {
+        // A resolv.conf a container can use: it is used as it stands.
+        assert_eq!(upstream(&[[203, 0, 113, 53]], &[[127, 0, 0, 1]]), [[203, 0, 113, 53]]);
+        // Only loopback servers (unbound on the machine): the agent asks
+        // 127.0.0.1 from the host's own namespace.
+        assert_eq!(upstream(&[], &[[127, 0, 0, 1]]), [[127, 0, 0, 1]]);
+        // No resolv.conf at all: the public resolver a container's own
+        // resolv.conf falls back to, rather than no answer at all.
+        assert_eq!(upstream(&[], &[]), [[1, 1, 1, 1]]);
+    }
 }

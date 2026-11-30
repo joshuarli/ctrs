@@ -29,5 +29,10 @@ docker run --rm alpine echo hello
 ```
 
 Stopping the service sends SIGTERM, the same clean shutdown as for a
-foreground daemon, and escalates to SIGKILL after 30 seconds. The daemon
-log goes to `/var/log/ctrs.log`.
+foreground daemon, and escalates to SIGKILL after 30 seconds. It then waits
+(up to 60 s) for the engine's agent to finish exiting: the agent stops the
+containers after the daemon does, and on a busy disk that exit can sit in
+uninterruptible I/O while a container's overlayfs writes back. The next
+start would otherwise find the agent's data-root lock still held (CTRS-211).
+The wait needs `flock` (util-linux); without it the lock is not waited for.
+The daemon log goes to `/var/log/ctrs.log`.

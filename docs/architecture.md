@@ -92,6 +92,6 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |
-| Linux host proof | `tests/linux-host.sh` — needs Linux (N-1) |
+| Linux host proof | `tests/linux-host.sh` — needs Linux; qualified on one x86-64 Alpine host (N-1 closed, [decisions](decisions.md)) |
 | Firewall | netns fixtures in `conformance/fixtures/` (CTRS-11/13) — needs the guest VM or Linux root |
 | Guest kernel options | `guest::kernel_option_tests`, xtask `page_size_*`; `tests/guest-memory.sh` (huge pages, hugetlbfs, NUMA) and `tests/sched-fifo-progress.sh` in a container — need an engine |

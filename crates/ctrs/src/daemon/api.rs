@@ -1475,6 +1475,9 @@ impl io::Read for Decoded<'_> {
             // early; Go's compress/bzip2, which Docker decodes with, says
             // io.ErrUnexpectedEOF.
             Some(2) if self.program == "bzip2" && said.is_empty() => "unexpected EOF".to_owned(),
+            // BusyBox's bzip2 (Alpine's, and so a Linux host's) says the same
+            // of a cut stream, as `bzip2: bunzip error -3`, and exits 1.
+            Some(_) if self.program == "bzip2" && said.starts_with("bzip2: bunzip error") => "unexpected EOF".to_owned(),
             Some(c) => format!("exit status {c}: {said}"),
             None => format!("signal: killed: {said}"),
         };

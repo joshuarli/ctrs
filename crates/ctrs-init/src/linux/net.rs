@@ -188,6 +188,12 @@ pub fn host_uplink() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("no default route"))?;
     let index = netlink::index_of(&iface)?;
     sys::write_file("/proc/sys/net/ipv4/ip_forward", "1")?;
+    // The tunnel drivers are built in on most hosts, and each adds its idle
+    // fallback device (tunl0, gre0, ersat0 …) to every network namespace: a
+    // container would see them and a `--network none` one would not have
+    // loopback alone. They stay in the host's own namespace, as in the VM
+    // and as on a machine that loads the drivers as modules.
+    let _ = sys::write_file("/proc/sys/net/core/fb_tunnels_only_for_init_net", "1");
     // No host.docker.internal loopback redirect on a Linux host: it would
     // let containers reach the real machine's 127.0.0.1 services. host.docker
     // .internal maps to the bridge gateway instead (write_etc_files).

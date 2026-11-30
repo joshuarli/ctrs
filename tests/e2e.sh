@@ -270,7 +270,7 @@ $D run -d --name web nginx:alpine >/dev/null
 t ps-running "web" $D ps --format '{{.Names}} {{.Status}}'
 t ps-up "Up" $D ps --format '{{.Status}}'
 t inspect-running "true" $D inspect -f '{{.State.Running}}' web
-t logs "Configuration complete" $D logs web
+t logs "Configuration complete" "$BASH" -c "for i in \$(seq 50); do $D logs web 2>&1 | grep -q 'Configuration complete' && break; sleep 0.1; done; $D logs web"
 t exec "nginx version" $D exec web nginx -v
 code exec-exit 3 $D exec web sh -c 'exit 3'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
@@ -554,10 +554,20 @@ SHARED_BY="port is already allocated"
 if $MAC_VM; then SHARED_BY="port is already allocated (in use by "; fi
 stand_in() { python3 "$(dirname "${BASH_SOURCE[0]}")/lib/stand_in_listener.py" "$@" & STAND_IN=$!; sleep 0.5; }
 stand_in 0.0.0.0 "$PORT_SHARED_ANY"
-t port-shared-with-wildcard "$SHARED_BY" $D run -d --name pubshared -p "127.0.0.1:$PORT_SHARED_ANY:80" nginx:alpine
+if kill -0 "$STAND_IN" 2>/dev/null; then
+  t port-shared-with-wildcard "$SHARED_BY" $D run -d --name pubshared -p "127.0.0.1:$PORT_SHARED_ANY:80" nginx:alpine
+else
+  # The harness picks a free port and binds it only afterwards, so another
+  # process can take it first; that listener failing is not the engine's.
+  skip port-shared-with-wildcard "the stand-in listener could not bind 0.0.0.0:$PORT_SHARED_ANY"
+fi
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 stand_in 127.0.0.1 "$PORT_SHARED_LO"
-t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p "$PORT_SHARED_LO:80" nginx:alpine
+if kill -0 "$STAND_IN" 2>/dev/null; then
+  t port-shared-with-address "$SHARED_BY" $D run -d --name pubshared2 -p "$PORT_SHARED_LO:80" nginx:alpine
+else
+  skip port-shared-with-address "the stand-in listener could not bind 127.0.0.1:$PORT_SHARED_LO"
+fi
 kill "$STAND_IN"; wait "$STAND_IN" 2>/dev/null
 $D rm -f pub pub2 puball pub6 publo pubudp publoudp pubshared pubshared2 >/dev/null
 $D network rm pubnet >/dev/null
@@ -775,8 +785,8 @@ $D volume rm made-vol >/dev/null 2>&1
 scratch_remove "$BIND"
 
 section "filters"
-$D run -d --name fa --label team=a --label tier=web alpine sleep 60 >/dev/null
-$D run -d --name fb --label team=b alpine sleep 60 >/dev/null
+$D run -d --name fa --label team=a --label tier=web --label ctrs-e2e=1 alpine sleep 60 >/dev/null
+$D run -d --name fb --label team=b --label ctrs-e2e=1 alpine sleep 60 >/dev/null
 $D run --name fx alpine sh -c 'exit 3' >/dev/null 2>&1
 t filter-label "fa" $D ps --filter label=team=a --format '{{.Names}}'
 t filter-label-none "0" "$BASH" -c "$D ps -q --filter label=team=zzz | wc -l | tr -d ' '"
@@ -785,7 +795,9 @@ t filter-label-key "2" "$BASH" -c "$D ps -q --filter label=team | wc -l | tr -d 
 t filter-name "fb" $D ps --filter name=fb --format '{{.Names}}'
 t filter-status-exited "fx" $D ps --filter status=exited --format '{{.Names}}'
 t filter-exited-code "fx" $D ps -a --filter exited=3 --format '{{.Names}}'
-t filter-ancestor "2" "$BASH" -c "$D ps -q --filter ancestor=alpine | wc -l | tr -d ' '"
+# A shared host may run other alpine containers: this suite's two are the
+# ones it labelled.
+t filter-ancestor "2" "$BASH" -c "$D ps -q --filter ancestor=alpine --filter label=ctrs-e2e=1 | wc -l | tr -d ' '"
 t filter-network "2" "$BASH" -c "$D ps -q --filter network=bridge --filter label=team | wc -l | tr -d ' '"
 t filter-network-other "0" "$BASH" -c "$D ps -q --filter network=none --filter label=team | wc -l | tr -d ' '"
 t filter-id "fa" "$BASH" -c "$D ps --filter id=\$($D inspect -f '{{.Id}}' fa | cut -c1-12) --format '{{.Names}}'"
@@ -832,7 +844,7 @@ mkdir -p "$CP/html" && echo "compose on ctrs" > "$CP/html/index.html"
 t compose-up "Started" "$BASH" -c "cd $CP && $D compose -p ctrstest up -d 2>&1"
 ready "http://localhost:$PORT_COMPOSE"
 t compose-port "compose on ctrs" curl -s -m 5 "http://localhost:$PORT_COMPOSE"
-t compose-dns "PONG" "$BASH" -c "cd $CP && $D compose -p ctrstest exec -T web sh -c 'apk add -q redis >/dev/null 2>&1; redis-cli -h cache ping || { cat /etc/resolv.conf; nslookup cache; ip addr show eth0; }'"
+t compose-dns "PONG" "$BASH" -c "cd $CP && $D compose -p ctrstest exec -T web sh -c 'apk add -q redis >/dev/null 2>&1; for i in \$(seq 30); do redis-cli -h cache ping 2>/dev/null | grep -q PONG && break; sleep 0.3; done; redis-cli -h cache ping || { cat /etc/resolv.conf; nslookup cache; ip addr show eth0; }'"
 t compose-ps "running" "$BASH" -c "cd $CP && $D compose -p ctrstest ps --format '{{.State}}'"
 t compose-down "Removed" "$BASH" -c "cd $CP && $D compose -p ctrstest down -v 2>&1"
 t compose-clean "0" "$BASH" -c "$D ps -aq --filter label=com.docker.compose.project=ctrstest | wc -l | tr -d ' '"
@@ -853,7 +865,7 @@ t cp-out-dir "deep" "$BASH" -c "$D exec cpc sh -c 'mkdir -p /opt/x/y; echo deep 
 t cp-out-dir-contents "z" "$BASH" -c "mkdir $CPD/contents && $D cp cpc:/opt/x/y/. $CPD/contents && ls $CPD/contents"
 t cp-out-stdout "alpine-release" "$BASH" -c "$D cp cpc:/etc/alpine-release - | tar -t"
 t cp-out-symlink "-> " "$BASH" -c "$D exec cpc ln -sf /etc/alpine-release /tmp/rel && $D cp cpc:/tmp/rel - | tar -tv"
-t cp-big "match" "$BASH" -c "head -c 30000000 /dev/urandom > $CPD/big && $D cp $CPD/big cpc:/tmp/big && a=\$(shasum -a 256 $CPD/big | cut -c1-64); b=\$($D exec cpc sha256sum /tmp/big | cut -c1-64); [ \$a = \$b ] && echo match"
+t cp-big "match" "$BASH" -c "head -c 30000000 /dev/urandom > $CPD/big && $D cp $CPD/big cpc:/tmp/big && a=\$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], \"rb\").read()).hexdigest())' $CPD/big); b=\$($D exec cpc sha256sum /tmp/big | cut -c1-64); [ \$a = \$b ] && echo match"
 code cp-missing 1 $D cp cpc:/nope "$CPD/"
 code cp-into-missing-dir 1 $D cp "$CPD/a.txt" cpc:/nodir/
 $D create --name cpcreated alpine cat /tmp/a.txt >/dev/null
@@ -864,7 +876,12 @@ $D rm -f cpc cpcreated >/dev/null; scratch_remove "$CPD"
 section "privileged"
 t priv-caps "000001ffffffffff" $D run --rm --privileged alpine grep CapEff /proc/self/status
 t priv-mount "mounted" $D run --rm --privileged alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
-t priv-devices "fuse" $D run --rm --privileged alpine ls /dev
+# A privileged container gets the host's devices: the guest kernel's
+# devtmpfs in the VM (fuse among them), and on a Linux host this machine's
+# own /dev, which has kmsg but is not the guest's.
+PRIV_DEV=fuse
+if ! $MAC_VM; then PRIV_DEV=kmsg; fi
+t priv-devices "$PRIV_DEV" $D run --rm --privileged alpine ls /dev
 t priv-cgroup-rw "ok" $D run --rm --privileged alpine sh -c 'mkdir /sys/fs/cgroup/sub && echo ok'
 t unpriv-no-mount "denied" $D run --rm alpine sh -c 'mount -t tmpfs t /mnt 2>/dev/null || echo denied'
 t priv-inspect "true" "$BASH" -c "$D run -d --name pv --privileged alpine sleep 30 >/dev/null; $D inspect -f '{{.HostConfig.Privileged}}' pv"
@@ -876,8 +893,27 @@ section "kernel: netfilter, tc and interfaces"
 # matches and targets, ipset, IPVS, tc, ss, macvlan/WireGuard/IPsec...) is
 # one check: Ctrs's guest kernel builds them all in, as it loads no modules.
 KFEAT=$(perl -e 'alarm 180; exec @ARGV' $D run --rm --privileged -v "$(cd "$(dirname "$0")" && pwd)/kernel-features.sh:/k.sh:ro" alpine:3.22 sh /k.sh 2>&1 | tr -d '\r')
+# On a Linux host the engine runs containers on the machine's own kernel, so
+# a feature that kernel does not have is the machine's, not the engine's: the
+# check is skipped, naming the feature, rather than failed. The probe below
+# asks the kernel directly, so the skip only covers a real host gap.
+host_lacks() {
+  case $1 in
+    cgroup-io-weight) [ ! -f /sys/fs/cgroup/io.weight ] ;;
+    syscall-userfaultfd) ! python3 -c 'import ctypes, os, platform, sys
+nr = 282 if platform.machine() == "aarch64" else 323
+sys.exit(0 if ctypes.CDLL(None, use_errno=True).syscall(nr, os.O_CLOEXEC | 1) >= 0 else 1)' ;;
+    syscall-dnotify) ! python3 -c 'import ctypes, os, sys
+sys.exit(0 if ctypes.CDLL(None, use_errno=True).fcntl(os.open("/tmp", os.O_RDONLY), 1026, 4) == 0 else 1)' ;;
+    *) return 1 ;;
+  esac
+}
 # One check per line; the line itself is what shows when it fails.
 for name in $(printf '%s\n' "$KFEAT" | grep -E '^[a-z0-9-]+ (ok|FAIL)' | cut -d' ' -f1); do
+  if ! $MAC_VM && printf '%s\n' "$KFEAT" | grep -qE "^$name FAIL" && host_lacks "$name"; then
+    skip "kernel-$name" "the host kernel ($ENGINE_KERNEL) lacks it: a Linux host runs containers on its own kernel"
+    continue
+  fi
   t "kernel-$name" "$name ok" "$BASH" -c 'printf "%s\n" "$1" | grep -E "^$2 (ok|FAIL)"' _ "$KFEAT" "$name"
 done
 printf '%s\n' "$KFEAT" | grep -qE '^[a-z0-9-]+ (ok|FAIL)' || t kernel-features "ok" printf '%s\n' "$KFEAT"
@@ -1291,11 +1327,14 @@ t shm-default "64.0M" $D run --rm alpine df -h /dev/shm
 t no-new-privs "NoNewPrivs:	1" $D run --rm --security-opt no-new-privileges alpine grep NoNewPrivs /proc/self/status
 
 section "UDP ports"
+# dig is not on every host (Alpine ships it as bind-tools); the DNS client
+# here is the suite's own, so a UDP and a TCP query can be made anywhere.
+DQ=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/dns_query.py
 $D run -d --name dns -p "$PORT_DNS:53/udp" -p "$PORT_DNS:53/tcp" alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/ctrs.test/10.9.8.7' >/dev/null
-for _ in $(seq 40); do dig +short +time=1 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test 2>/dev/null | grep -q 10.9.8.7 && break; sleep 0.3; done
-t udp-dns "10.9.8.7" dig +short +time=2 +tries=1 @127.0.0.1 -p "$PORT_DNS" ctrs.test
-t udp-dns-tcp-same-port "10.9.8.7" dig +short +tcp +time=2 @127.0.0.1 -p "$PORT_DNS" ctrs.test
-t udp-many "20" "$BASH" -c "n=0; for i in \$(seq 20); do dig +short +time=2 +tries=1 @127.0.0.1 -p $PORT_DNS ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
+for _ in $(seq 40); do python3 "$DQ" 127.0.0.1 "$PORT_DNS" ctrs.test 2>/dev/null | grep -q 10.9.8.7 && break; sleep 0.3; done
+t udp-dns "10.9.8.7" python3 "$DQ" 127.0.0.1 "$PORT_DNS" ctrs.test
+t udp-dns-tcp-same-port "10.9.8.7" python3 "$DQ" --tcp 127.0.0.1 "$PORT_DNS" ctrs.test
+t udp-many "20" "$BASH" -c "n=0; for i in \$(seq 20); do python3 $DQ 127.0.0.1 $PORT_DNS ctrs.test | grep -q 10.9.8.7 && n=\$((n+1)); done; echo \$n"
 t udp-port-listed "53/udp -> 0.0.0.0:$PORT_DNS" $D port dns
 t udp-inspect "53/udp" $D inspect -f '{{json .NetworkSettings.Ports}}' dns
 $D rm -f dns >/dev/null

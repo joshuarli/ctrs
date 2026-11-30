@@ -105,6 +105,11 @@ pub struct Dns {
     /// Lookups the VM's resolver fails go through the host (in the VM; a
     /// Linux host's agent asks the host's resolvers itself).
     pub relay: bool,
+    /// A Linux host's own resolvers, asked from the host's namespace when
+    /// the container-facing list (`host_dns`) has nothing a container could
+    /// use, as on a machine whose /etc/resolv.conf names only 127.0.0.1.
+    /// Empty in the VM, where the lease's resolver answers.
+    pub host_upstream: Vec<[u8; 4]>,
     /// The host didn't take a relayed lookup: none are tried until then.
     relay_down_until: Option<Instant>,
 }
@@ -366,7 +371,7 @@ impl Dns {
         let id = u16::from_be_bytes([msg[0], msg[1]]);
         msg[0..2].copy_from_slice(&our.to_be_bytes());
         let may_relay = self.relay && own.is_none();
-        let dest = own.or(upstream.first().copied());
+        let dest = own.or(upstream.first().copied()).or(self.host_upstream.first().copied());
         // No resolver yet, or it can't be reached: the host, if allowed.
         let (sock, relayed) = match dest.and_then(|d| ask(d, &msg)) {
             Some(s) => (s, false),

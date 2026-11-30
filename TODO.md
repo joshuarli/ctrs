@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 211
+Next: 216
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -17,6 +17,15 @@ Next: 211
 - **Problem:** macOS is done: usr installs release-08ce635 with `sh sync tools ctrs` (tools/sync/ctrs.pin.json), the darwin layer links a `docker` launcher that runs `ctrs client` against the ctrs engine socket with ctrs's owned-tool footer, PATH puts ~/.local/bin ahead of sentry-devenv and OrbStack, and agent instructions state that docker is ctrs. The owner's Mac runs that release (wire protocol 12, API 1.54). Linux is not switched: the only synced Linux host, lisa, runs production containers on Docker Engine, and the server profile installs no ctrs.
 - **Recommendation:** Follow usr USR-161 (owner decision on lisa's services, then a server-profile ctrs install, an OpenRC engine service, a per-project migration and moving the launcher to the base layer).
 - **Fix with:** orchestrate
+- **Effort:** M
+
+### CTRS-211 · P2 · A restart can meet the previous agent's data-root lock while that agent is in uninterruptible I/O
+
+- **Area:** engine · service · Linux host
+- **Where:** `crates/ctrs-init/src/linux/mod.rs` `take_over`; `examples/openrc/ctrs`; seen on threadripper (7.2.9-2-stable) on 2026-11-30
+- **Problem:** After the daemon stops, its agent exits through `container::sweep` and unmounting container roots; on a disk busy with other work that exit sits in `ovl_sync_fs` → `sync_filesystem` → `wb_wait_for_completion` (confirmed with `sudo cat /proc/<agent>/stack`, state `D`), where no signal reaches it, so it holds `/var/lib/ctrs/agent.lock`. A start inside that window boots an agent that finds the lock held, gives up after 8 s, and exits with `another ctrs engine is running on this machine (agent N, daemon 1)`, which the daemon reports as `VM did not boot error=guest stopped before connecting: Some("the agent exited: exit status: 1")`; the first container request after the restart fails (a later request, a second later, succeeds). `examples/openrc/ctrs stop_post` now waits up to 60 s for the lock, which covers the OpenRC path. Reproduction: on an engine that has run containers, with the host's disk busy, `sudo rc-service ctrs stop; sudo rc-service ctrs start; docker run --rm alpine true`; the daemon log shows the pair of lines above. Production impact: not blocking lisa (a service restart is expected to take a moment, and the service now waits it out; restart-policy containers are started by the boot that follows within seconds), but a first request should not error.
+- **Recommendation:** Do not make the newcomer's boot depend on the old agent's lock when that agent's daemon is gone: the newcomer already sweeps the recorded cgroup, so it can wait for the lock (or take the store once the holder is an orphan) instead of exiting, and the daemon can retry the agent boot past its 10 s connect timeout. Keep the `stop_post` wait as the service-level guard.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -152,6 +161,42 @@ Next: 211
 - **Problem:** While a connectToPort connection host socket is full, VZ stops servicing every vsock connection and holds a vCPU (CTRS-187); listener-accepted connections only hold one credit.
 - **Recommendation:** Write an Apple Feedback draft with the minimal reproduction from the CTRS-187 decisions entry; the owner decides whether to send it.
 - **Fix with:** bug-report
+- **Effort:** S
+
+### CTRS-212 · P3 · The agent on a Linux host forks a writer for a fsnotify file the host has no `/proc` entry for
+
+- **Area:** bind mounts · fsnotify · Linux host
+- **Where:** `crates/ctrs-init/src/linux/fsnotify.rs` `start()`; host-process path
+- **Problem:** On a Linux host the guest kernel's `/proc/ctrs/fsnotify` does not exist, so every agent boot prints `ctrs-init: cannot open /proc/ctrs/fsnotify: No such file or directory (os error 2)` from a forked child that then sits reading a pipe nobody writes to (it inherits the agent's data-root lock descriptor, which is how the stale-agent diagnosis in CTRS-211 found it). Nothing needs it: a Linux host's containers see the host's filesystem through the host's own inotify, and no host-side FSEvents stream is relayed.
+- **Recommendation:** Skip `fsnotify::start()` (and its fork) when `transport::is_host_process()`, and say in the Linux notes that bind-mount changes reach containers through the host's inotify.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-213 · P3 · `docker history` fails when the layer-size cache misses a layer that changed without bumping the counter
+
+- **Area:** engine · images
+- **Where:** `crates/ctrs/src/daemon/engine.rs` `layer_sizes`/`measure_usage`/`unpacked_sizes`
+- **Problem:** On threadripper in the third full `tests/e2e.sh` run, `docker history --no-trunc --format '{{.CreatedBy}}' ctrs-test/committed:1` (the committed image in the rename/diff/export/commit/history section) failed with `the VM did not say how much layer sha256:9dedfd5ca6a5ebe1b98969bc448d0ece5d739901f08e600eb081aaae2446de91 takes unpacked`, although `/var/lib/ctrs/layers/9dedfd5c….done` exists and the same command passed in the two runs before it. The sizes are cached as `(layers_changed, map)`; a layer written to the store by something that does not bump `layers_changed` (a commit, a build through BuildKit, a prune) leaves the map incomplete while the cache still counts as current, so no second measurement happens. `layer_sizes` now drops the cache and measures once more before failing, which is defensive only; the counter's gaps are not fixed and no regression test reproduces the original miss.
+- **Recommendation:** Bump `layers_changed` from every writer of the layer store, or key the cached sizes to the store's contents; add a `history` case to the e2e commit section that runs twice.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
+
+- **Area:** tests · Linux host kernel
+- **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
+- **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host.
+- **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-215 · P3 · `image prune` reports reclaiming more than the blobs unique to the pruned image
+
+- **Area:** engine · images
+- **Where:** `crates/ctrs/src/daemon/engine.rs` (prune), `tests/compat-semantics.sh` `image-prune-reclaims-only-freed-blobs`
+- **Problem:** On a Linux host (threadripper, engine as root) the check that a prune reclaims exactly the blobs no other image keeps reports `SpaceReclaimed` 101887–101889 where the blobs unique to the pruned image (its commit layer of 100,000 random bytes, from `docker save`'s member list) are 0 bytes unshared at the join, while the two runs against the ctrs VM on macOS reported 0. The pruned image's layer is the only difference between the reports, so the engine's `SpaceReclaimed` appears to include the layer's *unpacked* size on a host whose layer store is on the host's own filesystem (the VM counts compressed blobs). The base image's rows still pass afterwards, so nothing shared is freed and no image or container is lost. Reproduction: `tests/compat-semantics.sh images` on a Linux host, or the same commit-then-prune sequence by hand.
+- **Recommendation:** Make `SpaceReclaimed` the sum of the blob sizes it frees, as Docker's containerd store reports it, and cover both an image whose layers are all shared and one with its own layer.
+- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR

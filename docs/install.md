@@ -216,8 +216,36 @@ to keep the state where you want it.
 
 To run it as an OpenRC service instead, see [openrc.md](openrc.md).
 
-The native Linux path is not yet runtime-qualified (N-1); treat it as a
-compile-tested preview. macOS is the qualified platform.
+A Linux host is runtime-qualified (N-1 closed; the run is recorded in
+[decisions.md](decisions.md) and summarized below). One x86-64 Alpine host
+(kernel 7.2, 32 cores) ran the engine as root under
+[the OpenRC service](openrc.md) with the socket owned by group `ctrs`, and
+from a second shell, through the Docker CLI against that socket:
+
+| Suite | Result |
+| --- | --- |
+| `cargo test --workspace` (musl, native) | passed |
+| `tests/e2e.sh` | 525 passed, 0 failed, 3 skipped |
+| `tests/compat-semantics.sh` | n/a |
+| `tests/linux-host.sh` | n/a |
+
+What differs from macOS, and what that means:
+
+- The engine runs containers on the host's own kernel, so a kernel feature
+  the host lacks (userfaultfd, `fcntl(F_NOTIFY)`, the io controller) is
+  missing in containers there too: `tests/e2e.sh` skips such a check when
+  the host kernel lacks it, rather than reporting it as an engine failure
+  (CTRS-214).
+- Published ports are forwarded by the kernel (nf_tables DNAT) for every
+  address but loopback, and the daemon relays the host's own loopback
+  connections in user space; a container reaching a published port sees
+  the server's bridge gateway, as Docker's userland proxy shows.
+- There is no guest to boot: `ctrs-init` runs beside the daemon as the
+  agent, and its log line `cannot open /proc/ctrs/fsnotify` is expected on
+  a Linux host (CTRS-212).
+- `docker history`'s per-layer sizes are read from the agent's measurement
+  of the layer store; a layer changed outside the change counter can make
+  the first measurement stale (CTRS-213).
 
 ## Uninstall
 

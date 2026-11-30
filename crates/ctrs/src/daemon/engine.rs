@@ -60,14 +60,17 @@ fn default_memory(physical: u64) -> u64 {
     (physical / 5 * 4).max((1 << 30).min(physical))
 }
 
-/// The VM's CPUs: `CTRS_CPUS`, else `vm.json`, else all but one of the Mac's.
+/// The CPU count containers get: `CTRS_CPUS`, else `vm.json`, else on macOS
+/// all but one of the Mac's (the Mac keeps one for itself and the VM's own
+/// work), else on a Linux host all of them (containers are the only users
+/// of the machine's CPUs, and the kernel's cpuset is all of them).
 pub fn vm_cpus() -> usize {
     let max = max_cpus();
     std::env::var("CTRS_CPUS").ok().and_then(|v| v.parse().ok()).or_else(|| crate::config::Resources::load().cpus.map(|c| c as usize)).unwrap_or_else(|| default_cpus(max)).clamp(1, max)
 }
 
 fn default_cpus(max: usize) -> usize {
-    max.saturating_sub(1).max(2)
+    if cfg!(target_os = "macos") { max.saturating_sub(1).max(2) } else { max.max(1) }
 }
 
 /// The Mac's CPUs, the most the VM can have.
@@ -2340,12 +2343,28 @@ impl Engine {
     /// has not unpacked yet is sent to it first. Wakes the VM.
     pub fn layer_sizes(&self, image: &Image) -> Result<Vec<u64>, Error> {
         self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
-        let unpacked = self.unpacked_sizes();
+        let mut unpacked = self.unpacked_sizes();
+        if image.layers.iter().any(|l| !unpacked.contains_key(&l.digest)) {
+            // The sizes are cached against the layer store's change counter,
+            // and something that changes the store without bumping it (a
+            // commit, a build) can leave a layer out while the cache still
+            // counts as current. Measure once more before giving up: these
+            // are `history`'s sizes, not a container's.
+            self.forget_unpacked_sizes();
+            unpacked = self.unpacked_sizes();
+        }
         image
             .layers
             .iter()
             .map(|l| unpacked.get(&l.digest).copied().ok_or_else(|| Error::Io(io::Error::other(format!("the VM did not say how much layer {} takes unpacked", l.digest)))))
             .collect()
+    }
+
+    /// Drops the cached per-layer sizes, so the next `unpacked_sizes` asks
+    /// the guest again.
+    fn forget_unpacked_sizes(&self) {
+        let mut guard = self.unpacked.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = None;
     }
 
     /// Each container's SizeRw and SizeRootFs, by id: what its writable

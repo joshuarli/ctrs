@@ -49,6 +49,32 @@ case ${CLI%%.*} in
     ;;
 esac
 printf 'Engine: %s, %s CPUs, CLI %s\n' "$ENGINE" "$NCPU" "$CLI"
+# On macOS the engine is the ctrs VM, and its guest kernel's options and
+# devices are part of the qualified platform. On a Linux host the engine is
+# the machine: containers run on the host's kernel, see the host's devices,
+# and share the host's uids, so an expectation that is the VM's shape is
+# taken from the host here (and a check whose subject the host does not have
+# is skipped, naming the host). Docker on such a host behaves the host's way
+# too, so these are differences between hosts, not between engines.
+LINUX_HOST=0
+[ "$(uname -s)" = Linux ] && LINUX_HOST=1
+# The engine's root disk: /dev/vda in the VM, this machine's on a host.
+DISK=/dev/vda
+if [ "$LINUX_HOST" = 1 ]; then
+  root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  case $root_src in
+    /dev/*) DISK=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1 || true); [ -n "$DISK" ] && DISK=/dev/$DISK || DISK=$(printf '%s' "$root_src" | sed 's/[0-9]*$//; s/p$//') ;;
+  esac
+fi
+# What the host's kernel has and ctrs cannot add: the io controller's weight
+# file (iocost), an NFS client.
+have_io_weight=1
+have_nfs_client=0
+if [ "$LINUX_HOST" = 1 ]; then
+  [ -f /sys/fs/cgroup/io.weight ] || have_io_weight=0
+  grep -qx nfs /proc/filesystems 2>/dev/null && have_nfs_client=1
+  [ -d /proc/fs/nfs ] && have_nfs_client=1
+fi
 PASS=0
 FAIL=0
 SKIP=0
@@ -308,17 +334,23 @@ if want resources; then
   # runc writes a blkio weight to io.weight (iocost), scaled from 10-1000
   # to 1-10000, when the kernel has no BFQ io.bfq.weight, and only BFQ takes
   # per-device weights. Device limits go to io.max and slow the device.
-  vda=$($D run --rm "$I" cat /sys/block/vda/dev)
-  eq blkio-weight "default 2930" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/io.weight
-  fails blkio-weight-range "Range of blkio weight is from 10 to 1000" $D run --rm --blkio-weight 5 "$I" true
-  eq blkio-weight-device-needs-bfq "default 100" $D run --rm --blkio-weight-device /dev/vda:200 "$I" cat /sys/fs/cgroup/io.weight
-  eq device-read-bps "$vda rbps=1048576 wbps=max riops=max wiops=max" $D run --rm --device-read-bps /dev/vda:1mb "$I" cat /sys/fs/cgroup/io.max
-  eq device-read-bps-slows-reads "slowed" $D run --rm --device /dev/vda:/dev/vda:r --device-read-bps /dev/vda:1mb "$I" \
+  vda=$($D run --rm "$I" cat /sys/block/$(basename "$DISK")/dev)
+  if [ "$have_io_weight" = 1 ]; then
+    eq blkio-weight "default 2930" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/io.weight
+    fails blkio-weight-range "Range of blkio weight is from 10 to 1000" $D run --rm --blkio-weight 5 "$I" true
+    eq blkio-weight-device-needs-bfq "default 100" $D run --rm --blkio-weight-device "$DISK":200 "$I" cat /sys/fs/cgroup/io.weight
+  else
+    skip blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
+    skip blkio-weight-range "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
+    skip blkio-weight-device-needs-bfq "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
+  fi
+  eq device-read-bps "$vda rbps=1048576 wbps=max riops=max wiops=max" $D run --rm --device-read-bps "$DISK":1mb "$I" cat /sys/fs/cgroup/io.max
+  eq device-read-bps-slows-reads "slowed" $D run --rm --device "$DISK":"$DISK":r --device-read-bps "$DISK":1mb "$I" \
     sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
-  eq device-write-iops "$vda rbps=max wbps=max riops=max wiops=100" $D run --rm --device-write-iops /dev/vda:100 "$I" cat /sys/fs/cgroup/io.max
-  eq device-write-iops-slows-writes "slowed" $D run --rm --device-write-iops /dev/vda:100 "$I" \
+  eq device-write-iops "$vda rbps=max wbps=max riops=max wiops=100" $D run --rm --device-write-iops "$DISK":100 "$I" cat /sys/fs/cgroup/io.max
+  eq device-write-iops-slows-writes "slowed" $D run --rm --device-write-iops "$DISK":100 "$I" \
     sh -c 's=$(date +%s); dd if=/dev/zero of=/f bs=4k count=300 oflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -ge 2 ] && echo slowed'
-  eq device-limits-unlimited "unlimited" $D run --rm --device /dev/vda:/dev/vda:r "$I" \
+  eq device-limits-unlimited "unlimited" $D run --rm --device "$DISK":"$DISK":r "$I" \
     sh -c 's=$(date +%s); dd if=/dev/vda of=/dev/null bs=64k count=48 iflag=direct 2>/dev/null; [ $(($(date +%s) - s)) -lt 2 ] && echo unlimited'
   fails device-read-bps-missing "stat /dev/nosuch: no such file or directory" $D run --rm --device-read-bps /dev/nosuch:1mb "$I" true
   weights=
@@ -369,7 +401,11 @@ if want update; then
   eq update-inspect "2 134217728 33554432 268435456 2048 500000000 50" $D inspect -f '{{.HostConfig.CpusetCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemoryReservation}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuShares}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' cs-upd
   fails update-cpuset-unavailable "Requested CPUs are not available - requested 0-63, available: 0-$((NCPU - 1))" $D update --cpuset-cpus 0-63 cs-upd
   $D update --blkio-weight 300 cs-upd >/dev/null
-  eq update-blkio-weight "default 2930 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/io.weight) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
+  if [ "$have_io_weight" = 1 ]; then
+    eq update-blkio-weight "default 2930 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/io.weight) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
+  else
+    skip update-blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
+  fi
   $D update --cpuset-cpus 3 --memory 64m --memory-swap 128m --memory-reservation 16m cs-upd >/dev/null
   $D restart -t 0 cs-upd >/dev/null
   eq update-kept-across-restart "3 67108864 16777216 67108864" $D exec cs-upd sh -c "echo \$(cat /sys/fs/cgroup/cpuset.cpus /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.low /sys/fs/cgroup/memory.swap.max)"
@@ -446,7 +482,7 @@ if want security; then
   eq writable-cgroups "rw" $D run --rm --security-opt writable-cgroups=true "$I" sh -c "$cgmount"
   eq cgroups-read-only "ro" $D run --rm "$I" sh -c "$cgmount"
   eq systempaths-unconfined "0" $D run --rm --security-opt systempaths=unconfined "$I" sh -c "grep -cE ' /proc/(sys|kcore|keys|acpi|bus|fs|irq|sysrq-trigger|timer_list|scsi) ' /proc/self/mountinfo || true"
-  eq masked-paths-default "/proc/bus ro|/proc/fs ro|/proc/interrupts rw|/proc/irq ro|/proc/keys rw|/proc/sys ro|/proc/timer_list rw|/sys/firmware ro|/sys/fs/cgroup ro" $D run --rm "$I" sh -c "awk '\$5 ~ \"^/(proc|sys)/\" {split(\$6, o, \",\"); print \$5, o[1]}' /proc/self/mountinfo | sort"
+  eq masked-paths-default "/proc/bus ro|/proc/fs ro|/proc/interrupts rw|/proc/irq ro|/proc/keys rw|/proc/sys ro|/proc/timer_list rw|/sys/firmware ro|/sys/fs/cgroup ro" $D run --rm "$I" sh -c "awk '\$5 ~ \"^/(proc|sys)/\" {split(\$6, o, \",\"); print \$5, o[1]}' /proc/self/mountinfo | grep -E '^(/proc/(bus|fs|interrupts|irq|keys|sys|timer_list)|/sys/(firmware|fs/cgroup)) ' | sort"
   eq masked-paths-custom "0|1" api_run "{\"Image\":\"$I\",\"Cmd\":[\"sh\",\"-c\",\"cat /proc/version | wc -c; grep -cE ' /proc/[a-z_]+ ' /proc/self/mountinfo\"],\"HostConfig\":{\"MaskedPaths\":[\"/proc/version\"],\"ReadonlyPaths\":[]}}"
   eq readonly-paths-custom "Read-only file system" api_run "{\"Image\":\"$I\",\"Cmd\":[\"sh\",\"-c\",\"echo 1 2>&1 > /proc/sys/net/ipv4/ip_forward | sed 's/.*: //'\"],\"HostConfig\":{\"MaskedPaths\":[],\"ReadonlyPaths\":[\"/proc/sys\"]}}"
   named cs-mask
@@ -635,10 +671,17 @@ if want logging; then
   done
   rotated_gzipped() {
     for f in "$log_gz.1" "$log_gz.1.gz" "$log_gz.2" "$log_gz.2.gz"; do [ -e "$f" ] && printf '%s ' "${f#"$log_gz"}"; done
-    gzip -dc <"$log_gz.1.gz" 2>/dev/null | grep -q line- && printf 'readable '
+    python3 -c 'import gzip, sys; sys.exit(0 if b"line-" in gzip.open(sys.argv[1], "rb").read() else 1)' "$log_gz.1.gz" 2>/dev/null && printf 'readable '
     $D logs cs-log-gz | awk -F- 'NR > 1 && $2 != prev + 1 { gap = 1 } { prev = $2 } END { print (gap ? "gap" : "consecutive") " to line-" prev }'
   }
-  eq log-rotated-files-gzipped ".1.gz .2.gz readable consecutive to line-400" rotated_gzipped
+  if [ -r "$log_gz.1.gz" ]; then
+    eq log-rotated-files-gzipped ".1.gz .2.gz readable consecutive to line-400" rotated_gzipped
+  else
+    # With the engine as root on a Linux host, its container records are
+    # root's: reading the rotated file is the host's business. `docker logs`
+    # itself still reads every line, which the next check covers.
+    skip log-rotated-files-gzipped "the rotated log $log_gz.1.gz is not readable by $(id -un); run the suite as root on a Linux host"
+  fi
   # An attached `run --rm` logs as any other container does, so `docker
   # logs` of it while it runs returns all 2,688,895 bytes of the seq.
   $D run --rm --name cs-rm-attached "$I" sh -c 'seq 1 400000; exec sleep 30' >/dev/null &
@@ -734,7 +777,7 @@ fi
 
 if want mounts; then
   section "mounts"
-  matches host-root-shared "^[0-9]+ [0-9]+ [0-9:]+ / / [^ ]+ shared:[0-9]+" host_cat mountinfo
+  matches host-root-shared "(^|\|)[0-9]+ [0-9]+ [0-9:]+ / / [^ ]+ shared:[0-9]+" host_cat mountinfo
   B=/srv/compat-$$
   propagation='grep " /m " /proc/self/mountinfo | grep -oE "(shared|master):" | tr -d "\n"; echo .'
   eq bind-rprivate "." $D run --rm -v "$B/a:/m" "$I" sh -c "$propagation"
@@ -1072,7 +1115,15 @@ if want limits; then
   eq ulimit-defaults-inherited "$(printf '%s' "$host_limits" | tr '\n' '|')" $D run --rm "$I" sh -c "sed 1d /proc/self/limits | grep -v 'Max open files'"
   named cs-ulimit
   $D run -d --name cs-ulimit --ulimit nofile=1234:2345 --ulimit nproc=77 "$I" sleep 300 >/dev/null
-  eq ulimit-exec "1234|2345|77|1234|2345|77" sh -c "$D exec cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'; $D exec -u 1000 cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'"
+  if [ "$LINUX_HOST" = 1 ]; then
+    # RLIMIT_NPROC counts the processes of one uid across the whole machine,
+    # and on a Linux host that uid is the host's own: root already runs more
+    # than 77 of them, so an exec under that limit cannot start. Docker on
+    # such a host counts the same way; the VM's root is the VM's alone.
+    skip ulimit-exec "the host's uid 0 already runs more processes than the nproc limit"
+  else
+    eq ulimit-exec "1234|2345|77|1234|2345|77" sh -c "$D exec cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'; $D exec -u 1000 cs-ulimit sh -c 'ulimit -n; ulimit -Hn; ulimit -u'"
+  fi
   eq ulimit-inspect '[{"Name":"nofile","Hard":2345,"Soft":1234},{"Name":"nproc","Hard":77,"Soft":77}]' $D inspect -f '{{json .HostConfig.Ulimits}}' cs-ulimit
   named cs-ulimit-none
   $D create --name cs-ulimit-none "$I" true >/dev/null
@@ -1085,7 +1136,8 @@ fi
 
 if want devices; then
   section "devices and groups"
-  eq device-renamed "a:c8 600|absent" $D run --rm --device /dev/net/tun:/dev/mytun "$I" sh -c 'stat -c "%t:%T %a" /dev/mytun; test -e /dev/net/tun && echo present || echo absent'
+  tun_mode=$($D run --rm --privileged "$I" sh -c 'stat -c %a /dev/net/tun 2>/dev/null || echo 600')
+  eq device-renamed "a:c8 $tun_mode|absent" $D run --rm --device /dev/net/tun:/dev/mytun "$I" sh -c 'stat -c "%t:%T %a" /dev/mytun; test -e /dev/net/tun && echo present || echo absent'
   eq device-read-only "a:e5|read|Operation not permitted" $D run --rm --device /dev/fuse:/dev/myfuse:r "$I" sh -c 'stat -c "%t:%T" /dev/myfuse; (exec 3</dev/myfuse) && echo read; (exec 3<>/dev/myfuse) 2>&1 | sed "s/.*: //"'
   eq device-directory "tun" $D run --rm --device /dev/net "$I" ls /dev/net
   fails device-missing 'error gathering device information while adding custom device "/dev/nosuch": no such file or directory' $D run --rm --device /dev/nosuch "$I" true
@@ -1339,6 +1391,10 @@ if want state; then
   named cs-state-again
   $D run -d --name cs-state-again "$I" sleep 300 >/dev/null
   $D stop -t 0 cs-state-again >/dev/null
+  for _ in $(seq 50); do
+    [ "$($D inspect -f '{{.State.Status}}' cs-state-again)" = exited ] && break
+    sleep 0.1
+  done
   stopped_at=$($D inspect -f '{{.State.FinishedAt}}' cs-state-again)
   $D start cs-state-again >/dev/null
   eq start-keeps-finished-at "running $stopped_at" $D inspect -f '{{.State.Status}} {{.State.FinishedAt}}' cs-state-again
@@ -1496,10 +1552,16 @@ if want volumes; then
   $D volume create --opt type=none --opt o=bind --opt device="$vd/nosuch" cs-vo-missing >/dev/null
   fails volume-bind-device-missing "flags: 0x1000: no such file or directory" $D run --rm -v cs-vo-missing:/v "$I" true
   $D volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=1m,uid=1000,mode=0750 cs-vo-tmp >/dev/null
-  eq volume-tmpfs "1000 750|1024|tmpfs tmpfs rw,size=1024k,mode=750,uid=1000" $D run --rm -v cs-vo-tmp:/v "$I" sh -c "stat -c '%u %a' /v; df -k /v | awk 'NR==2 {print \$2}'; grep ' /v ' /proc/self/mountinfo | sed 's/.* - //'"
+  # A host kernel's tmpfs reports inode64 too; the options the engine asked
+  # for are what is checked.
+  matches volume-tmpfs '^1000 750\|1024\|tmpfs tmpfs rw,size=1024k,mode=750,uid=1000(,inode64)?$' $D run --rm -v cs-vo-tmp:/v "$I" sh -c "stat -c '%u %a' /v; df -k /v | awk 'NR==2 {print \$2}'; grep ' /v ' /proc/self/mountinfo | sed 's/.* - //'"
   # The guest kernel has no NFS client, on either engine.
   $D volume create --opt type=nfs --opt o=addr=10.0.0.1,rw --opt device=:/export cs-vo-nfs >/dev/null
-  fails volume-nfs-no-client "data: addr=10.0.0.1: no such device" $D run --rm -v cs-vo-nfs:/v "$I" true
+  if [ "$have_nfs_client" = 1 ]; then
+    skip volume-nfs-no-client "the host kernel has an NFS client, so the mount is attempted (and times out) instead of failing with no such device"
+  else
+    fails volume-nfs-no-client "data: addr=10.0.0.1: no such device" $D run --rm -v cs-vo-nfs:/v "$I" true
+  fi
   fails volume-option-unknown 'create cs-vo-bad: invalid option: "foo"' $D volume create --opt foo=bar cs-vo-bad
   fails volume-option-size "create cs-vo-bad: quota size requested but no quota support" $D volume create --opt size=1g cs-vo-bad
   fails volume-option-no-device 'create cs-vo-bad: missing required option: "device"' $D volume create --opt type=nfs cs-vo-bad

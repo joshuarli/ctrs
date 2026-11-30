@@ -303,6 +303,9 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     // In the VM, lookups the gateway's resolver fails go through the host.
     let mut dns = super::dns::Dns::default();
     dns.relay = !host_process;
+    // A Linux host's agent asks DNS from the host's namespace, so it can use
+    // a resolver on the machine itself (127.0.0.1) that a container cannot.
+    dns.host_upstream = if host_process { super::transport::upstream(&host_dns, &super::transport::host_dns_local()) } else { Vec::new() };
     let forward = super::relay::listen()?;
     // host.docker.internal's relay to the Mac (VM only). A Linux host maps
     // that name to the bridge gateway and redirects nothing here, so the

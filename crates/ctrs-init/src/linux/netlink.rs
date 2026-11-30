@@ -682,6 +682,43 @@ fn bridge_published_masq_rule() -> Msg {
     rule
 }
 
+/// The same for containers reaching a published port with their own
+/// source address, on a Linux host, where the published ports are DNATed
+/// from any address:
+///
+/// ```text
+/// table ip ctrs {
+///   chain postrouting { type nat hook postrouting priority 100;
+///     iifgroup ctrs oifgroup ctrs ct status dnat masquerade
+///   }
+/// }
+/// ```
+///
+/// Without it a container on the same network as the server it reaches
+/// at the gateway's address answers the container's own address directly
+/// (never through this machine, so never translated back) and the
+/// connection hangs; one on another network has its address shown to the
+/// server, where Docker's proxy shows the server's gateway. Docker adds
+/// the same rule per network (`-A POSTROUTING -s <subnet> -d <subnet> -j
+/// MASQUERADE`); by interface group it covers every network, and leaves
+/// a machine outside ctrs's bridges (the LAN) with the client's own
+/// address, as Docker without its userland proxy does.
+fn bridge_hairpin_masq_rule() -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
+    rule.nest(4);
+    match_bridges(&mut rule, Side::In, true);
+    match_bridges(&mut rule, Side::Out, true);
+    // ct status => reg 1; reg 1 &= IPS_DST_NAT; cmp neq 0
+    rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 2).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &CT_STATUS_DNAT.to_ne_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "masq").end();
+    rule.end();
+    rule
+}
+
 /// Bits of `ct state` (NF_CT_STATE_BIT) and `ct status` (IPS_DST_NAT).
 const CT_ESTABLISHED: u32 = 1 << 1;
 const CT_RELATED: u32 = 1 << 2;
@@ -1065,6 +1102,11 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
             msgs.extend(dnat_rules("prerouting", d, local));
             msgs.extend(dnat_rules("output", d, local));
         }
+        if !dnat.is_empty() {
+            // A container reaching a published port: through the server's
+            // gateway, as Docker's proxy connects (see the rule).
+            msgs.push(bridge_hairpin_masq_rule());
+        }
         msgs.push(end);
         return nl.request(&mut msgs);
     }
@@ -1358,6 +1400,27 @@ mod tests {
         assert_eq!(get(&attrs(get(&exprs(&rules[0])[1].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes(), "not into one of ctrs's bridges");
         assert_eq!(be32(get(&exprs(&rules[1])[0].1, 2)), 0, "ct state");
         assert_eq!(be32(get(&exprs(&rules[2])[0].1, 2)), 2, "ct status");
+    }
+
+    #[test]
+    fn a_container_reaching_a_published_port_is_masqueraded() {
+        // A container connecting to a published port arrives on its bridge;
+        // the server must see its own gateway, and answer through this
+        // machine, or a connection to a server on the same network hangs.
+        let r = bridge_hairpin_masq_rule();
+        assert_eq!(names(&r), ["meta", "cmp", "meta", "cmp", "ct", "bitwise", "cmp", "masq"]);
+        let e = exprs(&r);
+        assert_eq!(be32(get(&e[0].1, 2)), 21, "meta iifgroup");
+        assert_eq!(get(&attrs(get(&e[1].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes(), "iifgroup ctrs");
+        assert_eq!(be32(get(&e[1].1, 2)), 0, "cmp eq");
+        assert_eq!(be32(get(&e[2].1, 2)), 22, "meta oifgroup");
+        assert_eq!(get(&attrs(get(&e[3].1, 3)), 1), BRIDGE_GROUP.to_ne_bytes(), "oifgroup ctrs");
+        assert_eq!(be32(get(&e[4].1, 2)), 2, "ct status");
+        assert_eq!(be32(get(&attrs(get(&e[5].1, 4)), 1)), CT_STATUS_DNAT, "IPS_DST_NAT");
+        assert_eq!(be32(get(&e[6].1, 2)), 1, "cmp neq");
+        assert_eq!(get(&attrs(get(&e[6].1, 3)), 1), &[0; 4], "a destination-NATed packet");
+        // and it translates: the last expression is the masquerade.
+        assert_eq!(get(&attrs(get(&e[7].1, 2)), 1), &[0; 4], "no flags");
     }
 
     #[test]

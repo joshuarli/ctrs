@@ -86,6 +86,15 @@ fn pump(mut from: File, shared: &Shared) {
                 g.chunks.push_back(buf[..n].to_vec());
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The copy sender writes every byte, then closes; the reader's
+            // last acknowledgement can reach that closed socket and come
+            // back as a reset. The close is the data's own end (this stream
+            // carries nothing but bytes, with no length in front), so a
+            // reset after the sender's last write is the end of the stream:
+            // without this a complete `docker export` ended the HTTP stream
+            // without its last chunk and the client reported `unexpected
+            // EOF` (seen on a Linux host, 2026-11-30).
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => g.tail = Tail::Ended,
             Err(e) => g.tail = Tail::Failed(e),
         }
         let done = !matches!(g.tail, Tail::Open);
@@ -196,6 +205,28 @@ mod tests {
         assert!((COPY_WINDOW / 4..=COPY_WINDOW).contains(&acked), "acknowledged {acked}");
         assert_eq!(got.len(), window + more);
         assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn a_sender_that_closes_ends_the_stream_with_every_byte() {
+        // A copy sender writes its bytes and closes: the reader sees all of
+        // them and then the end of the stream (never an error), which is what
+        // `docker export`'s tar and `docker cp`'s archives rely on.
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let mut r = CopyReader::new(OwnedFd::from(host), ()).unwrap();
+        let data: Vec<u8> = (0..4096).map(|i| (i % 253) as u8).collect();
+        guest.write_all(&data).unwrap();
+        guest.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 512];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(got, data);
     }
 
     #[test]
