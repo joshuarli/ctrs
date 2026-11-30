@@ -365,6 +365,9 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
     #[cfg(not(target_arch = "aarch64"))]
     const BUILDPLATFORM: &str = "linux/amd64";
 
+    // The build container runs as root: on a Linux host, a release directory
+    // it creates is root's, and the host could not add the ctrs-client link.
+    fs::create_dir_all(root.join("target").join(out).join("release"))?;
     match arch {
         Arch::Arm64 => {
             // Pinned: messense/rust-musl-cross (rustc 1.96.1, gcc 12.4.0,
