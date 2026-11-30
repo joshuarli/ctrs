@@ -84,3 +84,14 @@ fn status_json_keeps_its_output_and_exit_code_when_stopped() {
     assert!(result.stderr.is_empty());
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn version_flag_prints_the_version_and_revision_offline() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ctrs")).arg("--version").env_clear().output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let rest = text.strip_prefix(&format!("ctrs {}, build ", env!("CARGO_PKG_VERSION"))).unwrap();
+    assert_eq!(rest.lines().count(), 1);
+    assert!(!rest.trim().is_empty());
+}

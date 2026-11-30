@@ -44,7 +44,8 @@ usage: ctrs COMMAND          docker's commands, on ctrs: ctrs run, ps, exec,
        ctrs build-with [docker|ctrs]   which builder docker build uses
        ctrs client COMMAND               the native Docker-compatible client
        ctrs diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]
-       ctrs diag report [--out PATH]     a support file: logs and crashes, tokens taken out";
+       ctrs diag report [--out PATH]     a support file: logs and crashes, tokens taken out
+       ctrs --version                    this ctrs's version and source revision";
 
 const FOOTER: &str = "\
 Maintained by Joshua Li: https://github.com/joshuarli/ctrs
@@ -63,6 +64,11 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if args.first().map(String::as_str) == Some(cli_client!()) {
         return docker_client::main(&args[1..]);
+    }
+    #[cfg(unix)]
+    if matches!(args.as_slice(), [flag] if flag == cli_long_version!()) {
+        println!("ctrs {}, build {}", env!("CARGO_PKG_VERSION"), env!("CTRS_GIT_COMMIT"));
+        return ExitCode::SUCCESS;
     }
     #[cfg(unix)]
     if let Some(text) = help::requested(&args) {

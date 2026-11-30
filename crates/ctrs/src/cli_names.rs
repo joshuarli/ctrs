@@ -24,3 +24,4 @@ macro_rules! cli_long_out { () => { "--out" }; }
 macro_rules! cli_short_o { () => { "-o" }; }
 macro_rules! cli_short_h { () => { "-h" }; }
 macro_rules! cli_long_help { () => { "--help" }; }
+macro_rules! cli_long_version { () => { "--version" }; }
