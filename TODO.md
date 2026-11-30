@@ -10,15 +10,6 @@ Next: 216
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-211 · P2 · A restart can meet the previous agent's data-root lock while that agent is in uninterruptible I/O
-
-- **Area:** engine · service · Linux host
-- **Where:** `crates/ctrs-init/src/linux/mod.rs` `take_over`; `examples/openrc/ctrs`; seen on threadripper (7.2.9-2-stable) on 2026-11-30
-- **Problem:** After the daemon stops, its agent exits through `container::sweep` and unmounting container roots; on a disk busy with other work that exit sits in `ovl_sync_fs` → `sync_filesystem` → `wb_wait_for_completion` (confirmed with `sudo cat /proc/<agent>/stack`, state `D`), where no signal reaches it, so it holds `/var/lib/ctrs/agent.lock`. A start inside that window boots an agent that finds the lock held, gives up after 8 s, and exits with `another ctrs engine is running on this machine (agent N, daemon 1)`, which the daemon reports as `VM did not boot error=guest stopped before connecting: Some("the agent exited: exit status: 1")`; the first container request after the restart fails (a later request, a second later, succeeds). `examples/openrc/ctrs stop_post` now waits up to 60 s for the lock, which covers the OpenRC path. Reproduction: on an engine that has run containers, with the host's disk busy, `sudo rc-service ctrs stop; sudo rc-service ctrs start; docker run --rm alpine true`; the daemon log shows the pair of lines above. Production impact: not blocking lisa (a service restart is expected to take a moment, and the service now waits it out; restart-policy containers are started by the boot that follows within seconds), but a first request should not error.
-- **Recommendation:** Do not make the newcomer's boot depend on the old agent's lock when that agent's daemon is gone: the newcomer already sweeps the recorded cgroup, so it can wait for the lock (or take the store once the holder is an orphan) instead of exiting, and the daemon can retry the agent boot past its 10 s connect timeout. Keep the `stop_post` wait as the service-level guard.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
 
 - **Area:** Needs environment · ARM64 qualification

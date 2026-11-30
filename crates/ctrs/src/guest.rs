@@ -42,6 +42,18 @@ pub struct BootOptions {
     pub kernel: KernelOptions,
 }
 
+/// How long the host waits for a booted guest's agent to connect.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// A second boot's wait for the agent, after one that did not connect. On a
+/// Linux host the previous agent can still hold the data root's lock while
+/// it sits in uninterruptible I/O after its daemon stopped, and the agent
+/// started now waits for it: one more attempt, given longer, takes
+/// the lock as soon as that write-back finishes. A Mac's VM that did not
+/// connect in ten seconds will not on a second look, and booting it again
+/// costs another ten.
+pub const BOOT_RETRY_WAIT: Option<Duration> = if cfg!(target_os = "linux") { Some(Duration::from_secs(60)) } else { None };
+
 /// The guest kernel's base page size: `Image` (4 KiB) or the opt-in
 /// `Image-16k`. Apple silicon has no 64 KiB translation granule.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +179,7 @@ pub struct Guest {
 }
 
 impl Guest {
-    pub fn boot(opts: &BootOptions) -> io::Result<Guest> {
+    fn boot(opts: &BootOptions, connect_wait: Duration) -> io::Result<Guest> {
         // The Intel build opened on Apple Silicon runs under Rosetta, where
         // Virtualization.framework cannot boot its x86-64 guest.
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
@@ -197,7 +209,7 @@ impl Guest {
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
-        Self::start(cfg)
+        Self::start(cfg, connect_wait)
     }
 
     /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
@@ -234,14 +246,16 @@ impl Guest {
         Ok(cfg)
     }
 
-    fn start(cfg: Config) -> io::Result<Guest> {
+    fn start(cfg: Config, connect_wait: Duration) -> io::Result<Guest> {
         let vm = Vm::start(cfg)?;
-        let conn = match vm.next_event(Duration::from_secs(10)) {
+        let conn = match vm.next_event(connect_wait) {
             Some(Event::GuestConnected(fd)) => File::from(fd),
             Some(Event::Stopped(why)) => {
-                return Err(io::Error::other(format!("guest stopped before connecting: {why:?}")));
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, format!("guest stopped before connecting: {why:?}")));
             }
-            None => return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s")),
+            None => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("guest did not connect within {} s", connect_wait.as_secs())));
+            }
         };
         let mut guest = Guest {
             vm,
@@ -290,6 +304,37 @@ impl Guest {
         self.conn.read_exact(&mut self.frame[4..])?;
         ctrs_proto::decode(&self.frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))
     }
+}
+
+/// Boots the guest, and boots it again once when the agent never connected
+/// ([`BOOT_RETRY_WAIT`] says why). The daemon's first request after a restart
+/// must not fail because the previous agent was still letting go of the data
+/// root.
+pub fn boot_or_retry(opts: &BootOptions) -> io::Result<Guest> {
+    boot_past_connect(BOOT_RETRY_WAIT, |wait| Guest::boot(opts, wait))
+}
+
+/// Calls `boot` with [`CONNECT_WAIT`], then once more with `retry`'s wait when
+/// the agent did not connect. Anything else (no virtualization, a missing
+/// kernel, a protocol mismatch) is reported at once: another attempt cannot
+/// help it.
+fn boot_past_connect<T>(retry: Option<Duration>, mut boot: impl FnMut(Duration) -> io::Result<T>) -> io::Result<T> {
+    let first = boot(CONNECT_WAIT);
+    let error = match first {
+        Ok(guest) => return Ok(guest),
+        Err(e) if retry.is_some() && agent_never_connected(&e) => e,
+        Err(e) => return Err(e),
+    };
+    let wait = retry.unwrap_or_default();
+    crate::diag::warn!("VM did not boot, booting it again", error = error, wait_s = wait.as_secs());
+    boot(wait)
+}
+
+/// Whether a boot failed with the guest never up: the agent exited before it
+/// connected, or did not connect in time. Both leave nothing to lose by
+/// starting the guest again.
+fn agent_never_connected(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted)
 }
 
 /// stdout for a debugging session, or the capture file rotated to `.prev`.
@@ -521,6 +566,94 @@ mod disk_expansion_tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(expand_data_disk(&link, 32 * 1024).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod boot_retry_tests {
+    use super::*;
+
+    /// A boot that fails the way an agent still waiting for the previous
+    /// one's data-root lock does: connected to nothing, then stopped.
+    fn agent_stopped_before_connecting() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "guest stopped before connecting: Some(\"the agent exited: exit status: 1\")")
+    }
+
+    fn guest_did_not_connect() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s")
+    }
+
+    #[test]
+    fn an_agent_that_never_connected_gets_a_second_boot_with_a_longer_wait() {
+        let waits = std::cell::RefCell::new(Vec::new());
+        let guest = boot_past_connect(Some(Duration::from_secs(60)), |wait| {
+            waits.borrow_mut().push(wait);
+            match waits.borrow().len() {
+                1 => Err(guest_did_not_connect()),
+                _ => Ok(wait),
+            }
+        });
+        assert_eq!(guest.unwrap(), Duration::from_secs(60));
+        assert_eq!(*waits.borrow(), [CONNECT_WAIT, Duration::from_secs(60)], "past the first window on the second attempt");
+    }
+
+    #[test]
+    fn an_agent_that_exited_before_connecting_is_tried_again() {
+        let calls = std::cell::RefCell::new(0);
+        let guest = boot_past_connect(Some(Duration::from_secs(60)), |wait| {
+            *calls.borrow_mut() += 1;
+            match *calls.borrow() {
+                1 => Err(agent_stopped_before_connecting()),
+                _ => Ok(wait),
+            }
+        });
+        assert_eq!(guest.unwrap(), Duration::from_secs(60));
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    #[test]
+    fn a_boot_that_failed_for_another_reason_is_reported_at_once() {
+        for e in [
+            io::Error::new(io::ErrorKind::InvalidInput, "this Mac does not support virtualization"),
+            io::Error::new(io::ErrorKind::NotFound, "ctrs-init: no such file"),
+            io::Error::new(io::ErrorKind::InvalidData, "the VM agent speaks protocol 3, this ctrs speaks 4"),
+        ] {
+            let message = e.to_string();
+            let calls = std::cell::RefCell::new(0);
+            let failed: io::Result<()> = boot_past_connect(Some(Duration::from_secs(60)), |_wait| {
+                *calls.borrow_mut() += 1;
+                Err(io::Error::new(e.kind(), message.clone()))
+            });
+            assert_eq!(failed.unwrap_err().to_string(), message);
+            assert_eq!(*calls.borrow(), 1, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_second_guest_that_does_not_connect_ends_the_boot() {
+        let calls = std::cell::RefCell::new(0);
+        let failed: io::Result<()> = boot_past_connect(Some(Duration::from_secs(60)), |_wait| {
+            *calls.borrow_mut() += 1;
+            Err(guest_did_not_connect())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(*calls.borrow(), 2, "one retry, not a loop");
+    }
+
+    #[test]
+    fn a_host_without_a_second_wait_boots_once() {
+        if cfg!(target_os = "linux") {
+            assert!(BOOT_RETRY_WAIT.is_some(), "a Linux host waits for the previous agent's lock on a second boot");
+        } else {
+            assert_eq!(BOOT_RETRY_WAIT, None, "a Mac's VM that did not connect will not on a second look");
+        }
+        let calls = std::cell::RefCell::new(0);
+        let failed: io::Result<()> = boot_past_connect(BOOT_RETRY_WAIT, |_wait| {
+            *calls.borrow_mut() += 1;
+            Err(guest_did_not_connect())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(*calls.borrow(), if cfg!(target_os = "linux") { 2 } else { 1 });
     }
 }
 

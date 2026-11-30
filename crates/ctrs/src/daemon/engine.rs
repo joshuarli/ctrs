@@ -1408,7 +1408,7 @@ impl Engine {
         }
         let t0 = std::time::Instant::now();
         let console_file = self.store.root().join("vm-console.log");
-        let guest = crate::guest::Guest::boot(&crate::guest::BootOptions {
+        let guest = crate::guest::boot_or_retry(&crate::guest::BootOptions {
             data_disk: true,
             memory_mib: Some(ceiling >> 20),
             cpus: Some(cpus),

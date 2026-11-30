@@ -33,6 +33,8 @@ foreground daemon, and escalates to SIGKILL after 30 seconds. It then waits
 (up to 60 s) for the engine's agent to finish exiting: the agent stops the
 containers after the daemon does, and on a busy disk that exit can sit in
 uninterruptible I/O while a container's overlayfs writes back. The next
-start would otherwise find the agent's data-root lock still held (CTRS-211).
-The wait needs `flock` (util-linux); without it the lock is not waited for.
+start would otherwise find the agent's data-root lock still held; the agent
+it starts then waits up to two minutes for the lock, and the daemon boots it
+once more past its 10 s connect wait. The service wait needs `flock`
+(util-linux); without it only the agent's own wait applies.
 The daemon log goes to `/var/log/ctrs.log`.

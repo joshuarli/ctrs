@@ -257,7 +257,13 @@ What differs from macOS, and what that means:
   binary file capabilities, or lower the host's
   `net.ipv4.ip_unprivileged_port_start`).
 - A restart of the service waits for the engine's agent to exit, which can
-  take tens of seconds on a busy disk ([openrc.md](openrc.md)).
+  take tens of seconds on a busy disk ([openrc.md](openrc.md)). Should the
+  next start still meet that agent's data-root lock (it can sit in
+  uninterruptible I/O, where no signal reaches it), the agent started then
+  waits for the lock, saying so on the console every 5 s for up to two
+  minutes, instead of exiting, and the daemon boots the agent once more past
+  its 10 s connect wait, so the first request after a restart does not fail.
+  A data root held by a live engine is still refused.
 
 ## Uninstall
 
