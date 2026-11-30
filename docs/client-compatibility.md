@@ -355,6 +355,29 @@ lane C13).
 | `cargo test -p ctrs -p ctrs-image` | 514 passed, 0 failed, in seven test binaries |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 
+### Release 08ce635 run
+
+The whole four-cell suite once more at the commit released as
+`release-08ce635d85ab475cfb0889ab20c61c4cee310272`, as the last confidence
+check before ctrs becomes the owner's Docker. The lane measured only: it
+changed no source, ran only the two suites below, and reran just the cases
+that failed.
+
+| Identity | Value |
+| --- | --- |
+| Source | `08ce635` (lane `lane/c-fourcell-08ce635`), 2026-11-30 03:26 to 03:44 UTC for the four-cell run |
+| `ctrs client` | `target/release/ctrs` of `cargo xtask host` with its `ctrs-client` link, sha256 `f01ba761cd9c6223693e2f62ad52969c9aa5c21eca144bb5eb9da4b10c5e861f` |
+| Docker CLI | 29.10.0 (Homebrew, `/opt/homebrew/bin/docker`), sha256 `cd9e0b149e447af504421ac7117044d8e17d695d66846a5c4df1312c417c22a3`; buildx 0.39.0 (Homebrew) as the plugin for the plugin cases |
+| Reference engine | Docker Engine 29.5.2 (Alpine 3.23 devbox image built in the lane, containerd image store), API 1.54, in the devbox `c14ref` (`--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`), reached at `unix://$HOME/.s/c14ref.sock` through `tests/client/relay.py` and a second relay in the devbox in front of `/var/run/docker.sock` |
+| ctrs engine | the lane's private engine (data root, state, socket and home under the worktree's `.work/`), `CTRS_CPUS=4`, `CTRS_MEMORY_MIB=4096`, API 1.54, `cargo xtask host` and `cargo xtask guest` at `08ce635`, and the kernel `Image` and data-disk template copied from the main checkout's `guest/out` (`cargo xtask kernel` and `disk` need a Docker engine, and the only engines here are this private one and the owner's, which the lane leaves alone); it also hosts the devbox, the registries and the managed builder, so object counts differ (status **state**) |
+| Registries | `registry:2` with htpasswd authentication on a network the devbox joins: plain HTTP on the Mac's `127.0.0.1:55510` and TLS with a self-signed certificate for `localhost` on `127.0.0.1:55511`, both relayed to the same addresses inside the devbox, emptied and restarted before every registry cell and refilled by `registry_seed.py` for the manifest cases |
+| Fixtures | `alpine:3.22`, `busybox:1.37` and `registry:2` from Docker Hub, on both engines |
+
+| Suite | Result |
+| --- | --- |
+| `tests/client/run.py --group all`, 604 cases | client 603 / 604; integrated 555 pass, 45 engine gap, 4 fail; engine 544 pass, 12 identity, 48 differ. The client's one failure is C7's Docker oracle defect, `c3 pty raw mode restored after hangup`. Of the four integrated failures, two passed in every cell when only those four cases ran again (`--select` on them): `c3 logs follow interrupted`, C3's Docker cancellation race, and `c3 pty raw mode restored after force exit`, where the Docker CLI left the terminal raw after its third signal on the ctrs engine once, C7's terminal-restore defect class in the CLI's own force-exit path rather than anything the engine prints. `c3 pty raw mode restored after hangup` failed again, as C7 records. `load platform` failed again as the clients' disagreement on the ctrs engine: the engine refuses `load --platform` (CTRS-194) and the Docker CLI reports that refusal where `ctrs client` reports `broken pipe` (CTRS-199). The rerun's own totals: client 3 / 4, engine 3 pass and 1 differs, integrated 2 pass and 2 fail |
+| `cargo test -p ctrs --test client_offline` | 17 passed, 0 failed |
+
 ## Clean install
 
 `tests/client/clean_install.py` (lane C5a) installs `ctrs`, its
