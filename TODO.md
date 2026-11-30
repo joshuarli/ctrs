@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 206
+Next: 208
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -17,15 +17,6 @@ Next: 206
 - **Problem:** Owner direction 2026-11-29: when ctrs client is done (C5 trial passes and C10 lands), ctrs becomes the owner official Docker engine and client on macOS and Linux. Today docker on PATH resolves to ~/.local/share/sentry-devenv/bin/docker, ahead of OrbStack xbin, and agents assume stock Docker.
 - **Recommendation:** (1) A docker shim in ~/usr/bin that re-execs `ctrs client` with ctrs configuration (selects the ctrs engine as Docker endpoint precedence allows, never editing config.json silently), on macOS and Linux, placed ahead of sentry-devenv and OrbStack on PATH. (2) Owned-tool help: `docker --help` ends by naming joshuarli/ctrs and stating it is a custom Docker implementation, not Docker; register docker under ctrs in stuff owned-tools.toml so which.py reports owned. (3) Agent instructions in ~/.agents and ~/usr state that docker is ctrs, where its gaps are recorded (docs/compatibility.md, docs/client-compatibility.md), and to file gaps in ctrs. (4) Keep OrbStack reachable as the explicit fallback until the replacement milestone passes. Owner direction 2026-11-29: every project, Sentry's included, uses ctrs once promoted; promotion waits until the open ctrs tickets are fixed (lanes D20, D21, C12).
 - **Fix with:** orchestrate
-- **Effort:** M
-
-### CTRS-202 · P2 · Published-port vsock fallback relays may stall the VM under a held reader
-
-- **Area:** engine · vsock
-- **Where:** daemon relays on RELAY_PORT 1025 and RELAY_FRAMED_PORT 1030 (host-initiated)
-- **Problem:** CTRS-187 showed Virtualization.framework stops every vsock connection and holds vCPU 0 while a host-initiated connection host socket is full. The copy streams are now windowed; the published-port vsock fallback relays were not tested with a client that stops reading (the default NAT-leg path did not stall).
-- **Recommendation:** Reproduce with a held client on the vsock fallback path; window or bound those relays as the copy streams are.
-- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-13 · P3 · ARM64 qualification platform case fails under emulation
@@ -181,6 +172,15 @@ Next: 206
 - **Fix with:** root-cause
 - **Effort:** S
 
+### CTRS-206 · P3 · Published-port vsock fallback has almost no e2e coverage
+
+- **Area:** tests · ports
+- **Where:** tests/e2e.sh published-port cases; daemon NAT leg selection
+- **Problem:** A full e2e run sent 3 of 158 published connections over the vsock fallback; covering it needed a source edit that disables NAT legs (D28).
+- **Recommendation:** Add a supported test setting that turns NAT legs off and run the published-port, host.docker.internal, Compose and UDP sections both ways.
+- **Fix with:** root-cause
+- **Effort:** S
+
 ### CTRS-68 · P4 · Upstream draft: Docker CLI has no cancellation-socket fallback under a long macOS TMPDIR
 
 - **Area:** upstream · docker cli
@@ -297,3 +297,13 @@ Next: 206
 - **Recommendation:** Read the response on write failure and report it, as the Docker CLI does.
 - **Fix with:** reference-parity
 - **Effort:** S
+
+### CTRS-207 · P4 · Measure the guest-initiated fallback relay
+
+- **Area:** perf · ports
+- **Where:** daemon ports.rs dial-back
+- **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
+- **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
+- **Fix with:** make-it-fast
+- **Effort:** S
+
