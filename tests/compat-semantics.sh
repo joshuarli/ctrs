@@ -2082,16 +2082,21 @@ if want copy; then
       "$program" -q -c "$TMPDIR/cs-cp.tar" >"$TMPDIR/cs-cp.tar.${c#*:}"
       $D exec cs-cp mkdir "/in-$program"
       eq "cp-in-$program" "200|x" cp_in "$TMPDIR/cs-cp.tar.${c#*:}" "/in-$program"
-    else
+    elif [ "$program" = bzip2 ]; then
       skip "cp-in-$program" "no $program here to make the archive"
+    else
+      # xz and zstd are prerequisites of a proof run, not optional (CTRS-209).
+      fail "cp-in-$program" "$program on PATH" "no $program here to make the archive"
     fi
   done
   if [ -f "$TMPDIR/cs-cp.tar.xz" ]; then
     head -c 100 "$TMPDIR/cs-cp.tar.xz" >"$TMPDIR/cs-cp-cut.tar.xz"
     $D exec cs-cp mkdir /in-cut
     eq cp-in-xz-cut '{"message":"exit status 1: xz: (stdin): Unexpected end of input\n"}|500' api_archive cs-cp "$TMPDIR/cs-cp-cut.tar.xz" path=/in-cut
+  elif command -v xz >/dev/null 2>&1; then
+    fail cp-in-xz-cut "cut xz archive" "xz made no archive at $TMPDIR/cs-cp.tar.xz"
   else
-    skip cp-in-xz-cut "no xz here to make the archive"
+    fail cp-in-xz-cut "xz on PATH" "no xz here to make the archive"
   fi
   if [ -f "$TMPDIR/cs-cp.tar.bz2" ]; then
     head -c "$(($(wc -c <"$TMPDIR/cs-cp.tar.bz2") / 2))" "$TMPDIR/cs-cp.tar.bz2" >"$TMPDIR/cs-cp-cut.tar.bz2"
