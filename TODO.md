@@ -19,15 +19,6 @@ Next: 228
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-14 · P3 · Kache hashes the sparse guest disk during Rust builds
-
-- **Area:** Needs environment · build wrapper
-- **Where:** guest/out/data.img; kache rustc wrapper
-- **Problem:** After cargo xtask disk creates a 1 TiB sparse image, kache reads it during an unrelated ctrs-proto compilation, delaying the build; lsof showed the wrapper reading guest/out/data.img. Reproduced 2026-11-30: a cold `cargo build -p ctrs-proto` took 623 s with kache-engine holding guest/out/data.img open. Root cause is kache's workspace tree guard hashing every file by content; fixed in joshuarli/kache#198 (key files of 64 MiB or more by identity: 1.5 s, nothing under guest/out opened). Until it is merged and installed, keep data.img out of the tree for engine work (CTRS_GUEST_DIR pointing at a directory under .work) or build with KACHE_DISABLED=1.
-- **Recommendation:** Merge joshuarli/kache#198, install the kache that carries it, and confirm a cold cargo build -p ctrs-proto with guest/out/data.img present opens nothing under guest/out; then close. KACH-91 tracks the same cap for declared build-script input directories.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
 - **Area:** Needs owner · firewall feature
