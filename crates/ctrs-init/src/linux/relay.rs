@@ -132,9 +132,11 @@ pub struct Relay {
     /// A vsock stream that carries the client bytes for leg `attach`.
     attach: Option<u16>,
     dial: Option<[u8; 16]>,
-    /// The host connect may still be in progress: the poll loop finishes it
-    /// before this relay moves any bytes (CTRS-204).
-    host_pending: bool,
+    /// A host connect this relay started without waiting is still in
+    /// progress until this deadline: the poll loop finishes it there, so a
+    /// slow one holds up nothing else (CTRS-204). `None` once it completes,
+    /// or when the dial never had to wait.
+    host_pending: Option<std::time::Instant>,
 }
 
 pub fn listen_udp() -> io::Result<OwnedFd> {
@@ -152,7 +154,7 @@ pub fn dial_back(token: [u8; 16], ip: [u8; 4], port: u16) -> Option<Relay> {
         Ok(t) => (Some(t), false),
         Err(_) => (None, true),
     };
-    Some(Relay { host, target, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing, leg: false, leg_id: 0, up_src: None, attach: None, dial: Some(token), host_pending: false })
+    Some(Relay { host, target, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing, leg: false, leg_id: 0, up_src: None, attach: None, dial: Some(token), host_pending: None })
 }
 
 pub fn accept(listener: &OwnedFd) -> Option<Relay> {
@@ -163,7 +165,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: false })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: None })
 }
 
 fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
@@ -222,9 +224,10 @@ fn would_block(e: &io::Error) -> bool {
 impl Relay {
     /// (fd, events) pairs to poll for this relay.
     pub fn interest(&self, out: &mut Vec<libc::pollfd>) {
-        if self.host_pending {
-            // The host connect is in progress: the loop waits for it to
-            // complete, and nothing else of this relay is ready to move.
+        if self.host_pending.is_some() {
+            // The host connect is in progress: poll waits for it to complete
+            // without the loop waiting, and nothing else of this relay is
+            // ready to move until it does.
             out.push(libc::pollfd { fd: self.host.as_raw_fd(), events: libc::POLLOUT, revents: 0 });
             return;
         }
@@ -312,14 +315,18 @@ impl Relay {
     }
 
     fn try_step(&mut self) -> io::Result<()> {
-        if self.host_pending {
+        if let Some(deadline) = self.host_pending {
             // A dial the accept path started without waiting: poll returns
-            // here until the host answers, so a slow one holds up nothing
-            // else in the loop.
+            // here when the host answers, so a slow one holds up nothing
+            // else in the loop. A host that never answers ends the
+            // connection instead of holding it open for good.
             if !connected(self.host.as_raw_fd())? {
+                if std::time::Instant::now() >= deadline {
+                    self.dead = true;
+                }
                 return Ok(());
             }
-            self.host_pending = false;
+            self.host_pending = None;
         }
         if let Some(token) = self.dial {
             if !connected(self.host.as_raw_fd())? {
@@ -704,7 +711,7 @@ fn dial_nat(nat: &NatRelay, kind: u8, target: [u8; 6]) -> Option<OwnedFd> {
 pub fn dial_leg(nat: &NatRelay, id: u16) -> Option<Relay> {
     let [hi, lo] = id.to_be_bytes();
     let host = dial_nat(nat, NAT_PUBLISHED_LEG, [hi, lo, 0, 0, 0, 0])?;
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing: false, leg: true, leg_id: id, up_src: None, attach: None, dial: None, host_pending: false })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: true, refusing: false, leg: true, leg_id: id, up_src: None, attach: None, dial: None, host_pending: None })
 }
 
 pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], nat: Option<&NatRelay>) -> Option<Relay> {
@@ -728,7 +735,7 @@ pub fn accept_loopback(listener: &OwnedFd, nat: Option<&NatRelay>) -> Option<Rel
         return Some(to_mac_loopback(client, port, nat));
     }
     match connect(ip, port) {
-        Ok(target) => Some(Relay { host: client, target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: false }),
+        Ok(target) => Some(Relay { host: client, target: Some(target), connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: None }),
         Err(_) => Some(Relay::dead_one(client)),
     }
 }
@@ -770,7 +777,7 @@ fn to_mac_loopback(client: OwnedFd, port: u16, nat: Option<&NatRelay>) -> Relay 
     let mut target = [127, 0, 0, 1, 0, 0];
     target[4..].copy_from_slice(&port.to_be_bytes());
     if let Some(host) = nat.and_then(|nat| dial_nat(nat, NAT_HOST_BOUND, target)) {
-        return Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: false };
+        return Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::copied_only(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: None };
     }
     let Ok(host) = dial_host(HOST_FRAMED_VSOCK_PORT) else { return Relay::dead_one(client) };
     // SAFETY: a 6-byte write to a just-connected stream; the socket buffer is empty.
@@ -796,7 +803,7 @@ fn to_mac_loopback(client: OwnedFd, port: u16, nat: Option<&NatRelay>) -> Relay 
         up_src: None,
         attach: None,
         dial: None,
-        host_pending: false,
+        host_pending: None,
     }
 }
 
@@ -830,7 +837,7 @@ fn dial_host(port: u32) -> io::Result<OwnedFd> {
 impl Relay {
     /// A relay that only exists to close `fd` on the next sweep.
     fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: false }
+        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: None }
     }
 }
 
@@ -898,10 +905,14 @@ pub fn listen_engine() -> io::Result<OwnedFd> {
     }
 }
 
-/// A container connection and its stream to the host. `pending` says the
-/// host connect has not completed: the poll loop finishes it before the
-/// first byte moves, so a slow dial holds up nothing else.
-fn host_relay(host: OwnedFd, client: OwnedFd, pending: bool) -> Relay {
+/// How long a host connect may stay in progress: the agent's `dial` waits
+/// two seconds for one, and a host that has not answered by then is not
+/// going to.
+const HOST_DIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A container connection and its stream to the host, connected at once or
+/// once the `pending` deadline passes.
+fn host_relay(host: OwnedFd, client: OwnedFd, pending: Option<std::time::Instant>) -> Relay {
     Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: pending }
 }
 
@@ -918,10 +929,8 @@ fn accept_host_dial(listener: &OwnedFd, port: u32) -> Option<Relay> {
     // SAFETY: fresh descriptor.
     let client = unsafe { OwnedFd::from_raw_fd(fd) };
     let Ok(dialing) = super::transport::dial_nonblocking(port) else { return Some(Relay::dead_one(client)) };
-    if !dialing.pending && sys::set_nonblocking(dialing.fd.as_raw_fd()).is_err() {
-        return Some(Relay::dead_one(client));
-    }
-    Some(host_relay(dialing.fd, client, dialing.pending))
+    let pending = dialing.pending.then(|| std::time::Instant::now() + HOST_DIAL_WAIT);
+    Some(host_relay(dialing.fd, client, pending))
 }
 
 pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
@@ -1153,7 +1162,9 @@ mod tests {
         let (listener, _queued, pending) = dial_in_progress();
         // The container side of the connection whose dial is in progress.
         let (slow_client, _slow_far) = pair();
-        let mut slow = super::host_relay(pending, slow_client, true);
+        // The deadline is this test's own, so only the byte count decides
+        // when it ends.
+        let mut slow = super::host_relay(pending, slow_client, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)));
         // Another relay, ready to move bytes: a forwarded connection to a
         // server that echoes what arrives.
         let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1201,10 +1212,100 @@ mod tests {
         }
         let got = got.expect("the ready relay moved its bytes while the dial was pending");
         assert_eq!(got, b"ping");
-        assert!(slow.host_pending, "the slow dial is still in progress");
+        assert!(slow.host_pending.is_some(), "the slow dial is still in progress");
         assert!(!slow.dead, "and its connection is still open");
         reader.join().unwrap();
         server.join().unwrap();
+        drop(listener);
+    }
+
+    /// A host that does not take the connection at once: a listener whose
+    /// queue is full, in the agent directory a Linux host's sockets live in.
+    /// Its dial waits until the listener takes one, as a vsock connect to a
+    /// host that has not answered yet does.
+    fn full_queues(dir: &std::path::Path) -> Vec<(OwnedFd, std::os::unix::net::UnixStream)> {
+        let mut held = Vec::new();
+        for port in [super::ENGINE_VSOCK_PORT, super::SSH_VSOCK_PORT] {
+            let path = dir.join(format!("h{port}.sock"));
+            // SAFETY: plain socket setup; the descriptors are owned here.
+            unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+                assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+                let mut a: libc::sockaddr_un = std::mem::zeroed();
+                a.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+                for (d, s) in a.sun_path.iter_mut().zip(bytes) {
+                    *d = *s as libc::c_char;
+                }
+                assert_eq!(libc::bind(fd, (&raw const a).cast(), std::mem::size_of::<libc::sockaddr_un>() as u32), 0, "bind {}: {}", path.display(), std::io::Error::last_os_error());
+                // A queue of one, which the filler below fills.
+                assert_eq!(libc::listen(fd, 0), 0, "listen: {}", std::io::Error::last_os_error());
+                let filler = std::os::unix::net::UnixStream::connect(&path).unwrap();
+                // The filler stays open for as long as the caller holds it,
+                // so the queue stays full and a blocking dial never returns.
+                held.push((OwnedFd::from_raw_fd(fd), filler));
+            }
+        }
+        held
+    }
+
+    /// Answers whether the accept path took the connection, and panics when
+    /// it has not returned in half a second: a dial that waits would keep
+    /// PID 1's loop from every other relay (CTRS-204).
+    fn returns_at_once(what: &str, accept: impl FnOnce() -> bool + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(accept());
+        });
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(took) => assert!(took, "{what} took the connection"),
+            Err(_) => panic!("{what} did not return within 500 ms: it waited on the host dial"),
+        }
+    }
+
+    /// A container that mounts the engine socket or the SSH agent socket is
+    /// not made to sit out the host connect: both accept paths start it
+    /// without waiting, and the poll loop finishes it (CTRS-204).
+    #[test]
+    fn the_accept_paths_do_not_wait_for_the_host() {
+        // The dial waits only where the host does not answer at once, and a
+        // process reads the agent directory once, when it first dials: the
+        // sequence runs in a child of its own, told where that directory is.
+        if std::env::var_os("CTRS_TEST_ACCEPT_CHILD").is_some() {
+            let dir = std::env::var_os("CTRS_AGENT_DIR").expect("the parent sets the agent directory");
+            let _queues = full_queues(std::path::Path::new(&dir));
+            let engine = super::listen_engine().unwrap();
+            let _client = std::os::unix::net::UnixStream::connect(super::ENGINE_SOCK).unwrap();
+            returns_at_once("accept_engine", move || super::accept_engine(&engine).is_some());
+            let agent = super::listen_ssh_agent().unwrap();
+            let _client = std::os::unix::net::UnixStream::connect(super::SSH_AGENT_SOCK).unwrap();
+            returns_at_once("accept_ssh_agent", move || super::accept_ssh_agent(&agent).is_some());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ctrs-accept-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux::relay::tests::the_accept_paths_do_not_wait_for_the_host", "--nocapture"])
+            .env("CTRS_AGENT_DIR", &dir)
+            .env("CTRS_TEST_ACCEPT_CHILD", "1")
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&child.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(child.status.success(), "both accept paths returned at once:\n{ran}\n{}", String::from_utf8_lossy(&child.stderr));
+        assert!(ran.contains("1 passed"), "the child ran the sequence itself:\n{ran}");
+    }
+
+    /// A host that never answers ends the connection at the deadline, as the
+    /// two seconds `dial` waited for one did before it moved to the loop.
+    #[test]
+    fn a_host_that_never_answers_ends_the_connection_at_the_deadline() {
+        let (listener, _queued, pending) = dial_in_progress();
+        let (client, _far) = pair();
+        let mut relay = super::host_relay(pending, client, Some(std::time::Instant::now()));
+        relay.step();
+        assert!(relay.dead, "the connection is given up on, not held open");
         drop(listener);
     }
 

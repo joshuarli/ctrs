@@ -128,16 +128,37 @@ pub fn dial_within(port: u32, timeout: std::time::Duration) -> io::Result<OwnedF
 /// A host connection whose connect has been started without waiting.
 pub struct Dialing {
     pub fd: OwnedFd,
-    /// The connect may still be in progress; the caller's poll loop
-    /// finishes it (`connected`) instead of waiting here.
+    /// The connect is still in progress: the caller's poll loop finishes it
+    /// (`connected`) instead of waiting here.
     pub pending: bool,
 }
 
+/// Starts a connection to the host's `port` and returns at once: the
+/// agent's accept paths run this from PID 1's poll loop, where waiting on a
+/// dial stalls every other relay and the control link (CTRS-204).
 pub fn dial_nonblocking(port: u32) -> io::Result<Dialing> {
-    if host_dir().is_some() {
-        let sock = dial(port)?;
-        sys::set_nonblocking(sock.as_raw_fd())?;
-        return Ok(Dialing { fd: sock, pending: false });
+    if let Some(dir) = host_dir() {
+        // A unix socket connects at once; only a full accept queue on the
+        // daemon's side leaves it in progress, and it is left to the caller
+        // rather than waited on.
+        // SAFETY: plain socket setup and connect; the fd is owned immediately.
+        unsafe {
+            let fd = sys::check(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "unix socket")?;
+            let sock = OwnedFd::from_raw_fd(fd as RawFd);
+            let (a, len) = unix_addr(&dir.join(format!("h{port}.sock")))?;
+            let r = libc::connect(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len);
+            if r != 0 {
+                let e = io::Error::last_os_error();
+                // A full accept queue on the daemon's side is `EAGAIN`, which
+                // only another `connect` finishes; this connection gives up
+                // rather than waiting there.
+                if e.raw_os_error() != Some(libc::EINPROGRESS) {
+                    return Err(e);
+                }
+                return Ok(Dialing { fd: sock, pending: true });
+            }
+            return Ok(Dialing { fd: sock, pending: false });
+        }
     }
     // SAFETY: socket(2) takes no pointers.
     let fd = sys::check(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) } as _, "vsock socket")?;
@@ -158,7 +179,7 @@ pub fn dial_nonblocking(port: u32) -> io::Result<Dialing> {
             return Err(e);
         }
     }
-    Ok(Dialing { fd: sock, pending: true })
+    Ok(Dialing { fd: sock, pending: r != 0 })
 }
 
 /// The host's own DNS servers, for a host process (no DHCP lease to ask).
