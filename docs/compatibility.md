@@ -42,7 +42,7 @@ The reference sees Mac paths through ctrs's own virtiofs, so it is not an
 independent oracle for Mac-boundary file behavior; OrbStack is, and was not
 run. The bind-event checks, which failed at `8354088` on an older guest kernel, pass in the `785ca09` run.
 
-**Rows:** 137 — verified 128, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
+**Rows:** 139 — verified 130, unqualified 0, refused 9, wrong 0. Mixed rows count by their first status. Kubernetes is the one excluded row.
 
 This summary is not a count of fully compatible behaviors. A verified row
 can still disclose a mismatch or partial refusal in Notes; those exceptions
