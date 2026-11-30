@@ -25,6 +25,7 @@ for directory, names in artifacts.items():
         if name.endswith(".tar.gz"):
             shutil.copyfile(source, out / name)
         else:
+            source.chmod(0o755)
             subprocess.run(["zip", "-9", "--junk-paths", str((out / (name + ".zip")).resolve()), str(source)], check=True)
 with (out / "SHA256SUMS").open("w", encoding="ascii") as sums:
     for path in sorted(out.iterdir()):
