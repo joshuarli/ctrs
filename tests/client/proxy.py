@@ -403,8 +403,8 @@ def main() -> int:
     version = subprocess.run([args.docker, "--version"], capture_output=True, text=True, check=False).stdout
     if f"version {PINNED_DOCKER}," not in version:
         raise SystemExit(f"proxy.py: {args.docker} is {version.strip()}, not Docker CLI {PINNED_DOCKER}")
-    if not shutil.which("openssl"):
-        raise SystemExit("proxy.py: openssl is needed to make the registry's and the proxy's certificates")
+    if not testca.available():
+        raise SystemExit("proxy.py: GnuTLS certtool is needed to make the registry's and the proxy's certificates")
     client = str(Path(args.client).resolve())
     work = scratch.make("proxy-")
     ca = testca.authority(work, "c12 proxy test CA")

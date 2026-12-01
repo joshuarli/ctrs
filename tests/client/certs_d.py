@@ -9,11 +9,10 @@ registry (under rootlesskit on Linux, `docker/certs.d` in
 `$XDG_CONFIG_HOME`): every `.crt` is trusted besides the system's roots,
 and every `.cert` with its `.key` is offered as a client certificate. On
 macOS it reads only the root-owned `/etc/docker/certs.d` and trusts no
-test CA, so this runs on Linux as root, as in a container:
+test CA. Run this as root in a disposable Linux container with the fleet
+Rustls Python, GnuTLS certtool, the pinned Docker CLI and a Linux ctrs binary:
 
-    docker run --rm -v "$PWD:$PWD" -w "$PWD" alpine:3.22 sh -c \\
-        'apk add -q python3 openssl && python3 tests/client/certs_d.py \\
-        --docker /path/to/linux/docker --client target/aarch64-unknown-linux-musl/release/ctrs'
+    python3 tests/client/certs_d.py --docker /path/to/linux/docker --client /path/to/linux/ctrs
 
 The registry is manifest_auth.py's fake token registry over HTTPS on
 localhost, with a certificate a throwaway CA signs, on two ports: one
@@ -182,7 +181,7 @@ def main() -> int:
     client_cert, client_key = testca.issue(work, client_ca, "client", "c12 client", "clientAuth")
     stranger_cert, stranger_key = testca.issue(work, ca, "stranger", "c12 stranger", "clientAuth")
     rsa_key = work / "rsa.key"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(rsa_key)], check=True, capture_output=True)
+    testca.private_key(rsa_key, rsa=True)
     pem = {"ca": ca[0].read_text(), "client": client_cert.read_text(), "client key": client_key.read_text(), "stranger key": stranger_key.read_text(), "stranger": stranger_cert.read_text(), "rsa key": rsa_key.read_text()}
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
