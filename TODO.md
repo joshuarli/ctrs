@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 228
+Next: 229
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -126,6 +126,15 @@ Next: 228
 - **Recommendation:** Find the cached negative or stale entry that answers the create and invalidate it on the host change event; add an e2e case for delete-then-create.
 - **Fix with:** root-cause
 - **Effort:** S
+
+### CTRS-228 · P3 · A macOS builder container can stay running without starting its command
+
+- **Area:** engine · container startup
+- **Where:** ctrs daemon container create/start, Linux guest command launch, docker inspect/top
+- **Problem:** On macOS on 2026-12-01 with ctrs build db14ef9, bctl's arm64 `sh kernel/dev/test.sh reaper-race` completed the kernel build, then a `docker run --rm --platform linux/arm64 ... hydrogen/aarch64-builder make -s -C .../kernel/tests/mini_chromium .../fixtures/reaper_race` stalled. The daemon logged container a42f469af89d as started at 19:18:50 UTC. Inspect reported running with the correct make arguments, top showed only `/init`, logs stayed empty, and no fixture output directory appeared. `docker ps`, inspect, top, and logs still responded. Stopping that container ended it at 19:21:39. A fresh builder running `true` and the same bctl gate's retry both started successfully without restarting the engine. One occurrence, launch phase and cause unproven.
+- **Recommendation:** Repeat a short two-container build sequence on an isolated macOS engine with the same bind mounts. Trace the guest handoff from container init to the command. Verify that every start either runs the command or returns a bounded failure that cleans up the container.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
