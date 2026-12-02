@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 229
+Next: 230
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -18,6 +18,15 @@ Next: 229
 - **Recommendation:** Reproduce by starting containers in a loop while `docker system df` or `docker history` run concurrently against an isolated engine; if confirmed, make the container child switch ids with raw syscalls (SYS_setgroups/setresgid/setresuid, as the child is single-threaded) or move the measurement off a thread, and keep the loop as a regression check.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### CTRS-229 · P2 · Guest data disk never returns freed blocks, so data.img only grows on the Mac
+
+- **Area:** guest · storage
+- **Where:** crates/ctrs-init/src/linux/mod.rs:395 (mounts /dev/vda without discard); no fstrim anywhere in crates/ or guest/; crates/ctrs-vmm/src/apple.rs:396-446 (VZDiskImageStorageDeviceAttachment)
+- **Problem:** The data disk is a sparse 1 TiB raw image, but blocks the guest frees (rmi, prune, volume and layer deletion, build output) stay allocated on APFS: the guest mounts ext4 without discard and nothing issues FITRIM. VZ's virtio-blk does support discard (guest /sys/block/vda/queue/discard_max_bytes = 1099511627776, granularity 512). Observed 2026-12-01: data.img held 285 GiB allocated while `docker system df` accounted for about 203 GiB; a manual `docker run --rm --privileged --pid=host alpine:3 fstrim -v /proc/1/root/var/lib/ctrs` trimmed 878 GB of free extents in 11 s and dropped the allocation to 192 GiB. Without it, host free space shrinks monotonically with churn and users see a 300 GiB engine they cannot reclaim through Docker commands.
+- **Recommendation:** Have the guest agent run FITRIM on /var/lib/ctrs periodically (and after prune/rmi/volume rm), rather than mounting with online discard, which costs latency on every delete. Add an e2e that deletes a large volume, triggers the trim, and asserts data.img's allocated size drops on the host.
+- **Fix with:** none
+- **Effort:** S
 
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
