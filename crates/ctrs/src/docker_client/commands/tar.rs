@@ -425,11 +425,6 @@ fn ustar_block(h: &Header, prefix: &[u8], name: &[u8]) -> [u8; BLOCK] {
     b
 }
 
-/// `Untar` over an archive the engine sent: go-archive's
-/// `DecompressStream`, the decoding the engine's import and uploads share
-/// ([`crate::archive_decode`]), then [`unpack`] into `dest`. A decoder the
-/// host has no program for, and one that fails, fail the copy with Docker's
-/// words.
 pub fn unpack_stream(content: impl Read + Send + 'static, dest: &Path, rebases: &[Rebase]) -> Result<(), super::super::Failure> {
     let failed = |e: io::Error| super::super::Failure::general(super::super::errno_text(&e));
     let mut body: Box<dyn Read + Send> = Box::new(content);
@@ -438,7 +433,6 @@ pub fn unpack_stream(content: impl Read + Send + 'static, dest: &Path, rebases: 
         Ok(Ok(())) => Ok(()),
         Ok(Err(crate::archive_decode::Undecoded::Read(e))) => Err(failed(e)),
         Ok(Err(crate::archive_decode::Undecoded::Decoder(why))) => Err(failed(io::Error::other(why))),
-        Err(crate::archive_decode::Failed::Missing(message)) => Err(failed(io::Error::other(message))),
         Err(crate::archive_decode::Failed::Io(e)) => Err(failed(e)),
     }
 }
