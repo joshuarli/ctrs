@@ -15,7 +15,7 @@ Next: 232
 - **Area:** storage
 - **Where:** crates/ctrs-init/src/linux/mod.rs, crates/ctrs/src/guest.rs
 - **Problem:** After lost vda writes, ext4 aborted its journal and entered emergency read-only mode. New containers exited 125 with EROFS even after host space was available. Existing and paused workloads still occupied the VM.
-- **Recommendation:** Surface the degraded disk state and document a workload-preserving maintenance path. Identify the active backing file, quiesce the VM, retain an offline copy, replay and repair a copy, then verify filesystem integrity, retained volumes and a fresh container start. On an APFS clone of the affected active disk, journal replay alone left free-block and free-inode count errors. Automatic e2fsck repair followed by a forced read-only check produced a clean filesystem.
+- **Recommendation:** Surface the degraded disk state and document a workload-preserving maintenance path. Identify the active backing file, quiesce the VM, retain an offline copy, replay and repair a copy, then verify filesystem integrity, retained volumes and a fresh container start. On an APFS clone of the affected active disk, journal replay alone left free-block and free-inode count errors. Automatic e2fsck repair followed by a forced read-only check produced a clean filesystem. A separate engine booted a clone of the repaired disk with its own data root, socket and state. A fresh container read the pre-existing qualification volume, wrote to its root filesystem and exited 0. The shared VM was left online to preserve paused workloads.
 - **Fix with:** root-cause
 - **Effort:** M
 
