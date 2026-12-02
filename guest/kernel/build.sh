@@ -5,8 +5,6 @@
 # plus ctrs-x86_64.config, cross-compiled when the container is not x86-64.
 # KPAGES=16k (arm64 only): the opt-in 16 KiB base-page kernel, from
 # ctrs.config with its 4 KiB page line replaced by ctrs-16k.config.
-# Runs inside a Debian container and writes /out/Image (/out/Image-16k) or
-# /out/bzImage, with the kernel's .config beside it.
 set -eu
 KVER="${KVER:-7.3.7}"
 KARCH="${KARCH:-arm64}"
@@ -16,14 +14,11 @@ case "$KARCH-$KPAGES" in
   arm64-16k) image=Image-16k kconfig=.config-16k ;;
   *) echo "KPAGES must be 4k, or 16k for arm64" >&2; exit 1 ;;
 esac
-case "$KARCH-$(uname -m)" in
-  arm64-aarch64) cross="" pkgs="" ;;
-  x86_64-x86_64) cross="" pkgs=lz4 ;;
-  x86_64-*) cross=x86_64-linux-gnu- pkgs="gcc-x86-64-linux-gnu lz4" ;;
-  arm64-*) cross=aarch64-linux-gnu- pkgs=gcc-aarch64-linux-gnu ;;
+case "$KARCH" in
+  x86_64|arm64) ;;
   *) echo "KARCH must be arm64 or x86_64" >&2; exit 1 ;;
 esac
-apt-get update -qq && apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev dwarves curl xz-utils python3 $pkgs >/dev/null
+apk add --no-cache bc bison diffutils elfutils-dev findutils flex gawk linux-headers lz4 make pahole patch perl xz >/dev/null
 cd /build
 [ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; curl -fsSL -o "linux-$KVER.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz" && tar xJf "linux-$KVER.tar.xz" && rm "linux-$KVER.tar.xz"; }
 cd "linux-$KVER"
@@ -50,18 +45,18 @@ if [ "$KPAGES" = 16k ]; then
   grep -vx 'CONFIG_ARM64_4K_PAGES=y' /src/ctrs.config > "$config"
   cat /src/ctrs-16k.config >> "$config"
 fi
-make -s ARCH="$KARCH" CROSS_COMPILE="$cross" allnoconfig KCONFIG_ALLCONFIG="$config"
+make -s ARCH="$KARCH" LLVM=1 allnoconfig KCONFIG_ALLCONFIG="$config"
 missing=0
 for line in $(grep -E '^CONFIG_[A-Z0-9_]+=y' "$config"); do
   grep -qx "$line" .config || { echo "MISSING: $line"; missing=1; }
 done
 [ "$missing" = 0 ] || { echo "some options were not applied (dependency not met)" >&2; exit 1; }
 if [ "$KARCH" = x86_64 ]; then
-  make -s -j"$(getconf _NPROCESSORS_ONLN)" ARCH=x86_64 CROSS_COMPILE="$cross" bzImage
+  make -s -j"$(nproc)" ARCH=x86_64 LLVM=1 bzImage
   cp arch/x86/boot/bzImage .config /out/
   ls -la /out/bzImage
 else
-  make -s -j"$(getconf _NPROCESSORS_ONLN)" ARCH=arm64 CROSS_COMPILE="$cross" Image
+  make -s -j"$(nproc)" ARCH=arm64 LLVM=1 Image
   cp arch/arm64/boot/Image "/out/$image"
   cp .config "/out/$kconfig"
   ls -la "/out/$image"
