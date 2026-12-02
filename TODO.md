@@ -1,5 +1,14 @@
 Prefix: CTRS
-Next: 230
+Next: 231
+
+### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
+
+- **Area:** bind mounts · virtiofs
+- **Where:** macOS Virtualization.framework guest bind mount; Python shutil.rmtree on a host directory
+- **Problem:** On macOS arm64 using ctrs 0.0.0 build db14ef9 at unix://$HOME/.local/share/ctrs/run/docker.sock, an arm64 musl container from ghcr.io/joshuarli/musl-toolchain@sha256:8a372c6a873b7613987fecc1102f68fb16f4fc4e607432adad924dc1506eae54 and CPython 3.15.1 sees the same bind-mounted directory as lstat (dev 27, inode 2811290) and fstat(open(path)) (dev 27, inode 2811292); os.path.samestat returns false and shutil.rmtree raises OSError Cannot call rmtree on a symbolic link for real directories. Node-build L1 therefore stops before compilation when replacing its rustls source directory. The identical probe in container-local /root/.work returns samestat true and rmtree succeeds. Numbers are one observed run, not fixed expectations. Minimal probe: mkdir -p .work/tmp/inode-probe/inner; run the pinned image with --volume "$PWD:/work", then Python: import os; p="/work/.work/tmp/inode-probe/inner"; a=os.lstat(p); f=os.open(p,os.O_RDONLY); b=os.fstat(f); print(a.st_dev,a.st_ino,b.st_dev,b.st_ino,os.path.samestat(a,b)); os.close(f).
+- **Recommendation:** Reproduce lstat/open/fstat on the same nested Mac bind-mounted directory using the pinned arm64 image, verify stable equal device/inode identity through virtiofs and preserve Python safe-rmtree semantics; add a regression covering the bind mount and a local-filesystem control. Compare CTRS-226 inode-test flakes without assuming the same cause.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
