@@ -4,11 +4,11 @@
     {
       "name": "node-x86_64-unknown-linux-musl",
       "tool": "node",
-      "version": "26.12.1",
+      "version": "26.14.0",
       "target": "x86_64-unknown-linux-musl",
-      "url": "https://github.com/laputa-systems/node-build/releases/download/release-934b31ca1322638234fee6cfa8ee7ca5944f30cb/node-26.12.1-x86_64-unknown-linux-musl.tar.xz",
-      "sha256": "3e40d12063b2e8904da2cec2a198faafc616241d7df47cc4e2faf125ada0950b",
-      "size": 28388152,
+      "url": "https://github.com/laputa-systems/node-build/releases/download/release-1be24a834d2eb3f5f558f188e4f3ba42d789d5ea/node-26.14.0-x86_64-unknown-linux-musl.tar.xz",
+      "sha256": "f8612497b45399fea4ee91b67c84b8681e8378a33c809c4863e7a8d3204e1d67",
+      "size": 29012512,
       "role": "dev-tool",
       "license": "MIT",
       "purpose": "JavaScript fixture tests"
@@ -16,11 +16,11 @@
     {
       "name": "node-aarch64-apple-darwin",
       "tool": "node",
-      "version": "26.12.1",
+      "version": "26.14.0",
       "target": "aarch64-apple-darwin",
-      "url": "https://github.com/laputa-systems/node-build/releases/download/release-934b31ca1322638234fee6cfa8ee7ca5944f30cb/node-26.12.1-aarch64-apple-darwin.tar.xz",
-      "sha256": "095a2ba5aaa9436cebe6a893d2cfc9f92577ad7d1553ab14e2ba8f4883124a43",
-      "size": 22133348,
+      "url": "https://github.com/laputa-systems/node-build/releases/download/release-1be24a834d2eb3f5f558f188e4f3ba42d789d5ea/node-26.14.0-aarch64-apple-darwin.tar.xz",
+      "sha256": "bea8b358e166279aaa8950242a81c5498d0b17905120b55c3ed16ce9c70e293a",
+      "size": 22099076,
       "role": "dev-tool",
       "license": "MIT",
       "purpose": "JavaScript fixture tests"
