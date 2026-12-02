@@ -263,8 +263,6 @@ fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
         "run",
         "--rm",
         "-e",
-        "DEBIAN_FRONTEND=noninteractive",
-        "-e",
         karch,
         "-e",
         kpages,
@@ -274,8 +272,7 @@ fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
         &format!("{}:/src:ro", src.display()),
         "-v",
         &format!("{}:/out", out.display()),
-        // Pinned by index digest (verified 2026-11-15); the mutable tag is not a release input.
-        "debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6",
+        "ghcr.io/joshuarli/musl-toolchain@sha256:f088acc11e8573ebee6a0b15c151c1f172ad5dfe902eea0d821830048035b8dd",
         "sh",
         "/src/build.sh",
     ]))

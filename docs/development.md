@@ -81,8 +81,8 @@ injects `-B` flags for musl targets; see docs/decisions.md.
 
 For Intel Macs add `--arch x86_64` to `kernel`, `guest`, `host`: an x86-64
 guest in `guest/out/x86_64` (a `bzImage`, cross-compiled on Apple Silicon)
-and the `x86_64-apple-darwin` host binary. The x86-64 kernel is cross-compiled
-with the same container build.
+and the `x86_64-apple-darwin` host binary. Both guest architectures build with Clang and LLD from the fleet musl image.
+Kbuild selects the target from `ARCH`.
 
 `cargo xtask kernel --page-size 16k` builds the opt-in 16 KiB base-page
 kernel, `guest/out/Image-16k`, beside the default one. Its config is
