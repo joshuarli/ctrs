@@ -714,10 +714,13 @@ fn note_failure(status: u16) {
 }
 
 fn head(w: &mut impl Write, status: u16, extra: &str) -> io::Result<()> {
+    head_with(w, status, extra, PERSISTENCE.get().header())
+}
+
+fn head_with(w: &mut impl Write, status: u16, extra: &str, connection: &str) -> io::Result<()> {
     if status >= 400 {
         note_failure(status);
     }
-    let connection = if status == 101 { "" } else { PERSISTENCE.get().header() };
     write!(
         w,
         "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: ctrs/{} (linux)\r\n{extra}{connection}\r\n",
@@ -807,10 +810,16 @@ pub fn end(w: &mut impl Write) -> io::Result<()> {
     w.flush()
 }
 
-/// Switches the connection to Docker's raw stream for `attach`. After this
-/// the connection carries multiplexed output frames until it closes.
-pub fn upgrade(w: &mut impl Write) -> io::Result<()> {
-    head(w, 101, "Content-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")?;
+/// Hijacks the connection for Docker's raw stream (`attach`, `exec start`).
+/// Like moby, it answers `101 UPGRADED` only when the client sent an
+/// `Upgrade` header and `200 OK` otherwise, without a persistence header
+/// either way. The output frames follow until the connection closes.
+pub fn hijack(w: &mut impl Write, upgrade_requested: bool) -> io::Result<()> {
+    if upgrade_requested {
+        head_with(w, 101, "Content-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n", "")?;
+    } else {
+        head_with(w, 200, "Content-Type: application/vnd.docker.raw-stream\r\n", "")?;
+    }
     w.flush()
 }
 
@@ -827,6 +836,25 @@ pub fn mux_frame(w: &mut impl Write, stream: u8, data: &[u8]) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hijack_answers_101_only_when_the_client_asked_to_upgrade() {
+        let mut upgraded = Vec::new();
+        hijack(&mut upgraded, true).unwrap();
+        let upgraded = String::from_utf8(upgraded).unwrap();
+        assert!(upgraded.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{upgraded}");
+        assert!(upgraded.contains("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n"), "{upgraded}");
+        assert!(upgraded.ends_with("\r\n\r\n"), "{upgraded}");
+
+        let mut plain = Vec::new();
+        hijack(&mut plain, false).unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        assert!(plain.starts_with("HTTP/1.1 200 OK\r\n"), "{plain}");
+        assert!(plain.contains("\r\nContent-Type: application/vnd.docker.raw-stream\r\n"), "{plain}");
+        assert!(!plain.to_ascii_lowercase().contains("connection:"), "{plain}");
+        assert!(!plain.contains("Upgrade:"), "{plain}");
+        assert!(plain.ends_with("\r\n\r\n"), "{plain}");
+    }
 
     #[test]
     fn splits_api_version() {

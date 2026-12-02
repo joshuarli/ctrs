@@ -4250,7 +4250,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
             return Ok(Next::KeepAlive);
         }
     };
-    http::upgrade(w)?;
+    http::hijack(w, req.header("Upgrade").is_some())?;
     if want_in {
         forward_stdin(engine.clone(), id, r)?;
     }
@@ -4399,7 +4399,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         // Docker answers an attached exec before it starts the program,
         // so why it could not start is the stream's last line.
         Err(e) => {
-            http::upgrade(w)?;
+            http::hijack(w, req.header("Upgrade").is_some())?;
             let line = format!("{}\r\n", super::engine::error_text(&e));
             if exec_tty { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
             let _ = w.shutdown(std::net::Shutdown::Write);
@@ -4412,7 +4412,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         http::no_content(w)?;
         return Ok(Next::KeepAlive);
     }
-    http::upgrade(w)?;
+    http::hijack(w, req.header("Upgrade").is_some())?;
     if stdin {
         forward_stdin(engine.clone(), id.to_owned(), r)?;
     }
