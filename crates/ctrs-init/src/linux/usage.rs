@@ -2,48 +2,53 @@
 //! unpacked layer, each container's writable layer and each volume, as
 //! `du -x` counts it (allocated blocks, hard links once, never across into
 //! another filesystem such as a host folder or NFS export mounted on a
-//! volume). Walking tens of gigabytes takes a while, so the agent runs this
-//! on a thread of its own.
+//! volume).
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// One `KIND NAME BYTES` line per entry (see `ctrs_proto::Msg::Usage`).
-pub fn measure(layers: &Path, containers: &Path, volumes: &Path) -> Vec<String> {
+pub fn measure(layers: &Path, containers: &Path, volumes: &Path) -> io::Result<Vec<String>> {
     let mut lines = Vec::new();
+    let mut encoded = 10usize;
     // Every entry in the layer store, half-done unpacks included, so the
     // total is what the store really takes.
     for (name, path) in entries(layers) {
-        lines.push(format!("l {name} {}", du(&path)));
+        push(&mut lines, &mut encoded, format!("l {name} {}", du(&path)))?;
     }
     for (id, path) in entries(containers) {
         let upper = path.join("upper");
         if upper.is_dir() {
-            lines.push(format!("c {id} {}", du(&upper)));
+            push(&mut lines, &mut encoded, format!("c {id} {}", du(&upper)))?;
         }
         let init = path.join(super::initlayer::DIR);
         if init.is_dir() {
-            lines.push(format!("i {id} {}", du(&init)));
+            push(&mut lines, &mut encoded, format!("i {id} {}", du(&init)))?;
         }
     }
     for (name, path) in entries(volumes) {
-        lines.push(format!("v {name} {}", du(&path)));
+        push(&mut lines, &mut encoded, format!("v {name} {}", du(&path)))?;
     }
-    lines
+    Ok(lines)
 }
 
-/// The directories in `dir`, by a name that is safe on one line.
-fn entries(dir: &Path) -> Vec<(String, std::path::PathBuf)> {
-    let Ok(read) = fs::read_dir(dir) else { return Vec::new() };
-    read.flatten()
+fn push(lines: &mut Vec<String>, encoded: &mut usize, line: String) -> io::Result<()> {
+    *encoded = encoded.checked_add(4 + line.len()).filter(|size| *size <= ctrs_proto::MAX_FRAME)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usage response exceeds frame limit"))?;
+    lines.push(line);
+    Ok(())
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = (String, std::path::PathBuf)> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| (name, e.path()))
         })
-        .collect()
 }
 
 /// Bytes allocated under `root`, on `root`'s filesystem only.
@@ -77,6 +82,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_usage_is_rejected_before_encoding() {
+        let mut lines = Vec::new();
+        let mut size = 10;
+        assert_eq!(push(&mut lines, &mut size, "x".repeat(ctrs_proto::MAX_FRAME)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(lines.is_empty());
+    }
+
+    #[test]
     fn counts_files_once_and_lists_each_kind() {
         let root = std::env::temp_dir().join(format!("ctrs-usage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -93,7 +106,7 @@ mod tests {
         // A plain file in the store is not an entry.
         fs::write(layers.join("ab12.done"), b"").unwrap();
 
-        let lines = measure(&layers, &containers, &volumes);
+        let lines = measure(&layers, &containers, &volumes).unwrap();
         let size = |kind: &str, name: &str| -> u64 {
             let l = lines.iter().find(|l| l.starts_with(&format!("{kind} {name} "))).unwrap_or_else(|| panic!("no {kind} {name} in {lines:?}"));
             l.rsplit(' ').next().unwrap().parse().unwrap()
