@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 232
+Next: 233
 
 ### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
 
@@ -162,6 +162,15 @@ Next: 232
 - **Recommendation:** Repeat a short two-container build sequence on an isolated macOS engine with the same bind mounts. Trace the guest handoff from container init to the command. Verify that every start either runs the command or returns a bounded failure that cleans up the container. On native Linux, try make https-document-service in laputa-systems/manganese and isolate the pair of sequential namespace-sharing sidecars. Capture the start and attach events and the init-to-command handoff when the second command fails to start. Reproduce an overlapping usage query and container launch in an isolated agent, and establish whether the child inherits a locked allocator before changing the launch or query path.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### CTRS-232 · P3 · The guest kernel lacks Yama and AF_UNIX out-of-band data, so Linux-reference syscall tests fail inside containers
+
+- **Area:** guest · kernel
+- **Where:** guest/kernel/ctrs.config, guest/kernel/ctrs-16k.config, guest/kernel/ctrs-x86_64.config
+- **Problem:** bctl runs its kernel harness's native Linux reference fixtures in a container on the macOS engine (guest kernel 6.18.58). Two fail on the Linux side, not on the kernel under test: `pidns` fails at `prctl(PR_SET_PTRACER)` (EINVAL without CONFIG_SECURITY_YAMA), and `syscall_edges` fails at `sk-unix-recv-oob` (MSG_OOB on AF_UNIX needs CONFIG_AF_UNIX_OOB). Neither option appears in any guest config on main. bctl's main checkout has failed both native references since 2026-12-01, so those rows have no Linux oracle on a Mac.
+- **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
+- **Fix with:** none
+- **Effort:** S
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
