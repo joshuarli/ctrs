@@ -161,3 +161,39 @@ scratch directory. Run `tests/qualification/xsh-archive-darwin.sh`. It creates
 a private APFS clone of the guest disk and does not use the resident daemon's
 socket or data. To repeat the compressed-response client check, run
 `python3 tests/qualification/xsh-archive-darwin-client.py "$BIN" "$FIXTURES"`.
+
+## Linux client copy cost
+
+On Threadripper the candidate used more CPU for bzip2 and xz when copying a
+3,287,040-byte tar containing the baseline client's source tree. All 36 copies
+reproduced the same 107 paths and SHA-256 file contents (3,196,013 file bytes).
+Keep bzip2 and xz performance qualification open.
+
+| Format | Compressed bytes | CPU ms, baseline / candidate | Paired CPU ratio, median (range) | Wall ms, baseline / candidate | Peak RSS KiB, baseline / candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bzip2 | 626,266 | 200 / 274 | 1.37 (1.23–1.50) | 206 / 282 | 6,788 / 9,986 |
+| xz | 612,056 | 64 / 82 | 1.28 (1.16–1.37) | 57 / 89 | 9,340 / 10,616 |
+| zstd | 815,623 | 28 / 24 | 0.86 (0.81–1.00) | 23 / 28 | 6,914 / 8,584 |
+
+Each side column gives the median over six runs. The host was busy. Only the
+paired CPU evidence supports a timing decision here. The zstd spread is too
+wide to claim an improvement. Peak RSS is the maximum for an individual
+process in the command tree. It does not measure simultaneous total memory.
+A separate instruction count increased from 312 to 438 million for bzip2
+and from 138 to 154 million for xz. Separate syscall traces recorded fewer
+calls with each in-process codec. These measurements do not identify the
+responsible decoder routine.
+
+To repeat with the distribution executables above, generate the tar with
+`git archive --prefix=x/ 4e106d04856a93863c73c59fdccd143e22664df7 crates/ctrs/src`.
+Its SHA-256 is `9b21bc355be1606fdcd4ce0f22bcb30b8cd6393ce09da6dd15b02d168f95493d`.
+Compress once with BusyBox 1.38.0 bzip2, XZ Utils 5.8.4 and Zstandard 1.5.7,
+using each command's default compression. For each format, serve those exact
+bytes in memory on the archive GET of a Unix socket, using the directory
+metadata and request sequence in `tests/qualification/xsh-archive-darwin-client.py`.
+Allow the baseline to use its installed codecs. Run `ctrs client -H unix://<socket>
+cp web:/x <fresh-directory>` once per side in six pairs, reversing first side
+each pair. Include the client and its reaped children in user and system CPU.
+Time only the command; verify every output path and hash against the source
+tar after it exits. The reference environment used BusyBox time's `%M` for
+RSS and separate untimed `perf stat -e instructions:u` and `strace -f -c` runs.
