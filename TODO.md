@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 233
+Next: 234
 
 ### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
 
@@ -16,6 +16,15 @@ Next: 233
 - **Where:** crates/ctrs-init/src/linux/mod.rs, crates/ctrs/src/guest.rs
 - **Problem:** After lost vda writes, ext4 aborted its journal and entered emergency read-only mode. New containers exited 125 with EROFS even after host space was available. Existing and paused workloads still occupied the VM.
 - **Recommendation:** Surface the degraded disk state and document a workload-preserving maintenance path. Identify the active backing file, quiesce the VM, retain an offline copy, replay and repair a copy, then verify filesystem integrity, retained volumes and a fresh container start. On an APFS clone of the affected active disk, journal replay alone left free-block and free-inode count errors. Automatic e2fsck repair followed by a forced read-only check produced a clean filesystem. A separate engine booted a clone of the repaired disk with its own data root, socket and state. A fresh container read the pre-existing qualification volume, wrote to its root filesystem and exited 0. The shared daemon later reported an unexpected VM stop at 18:39 UTC on December 2. The next request booted the VM. Ext4 mounted read-write with a filesystem error warning and recommended e2fsck. A fresh container then read the qualification volume and wrote its root filesystem. The previously running and paused builders showed exit 255. Offline repair of this active disk still requires a maintenance window.
+- **Fix with:** root-cause
+- **Effort:** M
+
+### CTRS-233 · P1 · A full Mac disk leaves the guest data disk read-only until an engine restart, which then mounts it with errors unchecked
+
+- **Area:** guest · storage
+- **Where:** crates/ctrs-init/src/linux/mod.rs (data disk mount); crates/ctrs-vmm/src/apple.rs (disk attachment)
+- **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (data.img never shrinks, which makes host exhaustion likely).
+- **Recommendation:** (1) Before host free space runs out, refuse new writes with ENOSPC at the virtual disk (or pause the VM) instead of letting the guest see IO errors. (2) When the guest data filesystem goes read-only, report it in `ctrs engine status` and fail container starts with a clear error. (3) On boot, run `e2fsck -p` (or `-y` on recorded errors) on /dev/vda before mounting it. Acceptance: an e2e that fills the host volume during container writes, then frees space, leaves the engine usable without a restart (or with a restart that checks the filesystem), and `engine status` reports the condition while it lasts.
 - **Fix with:** root-cause
 - **Effort:** M
 
