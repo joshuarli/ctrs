@@ -46,6 +46,8 @@ bytes=$("$BIN" client -H "unix://$socket" exec "$resolver" /bin/busybox sh -c '/
 printf 'DNS_OVERRIDE_CAPTURE %s bytes\n' "$bytes"
 "$BIN" client -H "unix://$socket" logs "$resolver"
 test "$bytes" -gt 12
+labels=$("$BIN" client -H "unix://$socket" exec "$resolver" /bin/busybox strings /query)
+printf '%s\n' "$labels" | grep -q '^override$'
 printf 'DNS_OVERRIDE_RECEIVED %s bytes\n' "$bytes"
 "$BIN" client -H "unix://$socket" rm -f "$resolver" >/dev/null
 "$BIN" client -H "unix://$socket" rm -f "$id" >/dev/null
