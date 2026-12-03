@@ -101,7 +101,7 @@ pub fn decode<'a, T, E>(
         }
     };
     let decoder_error = Rc::new(RefCell::new(None));
-    let mut tar = Decoded { inner: decoder, error: decoder_error.clone(), source_error: source_error.clone(), compression, caller };
+    let mut tar = io::BufReader::with_capacity(64 * 1024, Decoded { inner: decoder, error: decoder_error.clone(), source_error: source_error.clone(), compression, caller });
     let result = read(&mut tar);
     if caller == Caller::Engine && let Some((kind, message)) = source_error.borrow_mut().take() {
         return Err(Failed::Io(io::Error::new(kind, message)));
