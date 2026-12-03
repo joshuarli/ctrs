@@ -151,6 +151,14 @@ struct UsageSlot {
     arrived: Condvar,
 }
 
+fn usage_lines(lines: ctrs_proto::StrList<'_>) -> Option<Vec<String>> {
+    if lines.iter().any(|line| line == ctrs_proto::USAGE_ERROR) {
+        None
+    } else {
+        Some(lines.iter().map(str::to_owned).collect())
+    }
+}
+
 impl VmLink {
     /// Starts the reader thread. `on_event` runs on that thread, so it must
     /// not block for long: it holds up every reply behind it.
@@ -181,12 +189,12 @@ impl VmLink {
                         on_event(Event::Output { id, stream, data, carrier: Carrier::Shared });
                         continue;
                     }
-                    // Not a reply: the guest measures on a thread and sends
+                    // Not a reply: the guest measures asynchronously and sends
                     // this when done, between other replies.
                     Ok(Msg::Usage(lines)) => {
                         let mut g = slot.lines.lock().unwrap_or_else(|e| e.into_inner());
                         g.0 += 1;
-                        g.1 = Some(lines.iter().map(str::to_owned).collect());
+                        g.1 = usage_lines(lines);
                         drop(g);
                         slot.arrived.notify_all();
                         continue;
@@ -617,6 +625,18 @@ fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
 mod tests {
     use super::{Reply, VmLink};
     use std::sync::mpsc;
+
+    #[test]
+    fn usage_failure_is_an_async_usage_response() {
+        let mut frame = Vec::new();
+        ctrs_proto::encode_usage(&mut frame, &[ctrs_proto::USAGE_ERROR]);
+        let ctrs_proto::Msg::Usage(lines) = ctrs_proto::decode(&frame).unwrap() else { panic!("expected asynchronous usage response") };
+        assert!(super::usage_lines(lines).is_none());
+        frame.clear();
+        ctrs_proto::encode_usage::<&str>(&mut frame, &[]);
+        let ctrs_proto::Msg::Usage(lines) = ctrs_proto::decode(&frame).unwrap() else { panic!("expected usage") };
+        assert_eq!(super::usage_lines(lines), Some(Vec::new()));
+    }
 
     #[test]
     fn deferred_installs_keep_independent_results() {

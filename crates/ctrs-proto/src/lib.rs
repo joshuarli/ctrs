@@ -22,6 +22,9 @@ pub const HOST_PORT: u32 = 1024;
 /// which keeps a misbehaving peer from making us allocate without bound.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// A usage measurement failed; this cannot be a normal `KIND NAME BYTES` line.
+pub const USAGE_ERROR: &str = "!";
+
 /// Bytes before the payload: length plus kind.
 pub const HEADER: usize = 6;
 

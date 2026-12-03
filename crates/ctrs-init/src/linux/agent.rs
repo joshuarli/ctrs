@@ -20,7 +20,7 @@ use super::{layers, memory, sys};
 /// rather than the agent holding unbounded memory.
 const MAX_PENDING_INPUT: usize = 2 * ctrs_proto::INPUT_WINDOW;
 
-struct Proc {
+pub(super) struct Proc {
     run: Process,
     received_ns: u64,
     cloned_ns: u64,
@@ -323,12 +323,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     let udp = super::relay::listen_udp()?;
     let pressure = memory_pressure_trigger();
     let mut last_pressure = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    // `docker system df`: measured on a thread, which wakes the loop through
-    // this pipe; the loop sends the `Usage` lines (it is the only writer).
-    let (usage_wake, usage_ring) = usage_pipe()?;
-    let usage_ring = std::sync::Arc::new(usage_ring);
-    let (usage_tx, usage_rx) = std::sync::mpsc::channel::<Vec<String>>();
-    let mut measuring = false;
+    let mut usage: Option<super::usage_worker::UsageWorker> = None;
     // Bulk layer installs run in forked children so decompression,
     // extraction and the filesystem flush never stall the event loop. A
     // child, not a thread: clone3 copies this process for container setup
@@ -368,7 +363,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
         fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: pressure.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLPRI, revents: 0 });
         fds.push(libc::pollfd { fd: term.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: usage_wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: usage.as_ref().map_or(-1, |worker| worker.fd()), events: libc::POLLIN, revents: 0 });
         for w in &install_waits {
             fds.push(libc::pollfd { fd: w.read.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
@@ -449,19 +444,12 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 continue;
             }
             if term.as_ref().is_some_and(|t| t.as_raw_fd() == pfd.fd) {
+                drop(usage.take());
                 stop_containers(&mut procs);
                 return Ok(());
             }
-            if pfd.fd == usage_wake.as_raw_fd() {
-                let mut sink = [0u8; 16];
-                // SAFETY: reading into a buffer we own from a descriptor we own.
-                while unsafe { libc::read(usage_wake.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-                while let Ok(lines) = usage_rx.try_recv() {
-                    measuring = false;
-                    out.clear();
-                    ctrs_proto::encode_usage(&mut out, &lines);
-                    conn.write_all(&out)?;
-                }
+            if let Some(worker) = usage.as_mut().filter(|worker| worker.fd() == pfd.fd) {
+                if let Err(error) = worker.read_ready() { worker.fail(error); }
                 continue;
             }
             if let Some(wi) = install_waits.iter().position(|w| w.read.as_raw_fd() == pfd.fd) {
@@ -664,7 +652,20 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
 
         if fds[1].revents != 0 {
             drain_signals(&sigfd);
-            reap(&mut procs);
+            reap(&mut procs, usage.as_mut());
+        }
+
+        if usage.as_ref().is_some_and(super::usage_worker::UsageWorker::complete) {
+            out = match usage.take().expect("completed usage helper").finish() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    eprintln!("ctrs-init: usage: {error}");
+                    let mut frame = Vec::new();
+                    ctrs_proto::encode_usage(&mut frame, &[ctrs_proto::USAGE_ERROR]);
+                    frame
+                }
+            };
+            conn.write_all(&out)?;
         }
 
         // Report processes that have exited and whose output is fully read,
@@ -944,16 +945,16 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::UsageQuery) => {
-                    // No reply here: replies go in order, and this can take
-                    // seconds. The lines follow as a `Usage` message.
-                    if !measuring {
-                        measuring = true;
-                        let (layers, containers, tx, ring) = (paths.layers.clone(), paths.containers.clone(), usage_tx.clone(), usage_ring.clone());
-                        let _ = std::thread::Builder::new().name("usage".into()).spawn(move || {
-                            let _ = tx.send(super::usage::measure(&layers, &containers, Path::new(container::VOLUMES)));
-                            // SAFETY: writing one byte from a buffer we own to a descriptor we own.
-                            unsafe { libc::write(ring.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
-                        });
+                    if usage.is_none() {
+                        match super::usage_worker::UsageWorker::start(&paths.layers, &paths.containers, Path::new(container::VOLUMES)) {
+                            Ok(worker) => usage = Some(worker),
+                            Err(error) => {
+                                eprintln!("ctrs-init: usage: {error}");
+                                out.clear();
+                                ctrs_proto::encode_usage(&mut out, &[ctrs_proto::USAGE_ERROR]);
+                                conn.write_all(&out)?;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1243,7 +1244,7 @@ fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        reap(procs);
+        reap(procs, None);
         if procs.values().all(|p| p.exited.is_some()) || std::time::Instant::now() >= deadline {
             break;
         }
@@ -1298,13 +1299,17 @@ fn drain_signals(fd: &OwnedFd) {
     while unsafe { libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), info.len()) } > 0 {}
 }
 
-fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
+pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mut super::usage_worker::UsageWorker>) {
     loop {
         let mut status = 0;
         // SAFETY: plain waitpid on any child.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid <= 0 {
             return;
+        }
+        if let Some(worker) = usage.as_deref_mut().filter(|worker| worker.pid() == pid) {
+            worker.reaped(status);
+            continue;
         }
         let code = if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
@@ -1321,15 +1326,6 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
             p.run.stdin = None;
         }
     }
-}
-
-/// A non-blocking pipe: (read end the loop polls, write end the thread rings).
-fn usage_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-    sys::check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } as _, "pipe")?;
-    // SAFETY: pipe2 just opened both; nothing else owns them.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 #[cfg(test)]
