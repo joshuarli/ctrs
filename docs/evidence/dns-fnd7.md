@@ -7,7 +7,9 @@ continues to select host and VPN resolvers from the system configuration.
 Hickory's default features are disabled and the `std` feature is enabled.
 
 The guest DNS tests passed 13 cases on native ARM64 Linux musl. The host relay
-passed four tests on native macOS ARM64. The tests cover malformed and
+passed four tests on native macOS ARM64. On x86-64 Linux musl, the guest and
+host passed the same 13 and four cases in a network-isolated container. The
+tests cover malformed and
 compressed questions, local name lookup, UDP forwarding, response matching,
 per-client limits, host resolver routing and failure replies. The forwarding
 test checks that an unknown query type and EDNS bytes reach the peer unchanged.
