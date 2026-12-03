@@ -594,34 +594,36 @@ fn random_id() -> Option<u16> {
 /// The first question: (lowercase name without the trailing dot, qtype,
 /// offset just past the question).
 fn parse_question(q: &[u8]) -> Option<(String, u16, usize)> {
-    if u16::from_be_bytes([q[4], q[5]]) != 1 {
+    use hickory_proto::op::Query;
+    use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
+
+    if u16::from_be_bytes(q.get(4..6)?.try_into().ok()?) != 1 {
         return None;
     }
-    let mut i = 12;
-    let mut name = String::new();
-    loop {
-        let len = *q.get(i)? as usize;
-        if len == 0 {
-            i += 1;
-            break;
-        }
-        if len & 0xc0 != 0 {
-            return None; // compression in a question: not from a sane client
-        }
-        let label = q.get(i + 1..i + 1 + len)?;
-        if !name.is_empty() {
-            name.push('.');
-        }
-        name.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
-        i += 1 + len;
+    let mut decoder = BinDecoder::new(q.get(12..)?);
+    let question = Query::read(&mut decoder).ok()?;
+    let end = 12 + decoder.index();
+    let mut encoded_name = Vec::new();
+    question.name().emit(&mut BinEncoder::new(&mut encoded_name)).ok()?;
+    if q.get(12..end.checked_sub(4)?)? != encoded_name {
+        return None;
     }
-    let qtype = u16::from_be_bytes([*q.get(i)?, *q.get(i + 1)?]);
-    Some((name, qtype, i + 4))
+    let name = question.name().iter().map(|label| String::from_utf8_lossy(label).to_ascii_lowercase()).collect::<Vec<_>>().join(".");
+    Some((name, question.query_type().into(), end))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Dns, Pending, Server, StartingNames, response_matches, udp_socket};
+    use super::{Dns, Pending, Server, StartingNames, parse_question, response_matches, udp_socket};
+
+    #[test]
+    fn question_parser_rejects_compression_and_truncation() {
+        let q = query("Web.Example", 1);
+        assert_eq!(parse_question(&q), Some(("web.example".into(), 1, q.len())));
+        assert!(parse_question(&q[..q.len() - 1]).is_none());
+        let pointer = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1];
+        assert!(parse_question(&pointer).is_none());
+    }
 
     #[test]
     fn host_names_answer_on_every_network() {
