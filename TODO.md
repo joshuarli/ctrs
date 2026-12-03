@@ -19,12 +19,12 @@ Next: 234
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-233 · P1 · A full Mac disk leaves the guest data disk read-only until an engine restart, which then mounts it with errors unchecked
+### CTRS-233 · P1 · Prevent host disk exhaustion from aborting the guest journal, and fsck a data disk with recorded errors at boot
 
 - **Area:** guest · storage
 - **Where:** crates/ctrs-init/src/linux/mod.rs (data disk mount); crates/ctrs-vmm/src/apple.rs (disk attachment)
 - **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (data.img never shrinks, which makes host exhaustion likely).
-- **Recommendation:** (1) Before host free space runs out, refuse new writes with ENOSPC at the virtual disk (or pause the VM) instead of letting the guest see IO errors. (2) When the guest data filesystem goes read-only, report it in `ctrs engine status` and fail container starts with a clear error. (3) On boot, run `e2fsck -p` (or `-y` on recorded errors) on /dev/vda before mounting it. Acceptance: an e2e that fills the host volume during container writes, then frees space, leaves the engine usable without a restart (or with a restart that checks the filesystem), and `engine status` reports the condition while it lasts.
+- **Recommendation:** CTRS-231 owns recovery from emergency read-only; this ticket covers prevention and the boot check it leaves open. (1) Before host free space runs out, fail writes to the virtual disk with ENOSPC (or pause the VM) so the guest never sees an IO failure. (2) On boot, run `e2fsck -p` on /dev/vda (`-y` when the superblock records errors) before mounting it; today a restart mounts a filesystem with recorded errors unchecked. Acceptance: an e2e that fills the host volume during container writes and then frees space leaves the guest filesystem read-write and error-free, and a boot over a disk with recorded errors runs fsck before mount.
 - **Fix with:** root-cause
 - **Effort:** M
 
