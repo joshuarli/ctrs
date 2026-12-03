@@ -49,6 +49,7 @@ set +e
 disconnect_status=$?
 set -e
 printf "DISCONNECT_CURL_STATUS %s\n" "$disconnect_status"
+test "$disconnect_status" -eq 28
 /qual-bin/ctrs client -H unix:///qual/run/docker.sock version >/dev/null
 /qual-bin/ctrs client -H unix:///qual/run/docker.sock exec "$id" /bin/busybox cat /x/f >/dev/null
 printf "DISCONNECT_RECOVERED\n"

@@ -117,3 +117,47 @@ The VM used the pre-existing ARM image with ID
 `sha256:29e419865498d86fab925b41058bb269624e8ee563ad78faa2fe0ff2dd366026`.
 The guest script starts and stops its own daemon. Inspect its output rather
 than relying solely on the Docker client's exit status.
+
+## Native macOS daemon and client
+
+The decoder is part of the Darwin executable: `archive_decode` is compiled
+for Unix, and both the daemon's archive handlers and native client's
+`unpack_stream` call it. The ARM Linux guest test does not cover those paths.
+
+On m1-max, the candidate Git archive was built natively and offline with the
+November 9 nightly, `cargo build --locked --offline --profile dist -p ctrs
+--target aarch64-apple-darwin` and one Cargo job. The build finished in 2
+minutes 59 seconds. Before signing, its SHA-256 was
+`f1e1b1bdfc69fd4b5d1b29d017eebd42a42b62e985ce48c924edff551af4f8ae`.
+The binary was ad-hoc signed with the repository's virtualization
+entitlement and verified with `codesign --verify --strict`. The signed Mach-O
+was 8,365,280 bytes with SHA-256
+`ee87a9c882872440be296d5854a62bc3229b6d16263c474059e66decbd307465`.
+
+The signed candidate started a private macOS daemon with a unique socket,
+state and data directory and a cloned sparse guest disk. It booted a separate
+ARM Linux guest with one CPU and 1,024 MiB. The resident daemon was left in
+place and remained responsive. Through that private daemon, compressed
+bzip2, xz and zstd imports and uploads succeeded. The native macOS client
+copied the resulting files from the actual guest. Each output matched the
+SHA-256 `7d7e52c2c718259b809eadae4b925c2f6b9a6df88152dd843f48c6dcfbdfcad8`.
+Half-truncated uploads of all three formats returned HTTP 500. An incomplete
+upload timed out and disconnected, and both the private daemon and target
+container remained responsive. Codec stubs in the daemon's PATH were never
+invoked. The guest and daemon shut down after the test.
+
+The real daemon returned an uncompressed archive on copy-out. To exercise the
+native client's separate compressed-response decoder, an isolated Unix-socket
+fake engine supplied each of the three compressed archives to the same
+candidate `ctrs client cp`. All outputs matched `hello c7` followed by a
+newline, and codec stubs in the client's PATH were never invoked. This fake
+engine case does not replace the private-daemon test. Neither Darwin test
+traced every process creation or inspected API threads after disconnect.
+
+To repeat the private-daemon test, set `BIN` to the signed candidate, `GUEST_DIR`
+to the installed guest assets, `FIXTURES` to the archive-codecs directory,
+`ROOTFS` to the native ARM BusyBox rootfs tar, and `WORK` to a nonexistent
+scratch directory. Run `tests/qualification/xsh-archive-darwin.sh`. It creates
+a private APFS clone of the guest disk and does not use the resident daemon's
+socket or data. To repeat the compressed-response client check, run
+`python3 tests/qualification/xsh-archive-darwin-client.py "$BIN" "$FIXTURES"`.
