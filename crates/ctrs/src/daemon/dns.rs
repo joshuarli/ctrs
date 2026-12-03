@@ -75,7 +75,7 @@ fn is_query(q: &[u8]) -> bool {
         && (q[2] >> 3) & 0x0f == 0 // OPCODE: QUERY
         && u16::from_be_bytes([q[4], q[5]]) == 1
         && q[6..8] == [0, 0] // no answers
-        && question_end(q).is_some()
+        && ctrs_dns::parse_question(q).is_some()
 }
 
 fn set_timeouts(fd: std::os::fd::RawFd, t: Duration) -> io::Result<()> {
@@ -119,7 +119,7 @@ fn relay_query(query: &[u8], servers: &[SocketAddr]) -> Option<Vec<u8>> {
 
 /// SERVFAIL for `query`: no resolver on the Mac answered either.
 fn servfail(query: &[u8]) -> Vec<u8> {
-    let end = question_end(query).unwrap_or(12).min(query.len());
+    let end = ctrs_dns::parse_question(query).map_or(12, |question| question.end).min(query.len());
     let mut r = query[..end].to_vec();
     r[2] = 0x80 | (query[2] & 0x79); // QR, opcode and RD kept
     r[3] = 0x80 | 2; // RA, SERVFAIL
@@ -132,41 +132,8 @@ fn servfail(query: &[u8]) -> Vec<u8> {
     r
 }
 
-/// Offset just past the first question, if there is one.
-fn question_end(q: &[u8]) -> Option<usize> {
-    if q.len() < 12 || u16::from_be_bytes([q[4], q[5]]) == 0 {
-        return None;
-    }
-    let mut i = 12;
-    loop {
-        let len = *q.get(i)? as usize;
-        if len == 0 {
-            break;
-        }
-        if len > 63 {
-            return None;
-        }
-        i += 1 + len;
-    }
-    (i + 5 <= q.len()).then_some(i + 5)
-}
-
-/// The first question's name, lowercase, without the trailing dot.
 fn question_name(q: &[u8]) -> Option<String> {
-    question_end(q)?;
-    let mut i = 12;
-    let mut name = String::new();
-    loop {
-        let len = q[i] as usize;
-        if len == 0 {
-            return Some(name);
-        }
-        if !name.is_empty() {
-            name.push('.');
-        }
-        name.push_str(&String::from_utf8_lossy(&q[i + 1..i + 1 + len]).to_ascii_lowercase());
-        i += 1 + len;
-    }
+    ctrs_dns::parse_question(q).map(|question| question.name)
 }
 
 /// Where the Mac would send a lookup for `name`: the servers of the
@@ -270,6 +237,11 @@ mod tests {
     fn only_standard_queries_are_relayed() {
         let q = query("registry-1.docker.io", 1);
         assert!(super::is_query(&q));
+        let mut extended = query("Registry-1.Docker.IO", 65280);
+        extended[11] = 1;
+        extended.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        assert!(super::is_query(&extended));
+        assert_eq!(super::question_name(&extended).as_deref(), Some("registry-1.docker.io"));
         let mut reply = q.clone();
         reply[2] |= 0x80;
         assert!(!super::is_query(&reply), "a response");

@@ -312,7 +312,7 @@ impl Dns {
 
     /// Answers a query for a name on this network, or None to forward it.
     fn answer(&self, server: usize, q: &[u8]) -> Option<Vec<u8>> {
-        let (name, qtype, end) = parse_question(q)?;
+        let ctrs_dns::Question { name, record_type: qtype, end } = ctrs_dns::parse_question(q)?;
         let host = vec![super::net::HOST_ADDR];
         // The first of the server's networks that has the name answers.
         let bridge = self.servers[server].bridges.iter().find(|b| {
@@ -363,7 +363,7 @@ impl Dns {
         if self.pending.len() >= MAX_PENDING || self.pending.iter().filter(|p| p.key == key).count() >= MAX_PER_CLIENT {
             return;
         }
-        let Some((_, _, end)) = parse_question(q) else {
+        let Some(ctrs_dns::Question { end, .. }) = ctrs_dns::parse_question(q) else {
             return;
         };
         let Some(our) = random_id() else { return };
@@ -591,38 +591,18 @@ fn random_id() -> Option<u16> {
     Some(u16::from_ne_bytes(bytes))
 }
 
-/// The first question: (lowercase name without the trailing dot, qtype,
-/// offset just past the question).
-fn parse_question(q: &[u8]) -> Option<(String, u16, usize)> {
-    use hickory_proto::op::Query;
-    use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
-
-    if u16::from_be_bytes(q.get(4..6)?.try_into().ok()?) != 1 {
-        return None;
-    }
-    let mut decoder = BinDecoder::new(q.get(12..)?);
-    let question = Query::read(&mut decoder).ok()?;
-    let end = 12 + decoder.index();
-    let mut encoded_name = Vec::new();
-    question.name().emit(&mut BinEncoder::new(&mut encoded_name)).ok()?;
-    if q.get(12..end.checked_sub(4)?)? != encoded_name {
-        return None;
-    }
-    let name = question.name().iter().map(|label| String::from_utf8_lossy(label).to_ascii_lowercase()).collect::<Vec<_>>().join(".");
-    Some((name, question.query_type().into(), end))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Dns, Pending, Server, StartingNames, parse_question, response_matches, udp_socket};
+    use super::{Dns, Pending, Server, StartingNames, response_matches, udp_socket};
 
     #[test]
     fn question_parser_rejects_compression_and_truncation() {
         let q = query("Web.Example", 1);
-        assert_eq!(parse_question(&q), Some(("web.example".into(), 1, q.len())));
-        assert!(parse_question(&q[..q.len() - 1]).is_none());
+        let question = ctrs_dns::parse_question(&q).unwrap();
+        assert_eq!((question.name.as_str(), question.record_type, question.end), ("web.example", 1, q.len()));
+        assert!(ctrs_dns::parse_question(&q[..q.len() - 1]).is_none());
         let pointer = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1];
-        assert!(parse_question(&pointer).is_none());
+        assert!(ctrs_dns::parse_question(&pointer).is_none());
     }
 
     #[test]
@@ -722,12 +702,17 @@ mod tests {
         let to = name(server_fd);
         let mut ports = Vec::new();
         for id in [0x1111u16, 0x2222] {
-            let mut q = query("example.com", 1);
+            let mut q = query("example.com", if id == 0x2222 { 65280 } else { 1 });
+            if id == 0x2222 {
+                q[11] = 1;
+                q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+            }
             q[0..2].copy_from_slice(&id.to_be_bytes());
             super::send_to(client.as_raw_fd(), &q, &to);
             std::thread::sleep(std::time::Duration::from_millis(20));
             dns.on_readable(server_fd, &[[127, 0, 0, 2]]);
             let (got, from) = recv(resolver.as_raw_fd());
+            assert_eq!(&got[2..], &q[2..]);
             ports.push(from.sin_port);
             // The resolver answers; its answer goes back with the client's ID.
             let mut reply = got.clone();
