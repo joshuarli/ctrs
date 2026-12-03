@@ -627,9 +627,12 @@ fn normalized(text: &str) -> String {
         while i < tokens.len() {
             let unit = tokens.get(i + 1).map(|u| u.trim_end_matches(['\n', ',', ')']));
             let is_unit = unit.is_some_and(|u| matches!(u, "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"));
-            if is_unit && tokens[i].chars().all(|c| c.is_ascii_digit()) && !tokens[i].is_empty() {
+            let split = tokens[i].trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let (prefix, number) = tokens[i].split_at(split);
+            if is_unit && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+                && (prefix.is_empty() || prefix.ends_with("\":\"")) {
                 let rest = &tokens[i + 1][unit.unwrap().len()..];
-                words.push(format!("<duration>{rest}"));
+                words.push(format!("{prefix}<duration>{rest}"));
                 i += 2;
                 continue;
             }
@@ -656,6 +659,15 @@ fn normalized(text: &str) -> String {
         out.push_str(&collapsed);
     }
     out.replace("docker: ", "ctrs client: ").replace("'docker ", "'ctrs client ").replace("Usage:  docker ", "Usage:  ctrs client ")
+}
+
+#[test]
+fn normalizes_relative_json_ages_without_changing_timestamps() {
+    let earlier = "{\"CreatedAt\":\"2026-11-05T18:01:07Z\",\"CreatedSince\":\"3 weeks ago\"}\n";
+    let later = "{\"CreatedAt\":\"2026-11-05T18:01:07Z\",\"CreatedSince\":\"4 weeks ago\"}\n";
+    let changed_timestamp = "{\"CreatedAt\":\"2026-11-06T18:01:07Z\",\"CreatedSince\":\"4 weeks ago\"}\n";
+    assert_eq!(normalized(earlier), normalized(later));
+    assert_ne!(normalized(earlier), normalized(changed_timestamp));
 }
 
 /// `0x` and six or more hex digits, as `0xADDRESS`.
