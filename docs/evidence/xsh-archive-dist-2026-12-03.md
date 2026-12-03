@@ -60,3 +60,60 @@ artifact directory mounted at `/qual-bin`, the codec fixtures at
 Pass `baseline` or `candidate` as its argument. The Python fixture starts and
 stops its own private daemon. These checks do not qualify ARM64 or every
 corruption and cancellation case.
+
+## Native ARM64 runtime
+
+Candidate `ae9bfd0b29ff938f9356a5f74b7dd0beeabea076` was cross-compiled on
+x86-64 Linux using the release workflow image
+`messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4`.
+The image reported stable rustc 1.96.1. Dependencies were fetched first, and
+the successful `cargo build --locked --offline --profile dist --target
+aarch64-unknown-linux-musl -p ctrs -p ctrs-init` ran with network disabled,
+one CPU and a 4 GiB memory limit with no additional swap. The source and
+Cargo lockfile were the candidate's Git archive. The original 30-minute
+client timeout did not stop the healthy container, so a separate bounded
+watchdog was attached. The build finished in 35 minutes and 11 seconds.
+
+Both outputs were stripped static AArch64 ELF files with no `INTERP` or
+`NEEDED` entries. `ctrs` was 8,787,128 bytes with SHA-256
+`f252d560cf9ccbddc96fbc019c2398a41bcd0f34b12b972098353e76a307fc4e`.
+`ctrs-init` was 1,708,384 bytes with SHA-256
+`75fbb364c3eb283434f06b6e73e8d26afd693f5d89ee4445baaf164611b1a1ff`.
+The copied binaries had the same hashes on the native ARM Linux VM.
+
+The VM ran those binaries in a separate privileged, network-disabled container
+with one CPU and a 1 GiB memory limit. Its private daemon imported and copied
+all three archive formats. Each copied file contained `hello c7` followed by a
+newline. PATH contained failing codec stubs and none ran. The input SHA-256
+values were `3c1d5513f246e9b23aa20227a0425f10feb1bac2f135825b2472c78cb7f003e0`
+for bzip2, `05be81a5dbee11709913ea7c1be7c76ef00d910103d23d09bcf9134adcb3e944`
+for xz, and `29a9a862d7aebb93540f5b95d7093c33e106ac34461f420442d59908abbfa95c`
+for zstd. The native BusyBox rootfs tar had SHA-256
+`1499ba22ce6fbe60c4c09eac02ccad1e753e434bd9833209b2a8577ddf0ae276`.
+The test did not observe process creation with strace.
+
+The copied file's SHA-256 was
+`7d7e52c2c718259b809eadae4b925c2f6b9a6df88152dd843f48c6dcfbdfcad8`
+for each format. Half-truncated uploads of all three formats returned HTTP 500.
+An upload that advertised more bytes than it sent timed out and disconnected;
+the daemon and target container remained responsive. This ARM check did not
+inspect API threads after disconnect or use strace.
+
+To repeat the native fixture, set `BIN` to the directory containing the two
+ARM binaries, `FIXTURES` to the archive-codecs fixture directory, `ROOTFS` to
+the native BusyBox rootfs tar, and `GUEST` to
+`tests/qualification/xsh-archive-arm-guest.sh`. Bind these host paths into a
+private test container with an ARM Linux image that provides BusyBox and curl:
+
+```sh
+docker run --rm --pull=never --network none --privileged --cpus 1 --memory 1g \
+  --tmpfs /var/lib/ctrs:size=256m --tmpfs /qual:size=128m \
+  -v "$BIN:/qual-bin:ro" -v "$FIXTURES:/qual-fixtures:ro" \
+  -v "$ROOTFS:/qual-rootfs.tar:ro" -v "$GUEST:/qual-script:ro" \
+  --entrypoint /bin/sh "$IMAGE" /qual-script
+```
+
+The VM used the pre-existing ARM image with ID
+`sha256:29e419865498d86fab925b41058bb269624e8ee563ad78faa2fe0ff2dd366026`.
+The guest script starts and stops its own daemon. Inspect its output rather
+than relying solely on the Docker client's exit status.
