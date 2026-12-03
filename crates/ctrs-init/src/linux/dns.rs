@@ -312,14 +312,16 @@ impl Dns {
 
     /// Answers a query for a name on this network, or None to forward it.
     fn answer(&self, server: usize, q: &[u8]) -> Option<Vec<u8>> {
-        let ctrs_dns::Question { name, record_type: qtype, end } = ctrs_dns::parse_question(q)?;
+        let question = ctrs_dns::parse_question(q)?;
+        let name = &question.name;
+        let qtype = question.record_type;
         let host = vec![super::net::HOST_ADDR];
         // The first of the server's networks that has the name answers.
         let bridge = self.servers[server].bridges.iter().find(|b| {
-            self.names.get(*b).is_some_and(|t| t.contains_key(&name)) || self.names6.get(*b).is_some_and(|t| t.contains_key(&name))
+            self.names.get(*b).is_some_and(|t| t.contains_key(name)) || self.names6.get(*b).is_some_and(|t| t.contains_key(name))
         });
-        let addrs = bridge.and_then(|b| self.names.get(b)).and_then(|t| t.get(&name));
-        let addrs6 = bridge.and_then(|b| self.names6.get(b)).and_then(|t| t.get(&name));
+        let addrs = bridge.and_then(|b| self.names.get(b)).and_then(|t| t.get(name));
+        let addrs6 = bridge.and_then(|b| self.names6.get(b)).and_then(|t| t.get(name));
         // The host's names answer A with the host's address, and AAAA with
         // no records: the host relay is IPv4 only.
         let addrs = match addrs {
@@ -333,26 +335,9 @@ impl Dns {
         }
         let a: &[[u8; 4]] = if qtype == 1 || qtype == 255 { addrs.map_or(&[], Vec::as_slice) } else { &[] };
         let aaaa: &[([u8; 4], [u8; 16])] = if qtype == 28 || qtype == 255 { addrs6.map_or(&[], Vec::as_slice) } else { &[] };
-        let mut r = Vec::with_capacity(end + 16 * a.len() + 28 * aaaa.len());
-        r.extend_from_slice(&q[0..2]); // id
-        r.extend_from_slice(&[0x81, 0x80]); // response, recursion desired + available
-        r.extend_from_slice(&1u16.to_be_bytes());
-        r.extend_from_slice(&((a.len() + aaaa.len()) as u16).to_be_bytes());
-        r.extend_from_slice(&[0, 0, 0, 0]);
-        r.extend_from_slice(&q[12..end]);
-        for ip in a {
-            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
-            r.extend_from_slice(&TTL.to_be_bytes());
-            r.extend_from_slice(&[0, 4]);
-            r.extend_from_slice(ip);
-        }
-        for (_, ip) in aaaa {
-            r.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1]);
-            r.extend_from_slice(&TTL.to_be_bytes());
-            r.extend_from_slice(&[0, 16]);
-            r.extend_from_slice(ip);
-        }
-        Some(r)
+        let addresses = a.iter().copied().map(|ip| std::net::IpAddr::V4(ip.into()))
+            .chain(aaaa.iter().map(|(_, ip)| std::net::IpAddr::V6((*ip).into())));
+        ctrs_dns::answer(&question, u16::from_be_bytes(q[..2].try_into().ok()?), addresses, TTL)
     }
 
     fn forward(&mut self, server: usize, q: &[u8], client: libc::sockaddr_in, upstream: &[[u8; 4]]) {
@@ -363,9 +348,10 @@ impl Dns {
         if self.pending.len() >= MAX_PENDING || self.pending.iter().filter(|p| p.key == key).count() >= MAX_PER_CLIENT {
             return;
         }
-        let Some(ctrs_dns::Question { end, .. }) = ctrs_dns::parse_question(q) else {
+        let Some(question) = ctrs_dns::parse_question(q) else {
             return;
         };
+        let end = question.end;
         let Some(our) = random_id() else { return };
         let mut msg = q.to_vec();
         let id = u16::from_be_bytes([msg[0], msg[1]]);
@@ -723,6 +709,8 @@ mod tests {
             dns.on_readable(fd, &[[127, 0, 0, 2]]);
             let (answer, _) = recv(client.as_raw_fd());
             assert_eq!(u16::from_be_bytes([answer[0], answer[1]]), id);
+            reply[0..2].copy_from_slice(&id.to_be_bytes());
+            assert_eq!(answer, reply);
         }
         assert_ne!(ports[0], ports[1], "a fresh source port per query");
         assert!(dns.pending.is_empty(), "answered queries close their sockets");
@@ -778,7 +766,13 @@ mod tests {
         dns.register("ctrs1", ["old"].iter(), [10, 5, 0, 3]);
 
         let q = query("web", 1);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 2])]);
+        let answer = dns.answer(0, &q).unwrap();
+        assert_eq!(answers(&answer, q.len()), [(1, vec![10, 5, 0, 2])]);
+        let mut expected = q.clone();
+        expected[2..4].copy_from_slice(&[0x81, 0x80]);
+        expected[7] = 1;
+        expected.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 2, 88, 0, 4, 10, 5, 0, 2]);
+        assert_eq!(answer, expected);
         let q = query("alias", 28);
         assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(28, v6.to_vec())]);
         let q = query("web", 255);

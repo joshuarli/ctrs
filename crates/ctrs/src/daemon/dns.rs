@@ -59,7 +59,7 @@ fn relay_one(stream: &ctrs_vmm::VsockStream) {
     }
     let name = question_name(&query).unwrap_or_default();
     let servers = mac_resolvers(&name, Path::new("/etc/resolv.conf"), Path::new("/etc/resolver"));
-    let reply = relay_query(&query, &servers).unwrap_or_else(|| servfail(&query));
+    let Some(reply) = relay_query(&query, &servers).or_else(|| ctrs_dns::servfail(&query)) else { return };
     let mut out = Vec::with_capacity(2 + reply.len());
     out.extend_from_slice(&(reply.len().min(u16::MAX as usize) as u16).to_be_bytes());
     out.extend_from_slice(&reply[..reply.len().min(u16::MAX as usize)]);
@@ -115,21 +115,6 @@ fn relay_query(query: &[u8], servers: &[SocketAddr]) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-/// SERVFAIL for `query`: no resolver on the Mac answered either.
-fn servfail(query: &[u8]) -> Vec<u8> {
-    let end = ctrs_dns::parse_question(query).map_or(12, |question| question.end).min(query.len());
-    let mut r = query[..end].to_vec();
-    r[2] = 0x80 | (query[2] & 0x79); // QR, opcode and RD kept
-    r[3] = 0x80 | 2; // RA, SERVFAIL
-    r[6..12].fill(0);
-    if end > 12 {
-        r[5] = 1;
-    } else {
-        r[4..6].fill(0);
-    }
-    r
 }
 
 fn question_name(q: &[u8]) -> Option<String> {
@@ -259,9 +244,16 @@ mod tests {
     #[test]
     fn servfail_keeps_the_id_and_question() {
         let q = query("example.com", 1);
-        let r = super::servfail(&q);
+        let r = ctrs_dns::servfail(&q).unwrap();
         assert_eq!((&r[..2], r[2] & 0x80, r[3] & 0x0f), (&q[..2], 0x80, 2));
         assert_eq!((&r[4..12], &r[12..]), (&[0, 1, 0, 0, 0, 0, 0, 0][..], &q[12..]));
-        assert_eq!(super::servfail(&[0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])[3], 0x82);
+        assert_eq!(ctrs_dns::servfail(&[0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()[3], 0x82);
+        let mut extended = query("MiXeD.example", 65280);
+        let question_end = extended.len();
+        extended[11] = 1;
+        extended.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        let r = ctrs_dns::servfail(&extended).unwrap();
+        assert_eq!(&r[12..], &extended[12..question_end]);
+        assert_eq!(&r[10..12], &[0, 0]);
     }
 }
