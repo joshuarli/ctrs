@@ -324,6 +324,8 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     let pressure = memory_pressure_trigger();
     let mut last_pressure = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let mut usage: Option<super::usage_worker::UsageWorker> = None;
+    // A Linux host's filesystem is the host's to trim.
+    let mut trim = (!host_process).then(|| super::trim::Trim::new(std::time::Instant::now()));
     // Bulk layer installs run in forked children so decompression,
     // extraction and the filesystem flush never stall the event loop. A
     // child, not a thread: clone3 copies this process for container setup
@@ -364,6 +366,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
         fds.push(libc::pollfd { fd: pressure.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLPRI, revents: 0 });
         fds.push(libc::pollfd { fd: term.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usage.as_ref().map_or(-1, |worker| worker.fd()), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: trim.as_ref().map_or(-1, super::trim::Trim::fd), events: libc::POLLIN, revents: 0 });
         for w in &install_waits {
             fds.push(libc::pollfd { fd: w.read.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
@@ -409,6 +412,10 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
         if fsnotify.waiting() {
             timeout = if timeout < 0 { FSNOTIFY_RETRY_MS } else { timeout.min(FSNOTIFY_RETRY_MS) };
         }
+        let wait = trim.as_ref().map_or(-1, |t| t.timeout_ms(std::time::Instant::now()));
+        if wait >= 0 {
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
         // SAFETY: `fds` is a valid array of pollfd of the given length.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
@@ -437,6 +444,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
         }
 
         dns.on_timer();
+        if let Some(t) = trim.as_mut() { t.start_if_due(std::time::Instant::now()); }
 
         // Output and input first, so a process's last words go out before its exit.
         for pfd in &fds[3..] {
@@ -450,6 +458,10 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             }
             if let Some(worker) = usage.as_mut().filter(|worker| worker.fd() == pfd.fd) {
                 if let Err(error) = worker.read_ready() { worker.fail(error); }
+                continue;
+            }
+            if let Some(t) = trim.as_mut().filter(|t| t.fd() == pfd.fd) {
+                t.child_exited();
                 continue;
             }
             if let Some(wi) = install_waits.iter().position(|w| w.read.as_raw_fd() == pfd.fd) {
@@ -910,6 +922,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 Ok(Msg::Remove { id }) => {
                     if !procs.values().any(|p| p.run.id == id) {
                         container::remove(paths, id);
+                        if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     }
                     continue;
                 }
@@ -960,6 +973,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 }
                 Ok(Msg::RemoveVolume { name }) => {
                     container::remove_volume(name);
+                    if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }
                 Ok(Msg::RemoveBridge { bridge }) => {
@@ -973,10 +987,12 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 Ok(Msg::Retain(keep)) => {
                     let running: Vec<&str> = procs.values().map(|p| p.run.id.as_str()).collect();
                     container::retain(paths, keep, &running);
+                    if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }
                 Ok(Msg::RetainLayers(keep)) => {
                     layers::retain(&paths.layers, keep.iter());
+                    if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }
                 Ok(Msg::SetTime(ns)) => {

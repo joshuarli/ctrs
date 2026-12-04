@@ -21,6 +21,7 @@ mod seccomp;
 mod sys;
 mod syscalls;
 mod transport;
+mod trim;
 mod usage;
 mod usage_worker;
 mod volmount;

@@ -803,6 +803,25 @@ $D volume rm "$(cat $PGK_VOL 2>/dev/null)" >/dev/null 2>&1; unlink "$PGK_VOL"
 # Prune only what this suite labels: never the user's own volumes.
 t vol-prune "prunev" "$BASH" -c "$D volume create --label ctrs-e2e=1 prunev >/dev/null; $D volume prune -af --filter label=ctrs-e2e=1"
 $D volume rm made-vol >/dev/null 2>&1
+# The data disk is a sparse file on the Mac: the blocks of a removed volume
+# go back to the Mac once the guest trims them.
+if $MAC_VM && [[ -f ${CTRS_DATA_DIR:-}/vm/data.img ]]; then
+  code trim-returns-removed-volume 0 "$BASH" -c '
+    img=$1/vm/data.img D=$2
+    $D volume rm -f trimv >/dev/null 2>&1
+    $D run --rm -v trimv:/v alpine sh -c "dd if=/dev/urandom of=/v/f bs=1M count=1024 status=none && sync" || exit 1
+    before=$(stat -f %b "$img")
+    $D volume rm trimv >/dev/null || exit 1
+    for _ in $(seq 60); do
+      now=$(stat -f %b "$img")
+      (( (before - now) * 512 >= 768 * 1024 * 1024 )) && exit 0
+      sleep 0.5
+    done
+    echo "data.img allocation went from $before to $now 512-byte blocks"
+    exit 1' _ "$CTRS_DATA_DIR" "$D"
+else
+  skip trim-returns-removed-volume 'needs the macOS Ctrs VM and CTRS_DATA_DIR'
+fi
 scratch_remove "$BIND"
 
 section "filters"
