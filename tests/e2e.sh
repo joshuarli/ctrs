@@ -810,10 +810,10 @@ if $MAC_VM && [[ -f ${CTRS_DATA_DIR:-}/vm/data.img ]]; then
     img=$1/vm/data.img D=$2
     $D volume rm -f trimv >/dev/null 2>&1
     $D run --rm -v trimv:/v alpine sh -c "dd if=/dev/urandom of=/v/f bs=1M count=1024 status=none && sync" || exit 1
-    before=$(stat -f %b "$img")
+    before=$(python3 -c "import os, sys; print(os.stat(sys.argv[1]).st_blocks)" "$img")
     $D volume rm trimv >/dev/null || exit 1
     for _ in $(seq 60); do
-      now=$(stat -f %b "$img")
+      now=$(python3 -c "import os, sys; print(os.stat(sys.argv[1]).st_blocks)" "$img")
       (( (before - now) * 512 >= 768 * 1024 * 1024 )) && exit 0
       sleep 0.5
     done
