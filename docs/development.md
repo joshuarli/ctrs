@@ -72,12 +72,20 @@ binds `127.0.0.2:53`, so it needs root or
 `net.ipv4.ip_unprivileged_port_start` at 53 or lower. Docker containers
 already allow it.
 
-Measured 2026-11-21 in a pristine `alpine:3.22` x86_64 container on a
-busy 8-core host (cold, as root): setup 65 s, `make test` 225 s, then
-`make lint` and a clean `git status`. The uv path on `ubuntu:24.04` and the
-python-build path on `debian:13` were proven for the shim only. Their
-full gates, and the non-root container runs, were cut short by a registry
-outage and have not been rerun.
+Measured 2026-12-04 on ARM64 (Apple Silicon, ctrs engine) in pristine,
+privileged `debian:13` and `alpine:3.22` containers, as root, from a clone
+of the commit: setup-dev installs no `gcc`, `g++`, `binutils` or
+`build-essential`/`build-base` (Debian's base image keeps only its
+preinstalled `libgcc-s1`), rustc reports host `aarch64-unknown-linux-musl`,
+and `cc` is the owned clang. `make test` built and ran every Rust target
+with one failure on both, `linux::initlayer::tests::the_init_layer_is_dockers_over_the_image`
+(its overlay mount returns EINVAL in a container); `origin/main` with
+build-essential fails it the same way there. `make test-bench` passed
+559 tests (17 skipped) and `make lint` passed on both. On Debian one
+full-suite run also failed the timing test
+`blocking_mode_holds_the_container_back_and_loses_no_line`, which passed
+three of three isolated runs. x86_64 differs only in the triple and was
+not rerun.
 
 The musl cross-build also needs a Rust musl target; install it with
 `rustup target add` for your architecture. No compiler cache or custom
