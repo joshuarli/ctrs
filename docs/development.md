@@ -26,7 +26,8 @@ and SHA-256 before using it; on Debian and Ubuntu it needs the `musl`
 loader at 1.2.5 or newer, so Ubuntu 24.04 is not supported. `dev-tools.py`
 then uses buildlib to fetch the Node pinned in `sources.lock.json` and, on
 Linux, the owned musl clang from laputa-systems/llvm-prebuilt-musl pinned in
-`.github/tools.lock.json`. It links `python3`, `node`, `ar` (llvm-ar) and a
+`.github/tools.lock.json`, and the owned git from laputa-systems/git-build
+pinned there. It links `python3`, `node`, `git`, `ar` (llvm-ar) and a
 `cc` wrapper into `~/.local/share/ctrs-dev/bin`. `cc` runs that clang for
 the musl target against a sysroot of the system's musl loader
 (`~/.local/share/ctrs-dev/sysroot`), and is the linker Cargo uses for the
@@ -55,7 +56,6 @@ on its own.
 | musl (Debian, Ubuntu) | the musl loader for the Rust host, clang, CPython and Node; 1.2.5 or newer |
 | musl-dev (Alpine) | C headers for `cc` |
 | ca-certificates, curl, tar, xz | rustup and the verified downloads |
-| git | clone and Git dependencies |
 | bash (Alpine) | `conformance/run.sh` and the shell scripts `make test` runs |
 | nodejs (Debian, Ubuntu; Alpine on ARM64) | JavaScript fixture tests when the pinned Node cannot run or has no build for the host |
 | docker.io / docker (only when `docker` is missing) | guest asset builds (`cargo xtask`) and engine integration tests |
