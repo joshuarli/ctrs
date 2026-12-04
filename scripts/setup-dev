@@ -18,19 +18,24 @@ else
     exit 1
 fi
 
-# bootstrap/buildlib-run and the pinned Node are musl builds. On Debian and
-# Ubuntu, musl 1.2.5 or newer (Debian 13, Ubuntu 26.04) lets them run; with
-# older musl the shim installs Python through uv and dev-tools.py uses the
-# distribution's nodejs. Node has no pinned build for ARM64 Linux.
+# Linux builds use a musl Rust host linked by the owned musl clang that
+# scripts/dev-tools.py installs; no distribution compiler is installed. The
+# musl package supplies the loader the musl Rust, clang, CPython and Node
+# need; on Debian and Ubuntu that needs musl 1.2.5 or newer (Debian 13,
+# Ubuntu 26.04). Debian's musl-dev depends on GCC, so only Alpine installs
+# musl-dev, for C headers. dev-tools.py builds the
+# libgcc_s.so.1 the Rust toolchain loads from the owned libunwind, so no GCC
+# runtime package is installed either. Node has no pinned build for ARM64
+# Linux, so the distribution's nodejs stays.
 case " ${ID:-} ${ID_LIKE:-} " in
     *' ubuntu '*|*' debian '*)
         $as_root apt-get update
-        $as_root apt-get install -y build-essential ca-certificates curl git make musl nodejs tar xz-utils
-        command -v docker >/dev/null 2>&1 || $as_root apt-get install -y docker.io
+        $as_root apt-get install -y --no-install-recommends ca-certificates curl git make musl nodejs tar xz-utils
+        command -v docker >/dev/null 2>&1 || $as_root apt-get install -y --no-install-recommends docker.io
         ;;
     *' alpine '*)
         case "$(uname -m)" in aarch64|arm64) node_pkg=cmd:node ;; *) node_pkg= ;; esac
-        $as_root /sbin/apk add --no-cache bash build-base ca-certificates curl git make tar xz $node_pkg
+        $as_root /sbin/apk add --no-cache bash ca-certificates curl git make musl-dev tar xz $node_pkg
         command -v docker >/dev/null 2>&1 || $as_root /sbin/apk add --no-cache docker
         ;;
     *)
@@ -39,12 +44,31 @@ case " ${ID:-} ${ID_LIKE:-} " in
         ;;
 esac
 
-if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] && ! command -v rustup >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-fi
-PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+case "$(uname -m)" in
+    x86_64|amd64) host=x86_64-unknown-linux-musl ;;
+    aarch64|arm64) host=aarch64-unknown-linux-musl ;;
+    *) echo "setup-dev: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+PATH="${XDG_DATA_HOME:-$HOME/.local/share}/ctrs-dev/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 export PATH
 cd "$(dirname "$0")/.."
-rustup toolchain install --profile minimal
-cargo fetch --locked
+# dev-tools.py puts the owned clang's cc wrapper on PATH before rustup looks
+# for a linker.
 sh bootstrap/buildlib-run -- scripts/dev-tools.py
+if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] && ! command -v rustup >/dev/null 2>&1; then
+    rustup_init=$(mktemp)
+    curl --proto '=https' --tlsv1.2 -sSf -o "$rustup_init" https://sh.rustup.rs
+    sh "$rustup_init" -y --profile minimal --default-toolchain none --default-host "$host"
+    rm -f "$rustup_init"
+fi
+rustup set default-host "$host"
+# On Debian and Ubuntu rustup itself is a glibc build and calls the musl
+# toolchain non-host; the musl loader from the musl package runs it.
+rustup toolchain install --profile minimal --force-non-host
+# rustc and cargo load libgcc_s.so.1 through their $ORIGIN/../lib rpath;
+# dev-tools.py built it from the owned libunwind.
+channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+[ -n "$channel" ] || { echo 'setup-dev: no channel in rust-toolchain.toml' >&2; exit 1; }
+ln -sf "${XDG_DATA_HOME:-$HOME/.local/share}/ctrs-dev/lib/libgcc_s.so.1" \
+    "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$channel-$host/lib/libgcc_s.so.1"
+cargo fetch --locked

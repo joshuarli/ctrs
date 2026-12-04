@@ -4,28 +4,46 @@ Building ctrs from source, running it, and how it fits together.
 
 ## Linux development setup
 
-On Alpine, Ubuntu 24.04, Debian or Ubuntu 26.04, from a fresh clone run:
+On Alpine, Debian 13 or Ubuntu 26.04, from a fresh clone run:
 
 ```sh
 ./scripts/setup-dev
-export PATH="$HOME/.local/share/ctrs-dev/bin:$HOME/.cargo/bin:$PATH"
+. "$HOME/.local/share/ctrs-dev/env"
 make test
 make lint
 ```
 
 As a non-root user the setup escalates with `sudo` or `doas`. It installs
-the distribution packages below, the pinned Rust nightly
-(`rust-toolchain.toml`) and the locked Cargo dependencies. Then it runs
-`scripts/dev-tools.py` through `bootstrap/buildlib-run`, which is vendored
-from [laputa-systems/buildlib](https://github.com/laputa-systems/buildlib/blob/main/docs/bootstrap.md)
-at `50d8081`. The shim fetches the pinned CPython 3.15 and the
+the distribution packages below and sets rustup's default host to the
+musl triple (`<arch>-unknown-linux-musl`), so Rust builds and links as
+musl on every distribution. Then it runs `scripts/dev-tools.py` through
+`bootstrap/buildlib-run`, which is vendored from
+[laputa-systems/buildlib](https://github.com/laputa-systems/buildlib/blob/main/docs/bootstrap.md)
+as stuff's `fleet/policy/buildlib-bootstrap/` approves it (buildlib 0.3.2).
+The shim fetches the pinned CPython 3.15 from python-build and the
 laputa-buildlib wheel (`bootstrap/python.lock`) and checks each one's size
-and SHA-256 before using it. CPython comes from python-build on macOS,
-Alpine, and glibc hosts with musl 1.2.5 or newer (Debian 13, Ubuntu 26.04).
-With older musl (Ubuntu 24.04) it comes from the pinned uv. `dev-tools.py`
-then uses buildlib to fetch the Node pinned in `sources.lock.json`, and
-links `python3` and `node` into `~/.local/share/ctrs-dev/bin`. Where the
-pinned Node cannot run, it uses the distribution's `node` and says so.
+and SHA-256 before using it; on Debian and Ubuntu it needs the `musl`
+loader at 1.2.5 or newer, so Ubuntu 24.04 is not supported. `dev-tools.py`
+then uses buildlib to fetch the Node pinned in `sources.lock.json` and, on
+Linux, the owned musl clang from laputa-systems/llvm-prebuilt-musl pinned in
+`.github/tools.lock.json`. It links `python3`, `node`, `ar` (llvm-ar) and a
+`cc` wrapper into `~/.local/share/ctrs-dev/bin`. `cc` runs that clang for
+the musl target against a sysroot of the system's musl loader
+(`~/.local/share/ctrs-dev/sysroot`), and is the linker Cargo uses for the
+musl host. The sysroot has C headers only on Alpine, from `musl-dev`:
+Debian's `musl-dev` depends on GCC, so on Debian and Ubuntu `cc` links but
+does not compile C. Nothing ctrs builds on Linux compiles C. The Rust toolchain's `rustc` and `cargo` load
+`libgcc_s.so.1` for `_Unwind_*`; `dev-tools.py` builds it from that
+clang's libunwind and compiler-rt into `~/.local/share/ctrs-dev/lib`, and
+setup-dev links it into the toolchain's `lib/`. No GCC, GCC runtime,
+binutils or distribution clang is installed. Where the pinned Node
+cannot run, it uses the distribution's `node` and says so.
+`~/.local/share/ctrs-dev/env` puts these tools and Cargo on `PATH`; on
+ARM64 it also sets `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc`,
+because `.cargo/config.toml` links that target with `rust-lld` for the guest
+build from macOS. Finally setup-dev installs the pinned Rust nightly
+(`rust-toolchain.toml`) and the locked Cargo dependencies; rerun it after a
+rustup update of that toolchain.
 Both steps are safe to repeat. Run the setup again after clearing
 `~/.cache/laputa-buildlib`, since the linked `python3` lives there. On an
 Apple Silicon Mac, run `sh bootstrap/buildlib-run -- scripts/dev-tools.py`
@@ -33,17 +51,20 @@ on its own.
 
 | Package | Consumer |
 | --- | --- |
-| build-essential / build-base, make | Rust native dependencies and `make test` |
+| make | `make test` and `make lint` |
+| musl (Debian, Ubuntu) | the musl loader for the Rust host, clang, CPython and Node; 1.2.5 or newer |
+| musl-dev (Alpine) | C headers for `cc` |
 | ca-certificates, curl, tar, xz | rustup and the verified downloads |
 | git | clone and Git dependencies |
 | bash (Alpine) | `conformance/run.sh` and the shell scripts `make test` runs |
-| musl (Debian, Ubuntu) | loader for the pinned musl Python and Node, where musl is 1.2.5 or newer |
 | nodejs (Debian, Ubuntu; Alpine on ARM64) | JavaScript fixture tests when the pinned Node cannot run or has no build for the host |
 | docker.io / docker (only when `docker` is missing) | guest asset builds (`cargo xtask`) and engine integration tests |
 
 To change the Node version, edit its entries in `sources.lock.json`, in the
 [build repository lock format](https://github.com/laputa-systems/stuff/blob/main/docs/build-repos.md#pinned-inputs).
-To change Python or buildlib, copy `bootstrap/` again from buildlib.
+To change Python or buildlib, copy `bootstrap/` again from stuff's
+`fleet/policy/buildlib-bootstrap/`. To change clang, run
+`sh bootstrap/buildlib-run -- -m buildlib tools lock llvm --tag <release> --lock .github/tools.lock.json`.
 
 On a Linux host, as opposed to a container, `ctrs-init`'s
 `dns::tests::every_forwarded_query_has_its_own_port_and_its_answer_goes_back`
@@ -51,12 +72,20 @@ binds `127.0.0.2:53`, so it needs root or
 `net.ipv4.ip_unprivileged_port_start` at 53 or lower. Docker containers
 already allow it.
 
-Measured 2026-11-21 in a pristine `alpine:3.22` x86_64 container on a
-busy 8-core host (cold, as root): setup 65 s, `make test` 225 s, then
-`make lint` and a clean `git status`. The uv path on `ubuntu:24.04` and the
-python-build path on `debian:13` were proven for the shim only. Their
-full gates, and the non-root container runs, were cut short by a registry
-outage and have not been rerun.
+Measured 2026-12-04 on ARM64 (Apple Silicon, ctrs engine) in pristine,
+privileged `debian:13` and `alpine:3.22` containers, as root, from a clone
+of the commit: setup-dev installs no `gcc`, `g++`, `binutils` or
+`build-essential`/`build-base` (Debian's base image keeps only its
+preinstalled `libgcc-s1`), rustc reports host `aarch64-unknown-linux-musl`,
+and `cc` is the owned clang. `make test` built and ran every Rust target
+with one failure on both, `linux::initlayer::tests::the_init_layer_is_dockers_over_the_image`
+(its overlay mount returns EINVAL in a container); `origin/main` with
+build-essential fails it the same way there. `make test-bench` passed
+559 tests (17 skipped) and `make lint` passed on both. On Debian one
+full-suite run also failed the timing test
+`blocking_mode_holds_the_container_back_and_loses_no_line`, which passed
+three of three isolated runs. x86_64 differs only in the triple and was
+not rerun.
 
 The musl cross-build also needs a Rust musl target; install it with
 `rustup target add` for your architecture. No compiler cache or custom
