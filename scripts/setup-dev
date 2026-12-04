@@ -30,12 +30,12 @@ fi
 case " ${ID:-} ${ID_LIKE:-} " in
     *' ubuntu '*|*' debian '*)
         $as_root apt-get update
-        $as_root apt-get install -y --no-install-recommends ca-certificates curl git make musl nodejs tar xz-utils
+        $as_root apt-get install -y --no-install-recommends ca-certificates curl make musl nodejs tar xz-utils
         command -v docker >/dev/null 2>&1 || $as_root apt-get install -y --no-install-recommends docker.io
         ;;
     *' alpine '*)
         case "$(uname -m)" in aarch64|arm64) node_pkg=cmd:node ;; *) node_pkg= ;; esac
-        $as_root /sbin/apk add --no-cache bash ca-certificates curl git make musl-dev tar xz $node_pkg
+        $as_root /sbin/apk add --no-cache bash ca-certificates curl make musl-dev tar xz $node_pkg
         command -v docker >/dev/null 2>&1 || $as_root /sbin/apk add --no-cache docker
         ;;
     *)

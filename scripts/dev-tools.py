@@ -6,7 +6,8 @@ bootstrap/buildlib-run (vendored from laputa-systems/buildlib) supplies the
 pinned CPython 3.15 with laputa-buildlib importable. This script links that
 interpreter and the Node pinned in sources.lock.json into
 $XDG_DATA_HOME/ctrs-dev/bin (default ~/.local/share/ctrs-dev/bin), verifying
-each download with buildlib. On Linux it also installs the owned musl clang
+each download with buildlib. It also links the owned git
+(laputa-systems/git-build, pinned in .github/tools.lock.json) there. On Linux it also installs the owned musl clang
 (laputa-systems/llvm-prebuilt-musl, pinned in .github/tools.lock.json), puts
 a `cc` there that drives it against the system's musl headers and loader, and
 builds the libgcc_s.so.1 the musl Rust host loads from its libunwind, so Rust
@@ -164,6 +165,13 @@ def install_clang(triple: str) -> str:
     return f"clang: {llvm}/clang as {cc}; {libgcc_s} from its libunwind"
 
 
+def install_git(triple: str) -> str:
+    """Install the owned git and link it into BIN, so no distribution git is needed."""
+    git = tools.install(tools.load_lock(TOOLS_LOCK), "git", TOOLS_CACHE, target=triple)
+    link("git", git / "git")
+    return f"git: {git}/git"
+
+
 def write_env(triple: str) -> Path:
     """Write the file a shell sources to use these tools."""
     lines = [f'export PATH="{BIN}:${{CARGO_HOME:-$HOME/.cargo}}/bin:$PATH"']
@@ -182,6 +190,7 @@ def main() -> None:
     link("python", Path(sys.executable))
     print(f"python {platform.python_version()}: {sys.executable}")
     print(install_node(triple))
+    print(install_git(triple))
     if triple.endswith("-linux-musl"):
         print(install_clang(triple))
     print(f". {write_env(triple)}")
