@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 234
+Next: 235
 
 ### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
 
@@ -180,6 +180,15 @@ Next: 234
 - **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-234 · P3 · Buildx cancels large OCI exports after assembling manifests
+
+- **Area:** BuildKit export
+- **Where:** docs/compatibility.md (Buildx exporter matrix); laputa-systems/xsh@791af0086996d440976e30e067a6aa38bf64e153:Dockerfile.test
+- **Problem:** On the Linux x86-64 ctrs engine with buildx v0.38.0, `docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --output type=oci,dest=export.tar -f Dockerfile.test .` for the pinned XSH Dockerfile reaches manifest export, then exits 130 with `failed to copy: failed to send write: context canceled`. OCI directory export and single-platform amd64 tar export also cancel. A build into the local image store (`--output type=image,name=xsh-test:export`) followed by `docker image save -o export.tar xsh-test:export` produces the complete two-platform image.
+- **Recommendation:** Trace cancellation across the BuildKit exporter session after manifest creation and add a conformance case that verifies a complete OCI layout for a large build result. Verify the archived blob digests and platform manifests on success.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
