@@ -22,9 +22,9 @@ Deleted in CTRS-06/07: `ctrs-win`, `ctrs-share-proto`, `crates/ctrs/src/ui/`, `w
 The accepted [native client campaign](roadmap.md#campaign-native-docker-compatible-client)
 adds `ctrs client` (`crates/ctrs/src/docker_client/`) as an independent
 consumer of public Docker protocols, qualified against Docker's CLI and
-reference engine. It serves `version`, `info`, `ps`, `images` and `inspect`
-(with their `container`, `image` and `system` forms) and hosts plugins;
-every other Docker command fails explicitly. [client-compatibility.md](client-compatibility.md)
+reference engine. It is opt-in and incomplete: commands that `COMMANDS` in
+`docker_client/mod.rs` marks `Serve::Native` or `Serve::Group` run natively,
+it hosts plugins, and every other Docker command fails explicitly. [client-compatibility.md](client-compatibility.md)
 holds its results. Existing routes keep delegating until their native
 replacements pass; the new path must not fall back to Docker. Upstream Compose/buildx remain
 plugin binaries, with native plugin hosting and provisioning qualified on

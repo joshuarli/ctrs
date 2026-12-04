@@ -51,10 +51,9 @@ than treating the first status as parity for the whole row. The shared
 guest-kernel reference also cannot qualify missing host/kernel features
 merely because both engines fail the same way.
 
-This table measures the engine through stock clients. The planned
-[`ctrs client` campaign](roadmap.md#campaign-native-docker-compatible-client)
-will qualify its own command/option contract separately; these results do
-not establish native-client support.
+This table measures the engine through stock clients. `ctrs client` is
+qualified separately in [client-compatibility.md](client-compatibility.md);
+these results do not establish native-client support.
 
 ## Containers: create fields
 
