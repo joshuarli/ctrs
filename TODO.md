@@ -64,24 +64,6 @@ Next: 247
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-235 · P3 · The OpenRC service kills the daemon 30 s into a shutdown it bounds at 120 s
-
-- **Area:** Linux host · service
-- **Where:** examples/openrc/ctrs:16 (`retry="TERM/30/KILL/5"`); crates/ctrs/src/daemon/engine.rs:4645 (`SHUTDOWN_WAIT_CAP`); crates/ctrs/src/service.rs:27 (`SHUTDOWN_SECS`)
-- **Problem:** The daemon's shutdown waits each container's stop timeout, up to 120 s, and `ctrs engine stop` waits 150 s for it, but the service sends SIGKILL 30 s after SIGTERM. During the 2026-12-05 upgrade on lisa the first `rc-service ctrs stop`, with 25 containers running, took 54 s and left the containers that were not `--rm` `Exited (255)`: the daemon was most likely killed mid-shutdown, so the agent killed the containers still inside their stop timeouts (the later stops took 15 s). The service also sets `retry` unconditionally, so `/etc/conf.d/ctrs` cannot lengthen it.
-- **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-244 · P3 · Hairpin to a published port through the gateway fails on Linux when br_netfilter is loaded
-
-- **Area:** networking · Linux host
-- **Where:** crates/ctrs-init/src/linux/netlink.rs (bridge_hairpin_masq_rule ~719, forward_filter ~766 and the hairpin note ~277); crates/ctrs/src/daemon/ports.rs
-- **Problem:** With br_netfilter loaded on the host, a new network namespace starts with net.bridge.bridge-nf-call-iptables=1, so bridged traffic inside the engine's netns traverses the IP hooks. A container that reaches its own or a sibling's published port through the bridge gateway address then gets no reply: e2e port-gateway-self, port-gateway-udp and port-gateway-udp-self fail on ctrs and pass on Docker 29.5.2 in the same devbox. Reproduced identically on release-29c194f1 and release-772088ff on threadripper (A/B in fresh engine containers), and both pass when bridge-nf-call-iptables is set to 0 inside the engine's netns. release-29c194f1 passed the same cases at 18:20 on 2026-12-05, before br_netfilter was loaded on the host. Engines that run on hosts without br_netfilter (macOS VMs, most Linux hosts) are unaffected.
-- **Recommendation:** Make the hairpin path correct with bridge-nf-call-iptables=1: either set net.bridge.bridge-nf-call-iptables/ip6tables to 0 in the engine's own netns at start (it is per-netns since Linux 5.3) or make the postrouting masquerade and the reply path match bridged-and-netfiltered packets. Acceptance: with br_netfilter loaded, the Linux amd64 release cell passes port-gateway-self, port-gateway-udp and port-gateway-udp-self on the candidate.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-245 · P3 · docker-container builder start intermittently fails with EOF on Linux engines
 
 - **Area:** engine · builder

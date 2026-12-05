@@ -13,7 +13,7 @@ command_background=yes
 pidfile="/run/ctrs/openrc.pid"
 output_log="/var/log/ctrs.log"
 error_log="/var/log/ctrs.log"
-retry="TERM/30/KILL/5"
+: "${retry:=TERM/150/KILL/5}"
 
 depend() {
 	need cgroups localmount net
