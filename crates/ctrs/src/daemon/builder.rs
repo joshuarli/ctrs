@@ -1413,6 +1413,7 @@ fn sniff(head: &[u8]) -> Context {
 
 /// `POST /build`: the classic builder API, run in the managed BuildKit.
 pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    http::close_after_answer();
     let mut o = match Options::parse(req) {
         Ok(o) => o,
         Err(e) => {

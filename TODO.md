@@ -82,15 +82,6 @@ Next: 247
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-245 · P3 · docker-container builder start intermittently fails with EOF on Linux engines
-
-- **Area:** engine · builder
-- **Where:** crates/ctrs/src/daemon (container start for buildx_buildkit_* containers)
-- **Problem:** `docker buildx create --driver docker-container` followed by a build sometimes fails with `POST /containers/buildx_buildkit_<name>0/start: EOF`. In the Linux amd64 cell of release-772088ff it broke e2e build, build-runs, build-arg and build-cached in one run. Isolated loops in fresh engine containers (12 create/build/rm rounds each) hit it 3 of 24 times on release-29c194f1 and 0 of 19 on release-772088ff, so it predates 772088ff. At the failure the daemon log records no error, the daemon process stays up, and the next builder starts normally.
-- **Recommendation:** Reproduce with a create/build/rm loop in a Linux engine container under --cpus 8, capture the server side of the start request (which handler closes the connection without a response), and fix the cause. Acceptance: 50 consecutive loop rounds pass and the daemon logs any start failure it returns.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
