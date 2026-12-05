@@ -61,6 +61,22 @@ Pass `baseline` or `candidate` as its argument. The Python fixture starts and
 stops its own private daemon. These checks do not qualify ARM64 or every
 corruption and cancellation case.
 
+## Malformed uploads
+
+On the private x86-64 Linux daemon, baseline `4e106d04` and candidate
+`ae9bfd0b` each received twelve malformed archive uploads: a damaged header,
+a changed payload byte, half truncation and last-byte truncation, for each of
+bzip2, xz and zstd. Both builds answered every upload with HTTP 500. The
+diagnostic text differs because the decoders differ. Eleven cases left the
+same files behind on both builds; last-byte truncation can leave an extracted
+file with either. The endpoint still permits partial extraction before it
+reports an invalid stream.
+
+In the twelfth case, a bit flip at the midpoint of `copy.tar.xz`, the
+baseline left an empty `/x` directory and the candidate created no `/x`.
+Each build behaved the same way in five of five runs. The owner accepted the
+candidate's behaviour on 2026-12-05.
+
 ## Native ARM64 runtime
 
 Candidate `ae9bfd0b29ff938f9356a5f74b7dd0beeabea076` was cross-compiled on
