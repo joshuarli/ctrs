@@ -526,7 +526,10 @@ loaded image `api-images-manifest-identity-1.54` and
 as blockers: Docker's BuildKit fetches the image from Docker Hub during
 the suite's builds and records that source, and ctrs's builder does not
 (CTRS-242). On Linux, e2e `port-relays-counted` fails on every ctrs engine
-(CTRS-240).
+(CTRS-240), and on a host with br_netfilter loaded the `port-gateway-*`
+cases fail on ctrs alone (CTRS-244): check
+`/proc/sys/net/bridge/bridge-nf-call-iptables` before reading them as a
+regression.
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers; a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
