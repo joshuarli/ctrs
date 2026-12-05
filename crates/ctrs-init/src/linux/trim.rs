@@ -151,6 +151,9 @@ fn child(path: &CStr, write: OwnedFd) -> ! {
 
 /// FITRIM over the whole filesystem; the kernel reports the bytes it discarded.
 fn trim(path: &CStr) -> io::Result<u64> {
+    if super::data_disk::degraded() {
+        return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "skipped: the data disk is read-only or recorded an error, so its free-block bitmaps may be wrong"));
+    }
     // SAFETY: `path` is a valid C string; the descriptor is owned below.
     let dir = super::sys::check(unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) } as _, "open data filesystem")?;
     // SAFETY: open returned a fresh descriptor.

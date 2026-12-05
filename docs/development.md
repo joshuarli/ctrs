@@ -375,6 +375,7 @@ buildx ─────┘    Docker Engine API          owns the VM             
 | `bench/arm64-build.sh` | the ARM64 build benchmark (equivalent-work A/B/C comparison; `--verify`, `--samples N --all-states`) |
 | `tests/arm64-build.sh` | the ARM64-on-AMD64 qualification runner (`environment`, `compatibility`, `identity`, `platform`, `cross`, `lifecycle` cases) |
 | `tests/linux-host.sh` | the Linux host build, driven in a privileged container |
+| `tests/data-disk.sh` | the macOS data disk on a full Mac (host-space limit, read-only mode, `check-disk` and `repair-disk`), on a disposable APFS volume and a private engine |
 | `xtask` | build tasks |
 
 ## Verification

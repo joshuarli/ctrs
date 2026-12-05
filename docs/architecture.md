@@ -50,6 +50,16 @@ describes the current implementation, not a requirement to retain it.
   unmountable disk aborts guest startup. The VZ attachment uses Cached + Fsync,
   which does not guarantee flushing the drive's internal cache to permanent
   storage. Normal restart checks do not establish host power-loss durability.
+  The framework fails a write the Mac cannot store as a virtio-blk I/O error,
+  which makes ext4 abort its journal. So the guest holds the disk's new blocks
+  to the Mac's free space less 2 GiB through ext4's `reserved_clusters`
+  (`crates/ctrs-init/src/linux/data_disk.rs`), reading that free space under
+  `/mnt/mac` at the directory the host names on the kernel command line. A
+  disk whose superblock records an error mounts read-only. The host reads the
+  same superblock for `/info`, `ctrs engine status` and its log
+  (`crates/ctrs/src/data_disk.rs`), and `ctrs engine check-disk` and
+  `repair-disk` run the Mac's e2fsck on APFS clones of the disk
+  (`crates/ctrs/src/disk_check.rs`; decisions, 2026-12-05).
 - Linux: no VM; `ctrs-init` runs as root on the host kernel; namespaces/cgroups directly.
 - Transport: host↔guest over vsock; published ports relayed (vsock fast path or IP path).
 - Delegation: `ctrs run`/`ps`/… exec the external `docker` CLI with `DOCKER_HOST=unix://<socket>`, `DOCKER_CONTEXT` stripped (`crates/ctrs/src/docker.rs`, `crates/ctrs/src/client.rs`).
@@ -76,13 +86,14 @@ Every process the engine or its CLI spawns, and what to make of it. Test-only sp
 | `builds.rs` (`ctrs build-with ctrs` / first `docker build`) | `docker buildx` | BuildKit builder provisioning for `docker build`: `buildx version → inspect → rm --keep-state → create`. The builder is addressed by **endpoint** (`unix://<socket>`), never a docker context; ctrs never creates one | current delegation; C2 must remove this dependency from native-client provisioning; no context created (CTRS-10) |
 | `service.rs` | `ps` | `ctrs engine status` RSS/uptime readout | OS helper |
 | `service.rs` | the `ctrs` binary itself | `ctrs engine start` spawns `ctrs daemon` in its own process group | self; not a delegation |
+| `disk_check.rs` | `e2fsck` from PATH, else Homebrew's `e2fsprogs` keg | `ctrs engine check-disk` and `repair-disk` check and repair APFS clones of the stopped engine's data disk | user-installed tool; its absence is an error that names `brew install e2fsprogs` |
 | `guest.rs` | `/usr/bin/tar` | unpacks the packed 1 TiB `data.img.tgz` template (holes preserved as sparse) | OS helper; fails loudly if missing |
 | `ports.rs` | `/usr/sbin/lsof` | names the non-ctrs process holding a published port, in the "already allocated" error message | macOS integration; absence just drops the detail |
 | `ports.rs` | `/bin/launchctl` | `getenv SSH_AUTH_SOCK` when the daemon wasn't started from a shell that has it | macOS integration; `SSH_AUTH_SOCK` env takes precedence |
 | `proxy.rs` | `/usr/sbin/scutil --proxy` | macOS proxy settings for registry pulls | macOS integration; absence = no proxy |
 | `ctrs-vmm` (`process.rs`) | `ctrs-init` (the initrd) | Linux host: the guest agent as a root child process | own runtime, not a delegation |
 
-Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *do the engine's work*; shelling out is not a control path. The remaining delegations are: (1) Docker's CLI for Docker's commands, (2) optional macOS system-info probes that degrade gracefully, (3) `ps` for process state. There is exactly one privileged external command surface (`ctrs-init` on Linux, by design).
+Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *do the engine's work*; shelling out is not a control path. The remaining delegations are: (1) Docker's CLI for Docker's commands, (2) optional macOS system-info probes that degrade gracefully, (3) `ps` for process state, (4) e2fsck for the offline data disk check and repair. There is exactly one privileged external command surface (`ctrs-init` on Linux, by design).
 
 ## Verification map
 

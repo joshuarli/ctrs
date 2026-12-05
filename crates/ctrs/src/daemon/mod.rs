@@ -108,7 +108,7 @@ fn prepare_root(root: &Path) -> io::Result<()> {
 /// child holding the lock for its life and not at all.
 /// `daemon::tests::the_second_lock_is_refused` runs the sequence in a child
 /// of its own, where no other test's forks can hold the lock.
-fn root_lock(root: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn root_lock(root: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)

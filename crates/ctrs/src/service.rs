@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: ctrs engine start | ctrs engine stop | ctrs engine status [--json] | ctrs engine restart\n       (`ctrs start|stop|restart CONTAINER` drive containers, as docker does)";
+const USAGE: &str = "usage: ctrs engine start | ctrs engine stop | ctrs engine status [--json] | ctrs engine restart\n       ctrs engine check-disk | ctrs engine repair-disk\n       (`ctrs start|stop|restart CONTAINER` drive containers, as docker does)";
 
 /// Longer than the daemon's own shutdown: up to 120 s for its containers'
 /// stop timeouts, 2 s after their SIGKILL, then 10 s for the VM.
@@ -186,8 +186,9 @@ fn status(args: &[String]) -> io::Result<()> {
             let rss_kb = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
             let uptime = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)).saturating_sub(started);
+            let warnings = engine_warnings();
             if json {
-                let mut v = serde_json::json!({"running": true, "pid": pid, "rss_kb": rss_kb.unwrap_or(0), "socket": super::config::socket()?.display().to_string()});
+                let mut v = serde_json::json!({"running": true, "pid": pid, "rss_kb": rss_kb.unwrap_or(0), "socket": super::config::socket()?.display().to_string(), "warnings": warnings});
                 if started != 0 {
                     v["uptime_secs"] = serde_json::json!(uptime);
                 }
@@ -196,6 +197,9 @@ fn status(args: &[String]) -> io::Result<()> {
                 let rss = rss_kb.map(|k| format!("{} MB", k / 1024)).unwrap_or_else(|| "?".to_owned());
                 let up = if started != 0 { format!(", uptime {uptime}s") } else { String::new() };
                 println!("ctrs: running (pid {pid}{up}, rss {rss}, socket {})", super::config::socket()?.display());
+                for warning in &warnings {
+                    println!("ctrs: warning: {warning}");
+                }
             }
             Ok(())
         }
@@ -208,6 +212,21 @@ fn status(args: &[String]) -> io::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// The engine's `/info` warnings, such as a data disk that needs repair;
+/// none when it does not answer.
+fn engine_warnings() -> Vec<String> {
+    let Some(info) = super::client::request("GET", "/info", None).ok().filter(|r| r.ok()) else { return Vec::new() };
+    info.json()["Warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+/// Checks or repairs the data disk, which only a stopped engine leaves alone.
+fn data_disk(run: fn() -> io::Result<()>) -> io::Result<()> {
+    if let Some((pid, _)) = engine_running() {
+        return Err(io::Error::other(format!("the engine is running (pid {pid}): stop it with `ctrs engine stop` first")));
+    }
+    run()
 }
 
 fn start() -> io::Result<()> {
@@ -299,8 +318,8 @@ fn stop() -> io::Result<()> {
 
 fn validate(args: &[String]) -> io::Result<()> {
     match args.first().map(String::as_str) {
-        Some(cli_start!() | cli_stop!() | cli_restart!()) if args.len() == 1 => Ok(()),
-        Some(cli_start!() | cli_stop!() | cli_restart!()) => Err(io::Error::other(format!("ctrs engine: unexpected arguments: {}", args[1..].join(" ")))),
+        Some(cli_start!() | cli_stop!() | cli_restart!() | cli_check_disk!() | cli_repair_disk!()) if args.len() == 1 => Ok(()),
+        Some(cli_start!() | cli_stop!() | cli_restart!() | cli_check_disk!() | cli_repair_disk!()) => Err(io::Error::other(format!("ctrs engine: unexpected arguments: {}", args[1..].join(" ")))),
         Some(cli_status!()) => status_json(&args[1..]).map(drop),
         _ => Err(io::Error::other(USAGE)),
     }
@@ -316,6 +335,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         cli_stop!() => stop(),
         cli_status!() => status(&args[1..]),
         cli_restart!() => { stop()?; start() }
+        cli_check_disk!() => data_disk(super::disk_check::check),
+        cli_repair_disk!() => data_disk(super::disk_check::repair),
         _ => unreachable!(),
     }
 }
