@@ -1,0 +1,375 @@
+import contextlib
+import hashlib
+import http.server
+import io
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import qualify_release as q
+
+SCRIPT = Path(q.__file__).resolve()
+TAG = "release-" + "ab" * 20
+TRIPLE = q.LINUX["amd64"]
+
+
+def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(SCRIPT), *argv], check=False, capture_output=True, text=True, timeout=60)
+
+
+def zipped(member: str, payload: bytes) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr(member, payload)
+    return out.getvalue()
+
+
+FAKE_DOCKER = """\
+import json, os, sys
+state_path = os.environ["FAKE_DOCKER_STATE"]
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": [], "containers": [], "volumes": [], "calls": []}
+argv = sys.argv[1:]
+state["calls"].append(argv)
+def done(code=0, out=""):
+    json.dump(state, open(state_path, "w"))
+    print(out, end="")
+    sys.exit(code)
+command = argv[0]
+if command == "version":
+    done(out="Docker Engine - Community|linux/amd64\\n")
+if command == "info":
+    done(out="/var/lib/docker\\n")
+if command == "build":
+    state["images"].append(argv[argv.index("-t") + 1])
+    done(out="sha256:00\\n")
+if command == "run":
+    image = next(a for a in argv if a.endswith("-tools:1"))
+    if image not in state["images"]:
+        done(125, "Unable to find image '%s' locally\\n" % image)
+    if "--rm" in argv:
+        done(out="Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 900000000 1 800000000 1% /root-dir\\n")
+    name = argv[argv.index("--name") + 1]
+    state["containers"].append(name)
+    state["volumes"] += [argv[i + 1].split(":")[0] for i, a in enumerate(argv) if a == "-v" and not argv[i + 1].startswith("/")]
+    state.setdefault("mounts", {})[name] = [argv[i + 1] for i, a in enumerate(argv) if a == "-v" and argv[i + 1].startswith("/")]
+    done(out="0123\\n")
+if command == "exec":
+    box = next((c for c in state["containers"] if c in argv), None)
+    if box is None:
+        done(1, "No such container\\n")
+    inner = argv[argv.index(box) + 1:]
+    if inner[:1] == ["docker"]:
+        held = state.setdefault("held", {}).setdefault(box, [])
+        def host_path(path):
+            for spec in state["mounts"][box]:
+                src, dst = spec.split(":")[:2]
+                if path.startswith(dst + "/"):
+                    return src + path[len(dst):]
+            done(1, "%s is not mounted in %s\\n" % (path, box))
+        def missing(names):
+            return [n for n in names if n not in held]
+        sub, rest = inner[1], inner[2:]
+        if sub == "pull":
+            held.append(rest[-1])
+            done()
+        if sub == "tag" and not missing(rest[:1]):
+            held.append(rest[1])
+            done()
+        if sub == "rmi" and not missing(rest):
+            held[:] = [n for n in held if n not in rest]
+            done()
+        if sub == "save" and not missing(rest[2:]):
+            with open(host_path(rest[1]), "w") as out:
+                json.dump(rest[2:], out)
+            done()
+        if sub == "load" and os.path.exists(host_path(rest[-1])):
+            held.extend(json.load(open(host_path(rest[-1]))))
+            done()
+        done(1, "fake docker in %s: %s failed\\n" % (box, inner))
+    if "--version" in argv:
+        done(out="ctrs 0.0.0, build test\\n")
+    if any(a.startswith("tests/") or "tests/" in a for a in argv):
+        done(out="\\n3 passed, 0 failed, 0 skipped\\n")
+    done()
+if command == "rm":
+    state["containers"] = [c for c in state["containers"] if c not in argv]
+    done()
+if command == "volume":
+    state["volumes"] = [v for v in state["volumes"] if v not in argv]
+    done()
+if command == "rmi":
+    if argv[1] not in state["images"]:
+        done(1, "Error response from daemon: No such image: %s\\n" % argv[1])
+    state["images"].remove(argv[1])
+    done()
+done(2, "fake docker: unknown command %s\\n" % argv)
+"""
+
+
+class Release:
+    """A release on a local HTTP server. The asset named slow sends part of itself, then
+    waits (stalled) or keeps sending a little at a time (trickling) until the test ends."""
+
+    def __init__(self, slow: str = "", trickle: bool = False) -> None:
+        self.files = {
+            f"ctrs-{TRIPLE}.zip": zipped(f"ctrs-{TRIPLE}", b"daemon"),
+            f"ctrs-init-{TRIPLE}.zip": zipped(f"ctrs-init-{TRIPLE}", b"agent"),
+        }
+        self.files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                                           for name, data in self.files.items()).encode()
+        self.started = threading.Event()
+        self.finished = threading.Event()
+        release = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                name = self.path.rsplit("/", 1)[-1]
+                if self.path != f"/{TAG}/{name}" or name not in release.files:
+                    self.send_error(404)
+                    return
+                data = release.files[name]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data) + (1 << 30 if name == slow else 0)))
+                self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+                if name != slow:
+                    return
+                release.started.set()
+                try:
+                    while not release.finished.wait(0.001 if trickle else 30) and trickle:
+                        self.wfile.write(b"x" * 4096)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever)
+
+    def __enter__(self) -> "Release":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.finished.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def pin(self, path: Path, **wrong: str) -> Path:
+        def asset(name: str) -> dict[str, str]:
+            return {"archive": name, "sha256": wrong.get(name, hashlib.sha256(self.files[name]).digest().hex())}
+        path.write_text(json.dumps({"tag": TAG, "guest": asset(f"ctrs-{TRIPLE}.zip"),
+                                    "targets": {TRIPLE: {"binary": asset(f"ctrs-{TRIPLE}.zip"),
+                                                         "init": asset(f"ctrs-init-{TRIPLE}.zip")}}}))
+        return path
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(holder.cleanup)
+        self.dir = Path(holder.name)
+
+    def leftovers(self) -> list[str]:
+        return sorted(p.name for p in self.dir.rglob("*") if p.name.endswith(".part") or p.name.startswith("."))
+
+
+class Digests(unittest.TestCase):
+    def test_refuses_what_the_sums_or_pin_do_not_vouch_for(self) -> None:
+        sums = q.listed("aa  one.zip\nbb *two.zip\nnot a line at all\n")
+        self.assertEqual(sums, {"one.zip": "aa", "two.zip": "bb"})
+        self.assertEqual(q.digest_problem("one.zip", "aa", sums, None), "")
+        self.assertEqual(q.digest_problem("one.zip", "aa", sums, {"one.zip": "aa"}), "")
+        self.assertIn("does not list", q.digest_problem("three.zip", "cc", sums, None))
+        self.assertIn("SHA256SUMS lists aa", q.digest_problem("one.zip", "cc", sums, None))
+        self.assertIn("the pin records zz", q.digest_problem("one.zip", "aa", sums, {"one.zip": "zz"}))
+        self.assertIn("the pin records nothing", q.digest_problem("one.zip", "aa", sums, {}))
+
+
+class Comparison(unittest.TestCase):
+    OUTPUT = "  FAIL early\n\n1 passed, 1 failed, 0 skipped\n  failed: early\nmore\n\n5 passed, 2 failed, 1 skipped\n  failed: a b\n  failed: c\n"
+
+    def test_reads_the_last_summary_and_its_failures(self) -> None:
+        self.assertEqual(q.outcome(self.OUTPUT), q.Outcome(5, 2, 1, frozenset({"a b", "c"})))
+        self.assertIsNone(q.outcome("  FAIL x\n[timed out]\n"))
+
+    def test_blocks_on_candidate_only_failures(self) -> None:
+        cand = q.Outcome(5, 2, 0, frozenset({"x", "y"}))
+        self.assertEqual(q.blockers(cand, q.Outcome(6, 1, 0, frozenset({"y"})), True), ["x"])
+        self.assertEqual(q.blockers(cand, None, False), ["x", "y"])
+        self.assertEqual(q.blockers(cand, None, True), ["(the suite did not finish on the reference)"])
+        self.assertEqual(q.blockers(None, cand, True), ["(the suite did not finish on the candidate)"])
+        self.assertEqual(q.blockers(q.Outcome(1, 1, 0, frozenset()), q.Outcome(2, 0, 0, frozenset()), True),
+                         ["(failures without names)"])
+        self.assertEqual(q.blockers(q.Outcome(3, 0, 0, frozenset()), None, False), [])
+
+    def test_report_exit_status(self) -> None:
+        ok = q.Outcome(3, 0, 0, frozenset())
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            self.assertEqual(q.report({"semantics": (ok, ok, True)}), 0)
+            self.assertEqual(q.report({"semantics": (q.Outcome(2, 1, 0, frozenset({"x"})), ok, True)}), 1)
+            self.assertEqual(q.report({}), 1)
+
+
+class Help(unittest.TestCase):
+    def test_reference_lists_every_command_once_with_its_example(self) -> None:
+        shown = run_cli("--help")
+        self.assertEqual(shown.returncode, 0)
+        self.assertEqual(shown.stdout.count("-h, --help"), 1)
+        for name, page in q.parser().commands.items():
+            self.assertIn(f"command {name}\nusage: {q.PROG} {name}", shown.stdout)
+            self.assertIn(page.epilog or "(no example)", shown.stdout)
+        self.assertIn("exit status:", shown.stdout)
+
+    def test_bare_invocation_prints_the_reference(self) -> None:
+        bare = run_cli()
+        self.assertEqual((bare.returncode, bare.stdout), (0, run_cli("-h").stdout))
+
+    def test_every_example_parses(self) -> None:
+        for name, page in q.parser().commands.items():
+            words = shlex.split((page.epilog or "").removeprefix("example:"))
+            words = words[words.index(q.PROG) + 1:]
+            self.assertEqual(q.parser().parse_args(words).command, name)
+
+    def test_usage_errors_exit_2_naming_the_argument(self) -> None:
+        for argv, words in ((["linux", "--release", "r", "--arch", "sparc"], ("linux", "--arch")),
+                            (["macos", "--release", "r"], ("macos", "--docker")),
+                            (["fetch", "--target", "x"], ("fetch", "--target")),
+                            (["fetch", "--nope"], ("--nope",)),
+                            (["nope"], ("COMMAND",))):
+            refused = run_cli(*argv)
+            self.assertEqual(refused.returncode, 2, argv)
+            for word in words:
+                self.assertIn(word, refused.stderr, argv)
+
+
+class Fetch(Scratch):
+    def fetch(self, release: Release, *extra: str) -> subprocess.CompletedProcess[str]:
+        return run_cli("fetch", "--tag", TAG, "--dest", str(self.dir / "rel"), "--target", TRIPLE,
+                       "--base-url", release.url, *extra)
+
+    def test_unpacks_verified_assets_as_an_install_does(self) -> None:
+        with Release() as release:
+            done = self.fetch(release, "--pin", str(release.pin(self.dir / "pin.json")))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bindir = self.dir / "rel" / TRIPLE
+        self.assertEqual((bindir / "ctrs").read_bytes(), b"daemon")
+        self.assertEqual((bindir / "ctrs-init").read_bytes(), b"agent")
+        self.assertEqual(os.readlink(bindir / "ctrs-client"), "ctrs")
+        self.assertTrue(os.access(bindir / "ctrs-init", os.X_OK))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_refuses_an_asset_the_pin_does_not_record(self) -> None:
+        name = f"ctrs-init-{TRIPLE}.zip"
+        with Release() as release:
+            done = self.fetch(release, "--pin", str(release.pin(self.dir / "pin.json", **{name: "00" * 32})))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(f"{name} has sha256", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertFalse((self.dir / "rel" / "downloads" / name).exists())
+        self.assertFalse((self.dir / "rel" / TRIPLE).exists())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_refuses_a_pin_for_another_release(self) -> None:
+        pin = self.dir / "pin.json"
+        pin.write_text(json.dumps({"tag": "release-" + "cd" * 20}))
+        done = run_cli("fetch", "--tag", TAG, "--pin", str(pin), "--dest", str(self.dir / "rel"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the pin records release-cdcd", done.stderr)
+
+    def test_interrupt_mid_download_leaves_no_partial_and_dies_by_the_signal(self) -> None:
+        name = f"ctrs-init-{TRIPLE}.zip"
+        for trickle in (False, True):
+            with self.subTest(trickle=trickle):
+                rel = Path(tempfile.mkdtemp(dir=self.dir)) / "rel"
+                with Release(slow=name, trickle=trickle) as release:
+                    child = subprocess.Popen([sys.executable, str(SCRIPT), "fetch", "--tag", TAG, "--dest", str(rel),
+                                              "--target", TRIPLE, "--base-url", release.url],
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        self.assertTrue(release.started.wait(30))
+                        child.send_signal(signal.SIGINT)
+                        _out, err = child.communicate(timeout=30)
+                    finally:
+                        child.kill()
+                        child.wait()
+                self.assertEqual(child.returncode, -signal.SIGINT, err)
+                self.assertIn("stopped by SIGINT", err)
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn("Exception in thread", err)
+                downloads = rel / "downloads"
+                self.assertTrue((downloads / f"ctrs-{TRIPLE}.zip").exists())
+                self.assertFalse((downloads / name).exists())
+                self.assertFalse((rel / TRIPLE).exists())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failed_unpack_leaves_no_product(self) -> None:
+        def broken(into: Path) -> None:
+            (into / "ctrs").write_bytes(b"half")
+            raise q.Refused("unpacking failed")
+        with self.assertRaises(q.Refused):
+            q.staged(self.dir / "product", broken)
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+
+
+class LinuxCell(Scratch):
+    def cell(self, name: str, *extra: str) -> dict[str, Any]:
+        """Runs the linux cell's semantics suite on a fake Docker host; returns the fake's state."""
+        bindir = self.dir / "rel" / TRIPLE
+        bindir.mkdir(parents=True, exist_ok=True)
+        for binary in ("ctrs", "ctrs-init"):
+            (bindir / binary).write_bytes(b"")
+        fake = self.dir / "docker"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}")
+        fake.chmod(0o755)
+        state = self.dir / f"{name}.json"
+        env = dict(os.environ, DOCKER_HOST="unix:///nonexistent.sock", FAKE_DOCKER_STATE=str(state))
+        done = subprocess.run([sys.executable, str(SCRIPT), "linux", "--release", str(self.dir / "rel"), "--arch", "amd64",
+                               "--docker", str(fake), "--work", str(self.dir / name), "--suite", "semantics",
+                               "--min-free-gib", "0", *extra], check=False, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("semantics: candidate 3 passed, 0 failed, 0 skipped; reference 3 passed", done.stdout)
+        left = json.loads(state.read_text())
+        self.assertEqual((left["images"], left["containers"], left["volumes"]), ([], [], []))
+        return left
+
+    def test_runs_candidate_then_reference_and_leaves_nothing(self) -> None:
+        calls = self.cell("plain")["calls"]
+        runs = [call[call.index("--name") + 1] for call in calls if call[0] == "run" and "--name" in call]
+        self.assertEqual([name.rsplit("-", 1)[1] for name in runs], ["candidate", "reference"])
+
+    def test_every_engine_loads_one_image_archive_that_the_first_run_makes(self) -> None:
+        images = self.dir / "base-images.tar"
+        for name, pulled in (("first", [f"{q.MIRROR}/{image}" for image in q.BASE_IMAGES]), ("again", [])):
+            with self.subTest(name):
+                steps = []
+                for call in self.cell(name, "--images", str(images))["calls"]:
+                    box = next((a for a in call if a.endswith(("-candidate", "-reference"))), "")
+                    after = call[call.index(box) + 1:] if call[0] == "exec" and box else []
+                    if after[:1] == ["docker"]:
+                        steps.append((box.rsplit("-", 1)[1], after[1], after[-1]))
+                    elif any("tests/" in a for a in after):
+                        steps.append((box.rsplit("-", 1)[1], "suite", ""))
+                self.assertEqual([image for _, step, image in steps if step == "pull"], pulled)
+                self.assertEqual([(engine, step) for engine, step, _ in steps if step in ("load", "suite")],
+                                 [("candidate", "load"), ("candidate", "suite"), ("reference", "load"), ("reference", "suite")])
+                self.assertEqual(json.loads(images.read_text()), list(q.BASE_IMAGES))
+                self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith(".")), [])
+
+if __name__ == "__main__":
+    unittest.main()
