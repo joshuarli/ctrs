@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 235
+Next: 237
 
 ### CTRS-231 · P1 · Recover the data disk after a guest journal abort
 
@@ -49,8 +49,8 @@ Next: 235
 ### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
 
 - **Area:** build inputs
-- **Where:** guest/kernel/build.sh:19, scripts/ci/kernel-source.sh:15, bench/native/assets.lock (`w6_zlib`, `w7_httpie`), bench/install-ubuntu.sh
-- **Problem:** The guest kernel tarball (`linux-6.18.58.tar.xz`) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
+- **Where:** guest/kernel/build.sh:9 and :23, scripts/ci/kernel-source.sh:15, bench/native/assets.lock (`w6_zlib`, `w7_httpie`), bench/install-ubuntu.sh
+- **Problem:** The guest kernel tarball (`linux-$KVER.tar.xz`, 7.3.7 since CTRS-223) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
 - **Recommendation:** Add the kernel tarball (version, URL, sha256, size, `license: GPL-2.0-only`) to `sources.lock.json`. Fetch it on the host with `buildlib.locks.fetch_input` and mount it into the kernel build container, and read KVER from the lock in `build.sh` and `kernel-source.sh`. Move the bench source pins the same way. Accept: `cargo xtask kernel` and the release workflow's source archive build from the verified tarball, and a corrupted tarball fails with buildlib's size or hash error. The release workflow changes need the owner's go-ahead.
 - **Fix with:** single-source-of-truth
 - **Effort:** M
@@ -58,9 +58,9 @@ Next: 235
 ### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
 
 - **Area:** tests · reference
-- **Where:** docs/roadmap.md replacement compatibility reference; josh@threadripper
-- **Problem:** The devbox reference shares the ctrs guest kernel, so kernel effects (blkio, iocost vs BFQ) are unqualified on ordinary Docker hosts. threadripper answers SSH but its dockerd is stopped and starting it needs root.
-- **Recommendation:** Owner: start dockerd on threadripper (or grant a rootless Docker there), then rerun the resources and update sections against it.
+- **Where:** tests/compat-semantics.sh:61-68 (`DISK`); tests/release/qualify_release.py linux cell; josh@threadripper
+- **Problem:** The devbox reference shares the ctrs guest kernel, so kernel effects (blkio, iocost vs BFQ) are unqualified on ordinary Docker hosts. threadripper now runs Docker Engine 29.9.0 at /run/docker.sock (2026-12-05), and the release qualification's linux cell runs its reference dockerd on that host's kernel. Two gaps remain: threadripper's kernel has no io controller (CTRS-214), so the blkio checks skip; and the suites run inside the cell's privileged containers, whose root is an overlay, so `DISK` stays `/dev/vda` and the device throttle checks fail with `stat /dev/vda: no such file or directory` (seen on the candidate; the reference's container has the same overlay root).
+- **Recommendation:** Let the linux cell name the host's root disk to the suite (an environment override of `DISK`, which a privileged container can open), and run the cell's resources and update sections on a host whose kernel has the io controller.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -171,6 +171,24 @@ Next: 235
 - **Recommendation:** Trace cancellation across the BuildKit exporter session after manifest creation and add a conformance case that verifies a complete OCI layout for a large build result. Verify the archived blob digests and platform manifests on success.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### CTRS-235 · P3 · The OpenRC service kills the daemon 30 s into a shutdown it bounds at 120 s
+
+- **Area:** Linux host · service
+- **Where:** examples/openrc/ctrs:16 (`retry="TERM/30/KILL/5"`); crates/ctrs/src/daemon/engine.rs:4645 (`SHUTDOWN_WAIT_CAP`); crates/ctrs/src/service.rs:27 (`SHUTDOWN_SECS`)
+- **Problem:** The daemon's shutdown waits each container's stop timeout, up to 120 s, and `ctrs engine stop` waits 150 s for it, but the service sends SIGKILL 30 s after SIGTERM. During the 2026-12-05 upgrade on lisa the first `rc-service ctrs stop`, with 25 containers running, took 54 s and left the containers that were not `--rm` `Exited (255)`: the daemon was most likely killed mid-shutdown, so the agent killed the containers still inside their stop timeouts (the later stops took 15 s). The service also sets `retry` unconditionally, so `/etc/conf.d/ctrs` cannot lengthen it.
+- **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-236 · P4 · A release qualification cell needs more pulls than Docker Hub serves anonymously
+
+- **Area:** tests · release qualification
+- **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
+- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive pulled once from public.ecr.aws, but the suites' own pull checks (e2e `pull-alpine`, `pull-busybox`, `pull-tag`; semantics `pull-other-architecture`) and the emulation cell's builds (`tests/arm64-build.sh`, outside the harness) still pull from Docker Hub, and no cell has yet been run with `--images` to count them.
+- **Recommendation:** Run each cell with `--images` and compare the anonymous budget before and after (development.md). If a cell still needs more than the budget leaves, owner decision: either a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
+- **Fix with:** none
+- **Effort:** S
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
