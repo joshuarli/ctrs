@@ -23,7 +23,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 PROG = "tests/release/qualify_release.py"
@@ -133,9 +133,7 @@ def download(url: str, dest: Path, problem: Callable[[str], str]) -> None:
     """Downloads url to dest, which appears only once problem(its sha256) is ""."""
     fd, part = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".part")
     try:
-        with os.fdopen(fd, "wb") as out:
-            digest = waitable(lambda: copy_body(url, out))
-        why = problem(digest)
+        why = problem(waitable(lambda: copy_body(url, fd)))
         if why:
             raise Refused(why)
         os.replace(part, dest)
@@ -145,11 +143,12 @@ def download(url: str, dest: Path, problem: Callable[[str], str]) -> None:
         Path(part).unlink(missing_ok=True)
 
 
-def copy_body(url: str, out: BinaryIO) -> str:
+def copy_body(url: str, fd: int) -> str:
+    """Writes url's body to fd, closes fd, and returns the body's sha256."""
     h = hashlib.sha256()
     request = urllib.request.Request(url, headers={"User-Agent": "ctrs-release-qualify"})
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(request, timeout=120) as response:
             while chunk := response.read(1 << 20):
                 h.update(chunk)
                 out.write(chunk)
@@ -165,7 +164,10 @@ def waitable[T](work: Callable[[], T]) -> T:
     signal that lands just before the main thread blocks in a socket read waits
     until the read returns, which on a stalled download is the socket timeout.
     The stop signals stay blocked while the thread starts, so a handler never
-    raises inside threading's own locks, and the thread inherits the block."""
+    raises inside threading's own locks, and the thread inherits the block.
+    When a stop signal ends the wait the thread is left running and dies with
+    the process, which dies by that signal, so work must own everything it
+    touches."""
     done: list[T] = []
     failed: list[Refused] = []
 

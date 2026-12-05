@@ -33,17 +33,18 @@ def zipped(member: str, payload: bytes) -> bytes:
 
 
 class Release:
-    """A release on a local HTTP server; the asset named stall sends part of itself and waits."""
+    """A release on a local HTTP server. The asset named slow sends part of itself, then
+    waits (stalled) or keeps sending a little at a time (trickling) until the test ends."""
 
-    def __init__(self, stall: str = "") -> None:
+    def __init__(self, slow: str = "", trickle: bool = False) -> None:
         self.files = {
             f"ctrs-{TRIPLE}.zip": zipped(f"ctrs-{TRIPLE}", b"daemon"),
             f"ctrs-init-{TRIPLE}.zip": zipped(f"ctrs-init-{TRIPLE}", b"agent"),
         }
         self.files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                                            for name, data in self.files.items()).encode()
-        self.stalled = threading.Event()
-        self.release_stall = threading.Event()
+        self.started = threading.Event()
+        self.finished = threading.Event()
         release = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -54,13 +55,19 @@ class Release:
                     return
                 data = release.files[name]
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(data) + (1 << 20 if name == stall else 0)))
+                self.send_header("Content-Length", str(len(data) + (1 << 30 if name == slow else 0)))
                 self.end_headers()
                 self.wfile.write(data)
                 self.wfile.flush()
-                if name == stall:
-                    release.stalled.set()
-                    release.release_stall.wait(30)
+                if name != slow:
+                    return
+                release.started.set()
+                try:
+                    while not release.finished.wait(0.001 if trickle else 30) and trickle:
+                        self.wfile.write(b"x" * 4096)
+                        self.wfile.flush()
+                except OSError:
+                    pass
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -74,7 +81,7 @@ class Release:
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self.release_stall.set()
+        self.finished.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
@@ -203,24 +210,28 @@ class Fetch(Scratch):
 
     def test_interrupt_mid_download_leaves_no_partial_and_dies_by_the_signal(self) -> None:
         name = f"ctrs-init-{TRIPLE}.zip"
-        with Release(stall=name) as release:
-            child = subprocess.Popen([sys.executable, str(SCRIPT), "fetch", "--tag", TAG, "--dest", str(self.dir / "rel"),
-                                      "--target", TRIPLE, "--base-url", release.url],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                self.assertTrue(release.stalled.wait(30))
-                child.send_signal(signal.SIGINT)
-                _out, err = child.communicate(timeout=30)
-            finally:
-                child.kill()
-                child.wait()
-        self.assertEqual(child.returncode, -signal.SIGINT)
-        self.assertIn("stopped by SIGINT", err)
-        self.assertNotIn("Traceback", err)
-        downloads = self.dir / "rel" / "downloads"
-        self.assertTrue((downloads / f"ctrs-{TRIPLE}.zip").exists())
-        self.assertFalse((downloads / name).exists())
-        self.assertFalse((self.dir / "rel" / TRIPLE).exists())
+        for trickle in (False, True):
+            with self.subTest(trickle=trickle):
+                rel = Path(tempfile.mkdtemp(dir=self.dir)) / "rel"
+                with Release(slow=name, trickle=trickle) as release:
+                    child = subprocess.Popen([sys.executable, str(SCRIPT), "fetch", "--tag", TAG, "--dest", str(rel),
+                                              "--target", TRIPLE, "--base-url", release.url],
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        self.assertTrue(release.started.wait(30))
+                        child.send_signal(signal.SIGINT)
+                        _out, err = child.communicate(timeout=30)
+                    finally:
+                        child.kill()
+                        child.wait()
+                self.assertEqual(child.returncode, -signal.SIGINT, err)
+                self.assertIn("stopped by SIGINT", err)
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn("Exception in thread", err)
+                downloads = rel / "downloads"
+                self.assertTrue((downloads / f"ctrs-{TRIPLE}.zip").exists())
+                self.assertFalse((downloads / name).exists())
+                self.assertFalse((rel / TRIPLE).exists())
         self.assertEqual(self.leftovers(), [])
 
     def test_a_failed_unpack_leaves_no_product(self) -> None:
