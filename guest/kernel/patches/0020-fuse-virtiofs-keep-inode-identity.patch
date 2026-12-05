@@ -1,0 +1,153 @@
+# Header: Apple's virtiofs server numbers inodes itself: the st_ino it
+# reports is a counter, not the Mac file's inode number, and a lookup that
+# follows the guest's FORGET of a node gets the next number. A file's
+# identity in the guest therefore lasts only as long as the guest keeps its
+# inode. Patch 0018 left every entry whose owner a root lookup
+# named stale, and virtiofs sets delete_stale, so the last dput deleted the
+# dentry, evicted the inode and forgot the node after every root path walk.
+# In a root container, lstat, stat and fstat(open()) of one unchanged file
+# reported three inode numbers: os.path.samestat failed, shutil.rmtree
+# refused real directories as symbolic links, and GNU cp refused the file
+# as "replaced while being copied" (CTRS-230).
+#
+# The entry now keeps the server's timeout, so the inode stays and its
+# number with it. The inode is marked instead, and only a path walk by a
+# process that is not root looks it up again; that lookup names that user,
+# which is what 0018's stale entry was for (CTRS-210). A reply that names a
+# user that is not root clears the mark. Root's own lookups no longer go to
+# the server on every path walk.
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -364,10 +364,7 @@ void fuse_invalidate_entry_cache(struct dentry *entry)
+  * owner of every file in the share, so a reply that names root says nothing
+  * about the file: it came from a lookup made with root's credentials (the
+  * agent's change notifications, the watch-recovery walk, or any root
+- * process). Such an entry is left stale, so the next lookup -- by the
+- * process that really uses the file -- names that user instead, and that
+- * user's chmod or create is not refused for as long as the answer would
+- * otherwise be cached.
++ * process).
+  */
+ static bool fuse_entry_named_by_root(struct inode *dir, struct inode *inode,
+ 				     const struct fuse_entry_out *outarg)
+@@ -376,6 +373,36 @@ static bool fuse_entry_named_by_root(struct inode *dir, struct inode *inode,
+ 	       outarg->attr.uid == 0;
+ }
+ 
++/*
++ * Marks an inode whose cached owner came from such a reply, so that the next
++ * path walk through it by a process that is not root asks the server again
++ * (fuse_owner_wanted()). That lookup names the process that really uses the
++ * file, and its chmod or create is not refused for as long as root's answer
++ * would otherwise be cached.
++ *
++ * The entry keeps the server's timeout. Leaving it stale instead made its
++ * last dput delete it (virtiofs sets delete_stale), which evicted the inode
++ * and forgot the node, and this server gives a file a new inode number at
++ * the lookup after a forget: a root process saw lstat, stat and
++ * fstat(open()) of one unchanged file report three inode numbers, and GNU
++ * cp refused the file as "replaced while being copied".
++ */
++static void fuse_note_owner(struct inode *dir, struct inode *inode,
++			    const struct fuse_entry_out *outarg)
++{
++	if (fuse_entry_named_by_root(dir, inode, outarg) &&
++	    uid_eq(inode->i_uid, GLOBAL_ROOT_UID))
++		set_bit(FUSE_I_OWNER_FROM_ROOT, &get_fuse_inode(inode)->state);
++}
++
++/* Whether this caller's path walk must ask the server for @inode's owner. */
++static bool fuse_owner_wanted(struct inode *inode)
++{
++	return inode &&
++	       test_bit(FUSE_I_OWNER_FROM_ROOT, &get_fuse_inode(inode)->state) &&
++	       !uid_eq(current_fsuid(), GLOBAL_ROOT_UID);
++}
++
+ /*
+  * Same as fuse_invalidate_entry_cache(), but also try to remove the
+  * dentry from the hash
+@@ -435,7 +462,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		goto invalid;
+ 	else if (stale_epoch ||
+ 		 time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+-		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
++		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
++		 fuse_owner_wanted(inode)) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+ 		struct fuse_forget_link *forget;
+@@ -486,10 +514,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
+-		if (fuse_entry_named_by_root(dir, inode, &outarg))
+-			fuse_invalidate_entry_cache(entry);
+-		else
+-			fuse_change_entry_timeout(entry, &outarg);
++		fuse_note_owner(dir, inode, &outarg);
++		fuse_change_entry_timeout(entry, &outarg);
+ 		fuse_dentry_set_epoch(entry, epoch);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+@@ -579,10 +605,8 @@ static int fuse_host_entry_state_at(struct dentry *entry, struct dentry *parent,
+ 	forget_all_cached_acls(inode);
+ 	fuse_change_attributes(inode, &outarg.attr, NULL,
+ 			       ATTR_TIMEOUT(&outarg), attr_version);
+-	if (fuse_entry_named_by_root(dir, inode, &outarg))
+-		fuse_invalidate_entry_cache(entry);
+-	else
+-		fuse_change_entry_timeout(entry, &outarg);
++	fuse_note_owner(dir, inode, &outarg);
++	fuse_change_entry_timeout(entry, &outarg);
+ 	return 0;
+ }
+ 
+@@ -842,10 +866,12 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 
+ 	entry = newent ? newent : entry;
+ 	fuse_dentry_set_epoch(entry, epoch);
+-	if (outarg_valid && !fuse_entry_named_by_root(dir, inode, &outarg))
++	if (outarg_valid) {
++		fuse_note_owner(dir, inode, &outarg);
+ 		fuse_change_entry_timeout(entry, &outarg);
+-	else
++	} else {
+ 		fuse_invalidate_entry_cache(entry);
++	}
+ 
+ 	if (inode)
+ 		fuse_advise_use_readdirplus(dir);
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -260,6 +260,8 @@ enum {
+ 	/* Changed by this guest since a host notification last named it */
+ 	FUSE_I_CHANGED_HERE,
+ 	FUSE_I_BOUNDED,
++	/* Cached owner named by a lookup with root's credentials (virtiofs) */
++	FUSE_I_OWNER_FROM_ROOT,
+ };
+ 
+ struct fuse_conn;
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -366,7 +366,9 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 	 * EPERM, and its next create in such a directory with EACCES, for as
+ 	 * long as the attributes stay cached. Root never needs the cached
+ 	 * identity, since it holds CAP_FOWNER and CAP_DAC_OVERRIDE, and this
+-	 * server shows no identity changes made on the Mac anyway.
++	 * server shows no identity changes made on the Mac anyway. Once a reply
++	 * names a user that is not root, path walks stop asking for the owner
++	 * again (fuse_owner_wanted() in dir.c).
+ 	 */
+ 	if (!strcmp(inode->i_sb->s_type->name, "virtiofs") && attr->uid == 0 &&
+ 	    !uid_eq(inode->i_uid, GLOBAL_ROOT_UID)) {
+@@ -375,6 +377,8 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 	}
+ 	inode->i_uid     = make_kuid(fc->user_ns, attr->uid);
+ 	inode->i_gid     = make_kgid(fc->user_ns, attr->gid);
++	if (!uid_eq(inode->i_uid, GLOBAL_ROOT_UID))
++		clear_bit(FUSE_I_OWNER_FROM_ROOT, &fi->state);
+ 	inode->i_blocks  = attr->blocks;
+ 
+ 	/* Sanitize nsecs */

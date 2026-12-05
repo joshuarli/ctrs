@@ -21,7 +21,9 @@ mod seccomp;
 mod sys;
 mod syscalls;
 mod transport;
+mod trim;
 mod usage;
+mod usage_worker;
 mod volmount;
 #[path = "../../../../guest/ext4.rs"]
 mod ext4;

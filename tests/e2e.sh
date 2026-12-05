@@ -657,6 +657,28 @@ t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,tar
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
 t bind-v-creates "made" "$BASH" -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
+# One file keeps one (st_dev, st_ino) through lstat, stat and fstat of an
+# open descriptor, across lookups, opens and rewrites (CTRS-230). On macOS
+# the virtiofs server numbers inodes itself and renumbers a file the guest
+# has forgotten, and the guest forgot every file a root lookup had named
+# (guest/kernel/patches/0020): GNU cp refused a file it had just written as
+# "replaced while being copied" and Python's rmtree refused real
+# directories as symbolic links. The container's own filesystem is the
+# control for the probe itself; the second run is a user that is not root,
+# whose path walks look up again what root looked up first.
+IDENTITY_MOUNT="$LIB/file_identity.py:/file_identity.py:ro"
+IDENT=$(scratch_dir)
+mkdir -p "$IDENT/dir" "$IDENT/tree/a/b" "$IDENT/tree-user/a/b"
+echo x > "$IDENT/file"; echo x > "$IDENT/tree/a/b/f"; echo x > "$IDENT/tree-user/a/b/f"
+chmod 0777 "$IDENT"; chmod -R 0777 "$IDENT/tree-user"
+t bind-identity "identity ok" $D run --rm -v "$IDENT:/w" -v "$IDENTITY_MOUNT" python:3.13-alpine python3 /file_identity.py /w tree
+t bind-identity-user "identity ok" $D run --rm -u 1000:1000 -v "$IDENT:/w" -v "$IDENTITY_MOUNT" python:3.13-alpine python3 /file_identity.py /w tree-user
+t bind-identity-rmtree "removed" "$BASH" -c "[ ! -e \"$IDENT/tree\" ] && [ ! -e \"$IDENT/tree-user\" ] && echo removed"
+t bind-identity-local-control "identity ok" $D run --rm -v "$IDENTITY_MOUNT" python:3.13-alpine sh -c 'mkdir -p /c/dir /c/tree/a/b && echo x > /c/file && echo x > /c/tree/a/b/f && python3 /file_identity.py /c tree'
+CP_LOOP='for i in $(seq 100); do echo $i > a.tmp; cp a.tmp a || exit 1; done; echo copied 100'
+t bind-identity-gnu-cp "copied 100" $D run --rm -v "$IDENT:/w" -w /w debian:13 sh -c "$CP_LOOP"
+t bind-identity-gnu-cp-local-control "copied 100" $D run --rm -w /tmp debian:13 sh -c "$CP_LOOP"
+scratch_remove "$IDENT"
 if $MAC_VM; then
 # Mac-side edits under a bind mount reach container inotify watchers
 # (docs/design-bind-notify.md): save, atomic replace, create, rename, delete.
@@ -803,6 +825,25 @@ $D volume rm "$(cat $PGK_VOL 2>/dev/null)" >/dev/null 2>&1; unlink "$PGK_VOL"
 # Prune only what this suite labels: never the user's own volumes.
 t vol-prune "prunev" "$BASH" -c "$D volume create --label ctrs-e2e=1 prunev >/dev/null; $D volume prune -af --filter label=ctrs-e2e=1"
 $D volume rm made-vol >/dev/null 2>&1
+# The data disk is a sparse file on the Mac: the blocks of a removed volume
+# go back to the Mac once the guest trims them.
+if $MAC_VM && [[ -f ${CTRS_DATA_DIR:-}/vm/data.img ]]; then
+  code trim-returns-removed-volume 0 "$BASH" -c '
+    img=$1/vm/data.img D=$2
+    $D volume rm -f trimv >/dev/null 2>&1
+    $D run --rm -v trimv:/v alpine sh -c "dd if=/dev/urandom of=/v/f bs=1M count=1024 status=none && sync" || exit 1
+    before=$(python3 -c "import os, sys; print(os.stat(sys.argv[1]).st_blocks)" "$img")
+    $D volume rm trimv >/dev/null || exit 1
+    for _ in $(seq 60); do
+      now=$(python3 -c "import os, sys; print(os.stat(sys.argv[1]).st_blocks)" "$img")
+      (( (before - now) * 512 >= 768 * 1024 * 1024 )) && exit 0
+      sleep 0.5
+    done
+    echo "data.img allocation went from $before to $now 512-byte blocks"
+    exit 1' _ "$CTRS_DATA_DIR" "$D"
+else
+  skip trim-returns-removed-volume 'needs the macOS Ctrs VM and CTRS_DATA_DIR'
+fi
 scratch_remove "$BIND"
 
 section "filters"

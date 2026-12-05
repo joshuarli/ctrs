@@ -25,7 +25,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 ## Verification
 
 - `make test` = `make test-rust` (workspace `--lib --tests`) + `make test-bench` (benchmark manifest
-  and Python unittest discovery, 426 tests); CI runs it in `macos` (PRs). Costs on a busy M-series
+  and Python unittest discovery, 559 tests); CI runs it in `macos` (PRs). Costs on a busy M-series
   Mac (load 14-24): cold 4m41s, warm 50s-1m52s; the Python half about 40s. ctrs-init is
   Linux-only, so macOS runs 0 of its ~80 tests: CI `linux-musl` (x86_64, ARM64) runs them as root; the ARM64 musl test binary passed 78 tests in a root container on tmpfs.
   `make test-bench` sets `TMPDIR` to `.work/tmp` itself. The Linux `benchmark-harness` job runs the
@@ -47,9 +47,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 - Performance: `bench/native/pyramid.py` (`check`, `run --tier edit|change`) over the workloads in
   `docs/roadmap.md`; hot paths are container lifecycle, image pull and bind IO.
   Scenario and full tiers need a named workload and an engine.
-- Components (Rust lines): `ctrs` 24k host API/CLI/daemon, `ctrs-init` 12k Linux agent and runtime,
-  `ctrs-image` 3.5k registry and store, `ctrs-proto` 1.5k wire, `ctrs-vmm` 0.8k, `xtask` 0.5k.
-  Python: `bench/native` 24k. Vendored trees: `bootstrap/` (laputa-systems/buildlib `50d8081`).
+- `bootstrap/` holds the `buildlib-run` launcher and its Python lock.
 
 ## Hard invariants
 
@@ -76,6 +74,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 | --- | --- |
 | Build, run, layout, verification | `docs/development.md` |
 | Docker compatibility table (per operation and field) | `docs/compatibility.md` |
+| Native `ctrs client` results, per command and cell | `docs/client-compatibility.md` |
 | Code map, delegation audit, verification map | `docs/architecture.md` |
 | Guest firewall (nftables) semantics and fixtures | `docs/firewall.md` |
 | Threat model, seccomp differential, failure harness | `docs/security.md` |

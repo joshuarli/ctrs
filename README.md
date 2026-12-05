@@ -9,12 +9,13 @@ lists, per operation and field, what is verified against Docker Engine 29,
 what is implemented but untested, what is refused, and what is accepted but
 behaves differently; anything it does not list is untested.
 
-A native Docker-compatible `ctrs client` is
-[planned and ready for parallel implementation](docs/roadmap.md#campaign-native-docker-compatible-client).
-It will use Docker as a test oracle and support upstream Compose/buildx
-plugins, with the goal of requiring no separately installed Docker CLI.
-It is not implemented yet; today's Docker command routes still require
-the external Docker CLI.
+`ctrs client COMMAND` is an opt-in, native Docker-compatible client. It
+implements public Docker protocols without the Docker CLI, hosts upstream
+Compose and buildx plugins, and fails explicitly, never falling back to
+Docker, for commands it does not implement. Results are in
+[docs/client-compatibility.md](docs/client-compatibility.md) and the
+[campaign](docs/roadmap.md#campaign-native-docker-compatible-client). The
+other Docker command routes of `ctrs` still require the external Docker CLI.
 
 On macOS a small Linux guest runs under Apple's Virtualization.framework;
 on Linux the agent runs directly on the host kernel.
