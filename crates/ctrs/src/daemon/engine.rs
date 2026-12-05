@@ -1466,6 +1466,7 @@ impl Engine {
         engine.start_cpu_meter();
         engine.start_sleeper();
         engine.start_clock();
+        engine.start_data_disk_watch();
         Ok(engine)
     }
 
@@ -1523,6 +1524,7 @@ impl Engine {
         // (a Linux host's containers mount the daemon's socket itself).
         if cfg!(target_os = "macos") {
             vm.listen(super::ports::ENGINE_API_PORT, Box::new(super::ports::serve_engine_api))?;
+            vm.listen(super::ports::ENGINE_API_FRAMED_PORT, Box::new(super::ports::serve_engine_api_framed))?;
         }
         // Per-exec output connections: the guest dials back as each exec
         // starts so bulk streams bypass the multiplexed control link.
@@ -2284,6 +2286,44 @@ impl Engine {
                 {
                     sent = m;
                 }
+            }
+        });
+    }
+
+    /// Logs each data disk condition when it appears and when it clears,
+    /// checking every ten seconds.
+    fn start_data_disk_watch(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ctrs-data-disk".into()).spawn(move || {
+            let mut logged: Vec<crate::data_disk::Condition> = Vec::new();
+            let mut unreadable: Option<io::ErrorKind> = None;
+            loop {
+                let Some(engine) = me.upgrade() else { return };
+                let health = crate::data_disk::Health::inspect(engine.store.root());
+                drop(engine);
+                let warnings = match health {
+                    Ok(health) => {
+                        unreadable = None;
+                        health.warnings()
+                    }
+                    // Before the VM's first boot there is no disk to read.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => {
+                        if unreadable != Some(e.kind()) {
+                            crate::diag::warn!("data disk state unreadable", error = e);
+                            unreadable = Some(e.kind());
+                        }
+                        Vec::new()
+                    }
+                };
+                for w in warnings.iter().filter(|w| !logged.contains(&w.condition)) {
+                    crate::diag::warn!("data disk", warning = w.to_string());
+                }
+                for c in logged.iter().filter(|c| !warnings.iter().any(|w| w.condition == **c)) {
+                    crate::diag::info!("data disk recovered", condition = format!("{c:?}"));
+                }
+                logged = warnings.iter().map(|w| w.condition).collect();
+                std::thread::sleep(Duration::from_secs(10));
             }
         });
     }

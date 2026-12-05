@@ -1628,31 +1628,52 @@ pub fn serve_ssh_agent(stream: ctrs_vmm::VsockStream) {
     });
 }
 
-/// vsock port the guest dials for the engine's API: containers that mount
+/// vsock port a guest dials for the engine's API with the container's bytes
+/// unframed (guests before `ENGINE_API_FRAMED_PORT`): containers that mount
 /// the docker socket (crates/ctrs/src/daemon/binds.rs).
 pub const ENGINE_API_PORT: u32 = 1036;
+/// vsock port the guest dials for the engine's API: the container's bytes
+/// arrive as `u32 len | bytes` frames and an empty frame ends them, because
+/// Virtualization.framework drops the guest's vsock half-close after bulk
+/// data, and `docker run -i` through a mounted socket ends its stdin with
+/// that half-close.
+pub const ENGINE_API_FRAMED_PORT: u32 = 1039;
+
+pub fn serve_engine_api(stream: ctrs_vmm::VsockStream) {
+    serve_engine_api_with(stream, false);
+}
+
+pub fn serve_engine_api_framed(stream: ctrs_vmm::VsockStream) {
+    serve_engine_api_with(stream, true);
+}
 
 /// One container connection to the engine's API, relayed to this daemon's
 /// own socket, so it is served like any other client.
-pub fn serve_engine_api(stream: ctrs_vmm::VsockStream) {
+fn serve_engine_api_with(stream: ctrs_vmm::VsockStream, framed: bool) {
     let _ = std::thread::Builder::new().name("ctrs-engine-api".into()).spawn(move || {
         let Ok(api) = super::socket_path().and_then(std::os::unix::net::UnixStream::connect) else { return };
-        let (Ok(mut api_read), Ok(from_guest), Ok(to_guest)) = (api.try_clone(), stream.fd.try_clone(), stream.fd.try_clone()) else {
-            return;
-        };
-        let mut from_guest = std::fs::File::from(from_guest);
-        let mut to_guest = std::fs::File::from(to_guest);
-        let mut api_write = api;
-        let down = std::thread::spawn(move || {
-            let _ = copy(&mut api_read, &mut to_guest);
-            // SAFETY: half-closing a socket we own.
-            unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
-        });
-        let _ = copy(&mut from_guest, &mut api_write);
-        let _ = api_write.shutdown(Shutdown::Write);
-        let _ = down.join();
+        let _ = relay_engine_api(&stream.fd, api, framed);
         drop(stream);
     });
+}
+
+/// Relays one guest stream to the engine's socket until both directions end.
+/// The container's end reaches the engine as a half-close: at the end frame
+/// when `framed`, at the stream's own end otherwise.
+fn relay_engine_api(guest: &OwnedFd, api: std::os::unix::net::UnixStream, framed: bool) -> io::Result<()> {
+    let mut api_read = api.try_clone()?;
+    let mut from_guest = std::fs::File::from(guest.try_clone()?);
+    let mut to_guest = std::fs::File::from(guest.try_clone()?);
+    let mut api_write = api;
+    let down = std::thread::Builder::new().name("ctrs-engine-api-down".into()).spawn(move || {
+        let _ = copy(&mut api_read, &mut to_guest);
+        // SAFETY: half-closing a socket we own.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
+    })?;
+    let _ = if framed { copy_frames(&mut from_guest, &mut api_write).map(|_| ()) } else { copy(&mut from_guest, &mut api_write) };
+    let _ = api_write.shutdown(Shutdown::Write);
+    let _ = down.join();
+    Ok(())
 }
 
 /// One exec's dedicated output connection, dialed by the guest as the exec
@@ -1744,6 +1765,41 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
+    /// `docker run -i` through the engine socket mounted into a container:
+    /// the engine sees the end of the container's input at the end frame,
+    /// with the guest's stream still open, as Virtualization.framework leaves
+    /// it when it drops the guest's half-close after bulk data (CTRS-187).
+    #[test]
+    fn a_mounted_engine_socket_ends_the_containers_input_at_the_end_frame() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let (guest, mut guest_far) = UnixStream::pair().unwrap();
+        let (api, mut engine) = UnixStream::pair().unwrap();
+        let relay = std::thread::spawn(move || super::relay_engine_api(&std::os::fd::OwnedFd::from(guest), api, true));
+        let input: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
+        let mut frames = Vec::new();
+        for chunk in input.chunks(65536) {
+            frames.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+            frames.extend_from_slice(chunk);
+        }
+        frames.extend_from_slice(&0u32.to_be_bytes());
+        let mut sender = guest_far.try_clone().unwrap();
+        let send = std::thread::spawn(move || sender.write_all(&frames));
+        engine.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut got = Vec::new();
+        let read = engine.read_to_end(&mut got);
+        assert!(read.is_ok(), "the engine saw the end of the input, not {read:?} after {} bytes", got.len());
+        assert!(got == input, "the engine got the container's bytes unframed: {} bytes", got.len());
+        send.join().unwrap().unwrap();
+        engine.write_all(b"HTTP/1.1 200 OK\r\n\r\nok").unwrap();
+        drop(engine);
+        guest_far.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut answer = Vec::new();
+        guest_far.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"HTTP/1.1 200 OK\r\n\r\nok");
+        relay.join().unwrap().unwrap();
+    }
+
     #[test]
     fn nat_host_bound_needs_the_token_and_relays_only_loopback() {
         use std::io::{Read, Write};

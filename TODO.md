@@ -1,23 +1,5 @@
 Prefix: CTRS
-Next: 241
-
-### CTRS-231 · P1 · Recover the data disk after a guest journal abort
-
-- **Area:** storage
-- **Where:** crates/ctrs-init/src/linux/mod.rs, crates/ctrs/src/guest.rs
-- **Problem:** After lost vda writes, ext4 aborted its journal and entered emergency read-only mode. New containers exited 125 with EROFS even after host space was available. Existing and paused workloads still occupied the VM.
-- **Recommendation:** Surface the degraded disk state and document a workload-preserving maintenance path. Identify the active backing file, quiesce the VM, retain an offline copy, replay and repair a copy, then verify filesystem integrity, retained volumes and a fresh container start. On an APFS clone of the affected active disk, journal replay alone left free-block and free-inode count errors. Automatic e2fsck repair followed by a forced read-only check produced a clean filesystem. A separate engine booted a clone of the repaired disk with its own data root, socket and state. A fresh container read the pre-existing qualification volume, wrote to its root filesystem and exited 0. The shared daemon later reported an unexpected VM stop at 18:39 UTC on December 2. The next request booted the VM. Ext4 mounted read-write with a filesystem error warning and recommended e2fsck. A fresh container then read the qualification volume and wrote its root filesystem. The previously running and paused builders showed exit 255. Offline repair of this active disk still requires a maintenance window.
-- **Fix with:** root-cause
-- **Effort:** M
-
-### CTRS-233 · P1 · Prevent host disk exhaustion from aborting the guest journal, and fsck a data disk with recorded errors at boot
-
-- **Area:** guest · storage
-- **Where:** crates/ctrs-init/src/linux/mod.rs (data disk mount); crates/ctrs-vmm/src/apple.rs (disk attachment)
-- **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (fixed) made data.img grow without bound; the guest now trims freed blocks, which slows host exhaustion but does not prevent it.
-- **Recommendation:** CTRS-231 owns recovery from emergency read-only; this ticket covers prevention and the boot check it leaves open. (1) Before host free space runs out, fail writes to the virtual disk with ENOSPC (or pause the VM) so the guest never sees an IO failure. (2) On boot, run `e2fsck -p` on /dev/vda (`-y` when the superblock records errors) before mounting it; today a restart mounts a filesystem with recorded errors unchecked. Acceptance: an e2e that fills the host volume during container writes and then frees space leaves the guest filesystem read-write and error-free, and a boot over a disk with recorded errors runs fsck before mount.
-- **Fix with:** root-cause
-- **Effort:** M
+Next: 244
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -26,6 +8,15 @@ Next: 241
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
+- **Effort:** M
+
+### CTRS-237 · P2 · Writes the data disk's host-space limit cannot see still abort the guest journal
+
+- **Area:** guest · storage
+- **Where:** crates/ctrs-init/src/linux/data_disk.rs (the guard)
+- **Problem:** The guest holds the data disk's free clusters to the Mac's free space less 2 GiB (CTRS-233), which bounds new allocations. Two kinds of write escape it. A write into space a container preallocated with `fallocate` needs Mac space that ext4 already counts as used. And when another Mac program takes the last free space faster than the guard's one-second poll, any write the guest has accepted can fail. Either still reaches Virtualization.framework as a virtio-blk I/O error and aborts the journal; the disk then mounts read-only until `ctrs engine repair-disk` (CTRS-231).
+- **Recommendation:** Measure how much unwritten-extent space real workloads hold (databases, BuildKit) before choosing between counting it against the headroom and pausing the VM when the Mac's free space falls below a floor. Acceptance: tests/data-disk.sh gains a case that preallocates most of the allowance, fills the Mac volume, writes into the preallocation, and ends with ENOSPC and no journal abort.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
@@ -55,24 +46,6 @@ Next: 241
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-157 · P3 · Default-driver rebuilds leak one blob each (rebuild-store-bounded)
-
-- **Area:** engine · images
-- **Where:** e2e rebuild-store-bounded; blob GC
-- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it. D20 tried seven more setups (fresh engine, a second full e2e pass, D18's run without Compose, the rebuild loop by hand on three long-lived engines, one hosting the devbox): each rebuild added and freed six blobs.
-- **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
-
-- **Area:** engine · streams
-- **Where:** daemon attach/archive over the engine socket bind-mounted into a container
-- **Problem:** Over ssh to a devbox whose docker talks to the ctrs engine socket mounted into it, stdin EOF never reaches a run -i container (reproduced with the stock Docker CLI; the same against the reference engine works). During 512 MiB cp cases on that path the engine stopped answering exec and kill and took over 180 s to stop (C13). The engine-wide stall half is fixed (D25, 2026-11-29: Virtualization.framework stops every vsock connection while a host-initiated connection's host socket is full; guest copy streams are now windowed). Open: stdin EOF over ssh into a devbox using the mounted socket, which did not reproduce without ssh.
-- **Recommendation:** Reproduce without ssh first (docker run -i through the mounted socket with a closing stdin, then a 512 MiB cp), find where half-close and back-pressure stall in the daemon socket relay, and add both as e2e checks.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
@@ -88,42 +61,6 @@ Next: 241
 - **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
 - **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host.
 - **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-218 · P3 · docker load re-points a name to a rootless record when manifest.json names another platform than index.json
-
-- **Area:** engine · images
-- **Where:** crates/ctrs-image/src/archive.rs load_inner (the roots.iter().find(config_digest) fallback in the manifest.json loop)
-- **Problem:** Loading an archive carrying both index.json and a manifest.json whose entry names a different platform than the archive's host-platform record (for example a multi-platform docker save taken on another architecture) re-points the name to a rootless record built from that config, losing the index root: image inspect reports that platform with Descriptor = its manifest and no Manifests. Found by the CTRS-194 lane.
-- **Recommendation:** Prefer the index root for a name both files give; add a load test with a two-platform archive saved on the other architecture.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
-
-- **Area:** bind mounts · virtiofs
-- **Where:** tests/e2e.sh bind-create-0200; guest/kernel/patches/0003, 0011, 0018 (FUSE create/owner paths)
-- **Problem:** e2e bind-create-0200 (root chmod of a new mode-0200 file on a Mac bind mount) fails intermittently with EACCES: 1 of 30 trials on the 7.3.7 guest and 6 of 30 on 6.18.58 (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Trace the FUSE requests of a failing trial (permission check against a stale attribute after create) and fix the guest patch or the host's virtiofs answer; keep a looped regression check.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-225 · P3 · Re-creating a name within ~0.5 s of a Mac-side delete fails with ENOENT
-
-- **Area:** bind mounts · virtiofs
-- **Where:** guest/kernel/patches/0007 (negative entry timeout), 0012-0016 (watch recovery)
-- **Problem:** In a container, creating a file whose name was deleted on the Mac less than about 0.5 s earlier fails with ENOENT: 8 of 8 trials on both 6.18.58 and 7.3.7; 0 of 8 after 1.5 s (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Find the cached negative or stale entry that answers the create and invalidate it on the host change event; add an e2e case for delete-then-create.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-232 · P3 · The guest kernel lacks Yama and AF_UNIX out-of-band data, so Linux-reference syscall tests fail inside containers
-
-- **Area:** guest · kernel
-- **Where:** guest/kernel/ctrs.config, guest/kernel/ctrs-16k.config, guest/kernel/ctrs-x86_64.config
-- **Problem:** bctl runs its kernel harness's native Linux reference fixtures in a container on the macOS engine (guest kernel 6.18.58). Two fail on the Linux side, not on the kernel under test: `pidns` fails at `prctl(PR_SET_PTRACER)` (EINVAL without CONFIG_SECURITY_YAMA), and `syscall_edges` fails at `sk-unix-recv-oob` (MSG_OOB on AF_UNIX needs CONFIG_AF_UNIX_OOB). Neither option appears in any guest config on main. bctl's main checkout has failed both native references since 2026-12-01, so those rows have no Linux oracle on a Mac.
-- **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
 - **Fix with:** none
 - **Effort:** S
 
@@ -199,15 +136,6 @@ Next: 241
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-216 · P4 · Image-mount overlays stay mounted until the agent restarts
-
-- **Area:** engine · mounts
-- **Where:** crates/ctrs-init/src/linux/volmount.rs image mounts (/run/ctrs/image-mounts/<config digest>)
-- **Problem:** Each image used by a --mount type=image gets a read-only overlay in the agent's /run/ctrs/image-mounts, mounted once and never unmounted while the agent runs; moby unmounts an image mount with its container. Distinct image mounts accumulate mounts (tmpfs, so nothing survives a restart).
-- **Recommendation:** Reference-count the overlay per container and unmount it when the last container using it is removed; add a check that the mount is gone after the container is.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-220 · P4 · Client: --umask range, hooks after a failed client init, zstd skippable frames
 
 - **Area:** client
@@ -253,7 +181,25 @@ Next: 241
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-237 · P4 · e2e port-relays-counted fails on every Linux ctrs engine because it ignores the direct relay path
+### CTRS-238 · P4 · A directory a container creates with mkdir -m 0300 on a virtiofs bind fails its next lookup with EACCES; guest kernel patch 0022 holds only files
+
+- **Area:** guest · kernel · virtiofs
+- **Where:** guest/kernel/patches/0022-fuse-virtiofs-hold-unreadable-nodes.patch, guest/kernel/patches/0003-fuse-create-owner-readable.patch
+- **Problem:** Apple's virtiofs server opens an entry for reading to look it up, so a LOOKUP of an entry without owner read fails with EACCES unless the server still holds its node. Patch 0003 keeps the node of a file the guest creates, and 0022 keeps a mode-0200 file's node across guest eviction for up to 1,024 nodes, but neither covers directories: a container that runs `mkdir -m 0300 d` on a bind mount gets EACCES on the next lookup of `d` (seen by the previous kernel lane on 2026-12-05; recorded in docs/decisions.md under CTRS-224). On Linux and Docker the directory stays reachable to its owner and to root.
+- **Recommendation:** Extend the create-path hold (0003) and 0022's eviction hold to directories made by MKDIR without owner read, within 0022's 1,024-node bound, and add a tests/e2e.sh case that makes a mode-0300 directory on a bind, creates a file in it and lists it as root, failing on 0001-0022.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
+
+- **Area:** guest · kernel
+- **Where:** guest/kernel/ctrs.config (CONFIG_HZ, unset so 250); xtask/src/main.rs guest_kernel_leaves_out_unpromoted_options (CONFIG_HZ_1000)
+- **Problem:** Linux stores socket timeouts in jiffies and rounds up, so on the guest a 50,000 us SO_RCVTIMEO reads back as 52,000 us (python:3.13-alpine on a 7.3.7 guest, 2026-12-05). Kernels built with HZ=100 or HZ=1000 read it back exactly. bctl's native syscall_edges reference checks the exact value (`sk-unix-rcvtimeo-eagain`), so it fails on the macOS engine once CTRS-232's AF_UNIX OOB check passes. The same fixture also fails 22 checks by design: AF_VSOCK sockets and the always-on seccomp boundary filter (`sc-get-seccomp-0`, `vs-*`), which are ctrs's security boundary and stay.
+- **Recommendation:** Owner decision: keep HZ=250 (Debian's arm64 default; CONFIG_HZ_1000 was rejected for the guest and needs a new recorded decision) and have bctl's fixture accept a tick-rounded timeout, or select HZ=100 or HZ=1000 with a measured cost. Either way bctl's syscall_edges native row also needs its vsock and seccomp-mode rows taken out of the macOS run.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-240 · P4 · e2e port-relays-counted fails on every Linux ctrs engine because it ignores the direct relay path
 
 - **Area:** tests · e2e
 - **Where:** tests/e2e.sh:153 (relay_counts reads nat_leg, vmnet, vsock and host_bound only) and :579-588; tests/lib/relay_paths.py; crates/ctrs/src/daemon/ports.rs:888 (a Linux host counts every published connection as published.direct)
@@ -262,7 +208,7 @@ Next: 241
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-238 · P4 · docker info NCPU is the engine's cgroup CPU quota, not the CPUs containers can use
+### CTRS-241 · P4 · docker info NCPU is the engine's cgroup CPU quota, not the CPUs containers can use
 
 - **Area:** engine · Linux host
 - **Where:** crates/ctrs/src/daemon/engine.rs:77 (max_cpus: std::thread::available_parallelism); crates/ctrs/src/daemon/api.rs:556 (NCPU)
@@ -271,7 +217,7 @@ Next: 241
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-239 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
+### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
 
 - **Area:** tests · release qualification
 - **Where:** tests/compat-semantics.sh:3184-3212 (api-images-manifest-identity-1.54, api-image-identity-1.53); tests/release/qualify_release.py (--images)
@@ -280,7 +226,7 @@ Next: 241
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-240 · P4 · The restarting-* semantics checks race the restart count
+### CTRS-243 · P4 · The restarting-* semantics checks race the restart count
 
 - **Area:** tests · compat-semantics
 - **Where:** tests/compat-semantics.sh:1310-1317 and 1359-1365 (restarting-stop, restarting-stop-for-good, restarting-kill-for-good, restarting-kill-stop-signal-calls-off)

@@ -19,7 +19,10 @@ use ctrs_vmm::{Config, Event, Vm};
 mod disk_capacity;
 #[cfg(target_os = "macos")]
 #[path = "../../../guest/ext4.rs"]
-mod ext4;
+pub(crate) mod ext4;
+#[cfg(target_os = "macos")]
+#[path = "../../../guest/host_volume.rs"]
+pub(crate) mod host_volume;
 
 #[derive(Debug, Default)]
 pub struct BootOptions {
@@ -217,8 +220,10 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = crate::config::guest_dir();
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
-        // the kernel's 64 MB bounce buffer would sit there unused.
-        let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // the kernel's 64 MB bounce buffer would sit there unused. Yama starts
+        // at ptrace scope 1, which stops a process attaching to one it did not
+        // start; scope 0 allows what a kernel without Yama allowed.
+        let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce sysctl.kernel.yama.ptrace_scope=0");
         if !opts.console && opts.console_file.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         }
@@ -226,6 +231,14 @@ impl Guest {
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
         opts.kernel.check(memory_mib).map_err(invalid)?;
         cmdline.push_str(&opts.kernel.cmdline());
+        let disk = if opts.data_disk { Some(data_disk(&dir)?) } else { None };
+        if let Some(disk) = &disk {
+            let dir = std::fs::canonicalize(disk.parent().expect("the image is in a directory"));
+            match dir.map_err(|e| e.to_string()).and_then(|dir| data_disk_dir_parameter(&dir)) {
+                Ok(parameter) => cmdline.push_str(&parameter),
+                Err(e) => crate::diag::warn!("the VM's data disk is not held to the Mac's free space", disk = disk.display().to_string(), error = e),
+            }
+        }
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib,
@@ -234,7 +247,7 @@ impl Guest {
             cmdline,
             console: console_fd(opts)?,
             agent_port: ctrs_proto::HOST_PORT,
-            disk: if opts.data_disk { Some(data_disk(&dir)?) } else { None },
+            disk,
             nat_mac: if opts.data_disk { Some(mac_address()?) } else { None },
             // The Mac's filesystem, for bind mounts: /mnt/mac in the guest.
             share: opts.data_disk.then(|| (PathBuf::from("/"), "ctrs-mac".to_owned())),
@@ -367,13 +380,32 @@ fn agent_binary() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ctrs-init"))).unwrap_or_else(|| PathBuf::from("ctrs-init"))
 }
 
+/// The VM's data disk image in a data root.
+#[cfg(target_os = "macos")]
+pub(crate) fn data_disk_image(root: &std::path::Path) -> PathBuf {
+    root.join("vm").join("data.img")
+}
+
+/// The kernel parameter naming the data disk's directory, which the guest
+/// reads under the Mac's share for the free space of the volume that holds
+/// the disk. The kernel ends a parameter at a space outside double quotes and
+/// passes the value to init without them; it has no escape for a quote.
+#[cfg(target_os = "macos")]
+fn data_disk_dir_parameter(dir: &std::path::Path) -> Result<String, String> {
+    let text = dir.to_str().ok_or_else(|| format!("{} is not UTF-8", dir.display()))?;
+    if !dir.is_absolute() || text.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(format!("{text:?} cannot be passed on the kernel command line"));
+    }
+    Ok(format!(" {}=\"{text}\"", host_volume::DIR_PARAMETER))
+}
+
 #[cfg(target_os = "macos")]
 /// The guest's data disk, copied from the empty template on first use. On
 /// APFS the copy is a clone: instant, and it takes no space until written.
 fn data_disk(guest_dir: &std::path::Path) -> io::Result<PathBuf> {
-    let vm = ctrs_image::Store::default_root()?.join("vm");
-    std::fs::create_dir_all(&vm)?;
-    let disk = vm.join("data.img");
+    let disk = data_disk_image(&ctrs_image::Store::default_root()?);
+    let vm = disk.parent().expect("the image is in a directory");
+    std::fs::create_dir_all(vm)?;
     if !disk.exists() {
         // In a checkout the Intel guest (guest/out/x86_64) shares the one
         // template in guest/out.
@@ -529,6 +561,17 @@ mod disk_expansion_tests {
         std::fs::write(path, &bytes).unwrap();
         bytes
     }
+    #[test]
+    fn the_data_disk_directory_is_quoted_on_the_kernel_command_line() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::path::Path::new("/Users/a b/.local/share/ctrs/data/vm");
+        assert_eq!(data_disk_dir_parameter(dir).unwrap(), " ctrs_data_disk_dir=\"/Users/a b/.local/share/ctrs/data/vm\"");
+        for unpassable in ["data/vm", "/Users/a\"b/vm", "/Users/a\nb/vm"] {
+            assert!(data_disk_dir_parameter(std::path::Path::new(unpassable)).is_err(), "{unpassable:?}");
+        }
+        assert!(data_disk_dir_parameter(std::path::Path::new(std::ffi::OsStr::from_bytes(b"/Users/\xff/vm"))).is_err());
+    }
+
     #[test]
     fn disk_growth_preserves_bytes_inode_and_larger_capacity() {
         let scratch = Scratch::new();

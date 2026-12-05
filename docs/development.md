@@ -375,6 +375,7 @@ buildx ─────┘    Docker Engine API          owns the VM             
 | `bench/arm64-build.sh` | the ARM64 build benchmark (equivalent-work A/B/C comparison; `--verify`, `--samples N --all-states`) |
 | `tests/arm64-build.sh` | the ARM64-on-AMD64 qualification runner (`environment`, `compatibility`, `identity`, `platform`, `cross`, `lifecycle` cases) |
 | `tests/linux-host.sh` | the Linux host build, driven in a privileged container |
+| `tests/data-disk.sh` | the macOS data disk on a full Mac (host-space limit, read-only mode, `check-disk` and `repair-disk`), on a disposable APFS volume and a private engine |
 | `xtask` | build tasks |
 
 ## Verification
@@ -524,8 +525,8 @@ loaded image `api-images-manifest-identity-1.54` and
 `api-image-identity-1.53` fail on ctrs alone and the command names them
 as blockers: Docker's BuildKit fetches the image from Docker Hub during
 the suite's builds and records that source, and ctrs's builder does not
-(CTRS-239). On Linux, e2e `port-relays-counted` fails on every ctrs engine
-(CTRS-237).
+(CTRS-242). On Linux, e2e `port-relays-counted` fails on every ctrs engine
+(CTRS-240).
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers; a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an

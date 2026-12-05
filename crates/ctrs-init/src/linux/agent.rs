@@ -210,7 +210,7 @@ fn install_child(root: &Path, job: &layers::InstallJob, result_fd: RawFd) -> ! {
             rec.extend_from_slice(&unpacked.to_le_bytes());
         }
         Err(e) => {
-            let msg = e.to_string();
+            let msg = super::data_disk::explain(&e);
             rec.push(b'E');
             rec.extend_from_slice(&(msg.len() as u64).to_le_bytes());
             rec.extend_from_slice(msg.as_bytes());
@@ -297,6 +297,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     // On a Linux host, SIGTERM or SIGINT stops the agent as Shutdown does.
     let term = if host_process { Some(term_signals()?) } else { None };
     let mut bridges = Bridges::default();
+    let mut image_mounts = super::volmount::ImageMounts::new(super::volmount::IMAGES);
     // In the VM, lookups the gateway's resolver fails go through the host.
     let mut dns = super::dns::Dns::default();
     dns.relay = !host_process;
@@ -733,6 +734,9 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             // alive (its execs went with its PID namespace and count as 0).
             let shared = p.run.netns != 0 && procs.values().any(|o| o.exited.is_none() && o.run.netns == p.run.netns);
             container::teardown(&p.run, shared);
+            if container::removed_on_exit(&p.run) {
+                image_mounts.removed(&p.run.id);
+            }
         }
 
         if fds[0].revents != 0 {
@@ -800,7 +804,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             drain_outbox(&mut conn, &mut out, &mut outbox, &mut done_jobs)?;
                             continue;
                         }
-                        Err(e) => Msg::Error(&format!("unpack {}: {e}", begin.digest)).encode(&mut out),
+                        Err(e) => Msg::Error(&format!("unpack {}: {}", begin.digest, super::data_disk::explain(&e))).encode(&mut out),
                     }
                 }
                 // The same install, but the blob is the host's store file on
@@ -836,6 +840,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                         container::spawn(
                             &spec,
                             paths,
+                            &mut image_mounts,
                             NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns), join_pid, running: &running },
                         )
                     };
@@ -848,7 +853,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             p.bulk = bulk_connect(&p.run.id);
                             procs.insert(pid, p);
                         }
-                        Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                        Err(e) => Msg::Error(&super::data_disk::explain(&e)).encode(&mut out),
                     }
                 }
                 Ok(Msg::Exec(spec)) => {
@@ -919,6 +924,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 Ok(Msg::Remove { id }) => {
                     if !procs.values().any(|p| p.run.id == id) {
                         container::remove(paths, id);
+                        image_mounts.removed(id);
                         if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     }
                     continue;
@@ -984,6 +990,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                 Ok(Msg::Retain(keep)) => {
                     let running: Vec<&str> = procs.values().map(|p| p.run.id.as_str()).collect();
                     container::retain(paths, keep, &running);
+                    image_mounts.retain(|id| keep.iter().any(|k| k == id) || running.contains(&id));
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }

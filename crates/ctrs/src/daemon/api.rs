@@ -538,7 +538,9 @@ fn info_fields(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
-    let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    let mem_total = engine.guest_memory().map_or_else(|| engine.memory().0, |(total, _)| total);
+    let data_disk = crate::data_disk::Health::inspect(engine.store.root());
+    let warnings: Vec<String> = data_disk.as_ref().map(|h| h.warnings().iter().map(ToString::to_string).collect()).unwrap_or_default();
     json!({
         "ID": "ctrs",
         "Name": "ctrs",
@@ -580,7 +582,8 @@ fn info_fields(engine: &Engine) -> Value {
         "CtrsMemoryStall": engine.memory_trouble().0,
         "CtrsOomKills": engine.memory_trouble().1,
         "CtrsCpuPercent": engine.cpu_percent(),
-        "Warnings": [],
+        "CtrsDataDisk": data_disk.as_ref().map(crate::data_disk::Health::json).ok(),
+        "Warnings": warnings,
     })
 }
 
@@ -4947,6 +4950,25 @@ mod tests {
         assert_eq!(image_mount_layers(&line).unwrap().collect::<Vec<_>>(), ["sha256:11", "sha256:22"]);
         assert!(image_mount_layers("/mnt/mac/x\t/etc\tcreate").is_none());
         assert!(image_mount_layers("tmpfs\t/t\ttmpfs,noexec").is_none());
+    }
+
+    #[test]
+    fn info_reports_memory_before_the_agent_is_awake() {
+        let root = std::env::temp_dir().join(format!("ctrs-info-memory-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let info = info_fields(&engine);
+        assert_eq!(info["CtrsVmAwake"], json!(false));
+        let expected = if cfg!(target_os = "macos") {
+            super::super::engine::memory_ceiling()
+        } else {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let kib: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:")).unwrap().trim().trim_end_matches("kB").trim().parse().unwrap();
+            kib << 10
+        };
+        assert!(expected > 0);
+        assert_eq!(info["MemTotal"], json!(expected));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
