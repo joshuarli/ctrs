@@ -491,7 +491,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         }
         None => None,
     };
-    // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
+    // SAFETY: the clone runs container_child, which execs or exits.
     let cloned = unsafe { sys::clone3(&args) };
     if let Ok(0) = cloned {
         container_child(&prepared, &rootfs_c, &child_io);
@@ -805,7 +805,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
     // stays the agent's direct child. The agent's own namespace is put back
     // right after.
     sys::setns(target_pid_ns.as_raw_fd(), libc::CLONE_NEWPID)?;
-    // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
+    // SAFETY: the clone runs exec_child, which execs or exits.
     let mut cloned = unsafe { sys::clone3(&args) };
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
     // moves its processes into sub-cgroups, after which its own cgroup takes
