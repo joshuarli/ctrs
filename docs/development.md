@@ -519,9 +519,13 @@ architecture the same `--images FILE`: the first engine pulls the suites'
 base images once from `public.ecr.aws/docker/library`, names them as
 Docker Hub does and saves them to FILE, and every engine, candidate and
 reference, loads FILE before its suites, so no suite pulls a base image.
-The suites' own pull checks still reach Docker Hub (CTRS-236), and on a
+The suites' own pull checks still reach Docker Hub (CTRS-236). On a
 loaded image `api-images-manifest-identity-1.54` and
-`api-image-identity-1.53` fail, since it was not pulled from Docker Hub.
+`api-image-identity-1.53` fail on ctrs alone and the command names them
+as blockers: Docker's BuildKit fetches the image from Docker Hub during
+the suite's builds and records that source, and ctrs's builder does not
+(CTRS-239). On Linux, e2e `port-relays-counted` fails on every ctrs engine
+(CTRS-237).
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers; a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
