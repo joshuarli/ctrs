@@ -10,6 +10,7 @@ Verified against git state after CTRS-06/07 deletions. This is a reading map, no
 | `ctrs-init` | guest agent (PID 1): clone3, cgroups v2, namespaces, mounts, seccomp, netlink, exec/reap |
 | `ctrs-vmm` | VMM backends: `apple.rs` (macOS, Virtualization.framework, `VZNATNetworkDeviceAttachment`) and `process.rs` (Linux native, agent as root child, vsock↔unix sockets) |
 | `ctrs-proto` | bounded host↔guest wire protocol + version negotiation |
+| `ctrs-dns` | DNS question decoding and response encoding (Hickory) shared by the guest resolver and the host relay |
 | `ctrs-image` | OCI resolution, registry client (h12tiny-client-sync), content-addressed blob store |
 | `xtask` | build orchestration: `guest`, `kernel`, `disk`, `host`, `linux`, `all` |
 

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ctrs-proto = { path = "../ctrs-proto" }
+ctrs-dns = { path = "../ctrs-dns" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 libc = "0.2"
 ruzstd = "0.9"
