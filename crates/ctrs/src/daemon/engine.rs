@@ -1524,6 +1524,7 @@ impl Engine {
         // (a Linux host's containers mount the daemon's socket itself).
         if cfg!(target_os = "macos") {
             vm.listen(super::ports::ENGINE_API_PORT, Box::new(super::ports::serve_engine_api))?;
+            vm.listen(super::ports::ENGINE_API_FRAMED_PORT, Box::new(super::ports::serve_engine_api_framed))?;
         }
         // Per-exec output connections: the guest dials back as each exec
         // starts so bulk streams bypass the multiplexed control link.
