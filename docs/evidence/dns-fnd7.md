@@ -1,38 +1,75 @@
 # Hickory DNS integration
 
-The guest server and host relay use `ctrs-dns` to decode questions with
-`hickory-proto` from owned revision `bd37cafbdd86112a6da32878f8c9bab22e14377e`.
-They retain the original question bytes for forwarding and replies. The relay
-continues to select host and VPN resolvers from the system configuration.
-Hickory's default features are disabled and the `std` feature is enabled.
+The guest resolver (`ctrs-init`) and the host relay (`ctrs`) share `ctrs-dns`,
+which uses `hickory-proto` from owned revision
+`bd37cafbdd86112a6da32878f8c9bab22e14377e` with default features disabled and
+`std` enabled. It decodes the question of each query, builds the local A and
+AAAA answers for container names, host names and aliases, and builds the
+SERVFAIL reply the relay sends when no Mac resolver answers. The hand-written
+question parser, the answer builder in `ctrs-init` and the SERVFAIL builder in
+the daemon are gone. The question bytes of a query are kept for forwarding, so
+an unknown query type and EDNS bytes reach the upstream resolver unchanged. The
+relay continues to select host and VPN resolvers from the system configuration.
+What stays byte-level is the header check on datagrams that are forwarded
+unchanged: the query's QR and opcode bits in the relay, a reply's ID and QR bit,
+and its question bytes compared with the pending query's.
 
-The guest DNS tests passed 13 cases on native ARM64 Linux musl. The host relay
-passed four tests on native macOS ARM64. On x86-64 Linux musl, the guest and
-host passed the same 13 and four cases in a network-isolated container. The
-tests cover malformed and
-compressed questions, local name lookup, UDP forwarding, response matching,
-per-client limits, host resolver routing and failure replies. The forwarding
-test checks that an unknown query type and EDNS bytes reach the peer unchanged.
+The encoder test compares the answer for `web` with the exact packet the
+removed builder produced: the query's ID and question, flags `0x8180`, one
+A record named by a compression pointer, TTL 600. The forwarding test compares
+the relayed answer byte for byte. The SERVFAIL test covers a query with a
+mixed-case name and an EDNS record, which must keep its ID and question and
+drop the additional section.
 
-The ARM64 Linux test executable had SHA-256
-`9208a63547e821fa1cc7feed61af82513e831ae8fcbca7a3ac43a8e9a972f30c`.
-It was cross-built with the November 9 nightly and executed in a native ARM64
-VM with one CPU and 1 GiB. The host tests used the September 15 nightly.
+## Requalification
 
-On macOS ARM64, `tests/qualification/dns_darwin.sh` ran a private daemon and
-guest with one CPU and 1 GiB. It resolved a container name and alias to the
-expected address. A second container's explicit DNS override delivered a query
-to a local UDP peer, which deliberately withheld its answer. The lookup was
-bounded at three seconds. The fixture made no public DNS request.
-To repeat it, set `BIN` to the signed candidate host, `GUEST_DIR` to the
-candidate initramfs and matching kernel and disk assets, `ROOTFS` to an ARM64
-BusyBox root filesystem tar, and `WORK` to a nonexistent scratch directory.
+Commit `56f59830` (branch `feat/fnd7-hickory-dns` with main `2c3528a5` merged).
+Linux runs used the canonical musl toolchain image
+`ghcr.io/joshuarli/musl-toolchain@sha256:5f6f992eb3c671fde7f41bdd93b07da10ba96bb5a476d99544ad21d6f0dfe9f7`
+(cargo nightly-2026-11-09) as root, with the dependencies fetched first and the
+tests run in a container with `--network none`, `--tmpfs /tmp:exec` and the
+CPU and memory bounds below. The guest tests are
+`cargo test --offline --locked -p ctrs-init --bin ctrs-init dns::` and the host
+tests `cargo test --offline --locked -p ctrs --bin ctrs daemon::dns::`.
+
+| Target | Host and bounds | Guest tests | Host tests |
+| --- | --- | --- | --- |
+| x86-64 musl | threadripper, `--cpus 8 --memory 16g` | 13 passed | 4 passed |
+| arm64 musl | docker on m1-max, `--cpus 4 --memory 8g` | 13 passed | 4 passed |
+
+The 13 guest tests cover compressed and truncated questions, local name
+lookup on every network, host names, UDP forwarding with a fresh source port
+per query, response matching, the per-client limit, a failed start, the
+relay back-off and the host relay's reply. The four host tests cover resolver
+selection (`/etc/resolver` and `resolv.conf`), the first answering resolver,
+standard-query screening and the SERVFAIL reply. `cargo clippy --all-targets -- -D warnings` for
+`ctrs-dns`, `ctrs-init` and `ctrs` is clean on arm64 musl.
+
+## macOS private engine
+
+On m1-max (macOS 27.2, ARM64) `tests/qualification/dns_darwin.sh` ran a private
+daemon and guest with one CPU and 1 GiB. The candidate was built there with
+`CARGO_ENCODED_RUSTFLAGS= cargo xtask all` (nightly-2026-11-09) from the
+commit above. The kernel and data disk are the installed guest's; the
+initramfs holds the candidate `ctrs-init`. `ROOTFS` was the exported
+`oci.17166969.xyz/fleet/alpine` root filesystem. It exited 0 and printed
+`DNS_OVERRIDE_RECEIVED 31 bytes` and `DNS_NAMES_AND_ALIAS_OK`.
+
+It resolved a container name and its alias to `172.30.23.20` through
+`127.0.0.11`. A second container's explicit DNS override delivered the query
+for `override.test` to a local UDP peer, which deliberately withheld its
+answer; the lookup was bounded at three seconds. The fixture made no public
+DNS request.
 
 The signed host binary had SHA-256
-`d3e8df3ef73918057c72977ecdb6259329bbb0f9fbab2e8e8e7f83d5bd2edb52`.
-The candidate ARM guest `ctrs-init` had SHA-256
-`a8b2a56f094e8a29c954d3ba46dd9b68a7dd0a48715f005a85c4b5ab8f7bc3d3`.
+`0894a1afce9b415722c95b2d57323ad1a09bcaa3818145f314ae0d1f54620352`.
+The candidate ARM64 `ctrs-init` had SHA-256
+`6c822ba70adb4869e7991c7bf14325f1969a5a0b17aea7f66e90fd8d3e987742`.
 Its initramfs had SHA-256
-`630188756e4c62ec9b52da13009d44e43206672b18ec7bfa2d7930222bde283c`.
-The private daemon used a clone of the installed data disk and shut down after
-the check. The fixture does not qualify a production DNS switch or release.
+`20cef6908605b8ae8437124d81b067ed1f7e08cd5215571fe291bc94717ba0df`.
+To repeat it, set `BIN` to the signed candidate host, `GUEST_DIR` to a
+directory with the candidate `initramfs.cpio`, a matching `Image` and
+`data.img`, `ROOTFS` to an ARM64 BusyBox root filesystem tar, and `WORK` to a
+nonexistent scratch directory. The private daemon used a clone of the
+installed data disk and shut down after the check. The fixture does not
+qualify a production DNS switch or release.
