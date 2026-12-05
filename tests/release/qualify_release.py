@@ -151,6 +151,7 @@ def staged(final: Path, build: Callable[[Path], None]) -> None:
     staging = Path(tempfile.mkdtemp(dir=final.parent, prefix=f".{final.name}."))
     try:
         build(staging)
+        staging.chmod(0o755)
         if final.exists():
             shutil.rmtree(final)
         staging.rename(final)
@@ -466,7 +467,6 @@ def linux(args: argparse.Namespace) -> int:
         raise Refused(f"{host} is {server}, not linux/{args.arch}")
     work = Path(args.work or REPO / f".work/tmp/release-qualify/linux-{args.arch}").resolve()
     require_free(work.parent if work.parent.exists() else REPO, args.min_free_gib)
-    require_free(Path(run([docker, "info", "--format", "{{.DockerRootDir}}"]).strip()), args.min_free_gib)
     fresh(work)
     prefix = f"rq{os.getpid()}"
     image = f"{prefix}-tools:1"
@@ -484,6 +484,11 @@ def linux(args: argparse.Namespace) -> int:
         made.append(["rmi", image])
         run([docker, "build", "-q", "-t", image, "--build-arg", f"DEVBOX_PACKAGES={TOOLS}", str(REPO / "examples/devbox")],
             timeout=1800)
+        root = run([docker, "info", "--format", "{{.DockerRootDir}}"]).strip()
+        df = run([docker, "run", "--rm", "-v", f"{root}:/root-dir:ro", "--entrypoint", "df", image, "-Pk", "/root-dir"])
+        free = int(df.splitlines()[-1].split()[3]) / (1 << 20)
+        if free < args.min_free_gib:
+            raise Refused(f"the Docker host's {root} has {free:.1f} GiB free, below --min-free-gib {args.min_free_gib:g}")
         cand = f"{prefix}-candidate"
         made += [["volume", "rm", "-f", f"{cand}-agent", f"{cand}-data"], ["rm", "-f", cand]]
         run([docker, *common, "--name", cand, "--tmpfs", "/run", "-v", f"{cand}-agent:/var/lib/ctrs",
