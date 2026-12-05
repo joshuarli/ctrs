@@ -365,6 +365,13 @@ def fresh(work: Path) -> Path:
     return work
 
 
+def system_path() -> list[str]:
+    """PATH without the directories under HOME, where shims such as a docker launcher or a shell wrapper live."""
+    home = Path.home().resolve()
+    return [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and not Path(d).resolve().is_relative_to(home)]
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -391,12 +398,13 @@ def macos(args: argparse.Namespace) -> int:
     for d in (sockets, tmp, config / "cli-plugins", tools, work / "home"):
         d.mkdir(parents=True, exist_ok=d == sockets)
     (tools / "docker").symlink_to(docker)
+    (tools / "python3").symlink_to(Path(sys.executable).resolve())
     plugins = Path(args.plugins or Path.home() / ".docker/cli-plugins")
     for plugin in sorted(plugins.glob("docker-*")):
         (config / "cli-plugins" / plugin.name).symlink_to(plugin.resolve())
     env = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL")}
     env.update(HOME=str(work / "home"), TMPDIR=str(tmp), DOCKER_CONFIG=str(config),
-               PATH=os.pathsep.join([str(tools), str(release / MAC), str(Path(sys.executable).parent), os.environ["PATH"]]),
+               PATH=os.pathsep.join([str(tools), str(release / MAC), *system_path()]),
                CTRS_BINARY=str(ctrs), CTRS_DATA_DIR=str(work / "data"), CTRS_STATE_DIR=str(work / "state"),
                CTRS_SOCKET=str(cand), CTRS_GUEST_DIR=str(guest), CTRS_CPUS="4", CTRS_MEMORY_MIB="8192")
     on_cand = [docker, "-H", f"unix://{cand}"]
@@ -581,7 +589,9 @@ its own "ctrs engine start" with a private data, state, home, socket and
 guest directory, 4 CPUs and 8 GiB. The reference is the Docker Engine of a
 devbox (examples/devbox) on the candidate, on the same guest kernel,
 reached through tests/client/relay.py. The suites run on the Mac with the
-stock Docker CLI and plugins, in a private DOCKER_CONFIG.""",
+stock Docker CLI and plugins, in a private DOCKER_CONFIG, and a PATH of
+that CLI, the release and PATH's directories outside HOME, so no docker
+launcher or shell wrapper of the user's stands in.""",
                          f"{PROG} macos --release {release_example} --docker .work/tmp/docker/docker")
     macos_page.add_argument("--docker", metavar="PATH", required=True, help="the stock Docker CLI, 29 or newer (required)")
     macos_page.add_argument("--plugins", metavar="DIR", help="its CLI plugins, compose and buildx (default: ~/.docker/cli-plugins)")
