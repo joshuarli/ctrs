@@ -23,7 +23,8 @@ As of 2026-12-05. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
    - CTRS-235: the OpenRC service kills the daemon 30 s into a shutdown the daemon bounds at 120 s; lisa's first stop in the 2026-12-05 upgrade left its containers `Exited (255)`.
    - CTRS-157, CTRS-216: a rebuild leaks a blob; image-mount overlays stay mounted until the agent restarts.
    - #43: `docker info` reports `MemTotal` 0 until the agent first boots. #44: registry requests log `no proxy support; ignoring the proxy settings` with no proxy configured. Both surfaced when play#48 ran its CI through ctrs.
-   - Also open: CTRS-187 (stdin EOF over a mounted engine socket), CTRS-218 (`docker load` platform mismatch), CTRS-232 (guest kernel lacks Yama and AF_UNIX OOB).
+   - Also open: CTRS-187 (stdin EOF over a mounted engine socket) and CTRS-218 (`docker load` platform mismatch).
+   - On main for the next release: CTRS-232, the guest kernel's Yama and AF_UNIX out-of-band data, with the VM booted at ptrace scope 0. The release changes the guest `Image` and the macOS host binary together.
 4. **P4 release qualification and delivery.**
    - Qualify `release-29c194f1` (#46 and #47), which the four hosts are moving to on 2026-12-05, in the four cells with `--images`.
    - Qualify each release from its published artifacts in the four cells of [release qualification](development.md#release-qualification), and upgrade hosts with the [runbook](install.md#upgrade-and-rollback). `release-02e67a1`, which all four hosts run, is not qualified. CTRS-219 fails 28 network checks of the macOS semantics suite, and the Linux amd64 semantics run failed network checks of the same kind before Docker Hub's limit stopped it. The emulation cell passed; the Linux arm64 cell has no non-ctrs ARM64 Docker host; the amd64 e2e suite and reference run were lost to Docker Hub's anonymous limit (CTRS-236, now eased by `--images`).
