@@ -64,15 +64,6 @@ Next: 235
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-157 · P3 · Default-driver rebuilds leak one blob each (rebuild-store-bounded)
-
-- **Area:** engine · images
-- **Where:** e2e rebuild-store-bounded; blob GC
-- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it. D20 tried seven more setups (fresh engine, a second full e2e pass, D18's run without Compose, the rebuild loop by hand on three long-lived engines, one hosting the devbox): each rebuild added and freed six blobs.
-- **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
 
 - **Area:** engine · streams
