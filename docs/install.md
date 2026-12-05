@@ -13,21 +13,27 @@ set -eu
 tag=release-REPLACE_WITH_COMMIT
 base="https://github.com/joshuarli/ctrs/releases/download/$tag"
 curl -fLO "$base/SHA256SUMS"
-curl -fLO "$base/ctrs-aarch64-apple-darwin.zip"
-curl -fLO "$base/ctrs-guest-aarch64.tar.gz"
-awk '$2 == "ctrs-aarch64-apple-darwin.zip" { host++; print }
-     $2 == "ctrs-guest-aarch64.tar.gz" { guest++; print }
+curl -fLO "$base/ctrs-aarch64-apple-darwin.tar.xz"
+curl -fLO "$base/ctrs-guest-aarch64.tar.xz"
+awk '$2 == "ctrs-aarch64-apple-darwin.tar.xz" { host++; print }
+     $2 == "ctrs-guest-aarch64.tar.xz" { guest++; print }
      END { if (host != 1 || guest != 1) exit 1 }' SHA256SUMS > install.sha256
 shasum -a 256 -c install.sha256
-unzip ctrs-aarch64-apple-darwin.zip
+tar -xJf ctrs-aarch64-apple-darwin.tar.xz
 mkdir -p "$HOME/.local/bin" "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 install -m 755 ctrs-aarch64-apple-darwin "$HOME/.local/bin/ctrs"
 ln -sf ctrs "$HOME/.local/bin/ctrs-client"
-tar -xzf ctrs-guest-aarch64.tar.gz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
+tar -xJf ctrs-guest-aarch64.tar.xz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 export PATH="$HOME/.local/bin:$PATH"
 ctrs engine start
 ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
+
+Each binary archive holds one executable named for its target. Releases
+also publish the same binaries as `.zip` archives and the guest as
+`ctrs-guest-aarch64.tar.gz`, for installers pinned to them; releases made
+before the `.tar.xz` archives publish only those, which `unzip` and
+`tar -xzf` unpack.
 
 Add `$HOME/.local/bin` to `PATH`. Outside a checkout, ctrs reads its guest
 files from `~/.local/share/ctrs/guest` unless `CTRS_GUEST_DIR` names another
@@ -224,7 +230,8 @@ cargo xtask linux --arch amd64   # target/linux-x86_64/release, with the same li
 cargo xtask linux --arch arm64   # cross-compiled on the build platform (Linux hosts)
 ```
 
-or download the Linux binaries and `SHA256SUMS` from the same release.
+or download the Linux archives (`ctrs-TRIPLE.tar.xz` and
+`ctrs-init-TRIPLE.tar.xz`) and `SHA256SUMS` from the same release.
 Verify their checksums before installing them. The binaries need a host with:
 
 - a kernel with clone3, cgroup v2, overlayfs, and nf_tables/rtnetlink
