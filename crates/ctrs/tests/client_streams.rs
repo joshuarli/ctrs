@@ -480,11 +480,6 @@ fn path_stat_headers_decode_as_docker_streams_them() {
     }
 }
 
-/// A compressed archive from the engine, as Docker CLI 29.10.0 copied it
-/// from a fake engine: `Untar` decompresses gzip itself and xz through the
-/// `xz` on `PATH`; an archive whose entries are renamed is read as tar
-/// first, so a compressed one fails there with `unexpected EOF`. Docker
-/// decompresses bzip2 and zstd too; `ctrs client` refuses them.
 #[test]
 fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
     use std::os::unix::fs::PermissionsExt;
@@ -512,9 +507,9 @@ fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
         ("gzip", gz.clone()),
         ("multi", multi),
         ("cut", gz[..gz.len() / 2].to_vec()),
-        ("xz", b"\xfd7zXZ\x00 stands in for xz data".to_vec()),
-        ("bzip2", b"BZh91AY&SY stands in for bzip2 data".to_vec()),
-        ("zstd", b"\x28\xb5\x2f\xfd stands in for zstd data".to_vec()),
+        ("xz", include_bytes!("fixtures/archive-codecs/copy.tar.xz").to_vec()),
+        ("bzip2", include_bytes!("fixtures/archive-codecs/copy.tar.bz2").to_vec()),
+        ("zstd", include_bytes!("fixtures/archive-codecs/copy.tar.zst").to_vec()),
     ];
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/client/fixtures");
     let mut bodies = bodies;
@@ -534,10 +529,9 @@ fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
     let (tools, empty) = (root.join("tools"), root.join("empty"));
     std::fs::create_dir_all(&tools).unwrap();
     std::fs::create_dir_all(&empty).unwrap();
-    std::fs::write(root.join("plain.tar"), &plain).unwrap();
     for tool in ["xz", "bzip2", "zstd"] {
         let path = tools.join(tool);
-        std::fs::write(&path, format!("#!/bin/sh\necho \"$@\" > {args}\n/bin/cat > /dev/null\n/bin/cat {plain}\n", args = root.join(format!("{tool}-args")).display(), plain = root.join("plain.tar").display())).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\necho invoked > {}\nexit 1\n", root.join(format!("{tool}-invoked")).display())).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let copy = |name: &str, path: &Path, into: &str| {
@@ -556,9 +550,6 @@ fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
     assert_eq!(copy("plain", &empty, "new").0, Some(0));
     assert_eq!(copy("gzip", &empty, "new"), (Some(1), "unexpected EOF\n".to_owned(), None), "a renamed archive is read as tar before it is decompressed");
     assert_eq!(copy("cut", &empty, "existing").1, "unexpected EOF\n");
-    assert_eq!(copy("xz", &tools, "existing"), (Some(0), String::new(), hello.clone()));
-    assert_eq!(std::fs::read_to_string(root.join("xz-args")).unwrap(), "-d -c -q\n");
-    assert_eq!(copy("xz", &empty, "existing").1, "exec: \"xz\": executable file not found in $PATH\n");
     let go = |name: &str| {
         let (code, stderr, copied) = copy(name, &empty, "existing");
         (code, stderr, copied.map(|c| c.len()))
@@ -566,11 +557,11 @@ fn compressed_archives_from_the_engine_decompress_as_go_archive_does() {
     assert_eq!(go("cp-gzip-corrupt"), (Some(1), "flate: corrupt input before offset 47\n".to_owned(), None), "Docker CLI 29.10.0's answer to this body");
     assert_eq!(go("cp-gzip-block-type"), (Some(1), "flate: corrupt input before offset 1\n".to_owned(), None), "Docker CLI 29.10.0's answer to this body");
     assert_eq!(go("cp-gzip-reserved-flags"), (Some(0), String::new(), Some(1800)), "Go's gzip reader ignores the reserved flag bits");
-    for name in ["bzip2", "zstd"] {
-        assert_eq!(copy(name, &tools, "existing"), (Some(0), String::new(), hello.clone()), "{name} through the executable on PATH");
-        assert_eq!(std::fs::read_to_string(root.join(format!("{name}-args"))).unwrap(), "-d -c -q\n");
-        let refused = format!("ctrs client decompresses a {name} archive from the engine with {name} on PATH, and there is none (exec: \"{name}\": executable file not found in $PATH); it does not fall back to Docker\n");
-        assert_eq!(copy(name, &empty, "existing"), (Some(1), refused, None));
+    for name in ["bzip2", "xz", "zstd"] {
+        for path in [&empty, &tools] {
+            assert_eq!(copy(name, path, "existing"), (Some(0), String::new(), hello.clone()), "{name}");
+        }
+        assert!(!root.join(format!("{name}-invoked")).exists(), "{name} executable ran");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
