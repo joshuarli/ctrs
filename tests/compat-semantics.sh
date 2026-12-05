@@ -577,11 +577,9 @@ if want logging; then
   named cs-fluent
   $D run --name cs-fluent --log-driver fluentd --log-opt "fluentd-address=127.0.0.1:$port" "$I" echo fluent-line >/dev/null 2>&1
   sleep 1
-  i=$(id12 cs-fluent)
-  fluent=$(got fluent-line | sed 's/\\x[0-9a-f][0-9a-f]/./g')
-  for field in "b'..$i" ".source.stdout" ".log.fluent-line" ".container_name./cs-fluent" ".container_id"; do
-    has "fluentd-forward $field" "$field" printf '%s' "$fluent"
-  done
+  fluent_id=$($D inspect -f '{{.Id}}' cs-fluent)
+  fluent_record() { got fluent-line | python3 "$H/forward_record.py" source log container_name container_id; }
+  eq fluentd-forward "$(id12 cs-fluent)|source=stdout|log=fluent-line|container_name=/cs-fluent|container_id=$fluent_id" fluent_record
   fails fluentd-unreachable "dial tcp 127.0.0.1:1: connect: connection refused" $D run --rm --log-driver fluentd --log-opt fluentd-address=127.0.0.1:1 "$I" true
   # moby's fluentd parseConfig: its option set, Go's duration, integer and
   # URL words, and fluent-logger's read timeout taken, as acks would use it.
