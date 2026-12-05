@@ -53,8 +53,20 @@ elif which == "dnotify":
     check(libc.fcntl(fd, 1026, 4) == 0)
 elif which == "tagged-addr":
     check(not arm or libc.prctl(56, 0, 0, 0, 0) >= 0)
+elif which == "ptracer-any":
+    check(libc.prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0) == 0)
+elif which == "unix-oob":
+    import socket
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        a.send(b"!", socket.MSG_OOB)
+        got = b.recv(1, socket.MSG_OOB)
+    except OSError as e:
+        sys.exit(e.strerror)
+    if got != b"!":
+        sys.exit(f"out-of-band byte came back as {got!r}")
 PY
-for c in process_vm_readv tid-address kcmp userfaultfd dnotify tagged-addr; do run "syscall-$c" python3 /tmp/sys.py "$c"; done
+for c in process_vm_readv tid-address kcmp userfaultfd dnotify tagged-addr ptracer-any unix-oob; do run "syscall-$c" python3 /tmp/sys.py "$c"; done
 run loop-device sh -c 'f=$(losetup -f) && truncate -s 1M /tmp/loop.img && losetup "$f" /tmp/loop.img && losetup -d "$f"'
 
 # nftables expressions (issue #14's list first)

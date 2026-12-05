@@ -220,8 +220,10 @@ impl Guest {
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
         let dir = crate::config::guest_dir();
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
-        // the kernel's 64 MB bounce buffer would sit there unused.
-        let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // the kernel's 64 MB bounce buffer would sit there unused. Yama starts
+        // at ptrace scope 1, which stops a process attaching to one it did not
+        // start; scope 0 allows what a kernel without Yama allowed.
+        let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce sysctl.kernel.yama.ptrace_scope=0");
         if !opts.console && opts.console_file.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         }
