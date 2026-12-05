@@ -18,6 +18,7 @@ use super::inroot::{self, Last};
 use super::layers;
 use super::net::{self, Bridges};
 use super::sys::{self, CLONE_INTO_CGROUP, CloneArgs, Received, child_fail};
+use super::volmount::ImageMounts;
 
 /// Capabilities a container keeps; Docker's default set. All others are
 /// dropped from the bounding set before exec.
@@ -331,7 +332,7 @@ fn finish_stdio(parent: ParentStdio, child: ChildStdio) -> io::Result<(Option<Ow
     }
 }
 
-pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<Process> {
+pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, net: NetCtx<'_>) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
@@ -442,7 +443,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
             prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
         }
     }
-    prepared.mounts = parse_mounts(&paths.layers, spec.mounts).map_err(cleanup)?;
+    prepared.mounts = parse_mounts(&paths.layers, image_mounts, spec.id, spec.mounts).map_err(cleanup)?;
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
     // (that container already has them), keep what they have.
@@ -866,6 +867,12 @@ pub fn cgroup(p: &Process) -> Option<&Path> {
     p.teardown.as_ref().map(|t| t.cgroup.as_path())
 }
 
+/// Whether the container's files go when it exits (`--rm`), with no
+/// `Remove` to follow.
+pub fn removed_on_exit(p: &Process) -> bool {
+    p.teardown.as_ref().is_some_and(|t| t.remove)
+}
+
 /// Whether the container's processes were killed for memory. Read before
 /// `teardown`, which removes the cgroup.
 pub fn oom_killed(p: &Process) -> bool {
@@ -963,8 +970,11 @@ pub fn remove(paths: &Paths, id: &str) {
 /// containers under `cgroup`: their processes are killed, their mounts,
 /// runtime files and cgroups removed, and a veth something else kept alive
 /// deleted. Only containers of this data directory are touched: the
-/// cgroup and the network namespace may hold another engine's too.
+/// cgroup and the network namespace may hold another engine's too. The
+/// image mounts are all unmounted: one agent runs per host, and it holds
+/// them for its own containers only.
 pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
+    ImageMounts::new(super::volmount::IMAGES).release_all();
     let Ok(entries) = fs::read_dir(&paths.containers) else { return };
     let ids: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|id| valid_id(id).is_ok() && id.len() >= 12).collect();
     for id in &ids {
@@ -1323,7 +1333,7 @@ impl<'a> Entry<'a> {
 /// first; after those (empty without a driver) may come a subpath of the
 /// volume to mount instead of all of it, as an image may have after its
 /// layers.
-fn parse_mounts(layer_store: &Path, list: StrList<'_>) -> io::Result<Vec<Mount>> {
+fn parse_mounts(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, list: StrList<'_>) -> io::Result<Vec<Mount>> {
     let mut out = Vec::with_capacity(list.len());
     for m in list.iter() {
         let e = Entry::parse(m)?;
@@ -1355,7 +1365,7 @@ fn parse_mounts(layer_store: &Path, list: StrList<'_>) -> io::Result<Vec<Mount>>
             fs::create_dir_all(src)?;
         }
         if let Some((digests, _)) = e.image() {
-            super::volmount::ensure_image(layer_store, src, digests)?;
+            image_mounts.mount(id, layer_store, src, digests)?;
         } else if let Some((kind, device, mflags, data)) = e.driver() {
             super::volmount::ensure(src, kind, device, mflags, data)?;
         }

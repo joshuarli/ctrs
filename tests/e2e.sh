@@ -802,6 +802,14 @@ t image-mount-subpath-file "file" $D run --rm --mount type=image,source=alpine:l
 t image-mount-twice "same" $D run --rm --mount type=image,source=alpine:latest,target=/a --mount type=image,source=alpine:latest,target=/b busybox sh -c '[ "$(cat /a/etc/alpine-release)" = "$(cat /b/etc/alpine-release)" ] && echo same'
 $D run -d --name e2e-imgmount --mount type=image,source=alpine:latest,target=/img busybox sleep 30 >/dev/null
 t image-mount-inspect "image:alpine:latest:/img:false" $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}:{{.RW}}{{end}}' e2e-imgmount
+# The overlay the engine stacks for an image mount, in its agent's mount
+# namespace (PID 1's, in the VM and on a Linux host), stays while a
+# container started with it remains and goes with the last one, as Docker
+# unmounts an image mount's layer when it removes the container.
+IMAGE_MOUNTS=("$D" run --rm --privileged --pid host busybox sh -c 'grep -q " /run/ctrs/image-mounts/" /proc/1/mountinfo; case $? in 0) echo mounted ;; 1) echo released ;; *) echo "cannot read the mount table" ;; esac')
+if $CTRS_ENGINE; then
+  t image-mount-held "mounted" "${IMAGE_MOUNTS[@]}"
+fi
 $D rm -f e2e-imgmount >/dev/null
 t image-mount-subpath-missing "cannot access path" $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=nope busybox true
 code image-mount-relative-subpath 125 $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=../etc busybox true
@@ -813,6 +821,11 @@ t image-mount-missing "No such image: ctrs-e2e-none:latest" $D run --rm --mount 
 $D run -d --name e2e-imgkeep --mount type=image,source=busybox,target=/b alpine sleep 30 >/dev/null
 t image-mount-image-in-use "is using its referenced image" $D rmi busybox
 $D rm -f e2e-imgkeep >/dev/null
+if $CTRS_ENGINE; then
+  t image-mount-released "released" "${IMAGE_MOUNTS[@]}"
+else
+  skip_cases 'reads the mount table of a ctrs agent' image-mount-held image-mount-released
+fi
 t anon-from-image "volume:/var/lib/postgresql/data" "$BASH" -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to

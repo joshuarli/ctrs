@@ -235,15 +235,6 @@ Next: 235
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-216 · P4 · Image-mount overlays stay mounted until the agent restarts
-
-- **Area:** engine · mounts
-- **Where:** crates/ctrs-init/src/linux/volmount.rs image mounts (/run/ctrs/image-mounts/<config digest>)
-- **Problem:** Each image used by a --mount type=image gets a read-only overlay in the agent's /run/ctrs/image-mounts, mounted once and never unmounted while the agent runs; moby unmounts an image mount with its container. Distinct image mounts accumulate mounts (tmpfs, so nothing survives a restart).
-- **Recommendation:** Reference-count the overlay per container and unmount it when the last container using it is removed; add a check that the mount is gone after the container is.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-220 · P4 · Client: --umask range, hooks after a failed client init, zstd skippable frames
 
 - **Area:** client
