@@ -66,13 +66,15 @@ Requirements and notes:
 - To run at login, see `docs/launchd.md` for an optional user agent
   (not a LaunchDaemon; ctrs does not need root).
 
-When upgrading, replace both the host binary and guest assets. Existing ext4
-data disks expand in place to at least 1 TiB on the next VM boot. Expansion
-preserves named volumes and their contents. Allow at least 1 GiB of free host
-space before starting an older installation. Insufficient space prevents
-expansion before the disk changes; free space and retry. The sparse capacity
-does not reserve 1 TiB of host storage. Back up authoritative data before an
-upgrade. Host power-loss recovery guarantees remain unqualified.
+To upgrade, follow [Upgrade and rollback](#upgrade-and-rollback): replace the
+host binary and the guest assets together and restart the engine. Existing
+ext4 data disks expand in place to at least 1 TiB on the next VM boot.
+Expansion preserves named volumes and their contents. Allow at least 1 GiB
+of free host space before starting an older installation. Insufficient
+space prevents expansion before the disk changes; free space and retry. The
+sparse capacity does not reserve 1 TiB of host storage. Back up
+authoritative data before an upgrade. Host power-loss recovery guarantees
+remain unqualified.
 
 ### When the Mac's disk fills
 
@@ -88,7 +90,7 @@ or of removing unused images, containers and volumes.
 That limit covers the VM's own new writes. Two cases can still fail a write
 the VM has already accepted: a Mac program taking the last free space, and a
 container writing into space it preallocated while the Mac's disk is nearly
-full (CTRS-235). Ext4 then records an error on the data disk. From the next
+full (CTRS-237). Ext4 then records an error on the data disk. From the next
 boot the engine mounts the disk read-only: containers cannot start or write,
 their errors name the next step, and `docker info` and `ctrs engine status`
 warn. To return the disk to service:
@@ -299,6 +301,218 @@ What differs from macOS, and what that means:
   minutes, instead of exiting, and the daemon boots the agent once more past
   its 10 s connect wait, so the first request after a restart does not fail.
   A data root held by a live engine is still refused.
+
+## Upgrade and rollback
+
+An upgrade installs the host binary, the agent and, on macOS, the guest
+assets from one release, then restarts the engine. Qualify the release
+first ([release qualification](development.md#release-qualification)).
+
+### What a restart does to containers
+
+ctrs has no live restore, on either platform. Its containers stop when the
+engine stops and start again only through their restart policy, as with
+Docker Engine without `live-restore`:
+
+- **Stop.** `ctrs engine stop`, SIGTERM to the daemon, and `rc-service ctrs
+  stop` all run the same shutdown. It sends every running container its stop
+  signal, waits its stop timeout (10 s unless the container sets another;
+  all containers in parallel, at most 120 s), then kills what is left.
+  Container records, images, volumes and networks stay.
+- **Start.** The engine restarts the containers whose policy asks for it:
+  `always`, `unless-stopped` unless a user stopped the container, and
+  `on-failure` after a nonzero exit while retries remain. A `--rm`
+  container or one that never started does not restart. Every other
+  container stays exited, with its record and its writable layer.
+- **Crash.** When the daemon dies without that shutdown, on Linux the
+  agent kills the containers as soon as its daemon is gone and removes
+  their cgroups and network; on macOS the VM ends with the daemon. At the
+  next start the containers that were running show `Exited (255)`, and
+  the restart policies above apply.
+- **macOS.** The VM is the daemon's child, and it also stops on its own
+  after `CTRS_IDLE_SECS` (60 s) with nothing running. Every boot reads
+  `Image` and `initramfs.cpio` from the guest directory again and keeps
+  the active data disk, `$CTRS_DATA_DIR/vm/data.img` (default
+  `~/.local/share/ctrs/data/vm/data.img`), so images, containers and
+  volumes survive an upgrade; the release's `data.img` is only the template
+  for a new data root.
+- **OpenRC.** The service sends SIGTERM and sends SIGKILL 30 s later, which
+  a busy host can exceed: with 25 containers running, a stop took 54 s.
+  The daemon killed then is the crash path above: the agent kills the
+  containers still stopping, they show `Exited (255)` at the next start,
+  and their restart policies still apply (CTRS-235). The service then
+  waits up to 60 s for the agent to release its lock. Stopping ctrs also
+  stops every started service that declares `need ctrs`, and starting
+  ctrs does not start them again ([openrc.md](openrc.md)).
+
+`compat-semantics.sh engine` checks this behaviour against Docker in every
+release cell. Containers without a restart policy, and any started with
+`--rm`, do not come back: recreate them after the upgrade, or give them
+`--restart unless-stopped` before it. Builds in progress fail when their
+BuildKit builder stops with the rest; run them again after the start.
+
+The daemon and the agent must come from the same release. They speak one
+wire protocol, and a daemon refuses an agent of another one (`the VM agent
+speaks protocol X, this ctrs speaks Y`); between releases of the same
+protocol, a mixed pair is simply unqualified. `usr` sync and the Alpine
+provisioner replace the installed files in place and do not restart the
+engine: until it restarts, the old daemon keeps running, and on macOS its
+next VM boot starts the new guest under it. Stop the engine before
+installing, or restart it at once after.
+
+### Before you start
+
+1. Check free space. Upgrading itself writes about 50 MB, but a data disk
+   from an older release grows to 1 TiB of sparse capacity at its first
+   boot, which needs at least 1 GiB free, and the guest's filesystem fails
+   if the host volume fills while it writes (CTRS-233). Do not upgrade, or
+   start the engine, with the volume nearly full:
+
+   ```sh
+   df -h "$HOME"                          # macOS
+   df -h /var/lib/ctrs /usr/local/libexec # Linux
+   ```
+
+2. Record what runs and how each container restarts:
+
+   ```sh
+   docker ps --format '{{.Names}}\t{{.Status}}' > ctrs-before.txt
+   docker inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} rm={{.HostConfig.AutoRemove}} stop-timeout={{.Config.StopTimeout}}' $(docker ps -q)
+   ```
+
+   On Linux, a stop timeout over 30 s is cut short by the service, as
+   above.
+
+### macOS, installed by usr sync
+
+`sh sync tools ctrs` installs the release pinned in
+`~/usr/tools/sync/ctrs.pin.json` (or the pin `USR_CTRS_RELEASE_PIN`
+names) into `~/.local/bin` and the guest directory. Keep the current
+files for a rollback first; APFS clones take no space:
+
+```sh
+bin=$HOME/.local/bin/ctrs
+guest=${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}
+prev=$HOME/.local/share/ctrs/previous
+mkdir -p "$prev"
+cp -c "$bin" "$guest/Image" "$guest/initramfs.cpio" "$guest/data.img" "$prev/"
+ctrs --version > "$prev/version"
+```
+
+Copy the pin that installed the current release to `$prev/ctrs.pin.json`
+as well, before you update `~/usr`. Then:
+
+```sh
+ctrs engine stop                # returns when the daemon has exited (at most 150 s)
+sh sync tools ctrs              # verifies every digest and the signature
+ctrs engine start
+ctrs --version                  # the new build
+docker info --format '{{.KernelVersion}}'      # the release's guest kernel
+docker ps --format '{{.Names}}\t{{.Status}}'   # compare with ctrs-before.txt
+docker run --rm --pull always public.ecr.aws/docker/library/alpine:3.22 true
+```
+
+`docker info` answering means the new VM booted and its agent speaks the
+daemon's protocol. The smoke run pulls its multi-platform image afresh, so
+it runs the host's architecture: a local tag can hold another
+architecture's image (one host's `alpine:latest` was linux/arm64 on an
+AMD64 host) and fail with `exec format error` on a healthy engine. If a step fails, roll back:
+
+```sh
+ctrs engine stop
+mv -f "$prev/ctrs" "$bin"
+mv -f "$prev/Image" "$prev/initramfs.cpio" "$prev/data.img" "$guest/"
+ctrs engine start
+```
+
+A later `sh sync tools ctrs` installs the pinned release again; to keep the
+rollback, run it with `USR_CTRS_RELEASE_PIN=$prev/ctrs.pin.json` or revert
+the pin in `~/usr`. Remove `$prev` once the new release has proved itself.
+
+### Linux, under OpenRC
+
+The service runs `/usr/local/libexec/ctrs/ctrs` with `ctrs-init` beside it;
+the agent keeps its data in `/var/lib/ctrs`, the daemon in
+`/var/lib/ctrs/engine`, and the socket is `/run/ctrs/docker.sock`. On a host
+the Alpine provisioner set up, `/usr/local/libexec/ctrs/release` names the
+installed release.
+
+1. Keep the current binaries:
+
+   ```sh
+   cat /usr/local/libexec/ctrs/release; /usr/local/libexec/ctrs/ctrs --version
+   doas cp -a /usr/local/libexec/ctrs /usr/local/libexec/ctrs.previous
+   ```
+
+2. Record the services that need ctrs. OpenRC stops every started one with
+   ctrs, and starting ctrs does not start them again:
+
+   ```sh
+   for f in $(grep -l 'need .*ctrs' /etc/init.d/*); do printf '%s: ' "${f##*/}"; rc-service "${f##*/}" status; done
+   ```
+
+3. Stop the engine. This returns after the daemon has exited and the agent
+   has released its lock:
+
+   ```sh
+   doas rc-service ctrs stop
+   ```
+
+4. Install the new release. On a provisioned host, update the pin in
+   `~/usr` and apply; the provisioner verifies the digests, replaces the
+   files and starts the service:
+
+   ```sh
+   doas sh usr/bootstrap/buildlib-run -- -P -s usr/host/alpine/provision.py apply server
+   ```
+
+   By hand, fetch and verify the release
+   (`tests/release/qualify_release.py fetch --pin PIN --target
+   x86_64-unknown-linux-musl` does both, from the pin you will put in
+   `~/usr`, into `DIR`, by default `.work/tmp/release/TAG` of the ctrs
+   checkout), install both binaries together and start the service:
+
+   ```sh
+   doas install -m 755 DIR/x86_64-unknown-linux-musl/ctrs DIR/x86_64-unknown-linux-musl/ctrs-init /usr/local/libexec/ctrs/
+   doas rc-service ctrs start
+   ```
+
+   Then write the `release` record the provisioner compares with its pin,
+   `TAG:TRIPLE:ARCHIVE=SHA256,ARCHIVE=SHA256` for the engine and agent
+   archives, so that its next run takes the hand install as current rather
+   than reinstalling:
+
+   ```sh
+   t=x86_64-unknown-linux-musl
+   jaq -r --arg t "$t" '"\(.tag):\($t):\(.targets[$t].binary.archive)=\(.targets[$t].binary.sha256),\(.targets[$t].init.archive)=\(.targets[$t].init.sha256)"' PIN |
+     doas tee /usr/local/libexec/ctrs/release >/dev/null
+   ```
+
+5. Start the services step 2 found started, then verify:
+
+   ```sh
+   doas rc-service NAME start      # each of them
+   /usr/local/libexec/ctrs/ctrs --version
+   docker info > /dev/null && echo the engine answers
+   docker ps --format '{{.Names}}\t{{.Status}}'   # compare with ctrs-before.txt
+   docker run --rm --pull always public.ecr.aws/docker/library/alpine:3.22 true
+   doas tail -n 50 /var/log/ctrs.log
+   ```
+
+To roll back, stop the service, put the previous binaries and record back,
+start it and the services that need it, then revert the pin in `~/usr` so
+the provisioner does not reinstall the new release:
+
+```sh
+doas rc-service ctrs stop
+doas cp -a /usr/local/libexec/ctrs.previous/. /usr/local/libexec/ctrs/
+doas rc-service ctrs start
+doas rc-service NAME start      # each service from step 2
+```
+
+Remove `/usr/local/libexec/ctrs.previous` once the new release has proved
+itself. On-disk records and the data disk need no conversion in either
+direction; the wire protocol only ties the daemon to its agent.
 
 ## Uninstall
 
