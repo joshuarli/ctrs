@@ -17,7 +17,9 @@
 # secret, ssh and auth cases install packages from Alpine's mirrors inside
 # the build. The engine-restart case runs only when named, with
 # ENGINE_RESTART set to a command that restarts the engine and returns
-# once it answers again.
+# once it answers again. The oci-dest-large case runs only when named: its
+# two-platform export is over 1 GiB, so it needs about 5 GiB free on the
+# engine and 1.2 GiB under TMPDIR.
 #
 # `default` uses the engine's own buildx driver (`docker`); `container` an
 # explicit docker-container builder this script creates and removes. The
@@ -28,14 +30,14 @@
 set -eu
 
 usage() {
-  sed -n '2,26p' "$0" >&2
+  sed -n '2,28p' "$0" >&2
   exit 2
 }
 
 CASES_DEFAULT="tagged provenance-default untagged load push push-loopback loopback-steps builder-unreachable output-image push-nostore docker-dest oci-dest tar-dest local-dest multi-output multi-output-oci annotation-store annotation-push multiplatform-load multiplatform-image multiplatform-push attest-load attest-image secret ssh auth contexts context-local-image cache-local cache-registry cache-inline bake cancel load-oci load-multiplatform-oci load-sbom-oci"
 CASES_CONTAINER="tagged untagged load push push-loopback loopback-steps builder-unreachable push-nostore docker-dest oci-dest tar-dest local-dest multi-output-oci annotation-push multiplatform-load multiplatform-push attest-load secret ssh auth contexts cache-local cache-registry cache-inline bake cancel builder-restart load-oci load-multiplatform-oci load-sbom-oci"
 
-CASES_EXTRA="engine-restart"
+CASES_EXTRA="engine-restart oci-dest-large"
 
 [ $# -ge 1 ] || usage
 case $1 in
@@ -201,6 +203,7 @@ listed() {
 }
 registry() { python3 "$HELPER" registry "$CLIENT_REG" "$@" 2>&1 || :; }
 oci_label() { python3 "$HELPER" oci-label "$1" 2>&1 || :; }
+oci_layout() { python3 "$HELPER" oci-layout "$1" 2>&1 || :; }
 archive_tags() { python3 "$HELPER" archive-tags "$1" 2>&1 || :; }
 archive_root() { python3 "$HELPER" archive-root "$1" 2>&1 || :; }
 repo_digests() { docker image inspect "$1" --format '{{range .RepoDigests}}{{.}} {{end}}' 2>&1 || :; }
@@ -375,6 +378,25 @@ case_oci_dest() {
   build -o "type=oci,dest=$SCRATCH/$CASE.tar"
   check "build exit" "$RC" 0
   check "OCI layout label" "$(oci_label "$SCRATCH/$CASE.tar")" "$CASE-$RUN"
+}
+
+# oci-dest-large: an OCI export larger than the 1 GiB window each h2 hop
+# grants up front arrives whole: every manifest, config and layer the
+# index names is in the layout with its digest and size.
+case_oci_dest_large() {
+  cat > "$CTX/Dockerfile.large" <<'DOCKERFILE'
+FROM --platform=$BUILDPLATFORM alpine:3.22 AS gen
+RUN dd if=/dev/urandom of=/big bs=1M count=1152 status=none
+FROM alpine:3.22
+ARG MSG
+COPY --from=gen /big /big
+LABEL compat.case="$MSG"
+DOCKERFILE
+  build -f "$CTX/Dockerfile.large" --platform "$PLATFORMS" --provenance=false -o "type=oci,dest=$SCRATCH/$CASE.tar"
+  check "build exit" "$RC" 0
+  check "OCI layout blobs and platforms" "$(oci_layout "$SCRATCH/$CASE.tar")" "$PLATFORMS"
+  check "OCI layout label" "$(oci_label "$SCRATCH/$CASE.tar")" "$CASE-$RUN"
+  rm -f "$SCRATCH/$CASE.tar"
 }
 
 case_tar_dest() {

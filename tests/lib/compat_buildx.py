@@ -14,6 +14,9 @@ Subcommands print one value and exit 0 when they could read it:
                                  COMPAT_REGISTRY_AUTH=USER:PASSWORD sends
                                  basic credentials
   oci-label FILE                 the compat.case label of an OCI layout tar
+  oci-layout FILE                the platforms of an OCI layout tar whose
+                                 every blob the index names is present with
+                                 its digest and size; else what is wrong
   archive-tags FILE              RepoTags of a docker archive's manifest.json
   archive-root FILE              the digests index.json names in an archive
 
@@ -159,6 +162,49 @@ def oci_label(path: str) -> None:
         print(blob(m["config"]["digest"]).get("config", {}).get("Labels", {}).get(LABEL, "none"))
 
 
+def oci_layout(path: str) -> None:
+    with tarfile.open(path) as t:
+        def read(descriptor: dict) -> bytes | None:
+            algorithm, hexdigest = descriptor["digest"].split(":", 1)
+            try:
+                f = t.extractfile(f"blobs/{algorithm}/{hexdigest}")
+            except KeyError:
+                return None
+            h, data, size = hashlib.sha256(), bytearray(), 0
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+                size += len(chunk)
+                if len(data) < 1 << 20:
+                    data += chunk
+            if algorithm != "sha256" or h.hexdigest() != hexdigest or size != descriptor["size"]:
+                return None
+            return bytes(data)
+
+        if "oci-layout" not in t.getnames():
+            print("no oci-layout file")
+            return
+        index = json.load(t.extractfile("index.json"))
+        platforms = []
+        pending = [(d, None) for d in index["manifests"]]
+        while pending:
+            descriptor, platform = pending.pop()
+            body = read(descriptor)
+            if body is None:
+                print(f"missing or corrupt {descriptor['digest']}")
+                return
+            manifest = json.loads(body)
+            if "manifests" in manifest:
+                pending += [(m, m.get("platform")) for m in manifest["manifests"] if not is_attestation(m)]
+                continue
+            for blob in [manifest["config"], *manifest["layers"]]:
+                if read(blob) is None:
+                    print(f"missing or corrupt {blob['digest']}")
+                    return
+            if platform:
+                platforms.append(f'{platform["os"]}/{platform["architecture"]}')
+        print(",".join(sorted(platforms)))
+
+
 def archive_tags(path: str) -> None:
     with tarfile.open(path) as t:
         manifest = json.load(t.extractfile("manifest.json"))
@@ -183,6 +229,8 @@ def main(argv: list[str]) -> int:
         registry(*args)
     elif command == "oci-label":
         oci_label(*args)
+    elif command == "oci-layout":
+        oci_layout(*args)
     elif command == "archive-tags":
         archive_tags(*args)
     elif command == "archive-root":

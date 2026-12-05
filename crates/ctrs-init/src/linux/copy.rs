@@ -33,10 +33,9 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
         // Copy-out archives are bulk guest→host streams; give the socket
         // room before the child inherits it.
         sys::sock_buffers(sock.as_raw_fd(), 4 << 20);
-        // SAFETY: the agent is single-threaded, so the child is a consistent
-        // copy. The child only uses what it inherited, then exits.
-        match unsafe { libc::fork() } {
-            0 => {
+        // SAFETY: the child only uses what it inherited, then exits.
+        match unsafe { sys::fork() } {
+            Ok(0) => {
                 let code = match job(sock, running, paths) {
                     Ok(()) => 0,
                     Err(e) => {
@@ -47,9 +46,9 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
                 // SAFETY: leaving the child without running the parent's destructors.
                 unsafe { libc::_exit(code) }
             }
-            pid if pid < 0 => eprintln!("ctrs-init: copy: fork: {}", io::Error::last_os_error()),
+            Err(e) => eprintln!("ctrs-init: copy: {e}"),
             // The parent's copy closes here; the agent reaps the child like any other.
-            _ => drop(sock),
+            Ok(_) => drop(sock),
         }
     }
 }
