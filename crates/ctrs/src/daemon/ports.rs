@@ -1775,6 +1775,9 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (guest, mut guest_far) = UnixStream::pair().unwrap();
         let (api, mut engine) = UnixStream::pair().unwrap();
+        // macOS refuses socket options (EINVAL) once the peer has closed, and the relay closes the guest's end as soon as it finishes.
+        engine.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        guest_far.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
         let relay = std::thread::spawn(move || super::relay_engine_api(&std::os::fd::OwnedFd::from(guest), api, true));
         let input: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
         let mut frames = Vec::new();
@@ -1785,7 +1788,6 @@ mod tests {
         frames.extend_from_slice(&0u32.to_be_bytes());
         let mut sender = guest_far.try_clone().unwrap();
         let send = std::thread::spawn(move || sender.write_all(&frames));
-        engine.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
         let mut got = Vec::new();
         let read = engine.read_to_end(&mut got);
         assert!(read.is_ok(), "the engine saw the end of the input, not {read:?} after {} bytes", got.len());
@@ -1793,7 +1795,6 @@ mod tests {
         send.join().unwrap().unwrap();
         engine.write_all(b"HTTP/1.1 200 OK\r\n\r\nok").unwrap();
         drop(engine);
-        guest_far.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
         let mut answer = Vec::new();
         guest_far.read_to_end(&mut answer).unwrap();
         assert_eq!(answer, b"HTTP/1.1 200 OK\r\n\r\nok");
