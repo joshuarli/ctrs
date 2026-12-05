@@ -109,15 +109,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-218 · P3 · docker load re-points a name to a rootless record when manifest.json names another platform than index.json
-
-- **Area:** engine · images
-- **Where:** crates/ctrs-image/src/archive.rs load_inner (the roots.iter().find(config_digest) fallback in the manifest.json loop)
-- **Problem:** Loading an archive carrying both index.json and a manifest.json whose entry names a different platform than the archive's host-platform record (for example a multi-platform docker save taken on another architecture) re-points the name to a rootless record built from that config, losing the index root: image inspect reports that platform with Descriptor = its manifest and no Manifests. Found by the CTRS-194 lane.
-- **Recommendation:** Prefer the index root for a name both files give; add a load test with a two-platform archive saved on the other architecture.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-219 · P3 · Adding a new endpoint's default route fails intermittently with ENETUNREACH under load
 
 - **Area:** engine · networks
