@@ -21,6 +21,7 @@ mod relay;
 mod seccomp;
 mod sys;
 mod syscalls;
+mod take_over;
 mod transport;
 mod trim;
 mod usage;
@@ -32,7 +33,7 @@ mod host_volume;
 mod ext4;
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -168,7 +169,7 @@ fn host_dirs() -> io::Result<container::Paths> {
     };
     mkdir(&root, 0o710)?;
     mkdir(&root.join("volumes"), 0o700)?;
-    take_over(&root)?;
+    take_over::take_over(&root)?;
     let paths = container::Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: host_cgroup()? };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
@@ -185,109 +186,6 @@ fn host_dirs() -> io::Result<container::Paths> {
     std::fs::write(&record, paths.cgroup.as_os_str().as_encoded_bytes())?;
     std::env::set_current_dir(&paths.layers)?;
     Ok(paths)
-}
-
-/// The lock on a Linux host's data directory, held while the agent runs.
-static AGENT_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-
-/// How long an agent starting now waits for the lock while another engine
-/// runs (its agent's daemon answers): a daemon still shutting down, or a
-/// restart racing it. Past this, starting fails and says why rather than
-/// failing later on its sockets and ports.
-const LIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
-
-/// How long it waits while an orphan holds it (the daemon that ran it is
-/// gone). That agent is on its way out, stopped with SIGTERM and then
-/// SIGKILL; but a signal does not reach a process inside uninterruptible
-/// I/O, where an agent writing container roots back on a busy disk sits in
-/// `sync_filesystem`. The write-back ends on its own, and the
-/// newcomer takes the store then rather than booting nothing.
-const ORPHAN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// How long an orphan gets between SIGTERM, which lets it clean up, and
-/// SIGKILL.
-const ORPHAN_TERM_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How often a wait is said on the console, so a slow start shows why.
-const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// One agent per data directory on a Linux host: takes `agent.lock` (an
-/// flock, released when the process ends however it ends). An agent that
-/// still holds it is stopped if its daemon is gone (an orphan: SIGTERM, so
-/// it cleans up, then SIGKILL) and waited for: [`ORPHAN_WAIT`] while it lets
-/// go from uninterruptible I/O, [`LIVE_WAIT`] for one whose daemon still
-/// answers. If it stays, starting fails and says why rather than failing
-/// later on its sockets and ports.
-fn take_over(root: &std::path::Path) -> io::Result<()> {
-    // SAFETY: signalling the process that holds our data directory's lock.
-    take_over_from(root, &|pid, signal| {
-        unsafe { libc::kill(pid, signal) };
-    })
-}
-
-/// `take_over`, with the signals it sends delivered through `signal`: a test
-/// stands in for a holder inside uninterruptible I/O, where a signal is
-/// queued and not acted on until the I/O returns.
-fn take_over_from(root: &std::path::Path, signal: &dyn Fn(libc::pid_t, libc::c_int)) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = root.join("agent.lock");
-    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path)?;
-    let locked = |f: &File| {
-        // SAFETY: flock on a descriptor we own.
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-    };
-    let start = std::time::Instant::now();
-    let (mut signalled, mut killed, mut said) = (None, false, None);
-    while !locked(&file) {
-        let mut text = String::new();
-        let _ = (&file).read_to_string(&mut text);
-        let _ = std::io::Seek::rewind(&mut file);
-        let old: libc::pid_t = text.trim().parse().unwrap_or(0);
-        let daemon = parent_of(old);
-        let orphan = old > 0 && !daemon.is_some_and(is_daemon);
-        let waited = start.elapsed();
-        if orphan && signalled.is_none() {
-            eprintln!("ctrs-init: stopping agent {old}, left running by a daemon that is gone");
-            signal(old, libc::SIGTERM);
-            signalled = Some(waited);
-        } else if orphan && !killed && signalled.is_some_and(|t| waited - t > ORPHAN_TERM_WAIT) {
-            signal(old, libc::SIGKILL);
-            killed = true;
-        }
-        if said.is_none_or(|t| waited - t >= SAY_EVERY) {
-            eprintln!("ctrs-init: waiting {} s for agent {old} to let go of the data root (daemon {})", waited.as_secs(), daemon.unwrap_or(0));
-            said = Some(waited);
-        }
-        if waited > if orphan { ORPHAN_WAIT } else { LIVE_WAIT } {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("another ctrs engine is running on this machine (agent {old}, daemon {}): stop it first", daemon.unwrap_or(0)),
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    file.set_len(0)?;
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(format!("{}\n", std::process::id()).as_bytes(), 0)?;
-    let _ = AGENT_LOCK.set(file);
-    Ok(())
-}
-
-/// A live process's parent, from /proc/<pid>/stat.
-fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
-    if pid <= 0 {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // pid (comm) state ppid …; comm may hold spaces and parentheses.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Whether a process is a `ctrs daemon` (by its arguments: the binary may
-/// have any name). PID 1 or a subreaper adopting an orphan is not.
-fn is_daemon(pid: libc::pid_t) -> bool {
-    pid > 1 && std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"daemon"))
 }
 
 /// The cgroup containers go under on a Linux host, chosen as dockerd and
@@ -523,156 +421,5 @@ fn power_off() -> ! {
     loop {
         // SAFETY: pause takes no arguments.
         unsafe { libc::pause() };
-    }
-}
-
-#[cfg(test)]
-mod take_over_tests {
-    use std::time::{Duration, Instant};
-
-    use super::{LIVE_WAIT, ORPHAN_WAIT, is_daemon, parent_of, take_over_from};
-
-    /// Where the tests run the previous agent: a data root of their own.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ctrs-take-over-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn recorded(root: &std::path::Path) -> libc::pid_t {
-        std::fs::read_to_string(root.join("agent.lock")).unwrap_or_default().trim().parse().unwrap_or(0)
-    }
-
-    /// The lock, opened as the agent opens it, and whether it is free.
-    fn lock_is_free(root: &std::path::Path) -> bool {
-        use std::os::fd::AsRawFd;
-        let path = root.join("agent.lock");
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
-        // SAFETY: flock on a descriptor this call owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return false;
-        }
-        // SAFETY: as above; this releases only this probe's lock.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        true
-    }
-
-    /// The previous agent, as the tests start it: it takes the data root's
-    /// lock, records its pid in the file, and holds it for
-    /// `CTRS_TEST_LOCK_HOLD_MS`, then goes, as an agent writing a container's
-    /// roots back to a busy disk does. It does nothing unless a take-over
-    /// test started it.
-    #[test]
-    fn the_previous_agent_holds_the_lock() {
-        let (Some(root), Ok(hold)) = (std::env::var_os("CTRS_TEST_LOCK_ROOT"), std::env::var("CTRS_TEST_LOCK_HOLD_MS")) else {
-            return;
-        };
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
-        let root = std::path::PathBuf::from(root);
-        let pid = std::process::id();
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join("agent.lock")).unwrap();
-        file.set_len(0).unwrap();
-        file.write_all_at(format!("{pid}\n").as_bytes(), 0).unwrap();
-        // SAFETY: flock on a descriptor this process owns.
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "the lock is free for the first agent");
-        std::thread::sleep(Duration::from_millis(hold.parse().unwrap()));
-        drop(file);
-    }
-
-    /// Waits for that agent to have recorded its pid and taken the lock.
-    fn wait_until_held(root: &std::path::Path) -> libc::pid_t {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(20) {
-            let pid = recorded(root);
-            if pid > 0 && !lock_is_free(root) {
-                return pid;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("no agent took {} in 20 s", root.join("agent.lock").display());
-    }
-
-    /// An agent whose daemon is gone: started by a shell that exits at once,
-    /// so the agent is left to the machine, as after its daemon stopped.
-    fn start_an_orphaned_agent(root: &std::path::Path, hold: Duration) {
-        let exe = std::env::current_exe().unwrap();
-        let status = std::process::Command::new("sh")
-            .args(["-c", r#""$0" --exact linux::take_over_tests::the_previous_agent_holds_the_lock >/dev/null 2>&1 & exit 0"#])
-            .arg(&exe)
-            .env("CTRS_TEST_LOCK_ROOT", root)
-            .env("CTRS_TEST_LOCK_HOLD_MS", hold.as_millis().to_string())
-            .status()
-            .unwrap();
-        assert!(status.success(), "starting the previous agent: {status}");
-    }
-
-    /// An agent whose daemon is alive: started by a shell that stays, with
-    /// `daemon` among its arguments, as `ctrs daemon` has.
-    fn start_an_agent_of_a_live_daemon(root: &std::path::Path, hold: Duration) -> std::process::Child {
-        let exe = std::env::current_exe().unwrap();
-        std::process::Command::new("sh")
-            .args(["-c", r#""$1" --exact linux::take_over_tests::the_previous_agent_holds_the_lock >/dev/null 2>&1 & wait"#, "ctrs"])
-            .arg(&exe)
-            .arg("daemon")
-            .env("CTRS_TEST_LOCK_ROOT", root)
-            .env("CTRS_TEST_LOCK_HOLD_MS", hold.as_millis().to_string())
-            .spawn()
-            .unwrap()
-    }
-
-    /// A newcomer whose holder is an orphan waits for the data root instead
-    /// of giving up at the live engine's window: that agent is on its way
-    /// out, and on a busy disk it sits in uninterruptible I/O, where no
-    /// signal reaches it, until the write-back ends.
-    #[test]
-    fn a_newcomer_takes_over_once_an_orphaned_agent_lets_go() {
-        let root = scratch("orphaned");
-        let hold = Duration::from_secs(10);
-        start_an_orphaned_agent(&root, hold);
-        let old = wait_until_held(&root);
-        let daemon = parent_of(old);
-        assert!(old > 0 && !daemon.is_some_and(is_daemon), "the holder was left by a daemon that is gone (agent {old}, daemon {daemon:?})");
-
-        // No signal reaches it: it is in uninterruptible I/O.
-        let signals = std::cell::RefCell::new(Vec::new());
-        let start = Instant::now();
-        take_over_from(&root, &|pid, signal| signals.borrow_mut().push((pid, signal))).unwrap();
-        let waited = start.elapsed();
-        assert!(waited >= hold - Duration::from_secs(1), "the newcomer waited for the holder, not the live engine's window: {waited:?}");
-        assert_eq!(*signals.borrow(), [(old, libc::SIGTERM), (old, libc::SIGKILL)], "stopped on the way out, not refused");
-        assert_eq!(recorded(&root), std::process::id() as libc::pid_t, "the lock is the newcomer's");
-        assert!(!lock_is_free(&root), "and it is held while the newcomer runs");
-    }
-
-    /// An agent whose daemon is alive is another engine: the newcomer must
-    /// not take the data root from it, and says so rather than failing later
-    /// on its sockets and ports.
-    #[test]
-    fn a_newcomer_refuses_an_agent_of_a_live_daemon() {
-        let root = scratch("live");
-        let mut daemon = start_an_agent_of_a_live_daemon(&root, Duration::from_secs(60));
-        let old = wait_until_held(&root);
-        let parent = parent_of(old);
-        assert!(parent.is_some_and(is_daemon), "the holder's daemon is alive (agent {old}, daemon {parent:?})");
-
-        let signalled = std::cell::Cell::new(0);
-        let start = Instant::now();
-        let e = take_over_from(&root, &|_, _| signalled.set(signalled.get() + 1)).unwrap_err();
-        let waited = start.elapsed();
-        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
-        assert!(e.to_string().contains("another ctrs engine is running on this machine"), "{e}");
-        assert!(e.to_string().contains(&format!("agent {old}")), "the refusal names the engine: {e}");
-        assert!(waited >= LIVE_WAIT - Duration::from_secs(1), "a daemon still shutting down is waited for: {waited:?}");
-        assert!(waited < ORPHAN_WAIT, "a live daemon's agent is not waited for as an orphan is: {waited:?}");
-        assert_eq!(signalled.get(), 0, "a live engine's agent is not signalled");
-
-        // The test's own agents: the shell that holds `daemon` in its
-        // arguments, and the agent it started.
-        // SAFETY: signalling the two processes this test started.
-        unsafe { libc::kill(old, libc::SIGKILL) };
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

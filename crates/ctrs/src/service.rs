@@ -7,7 +7,7 @@
 //! (POST /ctrs/shutdown over the instance's own socket, the same teardown as
 //! SIGTERM); the pidfile is only a fallback for a wedged socket, and it is
 //! signalled only when the recorded process is verified against the OS
-//! (alive, named like a daemon, started when the pidfile says it did).
+//! (alive, and started when the pidfile says it did).
 //! A stale pidfile is reported stale, never signalled, and cleaned up by
 //! `stop`. The pidfile is named for the socket (`<socket>.pid`), so engines
 //! in one directory never share lifecycle metadata.

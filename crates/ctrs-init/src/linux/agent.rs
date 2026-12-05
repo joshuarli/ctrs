@@ -1,6 +1,7 @@
 //! The agent's event loop: one poll over the host connection, a signalfd for
 //! child exits, and every process's output (and pending input) descriptors.
-//! Single-threaded, which is also what lets clone3 copy the process safely.
+//! Single-threaded, which is also what lets clone3 and fork copy the process
+//! safely; both refuse to copy it while it has another thread.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -182,14 +183,10 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
     // SAFETY: pipe2 just opened both; each side is owned immediately.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let result_fd = write.as_raw_fd();
-    // SAFETY: the agent is single-threaded, so the child is a consistent
-    // copy. It touches only the layer store, writes one record, exits.
-    let pid = unsafe { libc::fork() };
+    // SAFETY: the child touches only the layer store, writes one record and exits.
+    let pid = unsafe { sys::fork() }?;
     if pid == 0 {
         install_child(root, job, result_fd);
-    }
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
     }
     Ok((read, pid))
 }
@@ -1323,6 +1320,7 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
         if pid <= 0 {
             return;
         }
+        super::net::forget_container(pid);
         if let Some(worker) = usage.as_deref_mut().filter(|worker| worker.pid() == pid) {
             worker.reaped(status);
             continue;

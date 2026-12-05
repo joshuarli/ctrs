@@ -339,6 +339,19 @@ buildx ─────┘    Docker Engine API          owns the VM             
   loop serves the host, reaps children, forwards container output and
   relays ports. `docker cp` runs in forked children so a large copy never
   stalls it.
+- **One agent thread**: the agent starts containers with a raw `clone3`,
+  which skips musl's fork handlers, so the child is a copy of the calling
+  thread alone. A lock another thread held stays held in it (musl's
+  allocator lock: a start that waits forever before its command), and
+  musl's `setgroups` and `setuid` there signal threads the child does not
+  have and fail with a stale errno (`switch user: Not a directory`). A
+  `fork` copies Rust's stdio and environment locks the same way. So the
+  agent keeps one thread, and `sys::clone3` and `sys::fork`, its only ways
+  to copy itself, refuse while `/proc/self/stat` counts more than one.
+  Work that would stall the loop runs in forked children: layer installs
+  (whose decoder thread starts inside the child), `docker cp`, the disk
+  usage scan, the fsnotify writer and the data-disk trim. Nothing else in
+  the agent or its dependencies starts a thread.
 - **Containers**: one `clone3` straight into new namespaces and the
   container's cgroup (`CLONE_INTO_CGROUP`), overlayfs over layers unpacked
   on an ext4 data disk, `pivot_root`, capabilities and a seccomp filter.
