@@ -829,6 +829,14 @@ t image-mount-subpath-file "file" $D run --rm --mount type=image,source=alpine:l
 t image-mount-twice "same" $D run --rm --mount type=image,source=alpine:latest,target=/a --mount type=image,source=alpine:latest,target=/b busybox sh -c '[ "$(cat /a/etc/alpine-release)" = "$(cat /b/etc/alpine-release)" ] && echo same'
 $D run -d --name e2e-imgmount --mount type=image,source=alpine:latest,target=/img busybox sleep 30 >/dev/null
 t image-mount-inspect "image:alpine:latest:/img:false" $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}:{{.RW}}{{end}}' e2e-imgmount
+# The overlay the engine stacks for an image mount, in its agent's mount
+# namespace (PID 1's, in the VM and on a Linux host), stays while a
+# container started with it remains and goes with the last one, as Docker
+# unmounts an image mount's layer when it removes the container.
+IMAGE_MOUNTS=("$D" run --rm --privileged --pid host busybox sh -c 'grep -q " /run/ctrs/image-mounts/" /proc/1/mountinfo; case $? in 0) echo mounted ;; 1) echo released ;; *) echo "cannot read the mount table" ;; esac')
+if $CTRS_ENGINE; then
+  t image-mount-held "mounted" "${IMAGE_MOUNTS[@]}"
+fi
 $D rm -f e2e-imgmount >/dev/null
 t image-mount-subpath-missing "cannot access path" $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=nope busybox true
 code image-mount-relative-subpath 125 $D run --rm --mount type=image,source=alpine:latest,target=/img,image-subpath=../etc busybox true
@@ -840,6 +848,11 @@ t image-mount-missing "No such image: ctrs-e2e-none:latest" $D run --rm --mount 
 $D run -d --name e2e-imgkeep --mount type=image,source=busybox,target=/b alpine sleep 30 >/dev/null
 t image-mount-image-in-use "is using its referenced image" $D rmi busybox
 $D rm -f e2e-imgkeep >/dev/null
+if $CTRS_ENGINE; then
+  t image-mount-released "released" "${IMAGE_MOUNTS[@]}"
+else
+  skip_cases 'reads the mount table of a ctrs agent' image-mount-held image-mount-released
+fi
 t anon-from-image "volume:/var/lib/postgresql/data" "$BASH" -c "$D run -d --name pgv -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; $D inspect -f '{{range .Mounts}}{{.Type}}:{{.Destination}}{{end}}' pgv"
 # Waits for the entrypoint's "init process complete" and then a working query,
 # not for pg_isready: on first start Postgres runs a temporary server to
@@ -1182,10 +1195,16 @@ section "images: a rebuild frees what it drops"
 # A default-driver rebuild forgets the image its tag held, as dockerd's
 # BuildKit exporter does, and the store frees that image's blobs, as
 # containerd's garbage collector does. Counted in the engine's data root.
+# DOCKER_BUILDKIT=1: a CLI without buildx otherwise falls back to the legacy
+# builder, whose rebuilds leave the old image dangling, in Docker too.
 if [[ $CTRS_ENGINE == true && -d ${CTRS_DATA_DIR:-}/blobs/sha256 ]]; then
   RBD=$(scratch_dir)
   printf 'FROM alpine\nARG N\nRUN head -c 262144 /dev/urandom > /noise && echo "$N" > /n\n' > "$RBD/Dockerfile"
-  rebuild() { BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D build -q --build-arg "N=$1" -t ctrs-test/rebuilt "$RBD" >/dev/null 2>&1; }
+  RB_FAILED=""
+  rebuild() {
+    local out
+    out=$(DOCKER_BUILDKIT=1 BUILDX_BUILDER=default perl -e 'alarm 300; exec @ARGV' $D build -q --build-arg "N=$1" -t ctrs-test/rebuilt "$RBD" 2>&1) || RB_FAILED+="build $1: $(head -c 300 <<< "$out"); "
+  }
   rebuilt_blobs() { find "$CTRS_DATA_DIR/blobs/sha256" -type f -exec basename {} \; | sort; }
   # The blobs five builds left that two did not, the last build's own among
   # them, each with its size, its first bytes and whether a record names it.
@@ -1194,15 +1213,16 @@ if [[ $CTRS_ENGINE == true && -d ${CTRS_DATA_DIR:-}/blobs/sha256 ]]; then
       printf '%.12s %s bytes, named %s: %s\n' "$b" "$(wc -c < "$CTRS_DATA_DIR/blobs/sha256/$b" | tr -d ' ')" "$(grep -c "$b" "$CTRS_DATA_DIR/images.json")" "$(head -c 60 "$CTRS_DATA_DIR/blobs/sha256/$b" | LC_ALL=C tr -c '[:print:]' '.')"
     done
   }
-  rebuild 1 && rebuild 2
+  rebuild 1; rebuild 2
   RB_STEADY=$(rebuilt_blobs)
-  rebuild 3 && rebuild 4 && rebuild 5
+  rebuild 3; rebuild 4; rebuild 5
   RB_AFTER=$(rebuilt_blobs)
+  code rebuild-with-buildkit 0 "$BASH" -c '[[ -z $1 ]] || { echo "$1"; exit 1; }' _ "$RB_FAILED"
   code rebuild-store-bounded 0 "$BASH" -c '[[ $1 == "$2" ]] || { echo "$3 blobs after two builds, $4 after five; added: $(tr '"'"'\n'"'"' ";" <<< "$5")"; exit 1; }' _ "$(wc -l <<< "$RB_AFTER")" "$(wc -l <<< "$RB_STEADY")" "$(wc -l <<< "$RB_STEADY" | tr -d ' ')" "$(wc -l <<< "$RB_AFTER" | tr -d ' ')" "$(rebuilt_added "$RB_STEADY" "$RB_AFTER")"
   t rebuild-runs-the-last "5" $D run --rm ctrs-test/rebuilt cat /n
   $D rmi ctrs-test/rebuilt >/dev/null 2>&1; scratch_remove "$RBD"
 else
-  skip_cases 'counts the blobs in the data root of a ctrs engine: set CTRS_DATA_DIR' rebuild-store-bounded rebuild-runs-the-last
+  skip_cases 'counts the blobs in the data root of a ctrs engine: set CTRS_DATA_DIR' rebuild-with-buildkit rebuild-store-bounded rebuild-runs-the-last
 fi
 
 section "docker build (BuildKit)"
