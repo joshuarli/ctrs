@@ -1,14 +1,5 @@
 Prefix: CTRS
-Next: 234
-
-### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
-
-- **Area:** bind mounts · virtiofs
-- **Where:** macOS Virtualization.framework guest bind mount; Python shutil.rmtree on a host directory
-- **Problem:** On macOS arm64 using ctrs 0.0.0 build db14ef9 at unix://$HOME/.local/share/ctrs/run/docker.sock, an arm64 musl container from ghcr.io/joshuarli/musl-toolchain@sha256:8a372c6a873b7613987fecc1102f68fb16f4fc4e607432adad924dc1506eae54 and CPython 3.15.1 sees the same bind-mounted directory as lstat (dev 27, inode 2811290) and fstat(open(path)) (dev 27, inode 2811292); os.path.samestat returns false and shutil.rmtree raises OSError Cannot call rmtree on a symbolic link for real directories. Node-build L1 therefore stops before compilation when replacing its rustls source directory. The identical probe in container-local /root/.work returns samestat true and rmtree succeeds. Numbers are one observed run, not fixed expectations. Minimal probe: mkdir -p .work/tmp/inode-probe/inner; run the pinned image with --volume "$PWD:/work", then Python: import os; p="/work/.work/tmp/inode-probe/inner"; a=os.lstat(p); f=os.open(p,os.O_RDONLY); b=os.fstat(f); print(a.st_dev,a.st_ino,b.st_dev,b.st_ino,os.path.samestat(a,b)); os.close(f).
-- **Recommendation:** Reproduce lstat/open/fstat on the same nested Mac bind-mounted directory using the pinned arm64 image, verify stable equal device/inode identity through virtiofs and preserve Python safe-rmtree semantics; add a regression covering the bind mount and a local-filesystem control. Compare CTRS-226 inode-test flakes without assuming the same cause.
-- **Fix with:** root-cause
-- **Effort:** M
+Next: 235
 
 ### CTRS-231 · P1 · Recover the data disk after a guest journal abort
 
@@ -23,7 +14,7 @@ Next: 234
 
 - **Area:** guest · storage
 - **Where:** crates/ctrs-init/src/linux/mod.rs (data disk mount); crates/ctrs-vmm/src/apple.rs (disk attachment)
-- **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (data.img never shrinks, which makes host exhaustion likely).
+- **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (fixed) made data.img grow without bound; the guest now trims freed blocks, which slows host exhaustion but does not prevent it.
 - **Recommendation:** CTRS-231 owns recovery from emergency read-only; this ticket covers prevention and the boot check it leaves open. (1) Before host free space runs out, fail writes to the virtual disk with ENOSPC (or pause the VM) so the guest never sees an IO failure. (2) On boot, run `e2fsck -p` on /dev/vda (`-y` when the superblock records errors) before mounting it; today a restart mounts a filesystem with recorded errors unchecked. Acceptance: an e2e that fills the host volume during container writes and then frees space leaves the guest filesystem read-write and error-free, and a boot over a disk with recorded errors runs fsck before mount.
 - **Fix with:** root-cause
 - **Effort:** M
@@ -45,15 +36,6 @@ Next: 234
 - **Recommendation:** Reproduce by starting containers in a loop while `docker system df` or `docker history` run concurrently against an isolated engine; if confirmed, make the container child switch ids with raw syscalls (SYS_setgroups/setresgid/setresuid, as the child is single-threaded) or move the measurement off a thread, and keep the loop as a regression check.
 - **Fix with:** root-cause
 - **Effort:** M
-
-### CTRS-229 · P2 · Guest data disk never returns freed blocks, so data.img only grows on the Mac
-
-- **Area:** guest · storage
-- **Where:** crates/ctrs-init/src/linux/mod.rs:395 (mounts /dev/vda without discard); no fstrim anywhere in crates/ or guest/; crates/ctrs-vmm/src/apple.rs:396-446 (VZDiskImageStorageDeviceAttachment)
-- **Problem:** The data disk is a sparse 1 TiB raw image, but blocks the guest frees (rmi, prune, volume and layer deletion, build output) stay allocated on APFS: the guest mounts ext4 without discard and nothing issues FITRIM. VZ's virtio-blk does support discard (guest /sys/block/vda/queue/discard_max_bytes = 1099511627776, granularity 512). Observed 2026-12-01: data.img held 285 GiB allocated while `docker system df` accounted for about 203 GiB; a manual `docker run --rm --privileged --pid=host alpine:3 fstrim -v /proc/1/root/var/lib/ctrs` trimmed 878 GB of free extents in 11 s and dropped the allocation to 192 GiB. Without it, host free space shrinks monotonically with churn and users see a 300 GiB engine they cannot reclaim through Docker commands. Observed 2026-12-03 on the owner's Mac: `data.img` had 263 GiB allocated while `docker system df` reported 60 GB of images, 10 GB of containers, 147 GB of volumes and 1.7 GB of build cache, and the host fell to 4 GiB free during parallel builds; agents had to delete unrelated host data to recover.
-- **Recommendation:** Have the guest agent run FITRIM on /var/lib/ctrs periodically (and after prune/rmi/volume rm), rather than mounting with online discard, which costs latency on every delete. Add an e2e that deletes a large volume, triggers the trim, and asserts data.img's allocated size drops on the host.
-- **Fix with:** none
-- **Effort:** S
 
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
@@ -181,6 +163,15 @@ Next: 234
 - **Fix with:** none
 - **Effort:** S
 
+### CTRS-234 · P3 · Buildx cancels large OCI exports after assembling manifests
+
+- **Area:** BuildKit export
+- **Where:** docs/compatibility.md (Buildx exporter matrix); laputa-systems/xsh@791af0086996d440976e30e067a6aa38bf64e153:Dockerfile.test
+- **Problem:** On the Linux x86-64 ctrs engine with buildx v0.38.0, `docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --output type=oci,dest=export.tar -f Dockerfile.test .` for the pinned XSH Dockerfile reaches manifest export, then exits 130 with `failed to copy: failed to send write: context canceled`. OCI directory export and single-platform amd64 tar export also cancel. A build into the local image store (`--output type=image,name=xsh-test:export`) followed by `docker image save -o export.tar xsh-test:export` produces the complete two-platform image.
+- **Recommendation:** Trace cancellation across the BuildKit exporter session after manifest creation and add a conformance case that verifies a complete OCI layout for a large build result. Verify the archived blob digests and platform manifests on success.
+- **Fix with:** root-cause
+- **Effort:** M
+
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
@@ -275,7 +266,7 @@ Next: 234
 
 - **Area:** tests · bind mounts
 - **Where:** tests/watch-recovery.sh
-- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30).
+- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30). 2026-12-04 (CTRS-230): patch 0018 left every entry a root lookup named stale, including the agent's lookups of host echoes of guest writes, and virtiofs deleted such entries at their last dput, evicting the inode; Apple's server gives a forgotten file a new inode number, so this check's stat and ls -i could disagree. Patch 0020 keeps those inodes; the identity check passed in 3 of 3 watch-recovery.sh runs on it. That is consistent with this flake but does not prove it is the cause.
 - **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
 - **Fix with:** root-cause
 - **Effort:** S

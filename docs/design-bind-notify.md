@@ -204,9 +204,10 @@ root lookup, which is how zig-build's concurrent matrix saw 99 failures
 
 Kernel patch 0018 keeps the owner that the file's own users need: an
 attribute reply that names uid 0 no longer overwrites a non-root cached
-owner, and an entry introduced or refreshed by such a reply is left stale,
-so the next lookup by the process that really uses the file names that
-user. Root needs no cached owner for its own checks (`CAP_FOWNER`,
+owner, and an inode whose owner such a reply introduced is looked up again
+by the next process that really uses the file, which names that user.
+0018 did that by leaving the entry stale; 0020 marks the inode instead
+(File identity, below). Root needs no cached owner for its own checks (`CAP_FOWNER`,
 `CAP_DAC_OVERRIDE`), and non-root lookups keep their present effect, so
 what a real access names does not change. Nothing about the wire, the
 mount options or `default_permissions` moves: the kernel still enforces
@@ -224,10 +225,10 @@ but is not part of lane D30's change (`crates/`, `tests/`, `docs/`,
 `TODO.md`); it waits at `guest/kernel/patches/0018-fuse-virtiofs-keep-file-owner.patch`
 for a lane that may rebuild the kernel. Until that build, `tests/bind-owner.sh`
 fails, which is the reproduction. One trade-off belongs to that decision:
-leaving an entry stale costs the next access one LOOKUP, and an inode that
-only root has looked at stays root's until a user looks at it, so a
-root-only workload under a bind mount would re-look-up those entries
-instead of caching them; the cost was not measured. Handing a new inode
+an inode that only root has looked at stays root's until a user looks at
+it, and that user's next path walk through it costs one LOOKUP. Under
+0018 alone every path walk through such an entry, root's included, was a
+LOOKUP; 0020 limits it to processes that are not root. Handing a new inode
 its parent's cached identity instead needs no extra round trip but names a
 user for a file root created.
 A second consequence: because a reply naming root no longer replaces a
@@ -235,6 +236,43 @@ non-root cached owner, a root process in the guest that chowns a user's
 file to root keeps seeing the user as its owner until the entry is
 evicted. Apple's server never reported a file's real owner, so no answer
 it gives could show that change either.
+
+## File identity (2026-12-04)
+
+Apple's virtiofs server numbers inodes itself. The `st_ino` a container
+sees is a counter the server assigns (a Mac file with inode 557069391
+read back as 4977390), and a lookup that follows the guest's `FORGET` of a
+node gets the next number. A file's identity in the guest therefore lasts
+exactly as long as the guest keeps its inode. Linux expects `(st_dev,
+st_ino)` to name one file for as long as it exists, and programs compare
+`lstat` or `stat` of a path with `fstat` of the descriptor they open to
+detect a swap: GNU `cp` refuses the source as "replaced while being
+copied", and Python's `shutil.rmtree` refuses a directory as a symbolic
+link.
+
+Patch 0018 left each entry whose owner a root lookup named stale, and
+virtiofs deletes a stale dentry at its last `dput` (`delete_stale`), which
+evicts the inode and forgets the node. A root process therefore lost the
+inode after every path walk: `lstat`, `stat` and `fstat(open())` of one
+unchanged file reported three consecutive numbers, and the agent's own
+lookups for host change notifications did the same to files a container
+had just written, since those lookups are root's (CTRS-230). A descriptor
+held open kept the number steady, because it keeps the inode.
+
+Kernel patch 0020 keeps the entry's timeout from the server and marks the
+inode instead (`FUSE_I_OWNER_FROM_ROOT`). Only a path walk by a process
+that is not root looks a marked inode up again; the guest still holds the
+node, so the server answers with the same node and number, and the reply
+names that user. A reply that names a user that is not root clears the
+mark. Identity still ends where the guest evicts an inode on its own:
+0017's bound, memory reclaim, or an unlink. A file in use is never evicted.
+
+`tests/e2e.sh` checks it in the `bind-identity` cases: a root container
+compares the three identities of a Mac-made file and directory and of a
+file it rewrites 50 times, removes a Mac-made tree with `shutil.rmtree`,
+and runs GNU `cp` over a file it rewrote, 100 times; a non-root container
+repeats the probe after root's lookups; the container's own filesystem is
+the control.
 
 ## Remaining questions
 
