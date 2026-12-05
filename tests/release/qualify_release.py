@@ -4,6 +4,7 @@ Docker Engine as the oracle."""
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -15,12 +16,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, BinaryIO
 
 REPO = Path(__file__).resolve().parents[2]
 PROG = "tests/release/qualify_release.py"
@@ -102,7 +105,7 @@ def listed(sums_text: str) -> dict[str, str]:
     return found
 
 
-def pinned(pin: dict) -> dict[str, str]:
+def pinned(pin: dict[str, Any]) -> dict[str, str]:
     entries = [pin["guest"], *(asset for target in pin["targets"].values() for asset in target.values())]
     return {entry["archive"]: entry["sha256"] for entry in entries}
 
@@ -130,13 +133,9 @@ def download(url: str, dest: Path, problem: Callable[[str], str]) -> None:
     """Downloads url to dest, which appears only once problem(its sha256) is ""."""
     fd, part = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".part")
     try:
-        h = hashlib.sha256()
-        request = urllib.request.Request(url, headers={"User-Agent": "ctrs-release-qualify"})
-        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(request, timeout=120) as response:
-            while chunk := response.read(1 << 20):
-                h.update(chunk)
-                out.write(chunk)
-        why = problem(h.hexdigest())
+        with os.fdopen(fd, "wb") as out:
+            digest = waitable(lambda: copy_body(url, out))
+        why = problem(digest)
         if why:
             raise Refused(why)
         os.replace(part, dest)
@@ -144,6 +143,49 @@ def download(url: str, dest: Path, problem: Callable[[str], str]) -> None:
         raise Refused(f"downloading {url}: {e}") from e
     finally:
         Path(part).unlink(missing_ok=True)
+
+
+def copy_body(url: str, out: BinaryIO) -> str:
+    h = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": "ctrs-release-qualify"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            while chunk := response.read(1 << 20):
+                h.update(chunk)
+                out.write(chunk)
+    except (OSError, http.client.HTTPException) as e:
+        raise Refused(f"downloading {url}: {e}") from e
+    return h.hexdigest()
+
+
+def waitable[T](work: Callable[[], T]) -> T:
+    """Runs work on another thread while the main thread waits in short steps.
+
+    Python runs signal handlers only on the main thread, between bytecodes: a
+    signal that lands just before the main thread blocks in a socket read waits
+    until the read returns, which on a stalled download is the socket timeout.
+    The stop signals stay blocked while the thread starts, so a handler never
+    raises inside threading's own locks, and the thread inherits the block."""
+    done: list[T] = []
+    failed: list[Refused] = []
+
+    def run() -> None:
+        try:
+            done.append(work())
+        except Refused as e:
+            failed.append(e)
+
+    worker = threading.Thread(target=run, daemon=True)
+    unblocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        worker.start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)
+    while worker.is_alive():
+        worker.join(0.1)
+    if failed:
+        raise failed[0]
+    return done[0]
 
 
 def staged(final: Path, build: Callable[[Path], None]) -> None:
@@ -172,7 +214,10 @@ def fetch(args: argparse.Namespace) -> int:
         raise Refused("give --tag release-COMMIT (40 hex digits), or a --pin that names one")
     if pin is not None and pin.get("tag") != tag:
         raise Refused(f"the pin records {pin.get('tag')}, not {tag}")
-    expected = pinned(pin) if pin is not None else None
+    try:
+        expected = pinned(pin) if pin is not None else None
+    except (KeyError, TypeError, AttributeError) as e:
+        raise Refused(f"the pin {args.pin} lacks an archive or digest: {e!r}") from e
     dest = Path(args.dest or REPO / ".work/tmp/release" / tag).resolve()
     downloads = dest / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
@@ -210,7 +255,7 @@ def unpack(triple: str, downloads: Path, dest: Path) -> None:
 
     def guest(into: Path) -> None:
         tar = subprocess.run(["tar", "-xzf", str(downloads / GUEST), "-C", str(into), *GUEST_FILES],
-                             capture_output=True, text=True)
+                             check=False, capture_output=True, text=True)
         if tar.returncode != 0:
             raise Refused(f"unpacking {GUEST}: {tar.stderr.strip()}")
 
@@ -220,9 +265,9 @@ def unpack(triple: str, downloads: Path, dest: Path) -> None:
 
 
 def signed(ctrs: Path) -> None:
-    if subprocess.run(["codesign", "--verify", "--strict", str(ctrs)], capture_output=True).returncode != 0:
+    if subprocess.run(["codesign", "--verify", "--strict", str(ctrs)], check=False, capture_output=True).returncode != 0:
         raise Refused(f"{ctrs}: the signature does not verify")
-    shown = subprocess.run(["codesign", "-d", "--entitlements", ":-", str(ctrs)], capture_output=True, text=True)
+    shown = subprocess.run(["codesign", "-d", "--entitlements", ":-", str(ctrs)], check=False, capture_output=True, text=True)
     if "com.apple.security.virtualization" not in shown.stdout:
         raise Refused(f"{ctrs} lacks the com.apple.security.virtualization entitlement")
 
@@ -288,7 +333,7 @@ def report(results: Results) -> int:
 def run(argv: list[str], env: dict[str, str] | None = None, timeout: float = 600) -> str:
     """Runs a step of the cell; a failed step stops the run."""
     try:
-        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(argv, check=False, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         raise Refused(f"{shlex.join(argv)} did not finish within {timeout:.0f} s") from e
     except OSError as e:
@@ -301,7 +346,7 @@ def run(argv: list[str], env: dict[str, str] | None = None, timeout: float = 600
 def undo(argv: list[str], env: dict[str, str] | None = None, timeout: float = 300) -> None:
     """Runs a cleanup step; a failure is reported and the cleanup goes on."""
     try:
-        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(argv, check=False, env=env, capture_output=True, text=True, timeout=timeout)
         failed = done.returncode != 0 and f"exited {done.returncode}: {(done.stdout + done.stderr).strip()[-500:]}"
     except (OSError, subprocess.TimeoutExpired) as e:
         failed = str(e)
@@ -342,7 +387,7 @@ def suite_argv(suite: str) -> list[str]:
 def suite_output(argv: list[str], env: dict[str, str], cwd: Path | None) -> str:
     """A suite's merged output; a suite that runs past SUITE_TIMEOUT is stopped and reads as unfinished."""
     try:
-        return subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        return subprocess.run(argv, check=False, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace", timeout=SUITE_TIMEOUT).stdout
     except subprocess.TimeoutExpired as e:
         partial = e.stdout or b""
@@ -375,7 +420,7 @@ def system_path() -> list[str]:
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        return int(s.getsockname()[1])
 
 
 def macos(args: argparse.Namespace) -> int:
@@ -536,6 +581,7 @@ class Reference(argparse.ArgumentParser):
     """The top-level parser: its help is the reference to every command."""
 
     commands: dict[str, argparse.ArgumentParser]
+    runners: dict[str, Callable[[argparse.Namespace], int]]
 
     def format_help(self, formatter: argparse.HelpFormatter | None = None) -> str:
         formatter = formatter or self._get_formatter()
@@ -554,6 +600,7 @@ def parser() -> Reference:
     top = Reference(prog=PROG, description=INTRO, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False)
     top.add_argument("-h", "--help", action="help", help="show this reference; COMMAND -h shows one command's part")
     top.commands = {}
+    top.runners = {}
     sub = top.add_subparsers(dest="command", metavar="COMMAND", required=True, parser_class=argparse.ArgumentParser)
 
     def command(name: str, run_it: Callable[[argparse.Namespace], int], description: str,
@@ -561,8 +608,8 @@ def parser() -> Reference:
         page = sub.add_parser(name, prog=f"{PROG} {name}", description=description, epilog=f"example:\n  {example}",
                               formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False)
         page.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
-        page.set_defaults(run=run_it)
         top.commands[name] = page
+        top.runners[name] = run_it
         return page
 
     fetch_page = command("fetch", fetch, """\
@@ -634,14 +681,14 @@ def main(argv: list[str]) -> int:
     for sig in STOP_SIGNALS:
         signal.signal(sig, interrupted)
     try:
-        return args.run(args)
+        return cli.runners[args.command](args)
     except Refused as e:
         print(f"qualify_release: {e}", file=sys.stderr)
         return 1
     except Interrupted as e:
         print(f"qualify_release: stopped by {signal.Signals(e.signum).name}", file=sys.stderr, flush=True)
         signal.signal(e.signum, signal.SIG_DFL)
-        os.kill(os.getpid(), e.signum)
+        signal.raise_signal(e.signum)
         raise
 
 

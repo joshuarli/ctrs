@@ -21,8 +21,8 @@ TAG = "release-" + "ab" * 20
 TRIPLE = q.LINUX["amd64"]
 
 
-def run_cli(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=60)
+def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(SCRIPT), *argv], check=False, capture_output=True, text=True, timeout=60)
 
 
 def zipped(member: str, payload: bytes) -> bytes:
@@ -62,7 +62,7 @@ class Release:
                     release.stalled.set()
                     release.release_stall.wait(30)
 
-            def log_message(self, *_args: object) -> None:
+            def log_message(self, format: str, *args: object) -> None:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -142,7 +142,7 @@ class Help(unittest.TestCase):
         self.assertEqual(shown.stdout.count("-h, --help"), 1)
         for name, page in q.parser().commands.items():
             self.assertIn(f"command {name}\nusage: {q.PROG} {name}", shown.stdout)
-            self.assertIn(page.epilog, shown.stdout)
+            self.assertIn(page.epilog or "(no example)", shown.stdout)
         self.assertIn("exit status:", shown.stdout)
 
     def test_bare_invocation_prints_the_reference(self) -> None:
@@ -151,7 +151,7 @@ class Help(unittest.TestCase):
 
     def test_every_example_parses(self) -> None:
         for name, page in q.parser().commands.items():
-            words = shlex.split(page.epilog.removeprefix("example:"))
+            words = shlex.split((page.epilog or "").removeprefix("example:"))
             words = words[words.index(q.PROG) + 1:]
             self.assertEqual(q.parser().parse_args(words).command, name)
 
@@ -168,7 +168,7 @@ class Help(unittest.TestCase):
 
 
 class Fetch(Scratch):
-    def fetch(self, release: Release, *extra: str) -> subprocess.CompletedProcess:
+    def fetch(self, release: Release, *extra: str) -> subprocess.CompletedProcess[str]:
         return run_cli("fetch", "--tag", TAG, "--dest", str(self.dir / "rel"), "--target", TRIPLE,
                        "--base-url", release.url, *extra)
 
