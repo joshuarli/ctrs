@@ -13,6 +13,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import qualify_release as q
 
@@ -56,12 +57,44 @@ if command == "run":
         done(125, "Unable to find image '%s' locally\\n" % image)
     if "--rm" in argv:
         done(out="Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 900000000 1 800000000 1% /root-dir\\n")
-    state["containers"].append(argv[argv.index("--name") + 1])
+    name = argv[argv.index("--name") + 1]
+    state["containers"].append(name)
     state["volumes"] += [argv[i + 1].split(":")[0] for i, a in enumerate(argv) if a == "-v" and not argv[i + 1].startswith("/")]
+    state.setdefault("mounts", {})[name] = [argv[i + 1] for i, a in enumerate(argv) if a == "-v" and argv[i + 1].startswith("/")]
     done(out="0123\\n")
 if command == "exec":
-    if not any(c in argv for c in state["containers"]):
+    box = next((c for c in state["containers"] if c in argv), None)
+    if box is None:
         done(1, "No such container\\n")
+    inner = argv[argv.index(box) + 1:]
+    if inner[:1] == ["docker"]:
+        held = state.setdefault("held", {}).setdefault(box, [])
+        def host_path(path):
+            for spec in state["mounts"][box]:
+                src, dst = spec.split(":")[:2]
+                if path.startswith(dst + "/"):
+                    return src + path[len(dst):]
+            done(1, "%s is not mounted in %s\\n" % (path, box))
+        def missing(names):
+            return [n for n in names if n not in held]
+        sub, rest = inner[1], inner[2:]
+        if sub == "pull":
+            held.append(rest[-1])
+            done()
+        if sub == "tag" and not missing(rest[:1]):
+            held.append(rest[1])
+            done()
+        if sub == "rmi" and not missing(rest):
+            held[:] = [n for n in held if n not in rest]
+            done()
+        if sub == "save" and not missing(rest[2:]):
+            with open(host_path(rest[1]), "w") as out:
+                json.dump(rest[2:], out)
+            done()
+        if sub == "load" and os.path.exists(host_path(rest[-1])):
+            held.extend(json.load(open(host_path(rest[-1]))))
+            done()
+        done(1, "fake docker in %s: %s failed\\n" % (box, inner))
     if "--version" in argv:
         done(out="ctrs 0.0.0, build test\\n")
     if any(a.startswith("tests/") or "tests/" in a for a in argv):
@@ -295,26 +328,48 @@ class Fetch(Scratch):
 
 
 class LinuxCell(Scratch):
-    def test_runs_candidate_then_reference_and_leaves_nothing(self) -> None:
+    def cell(self, name: str, *extra: str) -> dict[str, Any]:
+        """Runs the linux cell's semantics suite on a fake Docker host; returns the fake's state."""
         bindir = self.dir / "rel" / TRIPLE
-        bindir.mkdir(parents=True)
-        for name in ("ctrs", "ctrs-init"):
-            (bindir / name).write_bytes(b"")
+        bindir.mkdir(parents=True, exist_ok=True)
+        for binary in ("ctrs", "ctrs-init"):
+            (bindir / binary).write_bytes(b"")
         fake = self.dir / "docker"
         fake.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}")
         fake.chmod(0o755)
-        state = self.dir / "docker-state.json"
+        state = self.dir / f"{name}.json"
         env = dict(os.environ, DOCKER_HOST="unix:///nonexistent.sock", FAKE_DOCKER_STATE=str(state))
         done = subprocess.run([sys.executable, str(SCRIPT), "linux", "--release", str(self.dir / "rel"), "--arch", "amd64",
-                               "--docker", str(fake), "--work", str(self.dir / "work"), "--suite", "semantics",
-                               "--min-free-gib", "0"], check=False, capture_output=True, text=True, env=env, timeout=120)
+                               "--docker", str(fake), "--work", str(self.dir / name), "--suite", "semantics",
+                               "--min-free-gib", "0", *extra], check=False, capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("semantics: candidate 3 passed, 0 failed, 0 skipped; reference 3 passed", done.stdout)
         left = json.loads(state.read_text())
         self.assertEqual((left["images"], left["containers"], left["volumes"]), ([], [], []))
-        runs = [call[call.index("--name") + 1] for call in left["calls"] if call[0] == "run" and "--name" in call]
+        return left
+
+    def test_runs_candidate_then_reference_and_leaves_nothing(self) -> None:
+        calls = self.cell("plain")["calls"]
+        runs = [call[call.index("--name") + 1] for call in calls if call[0] == "run" and "--name" in call]
         self.assertEqual([name.rsplit("-", 1)[1] for name in runs], ["candidate", "reference"])
 
+    def test_every_engine_loads_one_image_archive_that_the_first_run_makes(self) -> None:
+        images = self.dir / "base-images.tar"
+        for name, pulled in (("first", [f"{q.MIRROR}/{image}" for image in q.BASE_IMAGES]), ("again", [])):
+            with self.subTest(name):
+                steps = []
+                for call in self.cell(name, "--images", str(images))["calls"]:
+                    box = next((a for a in call if a.endswith(("-candidate", "-reference"))), "")
+                    after = call[call.index(box) + 1:] if call[0] == "exec" and box else []
+                    if after[:1] == ["docker"]:
+                        steps.append((box.rsplit("-", 1)[1], after[1], after[-1]))
+                    elif any("tests/" in a for a in after):
+                        steps.append((box.rsplit("-", 1)[1], "suite", ""))
+                self.assertEqual([image for _, step, image in steps if step == "pull"], pulled)
+                self.assertEqual([(engine, step) for engine, step, _ in steps if step in ("load", "suite")],
+                                 [("candidate", "load"), ("candidate", "suite"), ("reference", "load"), ("reference", "suite")])
+                self.assertEqual(json.loads(images.read_text()), list(q.BASE_IMAGES))
+                self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith(".")), [])
 
 if __name__ == "__main__":
     unittest.main()

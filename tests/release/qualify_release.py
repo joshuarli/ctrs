@@ -40,6 +40,11 @@ TOOLS = ("bash bzip2 coreutils curl diffutils docker-cli-compose file findutils 
          "netcat-openbsd openssl perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
 LINUX_SOCKET = "/run/ctrs/docker.sock"
 LINUX_DATA = "/var/lib/ctrs-engine"
+MIRROR = "public.ecr.aws/docker/library"
+BASE_IMAGES = ("alpine:3.21", "alpine:3.22", "alpine:3.23", "alpine:latest", "busybox:1.36", "busybox:latest", "debian:13",
+               "httpd:2.4-alpine", "nginx:alpine", "node:22-alpine", "postgres:17-alpine", "python:3.13-alpine",
+               "redis:7-alpine", "registry:2")
+IN_BOX_IMAGES = "/rq-images"
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 INTRO = """\
@@ -62,6 +67,14 @@ On macOS e2e runs on the candidate alone, because its published-port and
 Mac-boundary checks need the engine on the Mac, so every e2e failure there
 blocks. A run prints each suite's counts and blockers and keeps each
 suite's log in its --work directory.
+
+--images FILE loads one archive of the suites' base images into every
+engine, candidate and reference, before its suites, so the suites pull
+them from no registry. When FILE does not exist yet the first engine makes
+it: it pulls each image once from public.ecr.aws/docker/library, names it
+as on Docker Hub and saves them all. Give one FILE to every cell of an
+architecture and to later runs. The suites' own pull checks still reach
+Docker Hub.
 
 Ctrl-C or SIGTERM stops the run at the current step, removes the engines,
 containers, volumes and images it made (unless --keep) and dies by the
@@ -425,6 +438,33 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def preload(cli: list[str], env: dict[str, str] | None, images: Path, seen: Callable[[Path], str]) -> None:
+    """Loads images into the engine cli talks to, which sees a host path p as seen(p); a missing archive is made
+    there first, and the engine then loads it like every other."""
+    if not images.exists():
+        for name in BASE_IMAGES:
+            run(cli + ["pull", "-q", f"{MIRROR}/{name}"], env, timeout=1800)
+            run(cli + ["tag", f"{MIRROR}/{name}", name], env)
+            run(cli + ["rmi", f"{MIRROR}/{name}"], env)
+        part = images.with_name(f".{images.name}.{os.getpid()}.part")
+        try:
+            run(cli + ["save", "-o", seen(part), *BASE_IMAGES], env, timeout=1800)
+            os.replace(part, images)
+        finally:
+            part.unlink(missing_ok=True)
+        run(cli + ["rmi", *BASE_IMAGES], env)
+    run(cli + ["load", "-q", "-i", seen(images)], env, timeout=1800)
+
+
+def images_file(args: argparse.Namespace) -> Path | None:
+    if not args.images:
+        return None
+    images = Path(args.images).resolve()
+    if not images.parent.is_dir():
+        raise Refused(f"{images.parent} is not a directory")
+    return images
+
+
 def macos(args: argparse.Namespace) -> int:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise Refused("the macos cell runs on Apple silicon")
@@ -436,6 +476,7 @@ def macos(args: argparse.Namespace) -> int:
     docker = shutil.which(args.docker)
     if docker is None:
         raise Refused(f"no Docker CLI at {args.docker}")
+    images = images_file(args)
     work = Path(args.work or REPO / ".work/tmp/release-qualify/macos").resolve()
     require_free(work.parent if work.parent.exists() else REPO, args.min_free_gib)
     fresh(work)
@@ -461,6 +502,8 @@ def macos(args: argparse.Namespace) -> int:
     try:
         print(run([str(ctrs), "--version"], env).strip(), flush=True)
         run([str(ctrs), "engine", "start"], env, timeout=300)
+        if images:
+            preload(on_cand, env, images, str)
         cands = {}
         for suite in args.suite:
             extra = {"ENGINE_RESTART": f"{shlex.quote(str(ctrs))} engine restart"} if suite == "restart" else {}
@@ -475,6 +518,8 @@ def macos(args: argparse.Namespace) -> int:
             relay = subprocess.Popen([sys.executable, str(REPO / "tests/client/relay.py"), f"unix:{ref_sock}",
                                       f"tcp:127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             wait_until(lambda: answers(ref_sock), 180, "the reference Docker Engine did not answer")
+            if images:
+                preload([docker, "-H", f"unix://{ref_sock}"], env, images, str)
             restart_ref = (f"{shlex.join(on_cand)} restart -t 60 {ref} >/dev/null && i=0 && "
                            f"until {shlex.quote(docker)} -H unix://{ref_sock} info >/dev/null 2>&1; do "
                            "i=$((i + 1)); [ $i -lt 180 ] || exit 1; sleep 1; done")
@@ -503,6 +548,10 @@ def macos(args: argparse.Namespace) -> int:
     return report(results)
 
 
+def in_box(path: Path) -> str:
+    return f"{IN_BOX_IMAGES}/{path.name}"
+
+
 def linux(args: argparse.Namespace) -> int:
     release = Path(args.release).resolve()
     bindir = release / LINUX[args.arch]
@@ -520,13 +569,15 @@ def linux(args: argparse.Namespace) -> int:
         raise Refused(f"{host} is a ctrs engine; the cell's containers go on a Docker Engine")
     if server != f"linux/{args.arch}":
         raise Refused(f"{host} is {server}, not linux/{args.arch}")
+    images = images_file(args)
     work = Path(args.work or REPO / f".work/tmp/release-qualify/linux-{args.arch}").resolve()
     require_free(work.parent if work.parent.exists() else REPO, args.min_free_gib)
     fresh(work)
     prefix = f"rq{os.getpid()}"
     image = f"{prefix}-tools:1"
     common = ["run", "-d", "--privileged", "--cpus", args.cpus, "--memory", args.memory,
-              "--entrypoint", "/sbin/tini-static", "-v", f"{REPO}:/src:ro"]
+              "--entrypoint", "/sbin/tini-static", "-v", f"{REPO}:/src:ro",
+              *(["-v", f"{images.parent}:{IN_BOX_IMAGES}"] if images else [])]
     in_suite = ["sh", "-c", 'mkdir -p "$TMPDIR" && exec "$@"', "suite"]
     results: Results = {}
     made: list[list[str]] = []
@@ -553,6 +604,8 @@ def linux(args: argparse.Namespace) -> int:
                   "-e", "CTRS_BINARY=/opt/ctrs/ctrs"]
         print(run([docker, "exec", cand, "/opt/ctrs/ctrs", "--version"]).strip(), flush=True)
         run([docker, "exec", *inside, cand, "/opt/ctrs/ctrs", "engine", "start"], timeout=300)
+        if images:
+            preload([docker, "exec", "-e", f"DOCKER_HOST=unix://{LINUX_SOCKET}", cand, "docker"], None, images, in_box)
         cands = {}
         for suite in args.suite:
             extra = ["-e", "ENGINE_RESTART=/opt/ctrs/ctrs engine restart"] if suite == "restart" else []
@@ -566,6 +619,8 @@ def linux(args: argparse.Namespace) -> int:
         start_ref = "setsid sh -c '/usr/local/sbin/devbox-init >>/var/log/dockerd.log 2>&1' </dev/null &"
         ready_ref = "i=0; until docker info >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 360 ] || exit 1; sleep 0.5; done"
         run([docker, "exec", ref, "sh", "-c", f"{start_ref} {ready_ref}"], timeout=300)
+        if images:
+            preload([docker, "exec", ref, "docker"], None, images, in_box)
         restart_ref = ("pid=$(cat /var/run/docker.pid) && kill $pid && while kill -0 $pid 2>/dev/null; do sleep 0.2; done && "
                        f"{start_ref} {ready_ref}")
         ref_inside = ["-e", "CTRS_SOCKET=/var/run/docker.sock", "-e", "TMPDIR=/tmp/rq"]
@@ -669,6 +724,8 @@ local to it.""",
         page.add_argument("--min-free-gib", metavar="GIB", type=float, default=40,
                           help="refuse to start below this much free space where the run writes (default: %(default)s)")
         page.add_argument("--keep", action="store_true", help="keep the engines, containers and scratch for inspection")
+        page.add_argument("--images", metavar="FILE",
+                          help="an archive of the suites' base images to load into every engine, made if missing (default: none)")
     return top
 
 
