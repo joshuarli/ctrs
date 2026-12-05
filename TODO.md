@@ -91,15 +91,6 @@ Next: 235
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-217 · P3 · Agent take-over treats an empty or unparsable agent.lock as a live engine and trusts a recorded pid
-
-- **Area:** engine · service · Linux host
-- **Where:** crates/ctrs-init/src/linux/mod.rs take_over_from
-- **Problem:** take_over reads the holder's pid from agent.lock; an empty or unparsable file is treated as a live engine, and the recorded pid is signalled (SIGTERM, SIGKILL) without checking it is still the process holding the lock, so a reused pid could be an unrelated process. Found while fixing CTRS-211.
-- **Recommendation:** Identify the holder from the lock itself (/proc/locks or F_OFD_GETLK) rather than the file's text before signalling, and treat an unreadable file as unknown, not live.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-218 · P3 · docker load re-points a name to a rootless record when manifest.json names another platform than index.json
 
 - **Area:** engine · images
