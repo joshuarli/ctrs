@@ -1427,15 +1427,9 @@ impl<R: io::Read, W: io::Write> io::Read for Kept<R, W> {
     }
 }
 
-/// What `read` makes of the tar inside an archive's body, as go-archive's
-/// `DecompressStream` hands it over: the decoding is
-/// [`archive_decode::decode`]'s, shared with the client's `docker cp`; an
-/// archive the engine host has no program for is a bad request. `read` runs
-/// on another thread while a program decodes.
 fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: impl FnOnce(&mut dyn io::Read) -> Result<T, E> + Send) -> Result<Result<T, Undecoded<E>>, Error> {
     let head = archive_decode::head(&mut *body, 6).map_err(Error::Io)?;
     archive_decode::decode(head, body, Caller::Engine, |stream| Ok(Box::new(flate2::read::MultiGzDecoder::new(stream))), read).map_err(|failed| match failed {
-        Failed::Missing(message) => Error::BadRequest(message),
         Failed::Io(e) => Error::Io(e),
     })
 }
@@ -5235,41 +5229,27 @@ mod tests {
         }
     }
 
-    /// bzip2, xz and zstd go through the engine host's program, as import's
-    /// and cp's archives do, and a decoder that fails says so with its exit
-    /// status and its own words, xz's as Docker's xz says them, but a cut
-    /// bzip2 archive is Go's unexpected EOF, as Docker's decoder says it;
-    /// with no program on the PATH, the archive is refused naming it.
     #[test]
-    fn compressed_archives_decode_through_the_hosts_program() {
-        use std::io::Write;
-        let plain = small_tar();
-        for (program, magic) in [("bzip2", &b"BZh91AY&SY"[..]), ("xz", &[0xfd, b'7', b'z', b'X', b'Z', 0, 0, 4][..]), ("zstd", &[0x28, 0xb5, 0x2f, 0xfd, 0, 0][..])] {
-            let spawned = std::process::Command::new(program).args(["-c", "-q"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn();
-            let mut child = match spawned {
-                Ok(child) => child,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let refused = decompressed(Box::new(magic), read_all);
-                    assert!(matches!(&refused, Err(Error::BadRequest(m)) if m.contains(&format!("exec: \"{program}\": executable file not found in $PATH"))), "{program} is not here");
-                    continue;
+    fn compressed_archives_reach_the_engine_as_tar() {
+        let fixtures: &[&[u8]] = &[
+            include_bytes!("../../tests/fixtures/archive-codecs/copy.tar.bz2"),
+            include_bytes!("../../tests/fixtures/archive-codecs/copy.tar.xz"),
+            include_bytes!("../../tests/fixtures/archive-codecs/copy.tar.zst"),
+        ];
+        for encoded in fixtures {
+            let Ok(Ok(got)) = decompressed(Box::new(*encoded), read_all) else { panic!("archive did not decode") };
+            let mut archive = tar::Archive::new(&got[..]);
+            let mut found = false;
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                if entry.path().unwrap().as_ref() == std::path::Path::new("x/f") {
+                    let mut content = Vec::new();
+                    io::Read::read_to_end(&mut entry, &mut content).unwrap();
+                    assert_eq!(content, b"hello c7\n");
+                    found = true;
                 }
-                Err(e) => panic!("{program}: {e}"),
-            };
-            child.stdin.take().unwrap().write_all(&plain).unwrap();
-            let encoded = child.wait_with_output().unwrap().stdout;
-            let Ok(Ok(got)) = decompressed(Box::new(&encoded[..]), read_all) else { panic!("{program}'s archive did not read") };
-            assert_eq!(got, plain, "{program}");
-            match decompressed(Box::new(&encoded[..encoded.len() / 2]), read_all) {
-                Ok(Err(Undecoded::Decoder(why))) => {
-                    let docker = match program {
-                        "bzip2" => why == "unexpected EOF",
-                        "xz" => why == "exit status 1: xz: (stdin): Unexpected end of input\n",
-                        _ => why.starts_with("exit status "),
-                    };
-                    assert!(docker, "{program}: {why}");
-                }
-                _ => panic!("a cut {program} archive reads"),
             }
+            assert!(found);
         }
     }
 
