@@ -762,10 +762,9 @@ pub fn gateway_endpoints(eps: &[GatewayEndpoint]) -> (Option<usize>, Option<usiz
     (first(|e| e.gw4.is_some()), first(|e| e.gw6.is_some()))
 }
 
-/// A registered endpoint: which namespace it is in, whose process to enter
-/// it by, and the endpoint itself.
+/// A registered endpoint: the container's first process, whose namespace
+/// it is in, and the endpoint itself.
 struct Registered {
-    netns: u64,
     pid: libc::pid_t,
     endpoint: GatewayEndpoint,
 }
@@ -773,27 +772,24 @@ struct Registered {
 /// The endpoints of running containers, by host-side veth. Kept so that a
 /// disconnected endpoint's default route can move to the next one with the
 /// container still running: the host knows the priorities of all its
-/// endpoints and the guest only has to apply the choice again.
+/// endpoints and the guest only has to apply the choice again. A
+/// container's endpoints are told apart by its first process: no other
+/// process has that pid until the agent reaps it, and `forget_container`
+/// drops them then. A namespace's inode number would not do, as the next
+/// namespace made takes it as soon as the namespace is gone.
 static GATEWAYS: std::sync::Mutex<Vec<(String, Registered)>> = std::sync::Mutex::new(Vec::new());
-
-fn netns_inode(f: &std::fs::File) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    f.metadata().map_or(0, |m| m.ino())
-}
 
 /// Notes the endpoint on `host_ifname` and gives the container the default
 /// routes its endpoints' priorities ask for. `mac` is the interface's, and
 /// `index` its index in the container's namespace.
 #[expect(clippy::too_many_arguments, reason = "an endpoint's namespace, interface, addresses and priority are set up together")]
 fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, endpoint: GatewayEndpoint, index: i32, mac: [u8; 6], ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>) -> io::Result<()> {
-    let netns = netns_inode(netns);
     {
         let mut gateways = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
         gateways.retain(|(v, _)| v != host_ifname);
-        gateways.push((host_ifname.to_owned(), Registered { netns, pid, endpoint }));
+        gateways.push((host_ifname.to_owned(), Registered { pid, endpoint }));
     }
-    let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
-    if let Err(e) = apply_gateways(&ns) {
+    if let Err(e) = apply_gateways(netns, pid) {
         forget_endpoint(host_ifname);
         return Err(e);
     }
@@ -801,7 +797,7 @@ fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str,
     // neighbour that still holds the address's last MAC (an address is
     // reused at once, with a new random MAC) updates its entry now instead
     // of losing the container's packets until the entry expires.
-    if let Err(e) = announce(&ns, index, mac, ip, ip6) {
+    if let Err(e) = announce(netns, index, mac, ip, ip6) {
         eprintln!("ctrs-init: announcing the endpoint's address: {e}");
     }
     Ok(())
@@ -812,16 +808,22 @@ fn forget_endpoint(host_ifname: &str) -> Option<Registered> {
     gateways.iter().position(|(v, _)| v == host_ifname).map(|i| gateways.remove(i).1)
 }
 
-/// Applies the default-gateway choice to every endpoint in `netns`: the
-/// default routes go on the endpoints `gateway_endpoints` picks, or nowhere
-/// when none has a gateway of that family.
-fn apply_gateways(netns: &std::fs::File) -> io::Result<()> {
-    let ino = netns_inode(netns);
+/// Forgets every endpoint of the container whose first process is `pid`,
+/// which the agent has just reaped: the pid may be another's from now on.
+pub fn forget_container(pid: libc::pid_t) {
+    GATEWAYS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, r)| r.pid != pid);
+}
+
+/// Applies the default-gateway choice to the endpoints of the container
+/// whose first process is `pid`, in its namespace `netns`: the default
+/// routes go on the endpoints `gateway_endpoints` picks, or nowhere when
+/// none has a gateway of that family.
+fn apply_gateways(netns: &std::fs::File, pid: libc::pid_t) -> io::Result<()> {
     let eps: Vec<GatewayEndpoint> = GATEWAYS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|(_, r)| r.netns == ino)
+        .filter(|(_, r)| r.pid == pid)
         .map(|(_, r)| r.endpoint.clone())
         .collect();
     if eps.is_empty() {
@@ -833,32 +835,14 @@ fn apply_gateways(netns: &std::fs::File) -> io::Result<()> {
     if let (Some(i), Some(gateway)) = (gw4, gw4.and_then(|i| eps[i].gw4))
         && let Some(index) = index_of(&eps[i].ifname)
     {
-        with_retry(|| netlink::set_default_route(&mut nl, index, gateway))?;
+        netlink::set_default_route(&mut nl, index, gateway)?;
     }
     if let (Some(i), Some(gateway)) = (gw6, gw6.and_then(|i| eps[i].gw6))
         && let Some(index) = index_of(&eps[i].ifname)
     {
-        with_retry(|| netlink::set_default_route6(&mut nl, index, gateway))?;
+        netlink::set_default_route6(&mut nl, index, gateway)?;
     }
     Ok(())
-}
-
-/// Runs a route request, asking again while the kernel says ENETUNREACH: for
-/// a moment a new veth's bridge port may not forward yet, so the gateway is
-/// not yet reachable through it (moby waits for a route the same way before
-/// it sends an NA).
-fn with_retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let mut last = None;
-    for attempt in 0..50 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-        match f() {
-            Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => last = Some(e),
-            r => return r,
-        }
-    }
-    Err(last.expect("ENETUNREACH is retried"))
 }
 
 /// Docker 28's gratuitous ARP: an ARP request for the sender's own address,
@@ -1050,9 +1034,6 @@ static RETIRED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 /// to the old namespace, and that answered with resets (a download that
 /// broke mid-TLS or stalled).
 pub fn retire(veths: &[String]) {
-    for v in veths {
-        forget_endpoint(v);
-    }
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(veths);
 }
 
@@ -1104,10 +1085,10 @@ pub fn detach(host_ifname: &str) -> io::Result<()> {
     let mut host = Netlink::open(libc::NETLINK_ROUTE)?;
     let dropped = forget_endpoint(host_ifname);
     let r = netlink::delete_link(&mut host, host_ifname);
-    if let Some(Registered { netns, pid, .. }) = dropped
-        && GATEWAYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, g)| g.netns == netns)
+    if let Some(Registered { pid, .. }) = dropped
+        && GATEWAYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, g)| g.pid == pid)
     {
-        match std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| io::Error::new(e.kind(), format!("network namespace: {e}"))).and_then(|ns| apply_gateways(&ns)) {
+        match std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| io::Error::new(e.kind(), format!("network namespace: {e}"))).and_then(|ns| apply_gateways(&ns, pid)) {
             Ok(()) => {}
             // The container is exiting: its namespace, and its routes, go with it.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1238,5 +1219,79 @@ mod tests {
         ctrs_proto::encode_net_attach::<&str>(&mut buf, "c1", "eth1", "ctrs2", [10, 5, 0, 2], 24, [10, 5, 0, 1], &[], &[]);
         let Ok(ctrs_proto::Msg::NetAttach { net, .. }) = ctrs_proto::decode(&buf) else { panic!() };
         assert_eq!(Ip6::from_opts(net.opts), None);
+    }
+
+    /// A fresh network namespace, made on a thread of its own.
+    fn scratch_netns() -> std::fs::File {
+        std::thread::spawn(|| {
+            // SAFETY: unshare with a valid flag; only this short-lived thread changes namespace.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "{}", io::Error::last_os_error());
+            std::fs::File::open("/proc/thread-self/ns/net").unwrap()
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// A thread of `scope` that stays in `netns` until the returned sender
+    /// is dropped, as a container's first process stays in its namespace;
+    /// its id stands for that process's.
+    fn resident<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, netns: &std::fs::File) -> (libc::pid_t, std::sync::mpsc::Sender<()>) {
+        let ns = netns.try_clone().unwrap();
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap();
+            // SAFETY: a plain getter.
+            id_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = stop_rx.recv();
+        });
+        (id_rx.recv().expect("the resident thread's id"), stop_tx)
+    }
+
+    /// Plugs the container whose first process is `pid` into network
+    /// `name`, 10.219.`net`.0/24 on a bridge of its own in `host`.
+    fn plug(bridges: &mut Bridges, host: &std::fs::File, pid: libc::pid_t, net: u8, name: &str) -> io::Result<()> {
+        let opt = format!("{NETWORK}={name}");
+        let mut frame = Vec::new();
+        ctrs_proto::encode_net_attach::<&str>(&mut frame, "c219", "eth0", &format!("ctrs219n{net}"), [10, 219, net, 2], 24, [10, 219, net, 1], &[], &[&opt]);
+        let Ok(ctrs_proto::Msg::NetAttach { net: n, .. }) = ctrs_proto::decode(&frame) else { panic!("a NetAttach frame") };
+        netlink::in_netns(host, || attach(bridges, n.bridge, &format!("kv219n{net}"), pid, n.ip, n.prefix, n.gateway, None, None, Plug::from_opts(n.opts), n.opts, &Iface::from_opts(n.opts, 0)))
+    }
+
+    /// A network namespace's inode number goes to the next namespace made
+    /// once it is gone, while the endpoints of the container that had it can
+    /// still be registered: one whose start failed after its network was
+    /// set up, or one that exited and is not torn down yet. A container
+    /// given that number had its default route chosen among those endpoints
+    /// as well, through a gateway its own interface does not reach, and
+    /// failed to start with ENETUNREACH. Here both containers' processes
+    /// are in one namespace, which is what the reused number made of them.
+    /// Needs root (network namespaces, bridges, nf_tables).
+    #[test]
+    fn a_container_is_routed_by_its_own_endpoints_alone() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let host = scratch_netns();
+        let shared = scratch_netns();
+        let (deleted, started, route) = std::thread::scope(|scope| {
+            let (gone, _stop_gone) = resident(scope, &shared);
+            let (fresh, _stop_fresh) = resident(scope, &shared);
+            let mut bridges = Bridges::default();
+            plug(&mut bridges, &host, gone, 1, "alpha").expect("the first container's network");
+            let deleted = netlink::in_netns(&host, || netlink::delete_link(&mut Netlink::open(libc::NETLINK_ROUTE)?, "kv219n1"));
+            let started = plug(&mut bridges, &host, fresh, 2, "bravo");
+            let route = netlink::in_netns(&shared, netlink::default_v4_route);
+            let _ = netlink::in_netns(&host, || {
+                let _ = detach("kv219n1");
+                detach("kv219n2")
+            });
+            (deleted, started, route)
+        });
+        deleted.expect("the first container's interface is gone");
+        started.expect("the second container's network");
+        assert_eq!(route.map(|(_, gateway)| gateway).ok(), Some([10, 219, 2, 1]), "the default route is the second container's own gateway");
     }
 }

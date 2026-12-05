@@ -22,10 +22,9 @@ impl UsageWorker {
         // SAFETY: pipe2 returned two fresh descriptors, each owned once.
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         super::sys::set_nonblocking(read.as_raw_fd())?;
-        // SAFETY: the agent is single-threaded and the child owns its result pipe.
-        let pid = unsafe { libc::fork() };
+        // SAFETY: the child measures, writes its result pipe and exits.
+        let pid = unsafe { super::sys::fork() }?;
         if pid == 0 { usage_child(layers, containers, volumes, write); }
-        if pid < 0 { return Err(io::Error::last_os_error()); }
         Ok(Self { pid, read, bytes: Vec::new(), eof: false, status: None, error: None })
     }
 
@@ -106,6 +105,7 @@ fn usage_child(layers: &Path, containers: &Path, volumes: &Path, write: OwnedFd)
 
 #[cfg(test)]
 mod tests {
+    use super::super::sys::in_one_thread;
     use super::UsageWorker;
 
     #[test]
@@ -114,24 +114,49 @@ mod tests {
         std::fs::create_dir_all(root.join("layers/one")).unwrap();
         std::fs::create_dir_all(root.join("containers")).unwrap();
         std::fs::create_dir_all(root.join("volumes")).unwrap();
-        let before = std::fs::read_dir("/proc/self/task").unwrap().count();
-        let mut worker = UsageWorker::start(&root.join("layers"), &root.join("containers"), &root.join("volumes")).unwrap();
-        assert_eq!(std::fs::read_dir("/proc/self/task").unwrap().count(), before);
-        let mut poll = libc::pollfd { fd: worker.fd(), events: libc::POLLIN, revents: 0 };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !worker.complete() {
-            assert!(std::time::Instant::now() < deadline, "usage helper did not finish");
-            // SAFETY: poll points at one initialized descriptor for a bounded wait.
-            assert!(unsafe { libc::poll(&raw mut poll, 1, 50) } >= 0);
-            worker.read_ready().unwrap();
+        in_one_thread(std::time::Duration::from_secs(10), || {
+            let mut worker = UsageWorker::start(&root.join("layers"), &root.join("containers"), &root.join("volumes")).unwrap();
+            assert_eq!(super::super::sys::threads().unwrap(), 1);
+            let mut poll = libc::pollfd { fd: worker.fd(), events: libc::POLLIN, revents: 0 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !worker.complete() {
+                assert!(std::time::Instant::now() < deadline, "usage helper did not finish");
+                // SAFETY: poll points at one initialized descriptor for a bounded wait.
+                assert!(unsafe { libc::poll(&raw mut poll, 1, 50) } >= 0);
+                worker.read_ready().unwrap();
+                let mut status = 0;
+                // SAFETY: waitpid observes only this test's child without blocking.
+                let pid = unsafe { libc::waitpid(worker.pid(), &raw mut status, libc::WNOHANG) };
+                if pid > 0 { worker.reaped(status); }
+            }
+            let frame = worker.finish().unwrap();
+            let ctrs_proto::Msg::Usage(lines) = ctrs_proto::decode(&frame).unwrap() else { panic!("expected usage") };
+            assert!(lines.iter().any(|line| line.starts_with("l one ")));
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An agent that has gained a thread starts no usage helper: the query
+    /// fails with the reason instead of forking a copy that could hold a lock
+    /// the other thread had taken.
+    #[test]
+    fn a_usage_helper_is_not_forked_from_an_agent_with_another_thread() {
+        let root = std::env::temp_dir().join(format!("ctrs-usage-threads-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("layers")).unwrap();
+        in_one_thread(std::time::Duration::from_secs(10), || {
+            let (release, parked) = std::sync::mpsc::channel::<()>();
+            let other = std::thread::spawn(move || parked.recv());
+            let refused = match UsageWorker::start(&root.join("layers"), &root.join("containers"), &root.join("volumes")) {
+                Ok(_) => panic!("a usage helper was forked from an agent with two threads"),
+                Err(e) => e,
+            };
+            assert!(refused.to_string().contains("fork refused: the agent has 2 threads"), "{refused}");
             let mut status = 0;
-            // SAFETY: waitpid observes only this test's child without blocking.
-            let pid = unsafe { libc::waitpid(worker.pid(), &raw mut status, libc::WNOHANG) };
-            if pid > 0 { worker.reaped(status); }
-        }
-        let frame = worker.finish().unwrap();
-        let ctrs_proto::Msg::Usage(lines) = ctrs_proto::decode(&frame).unwrap() else { panic!("expected usage") };
-        assert!(lines.iter().any(|line| line.starts_with("l one ")));
+            // SAFETY: a non-blocking probe for any child at all.
+            assert_eq!(unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) }, -1, "a refused fork left a child");
+            drop(release);
+            other.join().unwrap().unwrap_err();
+        });
         let _ = std::fs::remove_dir_all(root);
     }
 
