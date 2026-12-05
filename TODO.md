@@ -109,15 +109,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-219 · P3 · Adding a new endpoint's default route fails intermittently with ENETUNREACH under load
-
-- **Area:** engine · networks
-- **Where:** crates/ctrs-init/src/linux/net.rs gateway selection (the 2 s retry around the default route)
-- **Problem:** With GwPriority gateway selection (CTRS-193) the agent sometimes gets ENETUNREACH adding a fresh endpoint's default route on a heavily loaded host; the lane added a retry of up to 2 s and did not isolate the cause (likely the route added before the interface's address or link is up).
-- **Recommendation:** Find the ordering that makes the gateway unreachable (address and link state at route time), fix the order, and remove the retry.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
 
 - **Area:** bind mounts · virtiofs
@@ -153,15 +144,6 @@ Next: 235
 - **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
 - **Fix with:** none
 - **Effort:** S
-
-### CTRS-234 · P3 · Buildx cancels large OCI exports after assembling manifests
-
-- **Area:** BuildKit export
-- **Where:** docs/compatibility.md (Buildx exporter matrix); laputa-systems/xsh@791af0086996d440976e30e067a6aa38bf64e153:Dockerfile.test
-- **Problem:** On the Linux x86-64 ctrs engine with buildx v0.38.0, `docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --output type=oci,dest=export.tar -f Dockerfile.test .` for the pinned XSH Dockerfile reaches manifest export, then exits 130 with `failed to copy: failed to send write: context canceled`. OCI directory export and single-platform amd64 tar export also cancel. A build into the local image store (`--output type=image,name=xsh-test:export`) followed by `docker image save -o export.tar xsh-test:export` produces the complete two-platform image.
-- **Recommendation:** Trace cancellation across the BuildKit exporter session after manifest creation and add a conformance case that verifies a complete OCI layout for a large build result. Verify the archived blob digests and platform manifests on success.
-- **Fix with:** root-cause
-- **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 

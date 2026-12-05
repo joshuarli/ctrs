@@ -1330,6 +1330,7 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
         if pid <= 0 {
             return;
         }
+        super::net::forget_container(pid);
         if let Some(worker) = usage.as_deref_mut().filter(|worker| worker.pid() == pid) {
             worker.reaped(status);
             continue;
