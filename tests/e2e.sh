@@ -657,6 +657,28 @@ t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,tar
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
 t bind-v-creates "made" "$BASH" -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
+# One file keeps one (st_dev, st_ino) through lstat, stat and fstat of an
+# open descriptor, across lookups, opens and rewrites (CTRS-230). On macOS
+# the virtiofs server numbers inodes itself and renumbers a file the guest
+# has forgotten, and the guest forgot every file a root lookup had named
+# (guest/kernel/patches/0020): GNU cp refused a file it had just written as
+# "replaced while being copied" and Python's rmtree refused real
+# directories as symbolic links. The container's own filesystem is the
+# control for the probe itself; the second run is a user that is not root,
+# whose path walks look up again what root looked up first.
+IDENTITY_MOUNT="$LIB/file_identity.py:/file_identity.py:ro"
+IDENT=$(scratch_dir)
+mkdir -p "$IDENT/dir" "$IDENT/tree/a/b" "$IDENT/tree-user/a/b"
+echo x > "$IDENT/file"; echo x > "$IDENT/tree/a/b/f"; echo x > "$IDENT/tree-user/a/b/f"
+chmod 0777 "$IDENT"; chmod -R 0777 "$IDENT/tree-user"
+t bind-identity "identity ok" $D run --rm -v "$IDENT:/w" -v "$IDENTITY_MOUNT" python:3.13-alpine python3 /file_identity.py /w tree
+t bind-identity-user "identity ok" $D run --rm -u 1000:1000 -v "$IDENT:/w" -v "$IDENTITY_MOUNT" python:3.13-alpine python3 /file_identity.py /w tree-user
+t bind-identity-rmtree "removed" "$BASH" -c "[ ! -e \"$IDENT/tree\" ] && [ ! -e \"$IDENT/tree-user\" ] && echo removed"
+t bind-identity-local-control "identity ok" $D run --rm -v "$IDENTITY_MOUNT" python:3.13-alpine sh -c 'mkdir -p /c/dir /c/tree/a/b && echo x > /c/file && echo x > /c/tree/a/b/f && python3 /file_identity.py /c tree'
+CP_LOOP='for i in $(seq 100); do echo $i > a.tmp; cp a.tmp a || exit 1; done; echo copied 100'
+t bind-identity-gnu-cp "copied 100" $D run --rm -v "$IDENT:/w" -w /w debian:13 sh -c "$CP_LOOP"
+t bind-identity-gnu-cp-local-control "copied 100" $D run --rm -w /tmp debian:13 sh -c "$CP_LOOP"
+scratch_remove "$IDENT"
 if $MAC_VM; then
 # Mac-side edits under a bind mount reach container inotify watchers
 # (docs/design-bind-notify.md): save, atomic replace, create, rename, delete.

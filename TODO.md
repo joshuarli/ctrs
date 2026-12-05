@@ -1,15 +1,6 @@
 Prefix: CTRS
 Next: 235
 
-### CTRS-230 · P1 · Bind mounts report different inode identities for stat and open
-
-- **Area:** bind mounts · virtiofs
-- **Where:** macOS Virtualization.framework guest bind mount; Python shutil.rmtree on a host directory
-- **Problem:** On macOS arm64 using ctrs 0.0.0 build db14ef9 at unix://$HOME/.local/share/ctrs/run/docker.sock, an arm64 musl container from ghcr.io/joshuarli/musl-toolchain@sha256:8a372c6a873b7613987fecc1102f68fb16f4fc4e607432adad924dc1506eae54 and CPython 3.15.1 sees the same bind-mounted directory as lstat (dev 27, inode 2811290) and fstat(open(path)) (dev 27, inode 2811292); os.path.samestat returns false and shutil.rmtree raises OSError Cannot call rmtree on a symbolic link for real directories. Node-build L1 therefore stops before compilation when replacing its rustls source directory. The identical probe in container-local /root/.work returns samestat true and rmtree succeeds. Numbers are one observed run, not fixed expectations. Minimal probe: mkdir -p .work/tmp/inode-probe/inner; run the pinned image with --volume "$PWD:/work", then Python: import os; p="/work/.work/tmp/inode-probe/inner"; a=os.lstat(p); f=os.open(p,os.O_RDONLY); b=os.fstat(f); print(a.st_dev,a.st_ino,b.st_dev,b.st_ino,os.path.samestat(a,b)); os.close(f). Second consumer, 2026-12-04: bctl's kernel/dev/bootstrap.sh on macOS arm64 runs hydrogen/aarch64-builder (Debian, GNU coreutils) with the worktree bind-mounted at its own path; building musl 1.2.6 from a source tree extracted onto that bind mount fails in make with "cp: skipping file 'arch/aarch64/bits/syscall.h.in', as it was replaced while being copied" (GNU cp compares the source's stat and fstat identity). Extracting the same tarball to container-local /tmp and installing into the bind mount succeeds.
-- **Recommendation:** Reproduce lstat/open/fstat on the same nested Mac bind-mounted directory using the pinned arm64 image, verify stable equal device/inode identity through virtiofs and preserve Python safe-rmtree semantics; add a regression covering the bind mount and a local-filesystem control. Compare CTRS-226 inode-test flakes without assuming the same cause.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-231 · P1 · Recover the data disk after a guest journal abort
 
 - **Area:** storage
@@ -275,7 +266,7 @@ Next: 235
 
 - **Area:** tests · bind mounts
 - **Where:** tests/watch-recovery.sh
-- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30).
+- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30). 2026-12-04 (CTRS-230): patch 0018 left every entry a root lookup named stale, including the agent's lookups of host echoes of guest writes, and virtiofs deleted such entries at their last dput, evicting the inode; Apple's server gives a forgotten file a new inode number, so this check's stat and ls -i could disagree. Patch 0020 keeps those inodes; the identity check passed in 3 of 3 watch-recovery.sh runs on it. That is consistent with this flake but does not prove it is the cause.
 - **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
 - **Fix with:** root-cause
 - **Effort:** S
