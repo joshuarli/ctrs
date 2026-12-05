@@ -338,7 +338,8 @@ impl Default for Client {
 /// Where the program decides the proxy: `None` leaves the transport's
 /// default handling, `Some(None)` is no proxy, `Some(Some((url, skip)))` a
 /// proxy and the hosts that bypass it. The registry transport applies no
-/// proxy settings; a program that sets a source is told so once.
+/// proxy settings; a program whose source names a proxy for a request is
+/// told so once.
 pub type ProxySource = fn() -> Option<Option<(String, Vec<String>)>>;
 static PROXY_SOURCE: std::sync::OnceLock<ProxySource> = std::sync::OnceLock::new();
 
@@ -373,15 +374,34 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
 /// The process's one transport, shared so a pull's connections are made
 /// once each. The h12tiny backend keeps no pool (every request pays
 /// TCP+TLS), so there is nothing to rebuild when the proxy settings
-/// change: they are not applied at all, and a program that sets a
-/// proxy source is warned about that once.
+/// change: they are not applied at all.
 fn shared_transport() -> Transport {
     static T: std::sync::OnceLock<Transport> = std::sync::OnceLock::new();
-    if PROXY_SOURCE.get().is_some() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| eprintln!("ctrs: the registry transport has no proxy support; ignoring the proxy settings"));
-    }
     T.get_or_init(Transport::shared_h12tiny).clone()
+}
+
+/// Warns, once, that a request the proxy source sends through a proxy goes
+/// direct: the transport applies no proxy settings.
+pub(crate) fn note_ignored_proxy(url: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if PROXY_SOURCE.get().is_some_and(|source| proxy_for(source(), url)) && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("ctrs: the registry transport has no proxy support; ignoring the proxy settings");
+    }
+}
+
+/// Whether a proxy source's answer sends a request for `url` through a proxy.
+fn proxy_for(answer: Option<Option<(String, Vec<String>)>>, url: &str) -> bool {
+    let Some(Some((_, bypass))) = answer else { return false };
+    let Some(host) = host_of(url) else { return true };
+    let host = host.to_ascii_lowercase();
+    !bypass.iter().any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        let domain = entry.trim_start_matches('*').trim_start_matches('.');
+        entry == "*" || (!domain.is_empty() && (host == domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))))
+    })
 }
 
 /// Bearer tokens (and Basic answers) by registry, repository, actions and
@@ -1593,6 +1613,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_a_proxy_the_source_names_for_the_request_is_reported_ignored() {
+        let url = "https://registry-1.docker.io/v2/";
+        let proxy = |bypass: &[&str]| Some(Some(("http://proxy.corp:3128".to_owned(), bypass.iter().map(|s| (*s).to_owned()).collect())));
+        assert!(!proxy_for(None, url), "the transport's default handling");
+        assert!(!proxy_for(Some(None), url), "a source that names no proxy, as an empty environment gives");
+        assert!(proxy_for(proxy(&[]), url));
+        assert!(proxy_for(proxy(&["localhost", "docker.io.example", "registry-1.docker"]), url));
+        for bypass in ["*", "registry-1.docker.io", "Docker.IO", ".docker.io", "*.docker.io"] {
+            assert!(!proxy_for(proxy(&["localhost", bypass]), url), "{bypass} bypasses the proxy");
+        }
+    }
 
     #[test]
     fn platform_aliases_normalize() {
