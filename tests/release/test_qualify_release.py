@@ -8,6 +8,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -31,6 +32,18 @@ def zipped(member: str, payload: bytes) -> bytes:
     with zipfile.ZipFile(out, "w") as archive:
         archive.writestr(member, payload)
     return out.getvalue()
+
+
+def xz_tarred(member: str, payload: bytes) -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:xz") as archive:
+        entry = tarfile.TarInfo(member)
+        entry.size, entry.mode = len(payload), 0o755
+        archive.addfile(entry, io.BytesIO(payload))
+    return out.getvalue()
+
+
+ARCHIVERS = {"zip": zipped, "tar.xz": xz_tarred}
 
 
 FAKE_DOCKER = """\
@@ -119,11 +132,11 @@ class Release:
     """A release on a local HTTP server. The asset named slow sends part of itself, then
     waits (stalled) or keeps sending a little at a time (trickling) until the test ends."""
 
-    def __init__(self, slow: str = "", trickle: bool = False) -> None:
-        self.files = {
-            f"ctrs-{TRIPLE}.zip": zipped(f"ctrs-{TRIPLE}", b"daemon"),
-            f"ctrs-init-{TRIPLE}.zip": zipped(f"ctrs-init-{TRIPLE}", b"agent"),
-        }
+    def __init__(self, slow: str = "", trickle: bool = False, forms: tuple[str, ...] = ("zip",)) -> None:
+        self.files = {}
+        for form in forms:
+            self.files[f"ctrs-{TRIPLE}.{form}"] = ARCHIVERS[form](f"ctrs-{TRIPLE}", f"{form} daemon".encode())
+            self.files[f"ctrs-init-{TRIPLE}.{form}"] = ARCHIVERS[form](f"ctrs-init-{TRIPLE}", f"{form} agent".encode())
         self.files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                                            for name, data in self.files.items()).encode()
         self.started = threading.Event()
@@ -169,12 +182,12 @@ class Release:
         self.server.server_close()
         self.thread.join()
 
-    def pin(self, path: Path, **wrong: str) -> Path:
+    def pin(self, path: Path, form: str = "zip", **wrong: str) -> Path:
         def asset(name: str) -> dict[str, str]:
             return {"archive": name, "sha256": wrong.get(name, hashlib.sha256(self.files[name]).digest().hex())}
-        path.write_text(json.dumps({"tag": TAG, "guest": asset(f"ctrs-{TRIPLE}.zip"),
-                                    "targets": {TRIPLE: {"binary": asset(f"ctrs-{TRIPLE}.zip"),
-                                                         "init": asset(f"ctrs-init-{TRIPLE}.zip")}}}))
+        path.write_text(json.dumps({"tag": TAG, "guest": asset(f"ctrs-{TRIPLE}.{form}"),
+                                    "targets": {TRIPLE: {"binary": asset(f"ctrs-{TRIPLE}.{form}"),
+                                                         "init": asset(f"ctrs-init-{TRIPLE}.{form}")}}}))
         return path
 
 
@@ -267,16 +280,32 @@ class Fetch(Scratch):
             done = self.fetch(release, "--pin", str(release.pin(self.dir / "pin.json")))
         self.assertEqual(done.returncode, 0, done.stderr)
         bindir = self.dir / "rel" / TRIPLE
-        self.assertEqual((bindir / "ctrs").read_bytes(), b"daemon")
-        self.assertEqual((bindir / "ctrs-init").read_bytes(), b"agent")
+        self.assertEqual((bindir / "ctrs").read_bytes(), b"zip daemon")
+        self.assertEqual((bindir / "ctrs-init").read_bytes(), b"zip agent")
         self.assertEqual(os.readlink(bindir / "ctrs-client"), "ctrs")
         self.assertTrue(os.access(bindir / "ctrs-init", os.X_OK))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_takes_the_archive_form_the_pin_names_else_tar_xz_when_published(self) -> None:
+        for pin_form, taken in ((None, "tar.xz"), ("zip", "zip"), ("tar.xz", "tar.xz")):
+            with self.subTest(pin=pin_form):
+                rel = Path(tempfile.mkdtemp(dir=self.dir)) / "rel"
+                with Release(forms=("zip", "tar.xz")) as release:
+                    pin = [] if pin_form is None else ["--pin", str(release.pin(rel.parent / "pin.json", pin_form))]
+                    done = run_cli("fetch", "--tag", TAG, "--dest", str(rel), "--target", TRIPLE,
+                                   "--base-url", release.url, *pin)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(sorted(p.name for p in (rel / "downloads").iterdir()),
+                                 sorted(["SHA256SUMS", f"ctrs-{TRIPLE}.{taken}", f"ctrs-init-{TRIPLE}.{taken}"]))
+                self.assertEqual((rel / TRIPLE / "ctrs").read_bytes(), f"{taken} daemon".encode())
+                self.assertEqual((rel / TRIPLE / "ctrs-init").read_bytes(), f"{taken} agent".encode())
+                self.assertTrue(os.access(rel / TRIPLE / "ctrs-init", os.X_OK))
         self.assertEqual(self.leftovers(), [])
 
     def test_refuses_an_asset_the_pin_does_not_record(self) -> None:
         name = f"ctrs-init-{TRIPLE}.zip"
         with Release() as release:
-            done = self.fetch(release, "--pin", str(release.pin(self.dir / "pin.json", **{name: "00" * 32})))
+            done = self.fetch(release, "--pin", str(release.pin(self.dir / "pin.json", "zip", **{name: "00" * 32})))
         self.assertEqual(done.returncode, 1)
         self.assertIn(f"{name} has sha256", done.stderr)
         self.assertNotIn("Traceback", done.stderr)
