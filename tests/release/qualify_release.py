@@ -38,7 +38,7 @@ GUEST_FILES = ("Image", "initramfs.cpio", "data.img")
 SUITES = ("e2e", "semantics", "restart")
 SUITE_TIMEOUT = 3 * 3600
 TOOLS = ("bash bzip2 coreutils curl diffutils docker-cli-compose file findutils gawk grep gzip iproute2 jq "
-         "netcat-openbsd openssl perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
+         "netcat-openbsd perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
 LINUX_SOCKET = "/run/ctrs/docker.sock"
 LINUX_DATA = "/var/lib/ctrs-engine"
 MIRROR = "public.ecr.aws/docker/library"
