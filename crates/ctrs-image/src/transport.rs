@@ -151,6 +151,7 @@ impl std::fmt::Debug for Transport {
 
 impl Transport {
     pub fn send(&self, req: Request) -> Result<Response, Error> {
+        crate::registry::note_ignored_proxy(&req.url);
         h12tiny_send(&self.0, req)
     }
 

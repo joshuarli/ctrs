@@ -208,6 +208,32 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
     let lookup = |p: &str| files.get(p.trim_start_matches("./")).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("archive is missing {p}")));
     for m in &entries {
         let (config_digest, _) = lookup(m["Config"].as_str().unwrap_or_default())?;
+        let names: Vec<String> = m["RepoTags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| Reference::parse(t).map(|r| r.short()).unwrap_or_else(|_| t.to_owned()))
+            .collect();
+        // An untagged image is known by its id.
+        let names = if names.is_empty() { vec![config_digest.clone()] } else { names };
+        // A name index.json gives too is that root's, whichever platform
+        // manifest.json describes (docker save names only the saving host's):
+        // containerd's import reads an OCI layout's index.json alone.
+        let mut rest = Vec::new();
+        for name in names {
+            match roots.iter().find(|r| r.name.as_deref() == Some(name.as_str())) {
+                Some(r) => {
+                    let image = Image { name, ..r.image.clone() };
+                    store.put_image(image.clone())?;
+                    loaded.push(image);
+                }
+                None => rest.push(name),
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
         let config: Value = serde_json::from_slice(&store.read_config(&config_digest)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
         // A load of a platform records that platform alone: another's entry
@@ -223,17 +249,8 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
             let media_type = media_type_of(&store.blob_path(&digest)?)?;
             layers.push(Layer { digest, size, media_type: media_type.to_owned() });
         }
-        let names: Vec<String> = m["RepoTags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|t| Reference::parse(t).map(|r| r.short()).unwrap_or_else(|_| t.to_owned()))
-            .collect();
-        // An untagged image is known by its id.
-        let names = if names.is_empty() { vec![config_digest.clone()] } else { names };
         let root = roots.iter().find(|r| r.image.config_digest == config_digest);
-        for name in names {
+        for name in rest {
             let image = match root {
                 Some(r) => Image { name, ..r.image.clone() },
                 None => from_config(name, &config_digest, &config, layers.clone())?,
@@ -1435,6 +1452,40 @@ mod tests {
         assert_eq!(app.digest, arm["digest"].as_str().unwrap());
         assert_eq!(app.repo_digest(), Some(format!("app@{root}")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A two-platform docker save taken on the other architecture: its
+    /// manifest.json names that platform, its index.json the image's index.
+    /// The name keeps the index root, as containerd's import reads index.json.
+    #[test]
+    fn a_save_from_the_other_architecture_loads_with_its_index_root() {
+        let host = crate::registry::Platform::host_linux().architecture;
+        let other = if host == "arm64" { "amd64" } else { "arm64" };
+        for pick in [None, Some(host.as_str()), Some(other)] {
+            let picked = |p: &Value| pick.is_some_and(|arch| p["architecture"] == json!(arch));
+            let want: Option<&dyn Fn(&Value) -> bool> = pick.map(|_| &picked as _);
+            let platform = pick.unwrap_or(&host);
+            let dir = scratch();
+            let store = Store::open(&dir).unwrap();
+            let mut l = Layout::new();
+            let (mine, theirs) = (l.image(&host), l.image(other));
+            let entry = docker_save_entry(&theirs, &l);
+            let index = l.index(vec![theirs.clone(), mine.clone()]);
+            let root = index["digest"].as_str().unwrap().to_owned();
+            let loaded = load_selected(&store, l.tar(index, Some("docker.io/library/app:latest"), Some(entry)).as_slice(), want).unwrap();
+            assert_eq!(loaded.len(), 1, "{platform}");
+            let app = store.find("app:latest").unwrap().expect("the name is loaded");
+            let chosen = if platform == host { &mine } else { &theirs };
+            assert_eq!(app.platform, format!("linux/{platform}"));
+            assert_eq!(app.digest, chosen["digest"].as_str().unwrap());
+            if want.is_none() {
+                assert_eq!((app.index_digest.as_deref(), app.root.as_deref()), (Some(root.as_str()), Some(root.as_str())));
+                assert_eq!(app.repo_digest(), Some(format!("app@{root}")));
+            } else {
+                assert_eq!(app.root.as_deref(), chosen["digest"].as_str());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

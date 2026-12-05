@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -9,6 +9,29 @@ use std::thread::JoinHandle;
 use ctrs_proto::COPY_WINDOW;
 
 const READ_SIZE: usize = 256 * 1024;
+
+/// The longest the pump waits for the stream to become readable before it
+/// looks again. macOS can lose the wakeup a blocked read is owed when its
+/// peer shuts down writing (a plain socketpair missed it 3 times in 20,000),
+/// which left a finished copy waiting for the guest to close; a fresh wait
+/// sees the end at once.
+const RECHECK_MS: libc::c_int = 1000;
+
+/// Waits up to `timeout_ms` for any of `events` on `fd`: true when one is
+/// ready (or the peer hung up), false when the time ran out or a signal
+/// came first.
+fn wait_ready(fd: BorrowedFd<'_>, events: libc::c_short, timeout_ms: libc::c_int) -> io::Result<bool> {
+    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+    // SAFETY: `p` is one valid pollfd that outlives the call.
+    match unsafe { libc::poll(&mut p, 1, timeout_ms) } {
+        n if n > 0 => Ok(true),
+        0 => Ok(false),
+        _ => {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) }
+        }
+    }
+}
 
 pub struct CopyReader<C> {
     shared: Arc<Shared>,
@@ -77,7 +100,11 @@ fn pump(mut from: File, shared: &Shared) {
             }
             (COPY_WINDOW - g.held) as usize
         };
-        let read = from.read(&mut buf[..room.min(READ_SIZE)]);
+        let read = match wait_ready(from.as_fd(), libc::POLLIN, RECHECK_MS) {
+            Ok(false) => continue,
+            Ok(true) => from.read(&mut buf[..room.min(READ_SIZE)]),
+            Err(e) => Err(e),
+        };
         let mut g = shared.lock();
         match read {
             Ok(0) => g.tail = Tail::Ended,
@@ -172,29 +199,79 @@ mod tests {
     use super::CopyReader;
     use ctrs_proto::COPY_WINDOW;
     use std::io::{BufRead, Read, Write};
-    use std::os::fd::OwnedFd;
+    use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    /// The fake guest is non-blocking and waits on readiness against one
+    /// deadline, so a slow scheduler delays it and only a stream that never
+    /// becomes ready fails it, naming the step.
+    struct Guest {
+        socket: UnixStream,
+        deadline: Instant,
+    }
+
+    impl Guest {
+        fn ready(&self, events: libc::c_short, step: &str) -> std::io::Result<()> {
+            loop {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the guest waited 20 s to {step}")));
+                }
+                if super::wait_ready(self.socket.as_fd(), events, left.as_millis().min(100) as libc::c_int)? {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn send(&mut self, mut data: &[u8]) -> std::io::Result<()> {
+            while !data.is_empty() {
+                self.ready(libc::POLLOUT, "send")?;
+                match self.socket.write(data) {
+                    Ok(n) => data = &data[n..],
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        /// Reads until `out` is full or the stream ends; how much it read.
+        fn recv(&mut self, out: &mut [u8], step: &str) -> std::io::Result<usize> {
+            let mut got = 0;
+            while got < out.len() {
+                self.ready(libc::POLLIN, step)?;
+                match self.socket.read(&mut out[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(got)
+        }
+    }
 
     #[test]
     fn a_whole_window_is_read_before_anything_is_taken_and_taking_it_acknowledges() {
-        let (host, mut guest) = UnixStream::pair().unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
         let mut r = CopyReader::new(OwnedFd::from(host), ()).unwrap();
         let window = COPY_WINDOW as usize;
         let more = 1 << 20;
-        guest.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
-        guest.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let mut guest = Guest { socket: guest, deadline: Instant::now() + Duration::from_secs(20) };
         let (sent_window, window_sent) = std::sync::mpsc::channel();
         let sender = std::thread::spawn(move || -> std::io::Result<u64> {
             let data: Vec<u8> = (0..window + more).map(|i| (i % 251) as u8).collect();
-            guest.write_all(&data[..window])?;
+            guest.send(&data[..window])?;
             sent_window.send(()).unwrap();
             let mut ack = [0u8; 8];
-            guest.read_exact(&mut ack)?;
-            guest.write_all(&data[window..])?;
-            guest.shutdown(std::net::Shutdown::Write)?;
-            let mut rest = Vec::new();
-            guest.read_to_end(&mut rest)?;
+            assert_eq!(guest.recv(&mut ack, "read the first acknowledgement")?, ack.len());
+            guest.send(&data[window..])?;
+            guest.socket.shutdown(std::net::Shutdown::Write)?;
+            let mut rest = vec![0u8; 64];
+            let acks = guest.recv(&mut rest, "see the reader close")?;
+            assert!(acks < rest.len() && acks % 8 == 0, "{acks} bytes of acknowledgements");
             Ok(u64::from_be_bytes(ack))
         });
         window_sent.recv_timeout(Duration::from_secs(20)).expect("the window was read with nothing taken");
