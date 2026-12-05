@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 240
+Next: 244
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -176,8 +176,8 @@ Next: 240
 
 - **Area:** tests · release qualification
 - **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive pulled once from public.ecr.aws, but the suites' own pull checks (e2e `pull-alpine`, `pull-busybox`, `pull-tag`; semantics `pull-other-architecture`) and the emulation cell's builds (`tests/arm64-build.sh`, outside the harness) still pull from Docker Hub, and no cell has yet been run with `--images` to count them.
-- **Recommendation:** Run each cell with `--images` and compare the anonymous budget before and after (development.md). If a cell still needs more than the budget leaves, owner decision: either a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
+- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive. Measured on `release-29c194f1` the same day: with the archive the Docker Hub budget was no longer the limit (threadripper had 99 of 100 left after the whole amd64 cell and 100 after the emulation cell; the macOS cell and an isolated engine's probes and buildx export left 83 on the address m1-max shares). Making the archive hit public.ecr.aws instead: `preload` pulls the 14 images from public.ecr.aws back to back and failed both cells at their first 429 (alpine:3.21 on m1-max, redis:7-alpine on threadripper), within a minute of starting.
+- **Recommendation:** Make `preload` retry a public.ecr.aws 429 with a bounded backoff (the 2026-12-05 run made both archives with 5 s between images and up to 5 tries 60 s apart; two images on each host needed one retry), and keep Docker Hub's budget in each cell's report. If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
 - **Fix with:** none
 - **Effort:** S
 
@@ -196,6 +196,42 @@ Next: 240
 - **Where:** guest/kernel/ctrs.config (CONFIG_HZ, unset so 250); xtask/src/main.rs guest_kernel_leaves_out_unpromoted_options (CONFIG_HZ_1000)
 - **Problem:** Linux stores socket timeouts in jiffies and rounds up, so on the guest a 50,000 us SO_RCVTIMEO reads back as 52,000 us (python:3.13-alpine on a 7.3.7 guest, 2026-12-05). Kernels built with HZ=100 or HZ=1000 read it back exactly. bctl's native syscall_edges reference checks the exact value (`sk-unix-rcvtimeo-eagain`), so it fails on the macOS engine once CTRS-232's AF_UNIX OOB check passes. The same fixture also fails 22 checks by design: AF_VSOCK sockets and the always-on seccomp boundary filter (`sc-get-seccomp-0`, `vs-*`), which are ctrs's security boundary and stay.
 - **Recommendation:** Owner decision: keep HZ=250 (Debian's arm64 default; CONFIG_HZ_1000 was rejected for the guest and needs a new recorded decision) and have bctl's fixture accept a tick-rounded timeout, or select HZ=100 or HZ=1000 with a measured cost. Either way bctl's syscall_edges native row also needs its vsock and seccomp-mode rows taken out of the macOS run.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-240 · P4 · e2e port-relays-counted fails on every Linux ctrs engine because it ignores the direct relay path
+
+- **Area:** tests · e2e
+- **Where:** tests/e2e.sh:153 (relay_counts reads nat_leg, vmnet, vsock and host_bound only) and :579-588; tests/lib/relay_paths.py; crates/ctrs/src/daemon/ports.rs:888 (a Linux host counts every published connection as published.direct)
+- **Problem:** On a Linux host ctrs carries published ports itself and counts them under `published.direct`, which `relay_counts` never reads, so `port-relays-counted` sees `0 counted (vsock=0 nat_leg=0 vmnet=0 host_vsock=0 host_nat=0), want >= 70` and fails on every Linux ctrs engine. Docker skips it (not ctrs), so `qualify_release.py linux` reports it as a blocker: the Linux amd64 cell of `release-29c194f1` on 2026-12-05 (e2e candidate 585/1/30). The macOS cell passes it (75 counted, nat_leg=72, vsock=3).
+- **Recommendation:** Read `published.direct` in `relay_counts` and, on a Linux host, require the published-port connections there (or gate the check on `$MAC_VM` and add a Linux one). Acceptance: the Linux amd64 cell's e2e candidate passes `port-relays-counted`, and the macOS cell still does.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-241 · P4 · docker info NCPU is the engine's cgroup CPU quota, not the CPUs containers can use
+
+- **Area:** engine · Linux host
+- **Where:** crates/ctrs/src/daemon/engine.rs:77 (max_cpus: std::thread::available_parallelism); crates/ctrs/src/daemon/api.rs:556 (NCPU)
+- **Problem:** `available_parallelism` divides the cgroup's cpu.max quota, so an engine running under a CPU quota reports that many CPUs while its containers' cpuset is every CPU of the host. In the Linux amd64 release cell (engine container `--cpus 8` on 32-core threadripper) ctrs reports NCPU 8 and Docker reports 32 (Go's runtime.NumCPU counts the affinity mask), so semantics `update-before` wants cpuset `0-7` and gets `0-31` on ctrs only. Seen in the cells of `release-02e67a1` and `release-29c194f1`; engines on the hosts themselves run without a quota and are unaffected.
+- **Recommendation:** On Linux count the CPUs in the daemon's affinity mask (sched_getaffinity), as Docker does, for NCPU and the default container CPU count. Acceptance: in the Linux amd64 cell `update-before` passes on the candidate with the engine container still limited to 8 CPUs.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
+
+- **Area:** tests · release qualification
+- **Where:** tests/compat-semantics.sh:3184-3212 (api-images-manifest-identity-1.54, api-image-identity-1.53); tests/release/qualify_release.py (--images)
+- **Problem:** With `--images` the suites' alpine:3.23 is loaded, not pulled, so neither engine records a docker.io pull source for it. Docker's BuildKit then resolves `FROM alpine:3.23` from Docker Hub during the suite's build sections and labels the engine's content, which gives the image `Identity.Pull` docker.io/library/alpine; ctrs's builder keeps its own content store and leaves the engine's image untouched. Shown on 2026-12-05 against Docker 29.5.2 and `release-29c194f1`: after load both report `Identity: null`, after a classic build both still null, after `docker buildx build` Docker reports docker.io/library/alpine and ctrs null. Both checks therefore fail on the candidate only and `qualify_release.py` reports them as blockers in the macOS and amd64 cells, although a pulled image passes them on both engines.
+- **Recommendation:** Owner decision: either make the API section pull `$I` from `$PULL_HOST` before the identity checks, so they test a pull's identity and not a build's side effect (one Docker Hub pull per engine), or record a builder-resolved base image's source on the engine's content as Docker does. Acceptance: with `--images` both checks agree on the candidate and the reference.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-243 · P4 · The restarting-* semantics checks race the restart count
+
+- **Area:** tests · compat-semantics
+- **Where:** tests/compat-semantics.sh:1310-1317 and 1359-1365 (restarting-stop, restarting-stop-for-good, restarting-kill-for-good, restarting-kill-stop-signal-calls-off)
+- **Problem:** Each check reads RestartCount of a container that exits 3 under `--restart always`, then stops or kills it and expects exactly that count; a restart landing between the read and the stop makes the count one higher. On 2026-12-05 the release-29c194f1 amd64 full-suite run failed restarting-kill-stop-signal-calls-off on the candidate (`exited 3`, want `exited 2`), and in three reruns of the `state` section per engine the candidate passed all three while Docker 29.5.2 failed restarting-stop (`running`, want `restarting`), restarting-stop-for-good and restarting-kill-for-good (`exited 4`, want `exited 3`) once.
+- **Recommendation:** Make the checks hold regardless of the scheduler: read the count after the stop or kill has settled and compare it with the count before (no restart after), or pause the restart loop by a long `--restart on-failure` backoff before reading it. Acceptance: 20 runs of the `state` section pass on both engines.
 - **Fix with:** none
 - **Effort:** S
 
