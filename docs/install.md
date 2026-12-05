@@ -343,12 +343,17 @@ Docker Engine without `live-restore`:
   `~/.local/share/ctrs/data/vm/data.img`), so images, containers and
   volumes survive an upgrade; the release's `data.img` is only the template
   for a new data root.
-- **OpenRC.** The service sends SIGTERM and sends SIGKILL 30 s later, which
-  a busy host can exceed: with 25 containers running, a stop took 54 s.
-  The daemon killed then is the crash path above: the agent kills the
-  containers still stopping, they show `Exited (255)` at the next start,
-  and their restart policies still apply (CTRS-235). The service then
-  waits up to 60 s for the agent to release its lock. Stopping ctrs also
+- **Service managers.** A service manager must let the daemon finish that
+  shutdown: `ctrs engine stop` waits 150 s for it, and the examples give
+  the same window before SIGKILL (OpenRC `retry`, systemd
+  `TimeoutStopSec`, launchd `ExitTimeOut`; see [openrc.md](openrc.md)
+  and [launchd.md](launchd.md)). A daemon killed sooner takes the crash
+  path above: the containers still stopping show `Exited (255)` at the
+  next start. An OpenRC service installed before this window was set
+  sends SIGKILL after 30 s; replace `/etc/init.d/ctrs` with
+  `examples/openrc/ctrs`.
+- **OpenRC.** After the daemon exits, the service waits up to 60 s for
+  the agent to release its lock. Stopping ctrs also
   stops every started service that declares `need ctrs`, and starting
   ctrs does not start them again ([openrc.md](openrc.md)).
 
@@ -386,9 +391,6 @@ installing, or restart it at once after.
    docker ps --format '{{.Names}}\t{{.Status}}' > ctrs-before.txt
    docker inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} rm={{.HostConfig.AutoRemove}} stop-timeout={{.Config.StopTimeout}}' $(docker ps -q)
    ```
-
-   On Linux, a stop timeout over 30 s is cut short by the service, as
-   above.
 
 ### macOS, installed by usr sync
 

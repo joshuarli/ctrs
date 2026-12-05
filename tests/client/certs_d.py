@@ -10,7 +10,7 @@ registry (under rootlesskit on Linux, `docker/certs.d` in
 and every `.cert` with its `.key` is offered as a client certificate. On
 macOS it reads only the root-owned `/etc/docker/certs.d` and trusts no
 test CA. Run this as root in a disposable Linux container with the fleet
-Rustls Python, GnuTLS certtool, the pinned Docker CLI and a Linux ctrs binary:
+Rustls Python, the pinned Docker CLI and a Linux ctrs binary:
 
     python3 tests/client/certs_d.py --docker /path/to/linux/docker --client /path/to/linux/ctrs
 

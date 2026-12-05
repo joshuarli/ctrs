@@ -10,7 +10,7 @@ with the registry itself (`loginClientSide`), through a registry service
 with no insecure registries: it tries every registry over HTTPS alone and
 checks its certificate, even on a loopback address. The fake registry
 serves HTTPS on 127.0.0.1 with a certificate for 127.0.0.1 and localhost
-from a CA GnuTLS certtool creates for the run, and both clients trust that CA
+from a CA testca.py creates for the run, and both clients trust that CA
 through SSL_CERT_FILE. Go reads SSL_CERT_FILE on Linux alone, so on macOS
 the cases that reach a certificate check are skipped. Its `/v2/` asks for
 basic credentials or for a bearer token from its `/token` realm, by mode;
@@ -287,13 +287,11 @@ def neutral(raw: bytes, cell: Path) -> str:
     return GO_POINTER.sub(" 0xADDRESS}", LOGRUS_CLOCK.sub('time="<time>"', text))
 
 
-def run_cell(argv: list[str], case: Case, cell: Path, registry: Registry, values: dict[str, str], engine: str, ca: Path | None) -> dict:
+def run_cell(argv: list[str], case: Case, cell: Path, registry: Registry, values: dict[str, str], engine: str, ca: Path) -> dict:
     cfg = cell / "config"
     cfg.mkdir(parents=True)
     (cfg / "config.json").write_text(expand(json.dumps(case.config), values))
-    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(cell), "DOCKER_CONFIG": str(cfg), "DOCKER_HOST": engine, "TZ": "UTC", "NO_COLOR": "1"}
-    if ca:
-        env["SSL_CERT_FILE"] = str(ca)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(cell), "DOCKER_CONFIG": str(cfg), "DOCKER_HOST": engine, "TZ": "UTC", "NO_COLOR": "1", "SSL_CERT_FILE": str(ca)}
     registry.reset(case.mode)
     p = subprocess.run(argv + [expand(a, values) for a in case.args], env=env, input=case.stdin.encode(), capture_output=True, timeout=120, check=False)
     with registry.lock:
@@ -317,15 +315,10 @@ def main() -> int:
     services = Services()
     selected = [c for c in cases() if re.search(args.case, c.name)]
     try:
-        ca = cert = key = None
-        tls = None
-        if testca.available():
-            ca, cert, key = make_certificates(work.path)
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(str(cert), str(key))
-        elif any(c.trusted for c in selected) and GO_TRUSTS_SSL_CERT_FILE:
-            raise SystemExit("login_fallback.py: GnuTLS certtool is needed to make the registry's certificate")
-        tls_port = services.registry(registry, tls) if tls else 0
+        ca, cert, key = make_certificates(work.path)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(str(cert), str(key))
+        tls_port = services.registry(registry, tls)
         plain_port = services.answering(socket.AF_INET, ("127.0.0.1", 0), GO_BAD_REQUEST).getsockname()[1]
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

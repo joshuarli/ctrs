@@ -67,6 +67,9 @@ table ip ctrs {                                  # created iff the engine manage
     iif <uplink> ip saddr <gateway> oifname "ctrs*" masquerade fully-random
     # VM mode with >=1 TCP or UDP port published on every address:
     oifname "ctrs*" ct status dnat masquerade
+    # Linux host mode with >=1 published port:
+    iifgroup ctrs oifgroup ctrs ct status dnat masquerade
+    ip saddr <subnet> oifgroup ctrs ct status dnat masquerade   # one per IPv4 network
   }
   chain prerouting { type nat hook prerouting priority -100; policy accept;
     # VM mode (redirect=true):
@@ -139,6 +142,20 @@ rules, not by chain policy.
    container's own gateway, as Docker's proxy connects. On the same bridge
    the packet is bridged by br_netfilter, so no `iifname` is known here;
    DNAT from the Mac has matched rule 2 first.
+4. Linux-host mode, only with ≥1 published port: `bridge_hairpin_masq_rule()`
+   — `iifgroup ctrs oifgroup ctrs ct status dnat masquerade` — and one
+   `subnet_hairpin_masq_rule()` per IPv4 network — `ip saddr
+   <subnet>/<prefix> oifgroup ctrs ct status dnat masquerade`. A container
+   reaching a published port at a local address reaches the server from
+   the server's gateway, and the reply returns through the host. A client
+   on the LAN keeps its own address, as with Docker without its proxy.
+   With br_netfilter loaded and `bridge-nf-call-iptables` on in the
+   engine's network namespace, a packet DNATed back to the bridge it came
+   in by (the server on the client's own network, or the client itself)
+   is bridged, and this hook sees it with no input interface: the first
+   rule never matches it, and the second does by its source. Without the
+   second rule the server saw the client's address, and a container
+   reaching its own published port got no answer (CTRS-244).
 
 ### prerouting (IPv4, VM mode)
 1. `redirect_rule(…, from_bridges = true)`: `iifname "ctrs*"` (4-byte prefix
@@ -304,7 +321,9 @@ forwarding only while an IPv6 network exists, `NODAD` addresses, `nft`
 tables with `DESTROYTABLE` (6.3+), `nft_fib_ipv4` **optional** (per-address
 fallback), `nft_fib_ipv6` deliberately **unused** (prefix-match tables
 instead), no `br_netfilter` requirement (if loaded, same-bridge traffic
-passes rule 4). The guest kernel has br_netfilter built in, and a
+passes rule 4, and a packet DNATed back to the bridge it came in by is
+bridged and reaches postrouting with no input interface, so the Linux
+host's hairpin masquerade also matches each network's source subnet). The guest kernel has br_netfilter built in, and a
 container reaches a port published to a container on its own bridge at
 the gateway through it (bridged DNAT); its own published port too, as
 its bridge port is in hairpin mode (`RTM_SETLINK`, `AF_BRIDGE`,
