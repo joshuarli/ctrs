@@ -807,7 +807,7 @@ The behavior is recorded in [decisions.md](decisions.md) (2026-11-28,
 | `cp`: both directions, `-a`, `-L`, archives on stdin and stdout, links and modes, errors | verified | E38, E42 | `c3 cp *`; progress and the summary go to stderr only on a terminal (`c3 pty cp progress summary`) |
 | `cp` of a local file that grows while it is sent | partial | | sent at its first size; Docker fails the copy |
 | `cp` with an engine path-stat header that is not base64 | verified | | decoded as Docker streams it (lane C7): 15 headers in `client_streams` `path_stat_headers_decode_as_docker_streams_them`, Docker's answers, unpadded, trailing data and long headers included |
-| `cp` of a compressed archive from the engine | verified, intentional | | gzip through a port of Go's `compress/gzip` and `compress/flate`, with Go's words and offsets for a corrupt or cut stream and its header leniency, xz, bzip2 and zstd through `xz`, `bzip2` and `zstd` on `PATH` (lane C8), only without renaming, as in Docker (`client_streams` `compressed_archives_from_the_engine_decompress_as_go_archive_does`, with the Docker CLI's answers to three gzip bodies; 42 gzip bodies compared by hand). Intentional: Docker decodes bzip2 and zstd itself, so a corrupt one fails here with the program's own words, and without the program the copy is refused |
+| `cp` of a compressed archive from the engine | needs verification | | gzip uses the Go-compatible reader; bzip2, xz and zstd use XSH in process. Decompression occurs only without renaming, as in Docker. Corrupt-stream diagnostics require comparison. |
 | Output streams: `stdcopy` frames, TTY bytes, stdin half-close, binary and large output | verified | | `c3 run stdin *`, `c3 run large stdout integrity`, `client_streams` |
 | Signals: `--sig-proxy` forwarding, a third interrupt forcing the exit, interrupted requests (128 plus the signal) | verified | | `c3 run sig-proxy *`, `c3 run three interrupts force exit`, `c3 wait interrupted`, `c3 events interrupted`, `c3 stats stream interrupted` (0); offline `client_streams` `an_interrupt_ends_a_request_and_the_third_forces_an_attached_client_out` |
 | Terminals: raw mode, resize and SIGWINCH, detach keys and `--detach-keys`, ^C reaching the container, restore after a forced exit | verified | E41 | `c3 pty *` |
@@ -996,7 +996,7 @@ fake bearer-token registry and compares every request it receives.
 | SIGHUP during `run -it` | dies by SIGHUP with the terminal still raw | restores the terminal, then dies by SIGHUP; `c3 pty raw mode restored after hangup` |
 | An interrupted `logs -f` | exits 130, or 1 with `use of closed network connection`, as its cancellation races | exits 130; `c3 logs follow interrupted` |
 | buildx or Compose missing | `build` and `bake` point at docs.docker.com; `compose` and `buildx` are unknown commands | Docker's words, then one line naming the plugin steps of ctrs's `docs/install.md` (lane C8, CTRS-123); `plugins.py` `missing_plugins_name_the_install_steps` |
-| A corrupt bzip2 or zstd archive from `cp` | Go's decoders' words | the words of `bzip2` or `zstd` on `PATH` |
+| A corrupt bzip2 or zstd archive from `cp` | Go's decoders' words | XSH decoder words; comparison pending |
 | A stream that ends inside a `stdcopy` frame over 1 MiB | drops the partial frame | writes the part that arrived |
 
 ## Engine gaps found
