@@ -1,0 +1,206 @@
+#!/bin/sh
+# CTRS-231 and CTRS-233: the VM's data disk when the Mac's disk fills.
+#
+# Virtualization.framework stores the data disk in a sparse file and fails a
+# write the Mac cannot store as a virtio-blk I/O error, which makes ext4 abort
+# its journal and go read-only. This script qualifies, on a disposable APFS
+# volume and a private engine, that
+#   1. a container that fills the data disk gets ENOSPC, with no I/O error and
+#      no journal abort (on base: "Aborting journal on device vda-8");
+#   2. when something else fills the Mac's volume, /info, `ctrs engine status`
+#      and the daemon log warn, a new container fails at once with ENOSPC and
+#      says why, and writes succeed again once space returns;
+#   3. a disk that records an ext4 error boots read-only and the engine says
+#      so; with e2fsck installed (brew install e2fsprogs), `ctrs engine
+#      check-disk` finds the record and `ctrs engine repair-disk` clears it,
+#      keeping the disk it replaces.
+#
+# Usage, on a Mac with about VOLUME_GIB GiB free, from the checkout:
+#   CTRS=target/release/ctrs CTRS_GUEST_DIR=guest/out sh tests/data-disk.sh
+# CTRS_GUEST_DIR holds Image, initramfs.cpio and the data.img template.
+# VOLUME_GIB (default 4) sizes the disposable volume; CTRS_TEST_IMAGE names the
+# image (default public.ecr.aws/docker/library/alpine:3.22); WORK (default
+# .work/tmp/data-disk-PID) holds the volume, the engine's data, state and
+# socket, and is removed on exit. CTRS_CPUS and CTRS_MEMORY_MIB pass through.
+# Exits 0 when every check passes, 1 otherwise.
+set -eu
+[ "$(uname)" = Darwin ] || { echo "SKIP: the data disk is the Mac's VM disk"; exit 0; }
+abs() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+LIB=$(abs "$(dirname "$0")/lib")
+CTRS=$(abs "${CTRS:-target/release/ctrs}")
+GUEST=$(abs "${CTRS_GUEST_DIR:-guest/out}")
+IMAGE=${CTRS_TEST_IMAGE:-public.ecr.aws/docker/library/alpine:3.22}
+GIB=${VOLUME_GIB:-4}
+WORK=$(abs "${WORK:-.work/tmp/data-disk-$$}")
+MNT=$WORK/mnt
+DATA=$WORK/data
+SOCK=$WORK/ctrs.sock
+CONSOLE=$DATA/vm-console.log
+LOG=$WORK/state/logs/daemon.log
+for f in "$CTRS" "$GUEST/Image" "$GUEST/initramfs.cpio" "$GUEST/data.img"; do
+  [ -f "$f" ] || { echo "FAIL: $f is missing"; exit 1; }
+done
+[ ! -e "$WORK" ] || { echo "FAIL: $WORK exists"; exit 1; }
+[ ${#SOCK} -lt 100 ] || { echo "FAIL: the socket path $SOCK is too long; set WORK"; exit 1; }
+export CTRS_DATA_DIR="$DATA" CTRS_SOCKET="$SOCK" CTRS_STATE_DIR="$WORK/state" CTRS_GUEST_DIR="$GUEST" CTRS_IDLE_SECS=0
+export DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$WORK/docker-config"
+unset DOCKER_CONTEXT
+
+FAIL=0
+DPID=
+ATTACHED=
+out=
+say() { printf '\n=== %s\n' "$*"; }
+check() {
+  name=$1
+  shift
+  if "$@"; then printf 'ok   %s\n' "$name"; else printf 'FAIL %s\n' "$name"; FAIL=1; fi
+}
+# Waits up to $1 seconds for the command after it to succeed.
+within() {
+  t=$1
+  shift
+  until "$@"; do
+    t=$((t - 1))
+    [ "$t" -gt 0 ] || return 1
+    sleep 1
+  done
+}
+d() { "$CTRS" client "$@"; }
+# Runs a container; its output and error are in $out.
+run() {
+  out=$(d run --rm "$@" 2>&1) || :
+  printf '%s\n' "$out" | tail -3
+}
+# Runs a command; its output is in $out, and it passes if the command exits $1.
+exits() {
+  code=$1
+  shift
+  rc=0
+  out=$("$@" 2>&1) || rc=$?
+  printf '%s\n' "$out" | tail -3
+  [ "$rc" = "$code" ]
+}
+# grep's own failures (exit 2) count against "has" and "lacks" alike.
+has() { printf '%s' "$1" | grep -q -- "$2"; }
+lacks() {
+  rc=0
+  printf '%s' "$1" | grep -q -- "$2" || rc=$?
+  [ "$rc" = 1 ]
+}
+out_has() { has "$out" "$1"; }
+console() { cat "$CONSOLE"; }
+console_has() { text=$(console) && has "$text" "$1"; }
+console_lacks() { text=$(console) && lacks "$text" "$1"; }
+log_has() { text=$(cat "$LOG") && has "$text" "$1"; }
+info() { curl --fail -s --unix-socket "$SOCK" http://localhost/info; }
+info_has() { text=$(info) && has "$text" "$1"; }
+info_lacks() { text=$(info) && lacks "$text" "$1"; }
+status_has() { text=$("$CTRS" engine status) && has "$text" "$1"; }
+avail_mib() {
+  space=$(df -Pk "$MNT")
+  printf '%s\n' "$space" | awk 'NR == 2 { print int($4 / 1024) }'
+}
+inode() {
+  listing=$(ls -i "$1")
+  printf '%s\n' "$listing" | awk '{ print $1 }'
+}
+unchanged_since() { [ -z "$(find "$1" -newer "$2")" ]; }
+start() {
+  "$CTRS" daemon >>"$WORK/daemon.out" 2>&1 &
+  DPID=$!
+  within 60 d version >/dev/null 2>&1 || { echo "FAIL: the engine did not answer"; exit 1; }
+}
+stop() {
+  "$CTRS" engine stop >/dev/null
+  wait "$DPID"
+  DPID=
+}
+cleanup() {
+  if [ -n "$DPID" ]; then stop || :; fi
+  if [ -n "$ATTACHED" ]; then hdiutil detach -quiet -force "$MNT" || :; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+say "a disposable ${GIB} GiB APFS volume holds the data disk"
+mkdir -p "$MNT" "$DATA" "$DOCKER_CONFIG"
+hdiutil create -quiet -size "${GIB}g" -type SPARSE -fs APFS -volname ctrs-data-disk "$WORK/volume"
+hdiutil attach -quiet -nobrowse -mountpoint "$MNT" "$WORK/volume.sparseimage"
+ATTACHED=1
+mkdir "$MNT/vm"
+ln -s "$MNT/vm" "$DATA/vm"
+python3 -I "$LIB/sparse_copy.py" "$GUEST/data.img" "$MNT/vm/data.img"
+echo "volume: $(avail_mib) MiB free"
+start
+d pull -q "$IMAGE" >/dev/null || { echo "FAIL: pull $IMAGE"; exit 1; }
+check "the guest holds the data disk's writes to the Mac's free space" within 10 console_has 'writes to the data disk stop 2.0 GiB short'
+
+say "1. a container fills the data disk"
+# dd reports to the container's stderr: a file for it would be on the full disk.
+run "$IMAGE" sh -c 'i=0; while dd if=/dev/urandom of=/f$i bs=1M count=64 2>/dev/null; do i=$((i+1)); done; dd if=/dev/zero of=/last bs=1M count=1; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"'
+echo "volume: $(avail_mib) MiB free"
+check "the filling container got ENOSPC" out_has "No space left on device"
+check "ext4 recorded no error" out_has "errors_count=0"
+check "the data disk saw no I/O error" console_lacks "I/O error, dev vda"
+check "ext4 aborted no journal" console_lacks "Aborting journal"
+
+say "2. another program fills the Mac's volume"
+# The guest returns the container's freed blocks to the Mac 5 s after it is removed.
+sleep 6
+fill=$(($(avail_mib) - 1024))
+[ "$fill" -le 0 ] || dd if=/dev/zero of="$MNT/ballast" bs=1048576 count="$fill" 2>/dev/null
+echo "volume: $(avail_mib) MiB free"
+check "/info warns that the Mac's disk is full" within 5 info_has "the Mac's disk has"
+check "ctrs engine status warns" status_has "^ctrs: warning: the Mac's disk has"
+run "$IMAGE" sh -c 'echo x > /x'
+check "a new container fails with ENOSPC and says why" out_has "ctrs leaves 2.0 GiB of it unused"
+check "the guest says writes are held" within 5 console_has "writes to the data disk fail with ENOSPC"
+check "the daemon log warns" within 15 log_has '"msg":"data disk"'
+rm -f "$MNT/ballast"
+check "the guest takes writes again" within 10 console_has "the data disk takes writes again"
+run "$IMAGE" sh -c 'echo x > /x && echo wrote; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"'
+check "a container writes once space returns" out_has wrote
+check "ext4 still recorded no error" out_has "errors_count=0"
+check "/info no longer warns" info_lacks "the Mac's disk has"
+check "the daemon log says it recovered" within 15 log_has '"msg":"data disk recovered"'
+check "ext4 aborted no journal" console_lacks "Aborting journal"
+
+say "3. ext4 records an error on the data disk"
+run --privileged "$IMAGE" sh -c 'echo ctrs-qualification > /sys/fs/ext4/vda/trigger_fs_error && echo triggered'
+check "an ext4 error was triggered" out_has triggered
+check "/info says the disk records an error" within 10 info_has "the VM's data disk records"
+check "check-disk refuses while the engine runs" exits 1 "$CTRS" engine check-disk
+check "and says why" out_has "the engine is running"
+stop
+start
+run "$IMAGE" sh -c 'echo x > /x'
+check "the disk boots read-only and says so" console_has "it is mounted read-only until"
+check "a new container fails and names check-disk" out_has "ctrs engine check-disk"
+check "ctrs engine status warns" status_has "^ctrs: warning: the VM's data disk records"
+stop
+
+say "4. check and repair the disk"
+if command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e2fsprogs/sbin/e2fsck" ]; then
+  before=$(inode "$MNT/vm/data.img")
+  touch "$WORK/checked"
+  check "check-disk finds the recorded error and exits 1" exits 1 "$CTRS" engine check-disk
+  check "and names repair-disk" out_has "ctrs engine repair-disk"
+  check "check-disk left the disk as it was" unchanged_since "$MNT/vm/data.img" "$WORK/checked"
+  check "repair-disk succeeds" exits 0 "$CTRS" engine repair-disk
+  check "repair-disk keeps the disk it replaced" test "$(inode "$MNT/vm/data.img.before-repair")" = "$before"
+  check "check-disk finds the repaired disk clean" exits 0 "$CTRS" engine check-disk
+  check "a second repair keeps the first one's backup" exits 1 "$CTRS" engine repair-disk
+  check "and says why" out_has "is there from an earlier repair"
+  start
+  run "$IMAGE" sh -c 'echo x > /x && echo wrote'
+  check "a container writes on the repaired disk" out_has wrote
+  check "/info has no warning" info_has '"Warnings":\[\]'
+  stop
+else
+  echo "SKIP 4: e2fsck is not installed (brew install e2fsprogs)"
+fi
+
+if [ "$FAIL" = 0 ]; then echo PASS; else echo FAIL; fi
+exit "$FAIL"

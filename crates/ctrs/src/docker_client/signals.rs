@@ -1,8 +1,9 @@
 //! The process's signal handlers. A handler only writes the signal's
 //! number to a socket, which is async-signal-safe; whoever installed the
 //! handlers reads the socket and acts. Container streams
-//! ([`super::streams::Signals`]), plugins ([`super::plugins::run`]) and
-//! archives written to a file all catch signals through [`Handlers`].
+//! ([`super::streams::Signals`]), plugins ([`super::plugins::run`]),
+//! archives written to a file and `ctrs engine check-disk` and
+//! `repair-disk` all catch signals through [`Handlers`].
 
 use std::io;
 use std::io::Read;
@@ -10,6 +11,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
@@ -115,6 +117,45 @@ impl Drop for Handlers {
             // handler that loaded it before the store above may still write
             // to it, and must not reach a file that reused its number.
             std::mem::forget(writer);
+        }
+    }
+}
+
+/// The signals that end a command which removes a file of its own first,
+/// as each would end the process by default.
+pub const TERMINATING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// A thread that waits for a signal the handlers catch wherever the command
+/// is, even blocked on the engine or on a child process, removes a file and
+/// lets the signal end the process. Dropping puts back the previous handlers.
+pub struct RemovedOnSignal {
+    handlers: Option<Handlers>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RemovedOnSignal {
+    pub fn watch(handlers: Handlers, mut notes: Notes, path: PathBuf) -> RemovedOnSignal {
+        let watcher = std::thread::spawn(move || {
+            let Some(signal) = notes.next() else { return };
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                let _ = writeln!(io::stderr(), "WARNING: could not remove {}: {}", path.display(), super::errno_text(&e));
+            }
+            // SAFETY: SIG_DFL installs no handler, so no code runs asynchronously.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            // SAFETY: kill sends this process the signal it just caught, now with its default action.
+            unsafe { libc::kill(libc::getpid(), signal) };
+        });
+        RemovedOnSignal { handlers: Some(handlers), watcher: Some(watcher) }
+    }
+}
+
+impl Drop for RemovedOnSignal {
+    fn drop(&mut self) {
+        drop(self.handlers.take());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
         }
     }
 }

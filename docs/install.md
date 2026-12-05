@@ -72,7 +72,45 @@ preserves named volumes and their contents. Allow at least 1 GiB of free host
 space before starting an older installation. Insufficient space prevents
 expansion before the disk changes; free space and retry. The sparse capacity
 does not reserve 1 TiB of host storage. Back up authoritative data before an
-upgrade. Host power-loss and full-disk recovery guarantees remain unqualified.
+upgrade. Host power-loss recovery guarantees remain unqualified.
+
+### When the Mac's disk fills
+
+The VM's data disk is a sparse file, `vm/data.img` in the data root, that
+takes space on the Mac only as containers write. The guest stops its writes
+2 GiB short of filling the volume that holds the file. Once the Mac's disk has
+less free space than that, writes in containers and image pulls fail with
+"no space left on device", and the engine's errors say how much the Mac has
+free. `docker info` and `ctrs engine status` show a warning, and the engine
+log records it. Writes work again within seconds of freeing space on the Mac,
+or of removing unused images, containers and volumes.
+
+That limit covers the VM's own new writes. Two cases can still fail a write
+the VM has already accepted: a Mac program taking the last free space, and a
+container writing into space it preallocated while the Mac's disk is nearly
+full (CTRS-235). Ext4 then records an error on the data disk. From the next
+boot the engine mounts the disk read-only: containers cannot start or write,
+their errors name the next step, and `docker info` and `ctrs engine status`
+warn. To return the disk to service:
+
+1. Free space on the Mac, then run `ctrs engine stop`.
+2. Run `ctrs engine check-disk`. It runs e2fsck (`brew install e2fsprogs`)
+   on an APFS clone of the disk, so the disk itself is never written. It
+   exits 0 when the disk is clean and 1 when it needs repair.
+3. Run `ctrs engine repair-disk`. It repairs another clone with
+   `e2fsck -f -y`, which may delete damaged files or move them to
+   `lost+found`. It puts the clone in place only once it checks clean, and
+   keeps the disk it replaces beside it as `vm/data.img.before-repair`.
+   Delete that file once containers run as they should.
+4. Run `ctrs engine start`.
+
+If e2fsck cannot repair the disk, move `vm/data.img` aside. The engine makes
+an empty data disk on its next boot, and images, containers and named volumes
+start over.
+
+On Linux, containers' data is a directory of the machine's own filesystem.
+When that filesystem fills, writes fail with "no space left on device" and the
+error names it; if it goes read-only, `docker info` warns.
 
 ### Docker Hub mirrors
 

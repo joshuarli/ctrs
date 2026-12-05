@@ -539,6 +539,8 @@ fn info_fields(engine: &Engine) -> Value {
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    let data_disk = crate::data_disk::Health::inspect(engine.store.root());
+    let warnings: Vec<String> = data_disk.as_ref().map(|h| h.warnings().iter().map(ToString::to_string).collect()).unwrap_or_default();
     json!({
         "ID": "ctrs",
         "Name": "ctrs",
@@ -580,7 +582,8 @@ fn info_fields(engine: &Engine) -> Value {
         "CtrsMemoryStall": engine.memory_trouble().0,
         "CtrsOomKills": engine.memory_trouble().1,
         "CtrsCpuPercent": engine.cpu_percent(),
-        "Warnings": [],
+        "CtrsDataDisk": data_disk.as_ref().map(crate::data_disk::Health::json).ok(),
+        "Warnings": warnings,
     })
 }
 

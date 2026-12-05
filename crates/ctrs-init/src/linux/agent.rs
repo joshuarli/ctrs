@@ -213,7 +213,7 @@ fn install_child(root: &Path, job: &layers::InstallJob, result_fd: RawFd) -> ! {
             rec.extend_from_slice(&unpacked.to_le_bytes());
         }
         Err(e) => {
-            let msg = e.to_string();
+            let msg = super::data_disk::explain(&e);
             rec.push(b'E');
             rec.extend_from_slice(&(msg.len() as u64).to_le_bytes());
             rec.extend_from_slice(msg.as_bytes());
@@ -803,7 +803,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             drain_outbox(&mut conn, &mut out, &mut outbox, &mut done_jobs)?;
                             continue;
                         }
-                        Err(e) => Msg::Error(&format!("unpack {}: {e}", begin.digest)).encode(&mut out),
+                        Err(e) => Msg::Error(&format!("unpack {}: {}", begin.digest, super::data_disk::explain(&e))).encode(&mut out),
                     }
                 }
                 // The same install, but the blob is the host's store file on
@@ -851,7 +851,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
                             p.bulk = bulk_connect(&p.run.id);
                             procs.insert(pid, p);
                         }
-                        Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                        Err(e) => Msg::Error(&super::data_disk::explain(&e)).encode(&mut out),
                     }
                 }
                 Ok(Msg::Exec(spec)) => {

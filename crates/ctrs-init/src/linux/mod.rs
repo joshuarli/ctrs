@@ -3,6 +3,7 @@ mod cgroup;
 mod container;
 mod devices;
 mod copy;
+mod data_disk;
 mod dns;
 mod firewall;
 mod fsview;
@@ -25,6 +26,8 @@ mod trim;
 mod usage;
 mod usage_worker;
 mod volmount;
+#[path = "../../../../guest/host_volume.rs"]
+mod host_volume;
 #[path = "../../../../guest/ext4.rs"]
 mod ext4;
 
@@ -392,15 +395,24 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 fn data_dirs() -> io::Result<container::Paths> {
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/ctrs", 0o755);
-    // noinit_itable: the disk is made with lazy inode tables; zeroing them in
-    // the background would only write gigabytes of zeros to the host.
-    mount(c"/dev/vda", c"/var/lib/ctrs", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"))?;
-    grow_data_filesystem()?;
+    let writable = match data_disk::mount()? {
+        data_disk::Mounted::Writable => {
+            grow_data_filesystem()?;
+            true
+        }
+        data_disk::Mounted::ReadOnly(errors) => {
+            eprintln!("ctrs-init: the data disk records {}: it is mounted read-only until `ctrs engine repair-disk` repairs it", errors.summary());
+            false
+        }
+    };
     // The Mac's filesystem over virtiofs, for bind mounts.
     sys::mkdir(c"/mnt", 0o755);
     sys::mkdir(c"/mnt/mac", 0o755);
     if let Err(e) = mount(c"ctrs-mac", c"/mnt/mac", c"virtiofs", libc::MS_NOATIME, None) {
         eprintln!("ctrs-init: no Mac file share ({e}); bind mounts of Mac paths will fail");
+    }
+    if writable {
+        data_disk::guard();
     }
     // An x86-64 guest (Intel Macs, WSL2) runs amd64 binaries natively.
     #[cfg(target_arch = "aarch64")]
