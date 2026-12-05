@@ -118,15 +118,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-219 · P3 · Adding a new endpoint's default route fails intermittently with ENETUNREACH under load
-
-- **Area:** engine · networks
-- **Where:** crates/ctrs-init/src/linux/net.rs gateway selection (the 2 s retry around the default route)
-- **Problem:** With GwPriority gateway selection (CTRS-193) the agent sometimes gets ENETUNREACH adding a fresh endpoint's default route on a heavily loaded host; the lane added a retry of up to 2 s and did not isolate the cause (likely the route added before the interface's address or link is up).
-- **Recommendation:** Find the ordering that makes the gateway unreachable (address and link state at route time), fix the order, and remove the retry.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
 
 - **Area:** bind mounts · virtiofs
