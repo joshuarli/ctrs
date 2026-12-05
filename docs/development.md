@@ -121,7 +121,12 @@ it.
 
 The release workflow builds the arm64 guest assets at the release commit.
 It packages them with `.github/workflows/scripts/package-guest.py`, preserving
-the sparse disk template. See [Install](install.md) for the release procedure.
+the sparse disk template, as `ctrs-guest-aarch64.tar.xz` and, for installers
+pinned to the older form, `ctrs-guest-aarch64.tar.gz`, both holding the same tar
+stream. `.github/workflows/scripts/package-release.py` packages each binary as
+`NAME.tar.xz` (one entry, mode 0755, owner 0, mtime 0) and `NAME.zip`, and
+writes `SHA256SUMS` over every asset. `tests/release/test_package_release.py`
+covers both scripts. See [Install](install.md) for the release procedure.
 
 ## Use
 
@@ -464,7 +469,7 @@ are global; the runner fails closed under `--require-no-binfmt`.
 ## Release qualification
 
 A release is qualified from the artifacts users install, not from a
-source build: the signed macOS zip, the musl `ctrs` and `ctrs-init` zips,
+source build: the signed macOS binary, the musl `ctrs` and `ctrs-init` binaries,
 and the guest kernel, initramfs and data-disk template. Docker Engine is
 the oracle. `tests/release/qualify_release.py` (`-h` prints its full
 reference) fetches a release, checks every asset against `SHA256SUMS` and,
