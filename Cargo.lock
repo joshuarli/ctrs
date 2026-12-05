@@ -1484,7 +1484,7 @@ dependencies = [
 [[package]]
 name = "xsh-codec"
 version = "0.0.1"
-source = "git+https://github.com/laputa-systems/xsh?rev=b2a6e802c7c395aca73d61378e868624fb2c5916#b2a6e802c7c395aca73d61378e868624fb2c5916"
+source = "git+https://github.com/laputa-systems/xsh?rev=b061df3249cb75f31cab8cd9f06c511027979f51#b061df3249cb75f31cab8cd9f06c511027979f51"
 dependencies = [
  "bzip2",
  "flate2",
