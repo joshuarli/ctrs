@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -399,6 +400,67 @@ class LinuxCell(Scratch):
                                  [("candidate", "load"), ("candidate", "suite"), ("reference", "load"), ("reference", "suite")])
                 self.assertEqual(json.loads(images.read_text()), list(q.BASE_IMAGES))
                 self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith(".")), [])
+
+
+class PreloadPulls(Scratch):
+    """The archive's pulls on a fake Docker CLI that refuses the first times pulls of ref with refusal,
+    for each ref: (refusal, times) in refusals."""
+
+    def make_archive(self, refusals: dict[str, tuple[str, int]]) -> tuple[list[str], list[float], str]:
+        state = self.dir / "pulls.json"
+        state.write_text(json.dumps({"refusals": refusals, "calls": []}))
+        fake = self.dir / "docker"
+        fake.write_text(f"#!{sys.executable}\n" + PULL_DOCKER)
+        fake.chmod(0o755)
+        images = self.dir / "images.tar"
+        slept: list[float] = []
+        err = io.StringIO()
+        with mock.patch.object(q.time, "sleep", slept.append), contextlib.redirect_stderr(err):
+            try:
+                q.preload([str(fake)], dict(os.environ, PULL_STATE=str(state)), images, str)
+            finally:
+                calls = json.loads(state.read_text())["calls"]
+        self.assertEqual(json.loads(images.read_text()), list(q.BASE_IMAGES))
+        return calls, slept, err.getvalue()
+
+    def test_waits_out_a_rate_limited_pull(self) -> None:
+        first = f"{q.MIRROR}/{q.BASE_IMAGES[0]}"
+        calls, slept, err = self.make_archive({first: ("toomanyrequests: Rate exceeded", 1)})
+        self.assertEqual(calls.count(first), 2)
+        self.assertEqual(len(calls), len(q.BASE_IMAGES) + 1)
+        self.assertEqual(slept, [q.PULL_RETRY_SECS])
+        self.assertIn(f"{first} was rate-limited", err)
+
+    def test_stops_after_the_last_try_or_on_any_other_refusal(self) -> None:
+        first = f"{q.MIRROR}/{q.BASE_IMAGES[0]}"
+        for refusal, tries in (("429 Too Many Requests", q.PULL_TRIES), ("manifest unknown", 1)):
+            with self.subTest(refusal):
+                with self.assertRaisesRegex(q.Refused, refusal):
+                    self.make_archive({first: (refusal, q.PULL_TRIES)})
+                self.assertEqual(json.loads((self.dir / "pulls.json").read_text())["calls"], [first] * tries)
+                self.assertFalse((self.dir / "images.tar").exists())
+
+
+PULL_DOCKER = """\
+import json, os, sys
+path = os.environ["PULL_STATE"]
+state = json.load(open(path))
+argv = sys.argv[1:]
+def done(code=0, out=""):
+    json.dump(state, open(path, "w"))
+    print(out, end="", file=sys.stderr if code else sys.stdout)
+    sys.exit(code)
+if argv[0] == "pull":
+    ref = argv[-1]
+    state["calls"].append(ref)
+    refusal, times = state["refusals"].get(ref, ("", 0))
+    if state["calls"].count(ref) <= times:
+        done(1, "Error response from daemon: " + refusal + "\\n")
+    done()
+if argv[0] == "save":
+    json.dump(argv[3:], open(argv[2], "w"))
+done()
+"""
 
 if __name__ == "__main__":
     unittest.main()
