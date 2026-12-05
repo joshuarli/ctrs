@@ -531,12 +531,13 @@ def linux(args: argparse.Namespace) -> int:
     results: Results = {}
     made: list[list[str]] = []
 
-    def remove_made() -> None:
-        while made:
+    def remove_made(down_to: int = 0) -> None:
+        while len(made) > down_to:
             undo([docker, *made.pop()])
 
     try:
         made.append(["rmi", image])
+        with_image = len(made)
         run([docker, "build", "-q", "-t", image, "--build-arg", f"DEVBOX_PACKAGES={TOOLS}", str(REPO / "examples/devbox")],
             timeout=1800)
         root = run([docker, "info", "--format", "{{.DockerRootDir}}"]).strip()
@@ -558,8 +559,7 @@ def linux(args: argparse.Namespace) -> int:
             argv = [docker, "exec", "-w", "/src", *inside, *extra, cand, *in_suite, *suite_argv(suite)]
             cands[suite] = save(work, f"{suite}-candidate", suite_output(argv, dict(os.environ), None))
         if not args.keep:
-            remove_made()
-            made.append(["rmi", image])
+            remove_made(down_to=with_image)
         ref = f"{prefix}-reference"
         made += [["volume", "rm", "-f", f"{ref}-docker"], ["rm", "-f", ref]]
         run([docker, *common, "--name", ref, "-v", f"{ref}-docker:/var/lib/docker", image, "--", "sleep", "infinity"])

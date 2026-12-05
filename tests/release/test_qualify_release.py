@@ -32,6 +32,56 @@ def zipped(member: str, payload: bytes) -> bytes:
     return out.getvalue()
 
 
+FAKE_DOCKER = """\
+import json, os, sys
+state_path = os.environ["FAKE_DOCKER_STATE"]
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"images": [], "containers": [], "volumes": [], "calls": []}
+argv = sys.argv[1:]
+state["calls"].append(argv)
+def done(code=0, out=""):
+    json.dump(state, open(state_path, "w"))
+    print(out, end="")
+    sys.exit(code)
+command = argv[0]
+if command == "version":
+    done(out="Docker Engine - Community|linux/amd64\\n")
+if command == "info":
+    done(out="/var/lib/docker\\n")
+if command == "build":
+    state["images"].append(argv[argv.index("-t") + 1])
+    done(out="sha256:00\\n")
+if command == "run":
+    image = next(a for a in argv if a.endswith("-tools:1"))
+    if image not in state["images"]:
+        done(125, "Unable to find image '%s' locally\\n" % image)
+    if "--rm" in argv:
+        done(out="Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 900000000 1 800000000 1% /root-dir\\n")
+    state["containers"].append(argv[argv.index("--name") + 1])
+    state["volumes"] += [argv[i + 1].split(":")[0] for i, a in enumerate(argv) if a == "-v" and not argv[i + 1].startswith("/")]
+    done(out="0123\\n")
+if command == "exec":
+    if not any(c in argv for c in state["containers"]):
+        done(1, "No such container\\n")
+    if "--version" in argv:
+        done(out="ctrs 0.0.0, build test\\n")
+    if any(a.startswith("tests/") or "tests/" in a for a in argv):
+        done(out="\\n3 passed, 0 failed, 0 skipped\\n")
+    done()
+if command == "rm":
+    state["containers"] = [c for c in state["containers"] if c not in argv]
+    done()
+if command == "volume":
+    state["volumes"] = [v for v in state["volumes"] if v not in argv]
+    done()
+if command == "rmi":
+    if argv[1] not in state["images"]:
+        done(1, "Error response from daemon: No such image: %s\\n" % argv[1])
+    state["images"].remove(argv[1])
+    done()
+done(2, "fake docker: unknown command %s\\n" % argv)
+"""
+
+
 class Release:
     """A release on a local HTTP server. The asset named slow sends part of itself, then
     waits (stalled) or keeps sending a little at a time (trickling) until the test ends."""
@@ -241,6 +291,29 @@ class Fetch(Scratch):
         with self.assertRaises(q.Refused):
             q.staged(self.dir / "product", broken)
         self.assertEqual(list(self.dir.iterdir()), [])
+
+
+
+class LinuxCell(Scratch):
+    def test_runs_candidate_then_reference_and_leaves_nothing(self) -> None:
+        bindir = self.dir / "rel" / TRIPLE
+        bindir.mkdir(parents=True)
+        for name in ("ctrs", "ctrs-init"):
+            (bindir / name).write_bytes(b"")
+        fake = self.dir / "docker"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}")
+        fake.chmod(0o755)
+        state = self.dir / "docker-state.json"
+        env = dict(os.environ, DOCKER_HOST="unix:///nonexistent.sock", FAKE_DOCKER_STATE=str(state))
+        done = subprocess.run([sys.executable, str(SCRIPT), "linux", "--release", str(self.dir / "rel"), "--arch", "amd64",
+                               "--docker", str(fake), "--work", str(self.dir / "work"), "--suite", "semantics",
+                               "--min-free-gib", "0"], check=False, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("semantics: candidate 3 passed, 0 failed, 0 skipped; reference 3 passed", done.stdout)
+        left = json.loads(state.read_text())
+        self.assertEqual((left["images"], left["containers"], left["volumes"]), ([], [], []))
+        runs = [call[call.index("--name") + 1] for call in left["calls"] if call[0] == "run" and "--name" in call]
+        self.assertEqual([name.rsplit("-", 1)[1] for name in runs], ["candidate", "reference"])
 
 
 if __name__ == "__main__":
