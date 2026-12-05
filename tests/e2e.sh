@@ -1007,6 +1007,12 @@ nr = 282 if platform.machine() == "aarch64" else 323
 sys.exit(0 if ctypes.CDLL(None, use_errno=True).syscall(nr, os.O_CLOEXEC | 1) >= 0 else 1)' ;;
     syscall-dnotify) ! python3 -c 'import ctypes, os, sys
 sys.exit(0 if ctypes.CDLL(None, use_errno=True).fcntl(os.open("/tmp", os.O_RDONLY), 1026, 4) == 0 else 1)' ;;
+    syscall-ptracer-any) ! python3 -c 'import ctypes, sys
+sys.exit(0 if ctypes.CDLL(None, use_errno=True).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0) == 0 else 1)' ;;
+    syscall-unix-oob) ! python3 -c 'import socket
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.send(b"!", socket.MSG_OOB)
+assert b.recv(1, socket.MSG_OOB) == b"!"' 2>/dev/null ;;
     *) return 1 ;;
   esac
 }
@@ -1600,6 +1606,15 @@ else
 fi
 t seccomp-exec "Seccomp:	2" "$BASH" -c "$D run -d --name sec alpine sleep 30 >/dev/null; $D exec sec grep Seccomp: /proc/self/status"
 $D rm -f sec >/dev/null
+# A process may attach to another of its container's processes that it did not
+# start, as gdb -p and strace -p do, with no CAP_SYS_PTRACE: the VM's Yama
+# scope is 0, as on a kernel without Yama.
+if $MAC_VM; then
+  t ptrace-attach-non-descendant "attached" "$BASH" -c "$D run -d --name ptr python:3.13-alpine sleep 60 >/dev/null; $D exec ptr python -c 'import ctypes, os; libc = ctypes.CDLL(None, use_errno=True); r = libc.ptrace(16, 1, None, None); e = ctypes.get_errno(); print(os.strerror(e)) if r else (os.waitpid(1, 0x40000000), libc.ptrace(17, 1, None, None), print(\"attached\"))'"
+  $D rm -f ptr >/dev/null
+else
+  skip_cases "a Linux host's Yama ptrace scope is the machine's, not the engine's" ptrace-attach-non-descendant
+fi
 t seccomp-threads "threads ok" $D run --rm python:3.13-alpine python -c 'import threading; t=threading.Thread(target=print,args=("threads ok",)); t.start(); t.join()'
 t stdin-200mb "200000000" "$BASH" -c "head -c 200000000 /dev/zero | $D run --rm -i alpine wc -c"
 t stdin-slow-reader "30000000" "$BASH" -c "head -c 30000000 /dev/zero | $D run --rm -i alpine sh -c 'sleep 2; wc -c'"

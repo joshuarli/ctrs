@@ -1,14 +1,5 @@
 Prefix: CTRS
-Next: 238
-
-### CTRS-237 · P2 · Writes the data disk's host-space limit cannot see still abort the guest journal
-
-- **Area:** guest · storage
-- **Where:** crates/ctrs-init/src/linux/data_disk.rs (the guard)
-- **Problem:** The guest holds the data disk's free clusters to the Mac's free space less 2 GiB (CTRS-233), which bounds new allocations. Two kinds of write escape it. A write into space a container preallocated with `fallocate` needs Mac space that ext4 already counts as used. And when another Mac program takes the last free space faster than the guard's one-second poll, any write the guest has accepted can fail. Either still reaches Virtualization.framework as a virtio-blk I/O error and aborts the journal; the disk then mounts read-only until `ctrs engine repair-disk` (CTRS-231).
-- **Recommendation:** Measure how much unwritten-extent space real workloads hold (databases, BuildKit) before choosing between counting it against the headroom and pausing the VM when the Mac's free space falls below a floor. Acceptance: tests/data-disk.sh gains a case that preallocates most of the allowance, fills the Mac volume, writes into the preallocation, and ends with ENOSPC and no journal abort.
-- **Fix with:** root-cause
-- **Effort:** M
+Next: 240
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -17,6 +8,15 @@ Next: 238
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
+- **Effort:** M
+
+### CTRS-237 · P2 · Writes the data disk's host-space limit cannot see still abort the guest journal
+
+- **Area:** guest · storage
+- **Where:** crates/ctrs-init/src/linux/data_disk.rs (the guard)
+- **Problem:** The guest holds the data disk's free clusters to the Mac's free space less 2 GiB (CTRS-233), which bounds new allocations. Two kinds of write escape it. A write into space a container preallocated with `fallocate` needs Mac space that ext4 already counts as used. And when another Mac program takes the last free space faster than the guard's one-second poll, any write the guest has accepted can fail. Either still reaches Virtualization.framework as a virtio-blk I/O error and aborts the journal; the disk then mounts read-only until `ctrs engine repair-disk` (CTRS-231).
+- **Recommendation:** Measure how much unwritten-extent space real workloads hold (databases, BuildKit) before choosing between counting it against the headroom and pausing the VM when the Mac's free space falls below a floor. Acceptance: tests/data-disk.sh gains a case that preallocates most of the allowance, fills the Mac volume, writes into the preallocation, and ends with ENOSPC and no journal abort.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
@@ -64,30 +64,12 @@ Next: 238
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-232 · P3 · The guest kernel lacks Yama and AF_UNIX out-of-band data, so Linux-reference syscall tests fail inside containers
-
-- **Area:** guest · kernel
-- **Where:** guest/kernel/ctrs.config, guest/kernel/ctrs-16k.config, guest/kernel/ctrs-x86_64.config
-- **Problem:** bctl runs its kernel harness's native Linux reference fixtures in a container on the macOS engine (guest kernel 6.18.58). Two fail on the Linux side, not on the kernel under test: `pidns` fails at `prctl(PR_SET_PTRACER)` (EINVAL without CONFIG_SECURITY_YAMA), and `syscall_edges` fails at `sk-unix-recv-oob` (MSG_OOB on AF_UNIX needs CONFIG_AF_UNIX_OOB). Neither option appears in any guest config on main. bctl's main checkout has failed both native references since 2026-12-01, so those rows have no Linux oracle on a Mac.
-- **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-235 · P3 · The OpenRC service kills the daemon 30 s into a shutdown it bounds at 120 s
 
 - **Area:** Linux host · service
 - **Where:** examples/openrc/ctrs:16 (`retry="TERM/30/KILL/5"`); crates/ctrs/src/daemon/engine.rs:4645 (`SHUTDOWN_WAIT_CAP`); crates/ctrs/src/service.rs:27 (`SHUTDOWN_SECS`)
 - **Problem:** The daemon's shutdown waits each container's stop timeout, up to 120 s, and `ctrs engine stop` waits 150 s for it, but the service sends SIGKILL 30 s after SIGTERM. During the 2026-12-05 upgrade on lisa the first `rc-service ctrs stop`, with 25 containers running, took 54 s and left the containers that were not `--rm` `Exited (255)`: the daemon was most likely killed mid-shutdown, so the agent killed the containers still inside their stop timeouts (the later stops took 15 s). The service also sets `retry` unconditionally, so `/etc/conf.d/ctrs` cannot lengthen it.
 - **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-236 · P4 · A release qualification cell needs more pulls than Docker Hub serves anonymously
-
-- **Area:** tests · release qualification
-- **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive pulled once from public.ecr.aws, but the suites' own pull checks (e2e `pull-alpine`, `pull-busybox`, `pull-tag`; semantics `pull-other-architecture`) and the emulation cell's builds (`tests/arm64-build.sh`, outside the harness) still pull from Docker Hub, and no cell has yet been run with `--images` to count them.
-- **Recommendation:** Run each cell with `--images` and compare the anonymous budget before and after (development.md). If a cell still needs more than the budget leaves, owner decision: either a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
 - **Fix with:** none
 - **Effort:** S
 
@@ -189,3 +171,31 @@ Next: 238
 - **Recommendation:** Run the fixtures on the 7.3.7 guest and update the stated behaviour and version.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-236 · P4 · A release qualification cell needs more pulls than Docker Hub serves anonymously
+
+- **Area:** tests · release qualification
+- **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
+- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive pulled once from public.ecr.aws, but the suites' own pull checks (e2e `pull-alpine`, `pull-busybox`, `pull-tag`; semantics `pull-other-architecture`) and the emulation cell's builds (`tests/arm64-build.sh`, outside the harness) still pull from Docker Hub, and no cell has yet been run with `--images` to count them.
+- **Recommendation:** Run each cell with `--images` and compare the anonymous budget before and after (development.md). If a cell still needs more than the budget leaves, owner decision: either a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-238 · P4 · A directory a container creates with mkdir -m 0300 on a virtiofs bind fails its next lookup with EACCES; guest kernel patch 0022 holds only files
+
+- **Area:** guest · kernel · virtiofs
+- **Where:** guest/kernel/patches/0022-fuse-virtiofs-hold-unreadable-nodes.patch, guest/kernel/patches/0003-fuse-create-owner-readable.patch
+- **Problem:** Apple's virtiofs server opens an entry for reading to look it up, so a LOOKUP of an entry without owner read fails with EACCES unless the server still holds its node. Patch 0003 keeps the node of a file the guest creates, and 0022 keeps a mode-0200 file's node across guest eviction for up to 1,024 nodes, but neither covers directories: a container that runs `mkdir -m 0300 d` on a bind mount gets EACCES on the next lookup of `d` (seen by the previous kernel lane on 2026-12-05; recorded in docs/decisions.md under CTRS-224). On Linux and Docker the directory stays reachable to its owner and to root.
+- **Recommendation:** Extend the create-path hold (0003) and 0022's eviction hold to directories made by MKDIR without owner read, within 0022's 1,024-node bound, and add a tests/e2e.sh case that makes a mode-0300 directory on a bind, creates a file in it and lists it as root, failing on 0001-0022.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
+
+- **Area:** guest · kernel
+- **Where:** guest/kernel/ctrs.config (CONFIG_HZ, unset so 250); xtask/src/main.rs guest_kernel_leaves_out_unpromoted_options (CONFIG_HZ_1000)
+- **Problem:** Linux stores socket timeouts in jiffies and rounds up, so on the guest a 50,000 us SO_RCVTIMEO reads back as 52,000 us (python:3.13-alpine on a 7.3.7 guest, 2026-12-05). Kernels built with HZ=100 or HZ=1000 read it back exactly. bctl's native syscall_edges reference checks the exact value (`sk-unix-rcvtimeo-eagain`), so it fails on the macOS engine once CTRS-232's AF_UNIX OOB check passes. The same fixture also fails 22 checks by design: AF_VSOCK sockets and the always-on seccomp boundary filter (`sc-get-seccomp-0`, `vs-*`), which are ctrs's security boundary and stay.
+- **Recommendation:** Owner decision: keep HZ=250 (Debian's arm64 default; CONFIG_HZ_1000 was rejected for the guest and needs a new recorded decision) and have bctl's fixture accept a tick-rounded timeout, or select HZ=100 or HZ=1000 with a measured cost. Either way bctl's syscall_edges native row also needs its vsock and seccomp-mode rows taken out of the macOS run.
+- **Fix with:** none
+- **Effort:** S
+
