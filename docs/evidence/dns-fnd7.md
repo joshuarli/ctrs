@@ -3,7 +3,13 @@
 The guest resolver (`ctrs-init`) and the host relay (`ctrs`) share `ctrs-dns`,
 which uses `hickory-proto` from owned revision
 `bd37cafbdd86112a6da32878f8c9bab22e14377e` with default features disabled and
-`std` enabled. It decodes the question of each query, builds the local A and
+`std` enabled. It now takes the same library as the registry package
+`laputa-hickory-proto` `=0.26.3` from `mycrates`
+(`https://crates.17166969.xyz/current/registry/`), built from Hickory tag
+`laputa-v0.26.3-1` (`b0814789`). Every Rust source file this build compiles
+is byte-identical to `bd37caf`; the package differs only in its manifest
+(the owned package name, `[lib] name = "hickory_proto"`) and in one doc comment
+in `src/dnssec/mod.rs`, a module compiled only with a DNSSEC feature. It decodes the question of each query, builds the local A and
 AAAA answers for container names, host names and aliases, and builds the
 SERVFAIL reply the relay sends when no Mac resolver answers. The hand-written
 question parser, the answer builder in `ctrs-init` and the SERVFAIL builder in

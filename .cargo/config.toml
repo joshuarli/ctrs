@@ -12,3 +12,6 @@ linker = "rust-lld"
 # target; neither the mold file nor the binary exists on this host. rust-lld
 # needs no extra flags, so builds for this target must run with
 # CARGO_ENCODED_RUSTFLAGS="" to override them (config arrays merge).
+
+[registries.mycrates]
+index = "sparse+https://crates.17166969.xyz/current/registry/"
