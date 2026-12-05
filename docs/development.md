@@ -522,8 +522,9 @@ Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
 /64, shared by every engine behind it, and a refused pull ends a suite,
 which then counts as not finished and blocks. Give every cell of one
 architecture the same `--images FILE`: the first engine pulls the suites'
-base images once from `public.ecr.aws/docker/library`, names them as
-Docker Hub does and saves them to FILE, and every engine, candidate and
+base images once from `public.ecr.aws/docker/library`, trying a pull that
+registry refuses for its rate limit again every 60 s up to 5 times, names
+them as Docker Hub does and saves them to FILE, and every engine, candidate and
 reference, loads FILE before its suites, so no suite pulls a base image.
 The suites' own pull checks still reach Docker Hub (CTRS-236). On a
 loaded image `api-images-manifest-identity-1.54` and

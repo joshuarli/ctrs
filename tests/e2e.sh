@@ -663,6 +663,11 @@ if $MAC_VM; then
 else
   skip_cases 'evicts the macOS Ctrs VM guest caches' bind-0200-after-eviction
 fi
+# Root lists a directory made without owner read and keeps its mode. Apple's
+# virtiofs server opens a directory with its owner's access to read it and
+# refused FUSE_OPENDIR, though root's create in it worked (CTRS-238,
+# guest/kernel/patches/0023).
+t bind-mkdir-0300-list "a 300" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'mkdir -m 0300 /data/d0300 && echo x > /data/d0300/a' && $D run --rm -v $BIND:/data alpine sh -c 'ls /data/d0300 | tr \"\\n\" \" \"' && perl -e 'printf q(%o), (stat shift)[2] & 07777' $BIND/d0300; $D run --rm -v $BIND:/data alpine sh -c 'chmod 0700 /data/d0300 && rm -r /data/d0300'"
 # A name the Mac deletes or replaces is created or read again at once. The
 # guest keeps a looked-up entry for the server's 1 s entry timeout unless a
 # host change notification drops it, and notifications cover only the bind
