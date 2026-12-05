@@ -108,10 +108,7 @@ cargo xtask linux     # ctrs and ctrs-init as static musl binaries (Linux host b
 `CARGO_ENCODED_RUSTFLAGS=""` is required on hosts whose global cargo config
 injects `-B` flags for musl targets; see docs/decisions.md.
 
-For Intel Macs add `--arch x86_64` to `kernel`, `guest`, `host`: an x86-64
-guest in `guest/out/x86_64` (a `bzImage`, cross-compiled on Apple Silicon)
-and the `x86_64-apple-darwin` host binary. Both guest architectures build with Clang and LLD from the fleet musl image.
-Kbuild selects the target from `ARCH`.
+The guest kernel builds with Clang and LLD from the fleet musl image.
 
 `cargo xtask kernel --page-size 16k` builds the opt-in 16 KiB base-page
 kernel, `guest/out/Image-16k`, beside the default one. Its config is

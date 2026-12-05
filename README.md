@@ -17,8 +17,9 @@ Docker, for commands it does not implement. Results are in
 [campaign](docs/roadmap.md#campaign-native-docker-compatible-client). The
 other Docker command routes of `ctrs` still require the external Docker CLI.
 
-On macOS a small Linux guest runs under Apple's Virtualization.framework;
-on Linux the agent runs directly on the host kernel.
+On macOS, Apple silicon only, a small Linux guest runs under Apple's
+Virtualization.framework; on Linux (amd64 and arm64) the agent runs directly
+on the host kernel.
 
 ## Build
 

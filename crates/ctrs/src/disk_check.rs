@@ -47,8 +47,8 @@ mod mac {
 
     /// Homebrew keeps e2fsprogs out of its PATH links, since macOS has tools
     /// of its own named like some of them; its prefix is `HOMEBREW_PREFIX`,
-    /// by default /opt/homebrew on Apple silicon and /usr/local on Intel.
-    const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+    /// by default /opt/homebrew on Apple silicon.
+    const HOMEBREW_PREFIXES: [&str; 1] = ["/opt/homebrew"];
 
     /// `CLONE_NOFOLLOW` from sys/clonefile.h, which libc does not bind.
     const CLONE_NOFOLLOW: u32 = 0x0001;
