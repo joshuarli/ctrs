@@ -109,14 +109,10 @@ fn spawn(path: &CStr) -> io::Result<OwnedFd> {
     let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     // SAFETY: pipe2 returned a fresh write descriptor, owned once.
     let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    // SAFETY: the agent is single-threaded; the child only closes descriptors,
-    // opens one path, makes one ioctl, writes to stderr and exits.
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
+    // SAFETY: the child only closes descriptors, opens one path, makes one
+    // ioctl, writes to stderr and exits.
+    if unsafe { super::sys::fork() }? == 0 {
         child(path, write);
-    }
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
     }
     Ok(read)
 }

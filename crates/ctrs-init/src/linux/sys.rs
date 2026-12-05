@@ -124,16 +124,52 @@ pub struct CloneArgs {
 pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
 /// Like fork(), but straight into new namespaces and a cgroup. Returns 0 in
-/// the child and the child's pid in the parent.
+/// the child and the child's pid in the parent. Refused, as [`fork`] is,
+/// while this process has more than one thread.
 ///
 /// # Safety
-/// The caller must be single-threaded, as with fork(): the child gets a copy
-/// of this thread only, so no other thread may hold a lock it needs.
+/// The child runs on a copy of the caller's stack and must exec or `_exit`,
+/// never return into the caller's callers.
 pub unsafe fn clone3(args: &CloneArgs) -> io::Result<libc::pid_t> {
-    // SAFETY: `args` is a valid clone_args of the size passed; the caller
-    // upholds the single-thread requirement.
+    one_thread("clone3")?;
+    // SAFETY: `args` is a valid clone_args of the size passed, and this
+    // process has a single thread for the child to copy.
     let ret = unsafe { libc::syscall(libc::SYS_clone3, args as *const CloneArgs, std::mem::size_of::<CloneArgs>()) };
     check(ret, "clone3").map(|p| p as libc::pid_t)
+}
+
+/// fork(), refused while this process has more than one thread. The child of
+/// a fork or a raw clone3 is a copy of the calling thread alone: a lock
+/// another thread held stays held in it for good (Rust's stdio and
+/// environment locks, and after a raw clone3, which skips libc's fork
+/// handlers, musl's allocator lock), and musl's set*id in a raw-cloned child
+/// signals threads that are not there and fails without setting errno.
+///
+/// # Safety
+/// The child must exec or `_exit`, never return into the caller's callers.
+pub unsafe fn fork() -> io::Result<libc::pid_t> {
+    one_thread("fork")?;
+    // SAFETY: this process has a single thread for the child to copy.
+    check(unsafe { libc::fork() } as _, "fork").map(|p| p as libc::pid_t)
+}
+
+/// Threads in this process, as the kernel counts them (`num_threads` in
+/// /proc/self/stat).
+pub fn threads() -> io::Result<usize> {
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    // pid (comm) state …: comm may hold spaces and parentheses.
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(17))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "/proc/self/stat has no thread count"))
+}
+
+fn one_thread(what: &str) -> io::Result<()> {
+    match threads() {
+        Ok(1) => Ok(()),
+        Ok(n) => Err(io::Error::other(format!("{what} refused: the agent has {n} threads, and a copy of it must start from one"))),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{what} refused: counting the agent's threads: {e}"))),
+    }
 }
 
 #[repr(C)]
@@ -379,11 +415,82 @@ pub fn kernel_release() -> String {
     unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned()
 }
 
+/// Runs `body` in a forked child, which has one thread whatever runs beside
+/// the test, and fails the test if `body` panics or does not finish within
+/// `limit`.
+#[cfg(test)]
+pub fn in_one_thread(limit: std::time::Duration, body: impl FnOnce()) {
+    // SAFETY: the child runs `body` in a process group of its own and exits.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork: {}", io::Error::last_os_error());
+    if child == 0 {
+        // SAFETY: plain setpgid on this process.
+        unsafe { libc::setpgid(0, 0) };
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err();
+        // SAFETY: leaving the forked child without running the test harness.
+        unsafe { libc::_exit(i32::from(failed)) }
+    }
+    // SAFETY: the same group assignment the child makes; whichever runs first decides.
+    unsafe { libc::setpgid(child, child) };
+    let deadline = std::time::Instant::now() + limit;
+    let mut status = 0;
+    loop {
+        // SAFETY: `child` is this test's own unreaped child.
+        let reaped = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        if reaped == child {
+            break;
+        }
+        assert_eq!(reaped, 0, "waitpid: {}", io::Error::last_os_error());
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: the group holds only the child and what it started.
+            unsafe { libc::kill(-child, libc::SIGKILL) };
+            // SAFETY: reaping the child killed above.
+            unsafe { libc::waitpid(child, &mut status, 0) };
+            panic!("the one-thread test process did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "the one-thread test process failed (status {status})");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const CAP_NET_ADMIN: u32 = 12;
+
+    /// clone3, whose clone exits at once.
+    fn clone_and_exit(args: &CloneArgs) -> io::Result<libc::pid_t> {
+        // SAFETY: the clone leaves through _exit below and returns nowhere.
+        let cloned = unsafe { clone3(args) };
+        if let Ok(0) = cloned {
+            // SAFETY: leaving the clone without running anything of the test.
+            unsafe { libc::_exit(0) }
+        }
+        cloned
+    }
+
+    /// A process with a second thread is never copied: clone3 refuses, says
+    /// why, and leaves no child behind.
+    #[test]
+    fn a_process_with_another_thread_is_not_cloned() {
+        in_one_thread(std::time::Duration::from_secs(10), || {
+            let args = CloneArgs { exit_signal: libc::SIGCHLD as u64, ..Default::default() };
+            let child = clone_and_exit(&args).expect("a process with one thread is cloned");
+            let mut status = 0;
+            // SAFETY: reaping the clone made above.
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+
+            let (release, parked) = std::sync::mpsc::channel::<()>();
+            let other = std::thread::spawn(move || parked.recv());
+            let refused = clone_and_exit(&args).expect_err("a process with two threads was cloned");
+            assert!(refused.to_string().contains("clone3 refused: the agent has 2 threads"), "{refused}");
+            // SAFETY: a non-blocking probe for any child at all.
+            assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1, "a refused clone left a child");
+            drop(release);
+            other.join().unwrap().unwrap_err();
+        });
+    }
 
     fn ambient_raised(cap: u32) -> bool {
         // SAFETY: a plain prctl query.
