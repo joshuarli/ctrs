@@ -1,5 +1,5 @@
 FROM rust:1.100.0-alpine@sha256:de1e0058543a81ed7b046629167db587c67a94bdf37cce14eb27f0ec83baaffb
-COPY --from=oci.17166969.xyz/owned-tools@sha256:df23a1a8a44386afea9a5c5325809f2dfb4c6657021a7c8eb839a435354015cb /opt/laputa /opt/laputa
+COPY --from=oci.17166969.xyz/owned-tools@sha256:17b15658eaa48a259182d74f7b3cef5269a3f706f88a29ac07ce511db32ede1e /opt/laputa /opt/laputa
 ENV PATH=$PATH:/opt/laputa/bin
 
 # config.toml selects rust-lld for aarch64-unknown-linux-musl, which cannot find this image's musl CRT objects; cc links against musl-dev instead.
