@@ -303,6 +303,7 @@ done
 
 if want resources; then
   section "resources"
+  eq ncpu-is-containers-cpus "$NCPU" $D run --rm "$I" nproc
   eq cpuset-cpus "Cpus_allowed_list:${TAB}1,3|1,3" $D run --rm --cpuset-cpus 1,3 "$I" sh -c 'grep Cpus_allowed_list /proc/self/status; cat /sys/fs/cgroup/cpuset.cpus'
   eq cpuset-cpus-range "0-1" $D run --rm --cpuset-cpus 0-1 "$I" cat /sys/fs/cgroup/cpuset.cpus.effective
   fails cpuset-cpus-unavailable "Requested CPUs are not available - requested 0-63, available: 0-$((NCPU - 1))" $D run --rm --cpuset-cpus 0-63 "$I" true
