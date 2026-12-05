@@ -873,7 +873,7 @@ pub fn listen_ssh_agent() -> io::Result<OwnedFd> {
 }
 
 pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
-    accept_host_dial(listener, SSH_VSOCK_PORT)
+    accept_host_dial(listener, SSH_VSOCK_PORT, false)
 }
 
 /// The engine's own API, for containers that mount the docker socket
@@ -882,7 +882,11 @@ pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
 /// relayed over vsock to the daemon on the Mac. In the VM only: on a Linux
 /// host containers mount the daemon's socket itself.
 pub const ENGINE_SOCK: &str = "/run/host-services/docker.sock";
-pub const ENGINE_VSOCK_PORT: u32 = 1036;
+/// The container's bytes go to the Mac framed, an empty frame last:
+/// Virtualization.framework drops the guest's vsock half-close after bulk
+/// data, and a `docker run -i` client ends the container's stdin with that
+/// half-close.
+pub const ENGINE_VSOCK_PORT: u32 = 1039;
 
 pub fn listen_engine() -> io::Result<OwnedFd> {
     std::fs::create_dir_all("/run/host-services")?;
@@ -912,15 +916,15 @@ const HOST_DIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A container connection and its stream to the host, connected at once or
 /// once the `pending` deadline passes.
-fn host_relay(host: OwnedFd, client: OwnedFd, pending: Option<std::time::Instant>) -> Relay {
-    Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: pending }
+fn host_relay(host: OwnedFd, client: OwnedFd, pending: Option<std::time::Instant>, framed: bool) -> Relay {
+    Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed, refusing: false, leg: false, leg_id: 0, up_src: None, attach: None, dial: None, host_pending: pending }
 }
 
 /// Accepts one container connection and starts its stream to the host's
 /// `port` without waiting for the connect: `step` finishes it from the poll
 /// loop, so a dial that takes the vsock's two seconds stalls only this
 /// connection (CTRS-204).
-fn accept_host_dial(listener: &OwnedFd, port: u32) -> Option<Relay> {
+fn accept_host_dial(listener: &OwnedFd, port: u32, framed: bool) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
@@ -930,11 +934,11 @@ fn accept_host_dial(listener: &OwnedFd, port: u32) -> Option<Relay> {
     let client = unsafe { OwnedFd::from_raw_fd(fd) };
     let Ok(dialing) = super::transport::dial_nonblocking(port) else { return Some(Relay::dead_one(client)) };
     let pending = dialing.pending.then(|| std::time::Instant::now() + HOST_DIAL_WAIT);
-    Some(host_relay(dialing.fd, client, pending))
+    Some(host_relay(dialing.fd, client, pending, framed))
 }
 
 pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
-    accept_host_dial(listener, ENGINE_VSOCK_PORT)
+    accept_host_dial(listener, ENGINE_VSOCK_PORT, true)
 }
 
 #[cfg(test)]
@@ -1164,7 +1168,7 @@ mod tests {
         let (slow_client, _slow_far) = pair();
         // The deadline is this test's own, so only the byte count decides
         // when it ends.
-        let mut slow = super::host_relay(pending, slow_client, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)));
+        let mut slow = super::host_relay(pending, slow_client, Some(std::time::Instant::now() + std::time::Duration::from_secs(30)), false);
         // Another relay, ready to move bytes: a forwarded connection to a
         // server that echoes what arrives.
         let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1297,13 +1301,101 @@ mod tests {
         assert!(ran.contains("1 passed"), "the child ran the sequence itself:\n{ran}");
     }
 
+    /// A container that mounts the engine socket sends its bytes to the Mac
+    /// framed, the empty frame for its half-close: Virtualization.framework
+    /// drops the guest's vsock half-close after bulk data, which left
+    /// `docker run -i` waiting for the end of its input (CTRS-187).
+    #[test]
+    fn the_engine_socket_relay_frames_the_containers_bytes_and_their_end() {
+        use std::io::{Read, Write};
+        if std::env::var_os("CTRS_TEST_ENGINE_FRAMES_CHILD").is_some() {
+            let dir = std::path::PathBuf::from(std::env::var_os("CTRS_AGENT_DIR").expect("the parent sets the agent directory"));
+            let mac = std::os::unix::net::UnixListener::bind(dir.join(format!("h{}.sock", super::ENGINE_VSOCK_PORT))).unwrap();
+            let socket = dir.join("engine.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let listener = OwnedFd::from(listener);
+            let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            let mut relay = super::accept_engine(&listener).expect("the accept path took the connection");
+            let (mut host, _) = mac.accept().unwrap();
+            host.set_nonblocking(true).unwrap();
+            let sent: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+            let writer = {
+                let mut client = client.try_clone().unwrap();
+                let sent = sent.clone();
+                std::thread::spawn(move || {
+                    client.write_all(&sent).unwrap();
+                    client.shutdown(std::net::Shutdown::Write).unwrap();
+                })
+            };
+            let (mut got, mut buf) = (Vec::new(), [0u8; 65536]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let (mut payload, mut ended) = (Vec::new(), false);
+            while !ended && std::time::Instant::now() < deadline {
+                relay.step();
+                match host.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(e) => panic!("read from the relay: {e}"),
+                }
+                payload.clear();
+                let mut rest = &got[..];
+                while rest.len() >= 4 {
+                    let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                    if len == 0 {
+                        ended = true;
+                        break;
+                    }
+                    if rest.len() < 4 + len {
+                        break;
+                    }
+                    payload.extend_from_slice(&rest[4..4 + len]);
+                    rest = &rest[4 + len..];
+                }
+            }
+            writer.join().unwrap();
+            assert!(ended, "the end frame came; the Mac got {} bytes: {:?}", got.len(), &got[..got.len().min(16)]);
+            assert!(payload == sent, "the frames carry the container's bytes: {} of {}", payload.len(), sent.len());
+            host.write_all(b"ok").unwrap();
+            host.shutdown(std::net::Shutdown::Write).unwrap();
+            client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut answer = Vec::new();
+            while answer.len() < 2 && std::time::Instant::now() < deadline + std::time::Duration::from_secs(10) {
+                relay.step();
+                let mut b = [0u8; 2];
+                client.set_nonblocking(true).unwrap();
+                match client.read(&mut b) {
+                    Ok(n) => answer.extend_from_slice(&b[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(e) => panic!("read the engine's answer: {e}"),
+                }
+            }
+            assert_eq!(answer, b"ok", "the engine's bytes reach the container unframed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ctrs-engine-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux::relay::tests::the_engine_socket_relay_frames_the_containers_bytes_and_their_end", "--nocapture"])
+            .env("CTRS_AGENT_DIR", &dir)
+            .env("CTRS_TEST_ENGINE_FRAMES_CHILD", "1")
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&child.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(child.status.success(), "the engine relay framed the container's bytes:\n{ran}\n{}", String::from_utf8_lossy(&child.stderr));
+        assert!(ran.contains("1 passed"), "the child ran the sequence itself:\n{ran}");
+    }
+
     /// A host that never answers ends the connection at the deadline, as the
     /// two seconds `dial` waited for one did before it moved to the loop.
     #[test]
     fn a_host_that_never_answers_ends_the_connection_at_the_deadline() {
         let (listener, _queued, pending) = dial_in_progress();
         let (client, _far) = pair();
-        let mut relay = super::host_relay(pending, client, Some(std::time::Instant::now()));
+        let mut relay = super::host_relay(pending, client, Some(std::time::Instant::now()), false);
         relay.step();
         assert!(relay.dead, "the connection is given up on, not held open");
         drop(listener);
