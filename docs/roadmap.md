@@ -6,37 +6,29 @@ This is the single plan for this repository: all current and future work, and th
 
 As of 2026-12-05. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
-1. **P1 storage reliability.**
-   - CTRS-233: keep host disk exhaustion from aborting the guest's ext4 journal, and fsck a data disk with recorded errors before mounting it.
-   - CTRS-231: recover a data disk after a journal abort without losing its workloads.
-   - Until both land, upgrade and start engines only with free space to spare ([install](install.md#upgrade-and-rollback)).
+1. **P1 storage reliability: CTRS-231 and CTRS-233 released in `release-772088ff`.**
+   - An engine fscks a data disk with recorded errors, mounts it read-only until it is repaired, and `ctrs engine check-disk` and `repair-disk` bring it back without losing its workloads.
+   - The release's qualification on an isolated macOS engine passed `tests/data-disk.sh` (33 of 33) and an upgrade check: a data disk with an ext4 error recorded under `release-29c194f1` booted read-only under `release-772088ff`, and after check-disk (exit 1), repair-disk (exit 0) and check-disk (exit 0) its volume, image and restart-policy container were back and writable.
 2. **P2 startup and process safety: landed in #46, released in `release-29c194f1`.**
    - CTRS-222 and CTRS-228 are closed. `cb4beea` passed each ticket's reproduction loop on macOS: 120 of 120 starts, against 15 of 120 on its parent.
    - The agent now refuses to fork or clone while it has a second thread.
    - CTRS-217 is closed: take-over identifies `agent.lock` holders by their lock and signals them by pidfd.
    - On Linux the release's agent passed CTRS-222/228's loop in its qualification: 120 of 120 starts, four at a time, while two `docker system df -v` loops scanned a 30,000-file volume (threadripper, 2026-12-05).
 3. **P3 correctness.**
-   - CTRS-224, CTRS-225: macOS bind-mount races (EACCES on a fresh mode-0200 file; ENOENT re-creating a name just deleted on the Mac).
-   - Landed in #47 and released in `release-29c194f1`:
-     - CTRS-219, on `release-02e67a1`: once a container start fails after its network is set up (a mistyped command, an unknown user or sysctl), later starts fail with ENETUNREACH, on the default bridge too, until the engine restarts. With #47's agent under that release's host binary and kernel, all 28 semantics checks the release fails pass.
-     - CTRS-234: buildx exports over 1 GiB.
-     - The release's qualification confirmed both on isolated engines, macOS and Linux amd64: after each CTRS-219 trigger every later start passed (99 of 99 per platform), and `compat-buildx.sh default oci-dest-large` passed (3 of 3).
+   - Released in `release-772088ff` and passed in its qualification: CTRS-224 and CTRS-225 (macOS bind-mount races), CTRS-157 and CTRS-216 (rebuild blob leak, image-mount overlays), CTRS-187 (stdin EOF over a mounted engine socket) and CTRS-232 (guest Yama and AF_UNIX out-of-band data). Also released: CTRS-218 (`docker load` platform mismatch), #43 and #44.
+   - CTRS-244: on a Linux host with br_netfilter loaded, a container cannot reach a published port through its bridge gateway. Both `release-29c194f1` and `release-772088ff` fail e2e `port-gateway-*` there and pass with `bridge-nf-call-iptables` 0 in the engine's netns.
+   - CTRS-245: a docker-container builder's start intermittently fails with EOF on Linux engines (3 of 24 isolated starts on `release-29c194f1`).
    - CTRS-235: the OpenRC service kills the daemon 30 s into a shutdown the daemon bounds at 120 s; lisa's first stop in the 2026-12-05 upgrade left its containers `Exited (255)`.
-   - CTRS-157, CTRS-216: a rebuild leaks a blob; image-mount overlays stay mounted until the agent restarts.
-   - #43: `docker info` reports `MemTotal` 0 until the agent first boots. #44: registry requests log `no proxy support; ignoring the proxy settings` with no proxy configured. Both surfaced when play#48 ran its CI through ctrs.
-   - Also open: CTRS-187 (stdin EOF over a mounted engine socket) and CTRS-218 (`docker load` platform mismatch).
-   - On main for the next release: CTRS-232, the guest kernel's Yama and AF_UNIX out-of-band data, with the VM booted at ptrace scope 0. The release changes the guest `Image` and the macOS host binary together.
 4. **P4 release qualification and delivery.**
-   - `release-29c194f1`, which the four hosts run since 2026-12-05, is qualified in three of the four cells, with `--images`. Its CTRS-219 network failures are gone. Every check that fails on it and not on Docker is a harness or environment effect, except CTRS-241, an engine difference that needs a CPU quota on the engine itself and that `release-02e67a1` had too.
-     - macOS arm64: e2e 616/0/0; semantics 968/5/1 against Docker's 940/32/2; restart 4/0/0 on both.
-     - Linux amd64: e2e 585/1/30 against 556/16/36; semantics 942/24/8 against 940/26/8; restart 4/0/0 on both.
-     - The emulation cell passed (24 of 24).
-     - The Linux arm64 cell did not run: no ARM64 host has a Docker Engine that is not ctrs.
-     - `qualify_release.py` exits 1 in both suite cells, on checks that are not release defects: the two image identity checks under `--images` (CTRS-242), Linux e2e `port-relays-counted` (CTRS-240), `update-before` under the cell's CPU quota (CTRS-241) and one restart-count race that passed three reruns (CTRS-243).
-     - `release-02e67a1` was not qualified because of CTRS-219.
+   - `release-772088ff` is qualified in three of the four cells, with `--images`; no check fails on it that is a regression from `release-29c194f1`.
+     - macOS arm64: e2e 625/0/0, every new case run; semantics 966/7/1 against Docker's 939/33/2 (rerun after an ECR 429 stopped the first); restart 4/0/0 on both.
+     - Linux amd64: e2e 583/8/34 against 558/16/43; semantics 943/23/8 against 938/28/8; restart 4/0/0 on both.
+     - The emulation cell passed (24 of 24). The Linux arm64 cell did not run: no ARM64 host has a Docker Engine that is not ctrs.
+     - Failures on ctrs and not on Docker: the identity checks (CTRS-242), `fluentd-forward` (CTRS-246), `port-relays-counted` (CTRS-240), `update-before` (CTRS-241), `port-gateway-*` (CTRS-244, shared with `release-29c194f1` since the host loaded br_netfilter) and four build cases from one builder-start EOF (CTRS-245).
+   - `release-29c194f1` was qualified in the same three cells; `release-02e67a1` was not, because of CTRS-219.
    - Qualify each release from its published artifacts in the four cells of [release qualification](development.md#release-qualification), and upgrade hosts with the [runbook](install.md#upgrade-and-rollback).
    - A1-e: publish `tar.xz` release assets so buildlib can install ctrs; play#48 had to hand-roll its install.
-   - CTRS-16 (pin the guest kernel source), and the harness tickets CTRS-221, CTRS-226, CTRS-227, CTRS-236, CTRS-240, CTRS-242 and CTRS-243. CTRS-241 (NCPU under a CPU quota) is the engine's.
+   - CTRS-16 (pin the guest kernel source), and the harness tickets CTRS-221, CTRS-226, CTRS-227, CTRS-236, CTRS-240, CTRS-242, CTRS-243 and CTRS-246. CTRS-241 (NCPU under a CPU quota) is the engine's.
 
 Observed, not yet a ticket: on threadripper under load, a buildkit builder stalled with `no such job` and hung at `listing workers`. It has not been reproduced; file it with a reproduction.
 

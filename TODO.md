@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 244
+Next: 247
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -72,6 +72,24 @@ Next: 244
 - **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-244 · P3 · Hairpin to a published port through the gateway fails on Linux when br_netfilter is loaded
+
+- **Area:** networking · Linux host
+- **Where:** crates/ctrs-init/src/linux/netlink.rs (bridge_hairpin_masq_rule ~719, forward_filter ~766 and the hairpin note ~277); crates/ctrs/src/daemon/ports.rs
+- **Problem:** With br_netfilter loaded on the host, a new network namespace starts with net.bridge.bridge-nf-call-iptables=1, so bridged traffic inside the engine's netns traverses the IP hooks. A container that reaches its own or a sibling's published port through the bridge gateway address then gets no reply: e2e port-gateway-self, port-gateway-udp and port-gateway-udp-self fail on ctrs and pass on Docker 29.5.2 in the same devbox. Reproduced identically on release-29c194f1 and release-772088ff on threadripper (A/B in fresh engine containers), and both pass when bridge-nf-call-iptables is set to 0 inside the engine's netns. release-29c194f1 passed the same cases at 18:20 on 2026-12-05, before br_netfilter was loaded on the host. Engines that run on hosts without br_netfilter (macOS VMs, most Linux hosts) are unaffected.
+- **Recommendation:** Make the hairpin path correct with bridge-nf-call-iptables=1: either set net.bridge.bridge-nf-call-iptables/ip6tables to 0 in the engine's own netns at start (it is per-netns since Linux 5.3) or make the postrouting masquerade and the reply path match bridged-and-netfiltered packets. Acceptance: with br_netfilter loaded, the Linux amd64 release cell passes port-gateway-self, port-gateway-udp and port-gateway-udp-self on the candidate.
+- **Fix with:** root-cause
+- **Effort:** S
+
+### CTRS-245 · P3 · docker-container builder start intermittently fails with EOF on Linux engines
+
+- **Area:** engine · builder
+- **Where:** crates/ctrs/src/daemon (container start for buildx_buildkit_* containers)
+- **Problem:** `docker buildx create --driver docker-container` followed by a build sometimes fails with `POST /containers/buildx_buildkit_<name>0/start: EOF`. In the Linux amd64 cell of release-772088ff it broke e2e build, build-runs, build-arg and build-cached in one run. Isolated loops in fresh engine containers (12 create/build/rm rounds each) hit it 3 of 24 times on release-29c194f1 and 0 of 19 on release-772088ff, so it predates 772088ff. At the failure the daemon log records no error, the daemon process stays up, and the next builder starts normally.
+- **Recommendation:** Reproduce with a create/build/rm loop in a Linux engine container under --cpus 8, capture the server side of the start request (which handler closes the connection without a response), and fix the cause. Acceptance: 50 consecutive loop rounds pass and the daemon logs any start failure it returns.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
@@ -233,5 +251,14 @@ Next: 244
 - **Problem:** Each check reads RestartCount of a container that exits 3 under `--restart always`, then stops or kills it and expects exactly that count; a restart landing between the read and the stop makes the count one higher. On 2026-12-05 the release-29c194f1 amd64 full-suite run failed restarting-kill-stop-signal-calls-off on the candidate (`exited 3`, want `exited 2`), and in three reruns of the `state` section per engine the candidate passed all three while Docker 29.5.2 failed restarting-stop (`running`, want `restarting`), restarting-stop-for-good and restarting-kill-for-good (`exited 4`, want `exited 3`) once.
 - **Recommendation:** Make the checks hold regardless of the scheduler: read the count after the stop or kill has settled and compare it with the count before (no restart after), or pause the restart loop by a long `--restart on-failure` backoff before reading it. Acceptance: 20 runs of the `state` section pass on both engines.
 - **Fix with:** none
+- **Effort:** S
+
+### CTRS-246 · P4 · The fluentd-forward semantics check fails when the message bytes contain a single quote
+
+- **Area:** tests · compat-semantics
+- **Where:** tests/compat-semantics.sh:577-584 (fluentd-forward)
+- **Problem:** The check reads the record through Python's repr of the msgpack bytes and expects the prefix `b'` before the container id. When the payload contains a `'`, repr switches to `b"`, and the check fails although the log was forwarded correctly. Seen once on the macOS cell of release-772088ff (candidate only, by chance of the generated id and payload).
+- **Recommendation:** Decode the bytes and match on the decoded text rather than on repr quoting. Acceptance: the check passes for payloads containing ' and " and still fails when the record is missing or carries the wrong container id.
+- **Fix with:** root-cause
 - **Effort:** S
 
