@@ -269,7 +269,7 @@ dependencies = [
 name = "ctrs-dns"
 version = "0.0.0"
 dependencies = [
- "hickory-proto",
+ "laputa-hickory-proto",
 ]
 
 [[package]]
@@ -580,24 +580,6 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
-
-[[package]]
-name = "hickory-proto"
-version = "0.26.3"
-source = "git+https://github.com/laputa-systems/hickory-dns.git?rev=bd37cafbdd86112a6da32878f8c9bab22e14377e#bd37cafbdd86112a6da32878f8c9bab22e14377e"
-dependencies = [
- "data-encoding",
- "idna",
- "ipnet",
- "jni",
- "once_cell",
- "rand",
- "ring",
- "thiserror",
- "tinyvec",
- "tracing",
- "url",
-]
 
 [[package]]
 name = "http"
@@ -926,6 +908,25 @@ dependencies = [
  "laputa-fastrand",
  "laputa-parking",
  "pin-project-lite",
+]
+
+[[package]]
+name = "laputa-hickory-proto"
+version = "0.26.3"
+source = "sparse+https://crates.17166969.xyz/current/registry/"
+checksum = "dc0c515be45e1220e81498c8d38a3d26bd45729e343bee1f0c9e436cfa987f0a"
+dependencies = [
+ "data-encoding",
+ "idna",
+ "ipnet",
+ "jni",
+ "once_cell",
+ "rand",
+ "ring",
+ "thiserror",
+ "tinyvec",
+ "tracing",
+ "url",
 ]
 
 [[package]]

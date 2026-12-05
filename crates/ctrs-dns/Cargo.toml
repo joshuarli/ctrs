@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-hickory-proto = { git = "https://github.com/laputa-systems/hickory-dns.git", rev = "bd37cafbdd86112a6da32878f8c9bab22e14377e", default-features = false, features = ["std"] }
+hickory-proto = { package = "laputa-hickory-proto", version = "=0.26.3", registry = "mycrates", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
