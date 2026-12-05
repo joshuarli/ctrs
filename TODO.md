@@ -91,24 +91,6 @@ Next: 237
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
-
-- **Area:** bind mounts · virtiofs
-- **Where:** tests/e2e.sh bind-create-0200; guest/kernel/patches/0003, 0011, 0018 (FUSE create/owner paths)
-- **Problem:** e2e bind-create-0200 (root chmod of a new mode-0200 file on a Mac bind mount) fails intermittently with EACCES: 1 of 30 trials on the 7.3.7 guest and 6 of 30 on 6.18.58 (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Trace the FUSE requests of a failing trial (permission check against a stale attribute after create) and fix the guest patch or the host's virtiofs answer; keep a looped regression check.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-225 · P3 · Re-creating a name within ~0.5 s of a Mac-side delete fails with ENOENT
-
-- **Area:** bind mounts · virtiofs
-- **Where:** guest/kernel/patches/0007 (negative entry timeout), 0012-0016 (watch recovery)
-- **Problem:** In a container, creating a file whose name was deleted on the Mac less than about 0.5 s earlier fails with ENOENT: 8 of 8 trials on both 6.18.58 and 7.3.7; 0 of 8 after 1.5 s (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Find the cached negative or stale entry that answers the create and invalidate it on the host change event; add an e2e case for delete-then-create.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-232 · P3 · The guest kernel lacks Yama and AF_UNIX out-of-band data, so Linux-reference syscall tests fail inside containers
 
 - **Area:** guest · kernel

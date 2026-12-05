@@ -652,6 +652,33 @@ t bind-write "from the container" "$BASH" -c "$D run --rm -v $BIND:/data alpine 
 # A new file without owner read (Node's fs.cpSync creates with 0200) is made
 # and ends with that mode (guest/kernel/patches/0003).
 t bind-create-0200 "200 hi" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'umask 577; echo hi > /data/w0200' && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/w0200 && $D run --rm -v $BIND:/data alpine sh -c 'chmod u+r /data/w0200 && cat /data/w0200'"
+# Apple's virtiofs server opens an entry for reading to look it up, so a file
+# without owner read stays reachable to root only while the server holds its
+# node, and evicting the guest's inode must not give the node up (CTRS-224,
+# guest/kernel/patches/0022). The guest's drop_caches evicts every unused
+# bind-mount inode, as memory reclaim does; on a Linux host it would drop the
+# host's caches.
+if $MAC_VM; then
+  t bind-0200-after-eviction "hi" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'umask 577; echo hi > /data/e0200' && $D run --rm --privileged alpine sh -c 'echo 2 > /proc/sys/vm/drop_caches' && $D run --rm -v $BIND:/data alpine sh -c 'chmod u+r /data/e0200 && cat /data/e0200'"
+else
+  skip_cases 'evicts the macOS Ctrs VM guest caches' bind-0200-after-eviction
+fi
+# A name the Mac deletes or replaces is created or read again at once. The
+# guest keeps a looked-up entry for the server's 1 s entry timeout unless a
+# host change notification drops it, and notifications cover only the bind
+# sources of running containers, so a container that mounts the VM's share
+# itself still holds the entry when it opens the name again; the server
+# refuses to open the deleted file behind it (CTRS-225,
+# guest/kernel/patches/0021).
+if $MAC_VM; then
+  MAC_SHARE=$($D run -d --privileged alpine sh -c 'mkdir /mac && mount -t virtiofs ctrs-mac /mac && exec sleep 600')
+  SHARED=/mac$(cd "$BIND" && pwd -P)
+  t share-recreate-after-host-delete "two" "$BASH" -c "$D exec $MAC_SHARE sh -c 'echo one > $SHARED/recreated' && rm $BIND/recreated && $D exec $MAC_SHARE sh -c 'echo two > $SHARED/recreated && cat $SHARED/recreated'"
+  t share-read-after-host-replace "new" "$BASH" -c "echo old > $BIND/replaced && $D exec $MAC_SHARE cat $SHARED/replaced >/dev/null && rm $BIND/replaced && echo new > $BIND/replaced && $D exec $MAC_SHARE cat $SHARED/replaced"
+  $D rm -f "$MAC_SHARE" >/dev/null
+else
+  skip_cases 'mounts the macOS Ctrs VM share' share-recreate-after-host-delete share-read-after-host-replace
+fi
 t bind-ro "Read-only file system" $D run --rm -v "$BIND:/data:ro" alpine sh -c 'echo x > /data/nope'
 t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,target=/m" alpine cat /m/hello.txt
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
