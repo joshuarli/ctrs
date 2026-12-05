@@ -23,9 +23,10 @@
 //! h2 bytes are spliced raw in both directions.
 //!
 //! Flow control: both hops advertise a 1 GiB stream window and a
-//! 1 GiB connection window up front, so no WINDOW_UPDATE traffic is
-//! generated for realistic build control messages; sends still wait on
-//! the peer's advertised windows.
+//! 1 GiB connection window up front, and every DATA frame read from a hop
+//! is credited back to that hop at once (`credit`). Each frame is passed
+//! on before the next is read, so the sockets bound what is in flight;
+//! sends wait on the peer's advertised windows.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Write};
@@ -363,6 +364,22 @@ fn window_update_frame(sid: u32, inc: u32) -> Vec<u8> {
     let mut f = frame_header(4, F_WINDOW_UPDATE, 0, sid).to_vec();
     f.extend_from_slice(&p);
     f
+}
+
+/// Gives a DATA frame read from `ep` back to its sender as window: the
+/// connection's, and the stream's unless the frame ended the stream. A
+/// window advertised once is all an h2 peer may ever send until it is
+/// replenished, and a zero increment is a protocol error.
+fn credit(ep: &Endpoint, f: &Frame) -> io::Result<()> {
+    if f.ftype != F_DATA || f.sid == 0 || f.payload.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(f.payload.len()).expect("an h2 frame's length fits in 24 bits");
+    let mut frames = window_update_frame(0, len);
+    if f.flags & FL_END_STREAM == 0 {
+        frames.extend_from_slice(&window_update_frame(f.sid, len));
+    }
+    ep.raw(&frames)
 }
 
 // --- payload normalization ---------------------------------------------------
@@ -1335,6 +1352,7 @@ fn relay_c2b_run<R: Read>(
             return Ok(());
         }
         let Some(f) = rd.frame()? else { break Ok(()) };
+        credit(&cli_ep, &f)?;
         match f.ftype {
             F_SETTINGS if f.flags & FL_ACK == 0 => {
                 let mut i = 0;
@@ -1591,6 +1609,7 @@ fn relay_b2c_run<R: Read>(
     let r = (|| -> io::Result<()> {
     loop {
         let Some(f) = rd.frame()? else { break Ok(()) };
+        credit(&be_ep, &f)?;
         match f.ftype {
             F_SETTINGS if f.flags & FL_ACK == 0 => {
                 let mut i = 0;
@@ -1910,6 +1929,9 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
             Err(e) => break Err(e),
         };
         crate::diag::debug!("session rx frame", ty = f.ftype, flags = f.flags, sid = f.sid, len = f.payload.len());
+        if let Err(e) = credit(&be_ep, &f) {
+            break Err(e);
+        }
         match f.ftype {
             F_SETTINGS if f.flags & FL_ACK == 0 => {
                 let mut i = 0;
@@ -2232,6 +2254,136 @@ mod tests {
         assert!(fields.iter().any(|f| f.field == 13), "the docker export stays in place");
         assert!(pending.lock().unwrap().is_empty(), "nothing was stored, so no response is rewritten");
         assert_eq!(frames[3].3, grpc_frame(&other_message), "another RPC's message is relayed as it is");
+    }
+
+    /// The WINDOW_UPDATE increments in `bytes`, summed by stream.
+    fn credited(bytes: &[u8]) -> HashMap<u32, u64> {
+        let mut by_stream = HashMap::new();
+        for (ftype, _, sid, payload) in frames(bytes) {
+            if ftype == F_WINDOW_UPDATE {
+                *by_stream.entry(sid).or_default() += u64::from(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+            }
+        }
+        by_stream
+    }
+
+    /// Every DATA frame the relay reads is given back on the hop it came
+    /// from, in either direction, so neither buildx nor buildkitd runs out
+    /// of the window it was granted once.
+    #[test]
+    fn the_relay_gives_back_the_window_of_every_frame_it_reads() {
+        let root = std::env::temp_dir().join(format!("ctrs-buildgrpc-credit-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let message = grpc_frame(&response(&[("k", "v")]));
+        let mut client = Vec::new();
+        client.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS, 3, SENSITIVE_BLOCK));
+        client.extend_from_slice(&h2_frame(F_DATA, 0, 3, &message[..4]));
+        client.extend_from_slice(&h2_frame(F_DATA, 0, 3, &message[4..]));
+        client.extend_from_slice(&h2_frame(F_DATA, FL_END_STREAM, 3, &[]));
+        let (builder, mut relayed) = UnixStream::pair().unwrap();
+        let (client_side, mut to_client) = UnixStream::pair().unwrap();
+        let sids = Arc::new(Mutex::new(Sids::new()));
+        relay_c2b_run(
+            FrameReader::new(std::io::Cursor::new(client), Vec::new()),
+            Arc::new(Endpoint::new(builder)),
+            Arc::new(Endpoint::new(client_side)),
+            Arc::new(Win::new()),
+            Arc::new(Win::new()),
+            sids.clone(),
+            Arc::new(Mutex::new(HashMap::new())),
+            engine.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let (mut forwarded, mut back) = (Vec::new(), Vec::new());
+        relayed.read_to_end(&mut forwarded).unwrap();
+        to_client.read_to_end(&mut back).unwrap();
+        assert_eq!(frames(&forwarded).iter().filter(|f| f.0 == F_DATA).map(|f| f.3.len()).sum::<usize>(), message.len());
+        assert_eq!(credited(&back), HashMap::from([(0, message.len() as u64), (3, message.len() as u64)]), "the client's request bytes come back to it");
+
+        let b = sids.lock().unwrap().open_b(5);
+        let mut from_builder = Vec::new();
+        from_builder.extend_from_slice(&h2_frame(F_DATA, 0, b, &message));
+        from_builder.extend_from_slice(&h2_frame(F_DATA, FL_PADDED | FL_END_STREAM, b, &[3, 0xaa, 0, 0, 0]));
+        let (builder, mut to_builder) = UnixStream::pair().unwrap();
+        let (client_side, mut relayed) = UnixStream::pair().unwrap();
+        relay_b2c_run(
+            FrameReader::new(std::io::Cursor::new(from_builder), Vec::new()),
+            Arc::new(Endpoint::new(client_side)),
+            Arc::new(Endpoint::new(builder)),
+            Arc::new(Win::new()),
+            Arc::new(Win::new()),
+            sids,
+            Arc::new(Mutex::new(HashMap::new())),
+            engine,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let (mut forwarded, mut back) = (Vec::new(), Vec::new());
+        relayed.read_to_end(&mut forwarded).unwrap();
+        to_builder.read_to_end(&mut back).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(frames(&forwarded).iter().filter(|f| f.0 == F_DATA).map(|f| (f.2, f.3.len())).collect::<Vec<_>>(), vec![(5, message.len()), (5, 1)]);
+        assert_eq!(
+            credited(&back),
+            HashMap::from([(0, message.len() as u64 + 5), (b, message.len() as u64)]),
+            "the connection gets padding back too; a stream that ended gets nothing"
+        );
+    }
+
+    /// buildkitd sends an export to the client on the session's stream 1,
+    /// only as far as the windows this end granted allow: unless every
+    /// byte delivered comes back as window, buildkitd stops once 1 GiB has
+    /// crossed and its session health check cancels the export.
+    #[test]
+    fn the_session_gives_back_every_byte_it_delivers() {
+        let (head_in, head_out) = UnixStream::pair().unwrap();
+        (&head_in).write_all(b"POST /session HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nX-Docker-Expose-Session-Uuid: s1\r\n\r\n").unwrap();
+        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_, _| false).unwrap().unwrap();
+        let (builder, be) = UnixStream::pair().unwrap();
+        let (client, sock) = UnixStream::pair().unwrap();
+        builder.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::thread::scope(move |scope| {
+            let bridge = scope.spawn(move || session(&req, Vec::new(), sock, be));
+
+            let mut from_bridge = FrameReader::new(builder.try_clone().unwrap(), Vec::new());
+            from_bridge.preface().unwrap();
+            (&builder).write_all(&settings_frame(65_535)).unwrap();
+            while from_bridge.frame().unwrap().is_some_and(|f| f.ftype != F_HEADERS) {}
+
+            let chunks: Vec<Vec<u8>> = (0..24u8).map(|i| vec![i; 16_000]).collect();
+            let sent: u64 = chunks.iter().map(|c| grpc_frame(&bytes_message(c)).len() as u64).sum();
+            let expected = chunks.concat();
+            let reader = scope.spawn(move || {
+                let mut got = vec![0u8; expected.len()];
+                (&client).read_exact(&mut got).unwrap();
+                assert!(got == expected, "the client gets the export's bytes in order");
+                client
+            });
+            let builder_tx = builder.try_clone().unwrap();
+            let writer = scope.spawn(move || {
+                for c in &chunks {
+                    (&builder_tx).write_all(&h2_frame(F_DATA, 0, 1, &grpc_frame(&bytes_message(c)))).unwrap();
+                }
+            });
+            let mut given: HashMap<u32, u64> = HashMap::new();
+            while given.get(&0).copied().unwrap_or(0) < sent || given.get(&1).copied().unwrap_or(0) < sent {
+                let f = match from_bridge.frame() {
+                    Ok(Some(f)) => f,
+                    other => panic!("the bridge gave back {given:?} of {sent} delivered bytes, then {:?}", other.map(|f| f.map(|f| f.ftype))),
+                };
+                if f.ftype == F_WINDOW_UPDATE {
+                    *given.entry(f.sid).or_default() += u64::from(u32::from_be_bytes(f.payload[..4].try_into().unwrap()));
+                }
+            }
+            assert_eq!(given, HashMap::from([(0, sent), (1, sent)]));
+            writer.join().unwrap();
+            let client = reader.join().unwrap();
+            (&builder).write_all(&h2_frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, 1, &[])).unwrap();
+            drop(client);
+            bridge.join().unwrap().unwrap();
+        });
     }
 
     #[test]
