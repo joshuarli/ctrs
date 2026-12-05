@@ -127,15 +127,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
-
-- **Area:** bind mounts · virtiofs
-- **Where:** tests/e2e.sh bind-create-0200; guest/kernel/patches/0003, 0011, 0018 (FUSE create/owner paths)
-- **Problem:** e2e bind-create-0200 (root chmod of a new mode-0200 file on a Mac bind mount) fails intermittently with EACCES: 1 of 30 trials on the 7.3.7 guest and 6 of 30 on 6.18.58 (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Trace the FUSE requests of a failing trial (permission check against a stale attribute after create) and fix the guest patch or the host's virtiofs answer; keep a looped regression check.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-228 · P3 · A container can stay running without starting its command
 
 - **Area:** engine · container startup
