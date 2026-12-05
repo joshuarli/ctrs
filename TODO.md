@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 247
+Next: 248
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -199,14 +199,14 @@ Next: 247
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-238 · P4 · A directory a container creates with mkdir -m 0300 on a virtiofs bind fails its next lookup with EACCES; guest kernel patch 0022 holds only files
+### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
 
 - **Area:** guest · kernel · virtiofs
-- **Where:** guest/kernel/patches/0022-fuse-virtiofs-hold-unreadable-nodes.patch, guest/kernel/patches/0003-fuse-create-owner-readable.patch
-- **Problem:** Apple's virtiofs server opens an entry for reading to look it up, so a LOOKUP of an entry without owner read fails with EACCES unless the server still holds its node. Patch 0003 keeps the node of a file the guest creates, and 0022 keeps a mode-0200 file's node across guest eviction for up to 1,024 nodes, but neither covers directories: a container that runs `mkdir -m 0300 d` on a bind mount gets EACCES on the next lookup of `d` (seen by the previous kernel lane on 2026-12-05; recorded in docs/decisions.md under CTRS-224). On Linux and Docker the directory stays reachable to its owner and to root.
-- **Recommendation:** Extend the create-path hold (0003) and 0022's eviction hold to directories made by MKDIR without owner read, within 0022's 1,024-node bound, and add a tests/e2e.sh case that makes a mode-0300 directory on a bind, creates a file in it and lists it as root, failing on 0001-0022.
+- **Where:** guest/kernel/patches/0023-fuse-virtiofs-open-unreadable-dirs.patch (the directory open it fixes); fs/fuse/file.c fuse_open, fs/fuse/dir.c create, mkdir, unlink and rename paths
+- **Problem:** Apple's virtiofs server performs every open and directory change with the access of the Mac user that owns the share, so it refuses what the entry's owner bits deny even when the guest allowed the caller. On `release-772088ff` (2026-12-05, m1-max private engine) root in a container got EACCES reading a file it created with `umask 577`, appending to a mode-0400 file and touching a file in a mode-0500 directory; Linux and Docker allow all three through `CAP_DAC_OVERRIDE`. Patch 0023 covers only listing a directory without owner read (CTRS-238).
+- **Recommendation:** Extend 0023's override to `FUSE_OPEN` of a regular file (owner read for a read open, owner write for a write open) and to the directory-changing requests (owner write and search on the parent), keeping its rule that only an access the guest already allowed is retried and only owner bits are added; `fuse_open` can already hold the inode lock for a truncating open, so the file path cannot take it again. Add a `tests/e2e.sh` case for each.
 - **Fix with:** root-cause
-- **Effort:** S
+- **Effort:** M
 
 ### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
 
