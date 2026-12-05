@@ -87,9 +87,9 @@ pub fn start(host_process: bool) -> Fsnotify {
     }
     // SAFETY: pipe2 succeeded, so both descriptors are fresh and ours.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // SAFETY: the agent is single-threaded here, so the child may run Rust code.
-    match unsafe { libc::fork() } {
-        0 => {
+    // SAFETY: the child writes events and exits.
+    match unsafe { super::sys::fork() } {
+        Ok(0) => {
             drop(write);
             // SAFETY: plain prctl; the writer must not outlive the agent.
             unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
@@ -97,11 +97,11 @@ pub fn start(host_process: bool) -> Fsnotify {
             // SAFETY: leaving the forked child without running the agent's destructors.
             unsafe { libc::_exit(0) }
         }
-        pid if pid < 0 => {
-            eprintln!("ctrs-init: no fsnotify writer: {}", io::Error::last_os_error());
+        Err(e) => {
+            eprintln!("ctrs-init: no fsnotify writer: {e}");
             Fsnotify::off()
         }
-        _ => {
+        Ok(_) => {
             drop(read);
             // SAFETY: making a descriptor we own non-blocking.
             unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };

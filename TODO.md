@@ -28,15 +28,6 @@ Next: 235
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-222 · P2 · Container starts intermittently fail with "switch user" and an errno setuid never returns
-
-- **Area:** engine · containers
-- **Where:** crates/ctrs-init/src/linux/container.rs:1948 (setgroups/setgid/setuid in the container child); crates/ctrs-init/src/linux/agent.rs (threads the agent starts)
-- **Problem:** On the owner's macOS engine (build db14ef9) nine container starts on 2026-11-30 failed with `runc create failed: unable to start container process: error during container init: switch user: No such file or directory (os error 2)`, `Not a directory (os error 20)` or `File exists (os error 17)` (daemon.log 16:33, 17:32, 19:20-19:21 UTC), for alpine, debian and the ctrs builder image alike, while other starts around them succeeded; a retry a second later works. setgroups, setgid and setuid do not return those errnos. musl implements set*id with __synccall, which misbehaves in a raw-clone'd child when the parent process has other threads (the constraint fsnotify.rs documents), and the agent runs its usage measurement on a thread (`usage_tx`), so a start that overlaps a measurement is the leading suspect. Not yet reproduced on demand. Observed 2026-12-03 (macOS engine, uptime about 27 hours, several concurrent clients): `docker run --rm --platform linux/arm64 hydrogen/aarch64-builder true` failed with `switch user: Not a directory (os error 20)` on consecutive tries over several minutes, one such start hung for 11 minutes without returning, and three starts at 09:0x then succeeded.
-- **Recommendation:** Reproduce by starting containers in a loop while `docker system df` or `docker history` run concurrently against an isolated engine; if confirmed, make the container child switch ids with raw syscalls (SYS_setgroups/setresgid/setresuid, as the child is single-threaded) or move the measurement off a thread, and keep the loop as a regression check.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
 - **Area:** Needs owner · firewall feature
@@ -100,24 +91,6 @@ Next: 235
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-217 · P3 · Agent take-over treats an empty or unparsable agent.lock as a live engine and trusts a recorded pid
-
-- **Area:** engine · service · Linux host
-- **Where:** crates/ctrs-init/src/linux/mod.rs take_over_from
-- **Problem:** take_over reads the holder's pid from agent.lock; an empty or unparsable file is treated as a live engine, and the recorded pid is signalled (SIGTERM, SIGKILL) without checking it is still the process holding the lock, so a reused pid could be an unrelated process. Found while fixing CTRS-211.
-- **Recommendation:** Identify the holder from the lock itself (/proc/locks or F_OFD_GETLK) rather than the file's text before signalling, and treat an unreadable file as unknown, not live.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-219 · P3 · Adding a new endpoint's default route fails intermittently with ENETUNREACH under load
-
-- **Area:** engine · networks
-- **Where:** crates/ctrs-init/src/linux/net.rs gateway selection (the 2 s retry around the default route)
-- **Problem:** With GwPriority gateway selection (CTRS-193) the agent sometimes gets ENETUNREACH adding a fresh endpoint's default route on a heavily loaded host; the lane added a retry of up to 2 s and did not isolate the cause (likely the route added before the interface's address or link is up).
-- **Recommendation:** Find the ordering that makes the gateway unreachable (address and link state at route time), fix the order, and remove the retry.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-224 · P3 · A root chmod of a fresh mode-0200 bind-mount file sometimes gets EACCES
 
 - **Area:** bind mounts · virtiofs
@@ -136,15 +109,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-228 · P3 · A container can stay running without starting its command
-
-- **Area:** engine · container startup
-- **Where:** ctrs daemon container create/start, Linux guest command launch, docker inspect/top
-- **Problem:** On macOS on 2026-12-01 with ctrs build db14ef9, bctl's arm64 `sh kernel/dev/test.sh reaper-race` completed the kernel build, then a `docker run --rm --platform linux/arm64 ... hydrogen/aarch64-builder make -s -C .../kernel/tests/mini_chromium .../fixtures/reaper_race` stalled. The daemon logged container a42f469af89d as started at 19:18:50 UTC. Inspect reported running with the correct make arguments, top showed only `/init`, logs stayed empty, and no fixture output directory appeared. `docker ps`, inspect, top, and logs still responded. Stopping that container ended it at 19:21:39. A fresh builder running `true` and the same bctl gate's retry both started successfully without restarting the engine. One occurrence, launch phase and cause unproven. On native Linux x86-64 on 2026-12-02, Manganese make https-document-service completed its frozen-browser navigation observations and then stalled before executing the candidate. The subsequent docker run --rm of manganese-launch-probe:1, joining the browser PID and network namespaces and running python3 -B /launch/probe.py --close, stayed running for more than four minutes. docker top listed only ctrs-init and logs were empty. The same probe launched with a fresh container name in the same namespaces completed Browser.close. Removing the stalled sidecar released its waiting client with status 137. The full comparison then passed on a bounded rerun. The installed native client and server reported version 0.0.0 without a build revision. The ctrs executable SHA-256 was 67fb0280c1174eff5fce82759a79d6b07b2805c0733155d03e6ae67abaa89354. Whether the Linux and macOS observations share a cause is unproven. On 2026-12-03 the same Linux startup stall recurred with the Manganese 6864129 response-body comparison. The namespace-sharing shutdown sidecar a212843a7a9e had only ctrs-init, PID 23293, one thread with no children, blocked in futex_do_wait before python3 started. The installed ctrs-init SHA-256 was bc5ab228ec2e3f5c8030f09a90c0befa39c2596403fc34218d1dc4da55926f1a. Stopping that sidecar returned 137. An isolated repeat completed all six response-body cases with the same launcher. The specific lock remains unidentified. On 2026-12-03 an ordinary `docker run --rm --network=none alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395 /bin/true` also stalled: child ctrs-init PID 31949 had one thread and waited in FUTEX_WAIT_PRIVATE before the command, while its parent agent PID 7303 was polling. The waiting address is the musl mallocng lock: disassembly of the installed static PIE placed the captured return address in its size-class allocator and identified that address as its lock. This is a distinct observation from the earlier unexamined sidecar. The agent source starts an allocating thread for UsageQuery despite the raw clone3 launch path requiring a single-threaded parent; whether a UsageQuery overlapped this launch and left the allocator lock held in the child is unproven.
-- **Recommendation:** Repeat a short two-container build sequence on an isolated macOS engine with the same bind mounts. Trace the guest handoff from container init to the command. Verify that every start either runs the command or returns a bounded failure that cleans up the container. On native Linux, try make https-document-service in laputa-systems/manganese and isolate the pair of sequential namespace-sharing sidecars. Capture the start and attach events and the init-to-command handoff when the second command fails to start. Reproduce an overlapping usage query and container launch in an isolated agent, and establish whether the child inherits a locked allocator before changing the launch or query path.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-232 · P3 · The guest kernel lacks Yama and AF_UNIX out-of-band data, so Linux-reference syscall tests fail inside containers
 
 - **Area:** guest · kernel
@@ -153,15 +117,6 @@ Next: 235
 - **Recommendation:** Enable CONFIG_SECURITY_YAMA (with yama in the LSM list) and CONFIG_AF_UNIX_OOB in all three guest configs, rebuild the guest kernel, and add conformance checks that `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` succeeds and that `send(MSG_OOB)`/`recv(MSG_OOB)` round-trip one byte on a unix stream socketpair. Acceptance: both checks pass in a container, and bctl's `sh kernel/dev/test.sh harness` native `pidns` and `syscall_edges` rows pass on macOS.
 - **Fix with:** none
 - **Effort:** S
-
-### CTRS-234 · P3 · Buildx cancels large OCI exports after assembling manifests
-
-- **Area:** BuildKit export
-- **Where:** docs/compatibility.md (Buildx exporter matrix); laputa-systems/xsh@791af0086996d440976e30e067a6aa38bf64e153:Dockerfile.test
-- **Problem:** On the Linux x86-64 ctrs engine with buildx v0.38.0, `docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --output type=oci,dest=export.tar -f Dockerfile.test .` for the pinned XSH Dockerfile reaches manifest export, then exits 130 with `failed to copy: failed to send write: context canceled`. OCI directory export and single-platform amd64 tar export also cancel. A build into the local image store (`--output type=image,name=xsh-test:export`) followed by `docker image save -o export.tar xsh-test:export` produces the complete two-platform image.
-- **Recommendation:** Trace cancellation across the BuildKit exporter session after manifest creation and add a conformance case that verifies a complete OCI layout for a large build result. Verify the archived blob digests and platform manifests on success.
-- **Fix with:** root-cause
-- **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
@@ -270,4 +225,3 @@ Next: 235
 - **Recommendation:** Run the fixtures on the 7.3.7 guest and update the stated behaviour and version.
 - **Fix with:** none
 - **Effort:** S
-
