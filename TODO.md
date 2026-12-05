@@ -73,15 +73,6 @@ Next: 247
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-244 · P3 · Hairpin to a published port through the gateway fails on Linux when br_netfilter is loaded
-
-- **Area:** networking · Linux host
-- **Where:** crates/ctrs-init/src/linux/netlink.rs (bridge_hairpin_masq_rule ~719, forward_filter ~766 and the hairpin note ~277); crates/ctrs/src/daemon/ports.rs
-- **Problem:** With br_netfilter loaded on the host, a new network namespace starts with net.bridge.bridge-nf-call-iptables=1, so bridged traffic inside the engine's netns traverses the IP hooks. A container that reaches its own or a sibling's published port through the bridge gateway address then gets no reply: e2e port-gateway-self, port-gateway-udp and port-gateway-udp-self fail on ctrs and pass on Docker 29.5.2 in the same devbox. Reproduced identically on release-29c194f1 and release-772088ff on threadripper (A/B in fresh engine containers), and both pass when bridge-nf-call-iptables is set to 0 inside the engine's netns. release-29c194f1 passed the same cases at 18:20 on 2026-12-05, before br_netfilter was loaded on the host. Engines that run on hosts without br_netfilter (macOS VMs, most Linux hosts) are unaffected.
-- **Recommendation:** Make the hairpin path correct with bridge-nf-call-iptables=1: either set net.bridge.bridge-nf-call-iptables/ip6tables to 0 in the engine's own netns at start (it is per-netns since Linux 5.3) or make the postrouting masquerade and the reply path match bridged-and-netfiltered packets. Acceptance: with br_netfilter loaded, the Linux amd64 release cell passes port-gateway-self, port-gateway-udp and port-gateway-udp-self on the candidate.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-245 · P3 · docker-container builder start intermittently fails with EOF on Linux engines
 
 - **Area:** engine · builder
