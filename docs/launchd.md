@@ -79,6 +79,11 @@ Replace `/Users/YOU/.local/bin/ctrs` with the actual path of the ad-hoc
 signed binary (e.g. `target/release/ctrs` or a copied location). The binary
 needs the virtualization entitlement: use `cargo xtask host` to build one.
 
+To upgrade the engine, and to roll back, see
+[Upgrade and rollback](install.md#upgrade-and-rollback). The daemon
+exits 0 when `ctrs engine stop` asks it to, so `KeepAlive`, which restarts
+only an unsuccessful exit, leaves it stopped while you replace the binary.
+
 ## Linux: foreground, or your init system (optional)
 
 The engine needs root on Linux (namespaces, cgroups v2):

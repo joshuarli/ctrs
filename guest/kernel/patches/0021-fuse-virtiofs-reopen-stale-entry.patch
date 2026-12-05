@@ -1,0 +1,48 @@
+# Header: Apple's virtiofs server answers FUSE_OPEN of a node whose file
+# was deleted on the Mac with ENOENT. The guest keeps a positive dentry for
+# the name until the server's entry timeout ends or the host's change
+# notification arrives, and no notification arrives for a change made while
+# no container watched the directory. An open(O_CREAT) of a name deleted on
+# the Mac moments earlier therefore opened the cached node and failed with
+# ENOENT instead of creating the file (CTRS-225). On virtiofs, an open the
+# server refuses with ENOENT now drops the dentry and returns -EOPENSTALE,
+# so the VFS looks the name up again and creates or opens what the host now
+# has, as NFS does. Mountpoints and mount roots keep their dentry.
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -245,6 +245,26 @@
+ 	spin_unlock(&fi->lock);
+ 	file_update_time(file);
+ 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
++}
++
++/*
++ * Apple's virtiofs server answers FUSE_OPEN of a node whose file was deleted
++ * on the Mac with ENOENT. The guest can still hold a positive dentry for the
++ * name until the host's change notification arrives or the entry times out,
++ * so an open(O_CREAT) of a name deleted on the Mac moments earlier failed
++ * with ENOENT instead of creating the file. Drop the dentry and have the VFS
++ * look the name up again, as NFS does. Mountpoints and mount roots keep their
++ * dentry: dropping it would hide the mount.
++ */
++static bool fuse_open_found_stale_entry(struct file *file)
++{
++	struct dentry *entry = file->f_path.dentry;
++
++	if (strcmp(entry->d_sb->s_type->name, "virtiofs") ||
++	    d_mountpoint(entry) || entry == file->f_path.mnt->mnt_root)
++		return false;
++	d_drop(entry);
++	return true;
+ }
+ 
+ static int fuse_open(struct inode *inode, struct file *file)
+@@ -279,6 +299,8 @@
+ 		fuse_set_nowrite(inode);
+ 
+ 	err = fuse_do_open(fm, get_node_id(inode), file, false);
++	if (err == -ENOENT && fuse_open_found_stale_entry(file))
++		err = -EOPENSTALE;
+ 	if (!err) {
+ 		ff = file->private_data;
+ 		err = fuse_finish_open(inode, file);
