@@ -199,24 +199,6 @@ Next: 247
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-240 · P4 · e2e port-relays-counted fails on every Linux ctrs engine because it ignores the direct relay path
-
-- **Area:** tests · e2e
-- **Where:** tests/e2e.sh:153 (relay_counts reads nat_leg, vmnet, vsock and host_bound only) and :579-588; tests/lib/relay_paths.py; crates/ctrs/src/daemon/ports.rs:888 (a Linux host counts every published connection as published.direct)
-- **Problem:** On a Linux host ctrs carries published ports itself and counts them under `published.direct`, which `relay_counts` never reads, so `port-relays-counted` sees `0 counted (vsock=0 nat_leg=0 vmnet=0 host_vsock=0 host_nat=0), want >= 70` and fails on every Linux ctrs engine. Docker skips it (not ctrs), so `qualify_release.py linux` reports it as a blocker: the Linux amd64 cell of `release-29c194f1` on 2026-12-05 (e2e candidate 585/1/30). The macOS cell passes it (75 counted, nat_leg=72, vsock=3).
-- **Recommendation:** Read `published.direct` in `relay_counts` and, on a Linux host, require the published-port connections there (or gate the check on `$MAC_VM` and add a Linux one). Acceptance: the Linux amd64 cell's e2e candidate passes `port-relays-counted`, and the macOS cell still does.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-241 · P4 · docker info NCPU is the engine's cgroup CPU quota, not the CPUs containers can use
-
-- **Area:** engine · Linux host
-- **Where:** crates/ctrs/src/daemon/engine.rs:77 (max_cpus: std::thread::available_parallelism); crates/ctrs/src/daemon/api.rs:556 (NCPU)
-- **Problem:** `available_parallelism` divides the cgroup's cpu.max quota, so an engine running under a CPU quota reports that many CPUs while its containers' cpuset is every CPU of the host. In the Linux amd64 release cell (engine container `--cpus 8` on 32-core threadripper) ctrs reports NCPU 8 and Docker reports 32 (Go's runtime.NumCPU counts the affinity mask), so semantics `update-before` wants cpuset `0-7` and gets `0-31` on ctrs only. Seen in the cells of `release-02e67a1` and `release-29c194f1`; engines on the hosts themselves run without a quota and are unaffected.
-- **Recommendation:** On Linux count the CPUs in the daemon's affinity mask (sched_getaffinity), as Docker does, for NCPU and the default container CPU count. Acceptance: in the Linux amd64 cell `update-before` passes on the candidate with the engine container still limited to 8 CPUs.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
 
 - **Area:** tests · release qualification
@@ -224,23 +206,5 @@ Next: 247
 - **Problem:** With `--images` the suites' alpine:3.23 is loaded, not pulled, so neither engine records a docker.io pull source for it. Docker's BuildKit then resolves `FROM alpine:3.23` from Docker Hub during the suite's build sections and labels the engine's content, which gives the image `Identity.Pull` docker.io/library/alpine; ctrs's builder keeps its own content store and leaves the engine's image untouched. Shown on 2026-12-05 against Docker 29.5.2 and `release-29c194f1`: after load both report `Identity: null`, after a classic build both still null, after `docker buildx build` Docker reports docker.io/library/alpine and ctrs null. Both checks therefore fail on the candidate only and `qualify_release.py` reports them as blockers in the macOS and amd64 cells, although a pulled image passes them on both engines.
 - **Recommendation:** Owner decision: either make the API section pull `$I` from `$PULL_HOST` before the identity checks, so they test a pull's identity and not a build's side effect (one Docker Hub pull per engine), or record a builder-resolved base image's source on the engine's content as Docker does. Acceptance: with `--images` both checks agree on the candidate and the reference.
 - **Fix with:** none
-- **Effort:** S
-
-### CTRS-243 · P4 · The restarting-* semantics checks race the restart count
-
-- **Area:** tests · compat-semantics
-- **Where:** tests/compat-semantics.sh:1310-1317 and 1359-1365 (restarting-stop, restarting-stop-for-good, restarting-kill-for-good, restarting-kill-stop-signal-calls-off)
-- **Problem:** Each check reads RestartCount of a container that exits 3 under `--restart always`, then stops or kills it and expects exactly that count; a restart landing between the read and the stop makes the count one higher. On 2026-12-05 the release-29c194f1 amd64 full-suite run failed restarting-kill-stop-signal-calls-off on the candidate (`exited 3`, want `exited 2`), and in three reruns of the `state` section per engine the candidate passed all three while Docker 29.5.2 failed restarting-stop (`running`, want `restarting`), restarting-stop-for-good and restarting-kill-for-good (`exited 4`, want `exited 3`) once.
-- **Recommendation:** Make the checks hold regardless of the scheduler: read the count after the stop or kill has settled and compare it with the count before (no restart after), or pause the restart loop by a long `--restart on-failure` backoff before reading it. Acceptance: 20 runs of the `state` section pass on both engines.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-246 · P4 · The fluentd-forward semantics check fails when the message bytes contain a single quote
-
-- **Area:** tests · compat-semantics
-- **Where:** tests/compat-semantics.sh:577-584 (fluentd-forward)
-- **Problem:** The check reads the record through Python's repr of the msgpack bytes and expects the prefix `b'` before the container id. When the payload contains a `'`, repr switches to `b"`, and the check fails although the log was forwarded correctly. Seen once on the macOS cell of release-772088ff (candidate only, by chance of the generated id and payload).
-- **Recommendation:** Decode the bytes and match on the decoded text rather than on repr quoting. Acceptance: the check passes for payloads containing ' and " and still fails when the record is missing or carries the wrong container id.
-- **Fix with:** root-cause
 - **Effort:** S
 

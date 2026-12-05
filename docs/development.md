@@ -408,7 +408,7 @@ seconds for 201 tests. The first W2 selection ran 32 tests in 1.630 seconds;
 W8/resources costs and timeout adequacy remain unmeasured.
 
 `make test` runs the Rust workspace tests and full Python discovery, as CI does on
-pull requests; `make lint` runs clippy over all targets. The ceilings below govern
+pull requests; `make lint` refuses conflict-marker lines in tracked text files and runs clippy over all targets. The ceilings below govern
 iteration inside a lane, not that gate.
 
 Verification ceilings: **Edit** is a changed module plus `test_checks.py`;
@@ -530,8 +530,7 @@ loaded image `api-images-manifest-identity-1.54` and
 `api-image-identity-1.53` fail on ctrs alone and the command names them
 as blockers: Docker's BuildKit fetches the image from Docker Hub during
 the suite's builds and records that source, and ctrs's builder does not
-(CTRS-242). On Linux, e2e `port-relays-counted` fails on every ctrs engine
-(CTRS-240).
+(CTRS-242).
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers; a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
