@@ -136,15 +136,6 @@ Next: 235
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-225 · P3 · Re-creating a name within ~0.5 s of a Mac-side delete fails with ENOENT
-
-- **Area:** bind mounts · virtiofs
-- **Where:** guest/kernel/patches/0007 (negative entry timeout), 0012-0016 (watch recovery)
-- **Problem:** In a container, creating a file whose name was deleted on the Mac less than about 0.5 s earlier fails with ENOENT: 8 of 8 trials on both 6.18.58 and 7.3.7; 0 of 8 after 1.5 s (CTRS-223 lane, 2026-11-30).
-- **Recommendation:** Find the cached negative or stale entry that answers the create and invalidate it on the host change event; add an e2e case for delete-then-create.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-228 · P3 · A container can stay running without starting its command
 
 - **Area:** engine · container startup

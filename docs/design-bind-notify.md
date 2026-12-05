@@ -274,6 +274,32 @@ and runs GNU `cp` over a file it rewrote, 100 times; a non-root container
 repeats the probe after root's lookups; the container's own filesystem is
 the control.
 
+## Names the Mac changes between notifications (2026-12-05)
+
+The guest keeps a looked-up entry until the server's entry timeout of 1 s
+ends or a host change notification drops it. The FSEvents stream runs only
+while a container with that bind source runs, and a new stream starts at
+the present, so a change made while no container watched the directory is
+never reported, and a reported one arrives after FSEvents' latency. An open
+in that window sends `FUSE_OPEN` for the node of a file the Mac has
+deleted, and the server answers ENOENT. A container that wrote a name the
+Mac had deleted half a second earlier failed with ENOENT in 8 of 8 trials,
+and a read of a file the Mac had replaced failed the same way (CTRS-225).
+
+Kernel patch 0021 drops the dentry when the server refuses a virtiofs open
+with ENOENT and returns `-EOPENSTALE`, as NFS does, so the VFS walks the
+name again with a fresh LOOKUP and creates or opens what the Mac has now.
+Mountpoints and mount roots keep their dentry, since dropping one would
+hide a mount, and directories are not covered. A `stat` in the window can
+still report the deleted file from the attribute cache.
+
+`tests/e2e.sh` checks it in `share-recreate-after-host-delete` and
+`share-read-after-host-replace`. A privileged container mounts the VM's
+`ctrs-mac` share itself, so no notification reaches its entries, and its
+next `docker exec` opens the name again well inside the entry timeout. Both
+cases failed in 10 of 10 runs on the 0001–0020 kernel and passed in 10 of 10
+with 0021.
+
 ## Remaining questions
 
 - **Ordering and latency.** W12-watch's missed/stale counts and
