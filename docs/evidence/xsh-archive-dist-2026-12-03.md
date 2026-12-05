@@ -183,7 +183,8 @@ socket or data. To repeat the compressed-response client check, run
 On Threadripper the candidate used more CPU for bzip2 and xz when copying a
 3,287,040-byte tar containing the baseline client's source tree. All 36 copies
 reproduced the same 107 paths and SHA-256 file contents (3,196,013 file bytes).
-Keep bzip2 and xz performance qualification open.
+On 2026-12-05 the owner accepted the bzip2 and xz ratios below, measured on a
+busy host, without further measurement.
 
 | Format | Compressed bytes | CPU ms, baseline / candidate | Paired CPU ratio, median (range) | Wall ms, baseline / candidate | Peak RSS KiB, baseline / candidate |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -213,3 +214,11 @@ each pair. Include the client and its reaped children in user and system CPU.
 Time only the command; verify every output path and hash against the source
 tar after it exits. The reference environment used BusyBox time's `%M` for
 RSS and separate untimed `perf stat -e instructions:u` and `strace -f -c` runs.
+
+## Merged revision
+
+PR #30 merges with xsh-codec pinned to the `xsh-codec-v0.1.0` tag, commit
+`cd136a885845cf6b5acbc090393ca59e2aa68a53` on XSH master, in place of the
+qualified `b2a6e802`. Under its default `full` feature the release builds
+the same bzip2, xz and zstd decoders. Its other changes are zstd encoder
+buffering and a gzip-only feature set that ctrs does not enable.
