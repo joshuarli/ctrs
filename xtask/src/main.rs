@@ -272,7 +272,7 @@ fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
         &format!("{}:/src:ro", src.display()),
         "-v",
         &format!("{}:/out", out.display()),
-        "ghcr.io/joshuarli/musl-toolchain@sha256:f088acc11e8573ebee6a0b15c151c1f172ad5dfe902eea0d821830048035b8dd",
+        "ghcr.io/joshuarli/musl-toolchain@sha256:38625d7a9d0fdba8721e580bea01247719f06aa121c6d126f449f68ba330b607",
         "sh",
         "/src/build.sh",
     ]))
