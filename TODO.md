@@ -55,15 +55,6 @@ Next: 237
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-157 · P3 · Default-driver rebuilds leak one blob each (rebuild-store-bounded)
-
-- **Area:** engine · images
-- **Where:** e2e rebuild-store-bounded; blob GC
-- **Problem:** 211 blobs after two rebuilds, 214 after five, at ea196b6 and after D18: each default-driver rebuild leaves one unreferenced blob the collector keeps. D19 could not reproduce it at base in six setups including D18's suite order; `rebuild-store-bounded` now names each blob that stays, with size, first bytes and whether a record names it. D20 tried seven more setups (fresh engine, a second full e2e pass, D18's run without Compose, the rebuild loop by hand on three long-lived engines, one hosting the devbox): each rebuild added and freed six blobs.
-- **Recommendation:** Root-cause which blob loses its lease or record and collect it; keep the e2e bound.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-187 · P3 · Engine wedges under large cp over a mounted engine socket; stdin EOF never reaches run -i
 
 - **Area:** engine · streams
@@ -188,15 +179,6 @@ Next: 237
 - **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
 - **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
 - **Fix with:** make-it-fast
-- **Effort:** S
-
-### CTRS-216 · P4 · Image-mount overlays stay mounted until the agent restarts
-
-- **Area:** engine · mounts
-- **Where:** crates/ctrs-init/src/linux/volmount.rs image mounts (/run/ctrs/image-mounts/<config digest>)
-- **Problem:** Each image used by a --mount type=image gets a read-only overlay in the agent's /run/ctrs/image-mounts, mounted once and never unmounted while the agent runs; moby unmounts an image mount with its container. Distinct image mounts accumulate mounts (tmpfs, so nothing survives a restart).
-- **Recommendation:** Reference-count the overlay per container and unmount it when the last container using it is removed; add a check that the mount is gone after the container is.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### CTRS-220 · P4 · Client: --umask range, hooks after a failed client init, zstd skippable frames
