@@ -12,7 +12,7 @@ ctrs-proto = { path = "../ctrs-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-xsh-codec = { git = "https://github.com/laputa-systems/xsh", rev = "b061df3249cb75f31cab8cd9f06c511027979f51", version = "=0.0.1" }
+xsh-codec = { git = "https://github.com/laputa-systems/xsh", rev = "cd136a885845cf6b5acbc090393ca59e2aa68a53", version = "0.1.0" }
 # gzip uploads to PUT /containers/{id}/archive (DDEV sends them).
 flate2 = "1"
 
