@@ -43,7 +43,7 @@ mod ps;
 mod reference;
 mod registry_client;
 mod search;
-mod signals;
+pub(crate) mod signals;
 mod ssh;
 pub mod streams;
 mod system;

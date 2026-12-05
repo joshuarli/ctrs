@@ -1,21 +1,12 @@
 Prefix: CTRS
-Next: 237
+Next: 238
 
-### CTRS-231 · P1 · Recover the data disk after a guest journal abort
-
-- **Area:** storage
-- **Where:** crates/ctrs-init/src/linux/mod.rs, crates/ctrs/src/guest.rs
-- **Problem:** After lost vda writes, ext4 aborted its journal and entered emergency read-only mode. New containers exited 125 with EROFS even after host space was available. Existing and paused workloads still occupied the VM.
-- **Recommendation:** Surface the degraded disk state and document a workload-preserving maintenance path. Identify the active backing file, quiesce the VM, retain an offline copy, replay and repair a copy, then verify filesystem integrity, retained volumes and a fresh container start. On an APFS clone of the affected active disk, journal replay alone left free-block and free-inode count errors. Automatic e2fsck repair followed by a forced read-only check produced a clean filesystem. A separate engine booted a clone of the repaired disk with its own data root, socket and state. A fresh container read the pre-existing qualification volume, wrote to its root filesystem and exited 0. The shared daemon later reported an unexpected VM stop at 18:39 UTC on December 2. The next request booted the VM. Ext4 mounted read-write with a filesystem error warning and recommended e2fsck. A fresh container then read the qualification volume and wrote its root filesystem. The previously running and paused builders showed exit 255. Offline repair of this active disk still requires a maintenance window.
-- **Fix with:** root-cause
-- **Effort:** M
-
-### CTRS-233 · P1 · Prevent host disk exhaustion from aborting the guest journal, and fsck a data disk with recorded errors at boot
+### CTRS-237 · P2 · Writes the data disk's host-space limit cannot see still abort the guest journal
 
 - **Area:** guest · storage
-- **Where:** crates/ctrs-init/src/linux/mod.rs (data disk mount); crates/ctrs-vmm/src/apple.rs (disk attachment)
-- **Problem:** On 2026-12-03 at 11:36 the owner's Mac ran out of space while data.img was being written. The guest logged an ext4 IO failure and remounted /dev/vda `emergency_ro`. From then on every container write and every `docker build` failed (`write /var/lib/buildkit/runc-overlayfs/containerdmeta.db: read-only file system`, container logs `No space left on device`), for every client, even after host space returned to 22 GiB. Only `ctrs engine restart` recovered it, and that boot mounted the filesystem with `Filesystem error recorded from previous mount: IO failure ... mounting fs with errors, running e2fsck is recommended` and did not run e2fsck. docs/install.md already lists full-disk recovery as unqualified; this is the concrete failure. Related: CTRS-229 (fixed) made data.img grow without bound; the guest now trims freed blocks, which slows host exhaustion but does not prevent it.
-- **Recommendation:** CTRS-231 owns recovery from emergency read-only; this ticket covers prevention and the boot check it leaves open. (1) Before host free space runs out, fail writes to the virtual disk with ENOSPC (or pause the VM) so the guest never sees an IO failure. (2) On boot, run `e2fsck -p` on /dev/vda (`-y` when the superblock records errors) before mounting it; today a restart mounts a filesystem with recorded errors unchecked. Acceptance: an e2e that fills the host volume during container writes and then frees space leaves the guest filesystem read-write and error-free, and a boot over a disk with recorded errors runs fsck before mount.
+- **Where:** crates/ctrs-init/src/linux/data_disk.rs (the guard)
+- **Problem:** The guest holds the data disk's free clusters to the Mac's free space less 2 GiB (CTRS-233), which bounds new allocations. Two kinds of write escape it. A write into space a container preallocated with `fallocate` needs Mac space that ext4 already counts as used. And when another Mac program takes the last free space faster than the guard's one-second poll, any write the guest has accepted can fail. Either still reaches Virtualization.framework as a virtio-blk I/O error and aborts the journal; the disk then mounts read-only until `ctrs engine repair-disk` (CTRS-231).
+- **Recommendation:** Measure how much unwritten-extent space real workloads hold (databases, BuildKit) before choosing between counting it against the headroom and pausing the VM when the Mac's free space falls below a floor. Acceptance: tests/data-disk.sh gains a case that preallocates most of the allowance, fills the Mac volume, writes into the preallocation, and ends with ENOSPC and no journal abort.
 - **Fix with:** root-cause
 - **Effort:** M
 

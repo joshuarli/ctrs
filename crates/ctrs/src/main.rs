@@ -24,6 +24,10 @@ mod config;
 #[cfg(unix)]
 mod daemon;
 #[cfg(unix)]
+mod data_disk;
+#[cfg(unix)]
+mod disk_check;
+#[cfg(unix)]
 mod diag;
 #[cfg(unix)]
 mod guest;
@@ -41,6 +45,7 @@ usage: ctrs COMMAND          docker's commands, on ctrs: ctrs run, ps, exec,
                              logs, stop, rm, images, pull, build, compose…
        ctrs daemon
        ctrs engine start | stop | status [--json] | restart   the engine itself
+       ctrs engine check-disk | repair-disk   the VM's data disk, engine stopped (macOS)
        ctrs start | stop | restart CONTAINER                  as docker does
        ctrs status                                          engine status
        ctrs build-with [docker|ctrs]   which builder docker build uses
