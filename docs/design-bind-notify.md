@@ -274,6 +274,60 @@ and runs GNU `cp` over a file it rewrote, 100 times; a non-root container
 repeats the probe after root's lookups; the container's own filesystem is
 the control.
 
+## Names the Mac changes between notifications (2026-12-05)
+
+The guest keeps a looked-up entry until the server's entry timeout of 1 s
+ends or a host change notification drops it. The FSEvents stream runs only
+while a container with that bind source runs, and a new stream starts at
+the present, so a change made while no container watched the directory is
+never reported, and a reported one arrives after FSEvents' latency. An open
+in that window sends `FUSE_OPEN` for the node of a file the Mac has
+deleted, and the server answers ENOENT. A container that wrote a name the
+Mac had deleted half a second earlier failed with ENOENT in 8 of 8 trials,
+and a read of a file the Mac had replaced failed the same way (CTRS-225).
+
+Kernel patch 0021 drops the dentry when the server refuses a virtiofs open
+with ENOENT and returns `-EOPENSTALE`, as NFS does, so the VFS walks the
+name again with a fresh LOOKUP and creates or opens what the Mac has now.
+Mountpoints and mount roots keep their dentry, since dropping one would
+hide a mount, and directories are not covered. A `stat` in the window can
+still report the deleted file from the attribute cache.
+
+`tests/e2e.sh` checks it in `share-recreate-after-host-delete` and
+`share-read-after-host-replace`. A privileged container mounts the VM's
+`ctrs-mac` share itself, so no notification reaches its entries, and its
+next `docker exec` opens the name again well inside the entry timeout. Both
+cases failed in 10 of 10 runs on the 0001–0020 kernel and passed in 10 of 10
+with 0021.
+
+## Entries without owner read (2026-12-05)
+
+Apple's virtiofs server opens a file or directory for reading to look it
+up, so a LOOKUP of an entry whose mode lacks owner read fails with EACCES
+unless the server already holds a node for it. It holds one from the
+guest's own create (patch 0003 creates such a file owner-readable and sets
+the mode once it is open) or from a lookup made while the entry was
+readable, until the guest sends `FUSE_FORGET`. Root in a container may read
+and chmod such a file, but on ctrs only while the guest kept its inode.
+Before 0020 every root lookup after the entry timeout ended in a forget
+(File identity, above), which is how `bind-create-0200` failed 1 time in 30
+on 7.3.7; memory reclaim and 0017's bound still did it (CTRS-224).
+
+Kernel patch 0022 evicts a virtiofs inode whose cached mode lacks owner
+read without sending `FUSE_FORGET`, for up to 1,024 nodes per connection,
+and the inode the server next returns for such a node takes its lookup
+count back, so the server's counts stay exact. Each held node keeps one Mac
+descriptor open outside 0017's bound, and a held node whose file the Mac
+then deletes keeps that file's storage until the VM stops. An entry the Mac
+made unreadable before the guest looked it up stays out of reach, as it
+always was. A directory a container creates with `mkdir -m 0300` also fails
+its next lookup with EACCES, and 0022 does not change that.
+
+`tests/e2e.sh` checks it in `bind-0200-after-eviction`: a root container
+creates a 0200 file, the guest's `drop_caches` evicts its unused inodes, and
+root's `chmod u+r` and read of the file follow. It failed in 10 of 10 runs
+on the 0001–0020 kernel and passed in 10 of 10 with 0022.
+
 ## Remaining questions
 
 - **Ordering and latency.** W12-watch's missed/stale counts and
