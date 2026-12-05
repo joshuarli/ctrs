@@ -459,3 +459,74 @@ successful work before any speed claim; overlapping-load samples are
 discarded; the host must be quiet).
 `binfmt` handler-free proof is unavailable on hosts where the handlers
 are global; the runner fails closed under `--require-no-binfmt`.
+
+## Release qualification
+
+A release is qualified from the artifacts users install, not from a
+source build: the signed macOS zip, the musl `ctrs` and `ctrs-init` zips,
+and the guest kernel, initramfs and data-disk template. Docker Engine is
+the oracle. `tests/release/qualify_release.py` (`-h` prints its full
+reference) fetches a release, checks every asset against `SHA256SUMS` and,
+with `--pin`, against the pin `usr` installs from, unpacks it as an
+install does, and runs `tests/e2e.sh`, `tests/compat-semantics.sh` and
+that suite's `engine` section (containers across an engine restart) on the
+release and on Docker Engine, each in a disposable engine with its own data,
+state and socket. A check that fails on the release and not on Docker
+blocks it; the command exits 1 and names each blocker.
+
+| Cell | Host | Command |
+| --- | --- | --- |
+| macOS arm64, the VM with the release's guest | Apple silicon | `qualify_release.py macos --release DIR --docker PATH` (reference: Docker Engine in a devbox on the same guest kernel) |
+| Linux amd64 | an AMD64 Docker host | `DOCKER_HOST=unix://... qualify_release.py linux --release DIR --arch amd64` |
+| Linux arm64 | an ARM64 Docker host | `... linux --release DIR --arch arm64` |
+| ARM64 images on AMD64 under emulation | an AMD64 Docker host | `BIN=DIR/x86_64-unknown-linux-musl bash tests/arm64-build.sh --case compatibility` |
+
+`DIR` is what `qualify_release.py fetch --tag release-COMMIT` (or `--pin
+~/usr/tools/sync/ctrs.pin.json`) unpacked, by default
+`.work/tmp/release/TAG`. The macOS cell runs the stock Docker CLI given by
+`--docker` with Compose and buildx from `--plugins`, in a private
+`DOCKER_CONFIG`, and with PATH's directories under `HOME` left out, so a
+`docker` launcher there cannot stand in for the CLI. A Linux cell puts the
+release's daemon and agent in one privileged container and Docker Engine
+in another, both from `examples/devbox` with the suites' tools added, on a
+Docker Engine that `DOCKER_HOST` names; it refuses a ctrs engine there, so
+a test never reaches a live ctrs. Every cell refuses to start below
+`--min-free-gib` (default 40) where it writes, and removes what it made
+when it ends or is interrupted, unless `--keep`.
+
+The Linux reference runs on the host's own kernel, so kernel effects compare
+on a native kernel, within what that kernel has: threadripper's lacks the
+io controller (CTRS-214), so the blkio checks skip there. The suites run
+inside the cell's containers, whose root is an overlay, so the device
+throttle checks look for `/dev/vda`, which the host lacks, and fail; the
+reference's container has the same root (CTRS-81). The macOS reference
+shares the guest kernel and the Mac file transport: e2e's Mac-boundary
+checks run against the release alone there, and every e2e failure blocks.
+Use disposable engines only: never point a cell at a live engine, its data
+root or its socket.
+
+A check that fails on both engines is listed and does not block, so a
+reference failure hides the release's result for that check. The macOS
+devbox reference fails 33 semantics checks of its own, among them mount propagation
+and recursive read-only binds inside its container, procps `top` output,
+xz imports and copies, and pull error statuses.
+
+The suites pull from Docker Hub and public.ecr.aws without credentials.
+Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
+/64, shared by every engine behind it, and a refused pull ends a suite,
+which then counts as not finished and blocks. Give every cell of one
+architecture the same `--images FILE`: the first engine pulls the suites'
+base images once from `public.ecr.aws/docker/library`, names them as
+Docker Hub does and saves them to FILE, and every engine, candidate and
+reference, loads FILE before its suites, so no suite pulls a base image.
+The suites' own pull checks still reach Docker Hub (CTRS-236), and on a
+loaded image `api-images-manifest-identity-1.54` and
+`api-image-identity-1.53` fail, since it was not pulled from Docker Hub.
+Run a cell when the budget is high and rerun an unfinished suite alone
+(`--suite semantics`) once it recovers; a `HEAD` of
+`registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
+anonymous token reports the remaining pulls without spending one.
+
+`make test-release` runs the script's offline tests: digest refusals, the
+oracle comparison, the CLI contract, an interrupted download, and the Linux
+cell's engines and image loading on a fake Docker host.
