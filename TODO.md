@@ -64,15 +64,6 @@ Next: 247
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-235 · P3 · The OpenRC service kills the daemon 30 s into a shutdown it bounds at 120 s
-
-- **Area:** Linux host · service
-- **Where:** examples/openrc/ctrs:16 (`retry="TERM/30/KILL/5"`); crates/ctrs/src/daemon/engine.rs:4645 (`SHUTDOWN_WAIT_CAP`); crates/ctrs/src/service.rs:27 (`SHUTDOWN_SECS`)
-- **Problem:** The daemon's shutdown waits each container's stop timeout, up to 120 s, and `ctrs engine stop` waits 150 s for it, but the service sends SIGKILL 30 s after SIGTERM. During the 2026-12-05 upgrade on lisa the first `rc-service ctrs stop`, with 25 containers running, took 54 s and left the containers that were not `--rm` `Exited (255)`: the daemon was most likely killed mid-shutdown, so the agent killed the containers still inside their stop timeouts (the later stops took 15 s). The service also sets `retry` unconditionally, so `/etc/conf.d/ctrs` cannot lengthen it.
-- **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-245 · P3 · docker-container builder start intermittently fails with EOF on Linux engines
 
 - **Area:** engine · builder
