@@ -1295,7 +1295,7 @@ if want state; then
   }
   named cs-state-backoff
   $D run -d --name cs-state-backoff --restart always "$I" sh -c 'exit 3' >/dev/null
-  restarting cs-state-backoff 6
+  restarting cs-state-backoff 7
   eq restarting-state "restarting true true 0 3" $D inspect -f '{{.State.Status}} {{.State.Running}} {{.State.Restarting}} {{.State.Pid}} {{.State.ExitCode}}' cs-state-backoff
   matches restarting-listed '^restarting Restarting \(3\) ' $D ps --filter name=cs-state-backoff --format '{{.State}} {{.Status}}'
   eq restarting-status-filter "cs-state-backoff" $D ps -a --filter status=restarting --filter name=cs-state-backoff --format '{{.Names}}'
@@ -1308,10 +1308,19 @@ if want state; then
   for how in stop kill; do
     named "cs-state-$how"
     $D run -d --name "cs-state-$how" --restart always "$I" sh -c 'exit 3' >/dev/null
-    restarting "cs-state-$how" 3
+    # The restart backoff (100 ms doubling) holds it restarting for 3.2 s from its
+    # sixth restart; a host too slow to stop it there gets the next, twice as long.
+    want_count=6
+    for _ in 1 2 3; do
+      restarting "cs-state-$how" "$want_count"
+      pre=$($D inspect -f '{{.State.Status}} {{.RestartCount}}' "cs-state-$how")
+      [ "${pre% *}" = restarting ] && break
+      want_count=$((${pre#* } + 1))
+    done
+    eq "restarting-$how" "restarting|exited 3 false false" sh -c "printf '%s\n' '${pre% *}' && $D $how cs-state-$how >/dev/null && $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.Running}} {{.State.Restarting}}' cs-state-$how"
     count=$($D inspect -f '{{.RestartCount}}' "cs-state-$how")
-    eq "restarting-$how" "restarting|exited 3 false false" sh -c "$D inspect -f '{{.State.Status}}' cs-state-$how && $D $how cs-state-$how >/dev/null && $D inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.Running}} {{.State.Restarting}}' cs-state-$how"
-    sleep 2
+    # Past the backoff the stop interrupted, so a restart it failed to call off shows.
+    sleep $(((1 << (count - 1)) / 10 + 1))
     eq "restarting-$how-for-good" "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' "cs-state-$how"
   done
   # A start of a running or restarting container is answered 304, as
@@ -1356,10 +1365,10 @@ if want state; then
   eq restarting-kill-other-signal-keeps-restart "yes" sh -c 'for _ in $(seq 200); do [ "$('"$D"' inspect -f "{{.RestartCount}}" cs-kill-rs-other)" -gt "$1" ] && echo yes && exit; sleep 0.1; done; echo no' _ "$count"
   named cs-kill-rs-stop
   $D run -d --name cs-kill-rs-stop --restart always --stop-signal SIGUSR1 "$I" sh -c 'exit 3' >/dev/null
-  restarting cs-kill-rs-stop 2
-  count=$($D inspect -f '{{.RestartCount}}' cs-kill-rs-stop)
+  restarting cs-kill-rs-stop 6
   $D kill -s USR1 cs-kill-rs-stop >/dev/null
-  sleep 2
+  count=$($D inspect -f '{{.RestartCount}}' cs-kill-rs-stop)
+  sleep 4
   eq restarting-kill-stop-signal-calls-off "exited $count" $D inspect -f '{{.State.Status}} {{.RestartCount}}' cs-kill-rs-stop
   # A start that fails leaves a container that never ran created, with no
   # times, and one that ran exited with its last run's times, either way
