@@ -19,7 +19,7 @@ for patch in "$root"/guest/kernel/patches/*.patch; do
   patch -p1 -s < "$patch"
 done
 mkdir ctrs
-cp "$root/guest/kernel/build.sh" "$root/guest/kernel/ctrs.config" "$root/guest/kernel/ctrs-x86_64.config" ctrs/
+cp "$root/guest/kernel/build.sh" "$root/guest/kernel/ctrs.config" ctrs/
 cp -R "$root/guest/kernel/patches" ctrs/
 printf '%s\n' \
   "ctrs guest kernel corresponding source" \

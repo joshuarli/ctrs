@@ -346,7 +346,6 @@ fn describe(e: &NSError) -> String {
 
 /// Whether macOS has Rosetta for Linux installed
 /// (`softwareupdate --install-rosetta` adds it).
-#[cfg(target_arch = "aarch64")]
 pub fn rosetta_installed() -> bool {
     // SAFETY: a class method with no arguments.
     let availability = unsafe { VZLinuxRosettaDirectoryShare::availability() };
@@ -372,13 +371,6 @@ mod rosetta_tests {
         assert!(super::rosetta_wanted(Some("on")));
         assert!(!super::rosetta_wanted(Some("off")));
     }
-}
-
-/// An Intel Mac has no Rosetta for Linux (the framework only has it on
-/// Apple Silicon); its guest is x86-64, so amd64 images run natively.
-#[cfg(not(target_arch = "aarch64"))]
-pub fn rosetta_installed() -> bool {
-    false
 }
 
 fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {

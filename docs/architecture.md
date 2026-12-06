@@ -45,7 +45,7 @@ describes the current implementation, not a requirement to retain it.
 
 ## Engine integration points
 
-- macOS: ad-hoc signed `ctrs` binary with entitlement `com.apple.security.virtualization`; `cargo xtask host` does both. Boots `guest/out/Image` (`cargo xtask kernel`, 7.3.7) with `initramfs.cpio` (`cargo xtask guest`); data disk `data.img` (`cargo xtask disk`). One VM, many containers. `CTRS_PAGE_SIZE=16k` boots `guest/out/Image-16k` instead (`cargo xtask kernel --page-size 16k`). `CTRS_HUGEPAGES_2M`, `CTRS_HUGEPAGES_1G` and `CTRS_NUMA_NODES` add boot parameters (`crates/ctrs/src/guest.rs`, `KernelOptions`).
+- macOS (Apple silicon only; Intel Macs are not supported, see [decisions](decisions.md)): ad-hoc signed `ctrs` binary with entitlement `com.apple.security.virtualization`; `cargo xtask host` does both. Boots `guest/out/Image` (`cargo xtask kernel`, 7.3.7) with `initramfs.cpio` (`cargo xtask guest`); data disk `data.img` (`cargo xtask disk`). One VM, many containers. `CTRS_PAGE_SIZE=16k` boots `guest/out/Image-16k` instead (`cargo xtask kernel --page-size 16k`). `CTRS_HUGEPAGES_2M`, `CTRS_HUGEPAGES_1G` and `CTRS_NUMA_NODES` add boot parameters (`crates/ctrs/src/guest.rs`, `KernelOptions`).
   The ext4 data disk holds named-volume contents as well as image data. An
   unmountable disk aborts guest startup. The VZ attachment uses Cached + Fsync,
   which does not guarantee flushing the drive's internal cache to permanent

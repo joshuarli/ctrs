@@ -60,9 +60,6 @@ Requirements and notes:
   finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`, or
   `~/.local/share/ctrs/guest` when it is unset, which must hold `Image`, `initramfs.cpio` and the data disk template
   `data.img`.
-- Intel Macs: cross-build with `--arch x86_64` (`cargo xtask host --arch
-  x86_64`, kernel via `cargo xtask kernel --arch x86_64`); x86-64 is
-  smoke-tested only on Intel hardware and is not qualified (N-3).
 - Rosetta support (running amd64 containers) is shared into the guest
   automatically when Rosetta is installed. Set `CTRS_ROSETTA=off` before `ctrs engine start`
   to leave it out, so the guest runs no x86-64 binaries, as a Linux host

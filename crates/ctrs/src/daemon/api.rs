@@ -397,8 +397,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
 }
 
 /// The engine's architecture as Docker names it (arm64, amd64): the Mac's
-/// VM is the Mac's own (arm64 on Apple Silicon, amd64 on Intel), a Linux
-/// host or WSL2 is whatever it runs on.
+/// VM is arm64, a Linux host or WSL2 is whatever it runs on.
 fn go_arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -451,28 +450,6 @@ fn platform_mismatch_warning(image_platform: &str) -> Option<String> {
         host => arch == host,
     };
     (os != "linux" || !runs).then(|| format!("The requested image's platform ({image_platform}) does not match the detected host platform ({}) and no specific platform was requested", host_platform_spec()))
-}
-
-/// On an Intel Mac the VM is x86-64 and there is no Rosetta for Linux:
-/// amd64 images run natively, and Ctrs does not emulate Arm (no qemu), so
-/// an image with no amd64 build is refused with the reason rather than
-/// failing later with `exec format error`. `None` elsewhere, and when
-/// `platforms` has a linux/amd64 one.
-fn intel_mac_refusal(image: &str, platforms: &[String]) -> Option<String> {
-    if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        return None;
-    }
-    amd64_only_refusal(image, platforms)
-}
-
-fn amd64_only_refusal(image: &str, platforms: &[String]) -> Option<String> {
-    if platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/")) {
-        return None;
-    }
-    let built = if platforms.is_empty() { "no platform Ctrs can run".to_owned() } else { platforms.join(", ") };
-    Some(format!(
-        "{image} is built for {built}, and this Intel Mac runs linux/amd64 images (Ctrs does not emulate Arm): use an image with a linux/amd64 build"
-    ))
 }
 
 /// The kernel containers run on, as `uname -r` prints it. On Linux (native
@@ -1972,10 +1949,6 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         Err(e) => {
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
-            if let ctrs_image::registry::Error::NoPlatform { available, .. } = &e
-                && let Some(why) = intel_mac_refusal(&reference.short(), available) {
-                    message = why;
-                }
             if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown().as_deref()) {
                 message = format!("{why} ({message})");
             }
@@ -3129,9 +3102,6 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
         None => warnings.extend(platform_mismatch_warning(&image.platform)),
-    }
-    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
-        return Err(Error::BadRequest(why));
     }
     // The image's own config, for what Ctrs's image model does not keep.
     let image_cfg: Value = engine.store.read_config(&image.config_digest).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
@@ -5387,19 +5357,6 @@ mod tests {
         } else {
             assert!(host_platform_spec().starts_with("linux/amd64/v"));
             assert_eq!(platform_mismatch_warning("linux/386"), None, "an amd64 host runs 386");
-        }
-    }
-
-    #[test]
-    fn intel_macs_refuse_images_without_amd64() {
-        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(amd64_only_refusal("alpine", &p(&["linux/amd64"])), None);
-        assert_eq!(amd64_only_refusal("x", &p(&["linux/arm64", "linux/amd64/v3"])), None);
-        let why = amd64_only_refusal("arm-only:1", &p(&["linux/arm64", "linux/arm/v7"])).unwrap();
-        assert!(why.starts_with("arm-only:1 is built for linux/arm64, linux/arm/v7, and this Intel Mac runs linux/amd64"), "{why}");
-        // Everywhere but an Intel Mac this never refuses.
-        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64"])), None);
         }
     }
 
