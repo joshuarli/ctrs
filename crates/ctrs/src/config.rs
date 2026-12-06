@@ -86,7 +86,7 @@ pub fn pidfile(socket: &std::path::Path) -> PathBuf {
 }
 
 /// Where the kernel, initramfs and data-disk template live: `CTRS_GUEST_DIR`
-/// overrides; else `guest/out` (or `guest/out/x86_64`) of the checkout the
+/// overrides; else `guest/out` of the checkout the
 /// binary was built in, following links from PATH to the real file; else
 /// `~/.local/share/ctrs/guest`, where an installed release keeps them.
 #[cfg(target_os = "macos")]
@@ -95,10 +95,9 @@ pub fn guest_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
-    let built = if cfg!(target_arch = "x86_64") { "guest/out/x86_64" } else { "guest/out" };
     exe.as_ref()
         .and_then(|e| e.ancestors().find(|d| d.join("Cargo.lock").is_file() && d.join("guest").is_dir()))
-        .map(|r| r.join(built))
+        .map(|r| r.join("guest/out"))
         .unwrap_or_else(installed_guest_dir)
 }
 

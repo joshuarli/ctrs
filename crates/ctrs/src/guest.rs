@@ -183,12 +183,6 @@ pub struct Guest {
 
 impl Guest {
     fn boot(opts: &BootOptions, connect_wait: Duration) -> io::Result<Guest> {
-        // The Intel build opened on Apple Silicon runs under Rosetta, where
-        // Virtualization.framework cannot boot its x86-64 guest.
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        if translated() {
-            return Err(io::Error::other("this is ctrs for Intel Macs, and this Mac has Apple silicon: get the aarch64-apple-darwin build instead"));
-        }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {
                 "on Linux, ctrs runs containers on this machine's kernel and needs root: sudo ctrs daemon"
@@ -407,9 +401,7 @@ fn data_disk(guest_dir: &std::path::Path) -> io::Result<PathBuf> {
     let vm = disk.parent().expect("the image is in a directory");
     std::fs::create_dir_all(vm)?;
     if !disk.exists() {
-        // In a checkout the Intel guest (guest/out/x86_64) shares the one
-        // template in guest/out.
-        let template = Some(guest_dir.join("data.img")).filter(|t| t.is_file()).unwrap_or_else(|| guest_dir.join("../data.img"));
+        let template = guest_dir.join("data.img");
         let tmp = vm.join("data.img.tmp");
         if template.is_file() {
             std::fs::copy(&template, &tmp)
@@ -499,24 +491,8 @@ fn mac_address() -> io::Result<String> {
     Ok(mac)
 }
 
-/// The guest kernel: an arm64 `Image` for Apple Silicon, an
-/// x86-64 `bzImage` for Intel (the build for the other architecture lives
-/// under `guest/out/x86_64`).
-#[cfg(target_arch = "x86_64")]
-pub const KERNEL: &str = "bzImage";
-#[cfg(not(target_arch = "x86_64"))]
+/// The guest kernel: the arm64 `Image` for Apple silicon.
 pub const KERNEL: &str = "Image";
-
-/// Whether this process runs under Rosetta (`sysctl.proc_translated`).
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-fn translated() -> bool {
-    let mut on: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>();
-    // SAFETY: sysctlbyname writes an int into `on`; on a Mac without
-    // Rosetta the name does not exist and `on` stays 0.
-    unsafe { libc::sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&mut on as *mut libc::c_int).cast(), &mut len, std::ptr::null_mut(), 0) };
-    on == 1
-}
 
 /// The error for a guest kernel that isn't there. Usually the engine ran
 /// from a checkout whose `guest/out/` was cleaned: say that, not a bare path.

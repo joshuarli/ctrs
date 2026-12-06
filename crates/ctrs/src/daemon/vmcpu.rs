@@ -64,7 +64,7 @@ mod imp {
             VM_PID.store(pid, Ordering::Relaxed);
         }
         let ticks = cpu_of(pid)?;
-        // rusage times are in Mach time units: nanoseconds on Intel, not on Apple silicon.
+        // rusage times are in Mach time units, which are not nanoseconds on Apple silicon.
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
         // SAFETY: tb is the struct the call fills.
         unsafe { libc::mach_timebase_info(&mut tb) };

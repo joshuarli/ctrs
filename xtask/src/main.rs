@@ -10,9 +10,9 @@
 //!            container: needs a Docker engine, ctrs works)
 //!   all      guest + host
 //!
-//! `--arch x86_64` (or `intel`) makes guest, kernel, host and linux do the
-//! Intel platform instead: an x86-64 guest in guest/out/x86_64, or an
-//! x86-64 Linux binary in target/linux/.
+//! guest, kernel, disk and host are for Apple silicon Macs, the only macOS
+//! host ctrs supports. `linux --arch amd64|arm64` picks the Linux host
+//! build's architecture; it defaults to this machine's.
 //!
 //! `kernel --page-size 16k` builds the opt-in 16 KiB base-page arm64 kernel,
 //! guest/out/Image-16k, beside the default 4 KiB one.
@@ -25,26 +25,19 @@ use std::process::{Command, ExitCode};
 #[path = "../../guest/disk_capacity.rs"]
 mod disk_capacity;
 
-/// Which platform a build is for; `--arch` selects it. One flag, one value;
-/// aliases map to one canonical value; unknown or conflicting flags are
-/// refused before anything runs.
+/// Which architecture the Linux host build is for; `--arch` selects it. One
+/// flag, one value; aliases map to one canonical value; unknown or
+/// conflicting flags are refused before anything runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arch {
     Arm64,
     X86_64,
 }
 
-/// `x86_64` (`amd64`, `x86-64`, `intel`) selects Intel; `arm64` (`aarch64`)
-/// selects ARM. macOS keeps its intentional ARM default; Linux follows the
-/// host.
+/// `x86_64` (`amd64`, `x86-64`, `intel`) selects x86-64; `arm64` (`aarch64`)
+/// selects ARM. The default follows the machine the build runs on.
 fn default_arch() -> Arch {
-    if cfg!(target_os = "macos") {
-        Arch::Arm64
-    } else if cfg!(target_arch = "x86_64") {
-        Arch::X86_64
-    } else {
-        Arch::Arm64
-    }
+    if cfg!(target_arch = "x86_64") { Arch::X86_64 } else { Arch::Arm64 }
 }
 
 fn parse_arch(value: &str) -> Option<Arch> {
@@ -79,8 +72,9 @@ struct Options {
 }
 
 /// Parses `--arch` and `--page-size` from the argument slice (everything
-/// after the task). One flag, one value; unknown flags, repeated flags, a
-/// page size for any task but `kernel` and 16 KiB pages on x86-64 are errors.
+/// after the task). One flag, one value; unknown flags, repeated flags, an
+/// architecture for any task but `linux` and a page size for any task but
+/// `kernel` are errors.
 fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> {
     let mut arch: Option<Arch> = None;
     let mut page_size: Option<PageSize> = None;
@@ -92,6 +86,9 @@ fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> 
                 let parsed = parse_arch(value).ok_or_else(|| format!("--arch {value} is not supported (want arm64, aarch64, amd64, x86_64, x86-64 or intel)"))?;
                 if arch.is_some() {
                     return Err("--arch given more than once".into());
+                }
+                if task != "linux" {
+                    return Err("--arch applies only to `linux`: the macOS guest and host are for Apple silicon".into());
                 }
                 arch = Some(parsed);
                 i += 2;
@@ -111,28 +108,13 @@ fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> 
             other => return Err(format!("unknown argument {other:?} (known flags: --arch, --page-size)")),
         }
     }
-    let options = Options { arch: arch.unwrap_or(default), page_size: page_size.unwrap_or_default() };
-    if options.page_size == PageSize::K16 && options.arch != Arch::Arm64 {
-        return Err("--page-size 16k is for the arm64 kernel only".into());
-    }
-    Ok(options)
+    Ok(Options { arch: arch.unwrap_or(default), page_size: page_size.unwrap_or_default() })
 }
 
+/// The guest's target: the Linux VM on an Apple silicon Mac.
+const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
+
 impl Arch {
-    fn guest_target(self) -> &'static str {
-        match self {
-            Arch::Arm64 => "aarch64-unknown-linux-musl",
-            Arch::X86_64 => "x86_64-unknown-linux-musl",
-        }
-    }
-
-    fn host_target(self) -> &'static str {
-        match self {
-            Arch::Arm64 => "aarch64-apple-darwin",
-            Arch::X86_64 => "x86_64-apple-darwin",
-        }
-    }
-
     /// Where the Linux binaries land: target/linux/release for arm64,
     /// target/linux-x86_64/release for amd64.
     fn linux_out(self) -> &'static str {
@@ -149,27 +131,13 @@ impl Arch {
             Arch::X86_64 => "ctrs-cargo-amd64",
         }
     }
+}
 
-    /// guest/out for Apple Silicon, guest/out/x86_64 for Intel.
-    fn guest_out(self, root: &Path) -> io::Result<PathBuf> {
-        let out = match self {
-            Arch::Arm64 => root.join("guest/out"),
-            Arch::X86_64 => root.join("guest/out/x86_64"),
-        };
-        fs::create_dir_all(&out)?;
-        Ok(out)
-    }
-
-    /// Where the host binary lands: target/release when it is this Mac's own
-    /// architecture (so `cargo run` and the Apple Silicon build stay as they
-    /// were), target/<triple>/release when cross-built.
-    fn host_bin(self, root: &Path) -> PathBuf {
-        if self.native() { root.join("target/release/ctrs") } else { root.join("target").join(self.host_target()).join("release/ctrs") }
-    }
-
-    fn native(self) -> bool {
-        (self == Arch::X86_64) == cfg!(target_arch = "x86_64")
-    }
+/// guest/out, where the kernel, initramfs and disk template land.
+fn guest_out(root: &Path) -> io::Result<PathBuf> {
+    let out = root.join("guest/out");
+    fs::create_dir_all(&out)?;
+    Ok(out)
 }
 
 fn main() -> ExitCode {
@@ -184,14 +152,14 @@ fn main() -> ExitCode {
         }
     };
     let result = match task.as_str() {
-        "guest" => guest(&root, arch),
-        "kernel" => kernel(&root, arch, page_size),
+        "guest" => guest(&root),
+        "kernel" => kernel(&root, page_size),
         "disk" => disk(&root),
-        "host" => host(&root, arch),
+        "host" => host(&root),
         "linux" => linux(&root, arch),
-        "all" => guest(&root, arch).and_then(|()| host(&root, arch)),
+        "all" => guest(&root).and_then(|()| host(&root)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [--arch arm64|aarch64|amd64|x86_64|x86-64|intel] [kernel: --page-size 4k|16k]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [linux: --arch arm64|aarch64|amd64|x86_64|x86-64|intel] [kernel: --page-size 4k|16k]");
             return ExitCode::from(2);
         }
     };
@@ -221,16 +189,9 @@ fn run(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn guest(root: &Path, arch: Arch) -> io::Result<()> {
-    let target = arch.guest_target();
-    // ctrs-init is pure Rust: rust-lld links it against Rust's own musl, as
-    // .cargo/config.toml does for arm64. Set here, not there, so the Linux
-    // engine build (which links C) keeps its own linker.
-    run(Command::new(env!("CARGO"))
-        .current_dir(root)
-        .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
-        .args(["build", "--release", "-p", "ctrs-init", "--target", target]))?;
-    let init = fs::read(root.join("target").join(target).join("release/ctrs-init"))?;
+fn guest(root: &Path) -> io::Result<()> {
+    run(Command::new(env!("CARGO")).current_dir(root).args(["build", "--release", "-p", "ctrs-init", "--target", GUEST_TARGET]))?;
+    let init = fs::read(root.join("target").join(GUEST_TARGET).join("release/ctrs-init"))?;
 
     // Uncompressed on purpose: it is small, and the kernel skips decompression.
     let mut cpio = Cpio::default();
@@ -240,30 +201,24 @@ fn guest(root: &Path, arch: Arch) -> io::Result<()> {
     // The kernel opens /dev/console for PID 1 before any filesystem is mounted.
     cpio.char_dev("dev/console", 0o600, 5, 1);
     cpio.file("init", 0o755, &init);
-    let path = arch.guest_out(root)?.join("initramfs.cpio");
+    let path = guest_out(root)?.join("initramfs.cpio");
     fs::write(&path, cpio.finish())?;
     println!("{} ({} KiB)", path.display(), fs::metadata(&path)?.len() / 1024);
     Ok(())
 }
 
-/// The arm64 kernel builds in the cached tree in the `ctrs-kbuild` volume;
-/// the 16 KiB one in `ctrs-kbuild-16k` and the x86-64 one in
-/// `ctrs-kbuild-x86_64`, since each builds in its source tree. On Apple
-/// Silicon the x86-64 kernel is cross-compiled.
-fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
+/// The 4 KiB kernel builds in the cached tree in the `ctrs-kbuild` volume and
+/// the 16 KiB one in `ctrs-kbuild-16k`, since each builds in its source tree.
+fn kernel(root: &Path, page_size: PageSize) -> io::Result<()> {
     let src = root.join("guest/kernel");
-    let out = arch.guest_out(root)?;
-    let (karch, kpages, cache) = match (arch, page_size) {
-        (Arch::Arm64, PageSize::K4) => ("KARCH=arm64", "KPAGES=4k", "ctrs-kbuild:/build"),
-        (Arch::Arm64, PageSize::K16) => ("KARCH=arm64", "KPAGES=16k", "ctrs-kbuild-16k:/build"),
-        (Arch::X86_64, PageSize::K4) => ("KARCH=x86_64", "KPAGES=4k", "ctrs-kbuild-x86_64:/build"),
-        (Arch::X86_64, PageSize::K16) => return Err(io::Error::other("16 KiB pages are for the arm64 kernel only")),
+    let out = guest_out(root)?;
+    let (kpages, cache) = match page_size {
+        PageSize::K4 => ("KPAGES=4k", "ctrs-kbuild:/build"),
+        PageSize::K16 => ("KPAGES=16k", "ctrs-kbuild-16k:/build"),
     };
     run(Command::new("docker").args([
         "run",
         "--rm",
-        "-e",
-        karch,
         "-e",
         kpages,
         "-v",
@@ -281,9 +236,8 @@ fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
 /// A sparse 1 TiB ext4 image with lazily initialised inode tables: it uses a
 /// few MB on the Mac until data is written. Each install copies it (an APFS
 /// clone, so instant) into its data directory on first boot.
-/// The same ext4 image serves both architectures.
 fn disk(root: &Path) -> io::Result<()> {
-    let out = Arch::Arm64.guest_out(root)?;
+    let out = guest_out(root)?;
     let script = format!(
         "set -e; apt-get update -qq >/dev/null && apt-get install -y -qq e2fsprogs >/dev/null; \
          rm -f /out/data.img; truncate -s {} /out/data.img; \
@@ -303,14 +257,9 @@ fn disk(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn host(root: &Path, arch: Arch) -> io::Result<()> {
-    let mut build = Command::new(env!("CARGO"));
-    build.current_dir(root).args(["build", "--release", "-p", "ctrs"]);
-    if !arch.native() {
-        build.args(["--target", arch.host_target()]);
-    }
-    run(&mut build)?;
-    let bin = arch.host_bin(root);
+fn host(root: &Path) -> io::Result<()> {
+    run(Command::new(env!("CARGO")).current_dir(root).args(["build", "--release", "-p", "ctrs"]))?;
+    let bin = root.join("target/release/ctrs");
     if cfg!(target_os = "macos") {
         // Virtualization.framework refuses to start a VM without this entitlement.
         run(Command::new("codesign").args(["--force", "--sign", "-", "--entitlements"])
@@ -563,32 +512,43 @@ mod tests {
             ("x86-64", Arch::X86_64),
             ("intel", Arch::X86_64),
         ] {
-            assert_eq!(arch("guest", &["--arch", given], Arch::Arm64), Ok(want), "{given}");
+            assert_eq!(arch("linux", &["--arch", given], Arch::Arm64), Ok(want), "{given}");
         }
     }
 
     #[test]
     fn arch_defaults_follow_the_host() {
-        assert_eq!(arch("host", &[], Arch::X86_64), Ok(Arch::X86_64));
-        assert_eq!(arch("host", &[], Arch::Arm64), Ok(Arch::Arm64));
-        assert_eq!(arch("kernel", &["--arch", "arm64"], Arch::X86_64), Ok(Arch::Arm64));
+        assert_eq!(arch("linux", &[], Arch::X86_64), Ok(Arch::X86_64));
+        assert_eq!(arch("linux", &[], Arch::Arm64), Ok(Arch::Arm64));
+        assert_eq!(arch("linux", &["--arch", "arm64"], Arch::X86_64), Ok(Arch::Arm64));
+    }
+
+    #[test]
+    fn the_mac_tasks_build_for_apple_silicon_only() {
+        for task in ["guest", "kernel", "disk", "host", "all"] {
+            for given in ["x86_64", "amd64", "intel", "arm64"] {
+                let e = parse(task, &args(&["--arch", given]), Arch::Arm64).unwrap_err();
+                assert!(e.contains("--arch") && e.contains("linux") && e.contains("Apple silicon"), "{task} --arch {given}: {e}");
+            }
+        }
+        assert_eq!(GUEST_TARGET, "aarch64-unknown-linux-musl");
     }
 
     #[test]
     fn arch_refusals() {
         for given in ["--arch", "--arch banana", "--arch arm64 --arch amd64", "--arch arm64 --arch arm64", "--bogus", "-a arm64", "--arch arm64 --bogus"] {
             let parts: Vec<&str> = given.split_whitespace().collect();
-            assert!(parse("kernel", &args(&parts), Arch::Arm64).is_err(), "{given}");
+            assert!(parse("linux", &args(&parts), Arch::Arm64).is_err(), "{given}");
         }
     }
 
     #[test]
     fn arch_error_names_the_flag_and_values() {
-        let e = arch("kernel", &["--arch", "banana"], Arch::Arm64).unwrap_err();
+        let e = arch("linux", &["--arch", "banana"], Arch::Arm64).unwrap_err();
         assert!(e.contains("banana"));
         assert!(e.contains("arm64"));
         assert!(e.contains("x86_64"));
-        let e = arch("kernel", &["--arch"], Arch::Arm64).unwrap_err();
+        let e = arch("linux", &["--arch"], Arch::Arm64).unwrap_err();
         assert!(e.contains("--arch"));
     }
 
@@ -625,8 +585,6 @@ mod tests {
 
     #[test]
     fn triples_and_paths_are_target_specific() {
-        assert_eq!(Arch::Arm64.guest_target(), "aarch64-unknown-linux-musl");
-        assert_eq!(Arch::X86_64.guest_target(), "x86_64-unknown-linux-musl");
         assert_eq!(Arch::Arm64.linux_out(), "linux");
         assert_eq!(Arch::X86_64.linux_out(), "linux-x86_64");
         assert_eq!(Arch::Arm64.linux_cache(), "ctrs-cargo-aarch64-musl");
