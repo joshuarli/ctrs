@@ -7,10 +7,16 @@
 # volume and a private engine, that
 #   1. a container that fills the data disk gets ENOSPC, with no I/O error and
 #      no journal abort (on base: "Aborting journal on device vda-8");
-#   2. when something else fills the Mac's volume, /info, `ctrs engine status`
+#   2. (CTRS-237) a container that preallocates most of what it may write,
+#      fills the rest and then writes into the preallocation gets ENOSPC while
+#      filling and no I/O error (on base: "failed to convert unwritten extents");
+#   3. (CTRS-237) when another program takes the Mac's last free space while a
+#      container writes, the guest's writes wait until space returns, with no
+#      I/O error, no journal abort and no lost data;
+#   4. when something else fills the Mac's volume, /info, `ctrs engine status`
 #      and the daemon log warn, a new container fails at once with ENOSPC and
 #      says why, and writes succeed again once space returns;
-#   3. a disk that records an ext4 error boots read-only and the engine says
+#   5. a disk that records an ext4 error boots read-only and the engine says
 #      so; with e2fsck installed (brew install e2fsprogs), `ctrs engine
 #      check-disk` finds the record and `ctrs engine repair-disk` clears it,
 #      keeping the disk it replaces.
@@ -18,8 +24,10 @@
 # Usage, on a Mac with about VOLUME_GIB GiB free, from the checkout:
 #   CTRS=target/release/ctrs CTRS_GUEST_DIR=guest/out sh tests/data-disk.sh
 # CTRS_GUEST_DIR holds Image, initramfs.cpio and the data.img template.
-# VOLUME_GIB (default 4) sizes the disposable volume; CTRS_TEST_IMAGE names the
-# image (default public.ecr.aws/docker/library/alpine:3.22); WORK (default
+# VOLUME_GIB (default 8) sizes the disposable volume; case 2 needs the guest's
+# allowance, the volume's free space less 2 GiB, to exceed those 2 GiB.
+# CTRS_TEST_IMAGE names the image (default
+# public.ecr.aws/docker/library/alpine:3.22); WORK (default
 # .work/tmp/data-disk-PID) holds the volume, the engine's data, state and
 # socket, and is removed on exit. CTRS_CPUS and CTRS_MEMORY_MIB pass through.
 # Exits 0 when every check passes, 1 otherwise.
@@ -30,7 +38,7 @@ LIB=$(abs "$(dirname "$0")/lib")
 CTRS=$(abs "${CTRS:-target/release/ctrs}")
 GUEST=$(abs "${CTRS_GUEST_DIR:-guest/out}")
 IMAGE=${CTRS_TEST_IMAGE:-public.ecr.aws/docker/library/alpine:3.22}
-GIB=${VOLUME_GIB:-4}
+GIB=${VOLUME_GIB:-8}
 WORK=$(abs "${WORK:-.work/tmp/data-disk-$$}")
 MNT=$WORK/mnt
 DATA=$WORK/data
@@ -92,6 +100,12 @@ out_has() { has "$out" "$1"; }
 console() { cat "$CONSOLE"; }
 console_has() { text=$(console) && has "$text" "$1"; }
 console_lacks() { text=$(console) && lacks "$text" "$1"; }
+# The console's line count, and whether it gained a line with $2 after line $1.
+console_mark() {
+  lines=$(wc -l <"$CONSOLE")
+  printf '%s' "$((lines))"
+}
+console_has_after() { text=$(tail -n "+$(($1 + 1))" "$CONSOLE") && has "$text" "$2"; }
 log_has() { text=$(cat "$LOG") && has "$text" "$1"; }
 info() { curl --fail -s --unix-socket "$SOCK" http://localhost/info; }
 info_has() { text=$(info) && has "$text" "$1"; }
@@ -105,6 +119,8 @@ inode() {
   listing=$(ls -i "$1")
   printf '%s\n' "$listing" | awk '{ print $1 }'
 }
+# The Mac's volume has its space back but for what the guest keeps.
+returned() { [ "$(avail_mib)" -gt $((START_MIB - 512)) ]; }
 unchanged_since() { [ -z "$(find "$1" -newer "$2")" ]; }
 start() {
   "$CTRS" daemon >>"$WORK/daemon.out" 2>&1 &
@@ -132,7 +148,8 @@ ATTACHED=1
 mkdir "$MNT/vm"
 ln -s "$MNT/vm" "$DATA/vm"
 python3 -I "$LIB/sparse_copy.py" "$GUEST/data.img" "$MNT/vm/data.img"
-echo "volume: $(avail_mib) MiB free"
+START_MIB=$(avail_mib)
+echo "volume: $START_MIB MiB free"
 start
 d pull -q "$IMAGE" >/dev/null || { echo "FAIL: pull $IMAGE"; exit 1; }
 check "the guest holds the data disk's writes to the Mac's free space" within 10 console_has 'writes to the data disk stop 2.0 GiB short'
@@ -145,10 +162,47 @@ check "the filling container got ENOSPC" out_has "No space left on device"
 check "ext4 recorded no error" out_has "errors_count=0"
 check "the data disk saw no I/O error" console_lacks "I/O error, dev vda"
 check "ext4 aborted no journal" console_lacks "Aborting journal"
-
-say "2. another program fills the Mac's volume"
 # The guest returns the container's freed blocks to the Mac 5 s after it is removed.
-sleep 6
+check "the removed container's space returns to the Mac" within 30 returned
+
+say "2. a container writes into space it preallocated"
+sleep 2
+# fallocate takes 80% of what the guest may still write, which is more than
+# the 2 GiB the guest leaves free on the Mac, then dd fills the rest.
+run "$IMAGE" sh -c 'avail=$(df -k / | awk "NR == 2 { print int(\$4 / 1024) }"); pre=$((avail * 8 / 10)); echo "preallocating $pre MiB"; [ "$pre" -gt 2048 ] && fallocate -l "${pre}m" /pre && echo preallocated; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=64 2>/dev/null; do i=$((i+1)); done; dd if=/dev/zero of=/last bs=1M count=1; dd if=/dev/urandom of=/pre bs=1M count="$pre" conv=notrunc,fsync 2>/dev/null && echo "wrote the preallocation"; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"'
+echo "volume: $(avail_mib) MiB free"
+check "the container preallocated more than the headroom" out_has preallocated
+check "filling the rest got ENOSPC" out_has "No space left on device"
+check "the container wrote its preallocation" out_has "wrote the preallocation"
+check "ext4 recorded no error" out_has "errors_count=0"
+check "the data disk saw no I/O error" console_lacks "I/O error, dev vda"
+check "ext4 aborted no journal" console_lacks "Aborting journal"
+
+say "3. another program takes the Mac's last free space while a container writes"
+within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
+# The guest samples the Mac's free space every second.
+sleep 2
+# The writer checks its files against what it wrote once they are read back
+# from the disk, so a write the Mac dropped shows as a difference.
+d run -d --privileged --name writer "$IMAGE" sh -c 'echo writing; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=32 2>/dev/null; do i=$((i+1)); done; sums=$(sha256sum /f*); sync && echo synced; echo 3 > /proc/sys/vm/drop_caches; printf "%s\n" "$sums" | sha256sum -c - >/dev/null && echo "files intact"; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"; sleep 600' >/dev/null || :
+writer_has() { text=$(d logs writer 2>&1) && has "$text" "$1"; }
+within 60 writer_has writing || echo "the writer did not start"
+sleep 1
+python3 -I "$LIB/take_space.py" "$MNT/ballast" 16
+echo "volume: $(avail_mib) MiB free"
+check "the guest's writes wait for space" within 30 console_has "the host failed a write"
+rm -f "$MNT/ballast"
+check "the writer's data reaches the disk once space returns" within 60 writer_has synced
+check "no file lost a write" within 30 writer_has "files intact"
+check "ext4 recorded no error" writer_has "errors_count=0"
+check "the data disk saw no I/O error" console_lacks "I/O error, dev vda"
+check "ext4 aborted no journal" console_lacks "Aborting journal"
+d rm -f writer >/dev/null
+
+say "4. another program fills the Mac's volume"
+within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
+sleep 2
+since=$(console_mark)
 fill=$(($(avail_mib) - 1024))
 [ "$fill" -le 0 ] || dd if=/dev/zero of="$MNT/ballast" bs=1048576 count="$fill" 2>/dev/null
 echo "volume: $(avail_mib) MiB free"
@@ -156,10 +210,11 @@ check "/info warns that the Mac's disk is full" within 5 info_has "the Mac's dis
 check "ctrs engine status warns" status_has "^ctrs: warning: the Mac's disk has"
 run "$IMAGE" sh -c 'echo x > /x'
 check "a new container fails with ENOSPC and says why" out_has "ctrs leaves 2.0 GiB of it unused"
-check "the guest says writes are held" within 5 console_has "writes to the data disk fail with ENOSPC"
+check "the guest says writes are held" within 5 console_has_after "$since" "writes to the data disk fail with ENOSPC"
 check "the daemon log warns" within 15 log_has '"msg":"data disk"'
+since=$(console_mark)
 rm -f "$MNT/ballast"
-check "the guest takes writes again" within 10 console_has "the data disk takes writes again"
+check "the guest takes writes again" within 10 console_has_after "$since" "the data disk takes writes again"
 run "$IMAGE" sh -c 'echo x > /x && echo wrote; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"'
 check "a container writes once space returns" out_has wrote
 check "ext4 still recorded no error" out_has "errors_count=0"
@@ -167,7 +222,7 @@ check "/info no longer warns" info_lacks "the Mac's disk has"
 check "the daemon log says it recovered" within 15 log_has '"msg":"data disk recovered"'
 check "ext4 aborted no journal" console_lacks "Aborting journal"
 
-say "3. ext4 records an error on the data disk"
+say "5. ext4 records an error on the data disk"
 run --privileged "$IMAGE" sh -c 'echo ctrs-qualification > /sys/fs/ext4/vda/trigger_fs_error && echo triggered'
 check "an ext4 error was triggered" out_has triggered
 check "/info says the disk records an error" within 10 info_has "the VM's data disk records"
@@ -181,7 +236,7 @@ check "a new container fails and names check-disk" out_has "ctrs engine check-di
 check "ctrs engine status warns" status_has "^ctrs: warning: the VM's data disk records"
 stop
 
-say "4. check and repair the disk"
+say "6. check and repair the disk"
 if command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e2fsprogs/sbin/e2fsck" ]; then
   before=$(inode "$MNT/vm/data.img")
   touch "$WORK/checked"
@@ -199,7 +254,7 @@ if command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e
   check "/info has no warning" info_has '"Warnings":\[\]'
   stop
 else
-  echo "SKIP 4: e2fsck is not installed (brew install e2fsprogs)"
+  echo "SKIP 6: e2fsck is not installed (brew install e2fsprogs)"
 fi
 
 if [ "$FAIL" = 0 ]; then echo PASS; else echo FAIL; fi

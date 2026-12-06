@@ -10,15 +10,6 @@ Next: 244
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-237 · P2 · Writes the data disk's host-space limit cannot see still abort the guest journal
-
-- **Area:** guest · storage
-- **Where:** crates/ctrs-init/src/linux/data_disk.rs (the guard)
-- **Problem:** The guest holds the data disk's free clusters to the Mac's free space less 2 GiB (CTRS-233), which bounds new allocations. Two kinds of write escape it. A write into space a container preallocated with `fallocate` needs Mac space that ext4 already counts as used. And when another Mac program takes the last free space faster than the guard's one-second poll, any write the guest has accepted can fail. Either still reaches Virtualization.framework as a virtio-blk I/O error and aborts the journal; the disk then mounts read-only until `ctrs engine repair-disk` (CTRS-231).
-- **Recommendation:** Measure how much unwritten-extent space real workloads hold (databases, BuildKit) before choosing between counting it against the headroom and pausing the VM when the Mac's free space falls below a floor. Acceptance: tests/data-disk.sh gains a case that preallocates most of the allowance, fills the Mac volume, writes into the preallocation, and ends with ENOSPC and no journal abort.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
 - **Area:** Needs owner · firewall feature

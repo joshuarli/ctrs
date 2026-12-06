@@ -1,0 +1,76 @@
+# Header: the data disk is a sparse file on the Mac, and ext4's fallocate
+# marks new blocks unwritten without writing them, so the Mac stores nothing
+# for them until a later write, which fails as a virtio-blk I/O error when
+# the Mac has no space left by then (CTRS-237). fallocate and
+# FALLOC_FL_ZERO_RANGE now write zeros to the blocks they newly allocate,
+# before inserting them into the extent status tree as ext4's own
+# EXT4_GET_BLOCKS_ZERO does, and leave the extents unwritten.
+# Virtualization.framework completes a WRITE_ZEROES request without storing
+# the range, so virtio-blk sets no write-zeroes limit and the block layer
+# zeroes with ordinary writes.
+--- a/fs/ext4/ext4.h
++++ b/fs/ext4/ext4.h
+@@ -736,6 +736,12 @@
+  * Look EXT4_MAP_QUERY_LAST_IN_LEAF.
+  */
+ #define EXT4_GET_BLOCKS_QUERY_LAST_IN_LEAF	0x1000
++	/*
++	 * Write zeros to newly allocated unwritten extents as well, so a
++	 * host that keeps the disk in a sparse file stores them before they
++	 * are used.
++	 */
++#define EXT4_GET_BLOCKS_STORE_ZEROES		0x2000
+ 
+ /*
+  * The bit position of these flags must not overlap with any of the
+--- a/fs/ext4/inode.c
++++ b/fs/ext4/inode.c
+@@ -657,7 +657,7 @@
+ 	 * unmap metadata before zeroing as otherwise writeback can
+ 	 * overwrite zeros with stale data from block device.
+ 	 */
+-	if (flags & EXT4_GET_BLOCKS_ZERO &&
++	if (flags & (EXT4_GET_BLOCKS_ZERO | EXT4_GET_BLOCKS_STORE_ZEROES) &&
+ 	    map->m_flags & EXT4_MAP_MAPPED && map->m_flags & EXT4_MAP_NEW) {
+ 		err = ext4_issue_zeroout(inode, map->m_lblk, map->m_pblk,
+ 					 map->m_len);
+--- a/fs/ext4/extents.c
++++ b/fs/ext4/extents.c
+@@ -4803,7 +4803,7 @@
+ 			return ret;
+ 	}
+ 
+-	flags = EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT;
++	flags = EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT | EXT4_GET_BLOCKS_STORE_ZEROES;
+ 	/*
+ 	 * Preallocate the range including the unaligned edges, and zero
+ 	 * out partial blocks if they already contain data.
+@@ -4924,7 +4924,8 @@
+ 	}
+ 
+ 	ret = ext4_alloc_file_blocks(file, offset, len, new_size,
+-				     EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT);
++				     EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT |
++				     EXT4_GET_BLOCKS_STORE_ZEROES);
+ 	if (ret)
+ 		goto out;
+ 
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -1392,11 +1392,11 @@
+ 			     &max_discard_segs);
+ 	}
+ 
+-	if (virtio_has_feature(vdev, VIRTIO_BLK_F_WRITE_ZEROES)) {
+-		virtio_cread(vdev, struct virtio_blk_config,
+-			     max_write_zeroes_sectors, &v);
+-		lim->max_write_zeroes_sectors = v ? v : UINT_MAX;
+-	}
++	/*
++	 * No write-zeroes limit, so the block layer zeroes with ordinary
++	 * writes: Virtualization.framework completes a WRITE_ZEROES request
++	 * without storing the range in its sparse disk file.
++	 */
+ 
+ 	/* The discard and secure erase limits are combined since the Linux
+ 	 * block layer uses the same limit for both commands.

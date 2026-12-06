@@ -1,0 +1,53 @@
+# Header: Virtualization.framework fails a write to the sparse data disk
+# that the Mac has no space to store with VIRTIO_BLK_S_IOERR, and the I/O
+# error aborts ext4's journal, leaving the disk read-only until it is
+# repaired (CTRS-237). A failed write or flush now goes back on the queue
+# and is sent again every second until the host stores it, so another Mac
+# program taking the last free space stalls the guest's writes instead of
+# damaging the filesystem.
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -339,6 +339,33 @@
+ 	if (req_op(req) == REQ_OP_ZONE_APPEND)
+ 		req->__sector = virtio64_to_cpu(vblk->vdev,
+ 						vbr->in_hdr.zone_append.sector);
++}
++
++#define VIRTBLK_WRITE_RETRY_MS 1000
++
++/*
++ * A host that keeps the disk in a sparse file fails a write it has no space
++ * to store with VIRTIO_BLK_S_IOERR, since virtio-blk has no out-of-space
++ * status. Failing it would abort the filesystem's journal; the write waits
++ * for the host to have space instead.
++ */
++static bool virtblk_retry_write(struct request *req, blk_status_t status)
++{
++	if (status != BLK_STS_IOERR)
++		return false;
++	switch (req_op(req)) {
++	case REQ_OP_WRITE:
++	case REQ_OP_FLUSH:
++		break;
++	default:
++		return false;
++	}
++	pr_warn_ratelimited("%s: the host failed a write at sector %llu, perhaps for lack of space; retrying every %u ms\n",
++			    req->q->disk->disk_name, (unsigned long long)blk_rq_pos(req),
++			    VIRTBLK_WRITE_RETRY_MS);
++	blk_mq_requeue_request(req, false);
++	blk_mq_delay_kick_requeue_list(req->q, VIRTBLK_WRITE_RETRY_MS);
++	return true;
+ }
+ 
+ static inline void virtblk_request_done(struct request *req)
+@@ -349,6 +376,9 @@
+ 	virtblk_unmap_data(req, vbr);
+ 	virtblk_cleanup_cmd(req);
+ 
++	if (virtblk_retry_write(req, status))
++		return;
++
+ 	virtblk_update_zone_append_sector(req, vbr);
+ 
+ 	blk_mq_end_request(req, status);
