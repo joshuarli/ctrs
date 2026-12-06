@@ -13,6 +13,6 @@ for args in (
     ["cargo", "xtask", "kernel", "--arch", "arm64"],
     ["cargo", "xtask", "guest", "--arch", "arm64"],
     ["cargo", "xtask", "disk"],
-    ["python3", ".github/workflows/scripts/package-guest.py", str(root / "guest/out"), str(root / "ctrs-guest-aarch64.tar.gz")],
+    ["python3", ".github/workflows/scripts/package-guest.py", str(root / "guest/out"), str(root / "ctrs-guest-aarch64.tar.gz"), str(root / "ctrs-guest-aarch64.tar.xz")],
 ):
     subprocess.run(args, cwd=root, check=True)

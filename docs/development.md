@@ -121,7 +121,12 @@ it.
 
 The release workflow builds the arm64 guest assets at the release commit.
 It packages them with `.github/workflows/scripts/package-guest.py`, preserving
-the sparse disk template. See [Install](install.md) for the release procedure.
+the sparse disk template, as `ctrs-guest-aarch64.tar.xz` and, for installers
+pinned to the older form, `ctrs-guest-aarch64.tar.gz`, both holding the same tar
+stream. `.github/workflows/scripts/package-release.py` packages each binary as
+`NAME.tar.xz` (one entry, mode 0755, owner 0, mtime 0) and `NAME.zip`, and
+writes `SHA256SUMS` over every asset. `tests/release/test_package_release.py`
+covers both scripts. See [Install](install.md) for the release procedure.
 
 ## Use
 
@@ -464,7 +469,7 @@ are global; the runner fails closed under `--require-no-binfmt`.
 ## Release qualification
 
 A release is qualified from the artifacts users install, not from a
-source build: the signed macOS zip, the musl `ctrs` and `ctrs-init` zips,
+source build: the signed macOS binary, the musl `ctrs` and `ctrs-init` binaries,
 and the guest kernel, initramfs and data-disk template. Docker Engine is
 the oracle. `tests/release/qualify_release.py` (`-h` prints its full
 reference) fetches a release, checks every asset against `SHA256SUMS` and,
@@ -517,8 +522,9 @@ Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
 /64, shared by every engine behind it, and a refused pull ends a suite,
 which then counts as not finished and blocks. Give every cell of one
 architecture the same `--images FILE`: the first engine pulls the suites'
-base images once from `public.ecr.aws/docker/library`, names them as
-Docker Hub does and saves them to FILE, and every engine, candidate and
+base images once from `public.ecr.aws/docker/library`, trying a pull that
+registry refuses for its rate limit again every 60 s up to 5 times, names
+them as Docker Hub does and saves them to FILE, and every engine, candidate and
 reference, loads FILE before its suites, so no suite pulls a base image.
 The suites' own pull checks still reach Docker Hub (CTRS-236). On a
 loaded image `api-images-manifest-identity-1.54` and
@@ -526,10 +532,7 @@ loaded image `api-images-manifest-identity-1.54` and
 as blockers: Docker's BuildKit fetches the image from Docker Hub during
 the suite's builds and records that source, and ctrs's builder does not
 (CTRS-242). On Linux, e2e `port-relays-counted` fails on every ctrs engine
-(CTRS-240), and on a host with br_netfilter loaded the `port-gateway-*`
-cases fail on ctrs alone (CTRS-244): check
-`/proc/sys/net/bridge/bridge-nf-call-iptables` before reading them as a
-regression.
+(CTRS-240).
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers; a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an

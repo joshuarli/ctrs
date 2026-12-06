@@ -662,12 +662,7 @@ fn unmasked_rule(uplink_index: i32, subnet: [u8; 4], prefix: u8) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
     rule.nest(4);
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
-    // payload saddr => reg 1; reg 1 &= mask; cmp eq subnet
-    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
-    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
-    rule.nest(4).attr(1, &mask.to_be_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &subnet).end().end().end();
+    match_saddr(&mut rule, subnet, prefix);
     // meta oif => reg 1; cmp eq the uplink
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 5).end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &(uplink_index as u32).to_ne_bytes()).end().end().end();
@@ -685,12 +680,7 @@ fn bridge_published_masq_rule() -> Msg {
     rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
     rule.nest(4);
     match_bridges(&mut rule, Side::Out, true);
-    // ct status => reg 1; reg 1 &= IPS_DST_NAT; cmp neq 0
-    rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 2).end().end();
-    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
-    rule.nest(4).attr(1, &CT_STATUS_DNAT.to_ne_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &[0; 4]).end().end().end();
-    rule.nest(1).attr_str(1, "masq").end();
+    masquerade_if_dnat(&mut rule);
     rule.end();
     rule
 }
@@ -722,14 +712,53 @@ fn bridge_hairpin_masq_rule() -> Msg {
     rule.nest(4);
     match_bridges(&mut rule, Side::In, true);
     match_bridges(&mut rule, Side::Out, true);
+    masquerade_if_dnat(&mut rule);
+    rule.end();
+    rule
+}
+
+/// The same for a container reaching a published port at the gateway of
+/// its own network, `subnet`:
+///
+/// ```text
+///     ip saddr <subnet>/<prefix> oifgroup ctrs ct status dnat masquerade
+/// ```
+///
+/// With br_netfilter loaded and `bridge-nf-call-iptables` on (the default
+/// in every network namespace once the module is loaded), the kernel
+/// bridges a packet whose DNAT leads back to the bridge it came in by,
+/// instead of routing it, and runs this hook for it with no input
+/// interface, so `iifgroup ctrs` never matches there. The source address
+/// does, as in Docker's per-network rule.
+fn subnet_hairpin_masq_rule(subnet: [u8; 4], prefix: u8) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
+    rule.nest(4);
+    match_saddr(&mut rule, subnet, prefix);
+    match_bridges(&mut rule, Side::Out, true);
+    masquerade_if_dnat(&mut rule);
+    rule.end();
+    rule
+}
+
+/// `ip saddr <subnet>/<prefix>`.
+fn match_saddr(rule: &mut Msg, subnet: [u8; 4], prefix: u8) {
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    // payload saddr => reg 1; reg 1 &= mask; cmp eq subnet
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 12).attr_be32(4, 4).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &mask.to_be_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &subnet).end().end().end();
+}
+
+/// `ct status dnat masquerade`.
+fn masquerade_if_dnat(rule: &mut Msg) {
     // ct status => reg 1; reg 1 &= IPS_DST_NAT; cmp neq 0
     rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 2).end().end();
     rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
     rule.nest(4).attr(1, &CT_STATUS_DNAT.to_ne_bytes()).end().nest(5).attr(1, &[0; 4]).end().end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &[0; 4]).end().end().end();
     rule.nest(1).attr_str(1, "masq").end();
-    rule.end();
-    rule
 }
 
 /// Bits of `ct state` (NF_CT_STATE_BIT) and `ct status` (IPS_DST_NAT).
@@ -1067,7 +1096,7 @@ pub fn remove_nat() -> io::Result<()> {
 /// serving one sees them come from its gateway. UDP port 53 at a bridge's
 /// own gateway stays the embedded DNS.
 #[allow(clippy::too_many_arguments)]
-pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], unmasked: &[([u8; 4], u8)], local: Option<&[[u8; 4]]>) -> io::Result<()> {
+pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], subnets: &[([u8; 4], u8)], unmasked: &[([u8; 4], u8)], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
     // The table is replaced, not appended to (on a Linux host it outlives
     // the agent and changes with every published port). Destroying it in
@@ -1119,6 +1148,7 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
             // A container reaching a published port: through the server's
             // gateway, as Docker's proxy connects (see the rule).
             msgs.push(bridge_hairpin_masq_rule());
+            msgs.extend(subnets.iter().map(|&(subnet, prefix)| subnet_hairpin_masq_rule(subnet, prefix)));
         }
         msgs.push(end);
         return nl.request(&mut msgs);

@@ -1,0 +1,77 @@
+# Header: Apple's virtiofs server opens a directory with its owner's access
+# to read it, so FUSE_OPENDIR of a directory whose mode lacks owner read
+# fails with EACCES even when the guest's permission check let the caller
+# open it: root in a container that made a directory with mkdir -m 0300 on
+# a bind mount could create files in it but not list it, where Linux lets
+# root list it (CTRS-238).
+# When the server refuses such an open on a mount with default_permissions
+# (virtiofs sets it on every mount), the guest refreshes the mode, sets
+# owner read, sends FUSE_OPENDIR again and restores the mode, under the
+# inode lock that guest chmods take. The guest has already allowed the
+# open, and owner read is a bit the owner may set with chmod anyway, so no
+# guest user or Mac process gains access it could not take. The descriptor
+# the server opened keeps reading the directory after the mode is restored.
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -2139,6 +2139,51 @@
+ 
+ out_err:
+ 	return ERR_PTR(err);
++}
++
++/*
++ * Apple's virtiofs server opens a directory with its owner's access to read
++ * it, so it refuses FUSE_OPENDIR with EACCES when the mode lacks owner read,
++ * though the guest's own permission check (default_permissions) has let the
++ * caller open it: root in a container could create in a directory made with
++ * mkdir -m 0300 but could not list it. Grant owner read for the open and
++ * restore the mode: owner read is the bit the owner may set with chmod
++ * anyway, so the window grants no one access they could not take, and the
++ * descriptor the server opened keeps reading the directory. Without
++ * default_permissions the guest checks no mode and the server's refusal is
++ * the only check, so it stands.
++ */
++static int fuse_open_unreadable_dir(struct fuse_mount *fm, struct inode *inode,
++				    struct file *file)
++{
++	struct iattr attr;
++	umode_t mode;
++	int err, restored;
++
++	inode_lock(inode);
++	err = fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
++	if (err)
++		goto out;
++	mode = inode->i_mode & S_IALLUGO;
++	err = -EACCES;
++	if (mode & S_IRUSR)
++		goto out;
++	attr.ia_valid = ATTR_MODE | ATTR_FORCE;
++	attr.ia_mode = mode | S_IRUSR;
++	err = fuse_do_setattr(&nop_mnt_idmap, file->f_path.dentry, &attr, NULL);
++	if (err)
++		goto out;
++	err = fuse_do_open(fm, get_node_id(inode), file, true);
++	attr.ia_valid = ATTR_MODE | ATTR_FORCE;
++	attr.ia_mode = mode;
++	restored = fuse_do_setattr(&nop_mnt_idmap, file->f_path.dentry, &attr,
++				   NULL);
++	if (restored)
++		pr_warn_ratelimited("fuse: directory %llu kept owner read: %d\n",
++				    get_node_id(inode), restored);
++out:
++	inode_unlock(inode);
++	return err;
+ }
+ 
+ static int fuse_dir_open(struct inode *inode, struct file *file)
+@@ -2154,6 +2199,10 @@
+ 		return err;
+ 
+ 	err = fuse_do_open(fm, get_node_id(inode), file, true);
++	if (err == -EACCES && fm->fc->default_permissions &&
++	    !(inode->i_mode & S_IRUSR) &&
++	    !strcmp(inode->i_sb->s_type->name, "virtiofs"))
++		err = fuse_open_unreadable_dir(fm, inode, file);
+ 	if (!err) {
+ 		struct fuse_file *ff = file->private_data;

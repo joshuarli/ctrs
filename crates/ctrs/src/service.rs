@@ -352,6 +352,21 @@ mod tests {
         assert_ne!(pidfile(std::path::Path::new("/tmp/a.sock")), pidfile(std::path::Path::new("/tmp/b.sock")));
     }
 
+    /// A service manager that sends SIGKILL before the daemon's shutdown is
+    /// over kills the containers still inside their stop timeouts, so each
+    /// example waits as long as `ctrs engine stop` does.
+    #[test]
+    fn the_service_examples_wait_as_long_as_engine_stop() {
+        let read = |path: &str| std::fs::read_to_string(format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let secs = super::SHUTDOWN_SECS;
+        let openrc = read("examples/openrc/ctrs");
+        assert!(openrc.contains(&format!(": \"${{retry:=TERM/{secs}/KILL/5}}\"")), "the OpenRC service's retry");
+        assert_eq!(openrc.matches("retry").count(), 1, "one retry, which /etc/conf.d/ctrs can set");
+        let units = read("docs/launchd.md");
+        assert!(units.contains(&format!("<key>ExitTimeOut</key><integer>{secs}</integer>")), "the launchd agent's ExitTimeOut");
+        assert!(units.contains(&format!("\nTimeoutStopSec={secs}\n")), "the systemd unit's TimeoutStopSec");
+    }
+
     #[test]
     fn an_exited_daemon_nobody_reaped_is_gone() {
         let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
