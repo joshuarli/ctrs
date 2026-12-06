@@ -415,7 +415,7 @@ class PreloadPulls(Scratch):
         images = self.dir / "images.tar"
         slept: list[float] = []
         err = io.StringIO()
-        with mock.patch.object(q.time, "sleep", slept.append), contextlib.redirect_stderr(err):
+        with mock.patch.object(q, "time", mock.Mock(wraps=q.time, sleep=slept.append)), contextlib.redirect_stderr(err):
             try:
                 q.preload([str(fake)], dict(os.environ, PULL_STATE=str(state)), images, str)
             finally:
