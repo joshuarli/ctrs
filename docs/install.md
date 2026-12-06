@@ -90,13 +90,19 @@ free. `docker info` and `ctrs engine status` show a warning, and the engine
 log records it. Writes work again within seconds of freeing space on the Mac,
 or of removing unused images, containers and volumes.
 
-That limit covers the VM's own new writes. Two cases can still fail a write
-the VM has already accepted: a Mac program taking the last free space, and a
-container writing into space it preallocated while the Mac's disk is nearly
-full (CTRS-237). Ext4 then records an error on the data disk. From the next
-boot the engine mounts the disk read-only: containers cannot start or write,
-their errors name the next step, and `docker info` and `ctrs engine status`
-warn. To return the disk to service:
+Space a container preallocates (`fallocate`) takes space on the Mac when it
+is preallocated, so it counts against that limit. When another Mac program
+takes the last free space faster than the guest notices, the writes the VM
+has already accepted wait until there is space again: containers that write
+to the data disk, and engine operations that do, stop until you free space on
+the Mac, and then continue. The guest's console log
+(`vm-console.log` in the data root) says
+`vda: the host failed a write … retrying every 1000 ms` meanwhile.
+
+Should ext4 still record an error on the data disk, from the next boot the
+engine mounts the disk read-only: containers cannot start or write, their
+errors name the next step, and `docker info` and `ctrs engine status` warn.
+To return the disk to service:
 
 1. Free space on the Mac, then run `ctrs engine stop`.
 2. Run `ctrs engine check-disk`. It runs e2fsck (`brew install e2fsprogs`)

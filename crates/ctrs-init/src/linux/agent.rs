@@ -736,6 +736,7 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
             container::teardown(&p.run, shared);
             if container::removed_on_exit(&p.run) {
                 image_mounts.removed(&p.run.id);
+                if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
             }
         }
 
