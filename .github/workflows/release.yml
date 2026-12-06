@@ -182,7 +182,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ctrs-guest-aarch64
-          path: ctrs-guest-aarch64.tar.gz
+          path: |
+            ctrs-guest-aarch64.tar.gz
+            ctrs-guest-aarch64.tar.xz
           if-no-files-found: error
 
   release:
@@ -263,7 +265,7 @@ jobs:
       - name: Validate and package release artifacts
         run: python3 .github/workflows/scripts/package-release.py dist
       - name: Verify release checksums
-        working-directory: dist/zips
+        working-directory: dist/release
         run: sha256sum -c SHA256SUMS
       - name: Create release tag at triggering SHA
         env:
@@ -321,4 +323,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: release-${{ github.sha }}
-        run: gh release create "$RELEASE_TAG" dist/zips/*.zip dist/zips/*.tar.gz dist/zips/SHA256SUMS --repo "$GITHUB_REPOSITORY" --prerelease --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag --title "$RELEASE_TAG"
+        run: gh release create "$RELEASE_TAG" dist/release/*.tar.xz dist/release/*.zip dist/release/*.tar.gz dist/release/SHA256SUMS --repo "$GITHUB_REPOSITORY" --prerelease --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag --title "$RELEASE_TAG"

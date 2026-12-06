@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 244
+Next: 248
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -52,15 +52,6 @@ Next: 244
 - **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
 - **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host.
 - **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-235 · P3 · The OpenRC service kills the daemon 30 s into a shutdown it bounds at 120 s
-
-- **Area:** Linux host · service
-- **Where:** examples/openrc/ctrs:16 (`retry="TERM/30/KILL/5"`); crates/ctrs/src/daemon/engine.rs:4645 (`SHUTDOWN_WAIT_CAP`); crates/ctrs/src/service.rs:27 (`SHUTDOWN_SECS`)
-- **Problem:** The daemon's shutdown waits each container's stop timeout, up to 120 s, and `ctrs engine stop` waits 150 s for it, but the service sends SIGKILL 30 s after SIGTERM. During the 2026-12-05 upgrade on lisa the first `rc-service ctrs stop`, with 25 containers running, took 54 s and left the containers that were not `--rm` `Exited (255)`: the daemon was most likely killed mid-shutdown, so the agent killed the containers still inside their stop timeouts (the later stops took 15 s). The service also sets `retry` unconditionally, so `/etc/conf.d/ctrs` cannot lengthen it.
-- **Recommendation:** Default the service's TERM window to the daemon's own bound plus its teardown, the 150 s `ctrs engine stop` allows (`: "${retry:=TERM/150/KILL/5}"`), so a service stop ends as `ctrs engine stop` does and conf.d can change it. Acceptance: on a Linux host with a container whose stop timeout is 60 s, `rc-service ctrs stop` takes about 60 s, the container records its own exit status rather than 255, and the start after it restarts the containers whose policy asks.
 - **Fix with:** none
 - **Effort:** S
 
@@ -167,19 +158,18 @@ Next: 244
 
 - **Area:** tests · release qualification
 - **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it, and public.ecr.aws also answers 429 under load. On 2026-12-05 the qualification of `release-02e67a1` lost the amd64 e2e (414/166/30, 129 rate-limit errors), both runs of the emulation cell's builds, and a macOS and an amd64 semantics run to 429s; a stopped suite counts as unfinished and blocks. `--images` now loads the suites' base images into every engine from one archive. Measured on `release-29c194f1` the same day: with the archive the Docker Hub budget was no longer the limit (threadripper had 99 of 100 left after the whole amd64 cell and 100 after the emulation cell; the macOS cell and an isolated engine's probes and buildx export left 83 on the address m1-max shares). Making the archive hit public.ecr.aws instead: `preload` pulls the 14 images from public.ecr.aws back to back and failed both cells at their first 429 (alpine:3.21 on m1-max, redis:7-alpine on threadripper), within a minute of starting.
-- **Recommendation:** Make `preload` retry a public.ecr.aws 429 with a bounded backoff (the 2026-12-05 run made both archives with 5 s between images and up to 5 tries 60 s apart; two images on each host needed one retry), and keep Docker Hub's budget in each cell's report. If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both.
+- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it. `--images` loads the suites' base images into every engine from one archive made from public.ecr.aws, and `preload` now tries a rate-limited pull again every 60 s, up to 5 tries. Measured on `release-29c194f1`: with the archive the Docker Hub budget was no longer the limit (threadripper had 99 of 100 left after the whole amd64 cell and 100 after the emulation cell; the macOS cell and an isolated engine's probes and buildx export left 83 on the address m1-max shares). The suites' own pull checks still reach Docker Hub, and a cell's report does not say how much of the budget it left, so a cell that runs out cannot be told from one that failed.
+- **Recommendation:** Report Docker Hub's remaining budget in each cell's report (a `HEAD` of `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an anonymous token spends no pull). If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both; the fleet's oci.17166969.xyz serves only published repositories, not a pull-through.
 - **Fix with:** none
 - **Effort:** S
-
-### CTRS-238 · P4 · A directory a container creates with mkdir -m 0300 on a virtiofs bind fails its next lookup with EACCES; guest kernel patch 0022 holds only files
+### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
 
 - **Area:** guest · kernel · virtiofs
-- **Where:** guest/kernel/patches/0022-fuse-virtiofs-hold-unreadable-nodes.patch, guest/kernel/patches/0003-fuse-create-owner-readable.patch
-- **Problem:** Apple's virtiofs server opens an entry for reading to look it up, so a LOOKUP of an entry without owner read fails with EACCES unless the server still holds its node. Patch 0003 keeps the node of a file the guest creates, and 0022 keeps a mode-0200 file's node across guest eviction for up to 1,024 nodes, but neither covers directories: a container that runs `mkdir -m 0300 d` on a bind mount gets EACCES on the next lookup of `d` (seen by the previous kernel lane on 2026-12-05; recorded in docs/decisions.md under CTRS-224). On Linux and Docker the directory stays reachable to its owner and to root.
-- **Recommendation:** Extend the create-path hold (0003) and 0022's eviction hold to directories made by MKDIR without owner read, within 0022's 1,024-node bound, and add a tests/e2e.sh case that makes a mode-0300 directory on a bind, creates a file in it and lists it as root, failing on 0001-0022.
+- **Where:** guest/kernel/patches/0023-fuse-virtiofs-open-unreadable-dirs.patch (the directory open it fixes); fs/fuse/file.c fuse_open, fs/fuse/dir.c create, mkdir, unlink and rename paths
+- **Problem:** Apple's virtiofs server performs every open and directory change with the access of the Mac user that owns the share, so it refuses what the entry's owner bits deny even when the guest allowed the caller. On `release-772088ff` (2026-12-05, m1-max private engine) root in a container got EACCES reading a file it created with `umask 577`, appending to a mode-0400 file and touching a file in a mode-0500 directory; Linux and Docker allow all three through `CAP_DAC_OVERRIDE`. Patch 0023 covers only listing a directory without owner read (CTRS-238).
+- **Recommendation:** Extend 0023's override to `FUSE_OPEN` of a regular file (owner read for a read open, owner write for a write open) and to the directory-changing requests (owner write and search on the parent), keeping its rule that only an access the guest already allowed is retried and only owner bits are added; `fuse_open` can already hold the inode lock for a truncating open, so the file path cannot take it again. Add a `tests/e2e.sh` case for each.
 - **Fix with:** root-cause
-- **Effort:** S
+- **Effort:** M
 
 ### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
 
@@ -224,5 +214,14 @@ Next: 244
 - **Problem:** Each check reads RestartCount of a container that exits 3 under `--restart always`, then stops or kills it and expects exactly that count; a restart landing between the read and the stop makes the count one higher. On 2026-12-05 the release-29c194f1 amd64 full-suite run failed restarting-kill-stop-signal-calls-off on the candidate (`exited 3`, want `exited 2`), and in three reruns of the `state` section per engine the candidate passed all three while Docker 29.5.2 failed restarting-stop (`running`, want `restarting`), restarting-stop-for-good and restarting-kill-for-good (`exited 4`, want `exited 3`) once.
 - **Recommendation:** Make the checks hold regardless of the scheduler: read the count after the stop or kill has settled and compare it with the count before (no restart after), or pause the restart loop by a long `--restart on-failure` backoff before reading it. Acceptance: 20 runs of the `state` section pass on both engines.
 - **Fix with:** none
+- **Effort:** S
+
+### CTRS-246 · P4 · The fluentd-forward semantics check fails when the message bytes contain a single quote
+
+- **Area:** tests · compat-semantics
+- **Where:** tests/compat-semantics.sh:577-584 (fluentd-forward)
+- **Problem:** The check reads the record through Python's repr of the msgpack bytes and expects the prefix `b'` before the container id. When the payload contains a `'`, repr switches to `b"`, and the check fails although the log was forwarded correctly. Seen once on the macOS cell of release-772088ff (candidate only, by chance of the generated id and payload).
+- **Recommendation:** Decode the bytes and match on the decoded text rather than on repr quoting. Acceptance: the check passes for payloads containing ' and " and still fails when the record is missing or carries the wrong container id.
+- **Fix with:** root-cause
 - **Effort:** S
 

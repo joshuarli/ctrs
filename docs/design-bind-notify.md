@@ -320,8 +320,17 @@ count back, so the server's counts stay exact. Each held node keeps one Mac
 descriptor open outside 0017's bound, and a held node whose file the Mac
 then deletes keeps that file's storage until the VM stops. An entry the Mac
 made unreadable before the guest looked it up stays out of reach, as it
-always was. A directory a container creates with `mkdir -m 0300` also fails
-its next lookup with EACCES, and 0022 does not change that.
+always was. 0022 holds directories as well as files, since it tests the
+mode alone.
+
+The server also opens a directory with its owner's access to answer
+`FUSE_OPENDIR`, so root could create in a directory made with
+`mkdir -m 0300` but not list it (CTRS-238). Kernel patch 0023 answers such a
+refusal by setting owner read, opening again and restoring the mode, under
+the inode lock; the guest has already allowed the open, and the owner could
+set that bit itself. `tests/e2e.sh` checks it in `bind-mkdir-0300-list`.
+Root's read of a mode-0200 file, write of a mode-0400 file and create in a
+mode-0500 directory are refused the same way and stay open (CTRS-247).
 
 `tests/e2e.sh` checks it in `bind-0200-after-eviction`: a root container
 creates a 0200 file, the guest's `drop_caches` evicts its unused inodes, and

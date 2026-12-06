@@ -15,12 +15,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,15 +33,18 @@ RELEASE_TAG = re.compile(r"release-[0-9a-f]{40}")
 MAC = "aarch64-apple-darwin"
 LINUX = {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 TARGETS = (MAC, *LINUX.values())
-GUEST = "ctrs-guest-aarch64.tar.gz"
+GUEST = {"zip": "ctrs-guest-aarch64.tar.gz", "tar.xz": "ctrs-guest-aarch64.tar.xz"}
 GUEST_FILES = ("Image", "initramfs.cpio", "data.img")
 SUITES = ("e2e", "semantics", "restart")
 SUITE_TIMEOUT = 3 * 3600
 TOOLS = ("bash bzip2 coreutils curl diffutils docker-cli-compose file findutils gawk grep gzip iproute2 jq "
-         "netcat-openbsd openssl perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
+         "netcat-openbsd perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
 LINUX_SOCKET = "/run/ctrs/docker.sock"
 LINUX_DATA = "/var/lib/ctrs-engine"
 MIRROR = "public.ecr.aws/docker/library"
+PULL_TRIES = 5
+PULL_RETRY_SECS = 60
+RATE_LIMITED = re.compile(r"\b429\b|toomanyrequests|too many requests|limits how many pulls", re.IGNORECASE)
 BASE_IMAGES = ("alpine:3.21", "alpine:3.22", "alpine:3.23", "alpine:latest", "busybox:1.36", "busybox:latest", "debian:13",
                "httpd:2.4-alpine", "nginx:alpine", "node:22-alpine", "postgres:17-alpine", "python:3.13-alpine",
                "redis:7-alpine", "registry:2")
@@ -60,7 +64,7 @@ AMD64 Docker host; linux --arch arm64 on an ARM64 Docker host. The fourth
 cell, ARM64 images under emulation on AMD64, is tests/arm64-build.sh with
 BIN set to the fetched x86_64-unknown-linux-musl directory."""
 
-NOTES = """\
+NOTES = f"""\
 suites: e2e (tests/e2e.sh), semantics (tests/compat-semantics.sh) and
 restart (its engine section: containers across an engine stop and start).
 On macOS e2e runs on the candidate alone, because its published-port and
@@ -72,9 +76,10 @@ suite's log in its --work directory.
 engine, candidate and reference, before its suites, so the suites pull
 them from no registry. When FILE does not exist yet the first engine makes
 it: it pulls each image once from public.ecr.aws/docker/library, names it
-as on Docker Hub and saves them all. Give one FILE to every cell of an
-architecture and to later runs. The suites' own pull checks still reach
-Docker Hub.
+as on Docker Hub and saves them all; a pull the registry refuses for its
+rate limit is tried again every {PULL_RETRY_SECS} s, up to {PULL_TRIES} tries. Give one
+FILE to every cell of an architecture and to later runs. The suites' own
+pull checks still reach Docker Hub.
 
 Ctrl-C or SIGTERM stops the run at the current step, removes the engines,
 containers, volumes and images it made (unless --keep) and dies by the
@@ -103,10 +108,15 @@ def interrupted(signum: int, _frame: object) -> None:
     raise Interrupted(signum)
 
 
-def assets(triple: str) -> list[str]:
+def assets(triple: str, form: str) -> list[str]:
     if triple == MAC:
-        return [f"ctrs-{MAC}.zip", GUEST]
-    return [f"ctrs-{triple}.zip", f"ctrs-init-{triple}.zip"]
+        return [f"ctrs-{MAC}.{form}", GUEST[form]]
+    return [f"ctrs-{triple}.{form}", f"ctrs-init-{triple}.{form}"]
+
+
+def release_form(names: Iterable[str]) -> str:
+    """The archive form of a pin's or a SHA256SUMS's assets: tar.xz when any is one, else zip."""
+    return "tar.xz" if any(name.endswith(".tar.xz") for name in names) else "zip"
 
 
 def listed(sums_text: str) -> dict[str, str]:
@@ -239,40 +249,54 @@ def fetch(args: argparse.Namespace) -> int:
     base = f"{args.base_url.rstrip('/')}/{tag}/"
     download(base + "SHA256SUMS", downloads / "SHA256SUMS", lambda _digest: "")
     sums = listed((downloads / "SHA256SUMS").read_text())
+    form = release_form(expected if expected is not None else sums)
     for triple in args.target or TARGETS:
-        for name in assets(triple):
+        for name in assets(triple, form):
             archive = downloads / name
             check = lambda digest, name=name: digest_problem(name, digest, sums, expected)
             if not archive.exists() or check(sha256(archive)):
                 download(base + name, archive, check)
             print(f"verified {name}", flush=True)
-        unpack(triple, downloads, dest)
+        unpack(triple, form, downloads, dest)
     print(f"release {tag} in {dest}")
     return 0
 
 
-def unpack(triple: str, downloads: Path, dest: Path) -> None:
+def archived(path: Path, member: str, form: str) -> bytes:
+    """The bytes of one regular file in a release's zip or tar.xz archive."""
+    try:
+        if form == "zip":
+            with zipfile.ZipFile(path) as archive:
+                return archive.read(member)
+        with tarfile.open(path, "r:xz") as archive:
+            entry = archive.getmember(member)
+            stream = archive.extractfile(entry) if entry.isfile() else None
+            if stream is None:
+                raise Refused(f"{path.name}: {member} is not a regular file")
+            return stream.read()
+    except (KeyError, zipfile.BadZipFile, tarfile.TarError, EOFError) as e:
+        raise Refused(f"{path.name}: {e}") from e
+
+
+def unpack(triple: str, form: str, downloads: Path, dest: Path) -> None:
     def binaries(into: Path) -> None:
-        for name in assets(triple):
-            if name == GUEST:
+        for name in assets(triple, form):
+            if name == GUEST[form]:
                 continue
-            member = name.removesuffix(".zip")
+            member = name.removesuffix(f".{form}")
             installed = into / ("ctrs-init" if member.startswith("ctrs-init-") else "ctrs")
-            try:
-                with zipfile.ZipFile(downloads / name) as archive:
-                    installed.write_bytes(archive.read(member))
-            except (KeyError, zipfile.BadZipFile) as e:
-                raise Refused(f"{name}: {e}") from e
+            installed.write_bytes(archived(downloads / name, member, form))
             installed.chmod(0o755)
         (into / "ctrs-client").symlink_to("ctrs")
         if triple == MAC and platform.system() == "Darwin":
             signed(into / "ctrs")
 
     def guest(into: Path) -> None:
-        tar = subprocess.run(["tar", "-xzf", str(downloads / GUEST), "-C", str(into), *GUEST_FILES],
+        mode = "-xzf" if form == "zip" else "-xJf"
+        tar = subprocess.run(["tar", mode, str(downloads / GUEST[form]), "-C", str(into), *GUEST_FILES],
                              check=False, capture_output=True, text=True)
         if tar.returncode != 0:
-            raise Refused(f"unpacking {GUEST}: {tar.stderr.strip()}")
+            raise Refused(f"unpacking {GUEST[form]}: {tar.stderr.strip()}")
 
     staged(dest / triple, binaries)
     if triple == MAC:
@@ -438,12 +462,26 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def pull(cli: list[str], env: dict[str, str] | None, ref: str) -> None:
+    """Pulls ref, waiting PULL_RETRY_SECS after each rate-limited refusal, for up to PULL_TRIES tries."""
+    for tries_left in reversed(range(PULL_TRIES)):
+        try:
+            run(cli + ["pull", "-q", ref], env, timeout=1800)
+            return
+        except Refused as e:
+            if not tries_left or not RATE_LIMITED.search(str(e)):
+                raise
+            print(f"qualify_release: {ref} was rate-limited; trying again in {PULL_RETRY_SECS} s",
+                  file=sys.stderr, flush=True)
+            time.sleep(PULL_RETRY_SECS)
+
+
 def preload(cli: list[str], env: dict[str, str] | None, images: Path, seen: Callable[[Path], str]) -> None:
     """Loads images into the engine cli talks to, which sees a host path p as seen(p); a missing archive is made
     there first, and the engine then loads it like every other."""
     if not images.exists():
         for name in BASE_IMAGES:
-            run(cli + ["pull", "-q", f"{MIRROR}/{name}"], env, timeout=1800)
+            pull(cli, env, f"{MIRROR}/{name}")
             run(cli + ["tag", f"{MIRROR}/{name}", name], env)
             run(cli + ["rmi", f"{MIRROR}/{name}"], env)
         part = images.with_name(f".{images.name}.{os.getpid()}.part")
@@ -675,7 +713,9 @@ asset whose SHA-256 differs from the one SHA256SUMS lists or the pin
 records, and unpacks the rest as an install does: DEST/TRIPLE/ctrs,
 ctrs-init and the ctrs-client link; DEST/guest/Image, initramfs.cpio and
 data.img. On macOS it also checks the host binary's signature and its
-virtualization entitlement. No GitHub API calls.""",
+virtualization entitlement. It takes the tar.xz archives when the pin
+names them, or without a pin when SHA256SUMS lists them, and the zip
+archives (with the tar.gz guest) otherwise. No GitHub API calls.""",
                          f"{PROG} fetch --pin ~/usr/tools/sync/ctrs.pin.json --target {MAC}")
     fetch_page.add_argument("--tag", metavar="TAG", help="the release, release-<40 hex digits> (default: the pin's tag)")
     fetch_page.add_argument("--pin", metavar="FILE",

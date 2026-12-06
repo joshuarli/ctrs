@@ -219,9 +219,10 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let bridges: Vec<String> = made.iter().map(|m| m.name.clone()).collect();
+    let subnets: Vec<([u8; 4], u8)> = made.iter().filter_map(|m| m.subnet).collect();
     let unmasked: Vec<([u8; 4], u8)> = made.iter().filter_map(|m| m.unmasked).collect();
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
-    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, &unmasked, local);
+    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, &subnets, &unmasked, local);
     let r = if any_addr && NO_FIB4.load(Ordering::Relaxed) {
         install(Some(&local_addrs()))
     } else {
@@ -584,7 +585,7 @@ impl Bridges {
         netlink::create_bridge(&mut nl, name)?;
         let mut made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
         made.retain(|m| m.name != name);
-        made.push(MadeBridge { name: name.to_owned(), unmasked });
+        made.push(MadeBridge { name: name.to_owned(), subnet: gateway.map(|g| (subnet_of(g, prefix), prefix)), unmasked });
         drop(made);
         let index = netlink::index_of(name)?;
         if let Some(g) = gateway {
@@ -695,10 +696,12 @@ fn ipv6_forwarding(on: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// A bridge this agent brought up, and the subnet it does not masquerade.
+/// A bridge this agent brought up, its IPv4 network, and the subnet it
+/// does not masquerade.
 #[derive(Debug, Clone)]
 struct MadeBridge {
     name: String,
+    subnet: Option<([u8; 4], u8)>,
     unmasked: Unmasked,
 }
 
@@ -954,6 +957,12 @@ pub fn attach_container(
     attach(bridges, bridge, host_ifname, pid, ip, prefix, gateway, mac, v6, plug, opts, iface)
 }
 
+/// The network `addr`/`prefix` is in.
+fn subnet_of(addr: [u8; 4], prefix: u8) -> [u8; 4] {
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    (u32::from_be_bytes(addr) & mask).to_be_bytes()
+}
+
 /// Plugs the container into `bridge` as `eth{n}`. The default route goes to
 /// the endpoint the container's priorities pick, not to `eth0`: every
 /// endpoint is noted and the choice is made again, so a `network connect`
@@ -965,8 +974,7 @@ pub fn attach_container(
 /// the interface nor the bridge gets it.
 #[allow(clippy::too_many_arguments)]
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
-    let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| ((u32::from_be_bytes(ip) & mask).to_be_bytes(), prefix));
+    let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| (subnet_of(ip, prefix), prefix));
     let bridge_index = bridges.ensure(bridge, (plug.bridge_has_ipv4() && gateway != [0; 4]).then_some(gateway), prefix, v6, unmasked)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
     plug_in(bridge_index, &netns, pid, host_ifname, ip, prefix, gateway, mac, v6, plug, opts, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
@@ -1293,5 +1301,86 @@ mod tests {
         deleted.expect("the first container's interface is gone");
         started.expect("the second container's network");
         assert_eq!(route.map(|(_, gateway)| gateway).ok(), Some([10, 219, 2, 1]), "the default route is the second container's own gateway");
+    }
+
+    /// A container reaching a published port at its own bridge's gateway,
+    /// served by another container on that bridge or by itself: the server
+    /// sees the gateway, and its answer comes back from the published port.
+    /// br_netfilter, when loaded, hands bridged frames to the IPv4 hooks in
+    /// each network namespace that leaves `bridge-nf-call-iptables` on, and
+    /// the kernel then bridges such a DNATed packet instead of routing it;
+    /// both states are set here, in namespaces of the test's own. Needs root
+    /// (network namespaces, bridges, nf_tables).
+    #[test]
+    fn a_published_port_reached_at_the_gateway_answers_from_the_gateway() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        const KNOB: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+        let gw = [10, 235, 0, 1];
+        let (client_ip, server_ip) = ([10, 235, 0, 2], [10, 235, 0, 3]);
+        let dnat = [
+            netlink::Dnat { udp: true, host_ip: [0; 4], host_port: 18080, to_ip: server_ip, to_port: 8080 },
+            netlink::Dnat { udp: true, host_ip: [0; 4], host_port: 18081, to_ip: client_ip, to_port: 8081 },
+        ];
+        let gw_at = |port: u16| std::net::SocketAddr::from((gw, port));
+        let mut seen = Vec::new();
+        for bridge_nf in [false, true] {
+            let host = scratch_netns();
+            let knob = netlink::in_netns(&host, || match std::path::Path::new(KNOB).exists() {
+                true => sys::write_file(KNOB, if bridge_nf { "1" } else { "0" }).map(|()| true),
+                false => Ok(false),
+            })
+            .expect("bridge-nf-call-iptables set in the test's namespace");
+            if bridge_nf && !knob {
+                eprintln!("skipped with br_netfilter: the module is not loaded, so bridged frames never reach the IPv4 hooks (modprobe br_netfilter to run it)");
+                continue;
+            }
+            let (client_ns, server_ns) = (scratch_netns(), scratch_netns());
+            let mut bridges = Bridges::default();
+            netlink::in_netns(&host, || {
+                sys::write_file("/proc/sys/net/ipv4/ip_forward", "1")?;
+                let bridge = bridges.ensure("ctrs235", Some(gw), 24, None, None)?;
+                let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
+                netlink::create_veth(&mut nl, "kv235c", bridge, &client_ns, 1500, "eth0", None, netlink::Port::Open)?;
+                netlink::create_veth(&mut nl, "kv235s", bridge, &server_ns, 1500, "eth0", None, netlink::Port::Open)?;
+                let r = install_nat(Nat { uplink: netlink::index_of("lo")?, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] });
+                NAT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                r
+            })
+            .expect("the bridge, both containers' ports and the table");
+            for (ns, ip) in [(&client_ns, client_ip), (&server_ns, server_ip)] {
+                netlink::in_netns(ns, || {
+                    let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
+                    let eth0 = netlink::index_of("eth0")?;
+                    netlink::add_address(&mut nl, eth0, ip, 24)?;
+                    netlink::set_up(&mut nl, eth0)
+                })
+                .expect("a container's interface");
+            }
+            let bind = |ns: &std::fs::File, port: u16| {
+                let s = netlink::in_netns(ns, || std::net::UdpSocket::bind(("0.0.0.0", port))).expect("a UDP socket");
+                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                s
+            };
+            let client = bind(&client_ns, 0);
+            for (case, listener) in [("another container", bind(&server_ns, 8080)), ("itself", bind(&client_ns, 8081))] {
+                let port = if case == "itself" { 18081 } else { 18080 };
+                let exchange = || -> io::Result<(std::net::IpAddr, std::net::SocketAddr)> {
+                    let mut buf = [0u8; 16];
+                    client.send_to(b"ping", gw_at(port))?;
+                    let (_, peer) = listener.recv_from(&mut buf)?;
+                    listener.send_to(b"pong", peer)?;
+                    let (_, answer) = client.recv_from(&mut buf)?;
+                    Ok((peer.ip(), answer))
+                };
+                seen.push((bridge_nf, case, exchange().map_err(|e| e.to_string())));
+            }
+            MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.name != "ctrs235");
+        }
+        let want: Vec<_> = seen.iter().map(|&(bridge_nf, case, _)| (bridge_nf, case, Ok((std::net::IpAddr::from(gw), gw_at(if case == "itself" { 18081 } else { 18080 }))))).collect();
+        assert_eq!(seen, want, "(bridge-nf-call-iptables, server, the peer the server saw and where the answer came from)");
     }
 }

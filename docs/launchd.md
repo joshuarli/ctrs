@@ -2,8 +2,9 @@
 
 ctrs is a foreground process. The engine does not need launchd, systemd, or
 any system-wide installation: you run `ctrs daemon`, it serves the Docker
-Engine API on a Unix socket, and you stop it with SIGTERM (it exits in
-well under 10 seconds and stops the VM and guest agent cleanly).
+Engine API on a Unix socket, and you stop it with SIGTERM: it gives each
+running container its stop timeout (at most 120 s), then stops the VM and
+guest agent, and `ctrs engine stop` waits up to 150 s for all of it.
 
 The daemon never creates a docker context and never edits
 `/var/run/docker.sock` or any global docker configuration. To point the
@@ -63,6 +64,7 @@ optional; delete the plist to undo.
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ExitTimeOut</key><integer>150</integer>
   <key>StandardOutPath</key><string>/Users/YOU/.local/share/ctrs/logs/daemon.launchd.log</string>
   <key>StandardErrorPath</key><string>/Users/YOU/.local/share/ctrs/logs/daemon.launchd.log</string>
 </dict>
@@ -78,6 +80,8 @@ launchctl bootout gui/$(id -u)/dev.ctrs.engine   # to undo
 Replace `/Users/YOU/.local/bin/ctrs` with the actual path of the ad-hoc
 signed binary (e.g. `target/release/ctrs` or a copied location). The binary
 needs the virtualization entitlement: use `cargo xtask host` to build one.
+`ExitTimeOut` gives the daemon the 150 s `ctrs engine stop` allows before
+launchd sends SIGKILL; launchd's default of 20 s cuts its shutdown short.
 
 To upgrade the engine, and to roll back, see
 [Upgrade and rollback](install.md#upgrade-and-rollback). The daemon
@@ -106,12 +110,15 @@ After=network.target
 ExecStart=/usr/local/bin/ctrs daemon
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=150
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Installing it (`systemctl enable --now ctrs`) is your choice; ctrs never
+`TimeoutStopSec` gives the daemon the same 150 s to stop; systemd's
+default of 90 s kills it while containers with long stop timeouts are
+still stopping. Installing it (`systemctl enable --now ctrs`) is your choice; ctrs never
 installs it. On hosts without systemd, run the daemon from any process
 supervisor, or from a terminal/tmux.
 

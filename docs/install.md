@@ -13,21 +13,27 @@ set -eu
 tag=release-REPLACE_WITH_COMMIT
 base="https://github.com/joshuarli/ctrs/releases/download/$tag"
 curl -fLO "$base/SHA256SUMS"
-curl -fLO "$base/ctrs-aarch64-apple-darwin.zip"
-curl -fLO "$base/ctrs-guest-aarch64.tar.gz"
-awk '$2 == "ctrs-aarch64-apple-darwin.zip" { host++; print }
-     $2 == "ctrs-guest-aarch64.tar.gz" { guest++; print }
+curl -fLO "$base/ctrs-aarch64-apple-darwin.tar.xz"
+curl -fLO "$base/ctrs-guest-aarch64.tar.xz"
+awk '$2 == "ctrs-aarch64-apple-darwin.tar.xz" { host++; print }
+     $2 == "ctrs-guest-aarch64.tar.xz" { guest++; print }
      END { if (host != 1 || guest != 1) exit 1 }' SHA256SUMS > install.sha256
 shasum -a 256 -c install.sha256
-unzip ctrs-aarch64-apple-darwin.zip
+tar -xJf ctrs-aarch64-apple-darwin.tar.xz
 mkdir -p "$HOME/.local/bin" "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 install -m 755 ctrs-aarch64-apple-darwin "$HOME/.local/bin/ctrs"
 ln -sf ctrs "$HOME/.local/bin/ctrs-client"
-tar -xzf ctrs-guest-aarch64.tar.gz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
+tar -xJf ctrs-guest-aarch64.tar.xz -C "${CTRS_GUEST_DIR:-$HOME/.local/share/ctrs/guest}"
 export PATH="$HOME/.local/bin:$PATH"
 ctrs engine start
 ctrs client run --rm public.ecr.aws/docker/library/alpine:3.22 echo hello
 ```
+
+Each binary archive holds one executable named for its target. Releases
+also publish the same binaries as `.zip` archives and the guest as
+`ctrs-guest-aarch64.tar.gz`, for installers pinned to them; releases made
+before the `.tar.xz` archives publish only those, which `unzip` and
+`tar -xzf` unpack.
 
 Add `$HOME/.local/bin` to `PATH`. Outside a checkout, ctrs reads its guest
 files from `~/.local/share/ctrs/guest` unless `CTRS_GUEST_DIR` names another
@@ -54,9 +60,6 @@ Requirements and notes:
   finds `guest/out` itself; a copy anywhere else reads `CTRS_GUEST_DIR`, or
   `~/.local/share/ctrs/guest` when it is unset, which must hold `Image`, `initramfs.cpio` and the data disk template
   `data.img`.
-- Intel Macs: cross-build with `--arch x86_64` (`cargo xtask host --arch
-  x86_64`, kernel via `cargo xtask kernel --arch x86_64`); x86-64 is
-  smoke-tested only on Intel hardware and is not qualified (N-3).
 - Rosetta support (running amd64 containers) is shared into the guest
   automatically when Rosetta is installed. Set `CTRS_ROSETTA=off` before `ctrs engine start`
   to leave it out, so the guest runs no x86-64 binaries, as a Linux host
@@ -230,7 +233,8 @@ cargo xtask linux --arch amd64   # target/linux-x86_64/release, with the same li
 cargo xtask linux --arch arm64   # cross-compiled on the build platform (Linux hosts)
 ```
 
-or download the Linux binaries and `SHA256SUMS` from the same release.
+or download the Linux archives (`ctrs-TRIPLE.tar.xz` and
+`ctrs-init-TRIPLE.tar.xz`) and `SHA256SUMS` from the same release.
 Verify their checksums before installing them. The binaries need a host with:
 
 - a kernel with clone3, cgroup v2, overlayfs, and nf_tables/rtnetlink
@@ -342,12 +346,17 @@ Docker Engine without `live-restore`:
   `~/.local/share/ctrs/data/vm/data.img`), so images, containers and
   volumes survive an upgrade; the release's `data.img` is only the template
   for a new data root.
-- **OpenRC.** The service sends SIGTERM and sends SIGKILL 30 s later, which
-  a busy host can exceed: with 25 containers running, a stop took 54 s.
-  The daemon killed then is the crash path above: the agent kills the
-  containers still stopping, they show `Exited (255)` at the next start,
-  and their restart policies still apply (CTRS-235). The service then
-  waits up to 60 s for the agent to release its lock. Stopping ctrs also
+- **Service managers.** A service manager must let the daemon finish that
+  shutdown: `ctrs engine stop` waits 150 s for it, and the examples give
+  the same window before SIGKILL (OpenRC `retry`, systemd
+  `TimeoutStopSec`, launchd `ExitTimeOut`; see [openrc.md](openrc.md)
+  and [launchd.md](launchd.md)). A daemon killed sooner takes the crash
+  path above: the containers still stopping show `Exited (255)` at the
+  next start. An OpenRC service installed before this window was set
+  sends SIGKILL after 30 s; replace `/etc/init.d/ctrs` with
+  `examples/openrc/ctrs`.
+- **OpenRC.** After the daemon exits, the service waits up to 60 s for
+  the agent to release its lock. Stopping ctrs also
   stops every started service that declares `need ctrs`, and starting
   ctrs does not start them again ([openrc.md](openrc.md)).
 
@@ -385,9 +394,6 @@ installing, or restart it at once after.
    docker ps --format '{{.Names}}\t{{.Status}}' > ctrs-before.txt
    docker inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} rm={{.HostConfig.AutoRemove}} stop-timeout={{.Config.StopTimeout}}' $(docker ps -q)
    ```
-
-   On Linux, a stop timeout over 30 s is cut short by the service, as
-   above.
 
 ### macOS, installed by usr sync
 

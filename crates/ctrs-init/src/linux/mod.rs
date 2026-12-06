@@ -312,7 +312,6 @@ fn data_dirs() -> io::Result<container::Paths> {
     if writable {
         data_disk::guard();
     }
-    // An x86-64 guest (Intel Macs, WSL2) runs amd64 binaries natively.
     #[cfg(target_arch = "aarch64")]
     rosetta();
     std::fs::create_dir_all(format!("{DATA}/volumes"))?;
