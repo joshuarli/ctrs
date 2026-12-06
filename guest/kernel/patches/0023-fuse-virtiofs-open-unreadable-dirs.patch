@@ -4,7 +4,8 @@
 # open it: root in a container that made a directory with mkdir -m 0300 on
 # a bind mount could create files in it but not list it, where Linux lets
 # root list it (CTRS-238).
-# When the server refuses such an open, the guest refreshes the mode, sets
+# When the server refuses such an open on a mount with default_permissions
+# (virtiofs sets it on every mount), the guest refreshes the mode, sets
 # owner read, sends FUSE_OPENDIR again and restores the mode, under the
 # inode lock that guest chmods take. The guest has already allowed the
 # open, and owner read is a bit the owner may set with chmod anyway, so no
@@ -12,7 +13,7 @@
 # the server opened keeps reading the directory after the mode is restored.
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -2139,6 +2139,49 @@
+@@ -2139,6 +2139,51 @@
  
  out_err:
  	return ERR_PTR(err);
@@ -26,7 +27,9 @@
 + * mkdir -m 0300 but could not list it. Grant owner read for the open and
 + * restore the mode: owner read is the bit the owner may set with chmod
 + * anyway, so the window grants no one access they could not take, and the
-+ * descriptor the server opened keeps reading the directory.
++ * descriptor the server opened keeps reading the directory. Without
++ * default_permissions the guest checks no mode and the server's refusal is
++ * the only check, so it stands.
 + */
 +static int fuse_open_unreadable_dir(struct fuse_mount *fm, struct inode *inode,
 +				    struct file *file)
@@ -62,11 +65,12 @@
  }
  
  static int fuse_dir_open(struct inode *inode, struct file *file)
-@@ -2154,6 +2197,9 @@
+@@ -2154,6 +2199,10 @@
  		return err;
  
  	err = fuse_do_open(fm, get_node_id(inode), file, true);
-+	if (err == -EACCES && !(inode->i_mode & S_IRUSR) &&
++	if (err == -EACCES && fm->fc->default_permissions &&
++	    !(inode->i_mode & S_IRUSR) &&
 +	    !strcmp(inode->i_sb->s_type->name, "virtiofs"))
 +		err = fuse_open_unreadable_dir(fm, inode, file);
  	if (!err) {
