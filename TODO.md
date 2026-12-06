@@ -1,5 +1,14 @@
 Prefix: CTRS
-Next: 249
+Next: 250
+
+### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
+
+- **Area:** guest · agent
+- **Where:** crates/ctrs-init/src/linux/agent.rs (one request at a time)
+- **Problem:** While the Mac has no space left for the data disk's writes (CTRS-237), the guest agent stops answering: a request it serves waits on the disk and the rest queue behind it. `docker run`, `exec`, `pull` and `build` then wait without an error until space returns; `docker info` and `ctrs engine status` answer and say why.
+- **Recommendation:** Find which request waits (the trim's FITRIM and syncfs after a container is removed is a likely one) and take it off the request loop, or answer requests that write to the disk with the Mac-full error while the guard sees the Mac full. Acceptance: in tests/data-disk.sh case 4, `docker run` while writes wait fails or succeeds within 10 s.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 

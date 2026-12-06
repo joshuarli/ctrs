@@ -576,6 +576,22 @@ impl VmLink {
         }
     }
 
+    /// `stats`, or a `TimedOut` error once `timeout` passes without the
+    /// reply, which then goes unread when it comes.
+    pub fn stats_within(&self, timeout: std::time::Duration) -> io::Result<Stats> {
+        Self::stats_reply(&self.post(|o| Msg::StatsRequest.encode(o), None)?, timeout)
+    }
+
+    fn stats_reply(reply: &mpsc::Receiver<Reply>, timeout: std::time::Duration) -> io::Result<Stats> {
+        match reply.recv_timeout(timeout) {
+            Ok(Reply::Stats(s)) => Ok(s),
+            Ok(Reply::Error(e)) => Err(io::Error::other(e)),
+            Ok(other) => Err(io::Error::other(format!("expected Stats, got {other:?}"))),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "the guest agent did not answer")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("the VM stopped")),
+        }
+    }
+
     /// Asks the guest to power off. The VM itself is released when the link drops.
     pub fn shutdown(&self) {
         let _ = self.send(|o| Msg::Shutdown.encode(o));
@@ -654,6 +670,15 @@ mod tests {
         tx.send(Reply::LayerStored).unwrap();
         drop(tx);
         VmLink::fetch_reply(rx).unwrap();
+    }
+
+    #[test]
+    fn stats_that_do_not_come_in_time_are_a_timeout_and_their_reply_goes_unread() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let e = VmLink::stats_reply(&rx, std::time::Duration::from_millis(10)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        drop(rx);
+        assert!(tx.send(Reply::Pong).is_err());
     }
 
     #[test]

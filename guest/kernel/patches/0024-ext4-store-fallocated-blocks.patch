@@ -4,10 +4,40 @@
 # the Mac has no space left by then (CTRS-237). fallocate and
 # FALLOC_FL_ZERO_RANGE now write zeros to the blocks they newly allocate,
 # before inserting them into the extent status tree as ext4's own
-# EXT4_GET_BLOCKS_ZERO does, and leave the extents unwritten.
-# Virtualization.framework completes a WRITE_ZEROES request without storing
-# the range, so virtio-blk sets no write-zeroes limit and the block layer
-# zeroes with ordinary writes.
+# EXT4_GET_BLOCKS_ZERO does, and leave the extents unwritten. They write the
+# zeros as ordinary writes (new BLKDEV_ZERO_PAGES): Virtualization.framework
+# completes a WRITE_ZEROES request without storing the range. Every other
+# zeroout, such as online resize's inode tables, keeps WRITE_ZEROES.
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -1192,6 +1192,7 @@
+ #define BLKDEV_ZERO_NOUNMAP	(1 << 0)  /* do not free blocks */
+ #define BLKDEV_ZERO_NOFALLBACK	(1 << 1)  /* don't write explicit zeroes */
+ #define BLKDEV_ZERO_KILLABLE	(1 << 2)  /* interruptible by fatal signals */
++#define BLKDEV_ZERO_PAGES	(1 << 3)  /* always write explicit zeroes */
+ 
+ extern int __blkdev_issue_zeroout(struct block_device *bdev, sector_t sector,
+ 		sector_t nr_sects, gfp_t gfp_mask, struct bio **biop,
+--- a/block/blk-lib.c
++++ b/block/blk-lib.c
+@@ -266,7 +266,7 @@
+ 	if (bdev_read_only(bdev))
+ 		return -EPERM;
+ 
+-	if (limit) {
++	if (limit && !(flags & BLKDEV_ZERO_PAGES)) {
+ 		__blkdev_issue_write_zeroes(bdev, sector, nr_sects,
+ 				gfp_mask, biop, flags, limit);
+ 	} else {
+@@ -302,7 +302,7 @@
+ 	if (bdev_read_only(bdev))
+ 		return -EPERM;
+ 
+-	if (bdev_write_zeroes_sectors(bdev)) {
++	if (bdev_write_zeroes_sectors(bdev) && !(flags & BLKDEV_ZERO_PAGES)) {
+ 		ret = blkdev_issue_write_zeroes(bdev, sector, nr_sects,
+ 				gfp_mask, flags);
+ 		if (ret != -EOPNOTSUPP)
 --- a/fs/ext4/ext4.h
 +++ b/fs/ext4/ext4.h
 @@ -736,6 +736,12 @@
@@ -25,15 +55,44 @@
   * The bit position of these flags must not overlap with any of the
 --- a/fs/ext4/inode.c
 +++ b/fs/ext4/inode.c
-@@ -657,7 +657,7 @@
- 	 * unmap metadata before zeroing as otherwise writeback can
- 	 * overwrite zeros with stale data from block device.
- 	 */
--	if (flags & EXT4_GET_BLOCKS_ZERO &&
-+	if (flags & (EXT4_GET_BLOCKS_ZERO | EXT4_GET_BLOCKS_STORE_ZEROES) &&
- 	    map->m_flags & EXT4_MAP_MAPPED && map->m_flags & EXT4_MAP_NEW) {
- 		err = ext4_issue_zeroout(inode, map->m_lblk, map->m_pblk,
+@@ -426,6 +426,23 @@
+ 		ret = 0;
+ 
+ 	return ret;
++}
++
++/*
++ * Zeroes newly allocated blocks with ordinary writes, never WRITE_ZEROES,
++ * which a host that keeps the disk in a sparse file may complete without
++ * storing the range.
++ */
++static int ext4_store_zeroes(struct inode *inode, ext4_lblk_t lblk,
++			     ext4_fsblk_t pblk, ext4_lblk_t len)
++{
++	if (IS_ENCRYPTED(inode) && S_ISREG(inode->i_mode))
++		return ext4_issue_zeroout(inode, lblk, pblk, len);
++
++	return blkdev_issue_zeroout(inode->i_sb->s_bdev,
++			pblk << (inode->i_blkbits - SECTOR_SHIFT),
++			(sector_t)len << (inode->i_blkbits - SECTOR_SHIFT),
++			GFP_NOFS, BLKDEV_ZERO_PAGES);
+ }
+ 
+ /*
+@@ -663,6 +680,13 @@
  					 map->m_len);
+ 		if (err)
+ 			return err;
++	} else if (flags & EXT4_GET_BLOCKS_STORE_ZEROES &&
++		   map->m_flags & EXT4_MAP_MAPPED &&
++		   map->m_flags & EXT4_MAP_NEW) {
++		err = ext4_store_zeroes(inode, map->m_lblk, map->m_pblk,
++					map->m_len);
++		if (err)
++			return err;
+ 	}
+ 
+ 	status = map->m_flags & EXT4_MAP_UNWRITTEN ?
 --- a/fs/ext4/extents.c
 +++ b/fs/ext4/extents.c
 @@ -4803,7 +4803,7 @@
@@ -54,23 +113,3 @@
 +				     EXT4_GET_BLOCKS_STORE_ZEROES);
  	if (ret)
  		goto out;
- 
---- a/drivers/block/virtio_blk.c
-+++ b/drivers/block/virtio_blk.c
-@@ -1392,11 +1392,11 @@
- 			     &max_discard_segs);
- 	}
- 
--	if (virtio_has_feature(vdev, VIRTIO_BLK_F_WRITE_ZEROES)) {
--		virtio_cread(vdev, struct virtio_blk_config,
--			     max_write_zeroes_sectors, &v);
--		lim->max_write_zeroes_sectors = v ? v : UINT_MAX;
--	}
-+	/*
-+	 * No write-zeroes limit, so the block layer zeroes with ordinary
-+	 * writes: Virtualization.framework completes a WRITE_ZEROES request
-+	 * without storing the range in its sparse disk file.
-+	 */
- 
- 	/* The discard and secure erase limits are combined since the Linux
- 	 * block layer uses the same limit for both commands.

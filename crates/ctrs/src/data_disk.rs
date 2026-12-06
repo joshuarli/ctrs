@@ -89,7 +89,8 @@ impl Health {
                 text: format!(
                     "the Mac's disk has {} free, and ctrs leaves {} of it unused so that the VM's data disk never fails a write: \
                      writes in containers fail with \"no space left on device\" until space is freed on the Mac, \
-                     or unused images, containers and volumes are removed",
+                     or unused images, containers and volumes are removed. Should the Mac run out of space entirely, \
+                     the VM's writes wait for space, and so do engine operations that need the VM, such as docker run, exec, pull and build",
                     gib(self.host_available),
                     gib(HEADROOM_BYTES)
                 ),
@@ -132,7 +133,7 @@ impl Health {
 }
 
 #[cfg(target_os = "macos")]
-fn gib(bytes: u64) -> String {
+pub(crate) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
 }
 
@@ -148,7 +149,7 @@ fn statvfs(file: &std::fs::File) -> io::Result<libc::statvfs> {
 }
 
 #[cfg(target_os = "macos")]
-fn available(file: &std::fs::File) -> io::Result<u64> {
+pub(crate) fn available(file: &std::fs::File) -> io::Result<u64> {
     let space = statvfs(file)?;
     Ok(u64::from(space.f_bavail).saturating_mul(space.f_frsize))
 }

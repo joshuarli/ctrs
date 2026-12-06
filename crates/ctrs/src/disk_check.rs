@@ -37,6 +37,7 @@ mod mac {
 
     use crate::docker_client::signals::{self, Handlers, RemovedOnSignal};
     use crate::guest::ext4;
+    use crate::guest::host_volume::HEADROOM_BYTES;
 
     /// The image a repair replaces, beside the repaired one.
     const BACKUP: &str = "data.img.before-repair";
@@ -89,6 +90,7 @@ mod mac {
 
     pub(crate) fn check() -> io::Result<()> {
         let t = target()?;
+        room_for_e2fsck(crate::data_disk::available(&File::open(&t.image)?)?)?;
         let _removed = removed_on_signal(&t.image, CHECK_COPY)?;
         eprintln!("ctrs: checking a copy of {} with {}", t.image.display(), t.e2fsck.display());
         match check_image(&t.e2fsck, &t.image)? {
@@ -110,6 +112,7 @@ mod mac {
 
     pub(crate) fn repair() -> io::Result<()> {
         let t = target()?;
+        room_for_e2fsck(crate::data_disk::available(&File::open(&t.image)?)?)?;
         let _removed = removed_on_signal(&t.image, REPAIR_COPY)?;
         let backup = t.image.with_file_name(BACKUP);
         eprintln!(
@@ -125,6 +128,25 @@ mod mac {
             backup.display()
         );
         Ok(())
+    }
+
+    /// Whether the Mac has room for what e2fsck writes to its clone of the
+    /// image, which takes Mac space as it changes: the journal's replay, at
+    /// most the 1 GiB journal, and a repair's fixes. With the Mac out of
+    /// space those writes fail, and the check reports damage the disk does
+    /// not have.
+    fn room_for_e2fsck(available: u64) -> io::Result<()> {
+        if available > HEADROOM_BYTES {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "the Mac's disk has {} free: free at least {} on it first, since e2fsck works on a copy of the data disk and writes to it",
+                crate::data_disk::gib(available),
+                crate::data_disk::gib(HEADROOM_BYTES)
+            ),
+        ))
     }
 
     /// Removes the clone `name` when a signal ends the command, as it may
@@ -296,6 +318,14 @@ mod mac {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
+        }
+
+        #[test]
+        fn e2fsck_needs_room_on_the_mac_for_its_copy() {
+            assert!(room_for_e2fsck(HEADROOM_BYTES + 1).is_ok());
+            let e = room_for_e2fsck(HEADROOM_BYTES).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+            assert!(e.to_string().starts_with("the Mac's disk has 2.0 GiB free: free at least 2.0 GiB on it first"), "{e}");
         }
 
         #[test]
