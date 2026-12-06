@@ -45,6 +45,7 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
                 return Ok(());
             }
             crate::diag::warn!("malformed HTTP request", error = e);
+            http::close_after_answer();
             let _ = http::error(&mut w, 400, "bad request framing");
             return Ok(());
         }
@@ -65,6 +66,7 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
             Ok(result) => result,
             Err(payload) => {
                 crate::diag::error!("handler panicked", method = req.method, path = req.path, panic = panic_payload(&payload));
+                http::close_after_answer();
                 let _ = http::error(&mut w, 500, "internal server error");
                 return Ok(());
             }
@@ -1245,6 +1247,7 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
 /// platforms the request names (Docker's from API 1.48), else every platform
 /// the archive names.
 fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    http::close_after_answer();
     let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
     let body = http::Body::new(req, r);
     let loaded = if platforms.is_empty() {
@@ -1283,6 +1286,7 @@ fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut
 /// the one layer of a new image, unpacked in the guest. The archive
 /// streams into the store as its layer, read as a tar on the way.
 fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    http::close_after_answer();
     let src = req.query("fromSrc").filter(|s| !s.is_empty()).unwrap_or("-").to_owned();
     let url = (src != "-").then(|| if src.contains("://") { src.clone() } else { format!("http://{src}") });
     let result = (|| -> Result<String, Error> {
@@ -4791,6 +4795,7 @@ fn upload(engine: &Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, a
 }
 
 fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
+    http::close_after_answer();
     use ctrs_proto::copy_flags;
     let path = req.query("path").unwrap_or("/");
     // Docker unpacks each member as its header owns it; copyUIDGID gives
@@ -5028,6 +5033,48 @@ mod tests {
         assert_eq!(body.len(), length);
         assert!(body.contains("classic builder API"), "{body}");
         assert!(uploaded.is_ok(), "upload lost the early response connection: {uploaded:?}");
+    }
+
+    #[test]
+    fn an_answer_that_ends_the_connection_says_so() {
+        let root = std::env::temp_dir().join(format!("ctrs-closing-answer-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let empty_tar = format!("400\r\n{}\r\n0\r\n\r\n", "\0".repeat(1024));
+        let requests = [
+            format!("PUT /v1.51/containers/nope/archive?path=%2Fetc HTTP/1.1\r\nHost: api.moby.localhost\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n{empty_tar}"),
+            "POST /v1.51/build?version=2 HTTP/1.1\r\nHost: api.moby.localhost\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            "POST /v1.51/images/load HTTP/1.1\r\nHost: api.moby.localhost\r\nContent-Length: 4\r\n\r\nnope".to_owned(),
+            "POST /v1.51/images/create?fromSrc=-&platform=bogus HTTP/1.1\r\nHost: api.moby.localhost\r\nContent-Length: 4\r\n\r\nnope".to_owned(),
+            "POST /v1.51/containers/create HTTP/1.1\r\nHost: api.moby.localhost\r\nTransfer-Encoding: gzip\r\n\r\n".to_owned(),
+        ];
+        let mut unannounced = Vec::new();
+        for request in requests {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let next = "POST /v1.51/containers/nope/start HTTP/1.1\r\nHost: api.moby.localhost\r\nContent-Length: 0\r\n\r\n";
+            client.write_all(request.as_bytes()).unwrap();
+            let engine = engine.clone();
+            let serving = std::thread::spawn(move || serve(server, engine));
+            let mut answer = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !answer.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = client.read(&mut buf).unwrap();
+                assert!(n > 0, "no answer to {request:?}");
+                answer.extend_from_slice(&buf[..n]);
+            }
+            let _ = client.write_all(next.as_bytes());
+            let _ = client.read_to_end(&mut answer);
+            serving.join().unwrap().unwrap();
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let line = request.lines().next().unwrap_or_default();
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            if !head.contains("\r\nConnection: close") {
+                unannounced.push(format!("{line} -> {}", head.lines().next().unwrap_or_default()));
+            }
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{line}: {answer}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(unannounced.is_empty(), "answers that leave the client to reuse a connection the daemon then closes: {unannounced:#?}");
     }
 
     #[test]
