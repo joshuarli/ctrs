@@ -22,6 +22,7 @@ test-release:
 	python3 -m unittest discover -s tests/release -p 'test_*.py' -v
 
 lint:
+	! git grep -nIE '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$$)'
 	cargo clippy --workspace --all-targets -- -D warnings
 
 .PHONY: clean

@@ -73,9 +73,28 @@ fn default_cpus(max: usize) -> usize {
     if cfg!(target_os = "macos") { max.saturating_sub(1).max(2) } else { max.max(1) }
 }
 
-/// The Mac's CPUs, the most the VM can have.
+/// The Mac's CPUs, the most the VM can have; on a Linux host the CPUs this
+/// process may run on, which its containers inherit. A CPU quota on the
+/// daemon's own cgroup does not lower it: Docker's NCPU counts the affinity
+/// mask too (Go's runtime.NumCPU).
 pub fn max_cpus() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some(n) = affinity_cpus() {
+        return n;
+    }
     std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
+}
+
+#[cfg(target_os = "linux")]
+fn affinity_cpus() -> Option<usize> {
+    // SAFETY: a zeroed cpu_set_t is an empty set.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: sched_getaffinity writes at most the size we pass into `set`.
+    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set) } != 0 {
+        return None;
+    }
+    // SAFETY: CPU_COUNT reads the set sched_getaffinity filled.
+    usize::try_from(unsafe { libc::CPU_COUNT(&set) }).ok().filter(|&n| n > 0)
 }
 
 pub fn physical_memory_bytes() -> u64 {

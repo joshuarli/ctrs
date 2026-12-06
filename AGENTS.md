@@ -30,7 +30,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
   Linux-only, so macOS runs 0 of its ~80 tests: CI `linux-musl` (x86_64, ARM64) runs them as root; the ARM64 musl test binary passed 78 tests in a root container on tmpfs.
   `make test-bench` sets `TMPDIR` to `.work/tmp` itself. The Linux `benchmark-harness` job runs the
   same 426 tests and skips the 15 that need native ARM64 macOS (`durable_job` launches, kqueue, counters).
-- `make lint` (clippy, all targets, `-D warnings`): clean on macOS and the aarch64 musl
+- `make lint` (conflict-marker lines in tracked text files, then clippy, all targets, `-D warnings`): clean on macOS and the aarch64 musl
   target since `8681103`. 28s warm. CI does not run it.
 - CLI help: `crates/ctrs/tests/help.rs` (offline top-level and per-command help, footer). `ctrs CMD --help`
   prints ctrs's stub for Docker routes; use `docker CMD --help` for Docker's options. Other flags and exit codes:
