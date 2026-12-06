@@ -517,7 +517,8 @@ fn info_fields(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
-    let mem_total = engine.guest_memory().map_or_else(|| engine.memory().0, |(total, _)| total);
+    let guest = engine.guest_stats();
+    let mem_total = guest.as_ref().map_or_else(|| engine.memory().0, |s| s.mem_total_kib * 1024);
     let data_disk = crate::data_disk::Health::inspect(engine.store.root());
     let warnings: Vec<String> = data_disk.as_ref().map(|h| h.warnings().iter().map(ToString::to_string).collect()).unwrap_or_default();
     json!({
@@ -552,7 +553,7 @@ fn info_fields(engine: &Engine) -> Value {
         // Not in Docker's /info (the ping's Builder-Version header is), but
         // tools print it: the classic builder API, served by builder.rs.
         "BuilderVersion": "1",
-        "CtrsAgentMemory": engine.agent_rss().unwrap_or(0),
+        "CtrsAgentMemory": guest.as_ref().map_or(0, |s| s.agent_rss_kib * 1024),
         "CtrsVmAwake": engine.is_awake(),
         "CtrsStopped": engine.is_stopped(),
         "CtrsMemoryCeiling": engine.memory().0,

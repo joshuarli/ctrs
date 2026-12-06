@@ -13,10 +13,15 @@
 #   3. (CTRS-237) when another program takes the Mac's last free space while a
 #      container writes, the guest's writes wait until space returns, with no
 #      I/O error, no journal abort and no lost data;
-#   4. when something else fills the Mac's volume, /info, `ctrs engine status`
+#   4. while the guest's writes wait, /info and `ctrs engine status` answer
+#      and say why, `ctrs engine stop` returns within its 150 s, the next boot
+#      replays the journal and mounts the disk read-write even with the Mac
+#      still full, check-disk refuses until space returns and then finds the
+#      disk clean, and files synced before the stall are intact;
+#   5. when something else fills the Mac's volume, /info, `ctrs engine status`
 #      and the daemon log warn, a new container fails at once with ENOSPC and
 #      says why, and writes succeed again once space returns;
-#   5. a disk that records an ext4 error boots read-only and the engine says
+#   6. a disk that records an ext4 error boots read-only and the engine says
 #      so; with e2fsck installed (brew install e2fsprogs), `ctrs engine
 #      check-disk` finds the record and `ctrs engine repair-disk` clears it,
 #      keeping the disk it replaces.
@@ -107,7 +112,7 @@ console_mark() {
 }
 console_has_after() { text=$(tail -n "+$(($1 + 1))" "$CONSOLE") && has "$text" "$2"; }
 log_has() { text=$(cat "$LOG") && has "$text" "$1"; }
-info() { curl --fail -s --unix-socket "$SOCK" http://localhost/info; }
+info() { curl --fail -s -m 10 --unix-socket "$SOCK" http://localhost/info; }
 info_has() { text=$(info) && has "$text" "$1"; }
 info_lacks() { text=$(info) && lacks "$text" "$1"; }
 status_has() { text=$("$CTRS" engine status) && has "$text" "$1"; }
@@ -122,6 +127,7 @@ inode() {
 # The Mac's volume has its space back but for what the guest keeps.
 returned() { [ "$(avail_mib)" -gt $((START_MIB - 512)) ]; }
 unchanged_since() { [ -z "$(find "$1" -newer "$2")" ]; }
+have_e2fsck() { command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e2fsprogs/sbin/e2fsck" ]; }
 start() {
   "$CTRS" daemon >>"$WORK/daemon.out" 2>&1 &
   DPID=$!
@@ -184,7 +190,7 @@ within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
 sleep 2
 # The writer checks its files against what it wrote once they are read back
 # from the disk, so a write the Mac dropped shows as a difference.
-d run -d --privileged --name writer "$IMAGE" sh -c 'echo writing; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=32 2>/dev/null; do i=$((i+1)); done; sums=$(sha256sum /f*); sync && echo synced; echo 3 > /proc/sys/vm/drop_caches; printf "%s\n" "$sums" | sha256sum -c - >/dev/null && echo "files intact"; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"; sleep 600' >/dev/null || :
+d run -d --privileged --name writer "$IMAGE" sh -c 'echo writing; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=32 2>/dev/null; do i=$((i+1)); done; sums=$(sha256sum /f*); sync && echo synced; echo 3 > /proc/sys/vm/drop_caches; printf "%s\n" "$sums" | sha256sum -c - >/dev/null && echo "files intact"; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"; echo "checked $(ls /f* | wc -l) files"; sleep 600' >/dev/null || :
 writer_has() { text=$(d logs writer 2>&1) && has "$text" "$1"; }
 within 60 writer_has writing || echo "the writer did not start"
 sleep 1
@@ -193,13 +199,60 @@ echo "volume: $(avail_mib) MiB free"
 check "the guest's writes wait for space" within 30 console_has "the host failed a write"
 rm -f "$MNT/ballast"
 check "the writer's data reaches the disk once space returns" within 60 writer_has synced
-check "no file lost a write" within 30 writer_has "files intact"
+# The writer reads every file back from the disk, which takes longer the more it wrote.
+within 300 writer_has checked || echo "the writer did not finish reading its files back"
+d logs writer 2>&1 | tail -3
+check "no file lost a write" writer_has "files intact"
 check "ext4 recorded no error" writer_has "errors_count=0"
 check "the data disk saw no I/O error" console_lacks "I/O error, dev vda"
 check "ext4 aborted no journal" console_lacks "Aborting journal"
 d rm -f writer >/dev/null
 
-say "4. another program fills the Mac's volume"
+say "4. the engine stops and starts while the guest's writes wait"
+within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
+sleep 2
+run -v keep:/keep "$IMAGE" sh -c 'for i in 1 2 3 4; do dd if=/dev/urandom of=/keep/k$i bs=1M count=32 2>/dev/null; done; sha256sum /keep/k* > /keep/sums && sync && echo kept'
+check "files are synced before the stall" out_has kept
+d run -d --name stalled "$IMAGE" sh -c 'echo writing; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=32 2>/dev/null; do i=$((i+1)); done; sleep 600' >/dev/null || :
+stalled_has() { text=$(d logs stalled 2>&1) && has "$text" "$1"; }
+within 60 stalled_has writing || echo "the writer did not start"
+sleep 1
+since=$(console_mark)
+python3 -I "$LIB/take_space.py" "$MNT/ballast" 16
+check "the guest's writes wait for space" within 30 console_has_after "$since" "the host failed a write"
+check "/info answers and says why" within 10 info_has "the VM's writes wait for space"
+check "ctrs engine status says why" status_has "^ctrs: warning: .*the VM's writes wait for space"
+check "docker ps answers" exits 0 d ps
+began=$(date +%s)
+check "ctrs engine stop succeeds" exits 0 "$CTRS" engine stop
+wait "$DPID" || :
+DPID=
+check "within the 150 s it allows" test $(($(date +%s) - began)) -le 150
+check "the daemon stopped the VM that could not power off" log_has "the VM did not power off in 10 s"
+if have_e2fsck; then
+  check "check-disk refuses while the Mac is full" exits 1 "$CTRS" engine check-disk
+  check "and says why" out_has "free at least 2.0 GiB on it first"
+fi
+start
+run "$IMAGE" true
+check "with the Mac still full, the next boot refuses a new container and says why" out_has "ctrs leaves 2.0 GiB of it unused"
+check "replays the journal" within 30 console_has "recovery complete"
+check "and mounts the data disk read-write" console_has "r/w with ordered data mode"
+stop
+rm -f "$MNT/ballast"
+if have_e2fsck; then
+  check "check-disk finds the disk clean once space returns" exits 0 "$CTRS" engine check-disk
+fi
+start
+run -v keep:/keep "$IMAGE" sh -c 'cd /keep && sha256sum -c sums >/dev/null && echo intact; grep " /keep " /proc/mounts; echo "errors_count=$(cat /sys/fs/ext4/vda/errors_count)"'
+check "files synced before the stall are intact" out_has intact
+check "the data disk is read-write" out_has " ext4 rw,"
+check "ext4 recorded no error" out_has "errors_count=0"
+check "ext4 aborted no journal" console_lacks "Aborting journal"
+d rm -f stalled >/dev/null
+d volume rm keep >/dev/null
+
+say "5. another program fills the Mac's volume"
 within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
 sleep 2
 since=$(console_mark)
@@ -222,7 +275,7 @@ check "/info no longer warns" info_lacks "the Mac's disk has"
 check "the daemon log says it recovered" within 15 log_has '"msg":"data disk recovered"'
 check "ext4 aborted no journal" console_lacks "Aborting journal"
 
-say "5. ext4 records an error on the data disk"
+say "6. ext4 records an error on the data disk"
 run --privileged "$IMAGE" sh -c 'echo ctrs-qualification > /sys/fs/ext4/vda/trigger_fs_error && echo triggered'
 check "an ext4 error was triggered" out_has triggered
 check "/info says the disk records an error" within 10 info_has "the VM's data disk records"
@@ -236,8 +289,8 @@ check "a new container fails and names check-disk" out_has "ctrs engine check-di
 check "ctrs engine status warns" status_has "^ctrs: warning: the VM's data disk records"
 stop
 
-say "6. check and repair the disk"
-if command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e2fsprogs/sbin/e2fsck" ]; then
+say "7. check and repair the disk"
+if have_e2fsck; then
   before=$(inode "$MNT/vm/data.img")
   touch "$WORK/checked"
   check "check-disk finds the recorded error and exits 1" exits 1 "$CTRS" engine check-disk
@@ -254,7 +307,7 @@ if command -v e2fsck >/dev/null || [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/e
   check "/info has no warning" info_has '"Warnings":\[\]'
   stop
 else
-  echo "SKIP 6: e2fsck is not installed (brew install e2fsprogs)"
+  echo "SKIP 7: e2fsck is not installed (brew install e2fsprogs)"
 fi
 
 if [ "$FAIL" = 0 ]; then echo PASS; else echo FAIL; fi

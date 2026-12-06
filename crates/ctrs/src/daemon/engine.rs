@@ -24,6 +24,10 @@ const MEMORY_HEADROOM: u64 = 256 << 20;
 const MEMORY_FLOOR: u64 = 256 << 20;
 /// How much more the guest gets at once when it reports pressure.
 const MEMORY_GROW: u64 = 1 << 30;
+/// How long `/info` waits for the guest's counts. The agent answers one
+/// request at a time, and one it is serving can wait for the Mac to have
+/// space for the data disk's writes, while `/info` has to say so.
+const GUEST_STATS_WAIT: Duration = Duration::from_secs(2);
 
 // VZ targets total VM memory in whole MiB; Linux MemTotal excludes boot-reserved pages.
 fn balloon_memory_target(ceiling: u64, mem_total_kib: u64, held: u64) -> u64 {
@@ -4312,13 +4316,10 @@ impl Engine {
         Ok(f(st.containers.get(&id).expect("resolved")))
     }
 
-    pub fn guest_memory(&self) -> Option<(u64, u64)> {
-        self.awake()?.stats().ok().map(|s| (s.mem_total_kib * 1024, s.mem_available_kib * 1024))
-    }
-
-    /// Resident memory of the guest agent, in bytes.
-    pub fn agent_rss(&self) -> Option<u64> {
-        self.awake()?.stats().ok().map(|s| s.agent_rss_kib * 1024)
+    /// The guest's own counts, or none when its agent has not answered
+    /// within `GUEST_STATS_WAIT`.
+    pub fn guest_stats(&self) -> Option<ctrs_proto::Stats> {
+        self.awake()?.stats_within(GUEST_STATS_WAIT).ok()
     }
 
     /// Stops everything for a daemon shutdown, as Docker does: each running

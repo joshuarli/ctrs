@@ -93,11 +93,22 @@ or of removing unused images, containers and volumes.
 Space a container preallocates (`fallocate`) takes space on the Mac when it
 is preallocated, so it counts against that limit. When another Mac program
 takes the last free space faster than the guest notices, the writes the VM
-has already accepted wait until there is space again: containers that write
-to the data disk, and engine operations that do, stop until you free space on
-the Mac, and then continue. The guest's console log
-(`vm-console.log` in the data root) says
-`vda: the host failed a write … retrying every 1000 ms` meanwhile.
+has already accepted wait until there is space again, and then continue. The
+guest's console log (`vm-console.log` in the data root) says
+`vda: the host failed a write … retrying every 1000 ms` meanwhile. While
+the writes wait:
+
+- `docker info` and `ctrs engine status` answer, and their warning says
+  the VM's writes wait for space. `docker ps` answers too.
+- Containers that write to the data disk stop until you free space on the
+  Mac. So may `docker run`, `exec`, `pull`, `build` and the other
+  operations that need the VM, without an error (CTRS-249).
+- `ctrs engine stop` stops the VM 10 s after asking it to power off, since
+  the guest cannot write out what it holds. What containers wrote since
+  their last `sync` is lost, as after a power cut. The next boot replays the
+  data disk's journal, and files synced before are intact.
+- `ctrs engine check-disk` and `repair-disk` refuse until the Mac has more
+  than 2 GiB free: e2fsck writes to a copy of the disk.
 
 Should ext4 still record an error on the data disk, from the next boot the
 engine mounts the disk read-only: containers cannot start or write, their
@@ -379,8 +390,8 @@ installing, or restart it at once after.
 
 1. Check free space. Upgrading itself writes about 50 MB, but a data disk
    from an older release grows to 1 TiB of sparse capacity at its first
-   boot, which needs at least 1 GiB free, and the guest's filesystem fails
-   if the host volume fills while it writes (CTRS-233). Do not upgrade, or
+   boot, which needs at least 1 GiB free, and the guest's writes wait if
+   the host volume fills while it writes (CTRS-233, CTRS-237). Do not upgrade, or
    start the engine, with the volume nearly full:
 
    ```sh
