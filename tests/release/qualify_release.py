@@ -38,10 +38,13 @@ GUEST_FILES = ("Image", "initramfs.cpio", "data.img")
 SUITES = ("e2e", "semantics", "restart")
 SUITE_TIMEOUT = 3 * 3600
 TOOLS = ("bash bzip2 coreutils curl diffutils docker-cli-compose file findutils gawk grep gzip iproute2 jq "
-         "netcat-openbsd openssl perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
+         "netcat-openbsd perl procps-ng sed socat tar util-linux util-linux-misc xz zstd")
 LINUX_SOCKET = "/run/ctrs/docker.sock"
 LINUX_DATA = "/var/lib/ctrs-engine"
 MIRROR = "public.ecr.aws/docker/library"
+PULL_TRIES = 5
+PULL_RETRY_SECS = 60
+RATE_LIMITED = re.compile(r"\b429\b|toomanyrequests|too many requests|limits how many pulls", re.IGNORECASE)
 BASE_IMAGES = ("alpine:3.21", "alpine:3.22", "alpine:3.23", "alpine:latest", "busybox:1.36", "busybox:latest", "debian:13",
                "httpd:2.4-alpine", "nginx:alpine", "node:22-alpine", "postgres:17-alpine", "python:3.13-alpine",
                "redis:7-alpine", "registry:2")
@@ -61,7 +64,7 @@ AMD64 Docker host; linux --arch arm64 on an ARM64 Docker host. The fourth
 cell, ARM64 images under emulation on AMD64, is tests/arm64-build.sh with
 BIN set to the fetched x86_64-unknown-linux-musl directory."""
 
-NOTES = """\
+NOTES = f"""\
 suites: e2e (tests/e2e.sh), semantics (tests/compat-semantics.sh) and
 restart (its engine section: containers across an engine stop and start).
 On macOS e2e runs on the candidate alone, because its published-port and
@@ -73,9 +76,10 @@ suite's log in its --work directory.
 engine, candidate and reference, before its suites, so the suites pull
 them from no registry. When FILE does not exist yet the first engine makes
 it: it pulls each image once from public.ecr.aws/docker/library, names it
-as on Docker Hub and saves them all. Give one FILE to every cell of an
-architecture and to later runs. The suites' own pull checks still reach
-Docker Hub.
+as on Docker Hub and saves them all; a pull the registry refuses for its
+rate limit is tried again every {PULL_RETRY_SECS} s, up to {PULL_TRIES} tries. Give one
+FILE to every cell of an architecture and to later runs. The suites' own
+pull checks still reach Docker Hub.
 
 Ctrl-C or SIGTERM stops the run at the current step, removes the engines,
 containers, volumes and images it made (unless --keep) and dies by the
@@ -458,12 +462,26 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def pull(cli: list[str], env: dict[str, str] | None, ref: str) -> None:
+    """Pulls ref, waiting PULL_RETRY_SECS after each rate-limited refusal, for up to PULL_TRIES tries."""
+    for tries_left in reversed(range(PULL_TRIES)):
+        try:
+            run(cli + ["pull", "-q", ref], env, timeout=1800)
+            return
+        except Refused as e:
+            if not tries_left or not RATE_LIMITED.search(str(e)):
+                raise
+            print(f"qualify_release: {ref} was rate-limited; trying again in {PULL_RETRY_SECS} s",
+                  file=sys.stderr, flush=True)
+            time.sleep(PULL_RETRY_SECS)
+
+
 def preload(cli: list[str], env: dict[str, str] | None, images: Path, seen: Callable[[Path], str]) -> None:
     """Loads images into the engine cli talks to, which sees a host path p as seen(p); a missing archive is made
     there first, and the engine then loads it like every other."""
     if not images.exists():
         for name in BASE_IMAGES:
-            run(cli + ["pull", "-q", f"{MIRROR}/{name}"], env, timeout=1800)
+            pull(cli, env, f"{MIRROR}/{name}")
             run(cli + ["tag", f"{MIRROR}/{name}", name], env)
             run(cli + ["rmi", f"{MIRROR}/{name}"], env)
         part = images.with_name(f".{images.name}.{os.getpid()}.part")

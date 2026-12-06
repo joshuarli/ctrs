@@ -296,7 +296,7 @@ harness cause) and plugin hooks (CTRS-65). CTRS-67 waits on the owner.
 | Reference engine | Docker Engine 29.5.2, API 1.54, in the devbox `c12ref` (`examples/devbox` on ECR Public's `alpine:3.23` of the same digest, `--bip 10.250.0.1/16 --default-address-pool base=10.251.0.0/16,size=24`), reached at `unix://$HOME/.s/c12ref.sock` through `tests/client/relay.py` |
 | ctrs engine | the lane's private engine (own data root, state, socket and home under the worktree's `.work/`), `CTRS_CPUS=8`, `CTRS_MEMORY_MIB=12288`, API 1.47, `cargo xtask host` and `cargo xtask guest` at the base `cd45d0b`, the kernel and data-disk template of the main checkout's `guest/out`; it also hosts the devbox |
 | Registries | `registry:2` with htpasswd authentication on a network the devbox joins: plain HTTP on the Mac's `127.0.0.1:55310` and TLS with a self-signed certificate on `127.0.0.1:55311`, both relayed to the same addresses inside the devbox; emptied and restarted before every registry cell |
-| Linux harnesses | `alpine:3.22` containers on the lane's engine, as root, with Alpine's `python3` and `openssl`, the Linux Docker CLI and `ctrs client`; `certs_d.py` writes the container's own `/etc/docker/certs.d` |
+| Linux harnesses | `alpine:3.22` containers on the lane's engine, as root, with Alpine's `python3`, the Linux Docker CLI and `ctrs client`; `certs_d.py` writes the container's own `/etc/docker/certs.d` |
 
 | Suite | Result |
 | --- | --- |

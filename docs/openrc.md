@@ -29,10 +29,12 @@ docker run --rm alpine echo hello
 ```
 
 Stopping the service sends SIGTERM, the same clean shutdown as for a
-foreground daemon, and escalates to SIGKILL after 30 seconds. A busy host
-can need longer (a stop with 25 containers running took 54 s): the
-containers still stopping are then killed and show `Exited (255)` at the
-next start (CTRS-235). OpenRC also stops every started service that
+foreground daemon, and escalates to SIGKILL after 150 seconds, as long as
+`ctrs engine stop` waits: the daemon gives each container its stop
+timeout, at most 120 s, before it exits. Set `retry` in
+`/etc/conf.d/ctrs` to change it; a shorter window kills the daemon while
+containers are still stopping, and they show `Exited (255)` at the next
+start. OpenRC also stops every started service that
 declares `need ctrs`, and `rc-service ctrs start` does not start them
 again; start them yourself. After the daemon exits, the service waits
 (up to 60 s) for the engine's agent to finish exiting: the agent stops the
