@@ -145,8 +145,9 @@ cleanup
 
 # /ctrs/relays counts connections by the path each took: a published
 # connection over the agent's NAT leg, the VM's NAT network or the
-# guest-initiated vsock fallback, and a host.docker.internal connection over
-# the NAT relay or vsock. CTRS_TEST_NO_NAT_LEGS leaves the engine no NAT path
+# guest-initiated vsock fallback, a host.docker.internal connection over
+# the NAT relay or vsock, and a published connection a Linux host's daemon
+# carries to the container itself. CTRS_TEST_NO_NAT_LEGS leaves the engine no NAT path
 # at all (docs/development.md), which is how the fallback gets covered
 # (CTRS-206).
 LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib
@@ -155,7 +156,7 @@ relay_counts() {
     python3 -c 'import json, sys
 c = json.load(sys.stdin)
 p, h = c["published"], c["host_bound"]
-print(p["nat_leg"], p["vmnet"], p["vsock"], h["nat"], h["vsock"])'
+print(p["nat_leg"], p["vmnet"], p["vsock"], h["nat"], h["vsock"], p["direct"])'
 }
 
 # Host ports this run publishes, free when it starts, so suites run side by
@@ -582,7 +583,9 @@ if [[ $CTRS_ENGINE == true ]]; then
     printf '  port relays: %s\n' "$relays"
     t port-relays-no-nat-legs "ok" printf '%s\n' "$relays"
   else
-    relays=$(python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" counted)
+    relay_mode=direct
+    if $MAC_VM; then relay_mode=counted; fi
+    relays=$(python3 "$LIB/relay_paths.py" "$relays_before" "$relays_after" "$relay_mode")
     printf '  port relays: %s\n' "$relays"
     t port-relays-counted "ok" printf '%s\n' "$relays"
   fi
