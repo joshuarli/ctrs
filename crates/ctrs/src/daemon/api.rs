@@ -1323,7 +1323,7 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         // numbers only, as `DetectCompression` does.
         use std::io::Read;
         let mut body = body;
-        let head = archive_decode::head(&mut *body, 6).map_err(Error::Io)?;
+        let head = archive_decode::head(&mut *body, archive_decode::HEAD).map_err(Error::Io)?;
         let compression = Compression::of(&head);
         let body = io::Cursor::new(head).chain(body);
         let mut blob = lease.ingest().map_err(Error::Io)?;
@@ -1410,7 +1410,7 @@ impl<R: io::Read, W: io::Write> io::Read for Kept<R, W> {
 }
 
 fn decompressed<'a, T: Send, E: Send>(mut body: Box<dyn io::Read + 'a>, read: impl FnOnce(&mut dyn io::Read) -> Result<T, E> + Send) -> Result<Result<T, Undecoded<E>>, Error> {
-    let head = archive_decode::head(&mut *body, 6).map_err(Error::Io)?;
+    let head = archive_decode::head(&mut *body, archive_decode::HEAD).map_err(Error::Io)?;
     archive_decode::decode(head, body, Caller::Engine, |stream| Ok(Box::new(flate2::read::MultiGzDecoder::new(stream))), read).map_err(|failed| match failed {
         Failed::Io(e) => Error::Io(e),
     })
@@ -4810,8 +4810,7 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
     // guest unpacks tar.
     use std::io::Read;
     let mut body = http::Body::new(req, r);
-    let mut head = Vec::with_capacity(6);
-    (&mut body).take(6).read_to_end(&mut head)?;
+    let head = archive_decode::head(&mut body, archive_decode::HEAD)?;
     let gzip = Compression::of(&head) == Compression::Gzip;
     let sent = decompressed(Box::new(io::Cursor::new(head).chain(body)), |archive| upload(engine, id, path, flags, owner, archive));
     // The body broke off, its decoder failed or it isn't valid gzip:
@@ -5288,6 +5287,17 @@ mod tests {
             }
             assert!(found);
         }
+    }
+
+    #[test]
+    fn zstd_with_a_skippable_prefix_reaches_the_engine_as_tar() {
+        let prefix = [0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, b'X'];
+        let encoded = include_bytes!("../../tests/fixtures/archive-codecs/copy.tar.zst");
+        let mut prefixed = prefix.to_vec();
+        prefixed.extend_from_slice(encoded);
+        let expected = decompressed(Box::new(&encoded[..]), read_all).unwrap().unwrap();
+        let actual = decompressed(Box::new(&prefixed[..]), read_all).unwrap().unwrap();
+        assert!(actual == expected, "skippable prefix changed the decoded tar");
     }
 
     /// Every damaged gzip is a 400, including the ones Docker 29 accepts

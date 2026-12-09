@@ -181,7 +181,9 @@ def layers() -> None:
             data = files[path]
             if data[:3] == b"\x1f\x8b\x08":
                 kind, tar = "gzip", gzip.decompress(data)
-            elif data[:4] == b"\x28\xb5\x2f\xfd":
+            elif data[:4] == b"\x28\xb5\x2f\xfd" or (
+                len(data) >= 8 and data[0] & 0xF0 == 0x50 and data[1:4] == b"\x2a\x4d\x18"
+            ):
                 kind, tar = "zstd", subprocess.run(["zstd", "-d", "-c", "-q"], input=data, capture_output=True, check=True).stdout
             else:
                 kind, tar = "tar", data
