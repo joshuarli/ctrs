@@ -313,13 +313,28 @@ fn decoded<'a>(blob: &'a mut (impl Read + Send), media_type: &str, compressed: u
         Box::new(flate2::read::MultiGzDecoder::new(buffered))
     } else if media_type.ends_with("zstd") {
         Box::new(
-            ruzstd::decoding::StreamingDecoder::new(buffered)
+            ruzstd::decoding::StreamingDecoder::new(zstd_data_frame(buffered)?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd: {e}")))?,
         )
     } else {
         Box::new(buffered)
     };
     Ok(Capped { inner, left: expansion_cap(compressed) })
+}
+
+fn zstd_data_frame(mut stream: impl Read) -> io::Result<impl Read> {
+    let mut prefix = [0; 4];
+    loop {
+        stream.read_exact(&mut prefix)?;
+        if u32::from_le_bytes(prefix) & 0xffff_fff0 != 0x184d_2a50 {
+            return Ok(io::Cursor::new(prefix).chain(stream));
+        }
+        stream.read_exact(&mut prefix)?;
+        let size = u64::from(u32::from_le_bytes(prefix));
+        if io::copy(&mut (&mut stream).take(size), &mut io::sink())? != size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zstd skippable frame"));
+        }
+    }
 }
 
 /// Unpacks a layer tarball, translating OCI whiteouts into the form overlayfs
@@ -858,6 +873,17 @@ mod tests {
 
     const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
     const ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+    #[test]
+    fn zstd_layer_skips_leading_metadata_frames() {
+        let plain = b"image layer contents";
+        let mut blob = vec![0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, b'X', 0x5f, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+        blob.extend(ruzstd::encoding::compress_to_vec(&plain[..], ruzstd::encoding::CompressionLevel::Uncompressed));
+        let mut actual = Vec::new();
+        decoded(&mut &blob[..], ZSTD, blob.len() as u64).unwrap().read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, plain);
+    }
+
     const BLOCK: usize = 64 << 10;
     const BLOCKS: u64 = 32768;
 

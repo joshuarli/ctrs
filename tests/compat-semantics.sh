@@ -1773,10 +1773,18 @@ with tarfile.open(sys.argv[1], "w") as t:
     $D import "$imp/rootfs.tar.zst" compat-import:zst >/dev/null
     eq import-zstd "$release" $D run --rm compat-import:zst cat /etc/alpine-release
     eq import-layer-zstd-kept "$(kept zstd "$imp/rootfs.tar.zst")" layer_of compat-import:zst
+    (printf '\120\052\115\030\001\000\000\000X'; cat "$imp/rootfs.tar.zst") >"$imp/skippable.tar.zst"
+    $D rmi -f compat-import:zst-skippable >/dev/null 2>&1
+    $D import "$imp/skippable.tar.zst" compat-import:zst-skippable >/dev/null
+    eq import-zstd-skippable "$release" $D run --rm compat-import:zst-skippable cat /etc/alpine-release
+    eq import-layer-zstd-skippable-kept "$(kept zstd "$imp/skippable.tar.zst")" layer_of compat-import:zst-skippable
+    $D rmi -f compat-import:zst-skippable >/dev/null 2>&1
     $D rmi -f compat-import:zst >/dev/null 2>&1
   else
     fail import-zstd "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
     fail import-layer-zstd-kept "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
+    fail import-zstd-skippable "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
+    fail import-layer-zstd-skippable-kept "zstd on PATH" "zstd is not on this host; install zstd and run the section again"
   fi
   fails import-not-a-tar "unexpected EOF" $D import "$imp/bad.tar" compat-import:bad
   bad_layer=sha256:$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$imp/bad.tar")
