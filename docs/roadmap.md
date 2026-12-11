@@ -73,6 +73,42 @@ cosmetic output differences.
 Keep the stock Docker-client suites as a permanent engine compatibility
 gate as the native client arrives.
 
+### D2: Long Linux buildx load checkpoint
+
+[CTRS-248](../TODO.md#ctrs-248--p3--buildx---load-from-a-docker-container-builder-fails-after-a-long-layer-export) remains open. The current compatibility harness covers a small `--load` and a large OCI file export separately. The new fixture check ran without an engine: two 1 MiB streams matched SHA-256 `daa3f10e1a8b697514660905bee69cfbb0296fcef6b69658b222be86106f9f60`, gzip did not shrink them, and six invalid size inputs were rejected. This proves fixture generation, not ctrs or Docker behavior.
+
+On a disposable Linux x86-64 host with room for two engine stores, build
+caches, and exports, use already-running local Unix sockets for ctrs
+`release-772088ff6548ecde426e5b838601634e27076828` and Docker Engine 29
+with its containerd image store. Record the exact Docker patch version.
+Use the same CLI/buildx binaries and preloaded BuildKit image digest,
+a matched eight-CPU limit, and separate scratch client configs and
+explicit docker-container builders. Do not restart any live engine.
+
+Materialize one 4 GiB input in a scratch build context. These constants
+are public, test-only fixture inputs, not credentials:
+
+```sh
+# Run in an isolated scratch context with pipefail enabled.
+dd if=/dev/zero bs=1048576 count=4096 status=none |
+  openssl enc -aes-256-ctr -nosalt -nopad \
+    -K 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
+    -iv 000102030405060708090a0b0c0d0e0f > payload
+printf 'FROM scratch\nCOPY payload /ctrs248.bin\n' > Dockerfile
+```
+
+Record the input bytes and digest. Run matched cold builds with
+`--platform linux/amd64 --provenance=false --progress=rawjson` and unique
+tags: first `--load`, then separate `--output type=docker,dest=…`, then
+`docker load -i` of the same reference export on both engines. Capture
+phase timings, exit/session errors, host load and archive bytes/digest.
+Verify the loaded tag and platform and stream the file out of a
+created-but-not-started container to verify its digest. Split results
+distinguish exporter failure from ingest failure; shared or combined-only
+failure does not establish root cause. The current cloud runner lacks
+both engines, so the paired run remains pending. macOS and heavyweight
+source-image rebuilds are deferred; this case does not require either.
+
 Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. The engine trial can proceed before the native client is complete; C5 repeats the applicable workflows through `ctrs client` before claiming a replacement that needs no Docker CLI. Full-bind performance losses stay recorded separately.
 
 ## Campaign: Native Docker-compatible client
