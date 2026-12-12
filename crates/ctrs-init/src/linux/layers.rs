@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -68,7 +69,8 @@ pub enum Blob {
     /// Staged beside the layer store from the host connection, and
     /// removed once the install ends.
     Staged(PathBuf),
-    /// The host's store file on the Mac share, read where it is.
+    /// The host's store file, read where it is: on the Mac share in a VM,
+    /// the file itself on a Linux host.
     Shared(PathBuf),
 }
 
@@ -109,16 +111,30 @@ pub fn stage_blob(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path, s
 /// Unpacks a staged blob and installs it: the worker half of the receive
 /// path. Returns the unpacked byte count.
 pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob: &Path) -> io::Result<u64> {
+    install_from(root, digest, media_type, size, || fs::File::open(blob), false)
+}
+
+/// Unpacks the blob `open` gives and installs it. With `verify`, the bytes
+/// must hash to `digest` too, or nothing is installed.
+fn install_from(root: &Path, digest: &str, media_type: &str, size: u64, open: impl FnOnce() -> io::Result<fs::File>, verify: bool) -> io::Result<u64> {
     let tmp = root.join(format!(".tmp-{}", hex(digest)?));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
     let result = (|| -> io::Result<u64> {
-        let file = fs::File::open(blob)?;
+        let file = open()?;
         let len = file.metadata()?.len();
         if len != size {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("layer blob is {len} bytes, not {size}")));
         }
-        unpack(&mut file.take(size), media_type, &tmp, size)
+        let mut blob = Hashed { inner: file.take(size), sha: verify.then(sha2::Sha256::default) };
+        let unpacked = unpack(&mut blob, media_type, &tmp, size)?;
+        if let Some(sha) = blob.rest()? {
+            let got = sha.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            if !got.eq_ignore_ascii_case(hex(digest)?) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer blob does not match {digest}: its bytes hash to sha256:{got}")));
+            }
+        }
+        Ok(unpacked)
     })();
     match result.and_then(|unpacked| install(root, digest, &tmp, &dir(root, digest)?).map(|()| unpacked)) {
         Ok(unpacked) => Ok(unpacked),
@@ -139,7 +155,51 @@ pub fn finish_job(root: &Path, job: &InstallJob) -> io::Result<u64> {
             let _ = fs::remove_file(blob);
             result
         }
-        Blob::Shared(blob) => install_blob(root, &job.digest, &job.media_type, job.size, blob),
+        Blob::Shared(blob) => install_from(root, &job.digest, &job.media_type, job.size, || open_shared(blob, &job.digest), true),
+    }
+}
+
+/// Opens a store file the host named by path. The agent reads it itself, so
+/// it takes only a regular file whose name is the digest it installs (the
+/// store's `blobs/sha256/<hex>`), never through a symlink, and the install
+/// then holds its bytes to that digest: a removed file fails the install,
+/// and a replaced or different one installs nothing.
+fn open_shared(path: &Path, digest: &str) -> io::Result<fs::File> {
+    if path.file_name().map(|n| n.as_bytes()) != Some(hex(digest)?.as_bytes()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("layer blob {} is not named by its digest {digest}", path.display())));
+    }
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("layer blob {} is not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
+/// A blob read through SHA-256 when it is to be checked against its digest.
+struct Hashed<R> {
+    inner: R,
+    sha: Option<sha2::Sha256>,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(sha) = &mut self.sha {
+            sha2::Digest::update(sha, &buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+impl<R: Read> Hashed<R> {
+    /// Reads what the unpack left (a decoder can stop before the end) and
+    /// returns the hash of every byte, when hashing.
+    fn rest(mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.sha.is_none() {
+            return Ok(None);
+        }
+        io::copy(&mut self, &mut io::sink())?;
+        Ok(self.sha.map(|sha| sha2::Digest::finalize(sha).to_vec()))
     }
 }
 

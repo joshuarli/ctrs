@@ -14,9 +14,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
-#[cfg(target_os = "macos")]
-use ctrs_proto::LayerFetch;
-use ctrs_proto::{HEADER, LayerBegin, Msg, Stats, Stream};
+use ctrs_proto::{HEADER, LayerBegin, LayerFetch, Msg, Stats, Stream};
 use ctrs_vmm::Vm;
 
 /// A reply to one request.
@@ -60,17 +58,29 @@ pub enum Carrier {
 }
 
 pub struct VmLink {
+    link: Link,
+    /// Kept so the VM lives as long as the link. Behind a mutex only so the
+    /// link can be shared between threads; nothing touches it after boot.
+    _vm: Mutex<Vm>,
+    /// Opens vsock streams without that mutex, so connects run side by side.
+    connector: ctrs_vmm::Connector,
+}
+
+/// The control connection itself: requests, their replies and stdin credit.
+pub struct Link {
     writer: Mutex<Writer>,
     /// Stdin credit per running process; see `input`.
     windows: Arc<Windows>,
     /// The guest's latest `Usage` lines, for `usage`.
     usage: Arc<UsageSlot>,
     pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
-    /// Kept so the VM lives as long as the link. Behind a mutex only so the
-    /// link can be shared between threads; nothing touches it after boot.
-    _vm: Mutex<Vm>,
-    /// Opens vsock streams without that mutex, so connects run side by side.
-    connector: ctrs_vmm::Connector,
+}
+
+impl std::ops::Deref for VmLink {
+    type Target = Link;
+    fn deref(&self) -> &Link {
+        &self.link
+    }
 }
 
 impl std::fmt::Debug for VmLink {
@@ -163,6 +173,57 @@ impl VmLink {
     /// Starts the reader thread. `on_event` runs on that thread, so it must
     /// not block for long: it holds up every reply behind it.
     pub fn new(vm: Vm, conn: File, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+        Ok(VmLink { link: Link::new(conn, on_event)?, connector: vm.connector(), _vm: Mutex::new(vm) })
+    }
+
+    /// Test-only: stops this VMs VM abruptly (Apple's `stop`, not an
+    /// orderly ACPI shutdown). The agent connection dies and the engine
+    /// takes the Lost path, exactly as killing the helper would. Only ever
+    /// this engine's VM.
+    pub fn crash_for_test(&self) {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).force_stop();
+    }
+
+    /// Sets the balloon so the guest runs in `bytes`; returns the old target.
+    pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).set_memory_target(bytes)
+    }
+
+    /// Accepts guest-initiated streams on `port`.
+    pub fn listen(&self, port: u32, handler: ctrs_vmm::Handler) -> io::Result<()> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).listen(port, handler)
+    }
+
+    /// A new stream to a port the guest agent listens on.
+    pub fn connect(&self, port: u32) -> io::Result<ctrs_vmm::VsockStream> {
+        self.connector.connect(port)
+    }
+
+    /// Waits for the guest to stop after `shutdown`, and forces it if it has
+    /// not within `timeout`. False if it had to be forced.
+    ///
+    /// In a VM the guest flushes its disk before powering off; stopping the
+    /// VM before then (as dropping it does) loses what was still cached, and
+    /// files written shortly before come back empty. On a Linux host the
+    /// agent kills what is left and removes its bridges and nftables table
+    /// first; an agent left behind kept its containers, ports and sockets,
+    /// and the next daemon could not start.
+    pub fn wait_stopped(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let vm = self._vm.lock().unwrap_or_else(|e| e.into_inner());
+        while vm.is_running() {
+            if std::time::Instant::now() >= deadline {
+                vm.force_stop();
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+impl Link {
+    fn new(conn: File, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<Link> {
         // Bulk guest→host streams (exec output, cp out) are bounded by the
         // socket buffers on both ends; give them room before the reader
         // starts draining.
@@ -237,22 +298,7 @@ impl VmLink {
             wins.lose();
             on_event(Event::Lost);
         })?;
-        Ok(VmLink {
-            writer: Mutex::new(Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024] }),
-            pending,
-            windows,
-            usage,
-            connector: vm.connector(),
-            _vm: Mutex::new(vm),
-        })
-    }
-
-    /// Test-only: stops this VMs VM abruptly (Apple's `stop`, not an
-    /// orderly ACPI shutdown). The agent connection dies and the engine
-    /// takes the Lost path, exactly as killing the helper would. Only ever
-    /// this engine's VM.
-    pub fn crash_for_test(&self) {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner()).force_stop();
+        Ok(Link { writer: Mutex::new(Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024] }), pending, windows, usage })
     }
 
     /// Queues a reply slot and writes one request, returning the receiver
@@ -348,8 +394,18 @@ impl VmLink {
         Self::fetch_reply(self.send_layer_defer(digest, media_type, blob)?)
     }
 
+    /// Has the guest install the layer in `blob`, a store file. In a VM the
+    /// blob streams after its `LayerBegin`, holding the connection, and the
+    /// agent's loop, until the last byte is across. A Linux host's agent
+    /// reads the host's files, so it gets a `LayerFetch` naming the file and
+    /// every other process's stdin and output keep moving meanwhile.
     pub fn send_layer_defer(&self, digest: &str, media_type: &str, blob: &Path) -> io::Result<std::sync::mpsc::Receiver<Reply>> {
         let size = std::fs::metadata(blob)?.len();
+        if cfg!(target_os = "linux") {
+            let blob = std::fs::canonicalize(blob)?;
+            let path = blob.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the layer store path is not UTF-8"))?;
+            return self.post(|o| Msg::LayerFetch(LayerFetch { path, digest, media_type, size }).encode(o), None);
+        }
         self.post(|o| Msg::LayerBegin(LayerBegin { digest, media_type, size }).encode(o), Some((blob, size)))
     }
 
@@ -554,21 +610,6 @@ impl VmLink {
         self.send(|o| Msg::Remove { id }.encode(o))
     }
 
-    /// Sets the balloon so the guest runs in `bytes`; returns the old target.
-    pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner()).set_memory_target(bytes)
-    }
-
-    /// Accepts guest-initiated streams on `port`.
-    pub fn listen(&self, port: u32, handler: ctrs_vmm::Handler) -> io::Result<()> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner()).listen(port, handler)
-    }
-
-    /// A new stream to a port the guest agent listens on.
-    pub fn connect(&self, port: u32) -> io::Result<ctrs_vmm::VsockStream> {
-        self.connector.connect(port)
-    }
-
     pub fn stats(&self) -> io::Result<Stats> {
         match self.call(|o| Msg::StatsRequest.encode(o), None)? {
             Reply::Stats(s) => Ok(s),
@@ -596,28 +637,6 @@ impl VmLink {
     pub fn shutdown(&self) {
         let _ = self.send(|o| Msg::Shutdown.encode(o));
     }
-
-    /// Waits for the guest to stop after `shutdown`, and forces it if it has
-    /// not within `timeout`. False if it had to be forced.
-    ///
-    /// In a VM the guest flushes its disk before powering off; stopping the
-    /// VM before then (as dropping it does) loses what was still cached, and
-    /// files written shortly before come back empty. On a Linux host the
-    /// agent kills what is left and removes its bridges and nftables table
-    /// first; an agent left behind kept its containers, ports and sockets,
-    /// and the next daemon could not start.
-    pub fn wait_stopped(&self, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        let vm = self._vm.lock().unwrap_or_else(|e| e.into_inner());
-        while vm.is_running() {
-            if std::time::Instant::now() >= deadline {
-                vm.force_stop();
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        true
-    }
 }
 
 /// The PID a `Run` or `Exec` was answered with.
@@ -639,7 +658,7 @@ fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reply, VmLink};
+    use super::{Link, Reply};
     use std::sync::mpsc;
 
     #[test]
@@ -660,8 +679,8 @@ mod tests {
         let (second_tx, second_rx) = mpsc::sync_channel(1);
         second_tx.send(Reply::LayerStored).unwrap();
         first_tx.send(Reply::Error("unpack failed".into())).unwrap();
-        assert_eq!(VmLink::fetch_reply(first_rx).unwrap_err().to_string(), "unpack failed");
-        VmLink::fetch_reply(second_rx).unwrap();
+        assert_eq!(Link::fetch_reply(first_rx).unwrap_err().to_string(), "unpack failed");
+        Link::fetch_reply(second_rx).unwrap();
     }
 
     #[test]
@@ -669,7 +688,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Reply::LayerStored).unwrap();
         drop(tx);
-        VmLink::fetch_reply(rx).unwrap();
+        Link::fetch_reply(rx).unwrap();
     }
 
     #[test]
@@ -685,6 +704,53 @@ mod tests {
     fn disconnected_install_does_not_succeed_without_a_reply() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(tx);
-        assert_eq!(VmLink::fetch_reply(rx).unwrap_err().to_string(), "the VM stopped");
+        assert_eq!(Link::fetch_reply(rx).unwrap_err().to_string(), "the VM stopped");
+    }
+
+    /// CTRS-248: on a Linux host a layer install must not hold the control
+    /// connection. The fake agent stops reading once the install request
+    /// arrives, as one whose disk stalls while it stages a streamed blob
+    /// does; an exec's stdin sent after that request must still arrive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdin_reaches_the_agent_while_a_layer_installs() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("ctrs-vmlink-layer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = dir.join("blob");
+        std::fs::write(&blob, vec![0u8; 64 << 20]).unwrap();
+        let (host, agent) = UnixStream::pair().unwrap();
+        let link = std::sync::Arc::new(Link::new(std::fs::File::from(OwnedFd::from(host)), |_| {}).unwrap());
+        link.windows.open("exec");
+        let (seen_tx, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut agent = std::fs::File::from(OwnedFd::from(agent));
+            let mut frame = Vec::new();
+            while super::read_frame(&mut agent, &mut frame).is_ok() {
+                let event = match ctrs_proto::decode(&frame) {
+                    Ok(ctrs_proto::Msg::LayerFetch(f)) => format!("fetch {}", f.path),
+                    Ok(ctrs_proto::Msg::LayerBegin(_)) => "streamed".to_owned(),
+                    Ok(ctrs_proto::Msg::Input { data, .. }) => format!("input {}", String::from_utf8_lossy(data)),
+                    other => format!("{other:?}"),
+                };
+                let stall = event == "streamed";
+                if seen_tx.send(event).is_err() || stall {
+                    break;
+                }
+            }
+            std::thread::park();
+        });
+        let installer = link.clone();
+        let path = blob.clone();
+        std::thread::spawn(move || installer.send_layer_defer("sha256:00", "application/vnd.oci.image.layer.v1.tar", &path).map(drop));
+        let request = seen.recv_timeout(Duration::from_secs(10)).expect("the install request reached the agent");
+        let stdin = link.clone();
+        std::thread::spawn(move || stdin.input("exec", b"ping"));
+        let next = seen.recv_timeout(Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(request, format!("fetch {}", std::fs::canonicalize(&dir).unwrap_or(dir.clone()).join("blob").display()));
+        assert_eq!(next.as_deref(), Ok("input ping"), "stdin was held behind the layer install");
     }
 }

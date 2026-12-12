@@ -2424,7 +2424,7 @@ impl Engine {
                 on(digest, LayerUnpack::Done);
             }
             for (digest, media_type, rx) in deferred {
-                if VmLink::fetch_reply(rx).is_err() {
+                if super::vmlink::Link::fetch_reply(rx).is_err() {
                     self.push_layer(&digest, &media_type)?;
                 }
                 on(&digest, LayerUnpack::Done);

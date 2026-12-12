@@ -12,6 +12,7 @@ ctrs-dns = { path = "../ctrs-dns" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 libc = "0.2"
 ruzstd = "0.9"
+sha2 = "0.11"
 tar = "0.4"
 crabtables = { git = "https://github.com/laputa-systems/crabtables", rev = "38646b8f2f6ee7256c448849edda4459842a2e10", default-features = false, optional = true }
 
