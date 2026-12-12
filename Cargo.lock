@@ -295,6 +295,7 @@ dependencies = [
  "flate2",
  "libc",
  "ruzstd",
+ "sha2",
  "tar",
 ]
 

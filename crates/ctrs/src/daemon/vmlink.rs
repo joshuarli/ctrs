@@ -418,7 +418,7 @@ impl Link {
 
     /// A `LayerFetch` whose reply the caller awaits later, so several
     /// fetches can be in flight while the guest installs them in
-    /// parallel. Await with [`VmLink::fetch_reply`].
+    /// parallel. Await with [`Link::fetch_reply`].
     #[cfg(target_os = "macos")]
     pub fn send_layer_fetch_defer(
         &self,
@@ -430,7 +430,7 @@ impl Link {
         self.post(|o| Msg::LayerFetch(LayerFetch { path, digest, media_type, size }).encode(o), None)
     }
 
-    /// The verdict of a deferred [`VmLink::send_layer_fetch_defer`].
+    /// The verdict of a deferred [`Link::send_layer_fetch_defer`].
     pub fn fetch_reply(rx: std::sync::mpsc::Receiver<Reply>) -> io::Result<()> {
         match rx.recv() {
             Ok(Reply::Error(e)) => Err(io::Error::other(e)),
@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn stats_that_do_not_come_in_time_are_a_timeout_and_their_reply_goes_unread() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let e = VmLink::stats_reply(&rx, std::time::Duration::from_millis(10)).unwrap_err();
+        let e = Link::stats_reply(&rx, std::time::Duration::from_millis(10)).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         drop(rx);
         assert!(tx.send(Reply::Pong).is_err());
