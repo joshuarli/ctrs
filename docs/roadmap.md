@@ -109,6 +109,15 @@ failure does not establish root cause. The current cloud runner lacks
 both engines, so the paired run remains pending. macOS and heavyweight
 source-image rebuilds are deferred; this case does not require either.
 
+A parked, unqualified fix hypothesis is on branch
+`fix/ctrs-248-load-session` (11f94fad): on a Linux host the engine sends a
+`LayerFetch` naming the store file instead of streaming the blob, so a long
+layer install no longer holds the agent control connection, and the agent
+verifies the file's SHA-256 before installing. It passes `cargo check` and
+the macOS `vmlink` tests; its Linux-only unit test and the paired run above
+have not run. Use the paired run to decide whether the branch addresses the
+failure before reviving it.
+
 Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. The engine trial can proceed before the native client is complete; C5 repeats the applicable workflows through `ctrs client` before claiming a replacement that needs no Docker CLI. Full-bind performance losses stay recorded separately.
 
 ## Campaign: Native Docker-compatible client
