@@ -10,7 +10,7 @@ with the registry itself (`loginClientSide`), through a registry service
 with no insecure registries: it tries every registry over HTTPS alone and
 checks its certificate, even on a loopback address. The fake registry
 serves HTTPS on 127.0.0.1 with a certificate for 127.0.0.1 and localhost
-from a CA openssl makes for the run, and both clients trust that CA
+from a CA GnuTLS certtool creates for the run, and both clients trust that CA
 through SSL_CERT_FILE. Go reads SSL_CERT_FILE on Linux alone, so on macOS
 the cases that reach a certificate check are skipped. Its `/v2/` asks for
 basic credentials or for a bearer token from its `/token` realm, by mode;
@@ -36,7 +36,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import ssl
@@ -320,12 +319,12 @@ def main() -> int:
     try:
         ca = cert = key = None
         tls = None
-        if shutil.which("openssl"):
+        if testca.available():
             ca, cert, key = make_certificates(work.path)
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(str(cert), str(key))
         elif any(c.trusted for c in selected) and GO_TRUSTS_SSL_CERT_FILE:
-            raise SystemExit("login_fallback.py: openssl is needed to make the registry's certificate")
+            raise SystemExit("login_fallback.py: GnuTLS certtool is needed to make the registry's certificate")
         tls_port = services.registry(registry, tls) if tls else 0
         plain_port = services.answering(socket.AF_INET, ("127.0.0.1", 0), GO_BAD_REQUEST).getsockname()[1]
         with socket.socket() as probe:

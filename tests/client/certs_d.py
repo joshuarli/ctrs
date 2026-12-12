@@ -12,7 +12,7 @@ macOS it reads only the root-owned `/etc/docker/certs.d` and trusts no
 test CA, so this runs on Linux as root, as in a container:
 
     docker run --rm -v "$PWD:$PWD" -w "$PWD" alpine:3.22 sh -c \\
-        'apk add -q python3 openssl && python3 tests/client/certs_d.py \\
+        'apk add -q python3 gnutls-utils && python3 tests/client/certs_d.py \\
         --docker /path/to/linux/docker --client target/aarch64-unknown-linux-musl/release/ctrs'
 
 The registry is manifest_auth.py's fake token registry over HTTPS on
@@ -182,7 +182,7 @@ def main() -> int:
     client_cert, client_key = testca.issue(work, client_ca, "client", "c12 client", "clientAuth")
     stranger_cert, stranger_key = testca.issue(work, ca, "stranger", "c12 stranger", "clientAuth")
     rsa_key = work / "rsa.key"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(rsa_key)], check=True, capture_output=True)
+    testca.private_key(rsa_key, rsa=True)
     pem = {"ca": ca[0].read_text(), "client": client_cert.read_text(), "client key": client_key.read_text(), "stranger key": stranger_key.read_text(), "stranger": stranger_cert.read_text(), "rsa key": rsa_key.read_text()}
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)

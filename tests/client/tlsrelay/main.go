@@ -16,8 +16,11 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
@@ -32,7 +35,12 @@ func main() {
 	clientCA := flag.String("clientca", "", "require client certificates this CA signed")
 	maxTLS12 := flag.Bool("maxtls12", false, "offer TLS 1.2 at most")
 	target := flag.String("target", "", "unix:PATH or tcp:HOST:PORT")
+	encryptedKey := flag.String("write-encrypted-key", "", "write -key in legacy encrypted PEM for the client rejection case")
 	flag.Parse()
+	if *encryptedKey != "" {
+		writeEncryptedKey(*keyFile, *encryptedKey)
+		return
+	}
 	network, address, ok := strings.Cut(*target, ":")
 	if !ok || (network != "unix" && network != "tcp") {
 		fail("bad -target %q; use unix:PATH or tcp:HOST:PORT", *target)
@@ -79,6 +87,36 @@ func main() {
 			fail("%v", err)
 		}
 		go serve(conn.(*tls.Conn), network, address)
+	}
+}
+
+func writeEncryptedKey(input, output string) {
+	data, err := os.ReadFile(input)
+	if err != nil {
+		fail("%v", err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		fail("no PEM key in %s", input)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		fail("%v", err)
+	}
+	ec, ok := key.(*ecdsa.PrivateKey)
+	if !ok {
+		fail("expected an ECDSA fixture key")
+	}
+	der, err := x509.MarshalECPrivateKey(ec)
+	if err != nil {
+		fail("%v", err)
+	}
+	encrypted, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", der, []byte("c13"), x509.PEMCipherAES128)
+	if err != nil {
+		fail("%v", err)
+	}
+	if err := os.WriteFile(output, pem.EncodeToMemory(encrypted), 0600); err != nil {
+		fail("%v", err)
 	}
 }
 

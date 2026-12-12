@@ -330,7 +330,6 @@ def main() -> int:
         testca.issue(certs, ca, "sanless-other", "other.c13.test", "serverAuth")
         testca.issue(certs, ca, "client", "c13 client", "clientAuth")
         testca.issue(certs, other, "otherclient", "c13 other client", "clientAuth")
-        subprocess.run(["openssl", "pkey", "-in", str(certs / "client.key"), "-traditional", "-aes128", "-passout", "pass:c13", "-out", str(certs / "encrypted.key")], check=True, capture_output=True)
         certpath = work / "certpath"
         certpath.mkdir()
         for src, dst in (("c13ca.crt", "ca.pem"), ("client.crt", "cert.pem"), ("client.key", "key.pem")):
@@ -338,6 +337,7 @@ def main() -> int:
 
         relay = work / "tlsrelay"
         subprocess.run(["go", "build", "-o", str(relay), "."], cwd=HERE / "tlsrelay", check=True)
+        subprocess.run([relay, "-key", certs / "client.key", "-write-encrypted-key", certs / "encrypted.key"], check=True)
         engine = work / "e.sock"
         procs.append(subprocess.Popen([sys.executable, "-I", str(HERE / "fake_engine.py"), str(engine), "routes.txt", "1.47"], env=dict(os.environ, FAKE_ENGINE_LOG_HOST="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         deadline = time.monotonic() + 10
