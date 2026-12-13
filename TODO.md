@@ -1,14 +1,5 @@
 Prefix: CTRS
-Next: 250
-
-### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
-
-- **Area:** guest · agent
-- **Where:** crates/ctrs-init/src/linux/agent.rs (one request at a time)
-- **Problem:** While the Mac has no space left for the data disk's writes (CTRS-237), the guest agent stops answering: a request it serves waits on the disk and the rest queue behind it. `docker run`, `exec`, `pull` and `build` then wait without an error until space returns; `docker info` and `ctrs engine status` answer and say why.
-- **Recommendation:** Find which request waits (the trim's FITRIM and syncfs after a container is removed is a likely one) and take it off the request loop, or answer requests that write to the disk with the Mac-full error while the guard sees the Mac full. Acceptance: in tests/data-disk.sh case 4, `docker run` while writes wait fails or succeeds within 10 s.
-- **Fix with:** root-cause
-- **Effort:** M
+Next: 251
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -17,6 +8,15 @@ Next: 250
 - **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
 - **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
 - **Fix with:** deslop
+- **Effort:** M
+
+### CTRS-250 · P2 · A bind mount of a just-recreated Mac path resolves to the deleted directory
+
+- **Area:** guest · virtiofs bind mounts
+- **Where:** guest/kernel virtiofs patches; bind-mount path resolution
+- **Problem:** Deleting a Mac directory and recreating it at the same path, then starting a container with `-v PATH:/in:ro` within about 1 s, gives a container that sees the old (deleted) directory: `/in/spec.json`, written into the new directory before `docker run`, is ENOENT. Reproduced with a bounded stress loop in xsh's bench (12 workers, path deleted and recreated per run, node reading /in/spec.json): 209/300 failed; 11/15 with one worker; 0/300 with fresh paths; 0/6 after a 2 s or 6 s gap. Renaming the old directory and recreating the path: 5/6 failed and the container silently read and wrote the renamed old directory. Host: macOS arm64, ctrs engine on /Volumes/CodemodeRuns (a separate case-sensitive APFS volume). Found by laputa-systems/xsh bench/codemode, which now avoids the pattern (merge e6dcb20a: fixture spec on stdin, retries in fresh directories). A separate rare EACCES creating a file in a fresh non-root bind mount under load (VM console showed many `bind mount change notifications were lost`) preceded each failure; it may be CTRS-210's case and was not reproduced (0/660).
+- **Recommendation:** Make a bind source resolve to the Mac path's current directory at container start (revalidate the source's dentry/inode on mount, or drop cached entries for a path the host reports deleted before attaching it). Acceptance: the delete-and-recreate stress (12 workers, 300 runs, the file written before `docker run`) has 0 failures, and the rename case reads the new directory.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
@@ -71,6 +71,15 @@ Next: 250
 - **Problem:** On threadripper (load 100-190), `docker buildx build --builder <docker-container builder, cpu-quota 8 CPUs> --load` failed three times at the final step with `ERROR: no active session for <id>: context deadline exceeded` after `exporting layers` took 92 s, 340 s and 925 s (laputa-systems/stuff docker/musl build-graviola-native stage, about 3 GB; laputa-systems/asterinas osdk-final, about 4 GB), every build step having succeeded. The same osdk-final build with --load through the default ctrs builder on m1-max loaded normally. Whether the session expires in the buildx client or the load stream into ctrs stalls is not yet established.
 - **Recommendation:** Reproduce with a multi-GB image through a docker-container builder on a Linux host, compare with Docker Engine on the same host, and fix the load path (or document the limit) so --load succeeds; acceptance: an e2e case loads a 4 GB image from a docker-container builder. An unqualified hypothesis is parked on branch `fix/ctrs-248-load-session`; see the [D2 checkpoint](docs/roadmap.md#d2-long-linux-buildx-load-checkpoint).
 - **Fix with:** reference-parity
+- **Effort:** M
+
+### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
+
+- **Area:** guest · agent
+- **Where:** crates/ctrs-init/src/linux/agent.rs (one request at a time)
+- **Problem:** While the Mac has no space left for the data disk's writes (CTRS-237), the guest agent stops answering: a request it serves waits on the disk and the rest queue behind it. `docker run`, `exec`, `pull` and `build` then wait without an error until space returns; `docker info` and `ctrs engine status` answer and say why.
+- **Recommendation:** Find which request waits (the trim's FITRIM and syncfs after a container is removed is a likely one) and take it off the request loop, or answer requests that write to the disk with the Mac-full error while the guard sees the Mac full. Acceptance: in tests/data-disk.sh case 4, `docker run` while writes wait fails or succeeds within 10 s.
+- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
@@ -162,7 +171,6 @@ Next: 250
 - **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
 - **Fix with:** root-cause
 - **Effort:** S
-
 ### CTRS-227 · P4 · Recheck conformance fixtures that describe 6.18.58 behaviour on 7.3.7
 
 - **Area:** tests · conformance
@@ -171,6 +179,7 @@ Next: 250
 - **Recommendation:** Run the fixtures on the 7.3.7 guest and update the stated behaviour and version.
 - **Fix with:** none
 - **Effort:** S
+
 ### CTRS-236 · P4 · A release qualification cell needs more pulls than Docker Hub serves anonymously
 
 - **Area:** tests · release qualification
