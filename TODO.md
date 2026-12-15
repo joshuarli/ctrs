@@ -4,9 +4,9 @@ Next: 251
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
 - **Area:** bench
-- **Where:** bench/native/pyramid.py
-- **Problem:** Edit passed and W1 Change preflight passes after building host, initramfs, kernel and disk, but perf-gate-ready exits 75 on the busy host, so no timed Change run is qualified.
-- **Recommendation:** When perf-gate-ready exits 0, run python3.14 bench/native/pyramid.py run --tier change --name w1-stack, check the gate again immediately after, and close only if the run and gate pass.
+- **Where:** `bench/native/pyramid.py` (macOS `w1-stack`); [native performance roadmap](docs/roadmap.md#campaign-native-performance)
+- **Problem:** Edit and W1 Change preflight passed, but `perf-gate-ready` returned 75 on the busy host. The recorded W1 `:cohort` run exercises the Scenario tier. A qualified W1 Change run is still unrecorded, and the owner paused performance measurements on 2026-12-05.
+- **Recommendation:** When the owner reopens performance work, run `python3.14 bench/native/pyramid.py run --tier change --name w1-stack` with a passing `perf-gate-ready` check before and immediately after the run. Close when the run and both gate checks pass.
 - **Fix with:** deslop
 - **Effort:** M
 
@@ -31,17 +31,17 @@ Next: 251
 ### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
 
 - **Area:** build inputs
-- **Where:** guest/kernel/build.sh:9 and :23, scripts/ci/kernel-source.sh:15, bench/native/assets.lock (`w6_zlib`, `w7_httpie`), bench/install-ubuntu.sh
+- **Where:** `guest/kernel/build.sh:6` and `:15`, `scripts/ci/kernel-source.sh:11` and `:15`, `bench/native/assets.lock` (`w6_zlib`, `w7_httpie`), `bench/install-ubuntu.sh`
 - **Problem:** The guest kernel tarball (`linux-$KVER.tar.xz`, 7.3.7 since CTRS-223) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
 - **Recommendation:** Add the kernel tarball (version, URL, sha256, size, `license: GPL-2.0-only`) to `sources.lock.json`. Fetch it on the host with `buildlib.locks.fetch_input` and mount it into the kernel build container, and read KVER from the lock in `build.sh` and `kernel-source.sh`. Move the bench source pins the same way. Accept: `cargo xtask kernel` and the release workflow's source archive build from the verified tarball, and a corrupted tarball fails with buildlib's size or hash error. The release workflow changes need the owner's go-ahead.
 - **Fix with:** single-source-of-truth
 - **Effort:** M
 
-### CTRS-81 · P3 · No native Linux Docker reference for kernel-effect cells
+### CTRS-81 · P3 · Native Linux qualification lacks a usable disk and io controller for kernel-effect checks
 
 - **Area:** tests · reference
-- **Where:** tests/compat-semantics.sh:61-68 (`DISK`); tests/release/qualify_release.py linux cell; josh@threadripper
-- **Problem:** The devbox reference shares the ctrs guest kernel, so kernel effects (blkio, iocost vs BFQ) are unqualified on ordinary Docker hosts. threadripper now runs Docker Engine 29.9.0 at /run/docker.sock (2026-12-05), and the release qualification's linux cell runs its reference dockerd on that host's kernel. Two gaps remain: threadripper's kernel has no io controller (CTRS-214), so the blkio checks skip; and the suites run inside the cell's privileged containers, whose root is an overlay, so `DISK` stays `/dev/vda` and the device throttle checks fail with `stat /dev/vda: no such file or directory` (seen on the candidate; the reference's container has the same overlay root).
+- **Where:** `tests/compat-semantics.sh:61-74` (`DISK` and `have_io_weight`); `tests/release/qualify_release.py` (`linux`); threadripper
+- **Problem:** The Linux release cell already runs its reference dockerd on the host kernel. The 2026-12-05 qualification host, threadripper, lacked the io controller (CTRS-214), so the blkio weight checks skipped. The suites run in privileged containers with an overlay root, so disk detection falls back to `/dev/vda`. The candidate's throttle check failed with `stat /dev/vda: no such file or directory`, and the reference container has the same overlay layout.
 - **Recommendation:** Let the linux cell name the host's root disk to the suite (an environment override of `DISK`, which a privileged container can open), and run the cell's resources and update sections on a host whose kernel has the io controller.
 - **Fix with:** reference-parity
 - **Effort:** S
@@ -49,9 +49,9 @@ Next: 251
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
-- **Where:** pull path, guest install, wire protocol
-- **Problem:** After D24 the postgres:17-alpine pull is about 700–900 ms; the decode starts only after the ~230 ms download. Streaming would start it about 200 ms earlier but needs a guest install fed from a host-opened connection and per-layer coordination (rest of CTRS-183).
-- **Recommendation:** Design with the next wire-protocol bump, together with CTRS-140 (vsock relay for buildkitd) and CTRS-175 (guest log stamps); measure paired against D24.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
+- **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
+- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
 - **Fix with:** architect
 - **Effort:** M
 
@@ -76,34 +76,34 @@ Next: 251
 ### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
 
 - **Area:** guest · agent
-- **Where:** crates/ctrs-init/src/linux/agent.rs (one request at a time)
-- **Problem:** While the Mac has no space left for the data disk's writes (CTRS-237), the guest agent stops answering: a request it serves waits on the disk and the rest queue behind it. `docker run`, `exec`, `pull` and `build` then wait without an error until space returns; `docker info` and `ctrs engine status` answer and say why.
-- **Recommendation:** Find which request waits (the trim's FITRIM and syncfs after a container is removed is a likely one) and take it off the request loop, or answer requests that write to the disk with the Mac-full error while the guard sees the Mac full. Acceptance: in tests/data-disk.sh case 4, `docker run` while writes wait fails or succeeds within 10 s.
+- **Where:** `crates/ctrs-init/src/linux/agent.rs` (`serve`), `crates/ctrs-init/src/linux/trim.rs` (`spawn`), `tests/data-disk.sh` (case 4)
+- **Problem:** While data-disk writes wait for Mac space (CTRS-237), the single request loop stops answering. The blocking operation has not been identified. Scheduled trim calls `syncfs` and `FITRIM` in a forked child. `docker run`, `exec`, `pull` and `build` can wait without an error until space returns. `docker info` and `ctrs engine status` already answer and report the wait.
+- **Recommendation:** Identify the operation blocking the request loop and move it out of that loop, or return the Mac-full error to requests that need to write while the guard detects the condition. In `tests/data-disk.sh` case 4, `docker run` must succeed or return an error within 10 s while writes wait.
 - **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder
-- **Where:** daemon builder::dial
+- **Where:** `crates/ctrs/src/daemon/builder.rs` (`dial`)
 - **Problem:** CTRS-132 moved buildkitd off TCP; the engine now reaches it by exec of buildctl dial-stdio, and a fresh 256 MiB context upload takes a median 3.27 s against 2.81 s (3 runs, loaded host, indicative).
-- **Recommendation:** A guest relay from vsock to the container unix socket would restore the speed; it needs a wire change, so do it with the next protocol bump.
+- **Recommendation:** When performance work resumes, measure a guest relay from vsock to the builder's Unix socket against the current route. Coordinate the relay's wire change with the next protocol bump.
 - **Fix with:** make-it-fast
 - **Effort:** M
 
-### CTRS-150 · P4 · Client TLS failures use rustls wording, not Go
+### CTRS-150 · P4 · Client TLS diagnostics differ for macOS platform errors and direct non-TLS replies
 
 - **Area:** client · registry
-- **Where:** ctrs-image http_client errors
-- **Problem:** Name mismatch, expired certificate and other TLS failures print rustls text where Docker prints Go crypto/tls and x509 wording (C10). C11: a non-TLS answer that does not start with HTTP/ is reported as server gave HTTP response to HTTPS client where Go says first record does not look like a TLS handshake. C12 matched Go for webpki-verified failures (all of Linux; macOS with certs.d or SSL_CERT_FILE) and proxied non-TLS answers. Remaining: macOS platform-verifier wording and the direct-connection non-TLS answer, both waiting on smolith's verifier hook and first-record access (laputa-systems/smolith TODO, filed 2026-11-29); the lead decided against a direct h12tiny-tls-system dependency.
-- **Recommendation:** Map rustls errors to Go x509 messages for the common failures.
+- **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies. Some macOS platform-verifier failures still lack Go-compatible details. On the direct registry path, a non-TLS reply without an `HTTP/` prefix produces `http: server gave HTTP response to HTTPS client` where Docker says `tls: first record does not look like a TLS handshake`.
+- **Recommendation:** Use smolith's verifier and first-record access when available to match Docker's remaining platform errors and classify the direct reply. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
 
 - **Area:** engine · logs
-- **Where:** log capture
+- **Where:** `crates/ctrs/src/daemon/engine.rs` (`logfile::take` call), `crates/ctrs/src/daemon/logfile.rs` (capture timestamps)
 - **Problem:** macOS wall clock resolves 1 µs, so ctrs log timestamps have microsecond resolution where Docker has nanoseconds (CTRS-61, D21).
 - **Recommendation:** Stamp container output in the guest and carry the stamp on the wire (additive).
 - **Fix with:** reference-parity
@@ -112,7 +112,7 @@ Next: 251
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 
 - **Area:** engine · api
-- **Where:** container and image inspect
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
 - **Problem:** ExecIDs, Binds, VolumesFrom, the three *Path fields, SandboxID/SandboxKey, image Metadata and the image ID policy still differ (rest of CTRS-75, D21).
 - **Recommendation:** Fill each field as moby does; decide whether image IDs follow Docker containerd store (manifest or index digest).
 - **Fix with:** reference-parity
@@ -130,27 +130,27 @@ Next: 251
 ### CTRS-198 · P4 · D23 small gaps: ImageManifestDescriptor after rmi, plain-500 error model
 
 - **Area:** engine · api
-- **Where:** attach, h12tiny pilot, container inspect, error types
-- **Problem:** ImageManifestDescriptor disappears from container inspect once the image is removed (moby keeps it); moby plain-500 refusals ride on Error::Io (D23). Attach detach keys and the h12tiny pilot version were fixed on 2026-11-30.
-- **Recommendation:** Record the manifest descriptor in the container record at create (an additive optional field; record format is a stable contract, so decide the field first) and give plain refusals their own error variant (needs a match arm in crates/ctrs/src/daemon/builder.rs:1480 as well as api.rs).
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`, error response mapping); `crates/ctrs/src/daemon/engine.rs` (`Error`); `crates/ctrs/src/daemon/builder.rs` (build error formatting)
+- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. Docker-compatible HTTP 500 refusals, such as the interface-specific sysctl refusal, use `Error::Io`.
+- **Recommendation:** Agree on an additive optional container-record field for the manifest descriptor, then record it at create. Give the explicit HTTP 500 refusals their own error variant and update the API and builder error mappings.
 - **Fix with:** reference-parity
 - **Effort:** S
 
 ### CTRS-207 · P4 · Measure the guest-initiated fallback relay
 
 - **Area:** perf · ports
-- **Where:** daemon ports.rs dial-back
+- **Where:** `crates/ctrs/src/daemon/ports.rs` (`dial_back`); [native performance roadmap](docs/roadmap.md#campaign-native-performance)
 - **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
-- **Recommendation:** Paired, interleaved measurement on a quiet host per docs/performance.
+- **Recommendation:** When performance work resumes, run paired, interleaved connection-rate and throughput comparisons on a quiet host. Use `CTRS_TEST_NO_NAT_LEGS` to select the fallback route.
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-220 · P4 · Client: --umask range, hooks after a failed client init, zstd skippable frames
+### CTRS-220 · P4 · Client rejects octal --umask values above 0777
 
 - **Area:** client
-- **Where:** crates/ctrs/src/docker_client/commands/copts.rs (--umask), network commands' hook path, crates/ctrs/src/archive_decode.rs zstd detection
-- **Problem:** Found by the CTRS-189 lane against Docker CLI 29.10.0: ctrs client accepts only --umask 0000-0777 where Docker accepts any octal; network commands run plugin hooks after a client-initialization failure, where Docker does not; zstd skippable-frame detection deviates from go-archive's DetectCompression.
-- **Recommendation:** Match Docker for each, with offline cases against the pinned CLI.
+- **Where:** `crates/ctrs/src/docker_client/commands/copts.rs` (`check_umask`)
+- **Problem:** The native client restricts `--umask` to 0000–0777. Docker CLI 29.10.0 accepted octal values above 0777 in the CTRS-189 comparison.
+- **Recommendation:** Match the pinned Docker CLI's parsing and range behavior, and cover the boundary with offline comparisons.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -171,20 +171,20 @@ Next: 251
 - **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
 - **Fix with:** root-cause
 - **Effort:** S
-### CTRS-227 · P4 · Recheck conformance fixtures that describe 6.18.58 behaviour on 7.3.7
+### CTRS-227 · P4 · Recheck the conformance localnet fixture on the current guest kernel
 
 - **Area:** tests · conformance
 - **Where:** conformance/fixtures/netns-localnet.sh:7, conformance/fixtures/README.md:26
-- **Problem:** Two conformance fixtures state guest behaviour as observed on Linux 6.18.58; the guest moved to 7.3.7 (CTRS-223) and they were not re-run.
-- **Recommendation:** Run the fixtures on the 7.3.7 guest and update the stated behaviour and version.
+- **Problem:** The localnet fixture and its README both describe behavior observed on Linux 6.18.58. The default guest kernel is 7.3.7, and neither location cites a rerun on that version.
+- **Recommendation:** Run the fixture on the default guest kernel and update the behavior and version in both locations.
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-236 · P4 · A release qualification cell needs more pulls than Docker Hub serves anonymously
+### CTRS-236 · P4 · Release qualification omits the remaining Docker Hub pull budget
 
 - **Area:** tests · release qualification
 - **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** Each cell starts two empty engines, and each suite pulled its images into both. Docker Hub serves 100 anonymous pulls an hour to an IPv4 address or IPv6 /64, shared by every engine and lane behind it. `--images` loads the suites' base images into every engine from one archive made from public.ecr.aws, and `preload` now tries a rate-limited pull again every 60 s, up to 5 tries. Measured on `release-29c194f1`: with the archive the Docker Hub budget was no longer the limit (threadripper had 99 of 100 left after the whole amd64 cell and 100 after the emulation cell; the macOS cell and an isolated engine's probes and buildx export left 83 on the address m1-max shares). The suites' own pull checks still reach Docker Hub, and a cell's report does not say how much of the budget it left, so a cell that runs out cannot be told from one that failed.
+- **Problem:** `--images` preloads the suites' base images into both engines from one archive. The qualifier's archive-building step retries rate-limited pulls every 60 s for up to five attempts. In the `release-29c194f1` run, each cell using the archive finished with anonymous pulls remaining. The suites' pull checks still reach Docker Hub, and the per-cell report omits the remaining budget needed to diagnose rate-limit failures.
 - **Recommendation:** Report Docker Hub's remaining budget in each cell's report (a `HEAD` of `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an anonymous token spends no pull). If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both; the fleet's oci.17166969.xyz serves only published repositories, not a pull-through.
 - **Fix with:** none
 - **Effort:** S
@@ -201,7 +201,7 @@ Next: 251
 ### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
 
 - **Area:** tests · release qualification
-- **Where:** tests/compat-semantics.sh:3184-3212 (api-images-manifest-identity-1.54, api-image-identity-1.53); tests/release/qualify_release.py (--images)
+- **Where:** `tests/compat-semantics.sh:3205` (`api-images-manifest-identity-1.54`) and `:3228` (`api-image-identity-1.53`); `tests/release/qualify_release.py` (`--images`)
 - **Problem:** With `--images` the suites' alpine:3.23 is loaded, not pulled, so neither engine records a docker.io pull source for it. Docker's BuildKit then resolves `FROM alpine:3.23` from Docker Hub during the suite's build sections and labels the engine's content, which gives the image `Identity.Pull` docker.io/library/alpine; ctrs's builder keeps its own content store and leaves the engine's image untouched. Shown on 2026-12-05 against Docker 29.5.2 and `release-29c194f1`: after load both report `Identity: null`, after a classic build both still null, after `docker buildx build` Docker reports docker.io/library/alpine and ctrs null. Both checks therefore fail on the candidate only and `qualify_release.py` reports them as blockers in the macOS and amd64 cells, although a pulled image passes them on both engines.
 - **Recommendation:** Owner decision: either make the API section pull `$I` from `$PULL_HOST` before the identity checks, so they test a pull's identity and not a build's side effect (one Docker Hub pull per engine), or record a builder-resolved base image's source on the engine's content as Docker does. Acceptance: with `--images` both checks agree on the candidate and the reference.
 - **Fix with:** none
