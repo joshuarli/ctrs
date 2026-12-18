@@ -37,15 +37,6 @@ Next: 259
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
-
-- **Area:** tests · release qualification
-- **Where:** tests/release/qualify_release.py (macos, `--plugins`)
-- **Problem:** The macos cell links every `docker-*` file of `--plugins` (default ~/.docker/cli-plugins) into its private DOCKER_CONFIG without running them. On m1-max `docker-compose` was a symlink to a removed OrbStack path, so `docker compose` answered `unknown shorthand flag: 'p' in -p` and six e2e checks (`compose-up`, `-port`, `-dns`, `-ps`, `-down`, `compose-multi-net`) blocked `release-4a262b94` for a host fault (2026-12-18).
-- **Recommendation:** Before starting an engine, run `docker compose version` and `docker buildx version` with the cell's DOCKER_CONFIG and refuse, naming the plugin, when either fails.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-253 · P4 · The suites' public.ecr.aws pulls are not retried when the registry answers 429
 
 - **Area:** tests · release qualification
