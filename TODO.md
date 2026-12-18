@@ -37,41 +37,14 @@ Next: 252
 - **Fix with:** dead-code-archaeology
 - **Effort:** M
 
-### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
-
-- **Area:** build inputs
-- **Where:** `guest/kernel/build.sh:6` and `:15`, `scripts/ci/kernel-source.sh:11` and `:15`, `bench/native/assets.lock` (`w6_zlib`, `w7_httpie`), `bench/install-ubuntu.sh`
-- **Problem:** The guest kernel tarball (`linux-$KVER.tar.xz`, 7.3.7 since CTRS-223) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
-- **Recommendation:** Add the kernel tarball (version, URL, sha256, size, `license: GPL-2.0-only`) to `sources.lock.json`. Fetch it on the host with `buildlib.locks.fetch_input` and mount it into the kernel build container, and read KVER from the lock in `build.sh` and `kernel-source.sh`. Move the bench source pins the same way. Accept: `cargo xtask kernel` and the release workflow's source archive build from the verified tarball, and a corrupted tarball fails with buildlib's size or hash error. The release workflow changes need the owner's go-ahead.
-- **Fix with:** single-source-of-truth
-- **Effort:** M
-
-### CTRS-81 · P3 · Native Linux qualification lacks a usable disk and io controller for kernel-effect checks
-
-- **Area:** tests · reference
-- **Where:** `tests/compat-semantics.sh:61-74` (`DISK` and `have_io_weight`); `tests/release/qualify_release.py` (`linux`); threadripper
-- **Problem:** The Linux release cell already runs its reference dockerd on the host kernel. The 2026-12-05 qualification host, threadripper, lacked the io controller (CTRS-214), so the blkio weight checks skipped. The suites run in privileged containers with an overlay root, so disk detection falls back to `/dev/vda`. The candidate's throttle check failed with `stat /dev/vda: no such file or directory`, and the reference container has the same overlay layout.
-- **Recommendation:** Let the linux cell name the host's root disk to the suite (an environment override of `DISK`, which a privileged container can open), and run the cell's resources and update sections on a host whose kernel has the io controller.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
 - **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
-- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
+- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 (CTRS-175's `Output` stamp is additive and landed), and compare against a paired baseline on the same host.
 - **Fix with:** architect
 - **Effort:** M
-
-### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
-
-- **Area:** tests · Linux host kernel
-- **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
-- **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host. Rechecked 2026-12-15: threadripper still runs `7.2.9-2-stable` with no `/dev/userfaultfd` and no `vm.unprivileged_userfaultfd` sysctl, so the userfaultfd and dnotify findings stand. The root `/sys/fs/cgroup/cgroup.controllers` does list `io`, so the `cgroup-io-weight` failure comes from the controller not being delegated to the container's cgroup, not from the kernel; check `cgroup.subtree_control` along the container's path before treating it as a kernel gap.
-- **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
-- **Fix with:** none
-- **Effort:** S
 
 ### CTRS-248 · P3 · buildx --load from a docker-container builder fails after a long layer export
 
@@ -104,44 +77,26 @@ Next: 252
 
 - **Area:** client · registry
 - **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
-- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies. Some macOS platform-verifier failures still lack Go-compatible details. On the direct registry path, a non-TLS reply without an `HTTP/` prefix produces `http: server gave HTTP response to HTTPS client` where Docker says `tls: first record does not look like a TLS handshake`.
-- **Recommendation:** Use smolith's verifier and first-record access when available to match Docker's remaining platform errors and classify the direct reply. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed.
+- **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
-
-- **Area:** engine · logs
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (`logfile::take` call), `crates/ctrs/src/daemon/logfile.rs` (capture timestamps)
-- **Problem:** macOS wall clock resolves 1 µs, so ctrs log timestamps have microsecond resolution where Docker has nanoseconds (CTRS-61, D21).
-- **Recommendation:** Stamp container output in the guest and carry the stamp on the wire (additive).
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 
 - **Area:** engine · api
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
-- **Problem:** ExecIDs, Binds, VolumesFrom, the three *Path fields, SandboxID/SandboxKey, image Metadata and the image ID policy still differ (rest of CTRS-75, D21).
-- **Recommendation:** Fill each field as moby does; decide whether image IDs follow Docker containerd store (manifest or index digest).
+- **Problem:** Done: `ExecIDs` (the container's execs not yet exited, null for none) and image `Metadata` (always present; `LastTagTime` is the image's arrival time, not Docker's last tag time, and zero for a built image). Still differing, with Docker 29.9.0's values read from a live engine (read-only): `HostConfig.Binds` (the `-v` strings as given, null for none) and `VolumesFrom` (as given) need those lists kept as given, which is an additive defaulted field of `containers.json` (an on-disk change, as CTRS-75's and CTRS-152's were); `ResolvConfPath`, `HostnamePath` and `HostsPath` (`/var/lib/docker/containers/ID/resolv.conf`, `hostname`, `hosts`) and `NetworkSettings.SandboxID` (64 hex) and `SandboxKey` (`/var/run/docker/netns/` and 12 hex) name host files and namespaces that ctrs does not keep on the host; and the image ID policy (Docker's containerd store answers the manifest or index digest, ctrs the config digest).
+- **Recommendation:** Owner decisions: (1) the additive `Declared` fields for Binds and VolumesFrom, with the CTRS-198 descriptor; (2) whether the five path and sandbox fields show a path ctrs would own (a per-container directory with real `resolv.conf`, `hostname` and `hosts` files) or stay unset; (3) whether image IDs follow the containerd store's manifest or index digest. Then fill each as moby does and keep the field order in `shape.rs`.
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-197 · P4 · Image Identity lacks the Signature part
-
-- **Area:** engine · images
-- **Where:** image inspect Identity
-- **Problem:** API 1.53 Identity carries Pull and (since 2026-11-30) Build, but not Signature: moby fills it only by verifying sigstore bundles and simple signing (daemon/containerd image_identity.go imageIdentity policyVerifier), which needs a signature-verification dependency ctrs does not have (D23).
-- **Recommendation:** Decide whether to take a sigstore verification dependency (vet maintenance, weight, license); if yes, fill Signature from referrers (D24) as moby does; if no, record the refusal as permanent in docs/compatibility.md.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-198 · P4 · D23 small gaps: ImageManifestDescriptor after rmi, plain-500 error model
+### CTRS-198 · P4 · D23 small gap: ImageManifestDescriptor after rmi
 
 - **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`, error response mapping); `crates/ctrs/src/daemon/engine.rs` (`Error`); `crates/ctrs/src/daemon/builder.rs` (build error formatting)
-- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. Docker-compatible HTTP 500 refusals, such as the interface-specific sysctl refusal, use `Error::Io`.
-- **Recommendation:** Agree on an additive optional container-record field for the manifest descriptor, then record it at create. Give the explicit HTTP 500 refusals their own error variant and update the API and builder error mappings.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`); the container record in `crates/ctrs/src/daemon/engine.rs`
+- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. (The plain-500 half of this ticket is done: explicit Docker-worded refusals use `Error::Internal`, not `Error::Io`.)
+- **Recommendation:** Owner decision: an additive optional container-record field for the manifest descriptor, recorded at create and read as before when absent (old records and old engines stay readable), changes an on-disk format that AGENTS.md calls stable. If agreed, add the field, record it at create, and prefer it over the image-store lookup in `container_inspect`; prove with create, `rmi -f`, inspect on a private engine against Docker.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -154,32 +109,6 @@ Next: 252
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-220 · P4 · Client rejects octal --umask values above 0777
-
-- **Area:** client
-- **Where:** `crates/ctrs/src/docker_client/commands/copts.rs` (`check_umask`)
-- **Problem:** The native client restricts `--umask` to 0000–0777. Docker CLI 29.10.0 accepted octal values above 0777 in the CTRS-189 comparison.
-- **Recommendation:** Match the pinned Docker CLI's parsing and range behavior, and cover the boundary with offline comparisons.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-221 · P4 · cargo clippy --features h12tiny fails on three lints
-
-- **Area:** build · lint
-- **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
-- **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
-- **Recommendation:** Fix the three lints and lint the feature build too.
-- **Fix with:** none
-- **Effort:** S
-### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
-
-- **Area:** guest · kernel
-- **Where:** guest/kernel/ctrs.config (CONFIG_HZ, unset so 250); xtask/src/main.rs guest_kernel_leaves_out_unpromoted_options (CONFIG_HZ_1000)
-- **Problem:** Linux stores socket timeouts in jiffies and rounds up, so on the guest a 50,000 us SO_RCVTIMEO reads back as 52,000 us (python:3.13-alpine on a 7.3.7 guest, 2026-12-05). Kernels built with HZ=100 or HZ=1000 read it back exactly. bctl's native syscall_edges reference checks the exact value (`sk-unix-rcvtimeo-eagain`), so it fails on the macOS engine once CTRS-232's AF_UNIX OOB check passes. The same fixture also fails 22 checks by design: AF_VSOCK sockets and the always-on seccomp boundary filter (`sc-get-seccomp-0`, `vs-*`), which are ctrs's security boundary and stay.
-- **Recommendation:** Owner decision: keep HZ=250 (Debian's arm64 default; CONFIG_HZ_1000 was rejected for the guest and needs a new recorded decision) and have bctl's fixture accept a tick-rounded timeout, or select HZ=100 or HZ=1000 with a measured cost. Either way bctl's syscall_edges native row also needs its vsock and seccomp-mode rows taken out of the macOS run.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
 
 - **Area:** guest · kernel · virtiofs
@@ -188,7 +117,6 @@ Next: 252
 - **Recommendation:** Extend 0023's override to `FUSE_OPEN` of a regular file (owner read for a read open, owner write for a write open) and to the directory-changing requests (owner write and search on the parent), keeping its rule that only an access the guest already allowed is retried and only owner bits are added; `fuse_open` can already hold the inode lock for a truncating open, so the file path cannot take it again. Add a `tests/e2e.sh` case for each.
 - **Fix with:** root-cause
 - **Effort:** M
-
 
 ### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
 

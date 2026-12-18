@@ -2,8 +2,11 @@
 # Builds ctrs's guest kernel: allnoconfig + ctrs.config, no modules.
 # The arm64 Image for Apple silicon. KPAGES=16k: the opt-in 16 KiB base-page kernel, from
 # ctrs.config with its 4 KiB page line replaced by ctrs-16k.config.
+# Run it through `cargo xtask kernel`: the host fetches the kernel tarball that
+# sources.lock.json pins, checks its size and SHA-256, mounts it at /inputs and
+# passes its version in KVER, so the lock is the only record of either.
 set -eu
-KVER="${KVER:-7.3.7}"
+KVER="${KVER:?KVER is the pinned kernel version; run this through cargo xtask kernel}"
 KPAGES="${KPAGES:-4k}"
 case "$KPAGES" in
   4k) image=Image kconfig=.config ;;
@@ -12,7 +15,7 @@ case "$KPAGES" in
 esac
 apk add --no-cache bc bison diffutils elfutils-dev findutils flex gawk linux-headers lz4 make pahole patch perl xz >/dev/null
 cd /build
-[ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; curl -fsSL -o "linux-$KVER.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz" && tar xJf "linux-$KVER.tar.xz" && rm "linux-$KVER.tar.xz"; }
+[ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; tar xJf "/inputs/linux-$KVER.tar.xz"; }
 cd "linux-$KVER"
 # ctrs's kernel patches. On a cached tree, reverse them newest first (later
 # patches change files earlier ones create), then apply them all in order.

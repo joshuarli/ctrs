@@ -318,7 +318,7 @@ fn value_string(type_name: &str, values: &[&str]) -> Option<String> {
             Some(format!("[{}]", ulimits.join(" ")))
         }
         "umask" => {
-            let mask = u32::from_str_radix(values.last()?, 8).ok()?;
+            let mask = super::commands::copts::umask(values.last()?).ok()?;
             let octal = format!("{mask:o}");
             Some(format!("0{octal:0>3}"))
         }

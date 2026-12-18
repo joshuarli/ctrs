@@ -89,7 +89,12 @@ pub enum Msg<'a> {
     /// then any number of `Output`, then `Exited`.
     Run(RunSpec<'a>),
     Started { id: &'a str, pid: u32 },
-    Output { id: &'a str, stream: Stream, data: &'a [u8] },
+    /// A chunk of a process's output. `time_ns` is the guest's wall clock (Unix
+    /// nanoseconds) when it read the chunk, a trailing field: 0 from an agent that
+    /// does not stamp, which the host then stamps itself, and ignored by a host
+    /// that does not read it. The Mac clock resolves 1 us, the guest's 1 ns, and
+    /// Docker's log timestamps are nanoseconds.
+    Output { id: &'a str, stream: Stream, data: &'a [u8], time_ns: u64 },
     Exited(Exited<'a>),
     /// Host → guest: send `signal` to the container's process. No reply;
     /// the effect shows up as `Exited`.
@@ -1229,10 +1234,11 @@ impl Msg<'_> {
                 put_str(o, id);
                 put_u32(o, pid);
             }),
-            Msg::Output { id, stream, data } => frame(out, kind::OUTPUT, |o| {
+            Msg::Output { id, stream, data, time_ns } => frame(out, kind::OUTPUT, |o| {
                 put_str(o, id);
                 o.push(stream as u8);
                 put_bytes(o, data);
+                put_u64(o, time_ns);
             }),
             Msg::Kill { id, signal } => frame(out, kind::KILL, |o| {
                 put_str(o, id);
@@ -1532,7 +1538,10 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 1 => Stream::Stdout,
                 _ => Stream::Stderr,
             };
-            Msg::Output { id, stream, data: r.bytes()? }
+            let data = r.bytes()?;
+            // Absent from an older agent.
+            let time_ns = if r.remaining() >= 8 { r.u64()? } else { 0 };
+            Msg::Output { id, stream, data, time_ns }
         }
         kind::EXITED => Msg::Exited(Exited {
             id: r.str()?,
@@ -1666,7 +1675,8 @@ mod tests {
         round(Msg::LayerFetch(LayerFetch { path: "/mnt/mac/x/blobs/sha256/ab", digest: "sha256:ab", media_type: "x+gzip", size: 9 }));
         round(Msg::LayerStored(LayerStored { unpacked_bytes: 1, elapsed_ns: 2 }));
         round(Msg::Started { id: "c1", pid: 42 });
-        round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
+        round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n", time_ns: 1_792_800_000_123_456_789 });
+        round(Msg::Output { id: "c1", stream: Stream::Stdout, data: b"", time_ns: 0 });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
         round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));
         // An older agent's Exited, without the flag, reads as not killed for memory.
@@ -1823,6 +1833,30 @@ mod tests {
         let six = CpuSet::first(6);
         assert!(CpuSet::parse("1,3").unwrap().is_subset(&six));
         assert!(!CpuSet::parse("0-63").unwrap().is_subset(&six));
+    }
+
+    /// The guest's stamp on an `Output` is a trailing field (CTRS-175): an older agent's
+    /// frame, which has none, reads as unstamped, and a stamped frame is the older
+    /// layout with eight bytes more, which an older host (reading the layout it knows, and
+    /// no `Output` decoder checks for bytes after it) takes whole.
+    #[test]
+    fn output_time_is_an_additive_trailing_field() {
+        let mut buf = Vec::new();
+        Msg::Output { id: "c1", stream: Stream::Stdout, data: b"hi\n", time_ns: 1_792_800_000_123_456_789 }.encode(&mut buf);
+        // What an agent without the stamp wrote: id, stream, data.
+        let mut older = Vec::new();
+        older.extend_from_slice(&2u32.to_le_bytes());
+        older.extend_from_slice(b"c1");
+        older.push(Stream::Stdout as u8);
+        older.extend_from_slice(&3u32.to_le_bytes());
+        older.extend_from_slice(b"hi\n");
+        assert_eq!(&buf[HEADER..buf.len() - 8], &older[..], "the older layout is a prefix");
+        assert_eq!(buf[buf.len() - 8..], 1_792_800_000_123_456_789u64.to_le_bytes());
+        let unstamped = &buf[..buf.len() - 8];
+        assert_eq!(decode(unstamped).unwrap(), Msg::Output { id: "c1", stream: Stream::Stdout, data: b"hi\n", time_ns: 0 }, "no stamp reads as 0");
+        let mut newer = buf.clone();
+        newer.extend_from_slice(&[7; 5]);
+        assert_eq!(decode(&newer).unwrap(), Msg::Output { id: "c1", stream: Stream::Stdout, data: b"hi\n", time_ns: 1_792_800_000_123_456_789 }, "later fields are ignored");
     }
 
     #[test]

@@ -108,7 +108,19 @@ cargo xtask linux     # ctrs and ctrs-init as static musl binaries (Linux host b
 `CARGO_ENCODED_RUSTFLAGS=""` is required on hosts whose global cargo config
 injects `-B` flags for musl targets; see docs/decisions.md.
 
-The guest kernel builds with Clang and LLD from the fleet musl image.
+The guest kernel builds with Clang and LLD from the fleet musl image. Its
+source tarball is the `linux` input of `sources.lock.json` (version, URL, size,
+SHA-256): `cargo xtask kernel` fetches it on the host through
+`sh bootstrap/buildlib-run -- scripts/fetch-input.py linux` into
+`~/.cache/ctrs-inputs` (`CTRS_INPUTS_DIR` overrides), where buildlib refuses a
+download or an existing file that misses the pinned size or SHA-256, and mounts
+it read-only into the build container. `build.sh` takes the version from
+`KVER`, which `cargo xtask kernel` sets from the lock, and downloads nothing.
+`scripts/ci/kernel-source.sh` (the GPL source archive) uses the same fetch. To
+move to a new kernel, change that one entry; the fetch then needs the host to
+run buildlib's pinned Python (see Linux development setup). The benchmark
+source archives (`zlib`, `hyperfine`, `httpie`) and the Ubuntu benchmark host's
+tools (`bench/install-ubuntu.sh`) are pinned in the same file.
 
 `cargo xtask kernel --page-size 16k` builds the opt-in 16 KiB base-page
 kernel, `guest/out/Image-16k`, beside the default one. Its config is
@@ -405,7 +417,7 @@ seconds for 201 tests. The first W2 selection ran 32 tests in 1.630 seconds;
 W8/resources costs and timeout adequacy remain unmeasured.
 
 `make test` runs the Rust workspace tests and full Python discovery, as CI does on
-pull requests; `make lint` refuses conflict-marker lines in tracked text files and runs clippy over all targets. The ceilings below govern
+pull requests; `make lint` refuses conflict-marker lines in tracked text files and runs clippy over all targets with default features. The off-by-default `h12tiny` pilot feature is linted with `cargo clippy -p ctrs --features h12tiny --all-targets -- -D warnings` (clean since CTRS-221; `make lint` does not run it yet). The ceilings below govern
 iteration inside a lane, not that gate.
 
 Verification ceilings: **Edit** is a changed module plus `test_checks.py`;
@@ -498,15 +510,39 @@ a test never reaches a live ctrs. Every cell refuses to start below
 when it ends or is interrupted, unless `--keep`.
 
 The Linux reference runs on the host's own kernel, so kernel effects compare
-on a native kernel, within what that kernel has: threadripper's lacks the
-io controller (CTRS-214), so the blkio checks skip there. The suites run
-inside the cell's containers, whose root is an overlay, so the device
-throttle checks look for `/dev/vda`, which the host lacks, and fail; the
-reference's container has the same root (CTRS-81). The macOS reference
+on a native kernel, within what that kernel has. The suites run inside the
+cell's containers, whose root is an overlay, so the cell gives each engine
+a loop-backed ext4 disk (32 GiB, sparse, in the container's layer) mounted
+over its Docker root (`/var/lib/ctrs` for the candidate, `/var/lib/docker` for
+the reference) before the engine starts, switches that loop device to the BFQ
+scheduler, and names it to the suite in `CTRS_TEST_DISK`. The device
+throttle and blkio checks then act on the disk the containers' writes reach,
+the same way on both engines and on any host with a loop driver; the cell
+stops with a message when it cannot attach one. `compat-semantics.sh` reads
+the blkio weight from `io.weight` (iocost) or, when the kernel has BFQ and no
+iocost, from `io.bfq.weight`, where runc and ctrs write it. On threadripper
+(`7.2.9-2-stable`, Alpine) `resources` and `update` ran 66 checks with none
+skipped (CTRS-81, CTRS-214). Without `CTRS_TEST_DISK` the suite names the
+host's root disk, or `/dev/vda` in the VM. The macOS reference
 shares the guest kernel and the Mac file transport: e2e's Mac-boundary
 checks run against the release alone there, and every e2e failure blocks.
 Use disposable engines only: never point a cell at a live engine, its data
 root or its socket.
+
+What threadripper's kernel lacks is recorded here and is not worked around
+(CTRS-214, 2026-12-18, from `/boot/config-7.2.9-2-stable` and a privileged
+container): no `CONFIG_USERFAULTFD` and no `CONFIG_DNOTIFY`, so
+`kernel-syscall-userfaultfd` and `kernel-syscall-dnotify` skip in `e2e.sh`
+(CRIU-style userfaultfd workloads and dnotify users such as Samba stay
+unqualified on this host); and no `CONFIG_BLK_CGROUP_IOCOST`, so there is no
+`io.weight` and `kernel-cgroup-io-weight` skips. Its io controller is
+otherwise present and delegated: a container's cgroup has `io.max`
+(`CONFIG_BLK_DEV_THROTTLING`), `io.latency` and `io.bfq.weight`
+(`CONFIG_IOSCHED_BFQ`; its NVMe disk uses the `none` scheduler, so BFQ weights
+take effect only on a device switched to it, as the cell does for its loop
+disk). Earlier notes called the controller undelegated; it is the iocost file
+that is missing. Enabling these options is a change to the host's kernel and
+is the owner's.
 
 A check that fails on both engines is listed and does not block, so a
 reference failure hides the release's result for that check. The macOS

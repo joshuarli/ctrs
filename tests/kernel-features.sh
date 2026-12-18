@@ -55,6 +55,17 @@ elif which == "tagged-addr":
     check(not arm or libc.prctl(56, 0, 0, 0, 0) >= 0)
 elif which == "ptracer-any":
     check(libc.prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0) == 0)
+elif which == "sock-timeout-tick":
+    # Linux keeps a socket timeout in jiffies, rounded up, so it reads back up to one tick high
+    # (4 ms at the guest's HZ=250, CTRS-239); more would mean a slower tick than the guest's.
+    import socket, struct
+    for opt in (socket.SO_RCVTIMEO, socket.SO_SNDTIMEO):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, opt, struct.pack("ll", 0, 50000))
+        sec, usec = struct.unpack("ll", s.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("ll")))
+        got = sec * 1000000 + usec
+        if not 50000 <= got < 54000:
+            sys.exit(f"50000 us read back as {got} us")
 elif which == "unix-oob":
     import socket
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -66,7 +77,7 @@ elif which == "unix-oob":
     if got != b"!":
         sys.exit(f"out-of-band byte came back as {got!r}")
 PY
-for c in process_vm_readv tid-address kcmp userfaultfd dnotify tagged-addr ptracer-any unix-oob; do run "syscall-$c" python3 /tmp/sys.py "$c"; done
+for c in process_vm_readv tid-address kcmp userfaultfd dnotify tagged-addr ptracer-any unix-oob sock-timeout-tick; do run "syscall-$c" python3 /tmp/sys.py "$c"; done
 run loop-device sh -c 'f=$(losetup -f) && truncate -s 1M /tmp/loop.img && losetup "$f" /tmp/loop.img && losetup -d "$f"'
 
 # nftables expressions (issue #14's list first)
