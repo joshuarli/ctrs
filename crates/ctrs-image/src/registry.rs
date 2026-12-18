@@ -217,6 +217,34 @@ fn ok(resp: crate::transport::Response, url: &str) -> Result<crate::transport::R
     Err(Error::Status { url: url.to_owned(), status, body })
 }
 
+/// Where a pull also sends each layer's bytes as they download, so the
+/// layer can be unpacked while the rest of it arrives.
+pub trait LayerTee: Sync {
+    /// A sink for one download of `layer`, or None to send it nowhere.
+    fn open(&self, layer: &Layer) -> Option<Box<dyn LayerSink>>;
+}
+
+/// One download's bytes, in order. A sink dropped without
+/// [`LayerSink::verified`] saw a download that failed, restarted from its
+/// first byte, or did not match its digest: whatever it made of the bytes
+/// must be thrown away.
+pub trait LayerSink: Send {
+    /// The next bytes of the blob. After an error the sink gets no more.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// The sink has had every byte, and the blob matched its digest.
+    fn verified(self: Box<Self>);
+}
+
+/// A pull that sends its layers nowhere else.
+#[derive(Debug)]
+pub struct NoTee;
+
+impl LayerTee for NoTee {
+    fn open(&self, _: &Layer) -> Option<Box<dyn LayerSink>> {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Progress {
     /// The registry has the reference: its manifest or index is here.
@@ -633,24 +661,26 @@ impl Client {
         platform: &Platform,
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<Image, Error> {
-        self.pull_with(store, reference, platform, progress, &Cancel::new())
+        self.pull_with(store, reference, platform, progress, &NoTee, &Cancel::new())
     }
 
     /// [`Client::pull`] that `cancel` can stop from another thread: it then
     /// ends with [`Error::Cancelled`], its downloads stopped and no image
     /// recorded. Layers it finished stay in the store, for the next pull.
+    /// Each layer it downloads also goes to `tee` as it arrives.
     pub fn pull_with(
         &self,
         store: &Store,
         reference: &Reference,
         platform: &Platform,
         progress: &(dyn Fn(Progress) + Sync),
+        tee: &dyn LayerTee,
         cancel: &Cancel,
     ) -> Result<Image, Error> {
         if reference.registry == "docker.io" {
             for mirror in self.mirrors.as_slice() {
                 let client = self.mirror_client(mirror);
-                match client.pull_from_endpoint(store, reference, platform, progress, cancel) {
+                match client.pull_from_endpoint(store, reference, platform, progress, tee, cancel) {
                     Ok(image) => return Ok(image),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
@@ -658,7 +688,7 @@ impl Client {
                 }
             }
         }
-        self.pull_from_endpoint(store, reference, platform, progress, cancel)
+        self.pull_from_endpoint(store, reference, platform, progress, tee, cancel)
     }
 
     fn pull_from_endpoint(
@@ -667,6 +697,7 @@ impl Client {
         reference: &Reference,
         platform: &Platform,
         progress: &(dyn Fn(Progress) + Sync),
+        tee: &dyn LayerTee,
         cancel: &Cancel,
     ) -> Result<Image, Error> {
         let _on = cancel.enter();
@@ -750,7 +781,7 @@ impl Client {
                 let done = (|| -> Result<(), Error> {
                     if !lease.has_blob(&config.digest, config.size) {
                         // Bounded: the manifest declares the size, and a config is small.
-                        let result = self.download_with(&lease, reference, &config.digest, crate::store::MAX_CONFIG, &|_| {}, cancel)?;
+                        let result = self.download_with(&lease, reference, &config.digest, crate::store::MAX_CONFIG, &|_| {}, None, cancel)?;
                         if result != config.size {
                             return Err(Error::Manifest(format!("config {} is {result} bytes, the manifest says {}", config.digest, config.size)));
                         }
@@ -776,7 +807,7 @@ impl Client {
                             Ok(layer.size)
                         } else {
                             let on_bytes = |got| progress(Progress::Downloading { digest: layer.digest.clone(), got, size: layer.size });
-                            self.download_with(&lease, reference, &layer.digest, u64::MAX, &on_bytes, cancel)
+                            self.download_with(&lease, reference, &layer.digest, u64::MAX, &on_bytes, tee.open(layer), cancel)
                         };
                         match result {
                             Ok(bytes) => progress(Progress::LayerDone { digest: layer.digest.clone(), bytes, cached }),
@@ -867,7 +898,7 @@ impl Client {
         for (blob, statement) in m.config.iter().map(|c| (c, false)).chain(statements.map(|l| (l, true))) {
             let cached = lease.has_blob(&blob.digest, blob.size);
             if !cached {
-                let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
+                let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, None, cancel)?;
                 if got != blob.size {
                     return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
                 }
@@ -896,7 +927,7 @@ impl Client {
             let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
             for blob in m.config.iter().chain(m.layers.iter().flatten()) {
                 if !lease.has_blob(&blob.digest, blob.size) {
-                    let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, cancel)?;
+                    let got = self.download_with(lease, r, &blob.digest, blob.size, &|_| {}, None, cancel)?;
                     if got != blob.size {
                         return Err(Error::Manifest(format!("blob {} is {got} bytes, the manifest says {}", blob.digest, blob.size)));
                     }
@@ -942,7 +973,7 @@ impl Client {
     /// Streams one blob into the store under `lease`, verifying its digest. Returns its size.
     #[cfg(test)]
     fn download(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, on_bytes: &dyn Fn(u64)) -> Result<u64, Error> {
-        self.download_with(lease, r, digest, u64::MAX, on_bytes, &Cancel::new())
+        self.download_with(lease, r, digest, u64::MAX, on_bytes, None, &Cancel::new())
     }
 
     /// Downloads a blob, telling `on_bytes` how much has arrived every
@@ -951,8 +982,20 @@ impl Client {
     /// (a `Range` request; from the start if the server ignores it), as
     /// Docker retries a layer, up to [`BLOB_TRIES`] times in a row without
     /// progress. Refuses bodies over `max` bytes, and stops (removing what
-    /// it wrote) once `cancel` is.
-    fn download_with(&self, lease: &crate::store::Lease, r: &Reference, digest: &str, max: u64, on_bytes: &dyn Fn(u64), cancel: &Cancel) -> Result<u64, Error> {
+    /// it wrote) once `cancel` is. `sink` gets the bytes too, until a
+    /// write to it fails or the download starts over; it hears the blob was
+    /// verified only if it had all of it.
+    #[allow(clippy::too_many_arguments)]
+    fn download_with(
+        &self,
+        lease: &crate::store::Lease,
+        r: &Reference,
+        digest: &str,
+        max: u64,
+        on_bytes: &dyn Fn(u64),
+        mut sink: Option<Box<dyn LayerSink>>,
+        cancel: &Cancel,
+    ) -> Result<u64, Error> {
         let url = format!("{}/v2/{}/blobs/{digest}", self.api_base(r), r.repository);
         let mut out = lease.blob_writer(digest)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -966,9 +1009,11 @@ impl Client {
                 }
                 let resp = self.get_from(r, &url, got)?;
                 if got > 0 && resp.status != 206 {
-                    // The whole blob again: start over.
+                    // The whole blob again: start over, without the sink,
+                    // which has the bytes before.
                     out = lease.blob_writer(digest)?;
                     (got, told) = (0, 0);
+                    sink = None;
                 }
                 let remaining = max.saturating_sub(got);
                 let mut body = resp.into_reader().take(remaining.saturating_add(1));
@@ -982,6 +1027,11 @@ impl Client {
                         return Ok(());
                     }
                     out.write_all(&buf[..n])?;
+                    if let Some(s) = sink.as_mut()
+                        && s.write(&buf[..n]).is_err()
+                    {
+                        sink = None;
+                    }
                     got += n as u64;
                     if got > max {
                         return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidData, "body exceeds limit")));
@@ -993,7 +1043,13 @@ impl Client {
                 }
             })();
             match result {
-                Ok(()) => return Ok(out.finish()?),
+                Ok(()) => {
+                    let size = out.finish()?;
+                    if let Some(s) = sink {
+                        s.verified();
+                    }
+                    return Ok(size);
+                }
                 Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
                 Err(e) if transient(&e) => {
                     failed = if got > before { 1 } else { failed + 1 };
@@ -1954,6 +2010,88 @@ mod tests {
         no_range_case(test_client());
     }
 
+    /// What a sink saw: its bytes, and whether it heard the blob verified.
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<Mutex<(Vec<u8>, bool)>>);
+
+    impl LayerSink for Seen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().0.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn verified(self: Box<Self>) {
+            self.0.lock().unwrap().1 = true;
+        }
+    }
+
+    fn teed_download(serve: impl Fn(u64, &mut std::net::TcpStream) + Send + Sync + 'static, digest: &str) -> (Result<u64, Error>, Seen) {
+        let (host, served) = blob_server(serve);
+        let root = tmp_root("tee");
+        let store = Store::open(&root).unwrap();
+        let lease = store.lease();
+        let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
+        let seen = Seen::default();
+        let got = test_client().download_with(&lease, &r, digest, u64::MAX, &|_| {}, Some(Box::new(seen.clone())), &Cancel::new());
+        quit(&host);
+        served.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        (got, seen)
+    }
+
+    /// A layer's sink gets the blob in order across a resumed download and
+    /// hears it verified; one whose download started over, or whose blob
+    /// failed its digest, never does.
+    #[test]
+    fn a_sink_hears_verified_only_for_the_whole_blob_it_was_sent() {
+        let (data, digest) = blob();
+        let half = data.len() / 2;
+        let body = data.clone();
+        let (got, seen) = teed_download(
+            move |from, c| {
+                if from == 0 {
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let _ = c.write_all(&body[..half]);
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                } else {
+                    let rest = &body[from as usize..];
+                    let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n", rest.len(), body.len() - 1, body.len());
+                    let _ = c.write_all(rest);
+                }
+            },
+            &digest,
+        );
+        assert_eq!(got.unwrap(), data.len() as u64);
+        assert_eq!(*seen.0.lock().unwrap(), (data.clone(), true), "resumed: every byte once, in order, then verified");
+
+        let body = data.clone();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (got, seen) = teed_download(
+            move |_, c| {
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let _ = c.write_all(&body[..body.len() / 3]);
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                } else {
+                    let _ = c.write_all(&body);
+                }
+            },
+            &digest,
+        );
+        assert_eq!(got.unwrap(), data.len() as u64);
+        assert!(!seen.0.lock().unwrap().1, "a download that started over is not the sink's");
+
+        let body = data.clone();
+        let (got, seen) = teed_download(
+            move |_, c| {
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = c.write_all(&body);
+            },
+            &sha256_digest(b"another blob"),
+        );
+        assert!(got.is_err());
+        assert!(!seen.0.lock().unwrap().1, "a blob that failed its digest is never verified");
+    }
+
     fn never_arrives_case(client: Client) {
         let (_, digest) = blob();
         let (host, served) = blob_server(|_, c| {
@@ -1995,7 +2133,7 @@ mod tests {
         let cancel = Cancel::new();
         let result = {
             let _on = cancel.enter();
-            client.download_with(&lease, &r, &digest, u64::MAX, &|_| cancel.cancel(), &cancel)
+            client.download_with(&lease, &r, &digest, u64::MAX, &|_| cancel.cancel(), None, &cancel)
         };
         let peer_closed = closed_rx.recv_timeout(Duration::from_secs(1));
         quit(&host);

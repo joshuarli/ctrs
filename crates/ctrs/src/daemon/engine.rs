@@ -1075,10 +1075,13 @@ pub fn stop_wait(secs: i64) -> Duration {
 }
 
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
-/// manifest is read, or unpack a layer now in the store.
+/// manifest is read, or unpack a layer now in the store. `streamed` is the
+/// connection the guest unpacked the layer from as it downloaded, which
+/// answers whether it installed it; without one, or when it did not, the
+/// layer goes to the guest from the store.
 pub enum Downloaded {
     Wake,
-    Layer { digest: String, media_type: String },
+    Layer { digest: String, media_type: String, streamed: Option<super::vmlink::CopyPortStream> },
 }
 
 /// Where a layer is on its way into the guest.
@@ -1549,9 +1552,10 @@ impl Engine {
             ..Default::default()
         })
         .inspect_err(|e| crate::diag::error!("VM did not boot", error = e))?;
+        let agent_protocol = guest.hello.protocol;
         let (vm, conn) = guest.into_parts();
         let me = self.me.get().cloned().unwrap_or_default();
-        let vm = Arc::new(VmLink::new(vm, conn, move |ev| {
+        let vm = Arc::new(VmLink::new(vm, conn, agent_protocol, move |ev| {
             if let Some(engine) = me.upgrade() {
                 engine.on_event(ev);
             }
@@ -2491,15 +2495,31 @@ impl Engine {
     pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
         let mut failed = None;
         while let Ok(first) = downloads.recv() {
-            let batch: Vec<(String, String)> = std::iter::once(first)
-                .chain(downloads.try_iter())
-                .filter_map(|d| match d {
-                    Downloaded::Wake => None,
-                    Downloaded::Layer { digest, media_type } => Some((digest, media_type)),
-                })
-                .collect();
+            let mut batch: Vec<(String, String)> = Vec::new();
+            let mut streamed = Vec::new();
+            for d in std::iter::once(first).chain(downloads.try_iter()) {
+                match d {
+                    Downloaded::Wake => {}
+                    Downloaded::Layer { digest, media_type, streamed: Some(stream) } => streamed.push((digest, media_type, stream)),
+                    Downloaded::Layer { digest, media_type, streamed: None } => batch.push((digest, media_type)),
+                }
+            }
             if failed.is_some() {
                 continue;
+            }
+            for (digest, media_type, mut stream) in streamed {
+                on(&digest, LayerUnpack::Started);
+                match stream.reply() {
+                    Ok(()) => {
+                        crate::diag::debug!("layer streamed", digest = &digest[..digest.len().min(19)]);
+                        self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        on(&digest, LayerUnpack::Done);
+                    }
+                    Err(e) => {
+                        crate::diag::info!("streamed layer not installed; sending it from the store", digest = &digest[..digest.len().min(19)], error = e);
+                        batch.push((digest, media_type));
+                    }
+                }
             }
             let done = if batch.is_empty() { self.vm().map(drop) } else { self.ensure_layers_with(batch.iter().map(|(d, m)| (d.as_str(), m.as_str())), on) };
             failed = done.err();
@@ -2556,6 +2576,25 @@ impl Engine {
     /// guest does not answer within `wait`.
     fn measure_usage(&self, vm: &VmLink, wait: Duration) -> Option<Vec<String>> {
         self.unpacked.measure(&self.layers_changed, wait, &|wait| vm.usage(wait))
+    }
+
+    /// A connection the guest unpacks a layer from while it downloads, for
+    /// an awake VM whose agent takes one. None when the VM is asleep or
+    /// booting, which a download must not wait for, when the agent predates
+    /// streams, or when the connection could not be opened: the layer then
+    /// goes to the guest once in the store.
+    pub fn stream_layer(&self, digest: &str, media_type: &str, size: u64) -> Option<super::vmlink::CopyPortStream> {
+        let vm = match self.link.try_lock() {
+            Ok(link) => link.clone()?,
+            Err(std::sync::TryLockError::Poisoned(link)) => link.into_inner().clone()?,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if !vm.copy_port_streams() {
+            return None;
+        }
+        vm.open_stream(ctrs_proto::Msg::LayerBegin(ctrs_proto::LayerBegin { digest, media_type, size }))
+            .inspect_err(|e| crate::diag::info!("layer stream not opened; unpacking after the download", error = e))
+            .ok()
     }
 
     /// The share path and size for `digest`'s store blob when the virtiofs

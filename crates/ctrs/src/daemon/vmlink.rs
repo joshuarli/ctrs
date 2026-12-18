@@ -72,6 +72,8 @@ pub struct VmLink {
     _vm: Mutex<Vm>,
     /// Opens vsock streams without that mutex, so connects run side by side.
     connector: ctrs_vmm::Connector,
+    /// The protocol the agent said it speaks in its `Hello`.
+    agent_protocol: u16,
 }
 
 impl std::fmt::Debug for VmLink {
@@ -163,7 +165,7 @@ fn usage_lines(lines: ctrs_proto::StrList<'_>) -> Option<Vec<String>> {
 impl VmLink {
     /// Starts the reader thread. `on_event` runs on that thread, so it must
     /// not block for long: it holds up every reply behind it.
-    pub fn new(vm: Vm, conn: File, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
+    pub fn new(vm: Vm, conn: File, agent_protocol: u16, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
         // Bulk guest→host streams (exec output, cp out) are bounded by the
         // socket buffers on both ends; give them room before the reader
         // starts draining.
@@ -245,6 +247,7 @@ impl VmLink {
             usage,
             connector: vm.connector(),
             _vm: Mutex::new(vm),
+            agent_protocol,
         })
     }
 
@@ -570,6 +573,26 @@ impl VmLink {
         self.connector.connect(port)
     }
 
+    /// Whether the agent takes a streamed layer on a copy-port connection;
+    /// an older one does not.
+    pub fn copy_port_streams(&self) -> bool {
+        self.agent_protocol >= ctrs_proto::COPY_PORT_STREAMS_SINCE
+    }
+
+    /// A connection to the agent's copy port opened with `first`, a
+    /// `LayerBegin` frame, for an agent that takes it.
+    pub fn open_stream(&self, first: Msg<'_>) -> io::Result<CopyPortStream> {
+        if !self.copy_port_streams() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the agent predates copy-port streams"));
+        }
+        let vsock = self.connect(ctrs_proto::COPY_PORT)?;
+        let mut file = File::from(vsock.fd.try_clone()?);
+        let mut out = Vec::new();
+        first.encode(&mut out);
+        file.write_all(&out)?;
+        Ok(CopyPortStream { file, _vsock: vsock })
+    }
+
     pub fn stats(&self) -> io::Result<Stats> {
         match self.call(|o| Msg::StatsRequest.encode(o), None)? {
             Reply::Stats(s) => Ok(s),
@@ -626,6 +649,28 @@ fn started(r: Reply) -> io::Result<u32> {
     match r {
         Reply::Started(pid) => Ok(pid),
         other => Err(io::Error::other(format!("expected Started, got {other:?}"))),
+    }
+}
+
+/// A connection to the agent's copy port after its first frame: what the
+/// host sends next, and the one frame the agent answers with.
+pub struct CopyPortStream {
+    pub file: File,
+    /// The connection itself, which the file's descriptor lives only as long as.
+    _vsock: ctrs_vmm::VsockStream,
+}
+
+impl CopyPortStream {
+    /// The agent's answer: `LayerStored` is Ok, `Error` its text.
+    pub fn reply(&mut self) -> io::Result<()> {
+        let mut frame = Vec::new();
+        read_frame(&mut self.file, &mut frame)?;
+        match ctrs_proto::decode(&frame) {
+            Ok(Msg::LayerStored(_)) => Ok(()),
+            Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+            Ok(other) => Err(io::Error::other(format!("unexpected message from guest: {other:?}"))),
+            Err(e) => Err(io::Error::other(format!("bad frame from guest: {e:?}"))),
+        }
     }
 }
 

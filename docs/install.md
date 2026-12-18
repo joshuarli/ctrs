@@ -382,10 +382,11 @@ release cell. Containers without a restart policy, and any started with
 `--restart unless-stopped` before it. Builds in progress fail when their
 BuildKit builder stops with the rest; run them again after the start.
 
-The daemon and the agent must come from the same release. They speak one
-wire protocol, and a daemon refuses an agent of another one (`the VM agent
-speaks protocol X, this ctrs speaks Y`); between releases of the same
-protocol, a mixed pair is simply unqualified. `usr` sync and the Alpine
+The daemon and the agent must come from the same release. Each speaks one
+wire protocol. A daemon works with an agent of its own protocol or the one
+before it, and refuses any other (`the VM agent speaks protocol X, this ctrs
+speaks Y`). Any mixed pair, including one that the daemon accepts, is
+unqualified. `usr` sync and the Alpine
 provisioner replace the installed files in place and do not restart the
 engine: until it restarts, the old daemon keeps running, and on macOS its
 next VM boot starts the new guest under it. Stop the engine before

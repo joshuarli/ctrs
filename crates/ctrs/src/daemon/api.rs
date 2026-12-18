@@ -1877,6 +1877,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
                 }
             }
         });
+        let tee = GuestTee { engine, committed: Arc::default() };
         let on_progress = |p: Progress| match p {
             // Docker says it once the registry has named the image.
             Progress::Found => line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference})),
@@ -1918,17 +1919,18 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
                     }
                     layers.media.get(&digest).cloned().unwrap_or_default()
                 };
+                let streamed = tee.committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&digest);
                 // Sent only while the unpacker lives, which outlives this pull.
-                let _ = downloads.send(super::engine::Downloaded::Layer { digest, media_type });
+                let _ = downloads.send(super::engine::Downloaded::Layer { digest, media_type, streamed });
             }
         };
-        let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &job.cancel);
+        let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &tee, &job.cancel);
         // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
         if let Err(ctrs_image::registry::Error::NoPlatform { available, .. }) = &result {
             let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
             if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && ctrs_vmm::rosetta_enabled() {
                 line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
-                result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &job.cancel);
+                result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &tee, &job.cancel);
             }
         }
         drop(downloads);
@@ -1968,6 +1970,46 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             }
             Err((500, message))
         }
+    }
+}
+
+/// Where a pull's layers go as they download: to the guest, which unpacks
+/// each while the rest of it arrives (CTRS-191). `committed` holds each
+/// stream whose blob passed its digest check, until its download's end hands
+/// it to the unpacker.
+struct GuestTee<'a> {
+    engine: &'a Engine,
+    committed: Arc<Mutex<HashMap<String, super::vmlink::CopyPortStream>>>,
+}
+
+impl ctrs_image::registry::LayerTee for GuestTee<'_> {
+    fn open(&self, layer: &ctrs_image::Layer) -> Option<Box<dyn ctrs_image::registry::LayerSink>> {
+        let stream = self.engine.stream_layer(&layer.digest, &layer.media_type, layer.size)?;
+        Some(Box::new(GuestSink { stream, digest: layer.digest.clone(), left: layer.size, committed: self.committed.clone() }))
+    }
+}
+
+/// One layer's bytes on their way to the guest; `left` is what the
+/// manifest's size still allows.
+struct GuestSink {
+    stream: super::vmlink::CopyPortStream,
+    digest: String,
+    left: u64,
+    committed: Arc<Mutex<HashMap<String, super::vmlink::CopyPortStream>>>,
+}
+
+impl ctrs_image::registry::LayerSink for GuestSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.left = self.left.checked_sub(bytes.len() as u64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the layer is larger than its manifest says"))?;
+        io::Write::write_all(&mut self.stream.file, bytes)
+    }
+
+    fn verified(mut self: Box<Self>) {
+        if self.left != 0 || io::Write::write_all(&mut self.stream.file, &[ctrs_proto::LAYER_COMMIT]).is_err() {
+            return;
+        }
+        let GuestSink { stream, digest, committed, .. } = *self;
+        committed.lock().unwrap_or_else(|e| e.into_inner()).insert(digest, stream);
     }
 }
 

@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 254
+Next: 255
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -10,15 +10,6 @@ Next: 254
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
-
-- **Area:** perf · pull
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
-- **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
-- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 (CTRS-175's `Output` stamp is additive and landed), and compare against a paired baseline on the same host.
-- **Fix with:** architect
-- **Effort:** M
-
 ### CTRS-248 · P3 · buildx --load from a docker-container builder fails after a long layer export
 
 - **Area:** engine · build
@@ -26,15 +17,6 @@ Next: 254
 - **Problem:** On threadripper (load 100-190), `docker buildx build --builder <docker-container builder, cpu-quota 8 CPUs> --load` failed three times at the final step with `ERROR: no active session for <id>: context deadline exceeded` after `exporting layers` took 92 s, 340 s and 925 s (laputa-systems/stuff docker/musl build-graviola-native stage, about 3 GB; laputa-systems/asterinas osdk-final, about 4 GB), every build step having succeeded. The same osdk-final build with --load through the default ctrs builder on m1-max loaded normally. Whether the session expires in the buildx client or the load stream into ctrs stalls is not yet established.
 - **Recommendation:** Reproduce with a multi-GB image through a docker-container builder on a Linux host, compare with Docker Engine on the same host, and fix the load path (or document the limit) so --load succeeds; acceptance: an e2e case loads a 4 GB image from a docker-container builder. An unqualified hypothesis is parked on branch `fix/ctrs-248-load-session`; see the [D2 checkpoint](docs/roadmap.md#d2-long-linux-buildx-load-checkpoint).
 - **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
-
-- **Area:** perf · builder
-- **Where:** `crates/ctrs/src/daemon/builder.rs` (`dial`)
-- **Problem:** CTRS-132 moved buildkitd off TCP; the engine now reaches it by exec of buildctl dial-stdio, and a fresh 256 MiB context upload takes a median 3.27 s against 2.81 s (3 runs, loaded host, indicative).
-- **Recommendation:** When performance work resumes, measure a guest relay from vsock to the builder's Unix socket against the current route. Coordinate the relay's wire change with the next protocol bump.
-- **Fix with:** make-it-fast
 - **Effort:** M
 
 ### CTRS-150 · P4 · Client TLS diagnostics differ for macOS platform errors and direct non-TLS replies
@@ -55,15 +37,6 @@ Next: 254
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-207 · P4 · Measure the guest-initiated fallback relay
-
-- **Area:** perf · ports
-- **Where:** `crates/ctrs/src/daemon/ports.rs` (`dial_back`); [native performance roadmap](docs/roadmap.md#campaign-native-performance)
-- **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
-- **Recommendation:** When performance work resumes, run paired, interleaved connection-rate and throughput comparisons on a quiet host. Use `CTRS_TEST_NO_NAT_LEGS` to select the fallback route.
-- **Fix with:** make-it-fast
-- **Effort:** S
-
 ### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
 
 - **Area:** tests · release qualification
@@ -81,3 +54,12 @@ Next: 254
 - **Recommendation:** Retry a rate-limited pull in `setup_pull` and in the checks that pull from public.ecr.aws, as the qualifier's `pull` does, or add `hello-world`, `busybox:1.37`, `httpd:2.4-alpine` and `registry:2` to the `--images` archive; report the ECR budget the way each cell reports Docker Hub's.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-254 · P4 · Build context transfer runs at about 30 to 50 MB/s
+
+- **Area:** perf · builder
+- **Where:** `crates/ctrs/src/daemon/buildgrpc.rs` (`/session` proxy), `crates/ctrs/src/daemon/builder.rs` (`dial`)
+- **Problem:** On m1-max, `docker buildx build` reports `transferring context` for a fresh 256 MiB context at 5.3 to 9.2 s. That is the same over `buildctl dial-stdio` and over a guest relay straight to buildkitd's socket (CTRS-140, docs/decisions.md 2026-12-18), while the same VM receives a 112 MB layer in under 0.8 s. So the limit is somewhere other than the route between the host and the builder.
+- **Recommendation:** Profile one context upload across the client's `/session` stream, ctrs's proxy and buildkitd's filesync, and look at HTTP/2 flow-control windows and the per-message round trips. Compare with Docker Desktop or OrbStack on the same Mac. Acceptance: the median of 10 gated ABBA pairs of a fresh 256 MiB context drops, by a strict win (ratio ≤ 0.95), against the current route.
+- **Fix with:** make-it-fast
+- **Effort:** M

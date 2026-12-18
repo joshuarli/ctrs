@@ -90,6 +90,9 @@ fn run(init_start_ns: u64) -> io::Result<()> {
 
 fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     let mut conn = dial_host()?;
+    // Listening before the Hello: the host may open a copy-port connection
+    // (a streamed layer) the moment it has it.
+    let copies = copy::listen()?;
     let memory = memory::Snapshot::read();
     let mem_total_kib = memory.total_kib();
     let mem_available_kib = memory.available_kib();
@@ -97,7 +100,7 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib })
         .encode(&mut out);
     conn.write_all(&out)?;
-    agent::serve(conn, paths)
+    agent::serve(conn, paths, copies)
 }
 
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the

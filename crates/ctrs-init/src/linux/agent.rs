@@ -271,7 +271,7 @@ fn take_install_record(buf: &mut Vec<u8>) -> Option<io::Result<u64>> {
     Some(result)
 }
 
-pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
+pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -317,7 +317,6 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     } else {
         super::relay::listen_engine().inspect_err(|e| eprintln!("ctrs-init: no engine socket for containers: {e}")).ok()
     };
-    let copies = super::copy::listen()?;
     let udp = super::relay::listen_udp()?;
     let pressure = memory_pressure_trigger();
     let mut last_pressure = std::time::Instant::now() - std::time::Duration::from_secs(1);

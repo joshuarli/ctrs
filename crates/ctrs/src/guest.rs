@@ -275,9 +275,11 @@ impl Guest {
             Msg::Hello(h) => h,
             other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
         };
-        // The agent comes from the same install, so another version means the
-        // files changed under a running ctrs: stop rather than misread it.
-        if guest.hello.protocol != ctrs_proto::PROTOCOL {
+        // The agent comes from the same install, so an unsupported version means
+        // the files changed under a running ctrs: stop rather than misread it.
+        // The previous protocol's agent is supported: what it lacks, the host
+        // asks only of a newer one.
+        if !ctrs_proto::agent_supported(guest.hello.protocol) {
             return Err(io::Error::other(format!(
                 "the VM agent speaks protocol {}, this ctrs speaks {}: quit ctrs and open it again",
                 guest.hello.protocol,

@@ -67,6 +67,7 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     read_frame(&mut conn, &mut frame)?;
     let spec = match ctrs_proto::decode(&frame) {
         Ok(Msg::Copy(c)) => c,
+        Ok(Msg::LayerBegin(begin)) => return stream_layer(&mut conn, &begin, paths),
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
@@ -776,6 +777,20 @@ fn writable_layer(dir: &std::path::Path, legacy: bool) -> io::Result<Vec<(std::p
         entries.retain(|(rel, _)| rel != std::path::Path::new(super::container::DOCKER_ENV));
     }
     Ok(entries)
+}
+
+/// A layer the host streams as it downloads it, answered on the same
+/// connection as `LayerBegin` is on the control connection.
+fn stream_layer(conn: &mut fs::File, begin: &ctrs_proto::LayerBegin<'_>, paths: &Paths) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    match super::layers::receive_stream(conn, begin, &paths.layers) {
+        Ok(unpacked_bytes) => {
+            let mut out = Vec::new();
+            Msg::LayerStored(ctrs_proto::LayerStored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64 }).encode(&mut out);
+            conn.write_all(&out)
+        }
+        Err(e) => reply_error(conn, &format!("unpack {}: {}", begin.digest, super::data_disk::explain(&e))),
+    }
 }
 
 fn reply_error(conn: &mut fs::File, msg: &str) -> io::Result<()> {

@@ -53,7 +53,32 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// would leave the archive's owners where `docker cp -a` names a user.
 /// 12 added `RelayDial`, which an 11 agent would answer "bad frame" to,
 /// taken as the reply to the next request.
-pub const PROTOCOL: u16 = 12;
+/// 13 added `LayerBegin` as the first frame on a [`COPY_PORT`]
+/// connection: a layer streamed while the host downloads it. A 12 agent
+/// answers it with `Error` on that connection alone, and the host does not
+/// send it to one.
+pub const PROTOCOL: u16 = 13;
+
+/// The first protocol whose agent takes `LayerBegin` as the first frame on
+/// a [`COPY_PORT`] connection.
+pub const COPY_PORT_STREAMS_SINCE: u16 = 13;
+
+/// The oldest agent this host works with. Everything an agent from
+/// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
+/// asks for on a connection of its own, only of an agent that has it.
+pub const MIN_AGENT_PROTOCOL: u16 = 12;
+
+/// Whether a host speaking [`PROTOCOL`] works with an agent that speaks
+/// `agent`: never a newer one, whose additions it cannot know.
+pub fn agent_supported(agent: u16) -> bool {
+    (MIN_AGENT_PROTOCOL..=PROTOCOL).contains(&agent)
+}
+
+/// The byte a host sends after a streamed layer's last blob byte on a
+/// [`COPY_PORT`] connection, once the blob has passed its digest check: the
+/// guest installs the layer only then. Any other byte, or the end of the
+/// stream, discards it.
+pub const LAYER_COMMIT: u8 = 0xC0;
 
 // A view decoded from one frame and used in place, never stored: boxing
 // the big variants would cost an allocation per frame.
@@ -82,7 +107,10 @@ pub enum Msg<'a> {
     /// by `LayerStored` like `LayerBegin`, or `Error` when unreadable.
     LayerFetch(LayerFetch<'a>),
     /// Host → guest: the next `size` raw bytes on the stream are this layer's
-    /// blob. Answered by `LayerStored` or `Error`.
+    /// blob. Answered by `LayerStored` or `Error`. Also the first frame on a
+    /// [`COPY_PORT`] connection (protocol 13): the blob follows as the host
+    /// downloads it, then [`LAYER_COMMIT`], and the guest answers on that
+    /// connection.
     LayerBegin(LayerBegin<'a>),
     LayerStored(LayerStored),
     /// Host → guest: start a container. Answered by `Started` (or `Error`),
@@ -210,7 +238,8 @@ pub enum Msg<'a> {
     Ack,
 }
 
-/// vsock port of the guest's copy service: one connection per copy.
+/// vsock port of the guest's copy service: one connection per copy, per
+/// or per streamed layer, as its first frame says.
 pub const COPY_PORT: u32 = 1028;
 
 /// vsock port the host listens on for per-exec output connections: the
@@ -1833,6 +1862,16 @@ mod tests {
         let six = CpuSet::first(6);
         assert!(CpuSet::parse("1,3").unwrap().is_subset(&six));
         assert!(!CpuSet::parse("0-63").unwrap().is_subset(&six));
+    }
+
+    /// A host works with an agent from the previous protocol, whose missing
+    /// requests it never sends, and refuses one older still or any newer.
+    #[test]
+    fn hosts_accept_the_previous_agent_and_no_newer() {
+        assert!(agent_supported(PROTOCOL));
+        assert!(agent_supported(12));
+        assert!(!agent_supported(11));
+        assert!(!agent_supported(PROTOCOL + 1));
     }
 
     /// The guest's stamp on an `Output` is a trailing field (CTRS-175): an older agent's
