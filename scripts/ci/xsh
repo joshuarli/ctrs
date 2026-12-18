@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run the pinned XSH runtime for this machine: scripts/ci/xsh SCRIPT [ARGS...]
+# xsh-run fetches the asset named in xsh-runtime.lock once, verifies its size and
+# SHA-256, and caches it; both files are copies of usr's bootstrap/xsh-run and lock.
+set -eu
+here=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
+case "$(uname -sm)" in
+    "Darwin arm64") target=aarch64-apple-darwin ;;
+    "Linux x86_64") target=x86_64-unknown-linux-musl ;;
+    "Linux aarch64"|"Linux arm64") target=aarch64-unknown-linux-musl ;;
+    *) printf 'xsh: no pinned XSH runtime for %s\n' "$(uname -sm)" >&2; exit 1 ;;
+esac
+exec sh "$here/xsh-run" "$target" "$here/xsh-runtime.lock" "$@"
