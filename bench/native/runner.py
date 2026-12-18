@@ -566,16 +566,17 @@ def workload_id(run_id: str, case_id: str, pair_id: int | None,
 
 
 _ORB_RESOURCES: tuple[int, int] | None = None
-# MiB added to the OrbStack-derived ceiling so the ctrs guest's
-# MemTotal (ceiling minus kernel/initramfs reservation) matches
-# OrbStack's reported MemTotal within the reporter's 1% pair gate.
-CTRS_GUEST_RESERVE_MIB = 950
+# MiB the trial ceiling sits above the matched memory target while the
+# guest's reservation is measured. Anything comfortably over the
+# reservation works; the measurement, not the padding, decides the
+# calibrated ceiling.
+CTRS_PROBE_HEADROOM_MIB = 192
+_CTRS_CEILING: dict[tuple[str, int, int, str], int] = {}
 
 
 def orbstack_resources() -> tuple[int, int] | None:
-    """(vCPUs, memory MiB) OrbStack gives its VM, for resource-matched
-    ctrs benchmarking. `docker info` NCPU/MemTotal reflect the VM's
-    allocation; cached for the process."""
+    """(vCPUs, exact guest MemTotal bytes) OrbStack reports for its VM,
+    for resource-matched ctrs benchmarking; cached for the process."""
     global _ORB_RESOURCES
     if _ORB_RESOURCES is not None:
         return _ORB_RESOURCES
@@ -587,30 +588,116 @@ def orbstack_resources() -> tuple[int, int] | None:
             [DOCKER, "info", "--format", "{{.NCPU}} {{.MemTotal}}"],
             env=env, capture_output=True, text=True, timeout=20)
         ncpu_s, mem_s = cp.stdout.split()
-        ncpu, mem_b = int(ncpu_s), int(mem_s)
-        _ORB_RESOURCES = (ncpu, mem_b >> 20)
+        _ORB_RESOURCES = (int(ncpu_s), int(mem_s))
     except Exception:
         _ORB_RESOURCES = None
     return _ORB_RESOURCES
 
 
 def studio_resources() -> tuple[int, int] | None:
-    """(vCPUs, guest MemTotal MiB) reported by the pinned Smol Studio
-    defaults. The matched lane matches the observed guest memory, not the
-    configured VM ceiling: ctrs adds CTRS_GUEST_RESERVE_MIB to land its
-    guest MemTotal within the reporter's 1% pair gate."""
+    """(vCPUs, exact guest MemTotal bytes) reported by the pinned Smol
+    Studio defaults. The matched lane matches the observed guest memory,
+    not the configured VM ceiling."""
     pins = smol_studio.load_pins()
     defaults = pins["studio"]["installed_defaults_reported"]
     try:
         ncpu = int(os.environ.get("NP_STUDIO_MATCH_CPUS", defaults["ncpu"]))
         mem_b = int(defaults["mem_total_bytes"])
-        return ncpu, mem_b >> 20
+        return ncpu, mem_b
     except Exception:
         return None
 
 
 def matched_resources() -> tuple[int, int] | None:
     return studio_resources() if MATCH_ENGINE == "smol-studio" else orbstack_resources()
+
+
+def ceiling_mib_from_measured(target_bytes: int, trial_mib: int, measured_bytes: int) -> int:
+    """Ceiling MiB landing the guest's post-boot MemTotal on the matched
+    target, from one measured reservation. Linux MemTotal is the VM memory
+    size minus the kernel/initramfs reservation, is stable across balloon
+    states, and the reservation moves little across the small gap between
+    trial and final ceilings, so the measured bytes transfer directly."""
+    reserve = (trial_mib << 20) - measured_bytes
+    if reserve <= 0 or measured_bytes <= 0:
+        raise ValueError(f"ctrs memory probe nonsense: trial {trial_mib} MiB, guest MemTotal {measured_bytes}")
+    return -(-(target_bytes + reserve) // (1 << 20))
+
+
+def unix_engine_request(endpoint: str, method: str, path: str, timeout: float = 5.0) -> tuple[int, bytes] | None:
+    """One request on a unix-socket engine endpoint: (status, body), or
+    None when it fails."""
+    import http.client
+    class UnixConnection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(timeout)
+            self.sock.connect(endpoint.removeprefix("unix://"))
+    conn = UnixConnection("localhost")
+    try:
+        conn.request(method, path)
+        reply = conn.getresponse()
+        return reply.status, reply.read()
+    except OSError:
+        return None
+    finally:
+        conn.close()
+
+
+def probe_ctrs_memory_ceiling(target_bytes: int, binary: Path, cpus: int) -> int:
+    """Measure the guest's memory reservation once per process and return
+    the MiB ceiling whose post-boot MemTotal matches target_bytes. Boots
+    one throwaway daemon and VM at a trial ceiling; fails loudly if the VM
+    does not answer, because guessing the reservation silently mismatched
+    every matched pair (a fixed additive calibration survived neither a
+    guest change nor a scale change)."""
+    key = (str(binary), int(target_bytes), int(cpus), os.environ.get("CTRS_GUEST_DIR", ""))
+    if key in _CTRS_CEILING:
+        return _CTRS_CEILING[key]
+    trial_mib = (target_bytes >> 20) + CTRS_PROBE_HEADROOM_MIB
+    short = Path.home() / ".s"
+    short.mkdir(exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="cmp-", dir=short))
+    env = os.environ.copy()
+    env["CTRS_DATA_DIR"] = str(root / "d")
+    env["CTRS_SOCKET"] = str(root / "s")
+    env["CTRS_STATE_DIR"] = str(root / "t")
+    env["CTRS_MEMORY_MIB"] = str(trial_mib)
+    env["CTRS_CPUS"] = str(cpus)
+    log = open(root / "log", "ab")
+    proc = subprocess.Popen([str(binary), "daemon"], env=env,
+                            stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
+    try:
+        deadline = time.monotonic() + 60
+        endpoint = f"unix://{root}/s"
+        measured = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = (root / "log").read_bytes()[-2000:].decode(errors="replace")
+                raise RuntimeError(f"ctrs memory probe daemon exited {proc.returncode}: {tail}")
+            reply = unix_engine_request(endpoint, "GET", "/version", timeout=5)
+            if reply is not None and reply[0] == 200:
+                wake = unix_engine_request(endpoint, "POST", "/ctrs/wake", timeout=120)
+                if wake is None or wake[0] != 204:
+                    raise RuntimeError(f"ctrs memory probe VM did not wake: {wake}")
+                info = unix_engine_request(endpoint, "GET", "/info", timeout=15)
+                if info is not None and info[0] == 200:
+                    measured = json.loads(info[1]).get("MemTotal")
+                    break
+            time.sleep(0.25)
+        if not isinstance(measured, int) or measured <= 0:
+            raise TimeoutError("ctrs memory probe did not report guest MemTotal")
+        mib = ceiling_mib_from_measured(target_bytes, trial_mib, measured)
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+        log.close()
+        shutil.rmtree(root, ignore_errors=True)
+    _CTRS_CEILING[key] = mib
+    return mib
 
 
 class Engine:
@@ -722,7 +809,7 @@ class Engine:
         if check and cp.returncode != 0:
             raise RuntimeError(
                 f"docker {' '.join(args[:3])}… failed ({cp.returncode}): "
-                f"{(cp.stderr or cp.stdout).strip()[:400]}")
+                f"{(cp.stderr or cp.stdout).strip()[-400:]}")
         return cp
 
     def compose(self, project: str, args: list[str],
@@ -856,18 +943,18 @@ class Engine:
         # ~/.local/share/ctrs; keep bench engines out of the user's state.
         env["CTRS_STATE_DIR"] = str(self.dir / "state")
         env.update(self.environment_extra)
-        # Resource parity: ctrs defaults to 2 vCPUs / 8 GiB while
-        # OrbStack allocates ~all host cores. Give the bench VM the same
-        # vCPU count and memory ceiling OrbStack reports so CPU-bound
-        # cells compare engines, not allocations. Explicit ambient
-        # CTRS_CPUS/CTRS_MEMORY_MIB still win.
-        # The ceiling is not the guest-visible MemTotal: the pinned
-        # guest kernel+initramfs reserve ~891 MiB, so match OrbStack's
-        # reported MemTotal by adding CTRS_GUEST_RESERVE_MIB. Verified
-        # 2026-11-15: +950 MiB lands guest MemTotal within 0.1% of
-        # OrbStack (46,324,359,168 vs 46,278,524,928 bytes). If guest
-        # assets change the reservation, pairs fail closed on the
-        # reporter's 1% budget gate rather than silently mismatching.
+        # Resource parity: ctrs defaults to 2 vCPUs / 8 GiB while the
+        # matched engine allocates differently. Give the bench VM the same
+        # vCPU count the matched engine reports so CPU-bound cells compare
+        # engines, not allocations. Explicit ambient CTRS_CPUS/
+        # CTRS_MEMORY_MIB still win.
+        # The ceiling is not the guest-visible MemTotal: the guest kernel
+        # and initramfs reserve a scale-dependent share of the VM's memory
+        # (~96 MiB at a 4 GiB ceiling, ~905 MiB at 45 GiB), so memory is
+        # matched on the guest's post-boot MemTotal by measuring the
+        # reservation once per process instead of trusting a fixed
+        # additive constant. If the measurement is wrong the reporter's
+        # 1% budget gate still fails closed.
         res = matched_resources() if self.resource_lane == "matched" else None
         if self.resource_lane == "installed-default":
             overrides = sorted(key for key in ("CTRS_CPUS", "CTRS_MEMORY_MIB") if key in env)
@@ -878,8 +965,9 @@ class Engine:
             raise ValueError('Linux ctrs is externally managed; select --lane linux-amd64 and set CTRS_SOCKET')
         if res is not None:
             env.setdefault("CTRS_CPUS", str(res[0]))
-            env.setdefault("CTRS_MEMORY_MIB",
-                           str(res[1] + CTRS_GUEST_RESERVE_MIB))
+            if "CTRS_MEMORY_MIB" not in env:
+                env["CTRS_MEMORY_MIB"] = str(probe_ctrs_memory_ceiling(
+                    res[1], self.binary or CTRS_BIN, res[0]))
         log = open(self.dir / "daemon.log", "ab")
         deadline = time.monotonic() + timeout
         # A previous daemon can still hold the data-root lock while its VM
@@ -950,21 +1038,7 @@ def relay_counts(engine) -> dict | None:
 
 def ctrs_request(engine, method: str, path: str, timeout: float = 5.0) -> tuple[int, bytes] | None:
     """One request on ctrs's socket: (status, body), or None when it fails."""
-    import http.client
-    class UnixConnection(http.client.HTTPConnection):
-        def connect(self):
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(timeout)
-            self.sock.connect(engine.socket.removeprefix("unix://"))
-    conn = UnixConnection("localhost")
-    try:
-        conn.request(method, path)
-        reply = conn.getresponse()
-        return reply.status, reply.read()
-    except OSError:
-        return None
-    finally:
-        conn.close()
+    return unix_engine_request(engine.socket, method, path, timeout)
 
 
 def wake_vm(engine) -> None:
