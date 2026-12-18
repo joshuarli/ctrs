@@ -95,8 +95,9 @@ jobs:
                   return "sha256:" + hashlib.sha256(raw).hexdigest(), cfg["rootfs"]["diff_ids"], docs[0]["RepoTags"]
           
           cfg_digest, layer_ids, tags = archive_identity(archive)
-          assert cfg_digest == image and tags == ["docker:i-was-a-digest"], (cfg_digest, tags)
-          image_tag = tags[0]
+          assert cfg_digest == image and len(tags) == 1, (cfg_digest, tags)
+          image_tag = tags[0].removeprefix("docker.io/library/")
+          assert image_tag == "docker:i-was-a-digest", tags
           env = {k: v for k, v in os.environ.items() if k not in (
               "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER", "DOCKER_BUILDKIT",
               "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
