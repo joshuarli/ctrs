@@ -4,6 +4,7 @@ on:
     branches: [dot/smol-studio-linux-fresh-restart-smoke]
 permissions:
   contents: read
+  actions: read
 jobs:
   smoke:
     runs-on: ubuntu-24.04
@@ -16,49 +17,23 @@ jobs:
           uname -srmo
           rustc -Vv
           sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
-      - name: Package exact fixed Studio source
+      - name: Stage exact fixed Studio package without rebuilding
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          parent=$(mktemp -d /tmp/csm.XXXXXX)
-          mkdir "$parent/inputs"
+          parent=$(mktemp -d /tmp/csr.XXXXXX)
+          mkdir "$parent/studio"
           echo "SHOOTOUT_ROOT=$parent" >> "$GITHUB_ENV"
-          git init -q "$parent/src"
-          git -C "$parent/src" fetch --depth=1 https://github.com/laputa-systems/smol-studio.git 9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1
-          git -C "$parent/src" checkout --detach FETCH_HEAD
-          test "$(git -C "$parent/src" rev-parse HEAD)" = 9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1
-          # Studio's own build prerequisites, on this disposable runner only.
+          gh api repos/joshuarli/ctrs/actions/artifacts/17190965828/zip >"$parent/studio.zip"
+          printf '%s  %s\n' 3c731803181f736c58d5787877af04bc86a38fe5503ca95a0e9c3cb180ba4903 "$parent/studio.zip" | sha256sum -c
+          unzip -p "$parent/studio.zip" smol-studio-1.0.5-linux-x86_64.tar.gz >"$parent/studio.tar.gz"
+          printf '%s  %s\n' ee7a1e43366abeea26c09e5207b984afd5c68626bf8c3678237ba26aca365aea "$parent/studio.tar.gz" | sha256sum -c
+          tar -xzf "$parent/studio.tar.gz" -C "$parent/studio" --strip-components=1
+          printf '%s  %s\n' 532171ec340ec1c61107669ff0e7460c87d0547e0a0a2cf44087e1aa04b00757 "$parent/studio/smol-studio" | sha256sum -c
           sudo -n apt-get update -qq
           sudo -n apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libfontconfig1-dev libsecret-1-0 desktop-file-utils libglib2.0-bin
-          cd "$parent/inputs"
-          fetch() {
-            local file=$1 hash=$2 url=$3
-            curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 "$url" -o "$file"
-            printf '%s  %s\n' "$hash" "$file" | sha256sum -c
-          }
-          fetch smolvm-1.41.3-linux-x86_64.tar.gz a53803f076b7b434661fcb21fce01c73f57b45a6a66b0a90da163ab705ec2a48 'https://github.com/smol-machines/smolvm/releases/download/v1.41.3/smolvm-1.41.3-linux-x86_64.tar.gz'
-          fetch smol-1.41.3-linux-x86_64.tar.gz b62dddd35f586e2fb2a990e2660dc3ec6ccdf6b631709e36e28307377654b3d9 'https://github.com/smol-machines/smol/releases/download/v1.41.3/smol-1.41.3-linux-x86_64.tar.gz'
-          mkdir "$parent/studio"
-          lock="$parent/src/packaging/linux-x86_64-inputs.sha256"
-          sha256sum -c "$lock"
-          CARGO_BUILD_JOBS=4 python3 "$parent/src/packaging/package.py" \
-            --cli-archive smol-1.41.3-linux-x86_64.tar.gz --cli-checksums "$lock" \
-            --runtime-archive smolvm-1.41.3-linux-x86_64.tar.gz --checksums "$lock" \
-            --output "$parent/dist"
-          sha256sum "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz
-          tar -xzf "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz -C "$parent/studio" --strip-components=1
-          cat "$parent/studio/build.json"
-          file "$parent/studio/smol-studio"
-          sha256sum "$parent/studio/smol-studio"
-          find "$parent/studio/engine" -name 'libkrunfw.so.*.*' -type f -exec sha256sum {} +
-      - name: Retain exact-source Studio package for verification
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: studio-9980c2f1-linux-source-pilot
-          path: ${{ env.SHOOTOUT_ROOT }}/dist/smol-studio-*-linux-x86_64.tar.gz*
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
       - name: Verify first prepare and prepare after a stop
         shell: bash
         run: |
@@ -67,7 +42,8 @@ jobs:
           docker="$root/studio/docker/bin/docker"
           engine="$root/studio/engine/smolvm"
           fixture="$root/studio/docker/engine-image.tar"
-          image=sha256:9701238475ce12ce9acc36ee0b81a162348599d701e35b99cc934a6c58439a58
+          image=docker:i-was-a-digest
+          config_hash=9701238475ce12ce9acc36ee0b81a162348599d701e35b99cc934a6c58439a58
           printf '%s  %s\n' c071c37398d5b30c1e107a45503b335f3cbc7c6bf40626d0d7d615e273fd6158 "$fixture" | sha256sum -c
           mkdir "$root/smolhome" "$root/smol-config" "$root/smol-data"
           smol_env() {
@@ -91,7 +67,7 @@ jobs:
           test -n "$daemon"
           test -z "$(smol_docker ps -aq)"
           smol_docker load -i "$fixture"
-          test "$(smol_docker image inspect "$image" --format '{{.Id}} {{.Os}} {{.Architecture}}')" = "$image linux amd64"
+          test "$(smol_docker image inspect "$image" --format '{{.Os}} {{.Architecture}}')" = "linux amd64"
           smol_docker run --rm --network none --pull never --entrypoint docker "$image" --version >"$root/first"
           grep -E '^Docker version [0-9]+\.[0-9]+\.[0-9]+, build [0-9a-f]+$' "$root/first"
           test -z "$(smol_docker ps -aq)"
@@ -104,6 +80,11 @@ jobs:
           test "$(smol_env "$docker" context inspect smol --format '{{.Endpoints.docker.Host}}')" = "$endpoint"
           smol_docker run --rm --network none --pull never --entrypoint docker "$image" --version >"$root/restart"
           cmp "$root/first" "$root/restart"
+          smol_docker image save --platform linux/amd64 "$image" -o "$root/roundtrip.tar"
+          saved_config=$(tar -xOf "$root/roundtrip.tar" manifest.json | python3 -c 'import json,sys; entries=json.load(sys.stdin); assert len(entries)==1; print(entries[0]["Config"])')
+          actual_config=$(tar -xOf "$root/roundtrip.tar" "$saved_config" | sha256sum | cut -d' ' -f1)
+          test "$actual_config" = "$config_hash"
+          printf 'Studio loaded image config matched %s\n' "$actual_config"
           test -z "$(smol_docker ps -aq)"
           stop_studio
           check_inventory stopped
