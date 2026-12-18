@@ -8,6 +8,16 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
 **Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
+In flight (2026-12-18, coordinator lanes; each opens a PR and does not merge or release):
+
+- `fix/mac-bind-identity` (m1-max): CTRS-250, CTRS-251, CTRS-249, CTRS-247.
+- `test/qualify-release-4a262b94`: release qualification (item 1, without the host move), CTRS-226, CTRS-227, CTRS-236, CTRS-242.
+- `fix/client-api-gaps`: CTRS-221, CTRS-220, CTRS-150, CTRS-198, CTRS-178, CTRS-197, CTRS-175.
+- Landed: #112 (CTRS-16, CTRS-81, CTRS-214 recorded as a host fact, CTRS-239 kept at HZ=250 with the readback documented). The next release run is the first to fetch the guest kernel through buildlib on `ubuntu-26.04-arm`; check that job first. CTRS-248 is blocked: its reproduction needs a Linux x86-64 host with at least 60 GiB free and two private engines, and threadripper has about 42 GiB.
+- `ci/fast-critical-path`: item 4, modeled on big-pile-of-zig #65.
+- `perf/resume-native`: the native performance campaign (L1, CTRS-191, CTRS-140, CTRS-207, CTRS-11).
+- `refactor/remove-unqualified-pilots`: CTRS-15 (and CTRS-221 with it).
+
 1. **Qualify `release-4a262b94` and move the hosts to it.**
    - [`release-4a262b94`](https://github.com/joshuarli/ctrs/releases/tag/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed) (2026-12-09) is the third release. It ships #62 (CTRS-244 gateway hairpin under br_netfilter, CTRS-235 service stop windows), #63 and #65 (CTRS-238 virtiofs directories without owner read, preload retry on HTTP 429), #64 (CTRS-245 `Connection: close`), #66 (no Intel Mac hosts) and #68 (CTRS-237 fallocate zero-fill and virtio-blk write retry), with its guest built from the same tree, and tar.xz assets beside the zips. usr pins its tar.xz assets (usr `614ced20`).
    - Its qualification is not recorded. Qualify it from its published artifacts in the four cells of [release qualification](development.md#release-qualification), the macOS arm64 cell on m1-max, and compare against `release-772088ff` below. Then record which hosts run it and upgrade the rest with the [runbook](install.md#upgrade-and-rollback).
@@ -22,10 +32,10 @@ Observed, not yet a ticket: on threadripper under load, a buildkit builder stall
 
 Deferred or excluded:
 
-- Performance, including any comparison with OrbStack, is deferred by the owner (2026-12-05): no measurement until the owner reopens it. [Native performance](#campaign-native-performance) keeps its resume state; its tickets are CTRS-11, CTRS-140, CTRS-191 and CTRS-207. The owner-triggered [Smol Studio headless shootout](#smol-studio-headless-shootout) ran its compact first pass on 2026-12-17 (`docs/evidence/smol-studio-*-2026-12-17.md`); further runs wait for the owner.
+- **Performance reopened by the owner (2026-12-18).** The [native performance campaign](#campaign-native-performance) resumes at its resume state (L1 first) with CTRS-11, CTRS-140, CTRS-191 and CTRS-207. Scored measurements need a quiet host: on m1-max they wait until the macOS correctness and qualification lanes release it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
 - Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150, CTRS-175, CTRS-178, CTRS-197, CTRS-198 and CTRS-220.
 - Kubernetes stays excluded.
-- Waiting on the owner: CTRS-15 (firewall backend and policy) and N-4 (public release). CTRS-214 is a fact of threadripper's kernel, not an engine defect.
+- Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
 - CTRS-239 (socket timeouts round to the guest's 4 ms tick) and CTRS-247 (root and mode-restricted macOS bind files) are P4.
 
 ## Campaign: Docker replacement compatibility
@@ -726,7 +736,6 @@ a compatibility gap and is not scored.
 ## Later
 
 - CTRS-15: decide the optional firewall backend and policy. See [TODO.md](../TODO.md).
-- CTRS-16: pin guest kernel and benchmark sources. See [TODO.md](../TODO.md).
 - N-2 / CRAB-7: qualify crabtables on the native production kernel and nftables pair before cutover.
 - N-5: qualify Rosetta on macOS 15 when available.
 - N-4: owner decides public release, notarization and the license-text question; the guest kernel source offer must accompany distributions.

@@ -20,7 +20,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 #[path = "../../guest/disk_capacity.rs"]
 mod disk_capacity;
@@ -216,21 +216,75 @@ fn kernel(root: &Path, page_size: PageSize) -> io::Result<()> {
         PageSize::K4 => ("KPAGES=4k", "ctrs-kbuild:/build"),
         PageSize::K16 => ("KPAGES=16k", "ctrs-kbuild-16k:/build"),
     };
-    run(Command::new("docker").args([
+    // The tarball is fetched and verified here, on the host, and mounted read-only: the
+    // build container never downloads the source.
+    let source = fetch_pinned(root, "linux")?;
+    run(Command::new("docker").args(kernel_docker_args(kpages, cache, &src, &source, &out)?))
+}
+
+/// An input that `sources.lock.json` pins, as `scripts/fetch-input.py` reports it.
+#[derive(Debug, PartialEq, Eq)]
+struct PinnedInput {
+    version: String,
+    path: PathBuf,
+}
+
+/// Fetches the named input through buildlib, which refuses bytes that miss the pinned size or
+/// SHA-256, and returns its version and path.
+fn fetch_pinned(root: &Path, name: &str) -> io::Result<PinnedInput> {
+    let output = Command::new("sh")
+        .current_dir(root)
+        .args(["bootstrap/buildlib-run", "--", "scripts/fetch-input.py", name])
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!("fetching the pinned input {name} failed: {}", output.status)));
+    }
+    parse_pinned_input(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Reads the `VERSION PATH` line `scripts/fetch-input.py` prints.
+fn parse_pinned_input(stdout: &str) -> io::Result<PinnedInput> {
+    match stdout.trim_end().split_once(' ') {
+        Some((version, path)) if !version.is_empty() && !path.is_empty() && !path.contains('\n') => {
+            Ok(PinnedInput { version: version.to_owned(), path: PathBuf::from(path) })
+        }
+        _ => Err(io::Error::other(format!("scripts/fetch-input.py printed {stdout:?}, not \"VERSION PATH\""))),
+    }
+}
+
+/// The `docker run` arguments of the kernel build: the verified tarball's directory is
+/// mounted at /inputs, where `build.sh` expects `linux-$KVER.tar.xz`, and its version is KVER.
+fn kernel_docker_args(kpages: &str, cache: &str, src: &Path, source: &PinnedInput, out: &Path) -> io::Result<Vec<String>> {
+    let file = source.path.file_name().and_then(|name| name.to_str());
+    let dir = source.path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let (Some(file), Some(dir)) = (file, dir) else {
+        return Err(io::Error::other(format!("{} is not a file in a directory", source.path.display())));
+    };
+    if file != format!("linux-{}.tar.xz", source.version) {
+        return Err(io::Error::other(format!("{file} is not linux-{}.tar.xz", source.version)));
+    }
+    Ok([
         "run",
         "--rm",
         "-e",
         kpages,
+        "-e",
+        &format!("KVER={}", source.version),
         "-v",
         cache,
         "-v",
         &format!("{}:/src:ro", src.display()),
         "-v",
+        &format!("{}:/inputs:ro", dir.display()),
+        "-v",
         &format!("{}:/out", out.display()),
         "ghcr.io/joshuarli/musl-toolchain@sha256:5f6f992eb3c671fde7f41bdd93b07da10ba96bb5a476d99544ad21d6f0dfe9f7",
         "sh",
         "/src/build.sh",
-    ]))
+    ]
+    .map(str::to_owned)
+    .to_vec())
 }
 
 /// A sparse 1 TiB ext4 image with lazily initialised inode tables: it uses a
@@ -495,11 +549,35 @@ mod tests {
         for option in ["CONFIG_SCHED_MC", "CONFIG_ARM64_USE_LSE_ATOMICS", "CONFIG_UPROBE_EVENTS", "CONFIG_PREEMPT", "CONFIG_HZ_1000"] {
             assert!(!config.lines().any(|l| l.trim() == format!("{option}=y")), "{option} is enabled");
         }
+        assert!(!config.lines().any(|l| l.trim_start().trim_start_matches("# ").starts_with("CONFIG_HZ")), "CONFIG_HZ stays unset (250): a change needs the paired tick-cost measurement the 2026-12-18 decision asks for");
         assert!(config.lines().any(|l| l.trim() == "CONFIG_PREEMPT_LAZY=y"));
         assert!(config.lines().any(|l| l.trim() == "CONFIG_ARM64_4K_PAGES=y"), "the default kernel keeps 4 KiB pages");
         let pages = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest/kernel/ctrs-16k.config")).unwrap();
         let set: Vec<&str> = pages.lines().filter(|l| l.starts_with("CONFIG_")).collect();
         assert_eq!(set, ["CONFIG_ARM64_16K_PAGES=y"], "the 16 KiB kernel differs from the default only in its page size");
+    }
+
+    #[test]
+    fn the_kernel_build_gets_the_pinned_tarball_and_version_from_the_host() {
+        let source = parse_pinned_input("7.3.7 /cache/ctrs-inputs/linux-7.3.7.tar.xz\n").unwrap();
+        assert_eq!(source, PinnedInput { version: "7.3.7".into(), path: "/cache/ctrs-inputs/linux-7.3.7.tar.xz".into() });
+        let args = kernel_docker_args("KPAGES=4k", "ctrs-kbuild:/build", Path::new("/r/guest/kernel"), &source, Path::new("/r/guest/out")).unwrap();
+        for want in ["KVER=7.3.7", "/cache/ctrs-inputs:/inputs:ro", "/r/guest/kernel:/src:ro", "KPAGES=4k"] {
+            assert!(args.iter().any(|a| a == want), "{want} missing from {args:?}");
+        }
+        assert!(args.iter().all(|a| !a.contains("cdn.kernel.org")), "the build container downloads nothing: {args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("/src/build.sh"));
+    }
+
+    #[test]
+    fn the_kernel_build_refuses_what_the_fetcher_did_not_pin() {
+        for printed in ["", "7.3.7", "7.3.7 \n", " /x/linux-7.3.7.tar.xz"] {
+            assert!(parse_pinned_input(printed).is_err(), "{printed:?}");
+        }
+        let wrong = PinnedInput { version: "7.3.7".into(), path: "/cache/linux-7.3.6.tar.xz".into() };
+        assert!(kernel_docker_args("KPAGES=4k", "c:/build", Path::new("/s"), &wrong, Path::new("/o")).is_err());
+        let bare = PinnedInput { version: "7.3.7".into(), path: "linux-7.3.7.tar.xz".into() };
+        assert!(kernel_docker_args("KPAGES=4k", "c:/build", Path::new("/s"), &bare, Path::new("/o")).is_err());
     }
 
     #[test]

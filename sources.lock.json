@@ -24,6 +24,90 @@
       "role": "dev-tool",
       "license": "MIT",
       "purpose": "JavaScript fixture tests"
+    },
+    {
+      "name": "linux",
+      "version": "7.3.7",
+      "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz",
+      "sha256": "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d",
+      "size": 162692888,
+      "role": "source",
+      "license": "GPL-2.0-only",
+      "purpose": "Guest kernel source (cargo xtask kernel, scripts/ci/kernel-source.sh); sha256 agrees with kernel.org sha256sums.asc"
+    },
+    {
+      "name": "zlib",
+      "version": "1.3.1",
+      "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+      "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+      "size": 1512791,
+      "role": "source",
+      "license": "Zlib",
+      "purpose": "Benchmark W6 build input"
+    },
+    {
+      "name": "hyperfine",
+      "version": "2.0.0",
+      "url": "https://codeload.github.com/sharkdp/hyperfine/tar.gz/refs/tags/v2.0.0",
+      "sha256": "f4b71df3c78e4cf752ca6fb6ebc4b025f7ea6a5ca5c48fea75f8a1fdb4c7d721",
+      "size": 213948,
+      "role": "source",
+      "license": "MIT OR Apache-2.0",
+      "purpose": "Benchmark W6 and W7 build input"
+    },
+    {
+      "name": "httpie",
+      "version": "3.2.4",
+      "url": "https://files.pythonhosted.org/packages/3e/bb/aefb0abbdbadeb9e8e7f04fb0f1942bc084f4215bf8dc729236153d09e1e/httpie-3.2.4.tar.gz",
+      "sha256": "302ad436c3dc14fd0d1b19d4572ef8d62b146bcd94b505f3c2521f701e2e7a2a",
+      "size": 382651,
+      "role": "source",
+      "license": "BSD-3-Clause",
+      "purpose": "Benchmark W7 build input"
+    },
+    {
+      "name": "docker-static",
+      "version": "29.9.2",
+      "target": "x86_64-unknown-linux-gnu",
+      "url": "https://download.docker.com/linux/static/stable/x86_64/docker-29.9.2.tgz",
+      "sha256": "9ac225999fd5e863f7694c728ef23d480616b1e5639328fa309befd4243d69eb",
+      "size": 86374273,
+      "role": "bench-tool",
+      "license": "Apache-2.0",
+      "purpose": "Reference Docker Engine on the Ubuntu benchmark host (bench/install-ubuntu.sh)"
+    },
+    {
+      "name": "nerdctl-full",
+      "version": "2.4.1",
+      "target": "x86_64-unknown-linux-gnu",
+      "url": "https://github.com/containerd/nerdctl/releases/download/v2.4.1/nerdctl-full-2.4.1-linux-amd64.tar.gz",
+      "sha256": "ff018f11ac2f1354bf7b3aaaca6e0b52d81139c746a89134744d0b7be3a0e62f",
+      "size": 293278396,
+      "role": "bench-tool",
+      "license": "Apache-2.0",
+      "purpose": "Competitor engine on the Ubuntu benchmark host (bench/install-ubuntu.sh)"
+    },
+    {
+      "name": "lima",
+      "version": "2.2.1",
+      "target": "x86_64-unknown-linux-gnu",
+      "url": "https://github.com/lima-vm/lima/releases/download/v2.2.1/lima-2.2.1-Linux-x86_64.tar.gz",
+      "sha256": "b391ac7fcac2b2a5a1628107756463188ded4d18d3104a40a66a8bb6fec01bcb",
+      "size": 24498098,
+      "role": "bench-tool",
+      "license": "Apache-2.0",
+      "purpose": "Competitor engine on the Ubuntu benchmark host (bench/install-ubuntu.sh)"
+    },
+    {
+      "name": "colima",
+      "version": "0.10.3",
+      "target": "x86_64-unknown-linux-gnu",
+      "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Linux-x86_64",
+      "sha256": "54ea35f4847815d0a1445dbc2bc3dd6469518a38a9e960449e96b044d248d00d",
+      "size": 16160826,
+      "role": "bench-tool",
+      "license": "MIT",
+      "purpose": "Competitor engine on the Ubuntu benchmark host (bench/install-ubuntu.sh)"
     }
   ]
 }

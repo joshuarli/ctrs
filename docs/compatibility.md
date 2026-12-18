@@ -80,7 +80,7 @@ these results do not establish native-client support.
 | Memory, NanoCpus, CpuQuota/CpuPeriod, CpuShares, PidsLimit | verified | e2e `limit-*`, `oom-kill` | |
 | CpusetCpus, CpusetMems | verified | compat-semantics `cpuset-*`, `update-cpuset` | |
 | MemoryReservation, MemorySwap; MemorySwappiness | verified; warned | compat-semantics `memory-*`, `*-discarded` | swappiness gets Docker's discard warning on cgroup v2 |
-| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; not yet qualified on a native Linux Docker host (CTRS-81) |
+| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; on a native Linux Docker host (threadripper, 2026-12-18, 4a262b94) the same checks pass against runc with BFQ's `io.bfq.weight` in place of iocost's `io.weight`, on a loop disk the cell gives each engine |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
 | Ulimits | verified | compat-semantics `ulimit-*` | a refused ulimit fails the start with 125; defaults are the engine host's limits on both (`nofile` 1048576) |
 | Sysctls | verified | e2e `unpriv-sysctl-wins`; compat-semantics `host-network-sysctl-fails-start` | with `--network host` a `net.*` sysctl fails the start in runc's words and leaves the container `created` |
@@ -254,6 +254,19 @@ port mappings and single project share are not adopted.
   `recovery-restart-policy-honored` (verified).
 - Cleanup that leaves unrelated state alone: `down-v-keeps-*`, `*-cleaned`
   (verified); label-scoped image prune (verified).
+
+## Guest kernel limits
+
+- **Socket timeouts read back rounded up to the guest's 4 ms tick (CTRS-239).**
+  Linux stores `SO_RCVTIMEO` and `SO_SNDTIMEO` in jiffies, rounded up, and the
+  guest kernel runs HZ=250: 50,000 us reads back as 52,000 us (python
+  3.13-alpine, 7.3.7 guest, 2026-12-05), 1,500 us and 1 us as 4,000 us. A
+  program that compares the value read back with the one it set fails there
+  and not on a host whose kernel runs HZ=1000, which still rounds up to 1 ms
+  (measured on threadripper, HZ=1000: 50,000 us reads back as 50,000 us,
+  1,500 us as 2,000 us, 1 us as 1,000 us); Debian and Ubuntu arm64 kernels run
+  HZ=250 like the guest. The limit stays: see [decisions.md](decisions.md) (2026-12-18).
+  `tests/kernel-features.sh` `syscall-sock-timeout-tick` keeps the rounding within one 4 ms tick.
 
 ## Client ecosystem
 
