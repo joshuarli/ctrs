@@ -46,15 +46,6 @@ Next: 252
 - **Fix with:** architect
 - **Effort:** M
 
-### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
-
-- **Area:** tests · Linux host kernel
-- **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
-- **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host. Rechecked 2026-12-15: threadripper still runs `7.2.9-2-stable` with no `/dev/userfaultfd` and no `vm.unprivileged_userfaultfd` sysctl, so the userfaultfd and dnotify findings stand. The root `/sys/fs/cgroup/cgroup.controllers` does list `io`, so the `cgroup-io-weight` failure comes from the controller not being delegated to the container's cgroup, not from the kernel; check `cgroup.subtree_control` along the container's path before treating it as a kernel gap.
-- **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-248 · P3 · buildx --load from a docker-container builder fails after a long layer export
 
 - **Area:** engine · build

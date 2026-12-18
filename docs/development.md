@@ -529,6 +529,21 @@ checks run against the release alone there, and every e2e failure blocks.
 Use disposable engines only: never point a cell at a live engine, its data
 root or its socket.
 
+What threadripper's kernel lacks is recorded here and is not worked around
+(CTRS-214, 2026-12-18, from `/boot/config-7.2.9-2-stable` and a privileged
+container): no `CONFIG_USERFAULTFD` and no `CONFIG_DNOTIFY`, so
+`kernel-syscall-userfaultfd` and `kernel-syscall-dnotify` skip in `e2e.sh`
+(CRIU-style userfaultfd workloads and dnotify users such as Samba stay
+unqualified on this host); and no `CONFIG_BLK_CGROUP_IOCOST`, so there is no
+`io.weight` and `kernel-cgroup-io-weight` skips. Its io controller is
+otherwise present and delegated: a container's cgroup has `io.max`
+(`CONFIG_BLK_DEV_THROTTLING`), `io.latency` and `io.bfq.weight`
+(`CONFIG_IOSCHED_BFQ`; its NVMe disk uses the `none` scheduler, so BFQ weights
+take effect only on a device switched to it, as the cell does for its loop
+disk). Earlier notes called the controller undelegated; it is the iocost file
+that is missing. Enabling these options is a change to the host's kernel and
+is the owner's.
+
 A check that fails on both engines is listed and does not block, so a
 reference failure hides the release's result for that check. The macOS
 devbox reference fails 33 semantics checks of its own, among them mount propagation
