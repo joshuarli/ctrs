@@ -254,6 +254,7 @@ IDENTITY_IMAGE_TAG_PREFIX=ctrsaccel/identity
 # The managed identity contract under test (must match daemon/builder.rs;
 # the unit test pins the same constants — drift fails loudly here).
 PIN_REF="moby/buildkit@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb"
+PIN_TARGET=${PIN_REF#*@}
 PIN_CONFIG_AMD64="sha256:04715b97f7210e7d3fa070701cc44fbd15b2bfceeecf060b2bbba8237c60a9fb"
 STALE_REF="moby/buildkit:v0.34.2"
 TAG_REF="moby/buildkit:buildx-stable-1"
@@ -307,23 +308,27 @@ case_identity() {
     return 1
   }
 
+  stored_config() {
+    iso_engine_cmd "cat /data/images.json" | jaq -er --arg ref "$1" '.[] | select(.name == $ref) | .config_digest'
+  }
+
   forge_builder() {
     # $1: "stale" (owned, image -> v0.34.2, still labelled) or "foreign" (label dropped)
     local mode=$1
     "$D" stop "$CONTAINER" >/dev/null || return 1
-    "$D" run --rm -v "$VOL_STORE:/s" alpine:3.22 sh -c "
-      cp /s/containers.json /s/containers.json.bak
-      sed -i 's|moby/buildkit@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb|$STALE_REF|g' /s/containers.json
-      sed -i 's|\"image_id\":\"$PIN_CONFIG_AMD64\"|\"image_id\":\"$STALE_IMAGE_ID\"|g' /s/containers.json
-      if [ \"$mode\" = foreign ]; then
-        sed -i 's|\"dev.ctrs.builder\"|\"dev.ctrs.other\"|g' /s/containers.json
-      fi
-      test \"\$(grep -c '$STALE_REF' /s/containers.json)\" != 0 || { echo forge-stale-miss >&2; exit 3; }
-      test \"\$(grep -c '$STALE_IMAGE_ID' /s/containers.json)\" != 0 || { echo forge-id-miss >&2; exit 3; }
-      if [ \"$mode\" = foreign ]; then
-        test \"\$(grep -c dev.ctrs.builder /s/containers.json)\" = 0 || { echo forge-label-miss >&2; exit 3; }
-      fi
-    " || { echo "forge failed" >&2; "$D" start "$CONTAINER" >/dev/null; return 1; }
+    local records
+    records=$("$D" run --rm -v "$VOL_STORE:/s:ro" alpine:3.22 cat /s/containers.json) || return 1
+    records=$(printf '%s' "$records" | jaq -ce --arg name "$MANAGED" --arg mode "$mode" \
+      --arg pin "$PIN_REF" --arg config "$PIN_CONFIG_AMD64" --arg stale "$STALE_REF" --arg id "$STALE_IMAGE_ID" '
+      select([.[] | select(.name == $name and .spec.image == $pin and .spec.image_id == $config)] | length == 1)
+      | map(if .name == $name then
+          .spec.image = $stale | .spec.image_id = $id | del(.spec.declared.image_target)
+          | if $mode == "foreign" then del(.spec.labels["dev.ctrs.builder"]) else . end
+        else . end)
+    ') || { echo "forge failed" >&2; "$D" start "$CONTAINER" >/dev/null; return 1; }
+    printf '%s' "$records" | "$D" run --rm -i -v "$VOL_STORE:/s" alpine:3.22 sh -c '
+      cp /s/containers.json /s/containers.json.bak && cat > /s/containers.json
+    ' || return 1
     "$D" start "$CONTAINER" >/dev/null || return 1
     wait_engine
   }
@@ -359,7 +364,7 @@ case_identity() {
   id_a=$(iso_engine_cmd "docker inspect $MANAGED --format '{{.Id}}'")
   local image_a
   image_a=$(iso_engine_cmd "docker inspect $MANAGED --format '{{.Image}}'")
-  [ "$image_a" = "$PIN_CONFIG_AMD64" ] && ok "builder runs the pinned image ($image_a)" || { miss "builder image $image_a, want $PIN_CONFIG_AMD64"; idty_rc=1; }
+  [ "$image_a" = "$PIN_TARGET" ] && ok "builder runs the pinned image ($image_a)" || { miss "builder image $image_a, want $PIN_TARGET"; idty_rc=1; }
   report=$(iso_engine_cmd "curl -s --unix-socket $SOCKPATH http://localhost/ctrs/builder")
   for need in '"matches_desired":true' '"buildkit_version":"v0.35.0"' '"emulator_version":"QEMU 10.2.3"' '"upgrade":"none"'; do
     case "$report" in
@@ -400,7 +405,7 @@ case_identity() {
   if isoc "docker pull $TAG_REF" >/dev/null 2>&1; then
     ok "stale tag candidate $TAG_REF pulled through ctrs"
     local tag_cfg tag_mp
-    tag_cfg=$(iso_engine_cmd "docker image inspect $TAG_REF --format '{{.Id}}'")
+    tag_cfg=$(stored_config "$TAG_REF") || { miss "missing tag config"; return 1; }
     tag_mp=$(iso_engine_cmd "curl -s --unix-socket $SOCKPATH http://localhost/ctrs/builder" | grep -o '"matches_pin":[a-z]*' | head -1 | cut -d: -f2)
     local expect=true
     [ "$tag_cfg" = "$PIN_CONFIG_AMD64" ] || expect=false
@@ -408,7 +413,7 @@ case_identity() {
     if run_build c-staletag "$IDENTITY_IMAGE_TAG_PREFIX/c:stale-$RANDOM"; then
       local image_c
       image_c=$(iso_engine_cmd "docker inspect $MANAGED --format '{{.Image}}'")
-      [ "$image_c" = "$PIN_CONFIG_AMD64" ] && ok "provisioning unaffected by the stale tag record" || { miss "builder image drifted with the tag ($image_c)"; idty_rc=1; }
+      [ "$image_c" = "$PIN_TARGET" ] && ok "provisioning unaffected by the stale tag record" || { miss "builder image drifted with the tag ($image_c)"; idty_rc=1; }
     else
       miss "build after stale-tag pull failed"; idty_rc=1
     fi
@@ -421,7 +426,7 @@ case_identity() {
     miss "pull of $STALE_REF failed"; idty_rc=1
   fi
   local STALE_IMAGE_ID
-  STALE_IMAGE_ID=$(iso_engine_cmd "docker image inspect $STALE_REF --format '{{.Id}}'")
+  STALE_IMAGE_ID=$(stored_config "$STALE_REF") || { miss "missing stale config"; return 1; }
   [ -n "$STALE_IMAGE_ID" ] || { miss "could not resolve the stale image id"; ISO_PRESERVE=1; return 1; }
 
   # The stale builder this reconcile must handle was created by a previous
@@ -492,7 +497,7 @@ case_identity() {
     [ "$id_e" != "$forged_id" ] && ok "stale stopped builder replaced by the pin" || { miss "stale builder was reused ($forged_id)"; idty_rc=1; }
     local image_e
     image_e=$(iso_engine_cmd "docker inspect $MANAGED --format '{{.Image}}'")
-    [ "$image_e" = "$PIN_CONFIG_AMD64" ] && ok "replacement runs the pinned image" || { miss "replacement image $image_e, want $PIN_CONFIG_AMD64"; idty_rc=1; }
+    [ "$image_e" = "$PIN_TARGET" ] && ok "replacement runs the pinned image" || { miss "replacement image $image_e, want $PIN_TARGET"; idty_rc=1; }
   else
     miss "build across a stale-stopped builder failed"; idty_rc=1
   fi
@@ -526,7 +531,7 @@ case_identity() {
     local image_f
     image_f=$(iso_engine_cmd "docker inspect $MANAGED --format '{{.Image}}'")
     [ "$sentinel2" = "ctrs-sentinel2-$$" ] && ok "interrupted replacement: cache volume survived re-creation" || { miss "interrupted-replacement sentinel $sentinel2"; idty_rc=1; }
-    [ "$image_f" = "$PIN_CONFIG_AMD64" ] && ok "interrupted replacement: builder re-created from the pin ($id_f)" || { miss "re-created image $image_f"; idty_rc=1; }
+    [ "$image_f" = "$PIN_TARGET" ] && ok "interrupted replacement: builder re-created from the pin ($id_f)" || { miss "re-created image $image_f"; idty_rc=1; }
   else
     miss "interrupted-replacement build failed"; idty_rc=1
   fi
