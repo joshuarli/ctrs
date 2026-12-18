@@ -1,5 +1,7 @@
 # CTRS-13 — In-VM qualification evidence (2026-11-14)
 
+> Historical. The `crabtables` adapter and feature this file describes were removed on 2026-12-18 (CTRS-15; see `docs/decisions.md`).
+
 Environment: scratch ctrs daemon (pinned guest, `Image` `9366868a…`, kernel
 6.18.58, nftables v1.0.9 in-guest), engine at `CTRS_SOCKET=.work/tmp/ctrs13.sock`,
 data root `.work/tmp/ctrs13-data`. OrbStack untouched throughout (`junior-*`

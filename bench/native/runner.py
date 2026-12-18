@@ -112,23 +112,24 @@ W6_IMAGE = "gcc:14.2.0-bookworm"
 W6_RUST_IMAGE = "rust:1.100.0-bookworm"
 W6_DIR = FIXTURES / "w6"
 # Checksum-pinned upstream sources for W6 (the "pinned Rust app plus
-# another language" cell). Archives are gitignored (too large for the
-# repo); ensure_pinned_source fetches them on demand and refuses
-# anything that does not match the pinned sha256. Hashes verified
-# 2026-11-15: zlib against the official madler/zlib v1.3.1 GitHub
-# release asset; hyperfine against the sharkdp v2.0.0 codeload archive.
-W6_ZLIB_SOURCE = {
-    "url": "https://github.com/madler/zlib/releases/download/v1.3.1/"
-           "zlib-1.3.1.tar.gz",
-    "file": "zlib-1.3.1.tar.gz",
-    "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
-}
-W6_RUST_SOURCE = {
-    "url": "https://codeload.github.com/sharkdp/hyperfine/tar.gz/"
-           "refs/tags/v2.0.0",
-    "file": "hyperfine-2.0.0.tar.gz",
-    "sha256": "f4b71df3c78e4cf752ca6fb6ebc4b025f7ea6a5ca5c48fea75f8a1fdb4c7d721",
-}
+# another language" cell) and W7. Their url, sha256 and size live in the
+# repository's sources.lock.json with the other pinned inputs. Archives are
+# gitignored (too large for the repo); ensure_pinned_source fetches them on
+# demand and refuses anything that does not match the pinned size and sha256.
+SOURCES_LOCK = REPO / "sources.lock.json"
+
+
+def locked_source(name: str) -> dict:
+    """The pinned source archive `name` in sources.lock.json: url, file, sha256, size."""
+    for item in json.loads(SOURCES_LOCK.read_text())["inputs"]:
+        if item["name"] == name:
+            return {"url": item["url"], "file": f"{name}-{item['version']}.tar.gz",
+                    "sha256": item["sha256"], "size": item["size"]}
+    raise SystemExit(f"{SOURCES_LOCK} pins no input named {name}")
+
+
+W6_ZLIB_SOURCE = locked_source("zlib")
+W6_RUST_SOURCE = locked_source("hyperfine")
 W6_SOURCES = {"zlib": W6_ZLIB_SOURCE, "rust": W6_RUST_SOURCE}
 
 W7_DIR = FIXTURES / "w7"
@@ -136,14 +137,7 @@ W7_PYTHON_IMAGE = "python:3.13-slim"
 W7_DEBIAN_IMAGE = "debian:bookworm-slim"
 # W7 real apps: pinned upstream sources fetched on demand. hyperfine
 # reuses the W6 pin (same archive, fetched into W7_DIR for locality).
-# httpie hash is the PyPI-published sdist digest for 3.2.4.
-W7_HTTPIE_SOURCE = {
-    "url": "https://files.pythonhosted.org/packages/3e/bb/"
-           "aefb0abbdbadeb9e8e7f04fb0f1942bc084f4215bf8dc729236153d09e1e/"
-           "httpie-3.2.4.tar.gz",
-    "file": "httpie-3.2.4.tar.gz",
-    "sha256": "302ad436c3dc14fd0d1b19d4572ef8d62b146bcd94b505f3c2521f701e2e7a2a",
-}
+W7_HTTPIE_SOURCE = locked_source("httpie")
 W7_SOURCES = {"hyperfine": W6_RUST_SOURCE, "httpie": W7_HTTPIE_SOURCE}
 
 
@@ -156,7 +150,8 @@ def ensure_pinned_source(source: dict, dest_dir: Path) -> Path:
     if linux_lane.enabled():
         dest_dir = WORK / 'linux-amd64-v1'
     target = dest_dir / source["file"]
-    if target.is_file() and sha256_file(target) == source["sha256"]:
+    size = source.get("size")
+    if target.is_file() and sha256_file(target) == source["sha256"] and size in (None, target.stat().st_size):
         return target
     dest_dir.mkdir(parents=True, exist_ok=True)
     tmp = dest_dir / (source["file"] + ".part")
@@ -164,9 +159,9 @@ def ensure_pinned_source(source: dict, dest_dir: Path) -> Path:
         with urllib.request.urlopen(source["url"], timeout=300) as r, \
                 tmp.open("wb") as out:
             shutil.copyfileobj(r, out, length=1024 * 1024)
-        if sha256_file(tmp) != source["sha256"]:
+        if sha256_file(tmp) != source["sha256"] or size not in (None, tmp.stat().st_size):
             raise RuntimeError(
-                f"pinned source {source['file']} checksum mismatch; "
+                f"pinned source {source['file']} checksum or size mismatch; "
                 "refusing to use it")
         tmp.replace(target)
     finally:

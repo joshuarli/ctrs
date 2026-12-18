@@ -400,8 +400,8 @@ pub fn parse(parsed: &Parsed, env: &Environment, os_type: &str, cwd: &Path) -> R
     if !annotations.is_empty() {
         put(&mut host, "Annotations", Value::Object(annotations));
     }
-    if let Some(umask) = parsed.last("umask") {
-        put(&mut host, "Umask", json!(u32::from_str_radix(umask, 8).unwrap_or(0)));
+    if let Some(mask) = parsed.last("umask") {
+        put(&mut host, "Umask", json!(umask(mask).unwrap_or(0)));
     }
     let auto_remove = parsed.bool("rm");
     if auto_remove && restart.get("Name").and_then(Value::as_str).is_some_and(|n| !n.is_empty() && n != "no") {
@@ -1324,10 +1324,35 @@ fn check_ulimit(value: &str) -> Result<(), String> {
 }
 
 fn check_umask(value: &str) -> Result<(), String> {
-    match u32::from_str_radix(value, 8) {
-        Ok(v) if v <= 0o777 => Ok(()),
-        _ => Err(format!("umask {value:?} is not an octal number between 0000 and 0777")),
+    umask(value).map(|_| ())
+}
+
+/// `opts.UmaskOpt.Set`: Go's `strconv.ParseUint(value, 8, 32)`, its errors
+/// worded as `*strconv.NumError` words them. Digits only (no sign, prefix or
+/// underscore), at most 32 bits; a value past that is "out of range" at the digit
+/// that overflows, even when a bad character follows.
+pub(crate) fn umask(value: &str) -> Result<u32, String> {
+    let fail = |why: &str| format!("strconv.ParseUint: parsing {}: {why}", super::super::opts::go_quote(value));
+    if value.is_empty() {
+        return Err(fail("invalid syntax"));
     }
+    let cutoff = u64::MAX / 8 + 1;
+    let mut n: u64 = 0;
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'0'..=b'7' => u64::from(byte - b'0'),
+            _ => return Err(fail("invalid syntax")),
+        };
+        if n >= cutoff {
+            return Err(fail("value out of range"));
+        }
+        n *= 8;
+        match n.checked_add(digit) {
+            Some(next) if next <= u64::from(u32::MAX) => n = next,
+            _ => return Err(fail("value out of range")),
+        }
+    }
+    u32::try_from(n).map_err(|_| fail("value out of range"))
 }
 
 fn check_mount(value: &str) -> Result<(), String> {
@@ -1341,6 +1366,21 @@ fn check_network(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers of Docker CLI 29.9.0 to `create --umask VALUE` (`create_bodies.py`, the `umask` cases).
+    #[test]
+    fn umask_parses_as_parse_uint_in_base_8_with_32_bits() {
+        for (value, mask) in [("0", 0), ("022", 0o22), ("0777", 0o777), ("01000", 0o1000), ("07777", 0o7777), ("0177777", 0o177_777), ("0200000", 0o200_000), ("037777777777", u32::MAX)] {
+            assert_eq!(umask(value), Ok(mask), "{value}");
+            assert_eq!(check_umask(value), Ok(()), "{value}");
+        }
+        for value in ["", "089", "-1", "+7", "0o17", "0x1ff", "0_7", " 7"] {
+            assert_eq!(check_umask(value), Err(format!("strconv.ParseUint: parsing {value:?}: invalid syntax")), "{value:?}");
+        }
+        for value in ["040000000000", "0777777777777777777777777", "0777777777777777777777777x"] {
+            assert_eq!(check_umask(value), Err(format!("strconv.ParseUint: parsing {value:?}: value out of range")), "{value}");
+        }
+    }
 
     #[test]
     fn port_specs_bind_ranges_and_addresses_as_nat_does() {

@@ -5,7 +5,6 @@ mod devices;
 mod copy;
 mod data_disk;
 mod dns;
-mod firewall;
 mod fsview;
 mod fsnotify;
 mod hostopts;

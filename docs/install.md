@@ -304,8 +304,9 @@ What differs from macOS, and what that means:
 - The engine runs containers on the host's own kernel, so a kernel feature
   the host lacks (userfaultfd, `fcntl(F_NOTIFY)`, the io controller) is
   missing in containers there too: `tests/e2e.sh` skips such a check when
-  the host kernel lacks it, rather than reporting it as an engine failure
-  (CTRS-214).
+  the host kernel lacks it, rather than reporting it as an engine failure.
+  [Development](development.md#release-qualification) records what
+  threadripper's kernel lacks.
 - Published ports are forwarded by the kernel (nf_tables DNAT) for every
   address but loopback, and the daemon relays the host's own loopback
   connections in user space; a container reaching a published port sees

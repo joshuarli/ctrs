@@ -9,8 +9,8 @@ The exact upstream tarball is:
 
 `https://cdn.kernel.org/pub/linux/kernel/v<major>.x/linux-<version>.tar.xz`
 
-where `<version>` is the `KVER` pinned in `guest/kernel/build.sh` (7.3.7) and
-`<major>` is its first number. The archive
+where `<version>` is the `linux` input pinned in `sources.lock.json` (7.3.7, with
+its size and SHA-256) and `<major>` is its first number. The archive
 with the ctrs patches already applied is reproducible from this checkout with:
 
 ```sh
