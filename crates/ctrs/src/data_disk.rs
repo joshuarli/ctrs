@@ -90,7 +90,8 @@ impl Health {
                     "the Mac's disk has {} free, and ctrs leaves {} of it unused so that the VM's data disk never fails a write: \
                      writes in containers fail with \"no space left on device\" until space is freed on the Mac, \
                      or unused images, containers and volumes are removed. Should the Mac run out of space entirely, \
-                     the VM's writes wait for space, and so do engine operations that need the VM, such as docker run, exec, pull and build",
+                     the VM's writes wait for space, and so would engine operations that need the VM, so docker run, start, exec, pull and build \
+                     fail at once with this reason until there is space",
                     gib(self.host_available),
                     gib(HEADROOM_BYTES)
                 ),

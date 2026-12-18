@@ -37,15 +37,6 @@ Next: 259
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-253 · P4 · The suites' public.ecr.aws pulls are not retried when the registry answers 429
-
-- **Area:** tests · release qualification
-- **Where:** tests/compat-semantics.sh (`setup_pull` of `public.ecr.aws/docker/library/*`, `pull-other-architecture`, the `pull and push` and `image sizes` sections); tests/release/qualify_release.py (`BASE_IMAGES`)
-- **Problem:** Anonymous public.ecr.aws answers 429 `Rate exceeded` to a few requests a second from threadripper (8 of 40 manifest requests, 2026-12-18) while Docker Hub's budget is untouched. The archive step retries such a pull, the suites do not: in the Linux amd64 cell of `release-4a262b94` the first run blocked on `pull-other-architecture` and two of three semantics reruns ended on the candidate at an ECR pull (`did not finish`), while the reference, run later, passed.
-- **Recommendation:** Retry a rate-limited pull in `setup_pull` and in the checks that pull from public.ecr.aws, as the qualifier's `pull` does, or add `hello-world`, `busybox:1.37`, `httpd:2.4-alpine` and `registry:2` to the `--images` archive; report the ECR budget the way each cell reports Docker Hub's.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-254 · P4 · Build context transfer runs at about 30 to 50 MB/s
 
 - **Area:** perf · builder
@@ -54,24 +45,6 @@ Next: 259
 - **Recommendation:** Profile one context upload across the client's `/session` stream, ctrs's proxy and buildkitd's filesync, and look at HTTP/2 flow-control windows and the per-message round trips. Compare with Docker Desktop or OrbStack on the same Mac. Acceptance: the median of 10 gated ABBA pairs of a fresh 256 MiB context drops, by a strict win (ratio ≤ 0.95), against the current route.
 - **Fix with:** make-it-fast
 - **Effort:** M
-
-### CTRS-255 · P3 · exec, pull and build still wait while the data disk waits for Mac space
-
-- **Area:** engine · data disk (macOS)
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (exec, pull, build paths), `crates/ctrs-init/src/linux/agent.rs`; `tests/data-disk.sh`
-- **Problem:** CTRS-249 (#117) made `docker run` and `docker start` fail at once with a reason while the Mac is out of space, but `exec`, `pull` and `build` can still wait on a jbd2 commit stuck behind the full host disk (recorded in `docs/install.md`).
-- **Recommendation:** Apply the CTRS-249 refusal to exec, pull and build, with `tests/data-disk.sh` cases that require each to exit within 10 s and say why during the stall.
-- **Fix with:** root-cause
-- **Effort:** M
-
-### CTRS-256 · P4 · A cached guest kernel tree fails to build after a patch's text changes
-
-- **Area:** build · guest kernel
-- **Where:** `guest/kernel/build.sh` (reverse-apply of the current patches to the cached tree)
-- **Problem:** The build reverse-applies the current patch files to the cached source tree before applying them forward. Once a patch's text has changed, the reverse apply fails, and so does the forward apply; the mac-binds lane had to clear its `ctrs-kbuild` volume by hand (2026-12-18). Fresh builds are unaffected.
-- **Recommendation:** Key the cached tree by the hash of the patch series (or keep the applied series beside it and reverse-apply that), so a changed patch rebuilds from the pristine tarball. Regression: change a patch's context and rebuild with a warm cache.
-- **Fix with:** root-cause
-- **Effort:** S
 
 ### CTRS-257 · P3 · The CI evidence gate is new Python automation
 

@@ -14,7 +14,8 @@
 #      container writes, the guest's writes wait until space returns, with no
 #      I/O error, no journal abort and no lost data;
 #   4. while the guest's writes wait, /info and `ctrs engine status` answer
-#      and say why, `docker run` fails at once and says why (CTRS-249),
+#      and say why, `docker run` (CTRS-249), `exec`, `pull` and `build`
+#      (CTRS-255) fail at once and say why,
 #      `ctrs engine stop` returns within its 150 s, the next boot replays
 #      the journal and mounts the disk read-write even with the Mac
 #      still full, check-disk refuses until space returns and then finds the
@@ -33,7 +34,9 @@
 # VOLUME_GIB (default 8) sizes the disposable volume; case 2 needs the guest's
 # allowance, the volume's free space less 2 GiB, to exceed those 2 GiB.
 # CTRS_TEST_IMAGE names the image (default
-# public.ecr.aws/docker/library/alpine:3.22); WORK (default
+# public.ecr.aws/docker/library/alpine:3.22), and CTRS_TEST_PULL_IMAGE another
+# one that case 4 pulls (default public.ecr.aws/docker/library/busybox:1.37);
+# CTRS_BUILDX is the docker-buildx plugin binary (default Homebrew's); WORK (default
 # .work/tmp/data-disk-PID) holds the volume, the engine's data, state and
 # socket, and is removed on exit. CTRS_CPUS and CTRS_MEMORY_MIB pass through.
 # Exits 0 when every check passes, 1 otherwise.
@@ -44,6 +47,9 @@ LIB=$(abs "$(dirname "$0")/lib")
 CTRS=$(abs "${CTRS:-target/release/ctrs}")
 GUEST=$(abs "${CTRS_GUEST_DIR:-guest/out}")
 IMAGE=${CTRS_TEST_IMAGE:-public.ecr.aws/docker/library/alpine:3.22}
+PULL_IMAGE=${CTRS_TEST_PULL_IMAGE:-public.ecr.aws/docker/library/busybox:1.37}
+# `ctrs client build` runs buildx, which case 4 needs.
+BUILDX=${CTRS_BUILDX:-/opt/homebrew/lib/docker/cli-plugins/docker-buildx}
 GIB=${VOLUME_GIB:-8}
 WORK=$(abs "${WORK:-.work/tmp/data-disk-$$}")
 MNT=$WORK/mnt
@@ -51,7 +57,7 @@ DATA=$WORK/data
 SOCK=$WORK/ctrs.sock
 CONSOLE=$DATA/vm-console.log
 LOG=$WORK/state/logs/daemon.log
-for f in "$CTRS" "$GUEST/Image" "$GUEST/initramfs.cpio" "$GUEST/data.img"; do
+for f in "$CTRS" "$GUEST/Image" "$GUEST/initramfs.cpio" "$GUEST/data.img" "$BUILDX"; do
   [ -f "$f" ] || { echo "FAIL: $f is missing"; exit 1; }
 done
 [ ! -e "$WORK" ] || { echo "FAIL: $WORK exists"; exit 1; }
@@ -121,6 +127,14 @@ runs_refused() {
     sleep 5
   done
 }
+# The command exits $1 within 10 s and says why: exec, pull and build too
+# refuse while the Mac is full (CTRS-255).
+refused() {
+  code=$1
+  shift
+  exits_within 10 "$code" "$@" || return 1
+  has "$out" "ctrs leaves 2.0 GiB of it unused"
+}
 # grep's own failures (exit 2) count against "has" and "lacks" alike.
 has() { printf '%s' "$1" | grep -q -- "$2"; }
 lacks() {
@@ -174,7 +188,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 say "a disposable ${GIB} GiB APFS volume holds the data disk"
-mkdir -p "$MNT" "$DATA" "$DOCKER_CONFIG"
+mkdir -p "$MNT" "$DATA" "$DOCKER_CONFIG/cli-plugins"
+ln -s "$BUILDX" "$DOCKER_CONFIG/cli-plugins/docker-buildx"
 hdiutil create -quiet -size "${GIB}g" -type SPARSE -fs APFS -volname ctrs-data-disk "$WORK/volume"
 hdiutil attach -quiet -nobrowse -mountpoint "$MNT" "$WORK/volume.sparseimage"
 ATTACHED=1
@@ -238,6 +253,12 @@ d rm -f writer >/dev/null
 say "4. the engine stops and starts while the guest's writes wait"
 within 30 returned || echo "the Mac's volume has $(avail_mib) MiB free"
 sleep 2
+# A running builder is where a build would wait: the stall must refuse it
+# before it reaches BuildKit. The second context is not cached.
+mkdir "$WORK/ctx-built" "$WORK/ctx-refused"
+printf 'FROM %s\nRUN echo built > /built\n' "$IMAGE" >"$WORK/ctx-built/Dockerfile"
+printf 'FROM %s\nRUN echo refused > /refused\n' "$IMAGE" >"$WORK/ctx-refused/Dockerfile"
+check "a build works before the stall, which starts the builder" exits 0 "$CTRS" client build -q -t ctrs-data-disk-built "$WORK/ctx-built"
 run -v keep:/keep "$IMAGE" sh -c 'for i in 1 2 3 4; do dd if=/dev/urandom of=/keep/k$i bs=1M count=32 2>/dev/null; done; sha256sum /keep/k* > /keep/sums && sync && echo kept'
 check "files are synced before the stall" out_has kept
 d run -d --name stalled "$IMAGE" sh -c 'echo writing; i=0; while dd if=/dev/urandom of=/f$i bs=1M count=32 2>/dev/null; do i=$((i+1)); done; sleep 600' >/dev/null || :
@@ -254,6 +275,11 @@ check "docker ps answers" exits 0 d ps
 # could wait in it making a new container's directories and answer nothing
 # more; whether a start reached that wait depended on what the commit held.
 check "docker run fails within 10 s and says why, 5 times in 25 s" runs_refused 5
+# exec, pull and build each can wait on the same commit (CTRS-255).
+check "docker exec fails within 10 s and says why" refused 1 "$CTRS" client exec stalled true
+check "docker pull fails within 10 s and says why" refused 1 "$CTRS" client pull "$PULL_IMAGE"
+check "and downloaded nothing first" lacks "$out" "Download complete"
+check "docker build fails within 10 s and says why" refused 1 "$CTRS" client build -q -t ctrs-data-disk-refused "$WORK/ctx-refused"
 began=$(date +%s)
 check "ctrs engine stop succeeds" exits 0 "$CTRS" engine stop
 wait "$DPID" || :
