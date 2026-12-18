@@ -58,20 +58,31 @@ printf 'Engine: %s, %s CPUs, CLI %s\n' "$ENGINE" "$NCPU" "$CLI"
 # too, so these are differences between hosts, not between engines.
 LINUX_HOST=0
 [ "$(uname -s)" = Linux ] && LINUX_HOST=1
-# The engine's root disk: /dev/vda in the VM, this machine's on a host.
+# The engine's root disk: /dev/vda in the VM, this machine's on a host. The
+# Linux cell runs the suites in containers whose root is an overlay, so it
+# names the loop-backed disk it gave the engine in CTRS_TEST_DISK; that is the
+# device the containers' writes reach, so the device throttles act on it.
 DISK=/dev/vda
-if [ "$LINUX_HOST" = 1 ]; then
+if [ -n "${CTRS_TEST_DISK:-}" ]; then
+  [ -b "$CTRS_TEST_DISK" ] || { printf 'compat-semantics: CTRS_TEST_DISK=%s is not a block device\n' "$CTRS_TEST_DISK" >&2; exit 1; }
+  DISK=$CTRS_TEST_DISK
+elif [ "$LINUX_HOST" = 1 ]; then
   root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
   case $root_src in
     /dev/*) DISK=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1 || true); [ -n "$DISK" ] && DISK=/dev/$DISK || DISK=$(printf '%s' "$root_src" | sed 's/[0-9]*$//; s/p$//') ;;
   esac
 fi
 # What the host's kernel has and ctrs cannot add: the io controller's weight
-# file (iocost), an NFS client.
+# file (iocost's io.weight, or BFQ's io.bfq.weight, which runc and ctrs write
+# instead when it exists), an NFS client.
+io_weight_file=io.weight
 have_io_weight=1
 have_nfs_client=0
 if [ "$LINUX_HOST" = 1 ]; then
-  [ -f /sys/fs/cgroup/io.weight ] || have_io_weight=0
+  if [ -f /sys/fs/cgroup/io.weight ]; then :
+  elif [ -f /sys/fs/cgroup/io.bfq.weight ]; then io_weight_file=io.bfq.weight
+  else have_io_weight=0
+  fi
   # The client may be built in, loaded, or a module the mount would load.
   { grep -qx nfs /proc/filesystems 2>/dev/null || grep -q '^nfs ' /proc/modules 2>/dev/null ||
     ls /lib/modules/"$(uname -r)"/kernel/fs/nfs/nfs.ko* >/dev/null 2>&1; } && have_nfs_client=1
@@ -338,9 +349,18 @@ if want resources; then
   # per-device weights. Device limits go to io.max and slow the device.
   vda=$($D run --rm "$I" cat /sys/block/$(basename "$DISK")/dev)
   if [ "$have_io_weight" = 1 ]; then
-    eq blkio-weight "default 2930" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/io.weight
+    # iocost's io.weight takes the weight scaled to 1-10000; BFQ's io.bfq.weight takes it as given,
+    # and per-device weights as well.
+    if [ "$io_weight_file" = io.bfq.weight ]; then
+      want_weight="default 300"
+      want_device_weight="default 100|$vda 200"
+    else
+      want_weight="default 2930"
+      want_device_weight="default 100"
+    fi
+    eq blkio-weight "$want_weight" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/$io_weight_file
     fails blkio-weight-range "Range of blkio weight is from 10 to 1000" $D run --rm --blkio-weight 5 "$I" true
-    eq blkio-weight-device-needs-bfq "default 100" $D run --rm --blkio-weight-device "$DISK":200 "$I" cat /sys/fs/cgroup/io.weight
+    eq blkio-weight-device-needs-bfq "$want_device_weight" $D run --rm --blkio-weight-device "$DISK":200 "$I" cat /sys/fs/cgroup/$io_weight_file
   else
     skip blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
     skip blkio-weight-range "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
@@ -404,7 +424,7 @@ if want update; then
   fails update-cpuset-unavailable "Requested CPUs are not available - requested 0-63, available: 0-$((NCPU - 1))" $D update --cpuset-cpus 0-63 cs-upd
   $D update --blkio-weight 300 cs-upd >/dev/null
   if [ "$have_io_weight" = 1 ]; then
-    eq update-blkio-weight "default 2930 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/io.weight) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
+    eq update-blkio-weight "$want_weight 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/$io_weight_file) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
   else
     skip update-blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
   fi
@@ -1637,6 +1657,8 @@ if want logs; then
   all="line1|line2|line3|line4|line5|err1"
   stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z'
   matches logs-timestamps "^($stamp line[1-5]\|){5}$stamp err1$" $D logs -t cs-logs
+  # Docker stamps to the nanosecond; a 1 us clock gives all six stamps three trailing zeros (CTRS-175).
+  matches logs-timestamps-nanoseconds "\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9]0|[1-9]00)Z" $D logs -t cs-logs
   eq logs-all "$all" $D logs cs-logs
   eq logs-tail "line5|err1" $D logs --tail 2 cs-logs
   eq logs-tail-zero "" $D logs --tail 0 cs-logs
@@ -3099,9 +3121,9 @@ if want api; then
   ARCH=$($D version --format '{{.Server.Arch}}')
   HERE=$(urlq "{\"os\":\"linux\",\"architecture\":\"$ARCH\"}")
   NOWHERE=$(urlq '{"os":"linux","architecture":"mips64"}')
-  for n in cs-api-bridge cs-api-user cs-api-mac47 cs-api-mac52 cs-api-pb cs-api-pb51 cs-api-vd47 cs-api-vd48 cs-api-gw cs-api-cm-1.53 cs-api-cm-1.54 cs-api-ev cs-api-log; do named "$n"; done
+  for n in cs-api-bridge cs-api-user cs-api-mac47 cs-api-mac52 cs-api-pb cs-api-pb51 cs-api-vd47 cs-api-vd48 cs-api-gw cs-api-cm-1.53 cs-api-cm-1.54 cs-api-ev cs-api-log cs-api-binds cs-api-binds-api; do named "$n"; done
   $D network rm cs-api-net cs-api-v4-1.47 cs-api-v4-1.48 >/dev/null 2>&1
-  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D volume rm -f cs-api-vd cs-api-bv >/dev/null 2>&1
   $D network create --subnet 10.249.7.0/24 cs-api-net >/dev/null
   $D run -d --name cs-api-bridge "$I" sleep 300 >/dev/null
   $D run -d --name cs-api-user --network cs-api-net "$I" sleep 300 >/dev/null
@@ -3120,6 +3142,18 @@ if want api; then
   eq api-inspect-graph-driver-1.51 '<absent>|{"Data":null,"Name":"overlayfs"}' storage 1.51
   eq api-inspect-no-manifest-descriptor-1.47 no got 1.47 /containers/cs-api-bridge/json has ImageManifestDescriptor
   eq api-inspect-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 /containers/cs-api-bridge/json value ImageManifestDescriptor mediaType
+  # HostConfig.Binds and VolumesFrom as the request gave them (null for none,
+  # [] when the request sent an empty list); the host files and sandbox of a
+  # container that has not started are empty on both engines.
+  $D create --name cs-api-binds -v cs-api-bv:/bv -v /tmp:/t:ro --volumes-from cs-api-bridge:ro "$I" true >/dev/null
+  eq api-inspect-binds '["cs-api-bv:/bv","/tmp:/t:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig Binds
+  eq api-inspect-volumes-from '["cs-api-bridge:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig VolumesFrom
+  binds_of() { got 1.54 "/containers/$1/json" value HostConfig Binds; got 1.54 "/containers/$1/json" value HostConfig VolumesFrom; }
+  eq api-inspect-no-binds "null|null" binds_of cs-api-user
+  posted 1.54 "/containers/create?name=cs-api-binds-api" "{\"Image\":\"$I\",\"HostConfig\":{\"Binds\":[],\"VolumesFrom\":[]}}" has Id >/dev/null
+  eq api-inspect-empty-binds "[]|[]" binds_of cs-api-binds-api
+  unstarted_paths() { for k in ResolvConfPath HostnamePath HostsPath; do got 1.54 /containers/cs-api-binds/json value "$k"; done; got 1.54 /containers/cs-api-binds/json value NetworkSettings SandboxID; got 1.54 /containers/cs-api-binds/json value NetworkSettings SandboxKey; }
+  eq api-inspect-unstarted-host-files '""|""|""|""|""' unstarted_paths
   eq api-inspect-gw-priority 0 got 1.47 /containers/cs-api-bridge/json value NetworkSettings Networks bridge GwPriority
   BRIDGE_ROW="/containers/json?filters=$(urlq '{"name":["cs-api-bridge"]}')"
   eq api-list-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 "$BRIDGE_ROW" value 0 ImageManifestDescriptor mediaType
@@ -3197,7 +3231,12 @@ if want api; then
   eq api-images-identity-ignored-1.53 200 status_at 1.53 GET '/images/json?identity=1'
   # The repositories content was pulled from add up (containerd's
   # distribution.source labels), in Go's map order: another section may
-  # pull the same image from a mirror.
+  # pull the same image from a mirror. A loaded image (qualify_release.py
+  # --images) has no pull source, and Docker's BuildKit records one only
+  # when a build resolves its base from the registry, which ctrs's builder
+  # does not (CTRS-242), so $I is pulled again here: the checks then test
+  # a pull's identity, not a build's side effect.
+  setup_pull "$I" || fail api-images-identity-pull "pull of $I succeeds" "pull failed"
   manifest_identity() {
     manifest_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$1$ALPINE&manifests=1&identity=1") || return 1
     printf '%s' "$manifest_identity_body" | python3 "$H/pull_identity.py" "$PULL_HOST/library/alpine"
@@ -3297,7 +3336,7 @@ if want api; then
   eq api-logs-format-unsupported-1.54 '400 {"message":"unsupported log format"}' said_at 1.54 GET '/containers/cs-api-log/logs?stdout=1&format=text'
   cleanup
   $D network rm cs-api-net >/dev/null 2>&1
-  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D volume rm -f cs-api-vd cs-api-bv >/dev/null 2>&1
   $D rmi cs-api-rm:1 >/dev/null 2>&1
 fi
 

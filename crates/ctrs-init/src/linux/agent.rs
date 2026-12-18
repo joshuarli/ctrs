@@ -609,13 +609,13 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 if let Some(b) = p.bulk.as_mut() {
                     // Encode straight into the pending buffer: one copy
                     // less per chunk on the bulk path.
-                    Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut b.pending);
+                    Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize], time_ns: wall_clock_ns() }.encode(&mut b.pending);
                     if bulk_flush(b).is_err() {
                         p.bulk = None;
                     }
                 } else {
                     out.clear();
-                    Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
+                    Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize], time_ns: wall_clock_ns() }.encode(&mut out);
                     conn.write_all(&out)?;
                 }
             }
@@ -1205,10 +1205,16 @@ fn self_rss_kib() -> u64 {
     pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024
 }
 
+/// The guest's wall clock in Unix nanoseconds: what stamps a chunk of output
+/// (the host's clock reads to 1 us on macOS), and what `clock_off` compares.
+fn wall_clock_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
 /// Whether the guest's clock is more than a quarter second from `ns`
 /// (Unix nanoseconds, the host's time).
 fn clock_off(ns: u64) -> bool {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let now = wall_clock_ns();
     off_by_more(now, ns, 250_000_000)
 }
 

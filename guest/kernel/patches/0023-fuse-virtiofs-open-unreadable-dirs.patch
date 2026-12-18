@@ -1,77 +1,247 @@
-# Header: Apple's virtiofs server opens a directory with its owner's access
-# to read it, so FUSE_OPENDIR of a directory whose mode lacks owner read
-# fails with EACCES even when the guest's permission check let the caller
-# open it: root in a container that made a directory with mkdir -m 0300 on
-# a bind mount could create files in it but not list it, where Linux lets
-# root list it (CTRS-238).
-# When the server refuses such an open on a mount with default_permissions
-# (virtiofs sets it on every mount), the guest refreshes the mode, sets
-# owner read, sends FUSE_OPENDIR again and restores the mode, under the
-# inode lock that guest chmods take. The guest has already allowed the
-# open, and owner read is a bit the owner may set with chmod anyway, so no
-# guest user or Mac process gains access it could not take. The descriptor
-# the server opened keeps reading the directory after the mode is restored.
+# Header: Apple's virtiofs server performs each open and directory change
+# with the access of the Mac user that owns the share, so it refuses with
+# EACCES what the entry's owner bits deny even when the guest's permission
+# check let the caller through. Root in a container could not list a
+# directory made with mkdir -m 0300 on a bind mount (CTRS-238), read a file
+# it made with umask 577, append to a mode-0400 file, or create, remove or
+# rename in a mode-0500 directory (CTRS-247), where Linux lets root do all of
+# these through CAP_DAC_OVERRIDE.
+# When the server refuses a directory or regular-file open, or a create,
+# mknod, mkdir, symlink, link, unlink, rmdir or rename, on a mount with
+# default_permissions (virtiofs sets it on every mount), the guest refreshes
+# the mode, adds the owner bits the request needs (read for a directory open
+# or a read open, write for a write open, write and search on each parent
+# directory changed), sends the request again and restores the mode, under
+# the inode lock that guest chmods take: the VFS already holds it for
+# directory changes and truncating opens. The guest has already allowed the
+# request, and those are bits the owner may set with chmod anyway, so no
+# guest user or Mac process gains access it could not take. A descriptor the
+# server opened keeps its access after the mode is restored.
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -2139,6 +2139,51 @@
+@@ -1031,6 +1031,88 @@ static void free_ext_value(struct fuse_args *args)
+ 		kfree(args->in_args[args->ext_idx].value);
+ }
  
- out_err:
- 	return ERR_PTR(err);
++static int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
++			   struct kstat *stat, struct file *file);
++
++/*
++ * Apple's virtiofs server performs each open and directory change with the
++ * access of the Mac user that owns the share, so it refuses with EACCES what
++ * the owner bits of the entry deny, though the guest's own permission check
++ * (default_permissions, which virtiofs sets on every mount) has let the
++ * caller through: root in a container could not list a directory made with
++ * mkdir -m 0300, read a file it made with umask 577, append to a mode-0400
++ * file or create in a mode-0500 directory, all of which Linux lets root do.
++ * fuse_grant_owner_bits() refreshes the mode and adds the owner bits in @want
++ * that it lacks, and the caller sends its request again and restores the mode
++ * with fuse_restore_owner_bits(). The guest has already allowed the request,
++ * and the owner may set those bits with chmod anyway, so the window grants no
++ * guest user or Mac process access it could not take; a descriptor the
++ * server opened keeps its access after the mode is restored. Without
++ * default_permissions the guest checks no mode and the server's refusal is
++ * the only check, so it stands. The caller holds the inode lock that guest
++ * chmods take. Returns -EACCES when the mode has the bits already.
++ */
++int fuse_grant_owner_bits(struct dentry *dentry, umode_t want, umode_t *mode)
++{
++	struct inode *inode = d_inode(dentry);
++	struct iattr attr;
++	int err;
++
++	if (!get_fuse_conn(inode)->default_permissions ||
++	    strcmp(inode->i_sb->s_type->name, "virtiofs"))
++		return -EACCES;
++	err = fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
++	if (err)
++		return err;
++	*mode = inode->i_mode & S_IALLUGO;
++	if ((*mode & want) == want)
++		return -EACCES;
++	attr.ia_valid = ATTR_MODE | ATTR_FORCE;
++	attr.ia_mode = *mode | want;
++	return fuse_do_setattr(&nop_mnt_idmap, dentry, &attr, NULL);
++}
++
++void fuse_restore_owner_bits(struct dentry *dentry, umode_t mode)
++{
++	struct iattr attr = {
++		.ia_valid = ATTR_MODE | ATTR_FORCE,
++		.ia_mode = mode,
++	};
++	int err = fuse_do_setattr(&nop_mnt_idmap, dentry, &attr, NULL);
++
++	if (err)
++		pr_warn_ratelimited("fuse: node %llu kept owner bits: %d\n",
++				    get_node_id(d_inode(dentry)), err);
 +}
 +
 +/*
-+ * Apple's virtiofs server opens a directory with its owner's access to read
-+ * it, so it refuses FUSE_OPENDIR with EACCES when the mode lacks owner read,
-+ * though the guest's own permission check (default_permissions) has let the
-+ * caller open it: root in a container could create in a directory made with
-+ * mkdir -m 0300 but could not list it. Grant owner read for the open and
-+ * restore the mode: owner read is the bit the owner may set with chmod
-+ * anyway, so the window grants no one access they could not take, and the
-+ * descriptor the server opened keeps reading the directory. Without
-+ * default_permissions the guest checks no mode and the server's refusal is
-+ * the only check, so it stands.
++ * Sends a request that changes the directory @dir, and @other unless it is
++ * NULL (the VFS holds their locks), and, should the server refuse it with
++ * EACCES, sends it again with owner write and search granted on them.
 + */
++static int fuse_dir_change_request(struct mnt_idmap *idmap,
++				   struct fuse_mount *fm, struct dentry *dir,
++				   struct dentry *other, struct fuse_args *args)
++{
++	const umode_t want = S_IWUSR | S_IXUSR;
++	umode_t dir_mode, other_mode;
++	bool dir_granted, other_granted;
++	int err = fuse_simple_idmap_request(idmap, fm, args);
++
++	if (err != -EACCES)
++		return err;
++	dir_granted = !fuse_grant_owner_bits(dir, want, &dir_mode);
++	other_granted = other && other != dir &&
++			!fuse_grant_owner_bits(other, want, &other_mode);
++	if (dir_granted || other_granted)
++		err = fuse_simple_idmap_request(idmap, fm, args);
++	if (other_granted)
++		fuse_restore_owner_bits(other, other_mode);
++	if (dir_granted)
++		fuse_restore_owner_bits(dir, dir_mode);
++	return err;
++}
++
+ /*
+  * Atomic create+open operation
+  *
+@@ -1111,7 +1193,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	if (err)
+ 		goto out_free_ff;
+ 
+-	err = fuse_simple_idmap_request(idmap, fm, &args);
++	err = fuse_dir_change_request(idmap, fm, entry->d_parent, NULL, &args);
+ 	free_ext_value(&args);
+ 	if (err)
+ 		goto out_free_ff;
+@@ -1253,7 +1335,7 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+ 			goto out_put_forget_req;
+ 	}
+ 
+-	err = fuse_simple_idmap_request(idmap, fm, args);
++	err = fuse_dir_change_request(idmap, fm, entry->d_parent, NULL, args);
+ 	free_ext_value(args);
+ 	if (err)
+ 		goto out_put_forget_req;
+@@ -1466,7 +1548,8 @@ static int fuse_unlink(struct inode *dir, struct dentry *entry)
+ 	fuse_set_zero_arg0(&args);
+ 	args.in_args[1].size = entry->d_name.len + 1;
+ 	args.in_args[1].value = entry->d_name.name;
+-	err = fuse_simple_request(fm, &args);
++	err = fuse_dir_change_request(&invalid_mnt_idmap, fm, entry->d_parent,
++				      NULL, &args);
+ 	if (!err) {
+ 		fuse_dir_changed(dir);
+ 		fuse_entry_unlinked(entry);
+@@ -1490,7 +1573,8 @@ static int fuse_rmdir(struct inode *dir, struct dentry *entry)
+ 	fuse_set_zero_arg0(&args);
+ 	args.in_args[1].size = entry->d_name.len + 1;
+ 	args.in_args[1].value = entry->d_name.name;
+-	err = fuse_simple_request(fm, &args);
++	err = fuse_dir_change_request(&invalid_mnt_idmap, fm, entry->d_parent,
++				      NULL, &args);
+ 	if (!err) {
+ 		fuse_dir_changed(dir);
+ 		fuse_entry_unlinked(entry);
+@@ -1520,7 +1604,8 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
+ 	args.in_args[1].value = oldent->d_name.name;
+ 	args.in_args[2].size = newent->d_name.len + 1;
+ 	args.in_args[2].value = newent->d_name.name;
+-	err = fuse_simple_idmap_request(idmap, fm, &args);
++	err = fuse_dir_change_request(idmap, fm, oldent->d_parent,
++				      newent->d_parent, &args);
+ 	if (!err) {
+ 		/* ctime changes */
+ 		fuse_update_ctime(d_inode(oldent));
+@@ -2141,6 +2226,22 @@ static const char *fuse_get_link(struct dentry *dentry, struct inode *inode,
+ 	return ERR_PTR(err);
+ }
+ 
 +static int fuse_open_unreadable_dir(struct fuse_mount *fm, struct inode *inode,
 +				    struct file *file)
 +{
-+	struct iattr attr;
 +	umode_t mode;
-+	int err, restored;
++	int err;
 +
 +	inode_lock(inode);
-+	err = fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
-+	if (err)
-+		goto out;
-+	mode = inode->i_mode & S_IALLUGO;
-+	err = -EACCES;
-+	if (mode & S_IRUSR)
-+		goto out;
-+	attr.ia_valid = ATTR_MODE | ATTR_FORCE;
-+	attr.ia_mode = mode | S_IRUSR;
-+	err = fuse_do_setattr(&nop_mnt_idmap, file->f_path.dentry, &attr, NULL);
-+	if (err)
-+		goto out;
-+	err = fuse_do_open(fm, get_node_id(inode), file, true);
-+	attr.ia_valid = ATTR_MODE | ATTR_FORCE;
-+	attr.ia_mode = mode;
-+	restored = fuse_do_setattr(&nop_mnt_idmap, file->f_path.dentry, &attr,
-+				   NULL);
-+	if (restored)
-+		pr_warn_ratelimited("fuse: directory %llu kept owner read: %d\n",
-+				    get_node_id(inode), restored);
-+out:
++	err = fuse_grant_owner_bits(file->f_path.dentry, S_IRUSR, &mode);
++	if (!err) {
++		err = fuse_do_open(fm, get_node_id(inode), file, true);
++		fuse_restore_owner_bits(file->f_path.dentry, mode);
++	}
 +	inode_unlock(inode);
 +	return err;
- }
- 
++}
++
  static int fuse_dir_open(struct inode *inode, struct file *file)
-@@ -2154,6 +2199,10 @@
+ {
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+@@ -2154,6 +2255,8 @@ static int fuse_dir_open(struct inode *inode, struct file *file)
  		return err;
  
  	err = fuse_do_open(fm, get_node_id(inode), file, true);
-+	if (err == -EACCES && fm->fc->default_permissions &&
-+	    !(inode->i_mode & S_IRUSR) &&
-+	    !strcmp(inode->i_sb->s_type->name, "virtiofs"))
++	if (err == -EACCES)
 +		err = fuse_open_unreadable_dir(fm, inode, file);
  	if (!err) {
  		struct fuse_file *ff = file->private_data;
+ 
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -267,6 +267,34 @@ static bool fuse_open_found_stale_entry(struct file *file)
+ 	return true;
+ }
+ 
++/*
++ * The server refused to open a regular file that the guest let the caller
++ * open, because the file's owner bits deny the access: grant those for the
++ * open (see fuse_grant_owner_bits()). @locked: the caller holds the inode
++ * lock, as it does for a truncating open.
++ */
++static int fuse_open_owner_denied(struct fuse_mount *fm, struct inode *inode,
++				  struct file *file, bool locked)
++{
++	umode_t want = 0, mode;
++	int err;
++
++	if (file->f_mode & FMODE_READ)
++		want |= S_IRUSR;
++	if (file->f_mode & FMODE_WRITE)
++		want |= S_IWUSR;
++	if (!locked)
++		inode_lock(inode);
++	err = fuse_grant_owner_bits(file->f_path.dentry, want, &mode);
++	if (!err) {
++		err = fuse_do_open(fm, get_node_id(inode), file, false);
++		fuse_restore_owner_bits(file->f_path.dentry, mode);
++	}
++	if (!locked)
++		inode_unlock(inode);
++	return err;
++}
++
+ static int fuse_open(struct inode *inode, struct file *file)
+ {
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+@@ -301,6 +329,9 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	err = fuse_do_open(fm, get_node_id(inode), file, false);
+ 	if (err == -ENOENT && fuse_open_found_stale_entry(file))
+ 		err = -EOPENSTALE;
++	if (err == -EACCES && S_ISREG(inode->i_mode))
++		err = fuse_open_owner_denied(fm, inode, file,
++					     is_wb_truncate || dax_truncate);
+ 	if (!err) {
+ 		ff = file->private_data;
+ 		err = fuse_finish_open(inode, file);
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -1216,6 +1216,8 @@ void fuse_host_rescan(struct inode *inode);
+ int fuse_flush_times(struct inode *inode, struct fuse_file *ff);
+ int fuse_write_inode(struct inode *inode, struct writeback_control *wbc);
+ 
++int fuse_grant_owner_bits(struct dentry *dentry, umode_t want, umode_t *mode);
++void fuse_restore_owner_bits(struct dentry *dentry, umode_t mode);
+ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		    struct iattr *attr, struct file *file);

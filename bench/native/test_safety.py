@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -268,6 +269,8 @@ class WorkloadSafetyTests(unittest.TestCase):
             rust_pin = dict(runner.W6_RUST_SOURCE)
             zlib_pin["sha256"] = hashlib.sha256(b"zlib asset").hexdigest()
             rust_pin["sha256"] = hashlib.sha256(b"rust asset").hexdigest()
+            zlib_pin["size"] = len(b"zlib asset")
+            rust_pin["size"] = len(b"rust asset")
             (fixture / "zlib-1.3.1.tar.gz").write_bytes(b"zlib asset")
             (fixture / "hyperfine-2.0.0.tar.gz").write_bytes(b"rust asset")
             @contextlib.contextmanager
@@ -400,6 +403,8 @@ class WorkloadSafetyTests(unittest.TestCase):
             httpie_pin = dict(runner.W7_HTTPIE_SOURCE)
             rust_pin["sha256"] = hashlib.sha256(rust).hexdigest()
             httpie_pin["sha256"] = hashlib.sha256(httpie).hexdigest()
+            rust_pin["size"] = len(rust)
+            httpie_pin["size"] = len(httpie)
             (fixture / "hyperfine-2.0.0.tar.gz").write_bytes(rust)
             (fixture / "httpie-3.2.4.tar.gz").write_bytes(httpie)
             engine = fake_engine()
@@ -647,6 +652,26 @@ class W6SourceTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), payload)
             self.assertFalse((dest / "src.tar.gz.part").exists())
             fetch.assert_called_once()
+
+    def test_bench_sources_come_from_the_repository_lock(self):
+        lock = {item["name"]: item for item in json.loads((runner.REPO / "sources.lock.json").read_text())["inputs"]}
+        for pin, name in ((runner.W6_ZLIB_SOURCE, "zlib"), (runner.W6_RUST_SOURCE, "hyperfine"),
+                          (runner.W7_HTTPIE_SOURCE, "httpie")):
+            item = lock[name]
+            self.assertEqual((pin["url"], pin["sha256"], pin["size"]), (item["url"], item["sha256"], item["size"]))
+            self.assertEqual(pin["file"], f"{name}-{item['version']}.tar.gz")
+        self.assertNotIn("sources", tomllib.loads((runner.BENCH / "assets.lock").read_text()),
+                         "assets.lock must not keep a second copy of the source pins")
+
+    def test_wrong_size_is_refused_even_when_the_digest_matches(self):
+        payload = b"fetched archive"
+        pin = {**self._pin(payload), "size": len(payload) + 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with patch.object(runner.urllib.request, "urlopen", return_value=self._resp(payload)):
+                with self.assertRaisesRegex(RuntimeError, "size"):
+                    runner.ensure_pinned_source(pin, dest)
+            self.assertFalse((dest / "src.tar.gz").exists())
 
     def test_checksum_mismatch_never_installs_or_overwrites(self):
         payload = b"corrupt download"

@@ -206,7 +206,7 @@ fn check_ps_args(args: &str) -> Result<(), Error> {
             Some((eq, value, end)) => {
                 let key = &args[token..eq];
                 if key != "pid" {
-                    return Err(Error::Io(io::Error::other(format!("specifying \"{key}={}\" is not allowed", &args[value..end]))));
+                    return Err(Error::Internal(format!("specifying \"{key}={}\" is not allowed", &args[value..end])));
                 }
                 i = next(end, true);
             }
@@ -898,7 +898,7 @@ mod top_tests {
         for args in allowed {
             assert!(check_ps_args(args).is_ok(), "{args:?} refused");
         }
-        let Err(Error::Io(e)) = check_ps_args("-o ppid=PID") else { panic!("ppid=PID let through") };
-        assert_eq!(e.to_string(), "specifying \"ppid=PID\" is not allowed");
+        let Err(Error::Internal(m)) = check_ps_args("-o ppid=PID") else { panic!("ppid=PID let through") };
+        assert_eq!(m, "specifying \"ppid=PID\" is not allowed");
     }
 }

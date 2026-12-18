@@ -155,7 +155,7 @@ impl Fsnotify {
         for event in events.iter() {
             let mut line = Vec::with_capacity(event.path.len() + 12);
             line.extend_from_slice(&[event.kind as u8, b' ']);
-            line.extend_from_slice(b"/mnt/mac");
+            line.extend_from_slice(super::MAC_SHARE.as_bytes());
             line.extend_from_slice(event.path.as_bytes());
             line.push(b'\n');
             if !queue.push(line) {

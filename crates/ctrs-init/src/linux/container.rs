@@ -1359,6 +1359,7 @@ fn parse_mounts(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, li
             });
             continue;
         }
+        refresh_mac_path(src);
         // A missing source becomes a directory, as Docker does; one that is
         // there already (a file such as /etc/hostname, too) is used as it is.
         if e.has("create") && fs::symlink_metadata(src).is_err() {
@@ -1411,6 +1412,35 @@ fn parse_mounts(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, li
     // would be hidden by it. The sort is stable, so equal depths keep theirs.
     out.sort_by_key(|m| depth(&m.target));
     Ok(out)
+}
+
+/// Has the guest look up again, on the Mac, each name on the way to a bind
+/// source on the Mac's share, the source's own included, so the bind
+/// attaches what the Mac has there now.
+///
+/// The guest keeps a looked-up name for the server's 1 s entry timeout, and
+/// a Mac change notification never drops a directory's entry. A source the
+/// Mac had deleted or renamed and then made again within that second still
+/// resolved to the old directory, so the container saw the deleted one, or
+/// read and wrote the renamed one. A lookup with create intent
+/// (LOOKUP_EXCL) always asks a FUSE server again and drops an entry whose
+/// node changed. linkat(2) from another mount makes that lookup and never
+/// creates: it fails with EEXIST when the name is there and with EXDEV when
+/// it is not, and the walk stops at the first name that is not there.
+fn refresh_mac_path(src: &str) {
+    let Some(rest) = src.strip_prefix(super::MAC_SHARE).filter(|r| r.starts_with('/')) else { return };
+    let mut name = String::with_capacity(src.len());
+    name.push_str(super::MAC_SHARE);
+    for part in rest.split('/').filter(|p| !p.is_empty()) {
+        name.push('/');
+        name.push_str(part);
+        let Ok(path) = CString::new(name.as_str()) else { return };
+        // SAFETY: valid NUL-terminated paths; "/" is on the VM's root mount, never the share.
+        let linked = unsafe { libc::linkat(libc::AT_FDCWD, c"/".as_ptr(), libc::AT_FDCWD, path.as_ptr(), 0) };
+        if linked == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return;
+        }
+    }
 }
 
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];

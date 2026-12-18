@@ -101,8 +101,12 @@ the writes wait:
 - `docker info` and `ctrs engine status` answer, and their warning says
   the VM's writes wait for space. `docker ps` answers too.
 - Containers that write to the data disk stop until you free space on the
-  Mac. So may `docker run`, `exec`, `pull`, `build` and the other
-  operations that need the VM, without an error (CTRS-249).
+  Mac.
+- `docker run` and `docker start` fail at once with "no space left on
+  device" and say why: the daemon refuses a container start while the Mac
+  has 2 GiB or less free, before it asks the VM. `exec`, `pull`, `build`
+  and the other operations that need the VM may still wait without an
+  error.
 - `ctrs engine stop` stops the VM 10 s after asking it to power off, since
   the guest cannot write out what it holds. What containers wrote since
   their last `sync` is lost, as after a power cut. The next boot replays the
@@ -300,8 +304,9 @@ What differs from macOS, and what that means:
 - The engine runs containers on the host's own kernel, so a kernel feature
   the host lacks (userfaultfd, `fcntl(F_NOTIFY)`, the io controller) is
   missing in containers there too: `tests/e2e.sh` skips such a check when
-  the host kernel lacks it, rather than reporting it as an engine failure
-  (CTRS-214).
+  the host kernel lacks it, rather than reporting it as an engine failure.
+  [Development](development.md#release-qualification) records what
+  threadripper's kernel lacks.
 - Published ports are forwarded by the kernel (nf_tables DNAT) for every
   address but loopback, and the daemon relays the host's own loopback
   connections in user space; a container reaching a published port sees

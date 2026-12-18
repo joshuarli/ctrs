@@ -6,12 +6,23 @@
 # patch 0017) and sent FUSE_FORGET, the next lookup failed with EACCES
 # (CTRS-224). A virtiofs inode without owner read is now evicted without
 # FUSE_FORGET, up to 1024 nodes per connection, and the inode the server
-# next returns for that node takes its lookup count back. Each held node
-# keeps one host descriptor open outside 0017's bound, and a held node whose
-# file is deleted on the Mac keeps that file's storage until the VM stops.
+# next returns for that node takes its lookup count back.
+#
+# The server also gives a node a new inode number at the lookup after a
+# FUSE_FORGET, so an evicted directory came back with another number. GNU
+# tar checks each directory's device and inode number before it restores
+# the directory's mode and times, and extracting a Linux source tree on a
+# bind mount while memory reclaim evicted directories failed with "Directory
+# renamed before its status could be extracted" (CTRS-251). Directories are
+# held the same way, up to 16384 per connection; past that the held directory
+# with the lowest node id, the oldest, is forgotten in the new one's place.
+#
+# Each held node keeps one host descriptor open outside 0017's bound, and a
+# held node whose file or directory is deleted on the Mac keeps its storage
+# until it is displaced or the VM stops.
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
-@@ -437,6 +437,15 @@
+@@ -437,6 +437,18 @@ struct fuse_conn {
  	/** @epoch_work: Used to invalidate dentries from old epochs */
  	struct work_struct epoch_work;
  
@@ -21,15 +32,18 @@
 +	 */
 +	struct xarray held_nodes;
 +
-+	/** @nr_held_nodes: entries in @held_nodes */
++	/** @nr_held_nodes: entries in @held_nodes that are not directories */
 +	unsigned int nr_held_nodes;
++
++	/** @nr_held_dirs: entries in @held_nodes that are directories */
++	unsigned int nr_held_dirs;
 +
  	/** @rcu: Used to delay freeing fuse_conn, making it safe */
  	struct rcu_head rcu;
  
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
-@@ -254,6 +254,52 @@
+@@ -254,6 +254,92 @@ static const struct proc_ops fuse_inodes_ops = {
  	.proc_lseek = default_llseek,
  };
  
@@ -43,23 +57,61 @@
 + * Keep up to FUSE_HELD_NODES_MAX such nodes per connection instead of
 + * forgetting them; the inode the server next returns for one takes its
 + * lookup count back.
++ *
++ * The server also numbers a node anew after the guest forgets it, so a
++ * directory whose inode was evicted came back with another inode number.
++ * GNU tar records each directory's device and inode number when it makes it
++ * and checks them before it sets the directory's mode and times at the end,
++ * and a Linux source tree extracted while memory reclaim evicted its
++ * directories failed with "Directory renamed before its status could be
++ * extracted". Directories are held too, up to FUSE_HELD_DIRS_MAX; past that
++ * a new one displaces the held directory with the lowest node id, which the
++ * server made first, and that one is forgotten instead.
 + */
 +#define FUSE_HELD_NODES_MAX 1024
++#define FUSE_HELD_DIRS_MAX 16384
++#define FUSE_HELD_DIR 1UL
 +
-+static bool fuse_hold_node(struct fuse_conn *fc, struct inode *inode)
++/*
++ * Whether @inode's node is held rather than forgotten. A held directory may
++ * displace another, whose node id and lookup count are then stored in
++ * @forget_id and @forget_nlookup for the caller to forget; @forget_id is 0
++ * otherwise.
++ */
++static bool fuse_hold_node(struct fuse_conn *fc, struct inode *inode,
++			   u64 *forget_id, u64 *forget_nlookup)
 +{
 +	struct fuse_inode *fi = get_fuse_inode(inode);
++	bool dir = S_ISDIR(inode->i_mode);
++	unsigned int *nr = dir ? &fc->nr_held_dirs : &fc->nr_held_nodes;
++	unsigned int max = dir ? FUSE_HELD_DIRS_MAX : FUSE_HELD_NODES_MAX;
++	unsigned long index;
++	void *entry;
 +	bool held = false;
 +
++	*forget_id = 0;
 +	if (strcmp(inode->i_sb->s_type->name, "virtiofs") ||
-+	    (inode->i_mode & S_IRUSR) || !inode->i_nlink || fuse_is_bad(inode))
++	    (!dir && (inode->i_mode & S_IRUSR)) || !inode->i_nlink ||
++	    fuse_is_bad(inode))
 +		return false;
 +	xa_lock(&fc->held_nodes);
-+	if (fc->nr_held_nodes < FUSE_HELD_NODES_MAX &&
++	if ((dir || *nr < max) &&
 +	    !xa_is_err(__xa_store(&fc->held_nodes, fi->nodeid,
-+				  xa_mk_value(fi->nlookup), GFP_NOWAIT))) {
-+		fc->nr_held_nodes++;
++				  xa_mk_value(fi->nlookup << 1 | dir),
++				  GFP_NOWAIT))) {
 +		held = true;
++		if (++*nr > max) {
++			xa_for_each(&fc->held_nodes, index, entry) {
++				if (index == fi->nodeid ||
++				    !(xa_to_value(entry) & FUSE_HELD_DIR))
++					continue;
++				__xa_erase(&fc->held_nodes, index);
++				--*nr;
++				*forget_id = index;
++				*forget_nlookup = xa_to_value(entry) >> 1;
++				break;
++			}
++		}
 +	}
 +	xa_unlock(&fc->held_nodes);
 +	return held;
@@ -73,25 +125,41 @@
 +		return 0;
 +	xa_lock(&fc->held_nodes);
 +	entry = __xa_erase(&fc->held_nodes, nodeid);
-+	if (entry)
++	if (entry && (xa_to_value(entry) & FUSE_HELD_DIR))
++		fc->nr_held_dirs--;
++	else if (entry)
 +		fc->nr_held_nodes--;
 +	xa_unlock(&fc->held_nodes);
-+	return entry ? xa_to_value(entry) : 0;
++	return entry ? xa_to_value(entry) >> 1 : 0;
 +}
 +
  static void fuse_evict_inode(struct inode *inode)
  {
  	struct fuse_inode *fi = get_fuse_inode(inode);
-@@ -276,7 +322,7 @@
- 
+@@ -277,9 +363,19 @@ static void fuse_evict_inode(struct inode *inode)
  		if (FUSE_IS_DAX(inode))
  			fuse_dax_inode_cleanup(inode);
--		if (fi->nlookup) {
-+		if (fi->nlookup && !fuse_hold_node(fc, inode)) {
- 			fuse_chan_queue_forget(fc->chan, fi->forget, fi->nodeid,
- 					       fi->nlookup);
- 			fi->forget = NULL;
-@@ -641,6 +687,7 @@
+ 		if (fi->nlookup) {
+-			fuse_chan_queue_forget(fc->chan, fi->forget, fi->nodeid,
+-					       fi->nlookup);
+-			fi->forget = NULL;
++			u64 forget_id, forget_nlookup;
++
++			if (!fuse_hold_node(fc, inode, &forget_id,
++					    &forget_nlookup)) {
++				forget_id = fi->nodeid;
++				forget_nlookup = fi->nlookup;
++			}
++			if (forget_id) {
++				fuse_chan_queue_forget(fc->chan, fi->forget,
++						       forget_id,
++						       forget_nlookup);
++				fi->forget = NULL;
++			}
+ 		}
+ 
+ 		if (fi->submount_lookup) {
+@@ -641,6 +737,7 @@ struct inode *fuse_iget(struct super_block *sb, u64 nodeid,
  		fuse_init_inode(inode, attr, fc);
  		if (fc->bounded_inodes)
  			fuse_count_inode(inode);
@@ -99,7 +167,7 @@
  	} else if (fuse_stale_inode(inode, generation, attr)) {
  		/* nodeid was reused, any I/O on the old inode should fail */
  		fuse_make_bad(inode);
-@@ -1107,6 +1154,7 @@
+@@ -1107,6 +1204,7 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
  	refcount_set(&fc->count, 1);
  	atomic_set(&fc->epoch, 1);
  	INIT_WORK(&fc->epoch_work, fuse_epoch_work);
@@ -107,7 +175,7 @@
  	INIT_LIST_HEAD(&fc->entry);
  	fc->congestion_threshold = FUSE_DEFAULT_CONGESTION_THRESHOLD;
  	atomic64_set(&fc->khctr, 0);
-@@ -1152,6 +1200,7 @@
+@@ -1152,6 +1250,7 @@ void fuse_conn_put(struct fuse_conn *fc)
  	if (IS_ENABLED(CONFIG_FUSE_DAX))
  		fuse_dax_conn_free(fc);
  	cancel_work_sync(&fc->epoch_work);

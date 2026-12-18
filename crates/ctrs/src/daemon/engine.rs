@@ -404,6 +404,20 @@ pub struct Declared {
     pub tmpfs: BTreeMap<String, String>,
     /// `Config.StopSignal` as given, else the image's; empty for neither.
     pub stop_signal: String,
+    /// `HostConfig.Binds` as given: `None` for a request that sent null or
+    /// no list (inspect says null), `Some([])` for an empty one, as moby
+    /// echoes both. Records from before it was kept have `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binds: Option<Vec<String>>,
+    /// `HostConfig.VolumesFrom` as given, likewise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes_from: Option<Vec<String>>,
+    /// The `ImageManifestDescriptor` of the image the container was made
+    /// from, as it was at create: moby keeps it in the container, so it
+    /// outlives the image (CTRS-198). `None` in records from before it was
+    /// kept, which inspect then looks up in the image store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_manifest: Option<serde_json::Value>,
 }
 
 impl Declared {
@@ -1399,6 +1413,9 @@ pub enum Error {
     Forbidden(String),
     /// Docker's 503: a feature that needs something this engine is not.
     Unavailable(String),
+    /// Docker's plain 500: a refusal moby words itself and sends as an internal
+    /// server error, not the failure of a system call ([`Error::Io`]).
+    Internal(String),
     Io(io::Error),
 }
 
@@ -1420,6 +1437,7 @@ impl Error {
             Error::Unauthorized(m) => Error::Unauthorized(wrap(m)),
             Error::Forbidden(m) => Error::Forbidden(wrap(m)),
             Error::Unavailable(m) => Error::Unavailable(wrap(m)),
+            Error::Internal(m) => Error::Internal(wrap(m)),
             Error::Io(e) => Error::Io(io::Error::new(e.kind(), wrap(e.to_string()))),
         }
     }
@@ -1437,6 +1455,13 @@ fn not_running(id: &str) -> Error {
 
 fn ns(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// The timestamp of a chunk of output in the log: the guest's, which reads the clock to the
+/// nanosecond where the Mac's resolves 1 us (CTRS-61, CTRS-175), else, from an
+/// agent that does not stamp, the time the host received it.
+fn output_time(guest_ns: u64) -> u64 {
+    if guest_ns != 0 { guest_ns } else { ns(SystemTime::now()) }
 }
 
 fn from_ns(n: u64) -> SystemTime {
@@ -1949,13 +1974,13 @@ impl Engine {
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
         match ev {
-            Event::Output { id, stream, data, carrier } => {
+            Event::Output { id, stream, data, time_ns, carrier } => {
                 let mut st = self.lock();
                 if let Some(c) = st.containers.get_mut(id) {
                     c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                     let log = c.log.clone();
                     drop(st);
-                    super::logfile::take(&log, stream, ns(SystemTime::now()), data, carrier);
+                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
                 } else if let Some(e) = st.execs.get_mut(id) {
                     e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                 }
@@ -2827,6 +2852,11 @@ impl Engine {
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
+        if let Err(e) = crate::data_disk::check_writable(self.store.root()) {
+            let e = Error::Io(e);
+            self.fail_start(&id, &spec, &e, prior);
+            return Err(e);
+        }
         let starting = Starting::begin(&self.events, &self.announced, &id);
         let mut hostname = if spec.hostname.is_empty() { id[..12].to_owned() } else { spec.hostname.clone() };
         let mut domainname = spec.domainname.clone();
@@ -3748,7 +3778,7 @@ impl Engine {
             }
             let Some(pos) = c.spec.extra_networks.iter().position(|x| x.name == net.name) else {
                 let the = if c.status == Status::Running { "" } else { "the " };
-                return Err(Error::Io(io::Error::other(format!("container {id} is not connected to {the}network {}", net.name))));
+                return Err(Error::Internal(format!("container {id} is not connected to {the}network {}", net.name)));
             };
             c.spec.extra_networks.remove(pos);
             c.endpoint_networks.remove(&net.name);
@@ -3788,7 +3818,7 @@ impl Engine {
                 return Err(Error::Conflict(format!("container {id} is already paused")));
             }
             if !paused && !c.paused {
-                return Err(Error::Io(io::Error::other(format!("Container {id} is not paused"))));
+                return Err(Error::Internal(format!("Container {id} is not paused")));
             }
         }
         self.set_frozen(&id, paused)
@@ -3830,7 +3860,7 @@ impl Engine {
     pub fn update(&self, key: &str, limits: Limits, restart: Option<RestartPolicy>) -> Result<(), Error> {
         let id = self.resolve(key)?;
         if self.is_running(&id) {
-            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Io(io::Error::other(format!("Cannot update container {id}: {e}"))))?;
+            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Internal(format!("Cannot update container {id}: {e}")))?;
         }
         {
             let mut st = self.lock();
@@ -4322,6 +4352,17 @@ impl Engine {
         st.execs.get(exec_id).map(f).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))
     }
 
+    /// `ExecIDs` of a container's inspect: the execs it has not yet seen exit, sorted.
+    /// moby's monitor takes an exec out of its container's store when the exec
+    /// exits (the daemon's own store keeps it for `exec inspect`), and Docker lists
+    /// the ones made but not started. The engine's own (`internal`) are not
+    /// Docker's.
+    pub fn exec_ids(&self, container_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock().execs.values().filter(|e| e.container_id == container_id && e.exit_code.is_none() && !e.config.internal).map(|e| e.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
     /// Execs running in a container now (buildx's `buildctl dial-stdio`
     /// while it builds, for one): the managed builder isn't idle while any are.
     pub fn running_execs(&self, container_id: &str) -> usize {
@@ -4734,7 +4775,7 @@ fn close_monitor(h: &mut HealthRun) {
 
 pub(super) fn error_text(e: &Error) -> String {
     match e {
-        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) => m.clone(),
+        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) | Error::Internal(m) => m.clone(),
         Error::Io(e) => e.to_string(),
     }
 }
@@ -5061,6 +5102,62 @@ mod net_opts_tests {
 }
 
 #[cfg(test)]
+mod record_compat_tests {
+    use super::{Declared, Saved};
+    use serde_json::{Value, json};
+
+    /// A `containers.json` with one container whose spec holds `declared`.
+    fn records(declared: Value) -> Vec<u8> {
+        json!([{
+            "id": "a".repeat(64), "name": "web",
+            "spec": {
+                "image": "alpine", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                "auto_remove": false, "network_mode": "bridge", "labels": {}, "declared": declared,
+            },
+            "layers": [], "created_ns": 1, "status": "created", "started_ns": null, "finished_ns": null,
+            "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+        }])
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_record_from_before_binds_and_the_descriptor_were_kept_loads_without_them() {
+        for declared in [json!({}), json!({"port_bindings": {"80/tcp": [{"host_ip": "", "host_port": "8080"}]}, "stop_signal": "SIGQUIT"})] {
+            let saved: Vec<Saved> = serde_json::from_slice(&records(declared)).unwrap();
+            let d = &saved[0].spec.declared;
+            assert_eq!((&d.binds, &d.volumes_from, &d.image_manifest), (&None, &None, &None));
+        }
+    }
+
+    /// The previous engine decodes with the same derive and no
+    /// `deny_unknown_fields`, so a record this engine wrote loads there with
+    /// the fields it does not know ignored (proved against release
+    /// 4a262b94's binary on a private engine as well).
+    #[test]
+    fn a_record_with_a_field_the_decoder_does_not_know_still_loads() {
+        let saved: Vec<Saved> = serde_json::from_slice(&records(json!({"stop_signal": "SIGINT", "a_later_field": {"x": [1]}}))).unwrap();
+        assert_eq!(saved[0].spec.declared.stop_signal, "SIGINT");
+    }
+
+    #[test]
+    fn what_inspect_shows_back_survives_a_save_and_a_load() {
+        let declared = Declared {
+            binds: Some(vec!["data:/data".into(), "/srv:/srv:ro".into()]),
+            volumes_from: Some(Vec::new()),
+            image_manifest: Some(json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaa", "size": 1})),
+            ..Declared::default()
+        };
+        let saved: Vec<Saved> = serde_json::from_slice(&records(serde_json::to_value(&declared).unwrap())).unwrap();
+        assert_eq!(saved[0].spec.declared, declared);
+        let none = serde_json::to_value(Declared::default()).unwrap();
+        for key in ["binds", "volumes_from", "image_manifest"] {
+            assert!(none.get(key).is_none(), "{key} is left out when there is none, so such a record is what an older engine wrote");
+        }
+    }
+}
+
+#[cfg(test)]
 mod volume_event_tests {
     use super::{PendingEvent, volume_mounts};
     use serde_json::json;
@@ -5367,5 +5464,41 @@ mod unpacked_tests {
         assert_eq!(unpacked.sizes().get(&hex(b'b')).copied(), Some(2 << 20), "the sizes count as current without the layer the store got while they were measured");
         assert!(unpacked.current(1));
         assert_eq!(first.join().unwrap().map(|l| l.len()), Some(1), "the first measurement started before the layer arrived");
+    }
+}
+
+#[cfg(test)]
+mod stamp_and_exec_tests {
+    use super::*;
+
+    fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
+        let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Vec::new() }
+    }
+
+    #[test]
+    fn output_is_stamped_by_the_guest_when_it_stamps() {
+        assert_eq!(output_time(1_792_800_000_123_456_789), 1_792_800_000_123_456_789, "the guest's nanoseconds, untouched");
+        let before = ns(SystemTime::now());
+        let host = output_time(0);
+        assert!(host >= before && host <= ns(SystemTime::now()), "an unstamped chunk gets the receipt time");
+    }
+
+    /// inspect's `ExecIDs` (CTRS-178): the container's execs not yet exited, as moby's
+    /// container-side store keeps them.
+    #[test]
+    fn a_containers_exec_ids_are_its_unexited_execs() {
+        let root = std::env::temp_dir().join(format!("ctrs-exec-ids-{}", random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        assert!(engine.exec_ids("c1").is_empty());
+        {
+            let mut st = engine.lock();
+            for e in [exec("b", "c1", None, false), exec("a", "c1", None, false), exec("done", "c1", Some(0), false), exec("own", "c1", None, true), exec("other", "c2", None, false)] {
+                st.execs.insert(e.id.clone(), e);
+            }
+        }
+        assert_eq!(engine.exec_ids("c1"), ["a", "b"], "sorted, without the exited, the engine's own and another container's");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

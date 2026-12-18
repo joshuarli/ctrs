@@ -141,6 +141,7 @@ pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
         Error::Unauthorized(m) => http::error(w, 401, &m),
         Error::Forbidden(m) => http::error(w, 403, &m),
         Error::Unavailable(m) => http::error(w, 503, &m),
+        Error::Internal(m) => http::error(w, 500, &m),
         Error::Io(e) => http::error(w, 500, &e.to_string()),
     }
 }
@@ -320,7 +321,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("POST", "stop") => {
                 let t = stop_timeout(req, engine, id);
                 let stopped = stop_signal(req, engine, id)
-                    .map_err(|e| Error::Io(io::Error::other(format!("cannot stop container: {id}: {e}"))))
+                    .map_err(|e| Error::Internal(format!("cannot stop container: {id}: {e}")))
                     .and_then(|sig| engine.stop(id, t, sig));
                 return reply(w, stopped.map(|()| Value::Null), 204);
             }
@@ -334,7 +335,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                         let t = stop_timeout(req, engine, id);
                         let sig = match stop_signal(req, engine, id) {
                             Ok(sig) => sig,
-                            Err(e) => return reply(w, Err(Error::Io(io::Error::other(format!("Cannot restart container {id}: {e}")))), 204),
+                            Err(e) => return reply(w, Err(Error::Internal(format!("Cannot restart container {id}: {e}"))), 204),
                         };
                         let stopped = engine.stop(id, t, sig).and_then(|()| {
                             // Wait for the exit to be recorded before starting again.
@@ -914,6 +915,7 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
             v[key] = value.into();
         }
     }
+    v["Metadata"] = json!({"LastTagTime": last_tag_time(i.pulled_at)});
     if !req.api_at_least("1.52") {
         for key in ["Parent", "Comment", "DockerVersion", "Author"] {
             if v.get(key).is_none() {
@@ -938,6 +940,17 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
     }
     let shape = if req.api_at_least("1.52") { &shape::IMAGE } else { &shape::SORTED };
     Ok(Shaped { value: v, shape })
+}
+
+/// `Metadata.LastTagTime`. moby writes when the image's name was last made (a pull,
+/// a load, `docker tag`). The store keeps only when the image arrived, which a
+/// `docker tag` of it leaves as it was, and none for an image built here:
+/// the zero time Go writes for an unset one.
+fn last_tag_time(pulled_at: u64) -> String {
+    if pulled_at == 0 {
+        return time::ZERO.to_owned();
+    }
+    time::rfc3339(std::time::UNIX_EPOCH + Duration::from_secs(pulled_at))
 }
 
 /// An image config's `config` as image inspect shows it: the fields of
@@ -1635,7 +1648,7 @@ fn auth(req: &Request) -> Result<Value, Error> {
     let server = if creds.server_address.is_empty() { "https://index.docker.io/v1/".to_owned() } else { creds.server_address.clone() };
     match Client::new().with_credentials(Some(creds)).login(&server) {
         Ok(()) => Ok(json!({"Status": "Login Succeeded"})),
-        Err(e @ ctrs_image::registry::Error::LoginRefused { .. }) => Err(Error::Io(io::Error::other(e.to_string()))),
+        Err(e @ ctrs_image::registry::Error::LoginRefused { .. }) => Err(Error::Internal(e.to_string())),
         Err(ctrs_image::registry::Error::Status { status: 401 | 403, body, .. }) => {
             Err(Error::Unauthorized(if body.is_empty() { "unauthorized: incorrect username or password".into() } else { body }))
         }
@@ -2615,8 +2628,8 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 /// What inspect shows of a create request and its image's config as
 /// given, merged as Docker merges them at create (moby `daemon/commit.go`
-/// `merge`).
-fn declared(body: &Value, image_cfg: &Value) -> Declared {
+/// `merge`), with the image's manifest descriptor as it is now.
+fn declared(body: &Value, image_cfg: &Value, image_manifest: Option<Value>) -> Declared {
     let host = &body["HostConfig"];
     let keys = |v: &Value| v.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect::<Vec<_>>();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -2631,6 +2644,9 @@ fn declared(body: &Value, image_cfg: &Value) -> Declared {
         volumes: keys(&body["Volumes"]).into_iter().chain(keys(&image_cfg["config"]["Volumes"])).collect(),
         tmpfs: host["Tmpfs"].as_object().into_iter().flatten().map(|(dst, opts)| (dst.clone(), text(opts))).collect(),
         stop_signal: [&body["StopSignal"], &image_cfg["config"]["StopSignal"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty()).unwrap_or_default().to_owned(),
+        binds: host["Binds"].is_array().then(|| strings(&host["Binds"]).unwrap_or_default()),
+        volumes_from: host["VolumesFrom"].is_array().then(|| strings(&host["VolumesFrom"]).unwrap_or_default()),
+        image_manifest,
     }
 }
 
@@ -3161,7 +3177,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => fallback.to_owned(),
     };
-    let declared = declared(&body, &image_cfg);
+    let declared = declared(&body, &image_cfg, manifest_descriptor(engine, std::slice::from_ref(&image), &image.config_digest));
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -3265,7 +3281,7 @@ fn migrate_interface_sysctls(body: &mut Value, req: &Request) -> Result<Option<S
         let Some(v) = v.as_str().filter(|_| parts.len() == 5 && parts[0] == "net" && parts[3].starts_with("eth")) else { continue };
         if endpoint.is_none() {
             if req.api_at_least("1.48") {
-                return Err(Error::Io(io::Error::other(format!("interface specific sysctl setting {} must be supplied using driver option '{}'", Value::from(k.as_str()), super::engine::ENDPOINT_SYSCTLS))));
+                return Err(Error::Internal(format!("interface specific sysctl setting {} must be supplied using driver option '{}'", Value::from(k.as_str()), super::engine::ENDPOINT_SYSCTLS)));
             }
             let eps = body["NetworkingConfig"]["EndpointsConfig"].as_object().filter(|e| !e.is_empty());
             endpoint = Some(match eps {
@@ -3276,7 +3292,7 @@ fn migrate_interface_sysctls(body: &mut Value, req: &Request) -> Result<Option<S
             });
         }
         if parts[3] != "eth0" {
-            return Err(Error::Io(io::Error::other(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS))));
+            return Err(Error::Internal(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS)));
         }
         moved.push(k.clone());
         lines.push(format!("net.{}.{}.IFNAME.{}={v}", parts[1], parts[2], parts[4]));
@@ -3694,10 +3710,17 @@ fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped
     let id = engine.resolve(key)?;
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let health = engine.health(&id);
+    let exec_ids = engine.exec_ids(&id);
     let size = if req.flag("size") { engine.container_sizes().and_then(|s| s.get(&id).copied()) } else { None };
-    let manifest = if req.api_at_least("1.48") { engine.with(&id, |c| c.spec.image_id.clone()).ok().and_then(|config| manifest_descriptor(engine, &engine.store.images().ok()?, &config)) } else { None };
+    let manifest = if req.api_at_least("1.48") {
+        // The one recorded at create, which outlives the image; records from before it was kept look it up.
+        engine.with(&id, |c| (c.spec.declared.image_manifest.clone(), c.spec.image_id.clone())).ok().and_then(|(recorded, config)| recorded.or_else(|| manifest_descriptor(engine, &engine.store.images().ok()?, &config)))
+    } else {
+        None
+    };
     engine.with(&id, |c| {
         let mut v = inspect(c);
+        v["ExecIDs"] = if exec_ids.is_empty() { Value::Null } else { json!(exec_ids) };
         if let Some((rw, root)) = size {
             v["SizeRw"] = rw.into();
             v["SizeRootFs"] = root.into();
@@ -3812,16 +3835,21 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "NetworkSettings": {"Networks": endpoints(c, &networks)},
             "Mounts": c.spec.mount_info,
         });
+        if req.api_at_least("1.48")
+            && let Some(d) = &c.spec.declared.image_manifest
+        {
+            row["ImageManifestDescriptor"] = d.clone();
+        }
         if req.api_at_least("1.52") {
             let h = health.get(&c.id);
             row["Health"] = json!({"Status": h.map_or("none", |h| h.status.as_str()), "FailingStreak": h.map_or(0, |h| h.failing_streak)});
         }
         Some((c.created, row))
     });
-    if req.api_at_least("1.48") && !rows.is_empty() {
+    if req.api_at_least("1.48") && rows.iter().any(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
         let images = engine.store.images().unwrap_or_default();
         let mut descriptors: HashMap<String, Option<Value>> = HashMap::new();
-        for (_, row) in &mut rows {
+        for (_, row) in rows.iter_mut().filter(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
             let config = row["ImageID"].as_str().unwrap_or_default().to_owned();
             if let Some(d) = descriptors.entry(config.clone()).or_insert_with(|| manifest_descriptor(engine, &images, &config)) {
                 row["ImageManifestDescriptor"] = d.clone();
@@ -3870,6 +3898,11 @@ fn inspect(c: &Container) -> Value {
             "FinishedAt": when(c.finished),
         },
         "Image": c.spec.image_id,
+        // Host files and a network namespace ctrs does not keep on the host:
+        // empty, as Docker shows a field it has no value for.
+        "ResolvConfPath": "",
+        "HostnamePath": "",
+        "HostsPath": "",
         "Name": format!("/{}", c.name),
         "RestartCount": c.restart_count,
         "LogPath": Engine::log_path(c),
@@ -3939,6 +3972,8 @@ fn host_config(c: &Container) -> Value {
         "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
         "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
         "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
+        "Binds": c.spec.declared.binds,
+        "VolumesFrom": c.spec.declared.volumes_from,
         "PortBindings": c.spec.declared.port_bindings.iter().map(|(port, list)| {
             let list: Vec<Value> = list.iter().map(|b| json!({"HostIp": b.host_ip, "HostPort": b.host_port})).collect();
             (port.clone(), Value::from(list))
@@ -4022,9 +4057,9 @@ fn device_io_json(io: &[super::engine::DeviceIo], field: &str, value_key: &str) 
 fn network_settings(c: &Container) -> Value {
     // Another container's namespace: nothing of its own, as Docker shows it.
     if c.spec.network_mode.starts_with("container:") {
-        return json!({"Ports": {}, "Networks": {}});
+        return json!({"SandboxID": "", "SandboxKey": "", "Ports": {}, "Networks": {}});
     }
-    json!({"Ports": ports_map(c), "Networks": {}})
+    json!({"SandboxID": "", "SandboxKey": "", "Ports": ports_map(c), "Networks": {}})
 }
 
 /// Docker's state word: `paused` is a running container that is frozen.
@@ -4364,7 +4399,7 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
         return Err(e);
     }
     let detach = body["DetachKeys"].as_str().unwrap_or_default();
-    let detach_keys = if detach.is_empty() { Vec::new() } else { detach_key_bytes(detach).ok_or_else(|| Error::Io(io::Error::other(format!("Invalid escape keys ({detach}) provided"))))? };
+    let detach_keys = if detach.is_empty() { Vec::new() } else { detach_key_bytes(detach).ok_or_else(|| Error::Internal(format!("Invalid escape keys ({detach}) provided")))? };
     let user = body["User"].as_str().unwrap_or_default();
     if !user.is_empty() {
         let id = engine.resolve(key)?;
@@ -4536,12 +4571,12 @@ fn check_workdir(engine: &Engine, id: &str, cwd: &str) -> Result<(), Error> {
     }
     let not_dir = |mode: u32| !matches!(mode & 0o170000, 0o040000 | 0o120000);
     match path_mode(engine, id, cwd) {
-        Some(PathMode::Mode(m)) if not_dir(m) => Err(Error::Io(io::Error::other(format!("Cannot mkdir: {cwd} is not a directory")))),
+        Some(PathMode::Mode(m)) if not_dir(m) => Err(Error::Internal(format!("Cannot mkdir: {cwd} is not a directory"))),
         Some(PathMode::Missing) => {
             let parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
             for n in 1..parts.len() {
                 match path_mode(engine, id, &format!("/{}", parts[..n].join("/"))) {
-                    Some(PathMode::Mode(m)) if not_dir(m) => return Err(Error::Io(io::Error::other(format!("lstat /{}: not a directory", parts[..=n].join("/"))))),
+                    Some(PathMode::Mode(m)) if not_dir(m) => return Err(Error::Internal(format!("lstat /{}: not a directory", parts[..=n].join("/")))),
                     Some(PathMode::Mode(_)) => {}
                     _ => break,
                 }
@@ -5489,6 +5524,22 @@ mod tests {
 
     // This pins what wait_readable must do. The lost wake-up itself is too rare
     // for a unit test: the SLOW check in tests/e2e.sh is what catches that.
+    /// Docker's plain 500 refusals carry their own message: the same status and
+    /// body as a failed system call's, kept by `wrapped`, and never taken for a
+    /// transient `Error::Io` (the builder retries those). CTRS-198.
+    #[test]
+    fn a_plain_500_refusal_is_its_own_error_kind() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        error(&mut server, Error::Internal("Container c is not paused".into())).unwrap();
+        drop(server);
+        let mut answer = String::new();
+        io::Read::read_to_string(&mut client, &mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
+        assert_eq!(answer.rsplit("\r\n\r\n").next().unwrap().trim_end(), r#"{"message":"Container c is not paused"}"#, "{answer}");
+        assert!(matches!(Error::Internal("m".into()).wrapped("ctx"), Error::Internal(m) if m == "ctx: m"));
+        assert!(!matches!(Error::Internal("m".into()), Error::Io(_)));
+    }
+
     #[test]
     fn wait_readable_wakes_for_input_and_its_end_and_not_while_idle() {
         let (idle, limit) = (Duration::from_millis(200), Duration::from_secs(10));
@@ -5564,13 +5615,13 @@ mod network_option_tests {
         assert_eq!(eps["other"]["DriverOpts"]["com.docker.network.endpoint.sysctls"], "net.ipv4.conf.IFNAME.log_martians=1", "before API 1.44 the one endpoint is the container's");
         let refused = |body: Value| match migrate(body, "1.47") {
             Err(Error::BadRequest(m)) => m,
-            Err(Error::Io(e)) => format!("500 {e}"),
+            Err(Error::Internal(m)) => format!("500 {m}"),
             other => panic!("{other:?}"),
         };
         assert_eq!(refused(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth1.log_martians": "1"}}})), "500 unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls");
         assert_eq!(refused(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}})), "unable to find a network for sysctl net.ipv4.conf.eth0.log_martians: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks");
         let refused_from_1_48 = match migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}}), "1.48") {
-            Err(Error::Io(e)) => e.to_string(),
+            Err(Error::Internal(m)) => m,
             other => panic!("moby refuses with a plain error, a 500: {other:?}"),
         };
         assert_eq!(refused_from_1_48, r#"interface specific sysctl setting "net.ipv4.conf.eth0.log_martians" must be supplied using driver option 'com.docker.network.endpoint.sysctls'"#);
@@ -5644,6 +5695,64 @@ mod network_option_tests {
             Some(json!({"Build": [{"Ref": "refa", "CreatedAt": "2026-11-30T09:00:00Z"}, {"Ref": "refb", "CreatedAt": "2026-11-30T10:00:00Z"}]}))
         );
         std::fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    #[test]
+    fn declared_keeps_binds_and_volumes_from_as_given() {
+        let kept = |host: Value| {
+            let d = declared(&json!({"HostConfig": host}), &Value::Null, None);
+            (d.binds, d.volumes_from)
+        };
+        assert_eq!(kept(json!({"Binds": ["v:/v:ro", "/a:/b"], "VolumesFrom": ["c:rw"]})), (Some(vec!["v:/v:ro".into(), "/a:/b".into()]), Some(vec!["c:rw".into()])));
+        assert_eq!(kept(json!({"Binds": [], "VolumesFrom": []})), (Some(Vec::new()), Some(Vec::new())), "an empty list is not an absent one");
+        assert_eq!(kept(json!({"Binds": null})), (None, None));
+        assert_eq!(kept(json!({})), (None, None));
+    }
+
+    /// What inspect shows of a create request and its image comes from the
+    /// container's record when it has it: `Binds`, `VolumesFrom` and the
+    /// `ImageManifestDescriptor`, which outlives the image as moby's does
+    /// (CTRS-178, CTRS-198). A record from before they were kept shows null
+    /// lists and no descriptor once its image is gone, as it did.
+    #[test]
+    fn inspect_shows_the_recorded_binds_volumes_from_and_manifest_descriptor() {
+        let root = std::env::temp_dir().join(format!("ctrs-inspect-record-{}", super::super::engine::random_hex(8)));
+        let store = ctrs_image::Store::open(&root).unwrap();
+        let descriptor = json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaa", "size": 1234, "platform": {"architecture": "arm64", "os": "linux", "variant": "v8"}});
+        let record = |name: &str, declared: Value| {
+            json!({
+                "id": format!("{}{}", name.len(), "a".repeat(63)), "name": name,
+                "spec": {
+                    "image": "app", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                    "auto_remove": false, "network_mode": "none", "labels": {}, "declared": declared,
+                },
+                "layers": [], "created_ns": 1, "status": "created", "started_ns": null, "finished_ns": null,
+                "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+            })
+        };
+        let records = json!([
+            record("recorded", json!({"binds": ["data:/data", "/srv:/srv:ro"], "volumes_from": ["db:ro"], "image_manifest": descriptor})),
+            record("emptied", json!({"binds": [], "volumes_from": []})),
+            record("legacy", json!({"port_bindings": {}})),
+        ]);
+        std::fs::write(root.join("containers.json"), records.to_string()).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        let inspected = |name: &str| container_inspect(&Request::internal("GET", &format!("/containers/{name}/json"), &[], Vec::new()).at_api("1.54"), &engine, name).unwrap().value;
+        let (recorded, emptied, legacy) = (inspected("recorded"), inspected("emptied"), inspected("legacy"));
+        assert_eq!(recorded["HostConfig"]["Binds"], json!(["data:/data", "/srv:/srv:ro"]));
+        assert_eq!(recorded["HostConfig"]["VolumesFrom"], json!(["db:ro"]));
+        assert_eq!(recorded["ImageManifestDescriptor"], descriptor, "the image store holds no image, so this is the record's");
+        assert_eq!((&emptied["HostConfig"]["Binds"], &emptied["HostConfig"]["VolumesFrom"]), (&json!([]), &json!([])), "an empty list is echoed as moby echoes it");
+        assert_eq!((&legacy["HostConfig"]["Binds"], &legacy["HostConfig"]["VolumesFrom"]), (&Value::Null, &Value::Null));
+        assert!(legacy.get("ImageManifestDescriptor").is_none() && emptied.get("ImageManifestDescriptor").is_none(), "no record and no image: none");
+        for v in [&recorded, &emptied, &legacy] {
+            for key in ["ResolvConfPath", "HostnamePath", "HostsPath"] {
+                assert_eq!(v[key], "", "{key}: ctrs keeps no such file on the host");
+            }
+            assert_eq!((&v["NetworkSettings"]["SandboxID"], &v["NetworkSettings"]["SandboxKey"]), (&json!(""), &json!("")));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Reads one answer's head and its announced body, leaving the
@@ -6062,6 +6171,28 @@ mod platform_archive_tests {
         let (status, tarball) = request(&engine, "GET", &target, b"");
         assert_eq!(status, 200);
         assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(mp.index), "an older API saves the image whole");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `Metadata.LastTagTime` is always there, as moby writes it, and a template over
+    /// it (`{{.Metadata.LastTagTime}}`) must not fail. CTRS-178.
+    #[test]
+    fn image_inspect_has_metadata_with_the_last_tag_time() {
+        let (engine, dir, _mp) = loaded("metatag");
+        // The platform the record is not for: the fixture's configs name no layers,
+        // which the record's own platform's inspect refuses.
+        let own = engine.store.find("metatag:latest").unwrap().unwrap().platform;
+        let other = if own == "linux/arm64" { "amd64" } else { "arm64" };
+        let query = platform_query(&format!(r#"{{"os":"linux","architecture":"{other}"}}"#));
+        for version in ["v1.49", "v1.54"] {
+            let (status, body) = request(&engine, "GET", &format!("/{version}/images/metatag:latest/json?platform={query}"), b"");
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let image: Value = serde_json::from_slice(&body).unwrap();
+            let tagged = image["Metadata"]["LastTagTime"].as_str().unwrap_or_else(|| panic!("{version}: {image}"));
+            assert!(tagged.len() >= 20 && tagged.ends_with('Z') && tagged.as_bytes()[4] == b'-', "{version}: {tagged}");
+        }
+        assert_eq!(last_tag_time(0), "0001-01-01T00:00:00Z", "an image with no arrival time reads as Go's zero time");
+        assert_eq!(last_tag_time(1_700_000_000), "2023-11-14T22:13:20.000000000Z");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

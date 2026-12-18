@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -109,7 +110,13 @@ if command == "exec":
             held.extend(json.load(open(host_path(rest[-1]))))
             done()
         done(1, "fake docker in %s: %s failed\\n" % (box, inner))
+    if any("losetup -f" in a for a in argv):
+        disks = state.setdefault("disks", [])
+        disks.append([box, argv[-1]])
+        done(out="/dev/loop%d\\n" % (8 + len(disks)))
     if "--version" in argv:
+        if os.environ.get("FAKE_DOCKER_BREAK"):
+            done(1, "the candidate's binary does not run\\n")
         done(out="ctrs 0.0.0, build test\\n")
     if any(a.startswith("tests/") or "tests/" in a for a in argv):
         done(out="\\n3 passed, 0 failed, 0 skipped\\n")
@@ -357,9 +364,74 @@ class Fetch(Scratch):
 
 
 
+class HubBudget(unittest.TestCase):
+    """hub_budget against a local stand-in for auth.docker.io and registry-1.docker.io."""
+
+    def serve(self, remaining: str | None, limit: str | None = "100;w=3600", status: int = 200) -> str:
+        seen: list[tuple[str, str, str]] = []
+        self.seen = seen
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def reply(self, send_body: bool) -> None:
+                seen.append((self.command, self.path, self.headers.get("Authorization", "")))
+                body = b'{"token": "anon-token"}' if self.path.startswith("/token") else b""
+                self.send_response(status)
+                for name, value in (("ratelimit-remaining", remaining), ("ratelimit-limit", limit)):
+                    if value is not None:
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self.reply(True)
+
+            def do_HEAD(self) -> None:
+                self.reply(False)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        patches = (mock.patch.object(q, "HUB_TOKEN_URL", f"{base}/token?scope=ratelimitpreview"),
+                   mock.patch.object(q, "HUB_PREVIEW_URL", f"{base}/v2/ratelimitpreview/test/manifests/latest"))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return base
+
+    def test_reads_what_is_left_with_a_head_that_spends_nothing(self) -> None:
+        self.serve("94;w=3600")
+        self.assertEqual(q.hub_budget(), "94 of 100 left in each 3600 s window")
+        self.assertEqual([(method, auth) for method, _path, auth in self.seen],
+                         [("GET", ""), ("HEAD", "Bearer anon-token")])
+        self.assertEqual(self.seen[1][1], "/v2/ratelimitpreview/test/manifests/latest")
+
+    def test_says_why_it_cannot_read_the_budget(self) -> None:
+        self.serve(None)
+        self.assertRegex(q.hub_budget(), r"^unknown \(the preview answered without ratelimit headers")
+        self.serve("94;w=3600", status=429)
+        self.assertRegex(q.hub_budget(), r"^unknown \(HTTP Error 429")
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        with mock.patch.object(q, "HUB_TOKEN_URL", f"http://127.0.0.1:{port}/token"):
+            self.assertRegex(q.hub_budget(timeout=5), r"^unknown \(")
+
+
 class LinuxCell(Scratch):
-    def cell(self, name: str, *extra: str) -> dict[str, Any]:
-        """Runs the linux cell's semantics suite on a fake Docker host; returns the fake's state."""
+    BUDGETS = ("94 of 100 left in each 3600 s window", "61 of 100 left in each 3600 s window")
+
+    def cell(self, name: str, *extra: str, broken: bool = False) -> dict[str, Any]:
+        """Runs the linux cell's semantics suite on a fake Docker host and a fake Docker Hub budget;
+        returns the fake's state and keeps the cell's output in self.out."""
         bindir = self.dir / "rel" / TRIPLE
         bindir.mkdir(parents=True, exist_ok=True)
         for binary in ("ctrs", "ctrs-init"):
@@ -368,20 +440,57 @@ class LinuxCell(Scratch):
         fake.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}")
         fake.chmod(0o755)
         state = self.dir / f"{name}.json"
-        env = dict(os.environ, DOCKER_HOST="unix:///nonexistent.sock", FAKE_DOCKER_STATE=str(state))
-        done = subprocess.run([sys.executable, str(SCRIPT), "linux", "--release", str(self.dir / "rel"), "--arch", "amd64",
-                               "--docker", str(fake), "--work", str(self.dir / name), "--suite", "semantics",
-                               "--min-free-gib", "0", *extra], check=False, capture_output=True, text=True, env=env, timeout=120)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("semantics: candidate 3 passed, 0 failed, 0 skipped; reference 3 passed", done.stdout)
+        args = q.parser().parse_args(["linux", "--release", str(self.dir / "rel"), "--arch", "amd64", "--docker", str(fake),
+                                      "--work", str(self.dir / name), "--min-free-gib", "0", *extra])
+        args.suite = ["semantics"]
+        env = {"DOCKER_HOST": "unix:///nonexistent.sock", "FAKE_DOCKER_STATE": str(state),
+               **({"FAKE_DOCKER_BREAK": "1"} if broken else {})}
+        shown = io.StringIO()
+        with (mock.patch.dict(os.environ, env), mock.patch.object(q, "hub_budget", side_effect=list(self.BUDGETS)),
+              contextlib.redirect_stdout(shown)):
+            try:
+                code = q.linux(args)
+            finally:
+                self.out = shown.getvalue()
+        self.assertEqual(code, 0, self.out)
+        self.assertIn("semantics: candidate 3 passed, 0 failed, 0 skipped; reference 3 passed", self.out)
         left = json.loads(state.read_text())
         self.assertEqual((left["images"], left["containers"], left["volumes"]), ([], [], []))
         return left
+
+    def test_reports_the_docker_hub_budget_before_and_after_the_suites(self) -> None:
+        self.cell("budget")
+        before, after = (f"Docker Hub anonymous pulls {when}: {budget}"
+                         for when, budget in zip(("before the cell", "after the suites"), self.BUDGETS))
+        self.assertIn(f"\n{before}\n{after}\n\nqualified\n", self.out)
+
+    def test_a_cell_that_stops_reports_the_budget_it_left(self) -> None:
+        with self.assertRaisesRegex(q.Refused, "the candidate's binary does not run"):
+            self.cell("stopped", broken=True)
+        self.assertIn(f"Docker Hub anonymous pulls before the cell: {self.BUDGETS[0]}\n"
+                      f"Docker Hub anonymous pulls when the cell stopped: {self.BUDGETS[1]}\n", self.out)
+        left = json.loads((self.dir / "stopped.json").read_text())
+        self.assertEqual((left["images"], left["containers"], left["volumes"]), ([], [], []))
 
     def test_runs_candidate_then_reference_and_leaves_nothing(self) -> None:
         calls = self.cell("plain")["calls"]
         runs = [call[call.index("--name") + 1] for call in calls if call[0] == "run" and "--name" in call]
         self.assertEqual([name.rsplit("-", 1)[1] for name in runs], ["candidate", "reference"])
+
+    def test_each_engine_gets_a_loop_disk_under_its_data_root_that_the_suite_throttles(self) -> None:
+        left = self.cell("disks")
+        calls = left["calls"]
+        self.assertEqual([(box.rsplit("-", 1)[1], root) for box, root in left["disks"]],
+                         [("candidate", q.LINUX_ROOT), ("reference", "/var/lib/docker")])
+        for engine, device in (("candidate", "/dev/loop9"), ("reference", "/dev/loop10")):
+            index = {tag: next(i for i, call in enumerate(calls) if call[0] == "exec" and any(a.endswith(f"-{engine}") for a in call) and test(call))
+                     for tag, test in (("disk", lambda call: any("losetup -f" in a for a in call)),
+                                       ("suite", lambda call: any("tests/" in a for a in call)))}
+            self.assertLess(index["disk"], index["suite"], engine)
+            self.assertIn(f"CTRS_TEST_DISK={device}", calls[index["suite"]], engine)
+        starts = [i for i, call in enumerate(calls) if "start" in call and "engine" in call]
+        disk = next(i for i, call in enumerate(calls) if any("losetup -f" in a for a in call))
+        self.assertLess(disk, starts[0], "the disk is mounted before the candidate engine starts")
 
     def test_every_engine_loads_one_image_archive_that_the_first_run_makes(self) -> None:
         images = self.dir / "base-images.tar"

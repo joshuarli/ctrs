@@ -80,7 +80,7 @@ these results do not establish native-client support.
 | Memory, NanoCpus, CpuQuota/CpuPeriod, CpuShares, PidsLimit | verified | e2e `limit-*`, `oom-kill` | |
 | CpusetCpus, CpusetMems | verified | compat-semantics `cpuset-*`, `update-cpuset` | |
 | MemoryReservation, MemorySwap; MemorySwappiness | verified; warned | compat-semantics `memory-*`, `*-discarded` | swappiness gets Docker's discard warning on cgroup v2 |
-| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; not yet qualified on a native Linux Docker host (CTRS-81) |
+| OomScoreAdj, Blkio*, device throttles; OomKillDisable; CpuRealtime* | verified; warned; refused | compat-semantics `oom-score-adj*`, `blkio-*`, `device-read-bps*`, `device-write-iops*`, `device-limits-unlimited`, `update-blkio-weight`, `cpu-rt-*` | blkio weight and device bps/iops limits take effect on the 2026-11-28 guest kernel (iocost, throttling), as on the reference there; per-device weights need BFQ and are ignored on both; on a native Linux Docker host (threadripper, 2026-12-18, 4a262b94) the same checks pass against runc with BFQ's `io.bfq.weight` in place of iocost's `io.weight`, on a loop disk the cell gives each engine |
 | ShmSize | verified | e2e `shm-size`, `shm-default` | |
 | Ulimits | verified | compat-semantics `ulimit-*` | a refused ulimit fails the start with 125; defaults are the engine host's limits on both (`nofile` 1048576) |
 | Sysctls | verified | e2e `unpriv-sysctl-wins`; compat-semantics `host-network-sysctl-fails-start` | with `--network host` a `net.*` sysctl fails the start in runc's words and leaves the container `created` |
@@ -111,13 +111,13 @@ these results do not establish native-client support.
 | attach (hijacked stream, exit code) | verified | e2e `start-attach`; compose `attach-exit-code`; `api::tests::attach_refuses_the_detach_keys_docker_refuses` | `/attach/ws` refused (not routed); a `detachKeys` moby/term cannot read is refused 400 `Invalid detach keys (KEYS) provided` before the container is looked up, as moby's `ContainerAttach` does |
 | exec create/start/inspect, tty, stdin, user, workdir | verified | e2e `exec*`; compose `run-stdin-full-duplex`; compat-semantics `exec-unknown-user` | an unknown `-u` user fails in moby's words, in-stream where Docker refuses before attaching |
 | logs (follow to exit, stdout/stderr) | verified | e2e `logs`; compose `logs-follow-streams-to-exit` | |
-| logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps have microsecond resolution, the macOS clock's (CTRS-175) |
+| logs since/until/tail/timestamps | verified | compat-semantics `logs-*` | timestamps are stamped by the guest to the nanosecond since CTRS-175 (`logs-timestamps-nanoseconds`; macOS run pending) |
 | stats (stream, one-shot, memory, pids) | verified | e2e `stats*`; compat-semantics `stats-not-running-*`; `stats-running-os-type` | a stopped container's stats are Docker's empty sample with its name; CPU throttling and `num_procs` always zero |
 | top | verified | e2e `top*`; compat-semantics `top-*` | `ps_args` run through a guest `ps` that follows procps-ng 4.0.5; users other than root show as numbers (the engine host has no account database), the first process is the agent's child, and specifiers needing systemd, SELinux, NUMA or capability names are refused by name |
 | update: memory, CPU quota/shares, pids, restart policy | verified | e2e `update-*`; compat-semantics `error-update-*`, `error-restart-policy-*` | |
 | update: every resource field | verified | compat-semantics `update-*` | real-time CPU fields refused on update (the reference accepts them with no effect) |
 | rename, pause, unpause | verified | e2e `rename*`, `pause*`, `unpause*`; compat-semantics `error-rename-*`, `error-pause-paused`, `error-unpause-not-paused` | |
-| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*`; compat-semantics `commit-history-*`; `export-dir-names`; compat-semantics `commit-layer-gzipped`, `save-commit-*`, `commit-repo-digest` | commit history records the container's command; a commit's layer is gzipped and the image is stored under Docker's OCI manifest; the image ID is still the config digest (CTRS-178); a commit's layer carries a file's `security.capability` as `SCHILY.xattr.security.capability`, the one extended attribute moby's tar writer keeps, so a `setcap`'d binary keeps its capability (CTRS-215) |
+| export, diff, commit | verified | e2e `export*`, `diff-*`, `commit*`; compat-semantics `commit-history-*`; `export-dir-names`; compat-semantics `commit-layer-gzipped`, `save-commit-*`, `commit-repo-digest` | commit history records the container's command; a commit's layer is gzipped and the image is stored under Docker's OCI manifest; the image ID is still the config digest, where Docker answers the image's target digest (CTRS-178); a commit's layer carries a file's `security.capability` as `SCHILY.xattr.security.capability`, the one extended attribute moby's tar writer keeps, so a `setcap`'d binary keeps its capability (CTRS-215) |
 | archive GET/HEAD, PUT relative members | verified | e2e `cp-*`; compat-semantics `cp-*-member-names` | |
 | archive PUT absolute member names with `noOverwriteDirNonDir` | verified | compat-semantics `archive-absolute-member*`; compose `secrets-injected-up` | |
 | archive PUT of bzip2, xz and zstd archives | needs verification | compat-semantics `cp-in-bzip2`, `cp-in-xz`, `cp-in-zstd`, `cp-in-xz-cut`; `cp-in-bzip2-cut` | decoded in process by XSH, including zstd with leading skippable frames; a failing decoder is a 500 |
@@ -128,6 +128,7 @@ these results do not establish native-client support.
 | `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
 | `ps -s` and `inspect -s` (`SizeRw`, `SizeRootFs`) | verified | compat-semantics `container-size-*`, `rootfs-adds-the-init-layer` | |
+| inspect `HostConfig.Binds` and `VolumesFrom`, `ImageManifestDescriptor`, host files and sandbox | verified | compat-semantics `api-inspect-binds`, `api-inspect-volumes-from`, `api-inspect-no-binds`, `api-inspect-empty-binds`, `api-inspect-unstarted-host-files`; `daemon::api` `inspect_shows_the_recorded_binds_volumes_from_and_manifest_descriptor`; `daemon::engine` `record_compat_tests` | `Binds` and `VolumesFrom` are the lists the create request gave (null for none, `[]` for an empty list, `--mount` mounts in neither), and the manifest descriptor is the one recorded at create, so it outlives its image in inspect and list as in moby. They are additive, defaulted fields of `containers.json`: an older engine ignores them, and rewrites the record without them; a record without them shows null lists and looks the descriptor up in the image store, so it has none once the image is gone. `ResolvConfPath`, `HostnamePath`, `HostsPath`, `NetworkSettings.SandboxID` and `SandboxKey` are always the empty string: ctrs keeps no `resolv.conf`, `hostname` or `hosts` file and no network namespace on the host, where Docker shows a path or key once the container runs (and empty before). ctrs refuses `rmi` of an image a container uses, so the descriptor outlives it only if the image's record is lost (CTRS-178, CTRS-198) |
 | checkpoint | refused | not routed | |
 
 ## Images
@@ -142,7 +143,7 @@ these results do not establish native-client support.
 | remove `--platform` (API 1.50) | verified | e2e `mp-rmi-*`, `api::platform_archive_tests::an_rmi_of_one_platform_frees_that_platform_alone` | one platform's content goes — the manifest, its config and its layers — and the image, its other platforms and its names stay, as moby's containerd `deleteImagePlatforms` does; unlike moby it keeps a blob another image record still reaches; `force` is required in moby's words; the record points at a platform still here when its own went, where moby's target is the index; a platform the image lacks is a 404 naming it |
 | import (tar and gzip; file, stdin, URL; `--change`, `--platform`, `--message`) | verified | compat-semantics `import-*`; `import-empty-file`; `import-layer-gzip-kept`, `import-layer-tar-gzipped`, `import-size-unpacked`; `save-import-*`, `import-repo-digest` | gzip and zstd layers are stored as sent, others gzipped, and the layer unpacks at import |
 | import of bzip2, xz and zstd archives | needs verification | compat-semantics `import-bzip2`, `import-xz`, `import-xz-cut`, `import-zstd`, `import-zstd-skippable`; `import-layer-bzip2-gzipped`, `import-layer-xz-gzipped`, `import-layer-zstd-kept`, `import-layer-zstd-skippable-kept`; `import-bzip2-cut` | decoded in process by XSH; the engine preserves leading zstd skippable frames in the stored blob and skips them when unpacking the layer; a cut bzip2 stream fails as `unexpected EOF` |
-| history, inspect | verified | e2e `history*`, `image-inspect-*`; compat-semantics `image-name-*`, `image-path-*`; `import-no-variant`, `inspect-*` | an empty `Variant` is omitted; image ID policy and `Metadata` differ (CTRS-178) |
+| history, inspect | verified | e2e `history*`, `image-inspect-*`; compat-semantics `image-name-*`, `image-path-*`; `import-no-variant`, `inspect-*` | an empty `Variant` is omitted; the image ID is the config digest, where Docker's containerd store answers the target digest (the index's, else the manifest's; CTRS-178), and `Metadata.LastTagTime` is the time the image arrived (a pull or load) where Docker's is its last tag, zero for a built image (CTRS-178) |
 | search | verified | e2e `search*` | |
 | image list `Size`, `Manifests`, `Containers` at API 1.47 to 1.54 | verified | compat-semantics `image-size-*`; `image-size-unpacked-at-pull`, `import-size-unpacked`; compat-semantics `api-*` | pulled and imported images count their unpacked layers; `Containers` is counted from 1.51 (-1 before), `Descriptor` from 1.48, `identity` from 1.54 |
 | missing-image errors (`x:latest`, platform wording) | verified | compat-semantics `no-such-image-*` | |
@@ -199,8 +200,7 @@ these results do not establish native-client support.
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
 | A request for an API version outside 1.40–1.54 | verified | `http::version_tests`; compat-semantics `api-version-*` | refused in moby's words (JSON 400; plain text below 1.24) |
 | Each API version's request and response, 1.40–1.54 | verified | compat-semantics `api` section (99 checks against the reference at 1.47 to 1.54) | responses are written in moby's field order; older behaviour is kept behind each version, as moby keeps it |
-| The `h12tiny` pilot (build feature, off by default) | verified | `h12tiny::tests::the_pilot_keeps_the_requests_api_version` | the buffered requests the pilot routes keep the `/v1.xx` version their path names, as the incumbent parser does, so version-specific responses are the client's |
-| API 1.48–1.53 features: `Identity` signature part | refused | compat-semantics `api-*` refusal checks; `api::tests::an_images_identity_names_its_builds_and_its_pulls` | refused with an error rather than ignored (CTRS-197); image mounts (1.48), `save`/`load --platform` and `rmi --platform` are served (CTRS-194, CTRS-195, CTRS-196); `Identity.Build` names the build refs that stored an image and when they ran (`buildrefs.json`), in moby's shape, and `Identity.Signature` stays absent: moby fills it only by verifying sigstore bundles, which needs a dependency ctrs does not have (CTRS-197) |
+| API 1.48–1.53 features: `Identity` signature part | refused | compat-semantics `api-*` refusal checks; `api::tests::an_images_identity_names_its_builds_and_its_pulls` | refused with an error rather than ignored, permanently by owner decision (CTRS-197, 2026-12-18); image mounts (1.48), `save`/`load --platform` and `rmi --platform` are served (CTRS-194, CTRS-195, CTRS-196); `Identity.Build` names the build refs that stored an image and when they ran (`buildrefs.json`), in moby's shape, and `Identity.Signature` stays absent: moby fills it only by verifying sigstore bundles, which needs a signature-verification dependency ctrs does not take (owner decision, 2026-12-18) |
 | HTTP `Connection: close` and HTTP/1.0 | verified | `conformance/http/connection-close.py`; `http::persistence_tests` | ctrs answers `HTTP/1.1` where Docker answers `HTTP/1.0`, and streams chunked to HTTP/1.0 clients |
 | events (since/until, type, container, label filters) | verified | e2e `events*`; compose `run-die-event-exit-code`; compat-semantics `events-until-replays`, `engine` section (engine stop and start: kill, stop, die and a clean end; `on-failure` restarts at start) | `daemon`, `scope` filters accepted, not applied |
 | system df | verified | e2e `system-df*` | |
@@ -254,6 +254,19 @@ port mappings and single project share are not adopted.
   `recovery-restart-policy-honored` (verified).
 - Cleanup that leaves unrelated state alone: `down-v-keeps-*`, `*-cleaned`
   (verified); label-scoped image prune (verified).
+
+## Guest kernel limits
+
+- **Socket timeouts read back rounded up to the guest's 4 ms tick (CTRS-239).**
+  Linux stores `SO_RCVTIMEO` and `SO_SNDTIMEO` in jiffies, rounded up, and the
+  guest kernel runs HZ=250: 50,000 us reads back as 52,000 us (python
+  3.13-alpine, 7.3.7 guest, 2026-12-05), 1,500 us and 1 us as 4,000 us. A
+  program that compares the value read back with the one it set fails there
+  and not on a host whose kernel runs HZ=1000, which still rounds up to 1 ms
+  (measured on threadripper, HZ=1000: 50,000 us reads back as 50,000 us,
+  1,500 us as 2,000 us, 1 us as 1,000 us); Debian and Ubuntu arm64 kernels run
+  HZ=250 like the guest. The limit stays: see [decisions.md](decisions.md) (2026-12-18).
+  `tests/kernel-features.sh` `syscall-sock-timeout-tick` keeps the rounding within one 4 ms tick.
 
 ## Client ecosystem
 

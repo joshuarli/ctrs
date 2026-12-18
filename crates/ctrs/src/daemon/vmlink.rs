@@ -39,7 +39,8 @@ pub enum Reply {
 /// Something a container did, routed to the engine.
 #[derive(Debug)]
 pub enum Event<'a> {
-    Output { id: &'a str, stream: Stream, data: &'a [u8], carrier: Carrier },
+    /// `time_ns` is the guest's stamp (Unix nanoseconds), 0 when the agent gave none.
+    Output { id: &'a str, stream: Stream, data: &'a [u8], time_ns: u64, carrier: Carrier },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now.
@@ -187,8 +188,8 @@ impl VmLink {
             while read_frame(&mut reader, &mut frame).is_ok() {
                 let msg = ctrs_proto::decode(&frame);
                 let reply = match msg {
-                    Ok(Msg::Output { id, stream, data }) => {
-                        on_event(Event::Output { id, stream, data, carrier: Carrier::Shared });
+                    Ok(Msg::Output { id, stream, data, time_ns }) => {
+                        on_event(Event::Output { id, stream, data, time_ns, carrier: Carrier::Shared });
                         continue;
                     }
                     // Not a reply: the guest measures asynchronously and sends

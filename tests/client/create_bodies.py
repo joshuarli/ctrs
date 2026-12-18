@@ -4,7 +4,7 @@
     tests/client/create_bodies.py [--docker /opt/homebrew/bin/docker] [--client target/debug/ctrs] [CASE-REGEX]
 
 A fake engine on a Unix socket answers the ping as a Linux engine at API
-1.47 and records each `POST /containers/create`: its query and its JSON
+1.47 (1.56 for the cases named "umask ...", the first API that has `--umask`) and records each `POST /containers/create`: its query and its JSON
 body. Each case runs `create OPTIONS IMAGE [ARGS]` (IMAGE alpine:3.22
 unless the case names one) under both clients
 with the same environment and working directory, then compares the exit
@@ -87,6 +87,23 @@ CASES = [
     ("bad pid mode", ["--pid", "bogus"]),
     ("windows-only flag", ["--cpu-count", "2"]),
     ("umask above the api", ["--umask", "022"]),
+    ("umask 0", ["--umask", "0"]),
+    ("umask 0777", ["--umask", "0777"]),
+    ("umask 01000", ["--umask", "01000"]),
+    ("umask 07777", ["--umask", "07777"]),
+    ("umask 0177777", ["--umask", "0177777"]),
+    ("umask 0200000", ["--umask", "0200000"]),
+    ("umask empty", ["--umask", ""]),
+    ("umask not octal", ["--umask", "089"]),
+    ("umask negative", ["--umask", "-1"]),
+    ("umask signed", ["--umask", "+7"]),
+    ("umask prefixed", ["--umask", "0o17"]),
+    ("umask hex", ["--umask", "0x1ff"]),
+    ("umask underscore", ["--umask", "0_7"]),
+    ("umask 32 bits", ["--umask", "037777777777"]),
+    ("umask above 32 bits", ["--umask", "040000000000"]),
+    ("umask above 64 bits", ["--umask", "0777777777777777777777777"]),
+    ("umask repeated", ["--umask", "077", "--umask", "01000"]),
     ("size exponent and suffix case", ["-m", "1e3k", "--shm-size", "10Kb"]),
     ("bad size suffix", ["-m", "10X"]),
     ("bad long size suffix", ["--memory-reservation", "10XXXX"]),
@@ -128,7 +145,7 @@ def normalized(body: bytes) -> object:
 
 class Engine:
     def __init__(self, path: str):
-        self.path, self.seen = path, []
+        self.path, self.seen, self.api = path, [], "1.47"
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(path)
         self.server.listen(16)
@@ -164,7 +181,7 @@ class Engine:
                 body = f.read(n) if n else b""
                 path = re.sub(r"^/v[0-9.]+", "", target.split("?")[0])
                 if path == "/_ping":
-                    c.sendall(b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nOstype: linux\r\nContent-Length: 0\r\n\r\n")
+                    c.sendall(b"HTTP/1.1 200 OK\r\nApi-Version: %s\r\nOstype: linux\r\nContent-Length: 0\r\n\r\n" % self.api.encode())
                     continue
                 if method == "POST" and path == "/containers/create":
                     query = target.split("?", 1)[1] if "?" in target else ""
@@ -205,6 +222,7 @@ def main() -> int:
             if args.select and not re.search(args.select, name):
                 continue
             flags = [f.replace("{dir}", str(work)) for f in flags]
+            engine.api = "1.56" if name.startswith("umask ") else "1.47"
             results = []
             for argv in ([args.docker], [client, "client"]):
                 for leftover in ("cid",):

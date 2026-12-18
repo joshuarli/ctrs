@@ -5,7 +5,8 @@ Scope: every nftables message the agent builds, by hand, in
 iptables, no iptables-nft. The file is the only place that speaks
 `NETLINK_NETFILTER`; the configuration is always the whole table, replaced
 atomically. This inventory was written against the tree at the CTRS-11
-commit; grep for `NFT_MSG_`, `NFNL_MSG_` and `NETLINK_NETFILTER` to confirm
+commit (the typed policy CTRS-11 added beside it was removed under CTRS-15,
+2026-12-18, unused by production); grep for `NFT_MSG_`, `NFNL_MSG_` and `NETLINK_NETFILTER` to confirm
 the call sites.
 
 ## Verified call sites

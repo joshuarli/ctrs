@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable
@@ -44,11 +45,40 @@ LINUX_DATA = "/var/lib/ctrs-engine"
 MIRROR = "public.ecr.aws/docker/library"
 PULL_TRIES = 5
 PULL_RETRY_SECS = 60
+HUB_TOKEN_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull"
+HUB_PREVIEW_URL = "https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest"
+HUB_BUDGET = re.compile(r"(\d+);\s*w=(\d+)")
 RATE_LIMITED = re.compile(r"\b429\b|toomanyrequests|too many requests|limits how many pulls", re.IGNORECASE)
 BASE_IMAGES = ("alpine:3.21", "alpine:3.22", "alpine:3.23", "alpine:latest", "busybox:1.36", "busybox:latest", "debian:13",
                "httpd:2.4-alpine", "nginx:alpine", "node:22-alpine", "postgres:17-alpine", "python:3.13-alpine",
                "redis:7-alpine", "registry:2")
 IN_BOX_IMAGES = "/rq-images"
+# A cell's container root is an overlay, so the suites cannot name the host's disk for the
+# device-throttle checks (CTRS-81). Each engine instead gets a loop-backed ext4 disk as its Docker
+# root, and the suites throttle that device: it is the disk the containers' writes reach. The image
+# is sparse, in the container's own layer; the loop device detaches (autoclear) when the mount goes.
+CELL_DISK_GIB = 32
+LINUX_ROOT = "/var/lib/ctrs"  # the candidate's DockerRootDir, where its containers' layers are written
+CELL_DISK = """\
+set -eu
+mnt=$1
+img=/cell-disk.img
+truncate -s %dG "$img"
+mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,nodiscard "$img"
+mkdir -p "$mnt"
+attached=
+for try in 1 2 3 4 5; do
+  dev=$(losetup -f)
+  [ -b "$dev" ] || mknod "$dev" b 7 "${dev#/dev/loop}"
+  if losetup "$dev" "$img" 2>/dev/null; then attached=1; break; fi
+done
+[ -n "$attached" ] || { echo "no loop device could be attached: the host needs /dev/loop-control and a loop driver" >&2; exit 1; }
+mount "$dev" "$mnt"
+losetup -d "$dev"
+# Only BFQ takes per-device weights, and only on a device it schedules.
+echo bfq > "/sys/block/${dev#/dev/}/queue/scheduler" || echo "the loop device keeps its scheduler: no per-device blkio weights" >&2
+echo "$dev"
+""" % CELL_DISK_GIB
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 INTRO = """\
@@ -352,7 +382,7 @@ def counts(result: Outcome | None) -> str:
     return "did not finish" if result is None else f"{result.passed} passed, {result.failed} failed, {result.skipped} skipped"
 
 
-def report(results: Results) -> int:
+def report(results: Results, budgets: list[str] | None = None) -> int:
     blocked = not results
     for suite, (cand, ref, oracle) in results.items():
         print(f"\n{suite}: candidate {counts(cand)}" + (f"; reference {counts(ref)}" if oracle else " (candidate only)"))
@@ -365,6 +395,9 @@ def report(results: Results) -> int:
                 print(f"  both fail {name}")
             for name in sorted(ref.failures - cand.failures):
                 print(f"  reference fails {name}")
+    if budgets:
+        print()
+        show_hub(budgets)
     print("\nnot qualified" if blocked else "\nqualified", flush=True)
     return 1 if blocked else 0
 
@@ -410,6 +443,43 @@ def answers(sock: Path) -> bool:
             return s.recv(64).split(b" ")[1:2] == [b"200"]
     except OSError:
         return False
+
+
+def hub_budget(timeout: float = 20) -> str:
+    """The anonymous Docker Hub pulls this host's address has left, or why that could not be read.
+
+    A HEAD of Docker's rate-limit preview repository with an anonymous token reports the budget and
+    spends none of it. It runs where a stop signal still ends the wait."""
+    return waitable(lambda: read_hub_budget(timeout))
+
+
+def read_hub_budget(timeout: float) -> str:
+    try:
+        token_request = urllib.request.Request(HUB_TOKEN_URL, headers={"User-Agent": "ctrs-release-qualify"})
+        with urllib.request.urlopen(token_request, timeout=timeout) as response:
+            token = json.load(response)["token"]
+        head = urllib.request.Request(HUB_PREVIEW_URL, method="HEAD", headers={
+            "User-Agent": "ctrs-release-qualify", "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(head, timeout=timeout) as response:
+            left, limit = response.headers.get("ratelimit-remaining"), response.headers.get("ratelimit-limit")
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
+        return f"unknown ({e})"
+    remaining, total = (HUB_BUDGET.match(value or "") for value in (left, limit))
+    if remaining is None or total is None:
+        return f"unknown (the preview answered without ratelimit headers: remaining {left!r}, limit {limit!r})"
+    return f"{remaining[1]} of {total[1]} left in each {total[2]} s window"
+
+
+def measure_hub(budgets: list[str], when: str) -> None:
+    """Records the anonymous Docker Hub budget at a point of the cell."""
+    budgets.append(f"Docker Hub anonymous pulls {when}: {hub_budget()}")
+
+
+def show_hub(budgets: list[str]) -> None:
+    for line in budgets:
+        print(line, flush=True)
 
 
 def require_free(path: Path, minimum: float) -> None:
@@ -537,7 +607,9 @@ def macos(args: argparse.Namespace) -> int:
     ref = f"rq{os.getpid()}-ref"
     relay = None
     results: Results = {}
+    budgets: list[str] = []
     try:
+        measure_hub(budgets, "before the cell")
         print(run([str(ctrs), "--version"], env).strip(), flush=True)
         run([str(ctrs), "engine", "start"], env, timeout=300)
         if images:
@@ -570,6 +642,11 @@ def macos(args: argparse.Namespace) -> int:
                 extra["ENGINE_RESTART"] = restart_ref
             ref_out = suite_output(suite_argv(suite), {**env, **extra}, REPO)
             results[suite] = (cands[suite], save(work, f"{suite}-reference", ref_out), True)
+        measure_hub(budgets, "after the suites")
+    except Refused:
+        measure_hub(budgets, "when the cell stopped")
+        show_hub(budgets)
+        raise
     finally:
         if relay is not None:
             relay.terminate()
@@ -583,11 +660,19 @@ def macos(args: argparse.Namespace) -> int:
             shutil.rmtree(sockets, ignore_errors=True)
             for path in ("data", "state", "home", "tmp"):
                 shutil.rmtree(work / path, ignore_errors=True)
-    return report(results)
+    return report(results, budgets)
 
 
 def in_box(path: Path) -> str:
     return f"{IN_BOX_IMAGES}/{path.name}"
+
+
+def cell_disk(docker: str, box: str, data_root: str) -> str:
+    """Mounts a fresh loop-backed disk over the engine's Docker root in BOX; returns its device."""
+    lines = run([docker, "exec", box, "sh", "-c", CELL_DISK, "cell-disk", data_root], timeout=300).split()
+    if not lines or not re.fullmatch(r"/dev/loop[0-9]+", lines[-1]):
+        raise Refused(f"the cell's disk in {box} did not report a loop device: {lines!r}")
+    return lines[-1]
 
 
 def linux(args: argparse.Namespace) -> int:
@@ -618,6 +703,7 @@ def linux(args: argparse.Namespace) -> int:
               *(["-v", f"{images.parent}:{IN_BOX_IMAGES}"] if images else [])]
     in_suite = ["sh", "-c", 'mkdir -p "$TMPDIR" && exec "$@"', "suite"]
     results: Results = {}
+    budgets: list[str] = []
     made: list[list[str]] = []
 
     def remove_made(down_to: int = 0) -> None:
@@ -625,6 +711,7 @@ def linux(args: argparse.Namespace) -> int:
             undo([docker, *made.pop()])
 
     try:
+        measure_hub(budgets, "before the cell")
         made.append(["rmi", image])
         with_image = len(made)
         run([docker, "build", "-q", "-t", image, "--build-arg", f"DEVBOX_PACKAGES={TOOLS}", str(REPO / "examples/devbox")],
@@ -639,7 +726,7 @@ def linux(args: argparse.Namespace) -> int:
         run([docker, *common, "--name", cand, "--tmpfs", "/run", "-v", f"{cand}-agent:/var/lib/ctrs",
              "-v", f"{cand}-data:{LINUX_DATA}", "-v", f"{bindir}:/opt/ctrs:ro", image, "--", "sleep", "infinity"])
         inside = ["-e", f"CTRS_SOCKET={LINUX_SOCKET}", "-e", f"CTRS_DATA_DIR={LINUX_DATA}", "-e", "TMPDIR=/tmp/rq",
-                  "-e", "CTRS_BINARY=/opt/ctrs/ctrs"]
+                  "-e", "CTRS_BINARY=/opt/ctrs/ctrs", "-e", f"CTRS_TEST_DISK={cell_disk(docker, cand, LINUX_ROOT)}"]
         print(run([docker, "exec", cand, "/opt/ctrs/ctrs", "--version"]).strip(), flush=True)
         run([docker, "exec", *inside, cand, "/opt/ctrs/ctrs", "engine", "start"], timeout=300)
         if images:
@@ -654,6 +741,7 @@ def linux(args: argparse.Namespace) -> int:
         ref = f"{prefix}-reference"
         made += [["volume", "rm", "-f", f"{ref}-docker"], ["rm", "-f", ref]]
         run([docker, *common, "--name", ref, "-v", f"{ref}-docker:/var/lib/docker", image, "--", "sleep", "infinity"])
+        ref_disk = cell_disk(docker, ref, "/var/lib/docker")
         start_ref = "setsid sh -c '/usr/local/sbin/devbox-init >>/var/log/dockerd.log 2>&1' </dev/null &"
         ready_ref = "i=0; until docker info >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 360 ] || exit 1; sleep 0.5; done"
         run([docker, "exec", ref, "sh", "-c", f"{start_ref} {ready_ref}"], timeout=300)
@@ -661,15 +749,20 @@ def linux(args: argparse.Namespace) -> int:
             preload([docker, "exec", ref, "docker"], None, images, in_box)
         restart_ref = ("pid=$(cat /var/run/docker.pid) && kill $pid && while kill -0 $pid 2>/dev/null; do sleep 0.2; done && "
                        f"{start_ref} {ready_ref}")
-        ref_inside = ["-e", "CTRS_SOCKET=/var/run/docker.sock", "-e", "TMPDIR=/tmp/rq"]
+        ref_inside = ["-e", "CTRS_SOCKET=/var/run/docker.sock", "-e", "TMPDIR=/tmp/rq", "-e", f"CTRS_TEST_DISK={ref_disk}"]
         for suite in args.suite:
             extra = ["-e", f"ENGINE_RESTART={restart_ref}"] if suite == "restart" else []
             argv = [docker, "exec", "-w", "/src", *ref_inside, *extra, ref, *in_suite, *suite_argv(suite)]
             results[suite] = (cands[suite], save(work, f"{suite}-reference", suite_output(argv, dict(os.environ), None)), True)
+        measure_hub(budgets, "after the suites")
+    except Refused:
+        measure_hub(budgets, "when the cell stopped")
+        show_hub(budgets)
+        raise
     finally:
         if not args.keep:
             remove_made()
-    return report(results)
+    return report(results, budgets)
 
 
 class Reference(argparse.ArgumentParser):
