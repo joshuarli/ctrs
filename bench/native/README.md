@@ -4,7 +4,8 @@ Pilot harness for `docs/roadmap.md`.
 Paired trials, explicit correctness checks and JSONL records, no dashboards.
 Python ≥ 3.11 standard library + the docker CLI only (use `python3`; the 2026-11-18 host provides 3.15.1).
 
-**Qualification is incomplete.** Read
+The macOS OrbStack comparison was retired on 2026-12-18. Its recipes
+below document past experiments. Read
 `docs/roadmap.md` for the next task. Mutable image
 tags, several synthetic proxy fixtures, environment isolation and physical
 resource accounting still need qualification. Historical “frozen” wins

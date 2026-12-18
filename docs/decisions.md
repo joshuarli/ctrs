@@ -555,3 +555,5 @@ The 2026-11-20 watch-recovery e2e run reported `refusing to remove a path outsid
     - Default log level: median wall time 1,870 ms against 1,458 ms, paired ratio 0.791 (bootstrap 95% CI 0.671 to 0.813); BuildKit's `transferring context` 1.55 s against 1.20 s, ratio 0.750 (CI 0.710 to 0.800), about 225 MB/s.
     - `CTRS_LOG=debug`: 7,130 ms against 1,454 ms, ratio 0.206 (CI 0.156 to 0.228).
   - What limits it now: the sender spends most of the transfer waiting on the client socket, which buildx fills about 6 KiB per read, its own 8 KiB macOS send buffer. Widening ctrs's end of that socket changed nothing.
+
+- **Native benchmarks (2026-12-18).** The owner retired the OrbStack comparison and dropped benchmark ticket CTRS-11 without claiming a W1 Change pass. Docker remains the compatibility reference.

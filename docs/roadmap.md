@@ -10,19 +10,19 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
 Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (`release-4a262b94` qualified on macOS arm64; Linux amd64 had one ECR 429 blocker, since fixed by CTRS-253), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed), #126 (CTRS-257 evidence gate in XSH, CTRS-258 build-container caches), #127 (CTRS-253, 255, 256), #128 (CTRS-252), #129 (CTRS-254: build context 0.79× at the default log level) and #130 (the bench harness test that broke main CI). Open, each with its blocker:
 
-- CTRS-11: OrbStack is not installed on m1-max, so the W1 run cannot start. L1 needs an SSH entry for the Ubuntu AWS host.
+- L1 needs an SSH entry for the Ubuntu AWS host.
 - CTRS-150 awaits the macOS verifier decision. CTRS-178 qualified in both directions with the previous release. Docker target IDs and legacy config IDs both resolve.
 - CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
 1. **Move the hosts to [release-7d96729](https://github.com/joshuarli/ctrs/releases/tag/release-7d96729a1c1dbfd9c8843b26466eb4b8fa8c1a90) during a maintenance window.** Protocol 13 and the buildlib kernel fetch qualified on 2026-12-18. All four cells passed after the semantics reruns with `2eb71ff`, including native ARM64 Linux in an Ubuntu VM on m1-max. Use matching engine and guest assets. Check running workloads before restarting engines. The next release can drop the zip assets since usr installs tar.xz.
 2. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)). #131 took kache from its pinned release instead of a `cargo install` in each ARM64 qualification job: one run each, trigger-to-green 373 to 285 s, cross-amd64 255 to 192 s, the qualification cases 93–124 to 79–99 s. The workspace compile in the build job varies 116–158 s on identical inputs.
-3. **Performance.** CTRS-11 once its hosts exist; buildx's own 8 KiB macOS send buffer now limits build context transfer (CTRS-254 decision).
+3. **Performance.** Buildx's own 8 KiB macOS send buffer now limits build context transfer (CTRS-254 decision).
 
 Observed, not yet a ticket: on threadripper under load, a buildkit builder stalled with `no such job` and hung at `listing workers`. It has not been reproduced; file it with a reproduction.
 
 Deferred or excluded:
 
-- **Performance reopened by the owner (2026-12-18).** The [native performance campaign](#campaign-native-performance) resumes at its resume state (L1 first) with CTRS-11; CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
+- **Performance reopened by the owner (2026-12-18).** Prioritize sustained fleet workloads. CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no CI, correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
 - Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150.
 - Kubernetes stays excluded.
 - Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
@@ -30,15 +30,15 @@ Deferred or excluded:
 
 ### Goal
 
-A stock Docker CLI, buildx and Compose perform the relevant Linux-container workflows with the same observable behavior as the reference engine. The owner made this the primary milestone on 2026-11-28, ahead of performance; OrbStack remains the fallback until it passes. A request ctrs cannot honor fails clearly; that refusal is still a missing feature until it is implemented and qualified. Returning success, a routed endpoint or a passing performance workload is not evidence of compatibility.
+A stock Docker CLI, buildx and Compose perform the relevant Linux-container workflows with the same observable behavior as the reference engine. The owner made this the primary milestone on 2026-11-28, ahead of performance. A request ctrs cannot honor fails clearly; that refusal is still a missing feature until it is implemented and qualified. Returning success, a routed endpoint or a passing performance workload is not evidence of compatibility.
 
-Reference: Docker Engine 29 with its default containerd image store, run as the dockerd inside a ctrs devbox (`examples/devbox/`) on the same guest kernel, or OrbStack's engine for Mac-boundary behavior. Record the CLI, Compose, buildx, BuildKit, reference engine and ctrs identities with every result.
+Reference: Docker Engine 29 with its default containerd image store, run as the dockerd inside a ctrs devbox (`examples/devbox/`) on the same guest kernel. Record the CLI, Compose, buildx, BuildKit, reference engine and ctrs identities with every result.
 
 The devbox reference isolates engine behavior but shares ctrs's guest kernel
 and Mac file transport. Matching failures there do not qualify a feature
 that works on ordinary Docker hosts (for example CTRS-35's missing blkio
 controllers). Add an independent native Linux Docker reference for kernel
-effects and OrbStack on the Mac for bind files, notifications, networking,
+effects and test macOS directly for bind files, notifications, networking,
 sleep/wake and recovery. Keep unavailable cells unqualified.
 
 Source: an owner-supplied review of `4e1de56` (resource, namespace, SecurityOpt, logging and mount options accepted without effect; buildx default-driver `moby` exporter forwarded to standalone BuildKit for untagged and push builds; local multi-platform index and attestations flattened; Compose and client ecosystem coverage narrower than full parity).
@@ -183,7 +183,7 @@ arguments after `--`; management help must not consume container arguments.
 
 Keep four independently reported cells for each applicable fixture:
 
-| Client | Reference Docker engine / independent OrbStack endpoint | ctrs engine |
+| Client | Reference Docker engine | ctrs engine |
 | --- | --- | --- |
 | Pinned stock Docker CLI | Reference behavior | Engine compatibility |
 | `ctrs client` | Client compatibility | Integrated replacement |
@@ -293,36 +293,21 @@ Keep stock-client regression coverage permanently, even after native
 commands qualify. Change existing aliases only after their native cases
 pass, with help/install docs and explicit failure for any remaining gap.
 Ship useful qualified subsets early; do not advertise full replacement
-before this gate, and do not wait for an OrbStack performance win to start
-or deliver the client.
+before this gate.
 
 ## Campaign: Native performance
 
 ### Goal and state
 
-Make normal headless ctrs workflows on Apple Silicon macOS meet and exceed OrbStack on the same Mac using native linux/arm64 containers. Measure correct useful work, CPU, memory, storage, recovery and reliability without weakening durability. The native linux-amd64 lane compares ctrs with dockerd separately; Linux results never close macOS gates.
+Measure correct useful work, CPU, memory, storage, recovery and reliability on fleet workloads. Preserve durability. Compare Linux performance with dockerd separately. Docker Engine remains the compatibility reference.
 
-The owner accepted some background noise for W2 diagnostics. Use interleaved work and observer controls, disclose activity and preserve failures. Scored measurements retain their admission and correctness rules. No full gate has passed.
-
-### Resume state
-
-Paused 2026-11-28 after the W12/W13 diagnosis; the owner deferred all performance measurement on 2026-12-05. When it reopens, L1 (evidence preservation) is the first task where its Linux host is available. The last accepted source revision is `c395d39`; every macOS gate is still open, and W1 warm, W6, W7 and W8 were last remeasured at `b5ec34b`.
-
-- `.work/` was deleted on 2026-11-28 (132 GiB). Unique scratch scripts and reports are on `archive/ctrs-scratch`; conclusions are in tracked docs. Rebuild order before the first gate:
-  1. `mkdir -p .work/tmp .work/native-perf/inputs && export TMPDIR="$PWD/.work/tmp"`
-  2. `python3 bench/native/fixtures/w12/prepare.py`
-  3. `python3 bench/native/fixtures/w8-v6/prepare.py`
-  4. Export/save the pinned worker from OrbStack as in `bench/native/fixtures/w11-v2/README.md` lines 11-17, then `python3 bench/native/fixtures/w11-v2/restore.py .work/tmp/w11-worker.tar`
-  5. `python3 bench/native/fixtures/w7/httpie/prepare_wheels.py`
-  6. `make test-bench`
-- Recoverable: rejected full-sync candidate `8a233fe` (Fsync to Full) — `git show archive/ctrs-scratch:patches/mac-w3v4-full-sync.patch | git apply`. Restore any archived scratch file with `git show archive/ctrs-scratch:<path> > <path>`.
-- Parked branches: `campaign/build-mirror-vsock-b5ec34b` (no strict W6/W7 win; retry with a new causal hypothesis), `diagnostic/vsock-rtt` (diagnostic only, not for main), W12 full-bind (needs a transport design), W11 `campaign/w11-bind-completed-cycles`, `campaign/w11-required-cells-20261117` and `campaign/w11-admission-20261117` (unaccepted; review, native proof, durability admission and bounded growth), `campaign/np-full-sync` (durability decision and fresh resources), refusal TTL candidates (re-establish the baseline first).
+The previous macOS comparison campaign ended on 2026-12-18. Its paired gates, setup instructions and rankings below are historical. They do not block development, qualification or releases. Prior reports are in tracked docs and archived scratch is on `archive/ctrs-scratch`.
 
 ### Smol Studio headless shootout
 
 **State: closed 2026-12-18.** Executed under owner trigger 2026-12-17 with the owner-authorized focused follow-up; verdict and mechanism evidence in [the first pass](evidence/smol-studio-macos-m1-2026-12-17.md) and [the follow-up](evidence/smol-studio-macos-m1-followup-2026-12-18.md). Retained below as the reproducibility contract; the method text is the record of what was run. No automatic claim, scheduled run, or CI gate resulted, and no GUI, Kubernetes, new engine dependency, or production changes. Further runs only on Joshua's explicit instruction.
 
-Question: is ctrs still the best headless Docker-compatible engine for the fleet, and what concrete mechanisms can it learn from the new Apache-2.0 Smol Studio/smolvm stack? Keep OrbStack as a third-arm reference if available, not a prerequisite. Docker remains the compatibility oracle. Compare shipped usable engines, not a bare microVM versus an entire container engine.
+Question: is ctrs still the best headless Docker-compatible engine for the fleet, and what concrete mechanisms can it learn from the new Apache-2.0 Smol Studio/smolvm stack? Docker remains the compatibility oracle. Compare shipped usable engines, not a bare microVM versus an entire container engine.
 
 - **Pinned donor:** [smol-machines/smol-studio](https://github.com/smol-machines/smol-studio/tree/d800ec81505c1bc47dc66c414fbdb1fee0ec09bb) at `d800ec81505c1bc47dc66c414fbdb1fee0ec09bb` (Studio 1.0.0 benchmark source). Resolve and record the exact packaged smolvm binary/version/hash and guest kernel, Docker Engine and BuildKit identities before runs; upstream's pinned engine image is `docker@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c`. Pin ctrs main/release and all fixture inputs at trigger time; do not compare against stale ctrs results.
 - **Headless setup:** use the upstream `smol-studio --prepare-containers` path (returns before GUI launch), then the stock Docker CLI on the explicit `smol` context/socket. See [workspace-start.sh](https://github.com/smol-machines/smol-studio/blob/d800ec81505c1bc47dc66c414fbdb1fee0ec09bb/benchmarks/application-performance/workspace-start.sh). Isolate HOME, DOCKER_CONFIG, SMOLVM_DATA_DIR, ctrs roots and sockets; count all necessary engine, VM, builder, mount-watcher and relay processes even if Studio exits. Verify no GUI is running and no silent fallback to another engine. No changes to the owner's default context, live workloads, or existing VM stores.

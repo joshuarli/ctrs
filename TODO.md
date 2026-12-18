@@ -1,15 +1,6 @@
 Prefix: CTRS
 Next: 259
 
-### CTRS-11 · P2 · Bench: audit and prove the pyramid
-
-- **Area:** bench
-- **Where:** `bench/native/pyramid.py` (macOS `w1-stack`); [native performance roadmap](docs/roadmap.md#campaign-native-performance)
-- **Problem:** Edit and W1 Change preflight passed, but `perf-gate-ready` returned 75 on the busy host. The recorded W1 `:cohort` run exercises the Scenario tier. A qualified W1 Change run is still unrecorded, and the owner paused performance measurements on 2026-12-05.
-- **Recommendation:** When the owner reopens performance work, run `python3.14 bench/native/pyramid.py run --tier change --name w1-stack` with a passing `perf-gate-ready` check before and immediately after the run. Close when the run and both gate checks pass.
-- **Fix with:** deslop
-- **Effort:** M
-
 ### CTRS-248 · P3 · buildx --load from a docker-container builder fails after a long layer export
 
 - **Area:** engine · build
