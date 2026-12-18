@@ -128,10 +128,66 @@
     "blobs": {
       "manifest": "sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f",
       "config": "sha256:c59f6dfd26567827bcebbcfcf10ee0c255d63f93153b1f27256309d2c4db8de5",
-      "layer": "sha256:7f1aa0b5c351d0542b2066749ed47608e5873bcdd1fd14f4df6f0a05cac02f8e"
+      "layers": [
+        "sha256:7f1aa0b5c351d0542b2066749ed47608e5873bcdd1fd14f4df6f0a05cac02f8e"
+      ]
     },
     "layer_diff_ids": [
       "sha256:dffde27e47b1a49c13d02cea2eb7f917ba25136c4d2f25dd4c09c0f74e182322"
-    ]
+    ],
+    "repository": "library/debian"
+  },
+  "python_image": {
+    "reference": "np-python-pinned:latest",
+    "repository": "library/python",
+    "digest": "sha256:1fe519ebd04989f9d6927bfa447fb0767110a1f5934c9fc95d6cfafbfc358c90",
+    "archive_path": "python-3.13-slim-bookworm-arm64.tar",
+    "config_digest": "sha256:073aa2b6abb545151493bf20d14826396347aa453e2f179af4026dab7fd7175c",
+    "architecture": "arm64",
+    "blobs": {
+      "manifest": "sha256:1fe519ebd04989f9d6927bfa447fb0767110a1f5934c9fc95d6cfafbfc358c90",
+      "config": "sha256:073aa2b6abb545151493bf20d14826396347aa453e2f179af4026dab7fd7175c",
+      "layers": [
+        "sha256:7f1aa0b5c351d0542b2066749ed47608e5873bcdd1fd14f4df6f0a05cac02f8e",
+        "sha256:d1683eaeaaf5ed6b17434871bf6dd24bcf9847605c4a8f31981f4a8d586615e2",
+        "sha256:86bbc34412c7a9061ec2c6dbe3ad7bf897f2a7b997424b072f5baac5741a5656",
+        "sha256:0a365953a14abfd8e00bd0f32b754edb73e2d92b6cc06ab8afb1f0a2704794f7"
+      ]
+    },
+    "layer_diff_ids": [
+      "sha256:dffde27e47b1a49c13d02cea2eb7f917ba25136c4d2f25dd4c09c0f74e182322",
+      "sha256:29f61ae2f57d1aa46a21a1945ed02fccca17ce6eb5664b5df9bc9a2e2fe46a7c",
+      "sha256:d73f7307f9ce665d21c2fc24e4f8613276e91f4f9e705bbfe2592b2d2f56b7a4",
+      "sha256:1cbd933318ec706c018afc4c1c63bd93342b266ba470267ef2728316e9f24d2c"
+    ],
+    "upstream": "python:3.13-slim-bookworm"
+  },
+  "rust_image": {
+    "reference": "np-rust-pinned:latest",
+    "repository": "library/rust",
+    "digest": "sha256:45afe75dd2147b90a494b07c3831119050f44fed567b9211ed32866221941a3a",
+    "archive_path": "rust-1.100.0-slim-bookworm-arm64.tar",
+    "config_digest": "sha256:ea930233b368b48bf94ba2b9bb8a8b651d5d2ecf5e091d6ab3f4d843766c47e1",
+    "architecture": "arm64",
+    "blobs": {
+      "manifest": "sha256:45afe75dd2147b90a494b07c3831119050f44fed567b9211ed32866221941a3a",
+      "config": "sha256:ea930233b368b48bf94ba2b9bb8a8b651d5d2ecf5e091d6ab3f4d843766c47e1",
+      "layers": [
+        "sha256:7f1aa0b5c351d0542b2066749ed47608e5873bcdd1fd14f4df6f0a05cac02f8e",
+        "sha256:9017c66070b3b086a23cc17bfdb341521072d3b65ca387f0ce4d3a8f3eeb70ce"
+      ]
+    },
+    "layer_diff_ids": [
+      "sha256:dffde27e47b1a49c13d02cea2eb7f917ba25136c4d2f25dd4c09c0f74e182322",
+      "sha256:f74fed0ad29ed3f2903755a27b8853f0ab6fc141577a174bc28af25e114e6ab7"
+    ],
+    "upstream": "rust:1.100.0-slim-bookworm"
+  },
+  "kernel_source": {
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz",
+    "sha256": "5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c",
+    "path": "linux-6.18.67.tar.xz",
+    "version": "6.18.67",
+    "note": "CTRS-251 reproduction fixture: GNU tar directory identity on bind extraction"
   }
 }
