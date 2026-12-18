@@ -128,6 +128,12 @@ kernel, `guest/out/Image-16k`, beside the default one. Its config is
 builds in its own `ctrs-kbuild-16k` volume. Release artifacts do not include
 it.
 
+Each volume keeps its extracted, patched kernel tree between builds, with a
+stamp beside it that holds the digest of the patch series (names and text) the
+tree has. A build whose series differs, or whose tree has no stamp, extracts the
+pristine tarball again and applies the series, so editing a patch needs no manual
+volume removal; a build whose series is the same keeps the tree and its objects.
+
 The release workflow builds the arm64 guest assets at the release commit.
 It packages them with `.github/workflows/scripts/package-guest.py`, preserving
 the sparse disk template, as `ctrs-guest-aarch64.tar.xz` and, for installers
@@ -585,7 +591,11 @@ and recursive read-only binds inside its container, procps `top` output,
 xz imports and copies, and pull error statuses.
 
 The suites pull from Docker Hub and public.ecr.aws without credentials.
-Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
+`tests/compat-semantics.sh` pulls from public.ecr.aws through `pull_retry`
+(`tests/lib/pull-retry.sh`), which tries a pull the registry refuses for its
+rate limit again after 5, 10, 20, 40 and 60 s (six tries;
+`CTRS_TEST_PULL_TRIES` and `CTRS_TEST_PULL_RETRY_SECS` change them), so a
+burst of 429 answers no longer ends a suite. Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
 /64, shared by every engine behind it, and a refused pull ends a suite,
 which then counts as not finished and blocks. Give every cell of one
 architecture the same `--images FILE`: the first engine pulls the suites'

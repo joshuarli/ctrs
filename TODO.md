@@ -64,15 +64,6 @@ Next: 259
 - **Fix with:** make-it-fast
 - **Effort:** M
 
-### CTRS-256 · P4 · A cached guest kernel tree fails to build after a patch's text changes
-
-- **Area:** build · guest kernel
-- **Where:** `guest/kernel/build.sh` (reverse-apply of the current patches to the cached tree)
-- **Problem:** The build reverse-applies the current patch files to the cached source tree before applying them forward. Once a patch's text has changed, the reverse apply fails, and so does the forward apply; the mac-binds lane had to clear its `ctrs-kbuild` volume by hand (2026-12-18). Fresh builds are unaffected.
-- **Recommendation:** Key the cached tree by the hash of the patch series (or keep the applied series beside it and reverse-apply that), so a changed patch rebuilds from the pristine tarball. Regression: change a patch's context and rebuild with a warm cache.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-257 · P3 · The CI evidence gate is new Python automation
 
 - **Area:** CI
