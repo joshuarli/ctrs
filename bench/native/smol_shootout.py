@@ -34,6 +34,8 @@ import reporting  # noqa: E402
 SHORT_ROOTS = REPO / ".work" / "tmp" / "sm"
 DEFAULT_OUT = REPO / ".work" / "tmp" / "smol-shootout"
 ARMS = ("ctrs", "smol-studio")
+PYTHON_REF = "np-python-pinned:latest"
+RUST_REF = "np-rust-pinned:latest"
 
 
 def utcnow() -> str:
@@ -68,7 +70,7 @@ def host_facts() -> dict:
 
     facts = {
         "utc": utcnow(), "uname": run(["uname", "-a"]),
-        "macos": run(["sw_vers"]), "cpu": run(["sysctl", "-n", "machdep.cpu.brand_string"]),
+        "macos": run(["sw_vers"]), "cpu": run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]),
         "cores": os.cpu_count(), "loadavg": list(os.getloadavg()),
         "disk": run(["df", "-h", str(REPO)]),
         "power_thermal": run(["pmset", "-g", "therm"]),
@@ -135,6 +137,18 @@ def endpoint_identity(engine) -> dict:
     if not socket or not socket.startswith("unix://"):
         raise ValueError("engine endpoint is not an explicit Unix socket")
     return {"socket": socket, **identity}
+
+
+def admission_identity(runner, engine) -> dict:
+    """Identity for the matched-pair resource gate, captured with the VM
+    awake. ctrs answers /info before its lazy VM boot with the configured
+    memory ceiling instead of the guest's post-boot MemTotal, so a
+    pre-boot capture overstates ctrs memory by the kernel/initramfs
+    reservation and every matched pair fails the 1% gate. Studio's VM is
+    already awake; the wake is a ctrs-only no-op there."""
+    if engine.name == "ctrs":
+        runner.wake_vm(engine)
+    return endpoint_identity(engine)
 
 
 def image_ref() -> str:
@@ -286,12 +300,303 @@ def stop_engine(engine) -> dict:
     return {"elapsed_s": elapsed, "record": record}
 
 
+FS_PROBE = Path(__file__).resolve().parent / "fixtures" / "smol-fs" / "fs_guest.py"
+
+
+def fs_probe_path(engine) -> Path:
+    """The guest probe staged inside the arm's isolated HOME: Studio's
+    shared VM mounts only that tree, so a fixture under the repo would be
+    invisible in its guest."""
+    home = Path(engine.env()["HOME"])
+    staged = home / "fs_guest.py"
+    if not staged.exists() or staged.read_bytes() != FS_PROBE.read_bytes():
+        staged.write_bytes(FS_PROBE.read_bytes())
+    return staged
+
+
+def load_registry_image(engine, pins_dir: Path, pin: dict) -> str:
+    engine.sh(["load", "-i", str(pins_dir / pin["archive_path"])], timeout=900)
+    inspected = json.loads(engine.sh(["image", "inspect", pin["reference"]], timeout=60).stdout)[0]
+    if inspected.get("RootFS", {}).get("Layers") != pin["layer_diff_ids"]:
+        raise ValueError(f"{engine.name} {pin['reference']} diff IDs differ from pins")
+    if inspected.get("Architecture") != "arm64":
+        raise ValueError(f"{engine.name} {pin['reference']} architecture is not arm64")
+    return pin["reference"]
+
+
+def fs_writes(engine, volume: str) -> dict:
+    # Unique bind path per sample: reusing one path across samples recreates
+    # the directory inode underneath the guest's cached dentry, and the probe
+    # then hits ENOENT/TIMEOUT coherence races that belong to the CTRS-250
+    # identity regression, not to this steady-state write measurement.
+    bind = Path(engine.env()["HOME"]) / f"fs-writes-bind-{secrets.token_hex(4)}"
+    shutil.rmtree(bind, ignore_errors=True)
+    bind.mkdir(parents=True)
+    probe = fs_probe_path(engine)
+    name = f"np-fsw-{secrets.token_hex(3)}"
+    engine.sh(["volume", "rm", "-f", volume], check=False, timeout=60)
+    engine.sh(["volume", "create", volume], timeout=60)
+    try:
+        engine.sh(["run", "-d", "--network", "none", "--pull", "never", "--name", name,
+                   "--entrypoint", "/bin/sh", "-v", f"{bind}:/work", "-v", f"{volume}:/vol",
+                   "-v", f"{probe}:/probe.py:ro", PYTHON_REF, "-c", "sleep 600"], timeout=180)
+        cp = engine.sh(["exec", name, "python3", "-u", "/probe.py", "writes"], timeout=600)
+        result = json.loads(cp.stdout.strip().splitlines()[-1])
+    finally:
+        engine.sh(["rm", "-f", name], check=False, timeout=60)
+        engine.sh(["volume", "rm", "-f", volume], check=False, timeout=60)
+        shutil.rmtree(bind, ignore_errors=True)
+    if result.get("content_mismatches"):
+        raise ValueError(f"write probe content mismatch: {result['content_mismatches']}")
+    medians = {}
+    for path, samples in result["overwrite_ms"].items():
+        if len(samples) != 9:
+            raise ValueError(f"write probe pass count wrong for {path}: {len(samples)}")
+        medians[path] = statistics.median(samples)
+    return {"overwrite_bind_ms": medians["/work/writes"],
+            "overwrite_volume_ms": medians["/vol/writes"],
+            "overwrite_layer_ms": medians["/local-writes"],
+            "passes": result["overwrite_ms"], "filesystems": result["filesystems"],
+            "ok": True}
+
+
+def watch_latency(engine, trials: int = 12) -> dict:
+    import socket as sock
+    # Unique bind path per sample for the same directory-identity reason as
+    # fs_writes: a recreated inode under a cached dentry makes the inotify
+    # watch silently observe the wrong directory.
+    bind = Path(engine.env()["HOME"]) / f"fs-watch-bind-{secrets.token_hex(4)}"
+    shutil.rmtree(bind, ignore_errors=True)
+    bind.mkdir(parents=True)
+    probe = fs_probe_path(engine)
+    for i in range(trials):
+        (bind / f"edit-{i}").write_text("before")
+    name = f"np-fswatch-{secrets.token_hex(3)}"
+    try:
+        engine.sh(["run", "-d", "--pull", "never", "--name", name,
+                   "-p", "127.0.0.1::8080",
+                   "-v", f"{bind}:/work", "-v", f"{probe}:/probe.py:ro",
+                   PYTHON_REF, "python3", "-u", "/probe.py", "serve"], timeout=180)
+        address = engine.sh(["port", name, "8080/tcp"], timeout=30).stdout.strip().splitlines()[0]
+        port = int(address.rsplit(":", 1)[-1])
+        deadline = monotonic() + 30
+        conn = reader = None
+        while monotonic() < deadline:
+            try:
+                candidate = sock.create_connection(("127.0.0.1", port), timeout=5)
+                candidate.settimeout(10)
+                # The publish path accepts before the guest server listens;
+                # only a completed ping handshake proves the roundtrip.
+                candidate.sendall(b"ping\n")
+                trial_reader = candidate.makefile("rb")
+                if trial_reader.readline() == b"PONG\n":
+                    conn, reader = candidate, trial_reader
+                    break
+                candidate.close()
+            except OSError:
+                time.sleep(0.25)
+        if conn is None:
+            raise TimeoutError(f"watcher server did not answer ping on port {port}")
+        creates, edits, observed, expected = [], [], 0, 0
+        with conn:
+            for kind, count in (("create", trials), ("edit", trials)):
+                for i in range(count):
+                    filename = f"{kind}-{i}"
+                    conn.sendall(filename.encode() + b"\n")
+                    ready = reader.readline()
+                    if ready != b"READY\n":
+                        raise ValueError(f"watcher not ready: {ready!r}")
+                    t0 = monotonic()
+                    (bind / filename).write_text("x" * 1024)
+                    expected += 1
+                    reply = reader.readline()
+                    latency_ms = (monotonic() - t0) * 1000
+                    if reply == b"EVENT\n":
+                        observed += 1
+                        (creates if kind == "create" else edits).append(latency_ms)
+                    else:
+                        raise ValueError(f"watcher missed {filename}: {reply!r}")
+    finally:
+        engine.sh(["rm", "-f", name], check=False, timeout=60)
+        shutil.rmtree(bind, ignore_errors=True)
+    if observed != expected or not creates or not edits:
+        raise ValueError(f"watcher observed {observed} of {expected} host changes")
+    return {"watch_create_ms": statistics.median(creates),
+            "watch_edit_ms": statistics.median(edits),
+            "watch_events_observed": observed, "watch_events_expected": expected,
+            "create_samples_ms": creates, "edit_samples_ms": edits,
+            "ok": True}
+
+
+def rust_workspace(engine, tag: str) -> Path:
+    """Fresh offline hyperfine build tree under the arm's isolated HOME:
+    pinned source plus the vendored crates archive, laid out exactly like
+    the W7 offline build stage so cargo never touches the network."""
+    import runner
+    source = runner.W6_DIR / runner.W6_RUST_SOURCE["file"]
+    vendor = REPO / ".work" / "tmp" / "w7-hyperfine-vendor.tar.gz"
+    for path in (source, vendor):
+        if not path.is_file():
+            raise ValueError(f"rust build fixture missing: {path} (run prepare first)")
+    ws = Path(engine.env()["HOME"]) / tag
+    shutil.rmtree(ws, ignore_errors=True)
+    ws.mkdir(parents=True)
+    with tarfile.open(source, "r:gz") as archive:
+        for member in archive.getmembers():
+            parts = member.name.split("/", 1)
+            if len(parts) == 2 and parts[1]:
+                member.name = parts[1]
+                archive.extract(member, ws, filter="data")
+    with tarfile.open(vendor, "r:gz") as archive:
+        archive.extractall(ws, filter="data")
+    return ws
+
+
+def cargo_build(engine, ws: Path, timeout: float = 1200) -> subprocess.CompletedProcess:
+    return engine.sh(["run", "--rm", "--network", "none", "--pull", "never",
+                      "-v", f"{ws}:/src", "-w", "/src", RUST_REF,
+                      "sh", "-c", "cargo build --release --frozen 2>&1 && "
+                                  "./target/release/hyperfine --version"], timeout=timeout)
+
+
+def build_rust(engine, pair: int) -> dict:
+    ws = rust_workspace(engine, f"build-rust-{pair}")
+    try:
+        t0 = monotonic()
+        cp = cargo_build(engine, ws)
+        clean_s = monotonic() - t0
+        if "hyperfine 2.0.0" not in cp.stdout:
+            raise ValueError(f"clean build output wrong: {cp.stdout[-300:]!r}")
+        binary = ws / "target" / "release" / "hyperfine"
+        before = binary.stat().st_mtime_ns
+        main = ws / "src" / "main.rs"
+        main.write_text(main.read_text() + "\n")
+        # Measure the dev inner loop end to end: time from the host-side edit
+        # until cargo has produced a correct rewritten binary. A filesystem
+        # transport whose host edits reach the guest's stat view late makes
+        # cargo skip the recompile, so a single immediate build can no-op;
+        # that cost belongs to the measured latency, not to a hidden settle.
+        t1 = monotonic()
+        attempts = 0
+        recompiled = False
+        cp = None
+        while monotonic() - t1 < 30:
+            attempts += 1
+            cp = cargo_build(engine, ws)
+            if "hyperfine 2.0.0" not in cp.stdout:
+                raise ValueError(f"incremental build output wrong: {cp.stdout[-300:]!r}")
+            if "Compiling hyperfine" in cp.stdout and binary.stat().st_mtime_ns > before:
+                recompiled = True
+                break
+            time.sleep(0.5)
+        incremental_s = monotonic() - t1
+        if not recompiled:
+            raise ValueError(f"incremental rebuild never observed after {attempts} attempts over {incremental_s:.1f}s")
+        return {"build_clean_s": clean_s, "build_incremental_s": incremental_s,
+                "build_incremental_attempts": attempts, "ok": True}
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+def build_parallel(engine, pair: int, jobs: int) -> dict:
+    import concurrent.futures
+    template = rust_workspace(engine, f"build-par-{pair}-template")
+    home = Path(engine.env()["HOME"])
+    workspaces = []
+    try:
+        for i in range(jobs):
+            ws = home / f"build-par-{pair}-{i}"
+            shutil.rmtree(ws, ignore_errors=True)
+            cloned = subprocess.run(["cp", "-Rc", str(template) + "/.", str(ws)],
+                                    capture_output=True).returncode == 0
+            if not cloned:
+                shutil.copytree(template, ws, symlinks=True)
+            workspaces.append(ws)
+        starts = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            runs = list(pool.map(lambda w: cargo_build(engine, w), workspaces))
+        makespan_s = time.monotonic() - starts
+        bad = [cp.stdout[-200:] for cp in runs if "hyperfine 2.0.0" not in cp.stdout]
+        if bad:
+            raise ValueError(f"{len(bad)} of {jobs} parallel builds failed: {bad[0]!r}")
+        return {f"build_parallel{jobs}_makespan_s": makespan_s, "ok": True}
+    finally:
+        for ws in workspaces:
+            shutil.rmtree(ws, ignore_errors=True)
+        shutil.rmtree(template, ignore_errors=True)
+
+
+
+
 def restart_measured(engine) -> tuple[float, dict]:
     t0 = monotonic()
     engine.ensure_up()
     identity = endpoint_identity(engine)
     wall = monotonic() - t0
     return wall, identity
+
+
+def kernel_extraction(engine, pins_dir: Path, kernel: dict, tar_image: str) -> dict:
+    """CTRS-251 reproduction: GNU tar extracts the real pinned kernel
+    source tree onto a fresh writable host bind. The regression signature
+    is tar's "Directory renamed before its status could be extracted"
+    warning and exit 2; the pass condition is exit 0, silent stderr, and
+    the full tree present. The compressed tarball streams through the
+    docker run stdin pipe, so no gigabyte intermediate ever lands on
+    disk."""
+    import lzma
+    host = Path(engine.env()["HOME"]) / "kernel-bind"
+    shutil.rmtree(host, ignore_errors=True)
+    host.mkdir(parents=True)
+    docker = os.environ["NP_DOCKER"]
+    argv = [docker, "run", "--rm", "-i", "--network", "none", "--pull", "never",
+            "--entrypoint", "/bin/sh", "-v", f"{host}:/work", tar_image,
+            "-c", "tar xf - -C /work"]
+    t0 = monotonic()
+    proc = subprocess.Popen(argv, env=engine.env(), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    fed = 0
+    try:
+        with lzma.open(pins_dir / kernel["path"]) as stream:
+            while True:
+                chunk = stream.read(1 << 20)
+                if not chunk:
+                    break
+                proc.stdin.write(chunk)
+                fed += len(chunk)
+        proc.stdin.close()
+        stdout, stderr = proc.communicate(timeout=900)
+    except BrokenPipeError:
+        stdout, stderr = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    extract_s = monotonic() - t0
+    files = bytes_total = 0
+    spot_missing = []
+    if proc.returncode == 0:
+        for base, dirs, names in os.walk(host):
+            files += len(names)
+            for name in names:
+                try:
+                    bytes_total += (Path(base) / name).lstat().st_size
+                except OSError:
+                    pass
+        for rel in ("linux-6.18.67/arch/arm64/tools", "linux-6.18.67/init/main.c",
+                    "linux-6.18.67/kernel/fork.c", "linux-6.18.67/Makefile"):
+            if not (host / rel).exists():
+                spot_missing.append(rel)
+    ok = (proc.returncode == 0 and not stderr.strip() and fed > 0
+          and files > 80000 and not spot_missing)
+    result = {"tarball": kernel["path"], "extract_s": round(extract_s, 3),
+              "uncompressed_bytes_fed": fed, "returncode": proc.returncode,
+              "stderr": stderr.decode(errors="replace").strip()[-500:],
+              "files_extracted": files, "extracted_bytes": bytes_total,
+              "spot_missing": spot_missing, "ok": ok}
+    shutil.rmtree(host, ignore_errors=True)
+    return result
+
 
 
 def smoke(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
@@ -433,11 +738,17 @@ def smoke(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
             else:
                 arm_result["tar_correctness"] = {
                     "ok": None, "skipped": "pass --tar-image with a pinned arm64 GNU tar image"}
+            if tar_image and isinstance(pins.get("kernel_source"), dict) \
+                    and (pins_dir / pins["kernel_source"]["path"]).is_file() and not args.no_kernel:
+                extraction = kernel_extraction(engine, pins_dir, pins["kernel_source"], tar_image)
+                arm_result["kernel_extraction"] = extraction
             engine.sh(["volume", "rm", "-f", volume], check=False, timeout=60)
             engine.sh(["rmi", "-f", "np-build-smoke:latest"], check=False, timeout=60)
             arm_result["ok"] = arm_result["bind_identity"]["ok"]
+            if arm_result.get("kernel_extraction", {}).get("ok") is False:
+                arm_result["ok"] = False
             if not arm_result["ok"]:
-                failures.append(f"{arm}: bind identity failed")
+                failures.append(f"{arm}: bind identity or kernel extraction failed")
         except Exception as exc:
             arm_result["ok"] = False
             arm_result["error"] = str(exc)
@@ -490,12 +801,22 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
     warm_roots = {}
     warm_engines = {}
     try:
-        if any(cell in ("warm-lifecycle", "idle", "stopped-restart") for cell in cells):
+        warm_cells = ("warm-lifecycle", "idle", "stopped-restart", "cold-first-use",
+                      "fs-writes", "watch-latency", "build-rust")
+        if any(cell in warm_cells or cell.startswith("build-parallel-") for cell in cells):
             for arm in ARMS:
                 root = short_root(f"{arm[:2]}-warm-")
                 warm_roots[arm] = root
                 warm_engines[arm] = warm_arm(runner, arm, args.run_id, root,
                                              args.resource_lane, pins_dir, pins)
+            need_python = any(cell in ("fs-writes", "watch-latency") for cell in cells)
+            need_rust = any(cell == "build-rust" or cell.startswith("build-parallel-")
+                            for cell in cells)
+            for arm, engine in warm_engines.items():
+                if need_python:
+                    load_registry_image(engine, pins_dir, pins["python_image"])
+                if need_rust:
+                    load_registry_image(engine, pins_dir, pins["rust_image"])
         for cell in cells:
             for pair in range(1, args.pairs + 1):
                 order = ARMS if pair % 2 == 1 else ARMS[::-1]
@@ -510,10 +831,11 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
                                                 args.resource_lane)
                             t0 = monotonic()
                             engine.ensure_up()
-                            identity = endpoint_identity(engine)
+                            ready_identity = endpoint_identity(engine)
                             wall = monotonic() - t0
                             sample.update({"metrics": {"ready_s": wall},
-                                           "identity": identity,
+                                           "identity": admission_identity(runner, engine),
+                                           "identity_at_ready": ready_identity,
                                            "processes": process_resources(engine)["processes"],
                                            "correctness": {"ok": True, "identity": True}})
                             engine.stop()
@@ -523,17 +845,62 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
                             engine = warm_engines[arm]
                             endpoint_identity(engine)
                             stop_engine(engine)
-                            wall, identity = restart_measured(engine)
+                            wall, restart_identity = restart_measured(engine)
                             verify_image_content(engine, pins_dir, pins, warm_roots[arm])
                             sample.update({"metrics": {"restart_s": wall},
-                                           "identity": identity,
+                                           "identity": admission_identity(runner, engine),
+                                           "identity_at_ready": restart_identity,
                                            "correctness": {"ok": True, "persisted_image": True}})
                         elif cell == "warm-lifecycle":
                             engine = warm_engines[arm]
                             endpoint_identity(engine)
                             result = warm_lifecycle(engine, f"np-wl-{arm}-{pair}")
                             sample.update({"metrics": result,
-                                           "identity": endpoint_identity(engine),
+                                           "identity": admission_identity(runner, engine),
+                                           "correctness": {"ok": result["ok"]}})
+                        elif cell == "cold-first-use":
+                            engine = warm_engines[arm]
+                            endpoint_identity(engine)
+                            stop_engine(engine)
+                            t0 = monotonic()
+                            engine.ensure_up()
+                            t_ready = monotonic()
+                            probe = run_container_probe(engine)
+                            t_done = monotonic()
+                            sample.update({"metrics": {
+                                "cold_total_s": t_done - t0,
+                                "api_ready_s": t_ready - t0,
+                                "first_run_s": t_done - t_ready},
+                                "identity": admission_identity(runner, engine),
+                                "correctness": {"ok": probe["ok"]}})
+                        elif cell == "fs-writes":
+                            engine = warm_engines[arm]
+                            endpoint_identity(engine)
+                            result = fs_writes(engine, f"np-fswvol-{arm}-{pair}")
+                            sample.update({"metrics": result,
+                                           "identity": admission_identity(runner, engine),
+                                           "correctness": {"ok": result["ok"]}})
+                        elif cell == "watch-latency":
+                            engine = warm_engines[arm]
+                            endpoint_identity(engine)
+                            result = watch_latency(engine, trials=args.watch_trials)
+                            sample.update({"metrics": result,
+                                           "identity": admission_identity(runner, engine),
+                                           "correctness": {"ok": result["ok"]}})
+                        elif cell == "build-rust":
+                            engine = warm_engines[arm]
+                            endpoint_identity(engine)
+                            result = build_rust(engine, pair)
+                            sample.update({"metrics": result,
+                                           "identity": admission_identity(runner, engine),
+                                           "correctness": {"ok": result["ok"]}})
+                        elif cell.startswith("build-parallel-"):
+                            jobs = int(cell.rsplit("-", 1)[1])
+                            engine = warm_engines[arm]
+                            endpoint_identity(engine)
+                            result = build_parallel(engine, pair, jobs)
+                            sample.update({"metrics": result,
+                                           "identity": admission_identity(runner, engine),
                                            "correctness": {"ok": result["ok"]}})
                         elif cell == "idle":
                             engine = warm_engines[arm]
@@ -563,7 +930,7 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
                                 "host_free_bytes": st.f_bavail * st.f_frsize,
                                 "wake_total_s": wake, "wake_start_s": result["start_s"],
                                 "wake_exec_s": result["exec_s"]},
-                                "identity": endpoint_identity(engine),
+                                "identity": admission_identity(runner, engine),
                                 "processes": after.get("processes"),
                                 "correctness": {"ok": result["ok"]}})
                         else:
@@ -590,6 +957,13 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
                 left = per_pair.get("ctrs", {}).get("metrics", {})
                 right = per_pair.get("smol-studio", {}).get("metrics", {})
                 for key in left.keys() & right.keys():
+                    # Ratio only measured engine quantities: correctness
+                    # counts, boolean flags and host environment readings
+                    # are evidence, not performance metrics.
+                    if not key.endswith(("_s", "_ms", "_bytes", "_cores")):
+                        continue
+                    if key in ("host_free_bytes", "idle_window_s"):
+                        continue
                     if isinstance(left[key], (int, float)) and isinstance(right[key], (int, float)) and \
                             left[key] > 0 and right[key] > 0:
                         sample_ratio = left[key] / right[key]
@@ -679,6 +1053,8 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--bind-cycles", type=int, default=15)
     p.add_argument("--tar-image", default=os.environ.get("NP_TAR_IMAGE"))
+    p.add_argument("--no-kernel", action="store_true",
+                   help="skip the CTRS-251 kernel extraction correctness case")
     p.add_argument("--keep-roots", action="store_true")
     p = sub.add_parser("bench")
     p.add_argument("--pins-dir", type=Path, default=None)
@@ -688,6 +1064,7 @@ def main() -> int:
     p.add_argument("--pairs", type=int, default=10)
     p.add_argument("--cells", default="fresh-root,stopped-restart,warm-lifecycle,idle")
     p.add_argument("--idle-seconds", type=float, default=30.0)
+    p.add_argument("--watch-trials", type=int, default=12)
     p.add_argument("--keep-roots", action="store_true")
     args = ap.parse_args()
     if args.command == "pins":

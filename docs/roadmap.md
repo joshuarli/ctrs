@@ -330,7 +330,7 @@ Paused 2026-11-28 after the W12/W13 diagnosis; the owner deferred all performanc
 
 ### Smol Studio headless shootout
 
-**State: the compact first pass ran on 2026-12-17 (`docs/evidence/smol-studio-*.md`); further runs only on Joshua's explicit instruction.** This is a narrow exception to the 2026-12-05 performance pause only when triggered; no automatic claim, scheduled run, CI gate, or reopening of the full native performance campaign. No GUI, Kubernetes, new engine dependency, or production changes are in scope.
+**State: closed 2026-12-18.** Executed under owner trigger 2026-12-17 with the owner-authorized focused follow-up; verdict and mechanism evidence in [the first pass](evidence/smol-studio-macos-m1-2026-12-17.md) and [the follow-up](evidence/smol-studio-macos-m1-followup-2026-12-18.md). Retained below as the reproducibility contract; the method text is the record of what was run. No automatic claim, scheduled run, or CI gate resulted, and no GUI, Kubernetes, new engine dependency, or production changes. Further runs only on Joshua's explicit instruction.
 
 Question: is ctrs still the best headless Docker-compatible engine for the fleet, and what concrete mechanisms can it learn from the new Apache-2.0 Smol Studio/smolvm stack? Keep OrbStack as a third-arm reference if available, not a prerequisite. Docker remains the compatibility oracle. Compare shipped usable engines, not a bare microVM versus an entire container engine.
 

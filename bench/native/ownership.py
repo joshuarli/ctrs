@@ -45,7 +45,7 @@ def matches_executable(entry, comm):
 
 
 def open_files(pid):
-    cp = subprocess.run(['lsof', '-n', '-a', '-p', str(pid), '-F', 'pftniD'],
+    cp = subprocess.run(['/usr/sbin/lsof', '-n', '-a', '-p', str(pid), '-F', 'pftniD'],
                         capture_output=True, text=True, timeout=10)
     if cp.returncode:
         raise RuntimeError(f'lsof {pid}: {cp.stderr}')
