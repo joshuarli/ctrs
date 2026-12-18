@@ -88,6 +88,16 @@ exit $(cat {self.dir}/code$n)""",
                 self.assertEqual((done.returncode, done.stdout), (1, text + "\n"))
                 self.assertEqual(self.calls(), 1)
 
+    def test_restart_cannot_keep_the_pull_notice_pipe_open(self) -> None:
+        suite = (LIB.parent.parent / "compat-semantics.sh").read_text()
+        restart = next(line for line in suite.splitlines() if line.strip().startswith("restarted=$("))
+        probe = 'if (echo leaked >&8) 2>/dev/null; then exit 1; fi; echo restarted'
+        done = subprocess.run(
+            ["sh", "-c", 'exec 8>&2\nfail() { exit 1; }\n' + restart + '\necho "$restarted"'],
+            env={**os.environ, "ENGINE_RESTART": probe}, capture_output=True, text=True,
+        )
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "restarted\n", ""))
+
     def test_the_semantics_suite_pulls_through_it(self) -> None:
         suite = (LIB.parent.parent / "compat-semantics.sh").read_text()
         self.assertIn('. "$here/lib/pull-retry.sh"', suite)

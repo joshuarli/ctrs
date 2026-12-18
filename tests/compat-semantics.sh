@@ -3150,7 +3150,7 @@ if want api; then
   # HostConfig.Binds and VolumesFrom as the request gave them (null for none,
   # [] when the request sent an empty list); the host files and sandbox of a
   # container that has not started are empty on both engines.
-  $D create --name cs-api-binds -v cs-api-bv:/bv -v /tmp:/t:ro --volumes-from cs-api-bridge:ro "$I" true >/dev/null
+  posted 1.54 "/containers/create?name=cs-api-binds" "{\"Image\":\"$I\",\"Cmd\":[\"true\"],\"HostConfig\":{\"Binds\":[\"cs-api-bv:/bv\",\"/tmp:/t:ro\"],\"VolumesFrom\":[\"cs-api-bridge:ro\"]}}" has Id >/dev/null
   eq api-inspect-binds '["cs-api-bv:/bv","/tmp:/t:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig Binds
   eq api-inspect-volumes-from '["cs-api-bridge:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig VolumesFrom
   binds_of() { got 1.54 "/containers/$1/json" value HostConfig Binds; got 1.54 "/containers/$1/json" value HostConfig VolumesFrom; }
@@ -3432,7 +3432,7 @@ if named_section engine; then
     $D events --filter container=cs-er-fail --filter container=cs-er-usr1 --format '{{.Actor.Attributes.name}} {{.Action}} {{index .Actor.Attributes "signal"}}{{index .Actor.Attributes "exitCode"}}' >"$TMPDIR/cs-er-events" 2>&1 &
     events_pid=$!
     sleep 1
-    restarted=$(sh -c "$ENGINE_RESTART" 2>&1) || fail engine-restart "the engine restarted" "$restarted"
+    restarted=$(sh -c "$ENGINE_RESTART" 8>&- 2>&1) || fail engine-restart "the engine restarted" "$restarted"
     wait "$events_pid"
     events_status=$?
     for _ in $(seq 100); do
