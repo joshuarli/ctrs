@@ -155,7 +155,7 @@ jobs:
                       with log.open("ab") as sink:
                           current = sp.Popen([
                               "sudo", "-n", "unshare", "--net", "--mount", "--propagation", "private",
-                              "bash", "-ceu", 'ip link set lo up; echo "$" > "$1"; shift; exec env "$@"',
+                              "bash", "-ceu", 'ip link set lo up; printf "%s\n" "$BASHPID" > "$1"; shift; exec env "$@"',
                               "shootout", str(place / "pid"), f"HOME={home}", f"CTRS_SOCKET={sock}",
                               f"CTRS_DATA_DIR={data}", str(root / "ctrs/ctrs"), "daemon",
                           ], stdout=sink, stderr=sp.STDOUT, env=env)
@@ -188,7 +188,7 @@ jobs:
                       pid = place / "pid"
                       if current.poll() is None and pid.is_file():
                           # The process was created by this case and waits under this sudo child.
-                          cmd(["sudo", "-n", "kill", "-TERM", pid.read_text().strip()])
+                          cmd(["sudo", "-n", "kill", "-TERM", str(int(pid.read_text()))])
                       current.wait(timeout=25)
                       current = None
                   if app_launched:
@@ -231,7 +231,10 @@ jobs:
                   assert inspect["RootFS"]["Layers"] == layer_ids, inspect
                   row["fixture_store_id"] = inspect["Id"]
                   saved = place / "verify-image.tar"
-                  d("image", "save", "--platform=linux/amd64", "-o", saved, image_tag, timeout=90)
+                  with saved.open("wb") as archive_out:
+                      sp.run(["sudo", "-n", "env", *variables, docker, "-H", f"unix://{sock}",
+                              "image", "save", "--platform=linux/amd64", image_tag],
+                             stdout=archive_out, stderr=sp.PIPE, check=True, env=env, timeout=90)
                   digest, diff_ids, _ = archive_identity(saved)
                   saved.unlink()
                   assert digest == cfg_digest and diff_ids == layer_ids, (digest, diff_ids)
