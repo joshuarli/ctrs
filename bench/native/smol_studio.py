@@ -140,34 +140,47 @@ def verify_pins(root: Path, pins: dict | None = None) -> dict:
     need(client["buildx"]["path"], client["buildx"]["sha256"], "Buildx plugin")
     need(pins["engine_image"]["archive_path"], pins["engine_image"]["archive_sha256"],
          "Studio engine image archive")
-    if isinstance(pins.get("tar_image"), dict):
-        tar_pin = pins["tar_image"]
-        archive_path = root / tar_pin["archive_path"]
-        if not archive_path.is_file():
-            mismatches.append(f"missing GNU tar fixture image archive: {archive_path}")
-        else:
-            import tarfile
-            expected = {digest.split(":", 1)[1]: digest
-                        for digest in tar_pin["blobs"].values()}
-            seen = set()
-            try:
-                with tarfile.open(archive_path) as archive:
-                    for name in archive.getnames():
-                        blob = Path(name).name
-                        if blob in expected and name.startswith("blobs/"):
-                            data = archive.extractfile(name).read()
-                            actual = "sha256:" + hashlib.sha256(data).hexdigest()
-                            if actual != expected[blob]:
-                                mismatches.append(
-                                    f"GNU tar fixture blob {name} sha256 {actual} != {expected[blob]}")
-                            seen.add(blob)
-            except (OSError, tarfile.TarError) as exc:
-                mismatches.append(f"unreadable GNU tar fixture archive: {exc}")
-            for missing in sorted(set(expected) - seen):
-                mismatches.append(f"GNU tar fixture archive lacks blob {missing}")
+    for key in ("tar_image", "python_image", "rust_image"):
+        if isinstance(pins.get(key), dict):
+            verify_image_archive(root, pins[key], key, mismatches)
+    if isinstance(pins.get("kernel_source"), dict):
+        kernel = pins["kernel_source"]
+        need(kernel["path"], kernel["sha256"], "kernel source tarball")
 
     return {"ok": not mismatches, "root": str(root), "mismatches": mismatches,
             "checked": checked, "pins_file": str(PINS_FILE)}
+
+
+def image_pin_blobs(pin: dict) -> dict:
+    """blob filename suffix → digest for every blob a registry image pin records."""
+    blobs = pin["blobs"]
+    digests = [blobs["manifest"], blobs["config"], *blobs["layers"]]
+    return {digest.split(":", 1)[1]: digest for digest in digests}
+
+
+def verify_image_archive(root: Path, pin: dict, label: str, mismatches: list[str]) -> None:
+    archive_path = root / pin["archive_path"]
+    if not archive_path.is_file():
+        mismatches.append(f"missing {label} archive: {archive_path}")
+        return
+    import tarfile
+    expected = image_pin_blobs(pin)
+    seen = set()
+    try:
+        with tarfile.open(archive_path) as archive:
+            for name in archive.getnames():
+                blob = Path(name).name
+                if blob in expected and name.startswith("blobs/"):
+                    data = archive.extractfile(name).read()
+                    actual = "sha256:" + hashlib.sha256(data).hexdigest()
+                    if actual != expected[blob]:
+                        mismatches.append(
+                            f"{label} blob {name} sha256 {actual} != {expected[blob]}")
+                    seen.add(blob)
+    except (OSError, tarfile.TarError) as exc:
+        mismatches.append(f"unreadable {label} archive: {exc}")
+    for missing in sorted(set(expected) - seen):
+        mismatches.append(f"{label} archive lacks blob {missing}")
 
 
 def fetch_pins(root: Path, pins: dict | None = None) -> dict:
@@ -225,6 +238,9 @@ def fetch_pins(root: Path, pins: dict | None = None) -> dict:
     mount = studio_dir / "mnt"
     app = studio_dir / "app"
     if app.exists():
+        # cp -R from the read-only DMG preserves read-only modes, which a
+        # plain rm -rf cannot descend into on a re-fetch.
+        subprocess.run(["chmod", "-R", "u+w", str(app)], check=True)
         subprocess.run(["rm", "-rf", str(app)], check=True)
     mount.mkdir()
     mounted = False
@@ -240,8 +256,14 @@ def fetch_pins(root: Path, pins: dict | None = None) -> dict:
                            stdout=subprocess.DEVNULL)
         shutil.rmtree(mount, ignore_errors=True)
 
-    if isinstance(pins.get("tar_image"), dict):
-        _ensure_tar_archive(root, pins["tar_image"])
+    for key in ("tar_image", "python_image", "rust_image"):
+        if isinstance(pins.get(key), dict):
+            _ensure_registry_archive(root, pins[key])
+    if isinstance(pins.get("kernel_source"), dict):
+        kernel = pins["kernel_source"]
+        download(kernel["url"], root / kernel["path"])
+        if sha256_file(root / kernel["path"]) != kernel["sha256"]:
+            raise RuntimeError("kernel source tarball checksum mismatch")
     receipt = verify_pins(root, pins)
     if not receipt["ok"]:
         raise RuntimeError("pinned artifacts failed verification: " +
@@ -260,41 +282,43 @@ def _registry_bytes(repository: str, path: str, token: str, accept: str | None =
         return response.read()
 
 
-def _ensure_tar_archive(root: Path, tar_pin: dict) -> Path:
-    """Download the pinned debian arm64 blobs and write a docker-load archive."""
+def _ensure_registry_archive(root: Path, pin: dict) -> Path:
+    """Download the pinned arm64 blobs and write a docker-load archive."""
     import io
     import tarfile
     import urllib.request
-    archive = root / tar_pin["archive_path"]
+    archive = root / pin["archive_path"]
     if archive.is_file():
         return archive
-    repository = "library/debian"
+    repository = pin.get("repository", "library/debian")
     token_url = ("https://auth.docker.io/token?service=registry.docker.io"
                  f"&scope=repository:{repository}:pull")
     token = json.loads(urllib.request.urlopen(token_url, timeout=60).read())["token"]
-    manifest_digest = tar_pin["blobs"]["manifest"]
+    manifest_digest = pin["blobs"]["manifest"]
     manifest_bytes = _registry_bytes(
         repository, f"manifests/{manifest_digest}", token,
         "application/vnd.oci.image.manifest.v1+json")
     if "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != manifest_digest:
-        raise RuntimeError("debian manifest digest mismatch")
+        raise RuntimeError(f"{pin['reference']} manifest digest mismatch")
     manifest = json.loads(manifest_bytes)
     config_digest = manifest["config"]["digest"]
-    layer_digest = manifest["layers"][0]["digest"]
-    if config_digest != tar_pin["blobs"]["config"] or layer_digest != tar_pin["blobs"]["layer"]:
-        raise RuntimeError("pinned GNU tar fixture blob digests differ from the registry manifest")
+    layer_digests = [layer["digest"] for layer in manifest["layers"]]
+    if config_digest != pin["blobs"]["config"] or layer_digests != pin["blobs"]["layers"]:
+        raise RuntimeError(f"pinned {pin['reference']} blob digests differ from the registry manifest")
     config_bytes = _registry_bytes(repository, f"blobs/{config_digest}", token)
-    layer_bytes = _registry_bytes(repository, f"blobs/{layer_digest}", token)
     if "sha256:" + hashlib.sha256(config_bytes).hexdigest() != config_digest:
-        raise RuntimeError("debian config blob digest mismatch")
-    if "sha256:" + hashlib.sha256(layer_bytes).hexdigest() != layer_digest:
-        raise RuntimeError("debian layer blob digest mismatch")
+        raise RuntimeError(f"{pin['reference']} config blob digest mismatch")
+    layer_blobs = []
+    for layer_digest in layer_digests:
+        data = _registry_bytes(repository, f"blobs/{layer_digest}", token)
+        if "sha256:" + hashlib.sha256(data).hexdigest() != layer_digest:
+            raise RuntimeError(f"{pin['reference']} layer blob digest mismatch")
+        layer_blobs.append((layer_digest.split(":", 1)[1], data))
     config_hex = config_digest.split(":", 1)[1]
-    layer_hex = layer_digest.split(":", 1)[1]
     manifest_hex = manifest_digest.split(":", 1)[1]
     manifest_json = json.dumps([{"Config": f"blobs/sha256/{config_hex}",
-                                 "RepoTags": [tar_pin["reference"]],
-                                 "Layers": [f"blobs/sha256/{layer_hex}"]}],
+                                 "RepoTags": [pin["reference"]],
+                                 "Layers": [f"blobs/sha256/{hexid}" for hexid, _ in layer_blobs]}],
                                separators=(",", ":")).encode()
     index_json = json.dumps({
         "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
@@ -303,21 +327,22 @@ def _ensure_tar_archive(root: Path, tar_pin: dict) -> Path:
                        "annotations": {
                            "containerd.io/distribution.source.docker.io": repository,
                            "io.containerd.image.name":
-                               "docker.io/library/" + tar_pin["reference"],
+                               "docker.io/library/" + pin["reference"],
                            "org.opencontainers.image.ref.name":
-                               tar_pin["reference"].rsplit(":", 1)[-1]}}]},
+                               pin["reference"].rsplit(":", 1)[-1]}}]},
         separators=(",", ":")).encode()
     oci_layout = b'{"imageLayoutVersion":"1.0.0"}'
     members = [
         ("blobs", None, 0o755, None),
         ("blobs/sha256", None, 0o755, None),
         (f"blobs/sha256/{manifest_hex}", manifest_bytes, 0o444, tarfile.REGTYPE),
-        (f"blobs/sha256/{layer_hex}", layer_bytes, 0o444, tarfile.REGTYPE),
         (f"blobs/sha256/{config_hex}", config_bytes, 0o444, tarfile.REGTYPE),
         ("index.json", index_json, 0o644, tarfile.REGTYPE),
         ("manifest.json", manifest_json, 0o644, tarfile.REGTYPE),
         ("oci-layout", oci_layout, 0o444, tarfile.REGTYPE),
     ]
+    for index, (hexid, data) in enumerate(layer_blobs):
+        members.insert(3 + index, (f"blobs/sha256/{hexid}", data, 0o444, tarfile.REGTYPE))
     temporary = archive.with_name(archive.name + ".part")
     try:
         with tarfile.open(temporary, "w") as tar:
