@@ -1714,7 +1714,7 @@ fn exec_link(stream: ctrs_vmm::VsockStream, me: std::sync::Weak<super::engine::E
         conn.read_exact(&mut frame[4..])?;
         let Some(engine) = me.upgrade() else { return Ok(()) };
         match ctrs_proto::decode(&frame) {
-            Ok(ctrs_proto::Msg::Output { id, stream, data }) => engine.on_event(Event::Output { id, stream, data, carrier: Carrier::Own }),
+            Ok(ctrs_proto::Msg::Output { id, stream, data, time_ns }) => engine.on_event(Event::Output { id, stream, data, time_ns, carrier: Carrier::Own }),
             Ok(ctrs_proto::Msg::Exited(e)) => {
                 if let Ok(vm) = engine.vm() {
                     vm.close_window(e.id);

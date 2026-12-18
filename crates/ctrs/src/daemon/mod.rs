@@ -314,7 +314,6 @@ pub fn run(_args: &[String]) -> io::Result<()> {
                 } else {
                     let _ = h12tiny::serve_conn(conn, engine);
                 }
-                return;
             }
             #[cfg(not(feature = "h12tiny"))]
             let _ = api::serve(conn, engine);

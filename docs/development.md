@@ -417,7 +417,7 @@ seconds for 201 tests. The first W2 selection ran 32 tests in 1.630 seconds;
 W8/resources costs and timeout adequacy remain unmeasured.
 
 `make test` runs the Rust workspace tests and full Python discovery, as CI does on
-pull requests; `make lint` refuses conflict-marker lines in tracked text files and runs clippy over all targets. The ceilings below govern
+pull requests; `make lint` refuses conflict-marker lines in tracked text files and runs clippy over all targets with default features. The off-by-default `h12tiny` pilot feature is linted with `cargo clippy -p ctrs --features h12tiny --all-targets -- -D warnings` (clean since CTRS-221; `make lint` does not run it yet). The ceilings below govern
 iteration inside a lane, not that gate.
 
 Verification ceilings: **Edit** is a changed module plus `test_checks.py`;

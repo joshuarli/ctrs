@@ -42,7 +42,7 @@ Next: 252
 - **Area:** perf · pull
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
 - **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
-- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
+- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 (CTRS-175's `Output` stamp is additive and landed), and compare against a paired baseline on the same host.
 - **Fix with:** architect
 - **Effort:** M
 
@@ -77,26 +77,17 @@ Next: 252
 
 - **Area:** client · registry
 - **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
-- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies. Some macOS platform-verifier failures still lack Go-compatible details. On the direct registry path, a non-TLS reply without an `HTTP/` prefix produces `http: server gave HTTP response to HTTPS client` where Docker says `tls: first record does not look like a TLS handshake`.
-- **Recommendation:** Use smolith's verifier and first-record access when available to match Docker's remaining platform errors and classify the direct reply. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed.
+- **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
-
-- **Area:** engine · logs
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (`logfile::take` call), `crates/ctrs/src/daemon/logfile.rs` (capture timestamps)
-- **Problem:** macOS wall clock resolves 1 µs, so ctrs log timestamps have microsecond resolution where Docker has nanoseconds (CTRS-61, D21).
-- **Recommendation:** Stamp container output in the guest and carry the stamp on the wire (additive).
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 
 - **Area:** engine · api
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
-- **Problem:** ExecIDs, Binds, VolumesFrom, the three *Path fields, SandboxID/SandboxKey, image Metadata and the image ID policy still differ (rest of CTRS-75, D21).
-- **Recommendation:** Fill each field as moby does; decide whether image IDs follow Docker containerd store (manifest or index digest).
+- **Problem:** Done: `ExecIDs` (the container's execs not yet exited, null for none) and image `Metadata` (always present; `LastTagTime` is the image's arrival time, not Docker's last tag time, and zero for a built image). Still differing, with Docker 29.9.0's values read from a live engine (read-only): `HostConfig.Binds` (the `-v` strings as given, null for none) and `VolumesFrom` (as given) need those lists kept as given, which is an additive defaulted field of `containers.json` (an on-disk change, as CTRS-75's and CTRS-152's were); `ResolvConfPath`, `HostnamePath` and `HostsPath` (`/var/lib/docker/containers/ID/resolv.conf`, `hostname`, `hosts`) and `NetworkSettings.SandboxID` (64 hex) and `SandboxKey` (`/var/run/docker/netns/` and 12 hex) name host files and namespaces that ctrs does not keep on the host; and the image ID policy (Docker's containerd store answers the manifest or index digest, ctrs the config digest).
+- **Recommendation:** Owner decisions: (1) the additive `Declared` fields for Binds and VolumesFrom, with the CTRS-198 descriptor; (2) whether the five path and sandbox fields show a path ctrs would own (a per-container directory with real `resolv.conf`, `hostname` and `hosts` files) or stay unset; (3) whether image IDs follow the containerd store's manifest or index digest. Then fill each as moby does and keep the field order in `shape.rs`.
 - **Fix with:** reference-parity
 - **Effort:** M
 
@@ -109,12 +100,12 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-198 · P4 · D23 small gaps: ImageManifestDescriptor after rmi, plain-500 error model
+### CTRS-198 · P4 · D23 small gap: ImageManifestDescriptor after rmi
 
 - **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`, error response mapping); `crates/ctrs/src/daemon/engine.rs` (`Error`); `crates/ctrs/src/daemon/builder.rs` (build error formatting)
-- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. Docker-compatible HTTP 500 refusals, such as the interface-specific sysctl refusal, use `Error::Io`.
-- **Recommendation:** Agree on an additive optional container-record field for the manifest descriptor, then record it at create. Give the explicit HTTP 500 refusals their own error variant and update the API and builder error mappings.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`); the container record in `crates/ctrs/src/daemon/engine.rs`
+- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. (The plain-500 half of this ticket is done: explicit Docker-worded refusals use `Error::Internal`, not `Error::Io`.)
+- **Recommendation:** Owner decision: an additive optional container-record field for the manifest descriptor, recorded at create and read as before when absent (old records and old engines stay readable), changes an on-disk format that AGENTS.md calls stable. If agreed, add the field, record it at create, and prefer it over the image-store lookup in `container_inspect`; prove with create, `rmi -f`, inspect on a private engine against Docker.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -127,23 +118,6 @@ Next: 252
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-220 · P4 · Client rejects octal --umask values above 0777
-
-- **Area:** client
-- **Where:** `crates/ctrs/src/docker_client/commands/copts.rs` (`check_umask`)
-- **Problem:** The native client restricts `--umask` to 0000–0777. Docker CLI 29.10.0 accepted octal values above 0777 in the CTRS-189 comparison.
-- **Recommendation:** Match the pinned Docker CLI's parsing and range behavior, and cover the boundary with offline comparisons.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-221 · P4 · cargo clippy --features h12tiny fails on three lints
-
-- **Area:** build · lint
-- **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
-- **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
-- **Recommendation:** Fix the three lints and lint the feature build too.
-- **Fix with:** none
-- **Effort:** S
 ### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
 
 - **Area:** tests · bind mounts
