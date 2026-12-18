@@ -135,11 +135,9 @@ jobs:
       # build; handler-free proof stays Needs environment.
       - name: Register QEMU binfmt handlers
         uses: docker/setup-qemu-action@v4.4.0
-      - name: Install pinned kache
-        run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
       - uses: laputa-systems/buildlib/setup@v0.15.0
         with:
-          tools: jaq
+          tools: jaq kache
           lock: .github/tools.lock.json
       - uses: actions/download-artifact@v8.0.2
         with:
@@ -199,11 +197,9 @@ jobs:
       # build; handler-free proof stays Needs environment.
       - name: Register QEMU binfmt handlers
         uses: docker/setup-qemu-action@v4.4.0
-      - name: Install pinned kache
-        run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
       - uses: laputa-systems/buildlib/setup@v0.15.0
         with:
-          tools: jaq
+          tools: jaq kache
           lock: .github/tools.lock.json
       - name: Run the ARM64 qualification runner
         env:
