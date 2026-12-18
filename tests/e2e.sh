@@ -719,6 +719,13 @@ t bind-identity-local-control "identity ok" $D run --rm -v "$IDENTITY_MOUNT" pyt
 CP_LOOP='for i in $(seq 100); do echo $i > a.tmp; cp a.tmp a || exit 1; done; echo copied 100'
 t bind-identity-gnu-cp "copied 100" $D run --rm -v "$IDENT:/w" -w /w debian:13 sh -c "$CP_LOOP"
 t bind-identity-gnu-cp-local-control "copied 100" $D run --rm -w /tmp debian:13 sh -c "$CP_LOOP"
+# A directory keeps its inode number when the guest evicts its inode: GNU tar
+# checks it before it restores the directory's mode and times, and a Linux
+# source tree extracted on a bind while reclaim evicted directories failed
+# with "Directory renamed before its status could be extracted" (CTRS-251).
+TAR_IDENTITY_MOUNT="$LIB/tar_dir_identity.sh:/tar_dir_identity.sh:ro"
+t bind-identity-gnu-tar-eviction "tar ok" $D run --rm --privileged -v "$IDENT:/w" -v "$TAR_IDENTITY_MOUNT" debian:13 sh /tar_dir_identity.sh /w/tarx
+t bind-identity-gnu-tar-eviction-local-control "tar ok" $D run --rm --privileged -v "$TAR_IDENTITY_MOUNT" debian:13 sh /tar_dir_identity.sh /tmp/tarx
 scratch_remove "$IDENT"
 if $MAC_VM; then
 # Mac-side edits under a bind mount reach container inotify watchers

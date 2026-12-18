@@ -10,15 +10,6 @@ Next: 252
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-251 · P2 · GNU tar loses directory identity during Linux kernel extraction on a Mac bind
-
-- **Area:** virtiofs
-- **Where:** macOS bind mounts, GNU tar directory metadata restoration
-- **Problem:** On arm64 macOS with ctrs docker client 4a262b9 and the local arm64 Linux engine, Niceforge bc195e2 make vm failed extracting the checksum-verified linux-6.18.67.tar.xz in the /work bind. GNU tar on Debian 13.7 reported Directory renamed before its status could be extracted for arch/arm64/tools, arch/powerpc/configs and their parents, then exited 2. No concurrent directory rename was requested. Extraction inside the same container image on its writable layer succeeded and reached kernel compilation.
-- **Recommendation:** Compare tar xf linux-6.18.67.tar.xz on a fresh writable Mac bind with a container-local extraction. Check directory identities across the full extraction including delayed chmod and mtime. Add an arm64 macOS regression requiring exit 0 and matching extracted directory metadata without suppressing warnings.
-- **Fix with:** worker
-- **Effort:** M
-
 ### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
 
 - **Area:** Needs owner · firewall feature

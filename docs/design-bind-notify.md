@@ -320,8 +320,20 @@ count back, so the server's counts stay exact. Each held node keeps one Mac
 descriptor open outside 0017's bound, and a held node whose file the Mac
 then deletes keeps that file's storage until the VM stops. An entry the Mac
 made unreadable before the guest looked it up stays out of reach, as it
-always was. 0022 holds directories as well as files, since it tests the
-mode alone.
+always was.
+
+The server also gives a node a new inode number at the lookup after a
+forget, so a directory the guest evicted came back with another number.
+GNU tar checks each directory's device and inode number before it restores
+the directory's mode and times, after the symbolic links it holds back, and
+a Linux source tree extracted on a bind while memory reclaim evicted
+directories failed with "Directory renamed before its status could be
+extracted" (CTRS-251). 0022 therefore also holds every evicted directory's
+node, up to 16,384 per connection; past that a new one displaces the held
+directory with the lowest node id, which the server made first, and that one
+is forgotten. `tests/e2e.sh` checks it in `bind-identity-gnu-tar-eviction`,
+which drops the guest's caches at every 512-byte record of a GNU tar
+extraction.
 
 The server also opens a directory with its owner's access to answer
 `FUSE_OPENDIR`, so root could create in a directory made with
