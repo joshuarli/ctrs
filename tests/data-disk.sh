@@ -14,8 +14,9 @@
 #      container writes, the guest's writes wait until space returns, with no
 #      I/O error, no journal abort and no lost data;
 #   4. while the guest's writes wait, /info and `ctrs engine status` answer
-#      and say why, `ctrs engine stop` returns within its 150 s, the next boot
-#      replays the journal and mounts the disk read-write even with the Mac
+#      and say why, `docker run` fails at once and says why (CTRS-249),
+#      `ctrs engine stop` returns within its 150 s, the next boot replays
+#      the journal and mounts the disk read-write even with the Mac
 #      still full, check-disk refuses until space returns and then finds the
 #      disk clean, and files synced before the stall are intact;
 #   5. when something else fills the Mac's volume, /info, `ctrs engine status`
@@ -93,6 +94,32 @@ exits() {
   out=$("$@" 2>&1) || rc=$?
   printf '%s\n' "$out" | tail -3
   [ "$rc" = "$code" ]
+}
+# Like exits, but a command still running after $1 seconds is killed and fails.
+exits_within() {
+  secs=$1
+  code=$2
+  shift 2
+  "$@" >"$WORK/within.out" 2>&1 &
+  pid=$!
+  (sleep "$secs" && kill -9 "$pid" 2>/dev/null) &
+  killer=$!
+  rc=0
+  wait "$pid" || rc=$?
+  kill "$killer" 2>/dev/null || :
+  out=$(cat "$WORK/within.out")
+  printf '%s\n' "$out" | tail -3
+  [ "$rc" = "$code" ]
+}
+# docker run fails within 10 s and says why, $1 times, 5 s apart.
+runs_refused() {
+  n=$1
+  while [ "$n" -gt 0 ]; do
+    exits_within 10 125 "$CTRS" client run --rm "$IMAGE" true || return 1
+    has "$out" "ctrs leaves 2.0 GiB of it unused" || return 1
+    n=$((n - 1))
+    sleep 5
+  done
 }
 # grep's own failures (exit 2) count against "has" and "lacks" alike.
 has() { printf '%s' "$1" | grep -q -- "$2"; }
@@ -223,6 +250,10 @@ check "the guest's writes wait for space" within 30 console_has_after "$since" "
 check "/info answers and says why" within 10 info_has "the VM's writes wait for space"
 check "ctrs engine status says why" status_has "^ctrs: warning: .*the VM's writes wait for space"
 check "docker ps answers" exits 0 d ps
+# Once the journal's commit waits on a write the Mac cannot store, the agent
+# could wait in it making a new container's directories and answer nothing
+# more; whether a start reached that wait depended on what the commit held.
+check "docker run fails within 10 s and says why, 5 times in 25 s" runs_refused 5
 began=$(date +%s)
 check "ctrs engine stop succeeds" exits 0 "$CTRS" engine stop
 wait "$DPID" || :

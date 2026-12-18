@@ -2799,6 +2799,11 @@ impl Engine {
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
+        if let Err(e) = crate::data_disk::check_writable(self.store.root()) {
+            let e = Error::Io(e);
+            self.fail_start(&id, &spec, &e, prior);
+            return Err(e);
+        }
         let starting = Starting::begin(&self.events, &self.announced, &id);
         let mut hostname = if spec.hostname.is_empty() { id[..12].to_owned() } else { spec.hostname.clone() };
         let mut domainname = spec.domainname.clone();

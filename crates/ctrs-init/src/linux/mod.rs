@@ -41,6 +41,8 @@ use ctrs_proto::{HOST_PORT, Hello, Msg, PROTOCOL};
 use sys::{boottime_ns, check, mount};
 
 const DATA: &str = "/var/lib/ctrs";
+/// Where the Mac's filesystem is mounted in the VM: a bind source on the Mac.
+const MAC_SHARE: &str = "/mnt/mac";
 
 pub fn main() {
     if pid1::invoked() {

@@ -692,6 +692,19 @@ t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,tar
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
 t bind-v-creates "made" "$BASH" -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
+# A bind source deleted or renamed away and made again just before a run is
+# the new directory. On macOS the guest kept the old name's directory for the
+# server's 1 s entry timeout, so the container saw the deleted directory or
+# read and wrote the renamed one (CTRS-250).
+# Root gets past the owner bits of a bind file or directory, as Linux lets it
+# through CAP_DAC_OVERRIDE, and the modes stay as set. Apple's virtiofs server
+# opens and changes entries with the owner's access (CTRS-247,
+# guest/kernel/patches/0023).
+t bind-root-read-0200 "200 hi" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'umask 577; echo hi > /data/r0200 && cat /data/r0200' > $BIND/r0200.out && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/r0200 && cat $BIND/r0200.out"
+t bind-root-append-0400 "400 a b" "$BASH" -c "$D run --rm -v $BIND:/data alpine sh -c 'echo a > /data/w0400 && chmod 0400 /data/w0400 && echo b >> /data/w0400' && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/w0400 && echo \$(cat $BIND/w0400)"
+t bind-root-change-0500-dir "500 l new sub" "$BASH" -c "mkdir $BIND/d0500 && echo old > $BIND/d0500/old && chmod 0500 $BIND/d0500 && $D run --rm -v $BIND:/data alpine sh -c 'cd /data/d0500 && touch x && mkdir sub && ln -s x l && mv old new && rm x' && perl -e 'printf q(%o ), (stat shift)[2] & 07777' $BIND/d0500 && echo \$(ls $BIND/d0500); chmod 0700 $BIND/d0500"
+t bind-source-recreated "second" "$BASH" -c "mkdir $BIND/rec && echo first > $BIND/rec/f && $D run --rm -v $BIND/rec:/in:ro alpine cat /in/f >/dev/null && rm -r $BIND/rec && mkdir $BIND/rec && echo second > $BIND/rec/f && $D run --rm -v $BIND/rec:/in:ro alpine cat /in/f"
+t bind-source-renamed-away "new directory" "$BASH" -c "mkdir $BIND/ren && echo old > $BIND/ren/f && $D run --rm -v $BIND/ren:/in alpine cat /in/f >/dev/null && mv $BIND/ren $BIND/ren.old && mkdir $BIND/ren && echo new > $BIND/ren/f && $D run --rm -v $BIND/ren:/in alpine sh -c 'grep -qx new /in/f && echo x > /in/w' && [ -e $BIND/ren/w ] && [ ! -e $BIND/ren.old/w ] && echo new directory"
 # One file keeps one (st_dev, st_ino) through lstat, stat and fstat of an
 # open descriptor, across lookups, opens and rewrites (CTRS-230). On macOS
 # the virtiofs server numbers inodes itself and renumbers a file the guest
@@ -713,6 +726,13 @@ t bind-identity-local-control "identity ok" $D run --rm -v "$IDENTITY_MOUNT" pyt
 CP_LOOP='for i in $(seq 100); do echo $i > a.tmp; cp a.tmp a || exit 1; done; echo copied 100'
 t bind-identity-gnu-cp "copied 100" $D run --rm -v "$IDENT:/w" -w /w debian:13 sh -c "$CP_LOOP"
 t bind-identity-gnu-cp-local-control "copied 100" $D run --rm -w /tmp debian:13 sh -c "$CP_LOOP"
+# A directory keeps its inode number when the guest evicts its inode: GNU tar
+# checks it before it restores the directory's mode and times, and a Linux
+# source tree extracted on a bind while reclaim evicted directories failed
+# with "Directory renamed before its status could be extracted" (CTRS-251).
+TAR_IDENTITY_MOUNT="$LIB/tar_dir_identity.sh:/tar_dir_identity.sh:ro"
+t bind-identity-gnu-tar-eviction "tar ok" $D run --rm --privileged -v "$IDENT:/w" -v "$TAR_IDENTITY_MOUNT" debian:13 sh /tar_dir_identity.sh /w/tarx
+t bind-identity-gnu-tar-eviction-local-control "tar ok" $D run --rm --privileged -v "$TAR_IDENTITY_MOUNT" debian:13 sh /tar_dir_identity.sh /tmp/tarx
 scratch_remove "$IDENT"
 if $MAC_VM; then
 # Mac-side edits under a bind mount reach container inotify watchers
