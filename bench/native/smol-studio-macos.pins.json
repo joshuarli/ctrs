@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "campaign": "smol-studio-headless-shootout",
+  "trigger": "owner instruction 2026-12-18 for a quiet Apple Silicon Mac; Linux results are separate and never pooled",
+  "ctrs": {
+    "repository": "joshuarli/ctrs",
+    "tag": "release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed",
+    "source_sha": "4a262b94b927e57da7f7b5b7a48a554fc6af72ed",
+    "source_note": "Latest published release at trigger time; main was 20 commits ahead with no difference under crates/, xtask/, guest/, Cargo.toml or Cargo.lock.",
+    "version_string": "ctrs 0.0.0, build 4a262b9",
+    "binary": {
+      "path": "ctrs/extracted/ctrs-aarch64-apple-darwin",
+      "sha256": "0f5f3d999fe580bbae103eb6e88f5e9c59e792838dce07b602d273020d4de257",
+      "archive": "ctrs/ctrs-aarch64-apple-darwin.tar.xz",
+      "archive_url": "https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-aarch64-apple-darwin.tar.xz",
+      "archive_sha256": "509bdb22eba03ed82601b2d3859903d63c49b6594470c23f9d35268ddb49533c",
+      "entitlement": "com.apple.security.virtualization"
+    },
+    "guest": {
+      "dir": "ctrs/guest",
+      "archive": "ctrs/ctrs-guest-aarch64.tar.xz",
+      "archive_url": "https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-guest-aarch64.tar.xz",
+      "archive_sha256": "a3d7662972ecf4a763a7ee6bf6f126e78702e4353cdc3c6c84a9d8eb2a4f87b0",
+      "files": {
+        "Image": "67201a12a90ea3fd67e7b6f5e84994a104f07e3c58c8759fb98e59a5fd9b8fca",
+        "initramfs.cpio": "a697009d284fefb6c60b57302162431abc0debf57bea496d459978162367624d",
+        "data.img": "dbfce99619c573f321147d4901294d30b2a1f308fa40cd52f4f4aa03c136899c"
+      },
+      "data_img_logical_bytes": 1099511627776,
+      "kernel_version": "Linux 6.18.58"
+    },
+    "sha256sums_url": "https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/SHA256SUMS",
+    "sha256sums_sha256": "5eca2a9d5dd32ff10fbb9b40137db136b1b1f30c4dd67b7bba5423536d421cbc"
+  },
+  "studio": {
+    "repository": "smol-machines/smol-studio",
+    "fork": "laputa-systems/smol-studio",
+    "donor_commit": "d800ec81505c1bc47dc66c414fbdb1fee0ec09bb",
+    "donor_package_version": "1.0.5",
+    "donor_note": "The v1.0.5 DMG tag resolves to commit cb47c481362d5ca6d7bfbedccd0f4368c9b14738, two commits behind the roadmap donor; those two commits change only release workflows, README, Linux packaging inputs and src/linux_install.rs.",
+    "fork_head_at_setup": "9683533231ac610c21a7afebf10e7c4e8753b0bb",
+    "fork_note": "The fork adds the optional GUI/headless packaging flag for Linux and the macOS-only temp-share fix; the macOS DMG comes from the upstream v1.0.5 release, not the fork.",
+    "package": {
+      "tag": "v1.0.5",
+      "path": "studio/smol-studio-1.0.5-darwin-arm64.dmg",
+      "url": "https://github.com/smol-machines/smol-studio/releases/download/v1.0.5/smol-studio-1.0.5-darwin-arm64.dmg",
+      "sha256": "d696861f0996577b9d525af63df28cd5287d01fbda6cfa8d35eb3dcb61fd0a54",
+      "checksum_url": "https://github.com/smol-machines/smol-studio/releases/download/v1.0.5/smol-studio-1.0.5-darwin-arm64.dmg.sha256",
+      "checksum_file_sha256": "e48308069751b76105de06a9b533791244711ada16423a901a4225c12cb19f8e"
+    },
+    "app_dir": "studio/app",
+    "binaries": {
+      "Contents/MacOS/smol-studio": "a7f91863472db55a1c73bb6f7b62243d0166d56e858dcd9a62c726a8bd3d805c",
+      "Contents/Helpers/smol-studio-socket-helper": "b01c4c7e65352b15ebba98887dad8b3d2940a2f7c5f83ce32939d5c2c0b0751f",
+      "Contents/Resources/engine/smolvm": "0d4e8826b043f94629030f78f3cce7e4d57b81fcf074e4049f9dde5ed9a75b34",
+      "Contents/Resources/engine/smolvm-bin": "5ed6d282950d65ed5fbf6d1364d7e47bbdec228325bdb78644b0cd5d9df6fae8",
+      "Contents/Resources/runtime/smol": "270baf2dbb02d508f68231cc0946806d473529373a0d03baa66e3ea6e39f981f",
+      "Contents/Resources/runtime/smol-bin": "e937f0fe0a825d3d199cc01b81890e40e39f2d1c6b5a8735c13941594458da00",
+      "Contents/Resources/engine/lib/libkrunfw.5.dylib": "857e5fb7d3abcd00855e1b9b5ab9ea9aee3708ba9244444d86db4d11213422a0"
+    },
+    "versions": {
+      "smol": "1.41.3",
+      "smolvm": "1.41.3",
+      "studio_bundle": "1.0.5",
+      "guest_kernel": "6.18.67",
+      "docker_server": "29.10.0",
+      "docker_api": "1.57",
+      "containerd": "v2.4.2",
+      "runc": "1.5.3",
+      "buildx": "0.39.0",
+      "compose": "5.7.1"
+    },
+    "installed_defaults_reported": {
+      "ncpu": 4,
+      "mem_total_bytes": 4129034240,
+      "storage_driver": "overlayfs"
+    }
+  },
+  "shared_client": {
+    "source": "studio bundle Contents/Resources/docker",
+    "docker": {
+      "path": "studio/app/Contents/Resources/docker/bin/docker",
+      "sha256": "5b72c4c7a2693e8a60b2e53e240d4e4e9df0276e94055960fbf1d8699d59fa13",
+      "version": "Docker version 29.10.0, build fdd4b8e"
+    },
+    "compose": {
+      "path": "studio/app/Contents/Resources/docker/cli-plugins/docker-compose",
+      "sha256": "ac75b39a0664ea98612c86734cd7d3f30c469a71aaccc37dddb403135e6a27e7",
+      "version": "Docker Compose version v5.7.1"
+    },
+    "buildx": {
+      "path": "studio/app/Contents/Resources/docker/cli-plugins/docker-buildx",
+      "sha256": "fba3a74e80979d7e48a833e1209e3489c3cd9790db2e3131ec66ed9d33c5dd7e",
+      "version": "github.com/docker/buildx v0.39.0 360040a78d6113dc84e5d4dcdf0f438e1be7a41f"
+    }
+  },
+  "engine_image": {
+    "archive_path": "studio/app/Contents/Resources/docker/engine-image.tar",
+    "archive_sha256": "4d9250893000f9920b2c282644aab0d3974e292f91d98243ea861f7e08a58f6b",
+    "upstream_pinned_image": "docker@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c",
+    "config_digest": "sha256:7ab72471909dc8e9a6c18570365c6a0109f4c9a89e92e042d3cd5766a3ca0019",
+    "layer_count": 16,
+    "layer_diff_ids": [
+      "sha256:3d971ddbca237031066ab6609a11ae2e9e5b109da24d5c5d94d2e584dd94bd54",
+      "sha256:b9a36a4083a9bb4263821f18c52013d0e7470d3e85d8a61f65b5f785120f8d53",
+      "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef",
+      "sha256:754d66f37c9f8cc801dcdfeb6e7450dc159d7ca03f104d260a7055c060a1ab9b",
+      "sha256:ac2546db01c8d91ebf189e62d320fafc5b609354284649a0522d4c6926990c93",
+      "sha256:51dbebb0514ea73ef37773d8c644d5b655af5389991e8e4a7bb1aaccbb042f1a",
+      "sha256:a004df1183d5298371e75eaf4046e2e4b1816193bbd585be3613f58a4769e946",
+      "sha256:5d88c12f6c903396c6d28feeea1746093c80d9075b68753866d521048c759d3b",
+      "sha256:62bf9a9186f15dec46e89384ac5ca9720d669750de54c55db8c2c6b781f093ac",
+      "sha256:27ae3998e811feaff6a81006a4002b120b9ae5ea55ce4e88e80aaf45563f41ea",
+      "sha256:df54a31d9ada2458e9b136121a0a7838ff4a94bd89477342b19b5d9dbf45d754",
+      "sha256:8a2f910b3e830b7c035e5ba4ae6fbdbdfa4f90832b579bfb5aba776e06f93eac",
+      "sha256:ea26cdea4ea77a54339e14e760a9a649814f1f709a96fbc0a20de87c65787525",
+      "sha256:d843656942d0fe91be52097ab5d526d1bf82e298515ddf408ddec37e82a74c8f",
+      "sha256:36cd00516fe64c922884cf39ee9508c0450e809df7440348e7b70c2f30e5f87c",
+      "sha256:5025340b8de006d25891d0cbd602d09b701f4ea0a3a4a38030525891bdb14006"
+    ]
+  },
+  "tar_image": {
+    "reference": "np-tar-pinned:latest",
+    "digest": "sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f",
+    "archive_path": "debian-bookworm-slim-arm64.tar",
+    "config_digest": "sha256:c59f6dfd26567827bcebbcfcf10ee0c255d63f93153b1f27256309d2c4db8de5",
+    "architecture": "arm64",
+    "blobs": {
+      "manifest": "sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f",
+      "config": "sha256:c59f6dfd26567827bcebbcfcf10ee0c255d63f93153b1f27256309d2c4db8de5",
+      "layer": "sha256:7f1aa0b5c351d0542b2066749ed47608e5873bcdd1fd14f4df6f0a05cac02f8e"
+    },
+    "layer_diff_ids": [
+      "sha256:dffde27e47b1a49c13d02cea2eb7f917ba25136c4d2f25dd4c09c0f74e182322"
+    ]
+  }
+}
