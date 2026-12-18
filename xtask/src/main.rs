@@ -585,6 +585,11 @@ mod tests {
     /// from what was applied. Runs the patch step of build.sh on a small tree.
     #[test]
     fn a_cached_kernel_tree_is_rebuilt_when_a_patch_changes() {
+        // The Alpine image CI tests the Linux crates in has no patch; the macOS job runs this.
+        if Command::new("patch").arg("--version").output().is_err() {
+            eprintln!("skipped: patch is not installed");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("xtask-kernel-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (build, inputs, src) = (dir.join("build"), dir.join("inputs"), dir.join("src"));
