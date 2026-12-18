@@ -1,0 +1,128 @@
+name: Linux one-shot headless shootout smoke
+on:
+  push:
+    branches: [dot/ctrs-smol-linux-headless-smoke-20261217]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Verify disposable Linux host and KVM access
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srmo
+          rustc -Vv
+          sudo -n -u "$(id -un)" -g kvm python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
+          sudo -n unshare --net --mount --propagation private true
+      - name: Package exact Studio donor and stage release ctrs
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=$(mktemp -d /tmp/csm.XXXXXX)
+          mkdir "$parent/inputs"
+          echo "SHOOTOUT_ROOT=$parent" >> "$GITHUB_ENV"
+          echo "DRY_RUN_STUDIO_SOURCE=d800ec81505c1bc47dc66c414fbdb1fee0ec09bb" >> "$GITHUB_ENV"
+          git init -q "$parent/src"
+          git -C "$parent/src" fetch --depth=1 https://github.com/smol-machines/smol-studio.git d800ec81505c1bc47dc66c414fbdb1fee0ec09bb
+          git -C "$parent/src" checkout --detach FETCH_HEAD
+          test "$(git -C "$parent/src" rev-parse HEAD)" = d800ec81505c1bc47dc66c414fbdb1fee0ec09bb
+          # Studio's own build prerequisites, on this disposable runner only.
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libfontconfig1-dev libsecret-1-0 desktop-file-utils libglib2.0-bin
+          cd "$parent/inputs"
+          fetch() {
+            local file=$1 hash=$2 url=$3
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 "$url" -o "$file"
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c
+          }
+          fetch ctrs-init-x86_64-unknown-linux-musl.tar.xz d6c06ca0025dcf1e38df8c43786553856a5eec76361ffd61a5c640180218c1af 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-init-x86_64-unknown-linux-musl.tar.xz'
+          fetch ctrs-x86_64-unknown-linux-musl.tar.xz 1ac4b2f6e7fee5ef07ced5d42674cd18a09a8369703ce0a76f0d2499ec998037 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-x86_64-unknown-linux-musl.tar.xz'
+          fetch SHA256SUMS 5eca2a9d5dd32ff10fbb9b40137db136b1b1f30c4dd67b7bba5423536d421cbc 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/SHA256SUMS'
+          fetch smolvm-1.41.3-linux-x86_64.tar.gz a53803f076b7b434661fcb21fce01c73f57b45a6a66b0a90da163ab705ec2a48 'https://github.com/smol-machines/smolvm/releases/download/v1.41.3/smolvm-1.41.3-linux-x86_64.tar.gz'
+          fetch smol-1.41.3-linux-x86_64.tar.gz b62dddd35f586e2fb2a990e2660dc3ec6ccdf6b631709e36e28307377654b3d9 'https://github.com/smol-machines/smol/releases/download/v1.41.3/smol-1.41.3-linux-x86_64.tar.gz'
+          grep -E 'ctrs(-init)?-x86_64-unknown-linux-musl.tar.xz$' SHA256SUMS | sha256sum -c
+          mkdir "$parent/ctrs" "$parent/studio"
+          tar -xf ctrs-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          tar -xf ctrs-init-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          mv "$parent/ctrs/ctrs-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs"
+          mv "$parent/ctrs/ctrs-init-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs-init"
+          ln -s ctrs "$parent/ctrs/ctrs-client"
+          lock="$parent/src/packaging/linux-x86_64-inputs.sha256"
+          sha256sum -c "$lock"
+          CARGO_BUILD_JOBS=4 python3 "$parent/src/packaging/package.py" \
+            --cli-archive smol-1.41.3-linux-x86_64.tar.gz --cli-checksums "$lock" \
+            --runtime-archive smolvm-1.41.3-linux-x86_64.tar.gz --checksums "$lock" \
+            --output "$parent/dist"
+          sha256sum "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz
+          tar -xzf "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz -C "$parent/studio" --strip-components=1
+          cat "$parent/studio/build.json"
+          file "$parent/studio/smol-studio" "$parent/ctrs/ctrs" "$parent/ctrs/ctrs-init"
+          sha256sum "$parent/studio/smol-studio" "$parent"/ctrs/{ctrs,ctrs-init}
+          find "$parent/studio/engine" -name 'libkrunfw.so.*.*' -type f -exec sha256sum {} +
+      - name: Run comparable explicit-endpoint correctness smoke (no timings)
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$SHOOTOUT_ROOT
+          docker="$root/studio/docker/docker"
+          fixture="$root/studio/docker/engine-image.tar"
+          test -x "$docker" && test -r "$fixture"
+          "$docker" --version
+          image=$(tar -xOf "$fixture" manifest.json | python3 -c 'import json,sys,re; x=json.load(sys.stdin); assert len(x)==1; print("sha256:"+re.search(r"[0-9a-f]{64}",x[0]["Config"]).group())')
+          printf 'FIXTURE image=%s\n' "$image"
+          sha256sum "$fixture"
+          unset DOCKER_CONTEXT DOCKER_HOST BUILDX_BUILDER DISPLAY WAYLAND_DISPLAY
+          mkdir "$root/ctrshome" "$root/ctrs-config" "$root/smolhome" "$root/smol-config" "$root/smol-data"
+          sudo -n unshare --net --mount --propagation private bash -c '
+              set -e
+              root=$1
+              ip link set lo up
+              echo "$$" > "$root/ctrs-owner.pid"
+              export HOME="$root/ctrshome" CTRS_SOCKET="$root/c.sock" CTRS_DATA_DIR="$root/ctrs-data"
+              exec "$root/ctrs/ctrs" daemon
+          ' bash "$root" >"$root/ctrs.log" 2>&1 &
+          ctrs_job=$!
+          stop_ctrs() {
+            if test -f "$root/ctrs-owner.pid"; then
+              sudo -n kill -TERM "$(cat "$root/ctrs-owner.pid")" 2>/dev/null || true
+            fi
+            wait "$ctrs_job" 2>/dev/null || true
+          }
+          trap stop_ctrs EXIT
+          ready=0
+          for _ in $(seq 1 80); do
+            if curl -fsS --unix-socket "$root/c.sock" http://localhost/_ping 2>/dev/null | grep -qx OK; then ready=1; break; fi
+            sleep .25
+          done
+          test "$ready" = 1 || { cat "$root/ctrs.log"; exit 1; }
+          ctrs_docker() { sudo -n env HOME="$root/ctrshome" DOCKER_CONFIG="$root/ctrs-config" "$docker" -H "unix://$root/c.sock" "$@"; }
+          ctrs_docker version --format '{{json .Server}}'
+          test -z "$(ctrs_docker ps -aq)"
+          ctrs_docker load -i "$fixture"
+          ctrs_docker image inspect "$image" --format '{{.Id}} {{.Os}} {{.Architecture}}'
+          ctrs_docker run --rm --network none --pull never --entrypoint docker "$image" --version > "$root/out-ctrs"
+          test -z "$(ctrs_docker ps -aq)"
+          stop_ctrs
+          trap - EXIT
+          smol_env() {
+            sudo -n -u "$(id -un)" -g kvm env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
+              HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" "$@"
+          }
+          timeout 180 bash -c 'exec "$@"' _ sudo -n -u "$(id -un)" -g kvm env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
+            HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" \
+            "$root/studio/smol-studio" --prepare-containers
+          endpoint=$(smol_env "$docker" context inspect smol --format '{{.Endpoints.docker.Host}}')
+          case "$endpoint" in "unix://$root/smol-data/"*|"unix://$root/smolhome/"*) ;; *) echo "unexpected socket: $endpoint"; exit 1;; esac
+          smol_docker() { smol_env "$docker" --context smol "$@"; }
+          smol_docker version --format '{{json .Server}}'
+          test -z "$(smol_docker ps -aq)"
+          smol_docker load -i "$fixture"
+          smol_docker image inspect "$image" --format '{{.Id}} {{.Os}} {{.Architecture}}'
+          smol_docker run --rm --network none --pull never --entrypoint docker "$image" --version > "$root/out-smol"
+          test -z "$(smol_docker ps -aq)"
+          cmp "$root/out-ctrs" "$root/out-smol"
+          cat "$root/out-ctrs"
+          echo HEADLESS_CORRECTNESS_SMOKE_MATCHED
