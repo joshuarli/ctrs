@@ -8,7 +8,7 @@ set -eu
 cache="${CTRS_CI_CACHE:-$HOME/Library/Caches/ctrs-ci}"
 mkdir -p "$cache" guest/out
 
-kernel_key=$(cat guest/kernel/build.sh guest/kernel/ctrs.config guest/kernel/patches/*.patch 2>/dev/null | sha256sum | cut -c1-16)
+kernel_key=$(cat guest/kernel/build.sh guest/kernel/ctrs.config guest/kernel/patches/*.patch sources.lock.json 2>/dev/null | sha256sum | cut -c1-16)
 if [ -f "$cache/Image-$kernel_key" ]; then
   echo "kernel: cached ($kernel_key)"
 else

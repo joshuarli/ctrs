@@ -49,6 +49,32 @@ BASE_IMAGES = ("alpine:3.21", "alpine:3.22", "alpine:3.23", "alpine:latest", "bu
                "httpd:2.4-alpine", "nginx:alpine", "node:22-alpine", "postgres:17-alpine", "python:3.13-alpine",
                "redis:7-alpine", "registry:2")
 IN_BOX_IMAGES = "/rq-images"
+# A cell's container root is an overlay, so the suites cannot name the host's disk for the
+# device-throttle checks (CTRS-81). Each engine instead gets a loop-backed ext4 disk as its Docker
+# root, and the suites throttle that device: it is the disk the containers' writes reach. The image
+# is sparse, in the container's own layer; the loop device detaches (autoclear) when the mount goes.
+CELL_DISK_GIB = 32
+LINUX_ROOT = "/var/lib/ctrs"  # the candidate's DockerRootDir, where its containers' layers are written
+CELL_DISK = """\
+set -eu
+mnt=$1
+img=/cell-disk.img
+truncate -s %dG "$img"
+mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,nodiscard "$img"
+mkdir -p "$mnt"
+attached=
+for try in 1 2 3 4 5; do
+  dev=$(losetup -f)
+  [ -b "$dev" ] || mknod "$dev" b 7 "${dev#/dev/loop}"
+  if losetup "$dev" "$img" 2>/dev/null; then attached=1; break; fi
+done
+[ -n "$attached" ] || { echo "no loop device could be attached: the host needs /dev/loop-control and a loop driver" >&2; exit 1; }
+mount "$dev" "$mnt"
+losetup -d "$dev"
+# Only BFQ takes per-device weights, and only on a device it schedules.
+echo bfq > "/sys/block/${dev#/dev/}/queue/scheduler" || echo "the loop device keeps its scheduler: no per-device blkio weights" >&2
+echo "$dev"
+""" % CELL_DISK_GIB
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 INTRO = """\
@@ -590,6 +616,14 @@ def in_box(path: Path) -> str:
     return f"{IN_BOX_IMAGES}/{path.name}"
 
 
+def cell_disk(docker: str, box: str, data_root: str) -> str:
+    """Mounts a fresh loop-backed disk over the engine's Docker root in BOX; returns its device."""
+    lines = run([docker, "exec", box, "sh", "-c", CELL_DISK, "cell-disk", data_root], timeout=300).split()
+    if not lines or not re.fullmatch(r"/dev/loop[0-9]+", lines[-1]):
+        raise Refused(f"the cell's disk in {box} did not report a loop device: {lines!r}")
+    return lines[-1]
+
+
 def linux(args: argparse.Namespace) -> int:
     release = Path(args.release).resolve()
     bindir = release / LINUX[args.arch]
@@ -639,7 +673,7 @@ def linux(args: argparse.Namespace) -> int:
         run([docker, *common, "--name", cand, "--tmpfs", "/run", "-v", f"{cand}-agent:/var/lib/ctrs",
              "-v", f"{cand}-data:{LINUX_DATA}", "-v", f"{bindir}:/opt/ctrs:ro", image, "--", "sleep", "infinity"])
         inside = ["-e", f"CTRS_SOCKET={LINUX_SOCKET}", "-e", f"CTRS_DATA_DIR={LINUX_DATA}", "-e", "TMPDIR=/tmp/rq",
-                  "-e", "CTRS_BINARY=/opt/ctrs/ctrs"]
+                  "-e", "CTRS_BINARY=/opt/ctrs/ctrs", "-e", f"CTRS_TEST_DISK={cell_disk(docker, cand, LINUX_ROOT)}"]
         print(run([docker, "exec", cand, "/opt/ctrs/ctrs", "--version"]).strip(), flush=True)
         run([docker, "exec", *inside, cand, "/opt/ctrs/ctrs", "engine", "start"], timeout=300)
         if images:
@@ -654,6 +688,7 @@ def linux(args: argparse.Namespace) -> int:
         ref = f"{prefix}-reference"
         made += [["volume", "rm", "-f", f"{ref}-docker"], ["rm", "-f", ref]]
         run([docker, *common, "--name", ref, "-v", f"{ref}-docker:/var/lib/docker", image, "--", "sleep", "infinity"])
+        ref_disk = cell_disk(docker, ref, "/var/lib/docker")
         start_ref = "setsid sh -c '/usr/local/sbin/devbox-init >>/var/log/dockerd.log 2>&1' </dev/null &"
         ready_ref = "i=0; until docker info >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 360 ] || exit 1; sleep 0.5; done"
         run([docker, "exec", ref, "sh", "-c", f"{start_ref} {ready_ref}"], timeout=300)
@@ -661,7 +696,7 @@ def linux(args: argparse.Namespace) -> int:
             preload([docker, "exec", ref, "docker"], None, images, in_box)
         restart_ref = ("pid=$(cat /var/run/docker.pid) && kill $pid && while kill -0 $pid 2>/dev/null; do sleep 0.2; done && "
                        f"{start_ref} {ready_ref}")
-        ref_inside = ["-e", "CTRS_SOCKET=/var/run/docker.sock", "-e", "TMPDIR=/tmp/rq"]
+        ref_inside = ["-e", "CTRS_SOCKET=/var/run/docker.sock", "-e", "TMPDIR=/tmp/rq", "-e", f"CTRS_TEST_DISK={ref_disk}"]
         for suite in args.suite:
             extra = ["-e", f"ENGINE_RESTART={restart_ref}"] if suite == "restart" else []
             argv = [docker, "exec", "-w", "/src", *ref_inside, *extra, ref, *in_suite, *suite_argv(suite)]

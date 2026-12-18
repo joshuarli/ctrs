@@ -736,7 +736,6 @@ a compatibility gap and is not scored.
 ## Later
 
 - CTRS-15: decide the optional firewall backend and policy. See [TODO.md](../TODO.md).
-- CTRS-16: pin guest kernel and benchmark sources. See [TODO.md](../TODO.md).
 - N-2 / CRAB-7: qualify crabtables on the native production kernel and nftables pair before cutover.
 - N-5: qualify Rosetta on macOS 15 when available.
 - N-4: owner decides public release, notarization and the license-text question; the guest kernel source offer must accompany distributions.

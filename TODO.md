@@ -37,24 +37,6 @@ Next: 252
 - **Fix with:** dead-code-archaeology
 - **Effort:** M
 
-### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
-
-- **Area:** build inputs
-- **Where:** `guest/kernel/build.sh:6` and `:15`, `scripts/ci/kernel-source.sh:11` and `:15`, `bench/native/assets.lock` (`w6_zlib`, `w7_httpie`), `bench/install-ubuntu.sh`
-- **Problem:** The guest kernel tarball (`linux-$KVER.tar.xz`, 7.3.7 since CTRS-223) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
-- **Recommendation:** Add the kernel tarball (version, URL, sha256, size, `license: GPL-2.0-only`) to `sources.lock.json`. Fetch it on the host with `buildlib.locks.fetch_input` and mount it into the kernel build container, and read KVER from the lock in `build.sh` and `kernel-source.sh`. Move the bench source pins the same way. Accept: `cargo xtask kernel` and the release workflow's source archive build from the verified tarball, and a corrupted tarball fails with buildlib's size or hash error. The release workflow changes need the owner's go-ahead.
-- **Fix with:** single-source-of-truth
-- **Effort:** M
-
-### CTRS-81 · P3 · Native Linux qualification lacks a usable disk and io controller for kernel-effect checks
-
-- **Area:** tests · reference
-- **Where:** `tests/compat-semantics.sh:61-74` (`DISK` and `have_io_weight`); `tests/release/qualify_release.py` (`linux`); threadripper
-- **Problem:** The Linux release cell already runs its reference dockerd on the host kernel. The 2026-12-05 qualification host, threadripper, lacked the io controller (CTRS-214), so the blkio weight checks skipped. The suites run in privileged containers with an overlay root, so disk detection falls back to `/dev/vda`. The candidate's throttle check failed with `stat /dev/vda: no such file or directory`, and the reference container has the same overlay layout.
-- **Recommendation:** Let the linux cell name the host's root disk to the suite (an environment override of `DISK`, which a privileged container can open), and run the cell's resources and update sections on a host whose kernel has the io controller.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
@@ -63,15 +45,6 @@ Next: 252
 - **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
 - **Fix with:** architect
 - **Effort:** M
-
-### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
-
-- **Area:** tests · Linux host kernel
-- **Where:** `tests/kernel-features.sh` (`syscall-userfaultfd`, `syscall-dnotify`, `cgroup-io-weight`); threadripper `7.2.9-2-stable`, Alpine
-- **Problem:** A privileged container on threadripper reports `syscall-userfaultfd FAIL: Function not implemented`, `syscall-dnotify FAIL: Invalid argument` and `cgroup-io-weight FAIL:` (no `/sys/fs/cgroup/io.weight`): that kernel is built without `CONFIG_USERFAULTFD`, `CONFIG_DNOTIFY` and the io controller. A Linux host runs containers on its own kernel, so CRIU/userfaultfd workloads, dnotify users (Samba) and `--blkio-weight` cannot be exercised there; `tests/e2e.sh` now skips a kernel-feature check when the host kernel itself lacks the feature, instead of failing it. Production impact: not blocking lisa (no service among caddy, DNS, the tunnel, identity, workerd or the store needs those), but those kernel-effect rows stay unqualified on this host. Rechecked 2026-12-15: threadripper still runs `7.2.9-2-stable` with no `/dev/userfaultfd` and no `vm.unprivileged_userfaultfd` sysctl, so the userfaultfd and dnotify findings stand. The root `/sys/fs/cgroup/cgroup.controllers` does list `io`, so the `cgroup-io-weight` failure comes from the controller not being delegated to the container's cgroup, not from the kernel; check `cgroup.subtree_control` along the container's path before treating it as a kernel gap.
-- **Recommendation:** Run the kernel-feature check on a host whose kernel enables them (or enable them on threadripper) and record the result in the Linux evidence; keep the skip for hosts that do not.
-- **Fix with:** none
-- **Effort:** S
 
 ### CTRS-248 · P3 · buildx --load from a docker-container builder fails after a long layer export
 
@@ -195,15 +168,6 @@ Next: 252
 - **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
 - **Problem:** `--images` preloads the suites' base images into both engines from one archive. The qualifier's archive-building step retries rate-limited pulls every 60 s for up to five attempts. In the `release-29c194f1` run, each cell using the archive finished with anonymous pulls remaining. The suites' pull checks still reach Docker Hub, and the per-cell report omits the remaining budget needed to diagnose rate-limit failures.
 - **Recommendation:** Report Docker Hub's remaining budget in each cell's report (a `HEAD` of `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an anonymous token spends no pull). If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both; the fleet's oci.17166969.xyz serves only published repositories, not a pull-through.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
-
-- **Area:** guest · kernel
-- **Where:** guest/kernel/ctrs.config (CONFIG_HZ, unset so 250); xtask/src/main.rs guest_kernel_leaves_out_unpromoted_options (CONFIG_HZ_1000)
-- **Problem:** Linux stores socket timeouts in jiffies and rounds up, so on the guest a 50,000 us SO_RCVTIMEO reads back as 52,000 us (python:3.13-alpine on a 7.3.7 guest, 2026-12-05). Kernels built with HZ=100 or HZ=1000 read it back exactly. bctl's native syscall_edges reference checks the exact value (`sk-unix-rcvtimeo-eagain`), so it fails on the macOS engine once CTRS-232's AF_UNIX OOB check passes. The same fixture also fails 22 checks by design: AF_VSOCK sockets and the always-on seccomp boundary filter (`sc-get-seccomp-0`, `vs-*`), which are ctrs's security boundary and stay.
-- **Recommendation:** Owner decision: keep HZ=250 (Debian's arm64 default; CONFIG_HZ_1000 was rejected for the guest and needs a new recorded decision) and have bctl's fixture accept a tick-rounded timeout, or select HZ=100 or HZ=1000 with a measured cost. Either way bctl's syscall_edges native row also needs its vsock and seccomp-mode rows taken out of the macOS run.
 - **Fix with:** none
 - **Effort:** S
 

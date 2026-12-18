@@ -58,20 +58,31 @@ printf 'Engine: %s, %s CPUs, CLI %s\n' "$ENGINE" "$NCPU" "$CLI"
 # too, so these are differences between hosts, not between engines.
 LINUX_HOST=0
 [ "$(uname -s)" = Linux ] && LINUX_HOST=1
-# The engine's root disk: /dev/vda in the VM, this machine's on a host.
+# The engine's root disk: /dev/vda in the VM, this machine's on a host. The
+# Linux cell runs the suites in containers whose root is an overlay, so it
+# names the loop-backed disk it gave the engine in CTRS_TEST_DISK; that is the
+# device the containers' writes reach, so the device throttles act on it.
 DISK=/dev/vda
-if [ "$LINUX_HOST" = 1 ]; then
+if [ -n "${CTRS_TEST_DISK:-}" ]; then
+  [ -b "$CTRS_TEST_DISK" ] || { printf 'compat-semantics: CTRS_TEST_DISK=%s is not a block device\n' "$CTRS_TEST_DISK" >&2; exit 1; }
+  DISK=$CTRS_TEST_DISK
+elif [ "$LINUX_HOST" = 1 ]; then
   root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
   case $root_src in
     /dev/*) DISK=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1 || true); [ -n "$DISK" ] && DISK=/dev/$DISK || DISK=$(printf '%s' "$root_src" | sed 's/[0-9]*$//; s/p$//') ;;
   esac
 fi
 # What the host's kernel has and ctrs cannot add: the io controller's weight
-# file (iocost), an NFS client.
+# file (iocost's io.weight, or BFQ's io.bfq.weight, which runc and ctrs write
+# instead when it exists), an NFS client.
+io_weight_file=io.weight
 have_io_weight=1
 have_nfs_client=0
 if [ "$LINUX_HOST" = 1 ]; then
-  [ -f /sys/fs/cgroup/io.weight ] || have_io_weight=0
+  if [ -f /sys/fs/cgroup/io.weight ]; then :
+  elif [ -f /sys/fs/cgroup/io.bfq.weight ]; then io_weight_file=io.bfq.weight
+  else have_io_weight=0
+  fi
   # The client may be built in, loaded, or a module the mount would load.
   { grep -qx nfs /proc/filesystems 2>/dev/null || grep -q '^nfs ' /proc/modules 2>/dev/null ||
     ls /lib/modules/"$(uname -r)"/kernel/fs/nfs/nfs.ko* >/dev/null 2>&1; } && have_nfs_client=1
@@ -338,9 +349,18 @@ if want resources; then
   # per-device weights. Device limits go to io.max and slow the device.
   vda=$($D run --rm "$I" cat /sys/block/$(basename "$DISK")/dev)
   if [ "$have_io_weight" = 1 ]; then
-    eq blkio-weight "default 2930" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/io.weight
+    # iocost's io.weight takes the weight scaled to 1-10000; BFQ's io.bfq.weight takes it as given,
+    # and per-device weights as well.
+    if [ "$io_weight_file" = io.bfq.weight ]; then
+      want_weight="default 300"
+      want_device_weight="default 100|$vda 200"
+    else
+      want_weight="default 2930"
+      want_device_weight="default 100"
+    fi
+    eq blkio-weight "$want_weight" $D run --rm --blkio-weight 300 "$I" cat /sys/fs/cgroup/$io_weight_file
     fails blkio-weight-range "Range of blkio weight is from 10 to 1000" $D run --rm --blkio-weight 5 "$I" true
-    eq blkio-weight-device-needs-bfq "default 100" $D run --rm --blkio-weight-device "$DISK":200 "$I" cat /sys/fs/cgroup/io.weight
+    eq blkio-weight-device-needs-bfq "$want_device_weight" $D run --rm --blkio-weight-device "$DISK":200 "$I" cat /sys/fs/cgroup/$io_weight_file
   else
     skip blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
     skip blkio-weight-range "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
@@ -404,7 +424,7 @@ if want update; then
   fails update-cpuset-unavailable "Requested CPUs are not available - requested 0-63, available: 0-$((NCPU - 1))" $D update --cpuset-cpus 0-63 cs-upd
   $D update --blkio-weight 300 cs-upd >/dev/null
   if [ "$have_io_weight" = 1 ]; then
-    eq update-blkio-weight "default 2930 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/io.weight) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
+    eq update-blkio-weight "$want_weight 300" sh -c "echo \$($D exec cs-upd cat /sys/fs/cgroup/$io_weight_file) \$($D inspect -f '{{.HostConfig.BlkioWeight}}' cs-upd)"
   else
     skip update-blkio-weight "the host kernel has no io controller: no /sys/fs/cgroup/io.weight"
   fi
