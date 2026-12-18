@@ -8,15 +8,13 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
 **Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
-In flight (2026-12-18, coordinator lanes; each opens a PR and does not merge or release):
+Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (release-4a262b94 qualified on macOS arm64; Linux amd64 has one ECR 429 blocker), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed). Open, each with its blocker or next lane:
 
-- `fix/mac-bind-identity` (m1-max): CTRS-250, CTRS-251, CTRS-249, CTRS-247.
-- `test/qualify-release-4a262b94`: release qualification (item 1, without the host move), CTRS-226, CTRS-227, CTRS-236, CTRS-242.
-- Landed: #113 (CTRS-175, CTRS-220, CTRS-221; parts of CTRS-150, CTRS-178 and CTRS-198). `fix/inspect-record-fields` finishes those three, using additive defaulted container-record fields (approved by the coordinator, with compatibility proved in both directions). CTRS-197 waits on an owner decision: the coordinator recommends keeping the refusal instead of adding a sigstore dependency.
-- Landed: #112 (CTRS-16, CTRS-81, CTRS-214 recorded as a host fact, CTRS-239 kept at HZ=250 with the readback documented). The next release run is the first to fetch the guest kernel through buildlib on `ubuntu-26.04-arm`; check that job first. CTRS-248 is blocked: its reproduction needs a Linux x86-64 host with at least 60 GiB free and two private engines, and threadripper has about 42 GiB.
-- `ci/fast-critical-path`: item 4, modeled on big-pile-of-zig #65.
-- `perf/resume-native`: the native performance campaign (L1, CTRS-191, CTRS-140, CTRS-207, CTRS-11).
-- `refactor/remove-unqualified-pilots`: CTRS-15 (and CTRS-221 with it).
+- CTRS-11: OrbStack is not installed on m1-max, so the W1 run cannot start. L1 needs an SSH entry for the Ubuntu AWS host.
+- CTRS-150, CTRS-178: owner decisions recorded in their tickets (macOS verifier route; image ID policy).
+- CTRS-248: needs a Linux x86-64 host with 60 GiB free.
+- CTRS-252: m1-max's `docker-compose` plugin is a broken OrbStack symlink (host setup).
+- CTRS-253, CTRS-255, CTRS-256: correctness lane. CTRS-257, CTRS-258: CI lane. CTRS-254: performance.
 
 1. **Qualify `release-4a262b94` and move the hosts to it.**
    - [`release-4a262b94`](https://github.com/joshuarli/ctrs/releases/tag/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed) (2026-12-09) is the third release. It ships #62 (CTRS-244 gateway hairpin under br_netfilter, CTRS-235 service stop windows), #63 and #65 (CTRS-238 virtiofs directories without owner read, preload retry on HTTP 429), #64 (CTRS-245 `Connection: close`), #66 (no Intel Mac hosts) and #68 (CTRS-237 fallocate zero-fill and virtio-blk write retry), with its guest built from the same tree, and tar.xz assets beside the zips. usr pins its tar.xz assets (usr `614ced20`).
