@@ -122,8 +122,8 @@ Next: 252
 
 - **Area:** engine · api
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
-- **Problem:** ExecIDs, Binds, VolumesFrom, the three *Path fields, SandboxID/SandboxKey, image Metadata and the image ID policy still differ (rest of CTRS-75, D21).
-- **Recommendation:** Fill each field as moby does; decide whether image IDs follow Docker containerd store (manifest or index digest).
+- **Problem:** Done: `ExecIDs` (the container's execs not yet exited, null for none) and image `Metadata` (always present; `LastTagTime` is the image's arrival time, not Docker's last tag time, and zero for a built image). Still differing, with Docker 29.9.0's values read from a live engine (read-only): `HostConfig.Binds` (the `-v` strings as given, null for none) and `VolumesFrom` (as given) need those lists kept as given, which is an additive defaulted field of `containers.json` (an on-disk change, as CTRS-75's and CTRS-152's were); `ResolvConfPath`, `HostnamePath` and `HostsPath` (`/var/lib/docker/containers/ID/resolv.conf`, `hostname`, `hosts`) and `NetworkSettings.SandboxID` (64 hex) and `SandboxKey` (`/var/run/docker/netns/` and 12 hex) name host files and namespaces that ctrs does not keep on the host; and the image ID policy (Docker's containerd store answers the manifest or index digest, ctrs the config digest).
+- **Recommendation:** Owner decisions: (1) the additive `Declared` fields for Binds and VolumesFrom, with the CTRS-198 descriptor; (2) whether the five path and sandbox fields show a path ctrs would own (a per-container directory with real `resolv.conf`, `hostname` and `hosts` files) or stay unset; (3) whether image IDs follow the containerd store's manifest or index digest. Then fill each as moby does and keep the field order in `shape.rs`.
 - **Fix with:** reference-parity
 - **Effort:** M
 

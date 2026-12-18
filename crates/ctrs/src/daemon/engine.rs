@@ -4287,6 +4287,17 @@ impl Engine {
         st.execs.get(exec_id).map(f).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))
     }
 
+    /// `ExecIDs` of a container's inspect: the execs it has not yet seen exit, sorted.
+    /// moby's monitor takes an exec out of its container's store when the exec
+    /// exits (the daemon's own store keeps it for `exec inspect`), and Docker lists
+    /// the ones made but not started. The engine's own (`internal`) are not
+    /// Docker's.
+    pub fn exec_ids(&self, container_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock().execs.values().filter(|e| e.container_id == container_id && e.exit_code.is_none() && !e.config.internal).map(|e| e.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
     /// Execs running in a container now (buildx's `buildctl dial-stdio`
     /// while it builds, for one): the managed builder isn't idle while any are.
     pub fn running_execs(&self, container_id: &str) -> usize {
@@ -5332,5 +5343,33 @@ mod unpacked_tests {
         assert_eq!(unpacked.sizes().get(&hex(b'b')).copied(), Some(2 << 20), "the sizes count as current without the layer the store got while they were measured");
         assert!(unpacked.current(1));
         assert_eq!(first.join().unwrap().map(|l| l.len()), Some(1), "the first measurement started before the layer arrived");
+    }
+}
+
+#[cfg(test)]
+mod exec_ids_tests {
+    use super::*;
+
+    fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
+        let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Vec::new() }
+    }
+
+    /// inspect's `ExecIDs` (CTRS-178): the container's execs not yet exited, as moby's
+    /// container-side store keeps them.
+    #[test]
+    fn a_containers_exec_ids_are_its_unexited_execs() {
+        let root = std::env::temp_dir().join(format!("ctrs-exec-ids-{}", random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        assert!(engine.exec_ids("c1").is_empty());
+        {
+            let mut st = engine.lock();
+            for e in [exec("b", "c1", None, false), exec("a", "c1", None, false), exec("done", "c1", Some(0), false), exec("own", "c1", None, true), exec("other", "c2", None, false)] {
+                st.execs.insert(e.id.clone(), e);
+            }
+        }
+        assert_eq!(engine.exec_ids("c1"), ["a", "b"], "sorted, without the exited, the engine's own and another container's");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

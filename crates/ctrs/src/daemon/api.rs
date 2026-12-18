@@ -915,6 +915,7 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
             v[key] = value.into();
         }
     }
+    v["Metadata"] = json!({"LastTagTime": last_tag_time(i.pulled_at)});
     if !req.api_at_least("1.52") {
         for key in ["Parent", "Comment", "DockerVersion", "Author"] {
             if v.get(key).is_none() {
@@ -939,6 +940,17 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
     }
     let shape = if req.api_at_least("1.52") { &shape::IMAGE } else { &shape::SORTED };
     Ok(Shaped { value: v, shape })
+}
+
+/// `Metadata.LastTagTime`. moby writes when the image's name was last made (a pull,
+/// a load, `docker tag`). The store keeps only when the image arrived, which a
+/// `docker tag` of it leaves as it was, and none for an image built here:
+/// the zero time Go writes for an unset one.
+fn last_tag_time(pulled_at: u64) -> String {
+    if pulled_at == 0 {
+        return time::ZERO.to_owned();
+    }
+    time::rfc3339(std::time::UNIX_EPOCH + Duration::from_secs(pulled_at))
 }
 
 /// An image config's `config` as image inspect shows it: the fields of
@@ -3653,10 +3665,12 @@ fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped
     let id = engine.resolve(key)?;
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let health = engine.health(&id);
+    let exec_ids = engine.exec_ids(&id);
     let size = if req.flag("size") { engine.container_sizes().and_then(|s| s.get(&id).copied()) } else { None };
     let manifest = if req.api_at_least("1.48") { engine.with(&id, |c| c.spec.image_id.clone()).ok().and_then(|config| manifest_descriptor(engine, &engine.store.images().ok()?, &config)) } else { None };
     engine.with(&id, |c| {
         let mut v = inspect(c);
+        v["ExecIDs"] = if exec_ids.is_empty() { Value::Null } else { json!(exec_ids) };
         if let Some((rw, root)) = size {
             v["SizeRw"] = rw.into();
             v["SizeRootFs"] = root.into();
@@ -6037,6 +6051,28 @@ mod platform_archive_tests {
         let (status, tarball) = request(&engine, "GET", &target, b"");
         assert_eq!(status, 200);
         assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(mp.index), "an older API saves the image whole");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `Metadata.LastTagTime` is always there, as moby writes it, and a template over
+    /// it (`{{.Metadata.LastTagTime}}`) must not fail. CTRS-178.
+    #[test]
+    fn image_inspect_has_metadata_with_the_last_tag_time() {
+        let (engine, dir, _mp) = loaded("metatag");
+        // The platform the record is not for: the fixture's configs name no layers,
+        // which the record's own platform's inspect refuses.
+        let own = engine.store.find("metatag:latest").unwrap().unwrap().platform;
+        let other = if own == "linux/arm64" { "amd64" } else { "arm64" };
+        let query = platform_query(&format!(r#"{{"os":"linux","architecture":"{other}"}}"#));
+        for version in ["v1.49", "v1.54"] {
+            let (status, body) = request(&engine, "GET", &format!("/{version}/images/metatag:latest/json?platform={query}"), b"");
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let image: Value = serde_json::from_slice(&body).unwrap();
+            let tagged = image["Metadata"]["LastTagTime"].as_str().unwrap_or_else(|| panic!("{version}: {image}"));
+            assert!(tagged.len() >= 20 && tagged.ends_with('Z') && tagged.as_bytes()[4] == b'-', "{version}: {tagged}");
+        }
+        assert_eq!(last_tag_time(0), "0001-01-01T00:00:00Z", "an image with no arrival time reads as Go's zero time");
+        assert_eq!(last_tag_time(1_700_000_000), "2023-11-14T22:13:20.000000000Z");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
