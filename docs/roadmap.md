@@ -735,10 +735,7 @@ a compatibility gap and is not scored.
 
 ## Later
 
-- CTRS-15: decide the optional firewall backend and policy. See [TODO.md](../TODO.md).
-- N-2 / CRAB-7: qualify crabtables on the native production kernel and nftables pair before cutover.
 - N-5: qualify Rosetta on macOS 15 when available.
 - N-4: owner decides public release, notarization and the license-text question; the guest kernel source offer must accompany distributions.
 - CTRS-21 follow-up: investigate unexplained daemon deaths when a surviving crash or Apple evidence is available.
-- CTRS-14 follow-up: requalify h12tiny-server with a transport-neutral comparison; retain the incumbent until then.
 - CTRS-17 follow-up: qualify vzNAT after the Local Network grant.

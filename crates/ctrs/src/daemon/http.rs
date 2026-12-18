@@ -121,14 +121,6 @@ impl Request {
         &self.headers
     }
 
-    /// Replaces the headers after construction (the pilot fills them).
-    #[cfg(feature = "h12tiny")]
-    pub(crate) fn with_headers(mut self, headers: Vec<(String, String)>) -> io::Result<Request> {
-        self.framing = parse_framing(&headers)?;
-        self.headers = headers;
-        Ok(self)
-    }
-
     /// A request the daemon makes of itself (the managed builder's
     /// container create), so it goes through the same code as a client's.
     pub fn internal(method: &str, path: &str, query: &[(&str, &str)], body: Vec<u8>) -> Request {
@@ -140,14 +132,6 @@ impl Request {
     #[cfg(test)]
     pub fn at_api(self, v: &str) -> Request {
         Request { api_version: Some(v.to_owned()), ..self }
-    }
-
-    /// The request at the version its path named, as the incumbent parser
-    /// keeps it for the same client (`h12tiny::routed_request`).
-    #[cfg(feature = "h12tiny")]
-    pub(crate) fn at_version(mut self, v: Option<&str>) -> Request {
-        self.api_version = v.map(str::to_owned);
-        self
     }
 }
 
@@ -306,7 +290,7 @@ fn parse_framing(headers: &[(String, String)]) -> io::Result<Framing> {
 
 /// The request body reader: usually `BufReader<UnixStream>`, but the
 /// chunked decoder is unit-tested through in-memory readers, which is what
-/// this indirection is for; the h12tiny pilot (CTRS-15) is another caller.
+/// this indirection is for.
 /// Any so the attach/stdin path can recover the socket when there is one.
 pub trait DynBufRead: BufRead + std::any::Any {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;

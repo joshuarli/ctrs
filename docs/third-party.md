@@ -7,12 +7,12 @@ SBOM-style inventory of the packages the host engine links, generated from
 cargo metadata --format-version 1 --locked
 ```
 
-Generated 2026-11-14. **110** packages in the default resolve graph: the 6
+Generated 2026-11-14; updated 2026-12-18 (CTRS-15). **110** packages in the default resolve graph: the 6
 workspace members (`ctrs`, `ctrs-init`, `ctrs-proto`, `ctrs-vmm`,
 `ctrs-image`, `xtask`) plus **104** third-party packages listed
-below. `Cargo.lock` additionally pins **47** feature-gated packages that no
-default build compiles — the experimental `crabtables` firewall-adapter
-backend and the `h12tiny`-server pilot stack (see the end of this file).
+below. `Cargo.lock` pins no feature-gated packages: CTRS-15 removed the
+`crabtables` firewall adapter and the `h12tiny`-server pilot with their 45
+lock entries (see [decisions](decisions.md)).
 
 ## License summary
 
@@ -152,15 +152,3 @@ of the guest assets.
 | `zeroize` | 1.9.1 | Apache-2.0 OR MIT | crates.io |
 | `zlib-rs` | 0.6.8 | Zlib | crates.io |
 | `zmij` | 1.0.23 | MIT | crates.io |
-
-## Feature-gated packages (locked, never built by default)
-
-None of these is compiled into the default binary; they exist in the
-lockfile for the opt-in `crabtables` (ctrs-init firewall adapter) and
-`h12tiny` (ctrs-server pilot) cargo features, both documented as parked
-experiments:
-`async-channel`, `async-io`, `async-net`, `async-task`, `atomic-waker`, `autocfg`, `blocking`, `concurrent-queue`, `crabtables`, `crossbeam-utils`, `event-listener`, `event-listener-strategy`, `fastrand`, `futures-channel`, `futures-core`, `futures-io`, `futures-lite`, `futures-task`, `futures-util`, `h12tiny-core`, `h12tiny-server`, `hermit-abi`, `http-body`, `httparse`, `httpdate`, `laputa-async-channel`, `laputa-async-io`, `laputa-async-net`, `laputa-async-task`, `laputa-atomic-waker`, `laputa-blocking`, `laputa-concurrent-queue`, `laputa-event-listener`, `laputa-event-listener-strategy`, `laputa-fastrand`, `laputa-futures-lite`, `laputa-hyper-futures-lite`, `laputa-parking`, `laputa-piper`, `laputa-polling`, `netlink-sys`, `parking`, `pin-project-lite`, `piper`, `polling`, `slab`, `smallvec`.
-
-Notable pin: `crabtables` `0.1.0` from
-`github.com/laputa-systems/crabtables` at rev
-`38646b8f2f6ee7256c448849edda4459842a2e10` (git dependency; no release tags).

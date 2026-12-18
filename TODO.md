@@ -28,15 +28,6 @@ Next: 252
 - **Fix with:** worker
 - **Effort:** M
 
-### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
-
-- **Area:** Needs owner · firewall feature
-- **Where:** crates/ctrs-init/src/linux/firewall.rs; crates/ctrs-init/Cargo.toml
-- **Problem:** The Linux force-warn scan reports the typed firewall policy and transaction API unused by production; its crabtables backend is feature gated and used by its own tests. The live networking path uses netlink.rs.
-- **Recommendation:** Decide whether to wire the optional backend into production or remove the feature and policy together; preserve the existing build feature until that decision.
-- **Fix with:** dead-code-archaeology
-- **Effort:** M
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull

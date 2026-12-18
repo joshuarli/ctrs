@@ -81,13 +81,13 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 | Optional launchd user service | `docs/launchd.md` |
 | Optional OpenRC service (Linux host) | `docs/openrc.md` |
 | Install, uninstall | `docs/install.md` |
-| Third-party SBOM (default build + feature-gated) | `docs/third-party.md` |
+| Third-party SBOM | `docs/third-party.md` |
 | Dated slice decisions (append-only) | `docs/decisions.md` |
 | Docker-driver buildx design (W6/W7 gap) | `docs/buildkit-driver.md` |
 | Bind-mount change-notification design (proposal) | `docs/design-bind-notify.md` |
-| Evidence: firewall qualification | `docs/evidence/crabtables.md` |
+| Evidence: firewall qualification (adapter removed, CTRS-15) | `docs/evidence/crabtables.md` |
 | Evidence: gate B | `docs/evidence/gate-b.md` |
-| Evidence: h12tiny HTTP pilot | `docs/evidence/http.md` |
+| Evidence: h12tiny HTTP pilot (removed, CTRS-15) | `docs/evidence/http.md` |
 | Evidence: networking/vzNAT | `docs/evidence/net.md` |
 | Evidence: registry client pilot | `docs/evidence/registry.md` |
 | Evidence: security qualification | `docs/evidence/security.md` |
