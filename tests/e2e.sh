@@ -692,6 +692,12 @@ t bind-mount-flag "from the mac" $D run --rm --mount "type=bind,source=$BIND,tar
 code bind-mount-missing 125 $D run --rm --mount type=bind,source=/ctrs/does/not/exist,target=/m alpine true
 t bind-v-creates "made" "$BASH" -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && $D run --rm -v $BIND:/data alpine rmdir /data/new/dir /data/new && echo made"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
+# A bind source deleted or renamed away and made again just before a run is
+# the new directory. On macOS the guest kept the old name's directory for the
+# server's 1 s entry timeout, so the container saw the deleted directory or
+# read and wrote the renamed one (CTRS-250).
+t bind-source-recreated "second" "$BASH" -c "mkdir $BIND/rec && echo first > $BIND/rec/f && $D run --rm -v $BIND/rec:/in:ro alpine cat /in/f >/dev/null && rm -r $BIND/rec && mkdir $BIND/rec && echo second > $BIND/rec/f && $D run --rm -v $BIND/rec:/in:ro alpine cat /in/f"
+t bind-source-renamed-away "new directory" "$BASH" -c "mkdir $BIND/ren && echo old > $BIND/ren/f && $D run --rm -v $BIND/ren:/in alpine cat /in/f >/dev/null && mv $BIND/ren $BIND/ren.old && mkdir $BIND/ren && echo new > $BIND/ren/f && $D run --rm -v $BIND/ren:/in alpine sh -c 'grep -qx new /in/f && echo x > /in/w' && [ -e $BIND/ren/w ] && [ ! -e $BIND/ren.old/w ] && echo new directory"
 # One file keeps one (st_dev, st_ino) through lstat, stat and fstat of an
 # open descriptor, across lookups, opens and rewrites (CTRS-230). On macOS
 # the virtiofs server numbers inodes itself and renumbers a file the guest

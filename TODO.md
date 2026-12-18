@@ -10,15 +10,6 @@ Next: 252
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-250 · P2 · A bind mount of a just-recreated Mac path resolves to the deleted directory
-
-- **Area:** guest · virtiofs bind mounts
-- **Where:** guest/kernel virtiofs patches; bind-mount path resolution
-- **Problem:** Deleting a Mac directory and recreating it at the same path, then starting a container with `-v PATH:/in:ro` within about 1 s, gives a container that sees the old (deleted) directory: `/in/spec.json`, written into the new directory before `docker run`, is ENOENT. Reproduced with a bounded stress loop in xsh's bench (12 workers, path deleted and recreated per run, node reading /in/spec.json): 209/300 failed; 11/15 with one worker; 0/300 with fresh paths; 0/6 after a 2 s or 6 s gap. Renaming the old directory and recreating the path: 5/6 failed and the container silently read and wrote the renamed old directory. Host: macOS arm64, ctrs engine on /Volumes/CodemodeRuns (a separate case-sensitive APFS volume). Found by laputa-systems/xsh bench/codemode, which now avoids the pattern (merge e6dcb20a: fixture spec on stdin, retries in fresh directories). A separate rare EACCES creating a file in a fresh non-root bind mount under load (VM console showed many `bind mount change notifications were lost`) preceded each failure; it may be CTRS-210's case and was not reproduced (0/660).
-- **Recommendation:** Make a bind source resolve to the Mac path's current directory at container start (revalidate the source's dentry/inode on mount, or drop cached entries for a path the host reports deleted before attaching it). Acceptance: the delete-and-recreate stress (12 workers, 300 runs, the file written before `docker run`) has 0 failures, and the rename case reads the new directory.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-251 · P2 · GNU tar loses directory identity during Linux kernel extraction on a Mac bind
 
 - **Area:** virtiofs
