@@ -33,7 +33,7 @@ jobs:
 
   macos:
     name: Test (macOS)
-    runs-on: xcode-27
+    runs-on: ${{ github.repository == 'joshuarli/ctrs' && github.ref == 'refs/heads/main' && github.event_name == 'push' && 'smol-macos-arm64-xcode27' || 'xcode-27' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -49,7 +49,21 @@ jobs:
       - uses: swatinem/rust-cache@v2.9.3
         with:
           key: macos-latest
-      - name: Test
+      - uses: actions/setup-node@v7.2.0
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Shorten the checkout path for Darwin recovery sockets
+        if: runner.environment == 'self-hosted'
+        run: cp -cR . "$HOME/c"
+      - name: Test on the owned Mac
+        if: runner.environment == 'self-hosted'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: /usr/bin/time -l make -C "$HOME/c" test
+      - name: Test on GitHub
+        if: runner.environment != 'self-hosted'
         run: make test
 
   arm64-compat-build:
