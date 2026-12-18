@@ -1,0 +1,44 @@
+name: Linux Studio temp share regression
+on:
+  push:
+    branches: [dot/smol-studio-linux-temp-share-regression]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Compile and compare exact fixed and pre-fix sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libfontconfig1-dev libsecret-1-0
+          root=$(mktemp -d)
+          cd "$root"
+          git init -q
+          git fetch --depth=3 https://github.com/laputa-systems/smol-studio.git 0c4dcc9c70506e120647d2854c178823feaee8bf
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 0c4dcc9c70506e120647d2854c178823feaee8bf
+          test "$(git rev-parse HEAD^)" = 9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1
+          test "$(git rev-parse HEAD^^)" = d800ec81505c1bc47dc66c414fbdb1fee0ec09bb
+          rustfmt --edition 2024 --check src/shared_containers.rs src/docker_connection.rs
+          t=docker_connection::tests::first_open_prepares_local_workloads_once_without_selecting_a_default
+          cargo test --locked --lib "$t" -- --exact
+          git show HEAD^^:src/shared_containers.rs >src/shared_containers.rs
+          if cargo test --locked --lib "$t" -- --exact >"$root/old.log" 2>&1; then
+            cat "$root/old.log"
+            echo 'Old Linux source unexpectedly passed the regression'
+            exit 1
+          fi
+          cat "$root/old.log"
+          grep -F 'the macOS temporary folder share is macOS-only on create and update' "$root/old.log"
+          grep -F 'left: "create\nupdate\n"' "$root/old.log"
+          echo FIXED_SOURCE_PASS_AND_PRE_FIX_EXPECTED_FAIL
