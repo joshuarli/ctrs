@@ -2586,8 +2586,8 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 /// What inspect shows of a create request and its image's config as
 /// given, merged as Docker merges them at create (moby `daemon/commit.go`
-/// `merge`).
-fn declared(body: &Value, image_cfg: &Value) -> Declared {
+/// `merge`), with the image's manifest descriptor as it is now.
+fn declared(body: &Value, image_cfg: &Value, image_manifest: Option<Value>) -> Declared {
     let host = &body["HostConfig"];
     let keys = |v: &Value| v.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect::<Vec<_>>();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -2602,6 +2602,9 @@ fn declared(body: &Value, image_cfg: &Value) -> Declared {
         volumes: keys(&body["Volumes"]).into_iter().chain(keys(&image_cfg["config"]["Volumes"])).collect(),
         tmpfs: host["Tmpfs"].as_object().into_iter().flatten().map(|(dst, opts)| (dst.clone(), text(opts))).collect(),
         stop_signal: [&body["StopSignal"], &image_cfg["config"]["StopSignal"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty()).unwrap_or_default().to_owned(),
+        binds: host["Binds"].is_array().then(|| strings(&host["Binds"]).unwrap_or_default()),
+        volumes_from: host["VolumesFrom"].is_array().then(|| strings(&host["VolumesFrom"]).unwrap_or_default()),
+        image_manifest,
     }
 }
 
@@ -3132,7 +3135,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => fallback.to_owned(),
     };
-    let declared = declared(&body, &image_cfg);
+    let declared = declared(&body, &image_cfg, manifest_descriptor(engine, std::slice::from_ref(&image), &image.config_digest));
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -3667,7 +3670,12 @@ fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped
     let health = engine.health(&id);
     let exec_ids = engine.exec_ids(&id);
     let size = if req.flag("size") { engine.container_sizes().and_then(|s| s.get(&id).copied()) } else { None };
-    let manifest = if req.api_at_least("1.48") { engine.with(&id, |c| c.spec.image_id.clone()).ok().and_then(|config| manifest_descriptor(engine, &engine.store.images().ok()?, &config)) } else { None };
+    let manifest = if req.api_at_least("1.48") {
+        // The one recorded at create, which outlives the image; records from before it was kept look it up.
+        engine.with(&id, |c| (c.spec.declared.image_manifest.clone(), c.spec.image_id.clone())).ok().and_then(|(recorded, config)| recorded.or_else(|| manifest_descriptor(engine, &engine.store.images().ok()?, &config)))
+    } else {
+        None
+    };
     engine.with(&id, |c| {
         let mut v = inspect(c);
         v["ExecIDs"] = if exec_ids.is_empty() { Value::Null } else { json!(exec_ids) };
@@ -3785,16 +3793,21 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "NetworkSettings": {"Networks": endpoints(c, &networks)},
             "Mounts": c.spec.mount_info,
         });
+        if req.api_at_least("1.48")
+            && let Some(d) = &c.spec.declared.image_manifest
+        {
+            row["ImageManifestDescriptor"] = d.clone();
+        }
         if req.api_at_least("1.52") {
             let h = health.get(&c.id);
             row["Health"] = json!({"Status": h.map_or("none", |h| h.status.as_str()), "FailingStreak": h.map_or(0, |h| h.failing_streak)});
         }
         Some((c.created, row))
     });
-    if req.api_at_least("1.48") && !rows.is_empty() {
+    if req.api_at_least("1.48") && rows.iter().any(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
         let images = engine.store.images().unwrap_or_default();
         let mut descriptors: HashMap<String, Option<Value>> = HashMap::new();
-        for (_, row) in &mut rows {
+        for (_, row) in rows.iter_mut().filter(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
             let config = row["ImageID"].as_str().unwrap_or_default().to_owned();
             if let Some(d) = descriptors.entry(config.clone()).or_insert_with(|| manifest_descriptor(engine, &images, &config)) {
                 row["ImageManifestDescriptor"] = d.clone();
@@ -3843,6 +3856,11 @@ fn inspect(c: &Container) -> Value {
             "FinishedAt": when(c.finished),
         },
         "Image": c.spec.image_id,
+        // Host files and a network namespace ctrs does not keep on the host:
+        // empty, as Docker shows a field it has no value for.
+        "ResolvConfPath": "",
+        "HostnamePath": "",
+        "HostsPath": "",
         "Name": format!("/{}", c.name),
         "RestartCount": c.restart_count,
         "LogPath": Engine::log_path(c),
@@ -3912,6 +3930,8 @@ fn host_config(c: &Container) -> Value {
         "Devices": super::hostopts::inspect(&c.spec.host_opts, "Devices"),
         "DeviceCgroupRules": super::hostopts::inspect(&c.spec.host_opts, "DeviceCgroupRules"),
         "GroupAdd": super::hostopts::inspect(&c.spec.host_opts, "GroupAdd"),
+        "Binds": c.spec.declared.binds,
+        "VolumesFrom": c.spec.declared.volumes_from,
         "PortBindings": c.spec.declared.port_bindings.iter().map(|(port, list)| {
             let list: Vec<Value> = list.iter().map(|b| json!({"HostIp": b.host_ip, "HostPort": b.host_port})).collect();
             (port.clone(), Value::from(list))
@@ -3995,9 +4015,9 @@ fn device_io_json(io: &[super::engine::DeviceIo], field: &str, value_key: &str) 
 fn network_settings(c: &Container) -> Value {
     // Another container's namespace: nothing of its own, as Docker shows it.
     if c.spec.network_mode.starts_with("container:") {
-        return json!({"Ports": {}, "Networks": {}});
+        return json!({"SandboxID": "", "SandboxKey": "", "Ports": {}, "Networks": {}});
     }
-    json!({"Ports": ports_map(c), "Networks": {}})
+    json!({"SandboxID": "", "SandboxKey": "", "Ports": ports_map(c), "Networks": {}})
 }
 
 /// Docker's state word: `paused` is a running container that is frozen.
@@ -5633,6 +5653,64 @@ mod network_option_tests {
             Some(json!({"Build": [{"Ref": "refa", "CreatedAt": "2026-11-30T09:00:00Z"}, {"Ref": "refb", "CreatedAt": "2026-11-30T10:00:00Z"}]}))
         );
         std::fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    #[test]
+    fn declared_keeps_binds_and_volumes_from_as_given() {
+        let kept = |host: Value| {
+            let d = declared(&json!({"HostConfig": host}), &Value::Null, None);
+            (d.binds, d.volumes_from)
+        };
+        assert_eq!(kept(json!({"Binds": ["v:/v:ro", "/a:/b"], "VolumesFrom": ["c:rw"]})), (Some(vec!["v:/v:ro".into(), "/a:/b".into()]), Some(vec!["c:rw".into()])));
+        assert_eq!(kept(json!({"Binds": [], "VolumesFrom": []})), (Some(Vec::new()), Some(Vec::new())), "an empty list is not an absent one");
+        assert_eq!(kept(json!({"Binds": null})), (None, None));
+        assert_eq!(kept(json!({})), (None, None));
+    }
+
+    /// What inspect shows of a create request and its image comes from the
+    /// container's record when it has it: `Binds`, `VolumesFrom` and the
+    /// `ImageManifestDescriptor`, which outlives the image as moby's does
+    /// (CTRS-178, CTRS-198). A record from before they were kept shows null
+    /// lists and no descriptor once its image is gone, as it did.
+    #[test]
+    fn inspect_shows_the_recorded_binds_volumes_from_and_manifest_descriptor() {
+        let root = std::env::temp_dir().join(format!("ctrs-inspect-record-{}", super::super::engine::random_hex(8)));
+        let store = ctrs_image::Store::open(&root).unwrap();
+        let descriptor = json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaa", "size": 1234, "platform": {"architecture": "arm64", "os": "linux", "variant": "v8"}});
+        let record = |name: &str, declared: Value| {
+            json!({
+                "id": format!("{}{}", name.len(), "a".repeat(63)), "name": name,
+                "spec": {
+                    "image": "app", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                    "auto_remove": false, "network_mode": "none", "labels": {}, "declared": declared,
+                },
+                "layers": [], "created_ns": 1, "status": "created", "started_ns": null, "finished_ns": null,
+                "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+            })
+        };
+        let records = json!([
+            record("recorded", json!({"binds": ["data:/data", "/srv:/srv:ro"], "volumes_from": ["db:ro"], "image_manifest": descriptor})),
+            record("emptied", json!({"binds": [], "volumes_from": []})),
+            record("legacy", json!({"port_bindings": {}})),
+        ]);
+        std::fs::write(root.join("containers.json"), records.to_string()).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        let inspected = |name: &str| container_inspect(&Request::internal("GET", &format!("/containers/{name}/json"), &[], Vec::new()).at_api("1.54"), &engine, name).unwrap().value;
+        let (recorded, emptied, legacy) = (inspected("recorded"), inspected("emptied"), inspected("legacy"));
+        assert_eq!(recorded["HostConfig"]["Binds"], json!(["data:/data", "/srv:/srv:ro"]));
+        assert_eq!(recorded["HostConfig"]["VolumesFrom"], json!(["db:ro"]));
+        assert_eq!(recorded["ImageManifestDescriptor"], descriptor, "the image store holds no image, so this is the record's");
+        assert_eq!((&emptied["HostConfig"]["Binds"], &emptied["HostConfig"]["VolumesFrom"]), (&json!([]), &json!([])), "an empty list is echoed as moby echoes it");
+        assert_eq!((&legacy["HostConfig"]["Binds"], &legacy["HostConfig"]["VolumesFrom"]), (&Value::Null, &Value::Null));
+        assert!(legacy.get("ImageManifestDescriptor").is_none() && emptied.get("ImageManifestDescriptor").is_none(), "no record and no image: none");
+        for v in [&recorded, &emptied, &legacy] {
+            for key in ["ResolvConfPath", "HostnamePath", "HostsPath"] {
+                assert_eq!(v[key], "", "{key}: ctrs keeps no such file on the host");
+            }
+            assert_eq!((&v["NetworkSettings"]["SandboxID"], &v["NetworkSettings"]["SandboxKey"]), (&json!(""), &json!("")));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Reads one answer's head and its announced body, leaving the

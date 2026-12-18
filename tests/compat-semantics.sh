@@ -3121,9 +3121,9 @@ if want api; then
   ARCH=$($D version --format '{{.Server.Arch}}')
   HERE=$(urlq "{\"os\":\"linux\",\"architecture\":\"$ARCH\"}")
   NOWHERE=$(urlq '{"os":"linux","architecture":"mips64"}')
-  for n in cs-api-bridge cs-api-user cs-api-mac47 cs-api-mac52 cs-api-pb cs-api-pb51 cs-api-vd47 cs-api-vd48 cs-api-gw cs-api-cm-1.53 cs-api-cm-1.54 cs-api-ev cs-api-log; do named "$n"; done
+  for n in cs-api-bridge cs-api-user cs-api-mac47 cs-api-mac52 cs-api-pb cs-api-pb51 cs-api-vd47 cs-api-vd48 cs-api-gw cs-api-cm-1.53 cs-api-cm-1.54 cs-api-ev cs-api-log cs-api-binds cs-api-binds-api; do named "$n"; done
   $D network rm cs-api-net cs-api-v4-1.47 cs-api-v4-1.48 >/dev/null 2>&1
-  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D volume rm -f cs-api-vd cs-api-bv >/dev/null 2>&1
   $D network create --subnet 10.249.7.0/24 cs-api-net >/dev/null
   $D run -d --name cs-api-bridge "$I" sleep 300 >/dev/null
   $D run -d --name cs-api-user --network cs-api-net "$I" sleep 300 >/dev/null
@@ -3142,6 +3142,18 @@ if want api; then
   eq api-inspect-graph-driver-1.51 '<absent>|{"Data":null,"Name":"overlayfs"}' storage 1.51
   eq api-inspect-no-manifest-descriptor-1.47 no got 1.47 /containers/cs-api-bridge/json has ImageManifestDescriptor
   eq api-inspect-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 /containers/cs-api-bridge/json value ImageManifestDescriptor mediaType
+  # HostConfig.Binds and VolumesFrom as the request gave them (null for none,
+  # [] when the request sent an empty list); the host files and sandbox of a
+  # container that has not started are empty on both engines.
+  $D create --name cs-api-binds -v cs-api-bv:/bv -v /tmp:/t:ro --volumes-from cs-api-bridge:ro "$I" true >/dev/null
+  eq api-inspect-binds '["cs-api-bv:/bv","/tmp:/t:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig Binds
+  eq api-inspect-volumes-from '["cs-api-bridge:ro"]' got 1.54 /containers/cs-api-binds/json value HostConfig VolumesFrom
+  binds_of() { got 1.54 "/containers/$1/json" value HostConfig Binds; got 1.54 "/containers/$1/json" value HostConfig VolumesFrom; }
+  eq api-inspect-no-binds "null|null" binds_of cs-api-user
+  posted 1.54 "/containers/create?name=cs-api-binds-api" "{\"Image\":\"$I\",\"HostConfig\":{\"Binds\":[],\"VolumesFrom\":[]}}" has Id >/dev/null
+  eq api-inspect-empty-binds "[]|[]" binds_of cs-api-binds-api
+  unstarted_paths() { for k in ResolvConfPath HostnamePath HostsPath; do got 1.54 /containers/cs-api-binds/json value "$k"; done; got 1.54 /containers/cs-api-binds/json value NetworkSettings SandboxID; got 1.54 /containers/cs-api-binds/json value NetworkSettings SandboxKey; }
+  eq api-inspect-unstarted-host-files '""|""|""|""|""' unstarted_paths
   eq api-inspect-gw-priority 0 got 1.47 /containers/cs-api-bridge/json value NetworkSettings Networks bridge GwPriority
   BRIDGE_ROW="/containers/json?filters=$(urlq '{"name":["cs-api-bridge"]}')"
   eq api-list-manifest-descriptor-1.48 '"application/vnd.oci.image.manifest.v1+json"' got 1.48 "$BRIDGE_ROW" value 0 ImageManifestDescriptor mediaType
@@ -3319,7 +3331,7 @@ if want api; then
   eq api-logs-format-unsupported-1.54 '400 {"message":"unsupported log format"}' said_at 1.54 GET '/containers/cs-api-log/logs?stdout=1&format=text'
   cleanup
   $D network rm cs-api-net >/dev/null 2>&1
-  $D volume rm -f cs-api-vd >/dev/null 2>&1
+  $D volume rm -f cs-api-vd cs-api-bv >/dev/null 2>&1
   $D rmi cs-api-rm:1 >/dev/null 2>&1
 fi
 

@@ -76,18 +76,18 @@ Next: 252
 ### CTRS-150 · P4 · Client TLS diagnostics differ for macOS platform errors and direct non-TLS replies
 
 - **Area:** client · registry
-- **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
-- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed.
-- **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
+- **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`, `relies_on_common_name`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed. Stopped 2026-12-18 on the plan to use smolith's verifier: ctrs-image depends on smolith only through `h12tiny-client-sync`, which re-exports `ClientTrustSource` and `SystemTrustSource` and nothing of the verifier, at the pinned `448a24c` and at smolith's current `a88c056`; `SystemVerifier` is in `h12tiny-tls-system`, which ctrs-image reaches only transitively and cannot name without a direct dependency, the one the standing decision refuses. Nothing was changed and no macOS run was needed.
+- **Recommendation:** Owner decision: (a) smolith re-exports the verifier (or a leaf-aware error) from `h12tiny-client-sync`, then ctrs takes it with a pin bump, no new dependency; or (b) no smolith change: ctrs already reads a refused certificate with a second handshake (`Capture`, `relies_on_common_name`), so on macOS a `NotValidForName` or chain failure could read the leaf's names and subject from that probe and format Go's text, with no new dependency but a probe per such failure and new DER code; or (c) record the macOS wording as a permanent difference. Either way the proof is on m1-max against Docker's CLI (`tests/client/proxy.py`, `certs_d.py`).
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-178 · P4 · Remaining inspect fields and image ID policy
+### CTRS-178 · P4 · Image IDs follow the image's config digest, where Docker's containerd store answers its target digest
 
 - **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
-- **Problem:** Done: `ExecIDs` (the container's execs not yet exited, null for none) and image `Metadata` (always present; `LastTagTime` is the image's arrival time, not Docker's last tag time, and zero for a built image). Still differing, with Docker 29.9.0's values read from a live engine (read-only): `HostConfig.Binds` (the `-v` strings as given, null for none) and `VolumesFrom` (as given) need those lists kept as given, which is an additive defaulted field of `containers.json` (an on-disk change, as CTRS-75's and CTRS-152's were); `ResolvConfPath`, `HostnamePath` and `HostsPath` (`/var/lib/docker/containers/ID/resolv.conf`, `hostname`, `hosts`) and `NetworkSettings.SandboxID` (64 hex) and `SandboxKey` (`/var/run/docker/netns/` and 12 hex) name host files and namespaces that ctrs does not keep on the host; and the image ID policy (Docker's containerd store answers the manifest or index digest, ctrs the config digest).
-- **Recommendation:** Owner decisions: (1) the additive `Declared` fields for Binds and VolumesFrom, with the CTRS-198 descriptor; (2) whether the five path and sandbox fields show a path ctrs would own (a per-container directory with real `resolv.conf`, `hostname` and `hosts` files) or stay unset; (3) whether image IDs follow the containerd store's manifest or index digest. Then fill each as moby does and keep the field order in `shape.rs`.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`image_inspect`, `container_inspect`, `list`, the image list), `crates/ctrs/src/daemon/engine.rs` (`Spec.image_id`)
+- **Problem:** The rest of this ticket is done (`ExecIDs`, image `Metadata`, `HostConfig.Binds` and `VolumesFrom` kept as given in the container record, and the host-file and sandbox fields shown empty; see [compatibility](docs/compatibility.md)). What is left is the image ID. Docker 29.9.0 with the containerd image store answers the image's target digest (the index digest, or the manifest's when there is no index); ctrs answers the config digest. Exact before and after, one archive (`alpine:3.22`, saved from Docker 29.9.0) loaded into each, 2026-12-18: ctrs `docker image inspect` `Id`, `docker images` and a container's `Image` read `sha256:812e99317af7009fea987b5ad913e63f8494c2d6e596b59b6ac8b8f91f7766e8` (`812e99317af7`); Docker reads `sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f` (`49340b346798`), which is the `Descriptor.digest` ctrs already reports for that image. Following Docker changes every ID users see in `images`, `ps`, `inspect`, `history`, `--filter ancestor=ID` and scripts that keep an ID, and a container's record keeps only the config digest (`spec.image_id`), so its `Image` after `rmi` needs one more recorded value.
+- **Recommendation:** Owner decision: follow Docker's ID (the image root's digest). If yes: show it in the image list and inspect, container inspect `Image` and list `ImageID`; accept both IDs wherever an ID names an image, so scripts holding the config digest keep working; record the target digest in the container record as one more additive defaulted `Declared` field (the CTRS-198 pattern, both directions proved the same way) and fall back to the image store's for older records. If no, record the difference as permanent in `docs/compatibility.md`.
 - **Fix with:** reference-parity
 - **Effort:** M
 
@@ -97,15 +97,6 @@ Next: 252
 - **Where:** image inspect Identity
 - **Problem:** API 1.53 Identity carries Pull and (since 2026-11-30) Build, but not Signature: moby fills it only by verifying sigstore bundles and simple signing (daemon/containerd image_identity.go imageIdentity policyVerifier), which needs a signature-verification dependency ctrs does not have (D23).
 - **Recommendation:** Decide whether to take a sigstore verification dependency (vet maintenance, weight, license); if yes, fill Signature from referrers (D24) as moby does; if no, record the refusal as permanent in docs/compatibility.md.
-- **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-198 · P4 · D23 small gap: ImageManifestDescriptor after rmi
-
-- **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`); the container record in `crates/ctrs/src/daemon/engine.rs`
-- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. (The plain-500 half of this ticket is done: explicit Docker-worded refusals use `Error::Internal`, not `Error::Io`.)
-- **Recommendation:** Owner decision: an additive optional container-record field for the manifest descriptor, recorded at create and read as before when absent (old records and old engines stay readable), changes an on-disk format that AGENTS.md calls stable. If agreed, add the field, record it at create, and prefer it over the image-store lookup in `container_inspect`; prove with create, `rmi -f`, inspect on a private engine against Docker.
 - **Fix with:** reference-parity
 - **Effort:** S
 

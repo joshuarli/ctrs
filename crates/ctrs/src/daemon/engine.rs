@@ -404,6 +404,20 @@ pub struct Declared {
     pub tmpfs: BTreeMap<String, String>,
     /// `Config.StopSignal` as given, else the image's; empty for neither.
     pub stop_signal: String,
+    /// `HostConfig.Binds` as given: `None` for a request that sent null or
+    /// no list (inspect says null), `Some([])` for an empty one, as moby
+    /// echoes both. Records from before it was kept have `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binds: Option<Vec<String>>,
+    /// `HostConfig.VolumesFrom` as given, likewise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes_from: Option<Vec<String>>,
+    /// The `ImageManifestDescriptor` of the image the container was made
+    /// from, as it was at create: moby keeps it in the container, so it
+    /// outlives the image (CTRS-198). `None` in records from before it was
+    /// kept, which inspect then looks up in the image store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_manifest: Option<serde_json::Value>,
 }
 
 impl Declared {
@@ -5040,6 +5054,62 @@ mod net_opts_tests {
         );
         let checked: Vec<(&str, &str)> = spec.bind_sources().filter(|b| !b.made_when_missing).map(|b| (b.guest, b.given)).collect();
         assert_eq!(checked, [("/mnt/mac/private/tmp/f", "/tmp/f")]);
+    }
+}
+
+#[cfg(test)]
+mod record_compat_tests {
+    use super::{Declared, Saved};
+    use serde_json::{Value, json};
+
+    /// A `containers.json` with one container whose spec holds `declared`.
+    fn records(declared: Value) -> Vec<u8> {
+        json!([{
+            "id": "a".repeat(64), "name": "web",
+            "spec": {
+                "image": "alpine", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                "auto_remove": false, "network_mode": "bridge", "labels": {}, "declared": declared,
+            },
+            "layers": [], "created_ns": 1, "status": "created", "started_ns": null, "finished_ns": null,
+            "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+        }])
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_record_from_before_binds_and_the_descriptor_were_kept_loads_without_them() {
+        for declared in [json!({}), json!({"port_bindings": {"80/tcp": [{"host_ip": "", "host_port": "8080"}]}, "stop_signal": "SIGQUIT"})] {
+            let saved: Vec<Saved> = serde_json::from_slice(&records(declared)).unwrap();
+            let d = &saved[0].spec.declared;
+            assert_eq!((&d.binds, &d.volumes_from, &d.image_manifest), (&None, &None, &None));
+        }
+    }
+
+    /// The previous engine decodes with the same derive and no
+    /// `deny_unknown_fields`, so a record this engine wrote loads there with
+    /// the fields it does not know ignored (proved against release
+    /// 4a262b94's binary on a private engine as well).
+    #[test]
+    fn a_record_with_a_field_the_decoder_does_not_know_still_loads() {
+        let saved: Vec<Saved> = serde_json::from_slice(&records(json!({"stop_signal": "SIGINT", "a_later_field": {"x": [1]}}))).unwrap();
+        assert_eq!(saved[0].spec.declared.stop_signal, "SIGINT");
+    }
+
+    #[test]
+    fn what_inspect_shows_back_survives_a_save_and_a_load() {
+        let declared = Declared {
+            binds: Some(vec!["data:/data".into(), "/srv:/srv:ro".into()]),
+            volumes_from: Some(Vec::new()),
+            image_manifest: Some(json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaa", "size": 1})),
+            ..Declared::default()
+        };
+        let saved: Vec<Saved> = serde_json::from_slice(&records(serde_json::to_value(&declared).unwrap())).unwrap();
+        assert_eq!(saved[0].spec.declared, declared);
+        let none = serde_json::to_value(Declared::default()).unwrap();
+        for key in ["binds", "volumes_from", "image_manifest"] {
+            assert!(none.get(key).is_none(), "{key} is left out when there is none, so such a record is what an older engine wrote");
+        }
     }
 }
 
