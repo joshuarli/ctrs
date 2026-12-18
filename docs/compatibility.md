@@ -255,6 +255,19 @@ port mappings and single project share are not adopted.
 - Cleanup that leaves unrelated state alone: `down-v-keeps-*`, `*-cleaned`
   (verified); label-scoped image prune (verified).
 
+## Guest kernel limits
+
+- **Socket timeouts read back rounded up to the guest's 4 ms tick (CTRS-239).**
+  Linux stores `SO_RCVTIMEO` and `SO_SNDTIMEO` in jiffies, rounded up, and the
+  guest kernel runs HZ=250: 50,000 us reads back as 52,000 us (python
+  3.13-alpine, 7.3.7 guest, 2026-12-05), 1,500 us and 1 us as 4,000 us. A
+  program that compares the value read back with the one it set fails there
+  and not on a host whose kernel runs HZ=1000, which still rounds up to 1 ms
+  (measured on threadripper, HZ=1000: 50,000 us reads back as 50,000 us,
+  1,500 us as 2,000 us, 1 us as 1,000 us); Debian and Ubuntu arm64 kernels run
+  HZ=250 like the guest. The limit stays: see [decisions.md](decisions.md) (2026-12-18).
+  `tests/kernel-features.sh` `syscall-sock-timeout-tick` keeps the rounding within one 4 ms tick.
+
 ## Client ecosystem
 
 | Workload | Status | Evidence | Notes |
