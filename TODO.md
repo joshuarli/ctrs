@@ -136,12 +136,12 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-198 · P4 · D23 small gaps: ImageManifestDescriptor after rmi, plain-500 error model
+### CTRS-198 · P4 · D23 small gap: ImageManifestDescriptor after rmi
 
 - **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`, error response mapping); `crates/ctrs/src/daemon/engine.rs` (`Error`); `crates/ctrs/src/daemon/builder.rs` (build error formatting)
-- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. Docker-compatible HTTP 500 refusals, such as the interface-specific sysctl refusal, use `Error::Io`.
-- **Recommendation:** Agree on an additive optional container-record field for the manifest descriptor, then record it at create. Give the explicit HTTP 500 refusals their own error variant and update the API and builder error mappings.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`); the container record in `crates/ctrs/src/daemon/engine.rs`
+- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. (The plain-500 half of this ticket is done: explicit Docker-worded refusals use `Error::Internal`, not `Error::Io`.)
+- **Recommendation:** Owner decision: an additive optional container-record field for the manifest descriptor, recorded at create and read as before when absent (old records and old engines stay readable), changes an on-disk format that AGENTS.md calls stable. If agreed, add the field, record it at create, and prefer it over the image-store lookup in `container_inspect`; prove with create, `rmi -f`, inspect on a private engine against Docker.
 - **Fix with:** reference-parity
 - **Effort:** S
 

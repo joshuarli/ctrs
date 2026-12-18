@@ -1396,6 +1396,9 @@ pub enum Error {
     Forbidden(String),
     /// Docker's 503: a feature that needs something this engine is not.
     Unavailable(String),
+    /// Docker's plain 500: a refusal moby words itself and sends as an internal
+    /// server error, not the failure of a system call ([`Error::Io`]).
+    Internal(String),
     Io(io::Error),
 }
 
@@ -1417,6 +1420,7 @@ impl Error {
             Error::Unauthorized(m) => Error::Unauthorized(wrap(m)),
             Error::Forbidden(m) => Error::Forbidden(wrap(m)),
             Error::Unavailable(m) => Error::Unavailable(wrap(m)),
+            Error::Internal(m) => Error::Internal(wrap(m)),
             Error::Io(e) => Error::Io(io::Error::new(e.kind(), wrap(e.to_string()))),
         }
     }
@@ -3709,7 +3713,7 @@ impl Engine {
             }
             let Some(pos) = c.spec.extra_networks.iter().position(|x| x.name == net.name) else {
                 let the = if c.status == Status::Running { "" } else { "the " };
-                return Err(Error::Io(io::Error::other(format!("container {id} is not connected to {the}network {}", net.name))));
+                return Err(Error::Internal(format!("container {id} is not connected to {the}network {}", net.name)));
             };
             c.spec.extra_networks.remove(pos);
             c.endpoint_networks.remove(&net.name);
@@ -3749,7 +3753,7 @@ impl Engine {
                 return Err(Error::Conflict(format!("container {id} is already paused")));
             }
             if !paused && !c.paused {
-                return Err(Error::Io(io::Error::other(format!("Container {id} is not paused"))));
+                return Err(Error::Internal(format!("Container {id} is not paused")));
             }
         }
         self.set_frozen(&id, paused)
@@ -3791,7 +3795,7 @@ impl Engine {
     pub fn update(&self, key: &str, limits: Limits, restart: Option<RestartPolicy>) -> Result<(), Error> {
         let id = self.resolve(key)?;
         if self.is_running(&id) {
-            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Io(io::Error::other(format!("Cannot update container {id}: {e}"))))?;
+            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Internal(format!("Cannot update container {id}: {e}")))?;
         }
         {
             let mut st = self.lock();
@@ -4695,7 +4699,7 @@ fn close_monitor(h: &mut HealthRun) {
 
 pub(super) fn error_text(e: &Error) -> String {
     match e {
-        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) => m.clone(),
+        Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) | Error::Internal(m) => m.clone(),
         Error::Io(e) => e.to_string(),
     }
 }

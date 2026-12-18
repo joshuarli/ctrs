@@ -141,6 +141,7 @@ pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
         Error::Unauthorized(m) => http::error(w, 401, &m),
         Error::Forbidden(m) => http::error(w, 403, &m),
         Error::Unavailable(m) => http::error(w, 503, &m),
+        Error::Internal(m) => http::error(w, 500, &m),
         Error::Io(e) => http::error(w, 500, &e.to_string()),
     }
 }
@@ -320,7 +321,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("POST", "stop") => {
                 let t = stop_timeout(req, engine, id);
                 let stopped = stop_signal(req, engine, id)
-                    .map_err(|e| Error::Io(io::Error::other(format!("cannot stop container: {id}: {e}"))))
+                    .map_err(|e| Error::Internal(format!("cannot stop container: {id}: {e}")))
                     .and_then(|sig| engine.stop(id, t, sig));
                 return reply(w, stopped.map(|()| Value::Null), 204);
             }
@@ -334,7 +335,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                         let t = stop_timeout(req, engine, id);
                         let sig = match stop_signal(req, engine, id) {
                             Ok(sig) => sig,
-                            Err(e) => return reply(w, Err(Error::Io(io::Error::other(format!("Cannot restart container {id}: {e}")))), 204),
+                            Err(e) => return reply(w, Err(Error::Internal(format!("Cannot restart container {id}: {e}"))), 204),
                         };
                         let stopped = engine.stop(id, t, sig).and_then(|()| {
                             // Wait for the exit to be recorded before starting again.
@@ -1635,7 +1636,7 @@ fn auth(req: &Request) -> Result<Value, Error> {
     let server = if creds.server_address.is_empty() { "https://index.docker.io/v1/".to_owned() } else { creds.server_address.clone() };
     match Client::new().with_credentials(Some(creds)).login(&server) {
         Ok(()) => Ok(json!({"Status": "Login Succeeded"})),
-        Err(e @ ctrs_image::registry::Error::LoginRefused { .. }) => Err(Error::Io(io::Error::other(e.to_string()))),
+        Err(e @ ctrs_image::registry::Error::LoginRefused { .. }) => Err(Error::Internal(e.to_string())),
         Err(ctrs_image::registry::Error::Status { status: 401 | 403, body, .. }) => {
             Err(Error::Unauthorized(if body.is_empty() { "unauthorized: incorrect username or password".into() } else { body }))
         }
@@ -3223,7 +3224,7 @@ fn migrate_interface_sysctls(body: &mut Value, req: &Request) -> Result<Option<S
         let Some(v) = v.as_str().filter(|_| parts.len() == 5 && parts[0] == "net" && parts[3].starts_with("eth")) else { continue };
         if endpoint.is_none() {
             if req.api_at_least("1.48") {
-                return Err(Error::Io(io::Error::other(format!("interface specific sysctl setting {} must be supplied using driver option '{}'", Value::from(k.as_str()), super::engine::ENDPOINT_SYSCTLS))));
+                return Err(Error::Internal(format!("interface specific sysctl setting {} must be supplied using driver option '{}'", Value::from(k.as_str()), super::engine::ENDPOINT_SYSCTLS)));
             }
             let eps = body["NetworkingConfig"]["EndpointsConfig"].as_object().filter(|e| !e.is_empty());
             endpoint = Some(match eps {
@@ -3234,7 +3235,7 @@ fn migrate_interface_sysctls(body: &mut Value, req: &Request) -> Result<Option<S
             });
         }
         if parts[3] != "eth0" {
-            return Err(Error::Io(io::Error::other(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS))));
+            return Err(Error::Internal(format!("unable to determine network endpoint for sysctl {k}, use driver option '{}' to set per-interface sysctls", super::engine::ENDPOINT_SYSCTLS)));
         }
         moved.push(k.clone());
         lines.push(format!("net.{}.{}.IFNAME.{}={v}", parts[1], parts[2], parts[4]));
@@ -4322,7 +4323,7 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
         return Err(e);
     }
     let detach = body["DetachKeys"].as_str().unwrap_or_default();
-    let detach_keys = if detach.is_empty() { Vec::new() } else { detach_key_bytes(detach).ok_or_else(|| Error::Io(io::Error::other(format!("Invalid escape keys ({detach}) provided"))))? };
+    let detach_keys = if detach.is_empty() { Vec::new() } else { detach_key_bytes(detach).ok_or_else(|| Error::Internal(format!("Invalid escape keys ({detach}) provided")))? };
     let user = body["User"].as_str().unwrap_or_default();
     if !user.is_empty() {
         let id = engine.resolve(key)?;
@@ -4494,12 +4495,12 @@ fn check_workdir(engine: &Engine, id: &str, cwd: &str) -> Result<(), Error> {
     }
     let not_dir = |mode: u32| !matches!(mode & 0o170000, 0o040000 | 0o120000);
     match path_mode(engine, id, cwd) {
-        Some(PathMode::Mode(m)) if not_dir(m) => Err(Error::Io(io::Error::other(format!("Cannot mkdir: {cwd} is not a directory")))),
+        Some(PathMode::Mode(m)) if not_dir(m) => Err(Error::Internal(format!("Cannot mkdir: {cwd} is not a directory"))),
         Some(PathMode::Missing) => {
             let parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
             for n in 1..parts.len() {
                 match path_mode(engine, id, &format!("/{}", parts[..n].join("/"))) {
-                    Some(PathMode::Mode(m)) if not_dir(m) => return Err(Error::Io(io::Error::other(format!("lstat /{}: not a directory", parts[..=n].join("/"))))),
+                    Some(PathMode::Mode(m)) if not_dir(m) => return Err(Error::Internal(format!("lstat /{}: not a directory", parts[..=n].join("/")))),
                     Some(PathMode::Mode(_)) => {}
                     _ => break,
                 }
@@ -5447,6 +5448,22 @@ mod tests {
 
     // This pins what wait_readable must do. The lost wake-up itself is too rare
     // for a unit test: the SLOW check in tests/e2e.sh is what catches that.
+    /// Docker's plain 500 refusals carry their own message: the same status and
+    /// body as a failed system call's, kept by `wrapped`, and never taken for a
+    /// transient `Error::Io` (the builder retries those). CTRS-198.
+    #[test]
+    fn a_plain_500_refusal_is_its_own_error_kind() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        error(&mut server, Error::Internal("Container c is not paused".into())).unwrap();
+        drop(server);
+        let mut answer = String::new();
+        io::Read::read_to_string(&mut client, &mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
+        assert_eq!(answer.rsplit("\r\n\r\n").next().unwrap().trim_end(), r#"{"message":"Container c is not paused"}"#, "{answer}");
+        assert!(matches!(Error::Internal("m".into()).wrapped("ctx"), Error::Internal(m) if m == "ctx: m"));
+        assert!(!matches!(Error::Internal("m".into()), Error::Io(_)));
+    }
+
     #[test]
     fn wait_readable_wakes_for_input_and_its_end_and_not_while_idle() {
         let (idle, limit) = (Duration::from_millis(200), Duration::from_secs(10));
@@ -5522,13 +5539,13 @@ mod network_option_tests {
         assert_eq!(eps["other"]["DriverOpts"]["com.docker.network.endpoint.sysctls"], "net.ipv4.conf.IFNAME.log_martians=1", "before API 1.44 the one endpoint is the container's");
         let refused = |body: Value| match migrate(body, "1.47") {
             Err(Error::BadRequest(m)) => m,
-            Err(Error::Io(e)) => format!("500 {e}"),
+            Err(Error::Internal(m)) => format!("500 {m}"),
             other => panic!("{other:?}"),
         };
         assert_eq!(refused(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth1.log_martians": "1"}}})), "500 unable to determine network endpoint for sysctl net.ipv4.conf.eth1.log_martians, use driver option 'com.docker.network.endpoint.sysctls' to set per-interface sysctls");
         assert_eq!(refused(json!({"HostConfig": {"NetworkMode": "bridge", "Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}, "NetworkingConfig": {"EndpointsConfig": {"other": {}}}})), "unable to find a network for sysctl net.ipv4.conf.eth0.log_martians: HostConfig.NetworkMode must match the identity of a network in NetworkSettings.Networks");
         let refused_from_1_48 = match migrate(json!({"HostConfig": {"Sysctls": {"net.ipv4.conf.eth0.log_martians": "1"}}}), "1.48") {
-            Err(Error::Io(e)) => e.to_string(),
+            Err(Error::Internal(m)) => m,
             other => panic!("moby refuses with a plain error, a 500: {other:?}"),
         };
         assert_eq!(refused_from_1_48, r#"interface specific sysctl setting "net.ipv4.conf.eth0.log_martians" must be supplied using driver option 'com.docker.network.endpoint.sysctls'"#);
