@@ -1,4 +1,4 @@
-.PHONY: test test-rust test-bench test-release lint
+.PHONY: test test-rust test-bench test-release test-ci lint
 
 # CI and local verification share this entry point; the Linux-only unit tests
 # of ctrs-init run in the linux-musl CI job (the same cargo command in a builder image).
@@ -20,6 +20,12 @@ test-release: export TMPDIR := $(CURDIR)/.work/tmp
 test-release:
 	mkdir -p $(TMPDIR)
 	python3 -m unittest discover -s tests/release -p 'test_*.py' -v
+
+# Offline tests of the CI evidence gate (tests/ci). Linux CI runs them; they need python3 and bash only.
+test-ci: export TMPDIR := $(CURDIR)/.work/tmp
+test-ci:
+	mkdir -p $(TMPDIR)
+	python3 -m unittest discover -s tests/ci -p 'test_*.py' -v
 
 lint:
 	! git grep -nIE '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$$)'

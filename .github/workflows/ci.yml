@@ -28,6 +28,8 @@ jobs:
           persist-credentials: false
       - name: Validate benchmark contracts and regression checks
         run: make test-bench
+      - name: Test the CI evidence gate
+        run: make test-ci
 
   macos:
     name: Test (macOS)
@@ -117,7 +119,7 @@ jobs:
       # handler independence — the runner reports which backend served each
       # build; handler-free proof stays Needs environment.
       - name: Register QEMU binfmt handlers
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        uses: docker/setup-qemu-action@v4.4.0
       - name: Install pinned kache
         run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
       - uses: laputa-systems/buildlib/setup@v0.15.0
@@ -142,13 +144,20 @@ jobs:
           bash tests/arm64-build.sh "${args[@]}"
 
   arm64-compat-cross:
-    name: ARM64 qualification (cross)
+    name: ARM64 qualification (${{ matrix.cases }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
-    # The cross case builds the engine for both architectures itself, so it
-    # starts at once instead of waiting for the shared build.
+    # The cross case builds its architecture's engine itself, so each half starts at
+    # once instead of waiting for the shared build. The halves share nothing but the
+    # checkout, and together they are the whole cross case (`--case cross`).
+    strategy:
+      fail-fast: false
+      matrix:
+        cases:
+          - cross-amd64
+          - cross-arm64
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -160,14 +169,14 @@ jobs:
           rustup toolchain install --profile minimal "$channel"
       - uses: swatinem/rust-cache@v2.9.3
         with:
-          key: ubuntu-26.04-arm64-qual-cross
+          key: ubuntu-26.04-arm64-qual-${{ matrix.cases }}
       - uses: docker/setup-buildx-action@v4.4.1
       # The qualification RUN steps for arm64 execute under a binfmt handler;
       # ubuntu runners ship none by default. This does not (and cannot) prove
       # handler independence — the runner reports which backend served each
       # build; handler-free proof stays Needs environment.
       - name: Register QEMU binfmt handlers
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        uses: docker/setup-qemu-action@v4.4.0
       - name: Install pinned kache
         run: cargo install --locked --git https://github.com/joshuarli/kache --rev bcb257a6f8901a2bade7804121f562acae98de8b kache
       - uses: laputa-systems/buildlib/setup@v0.15.0
@@ -177,7 +186,8 @@ jobs:
       - name: Run the ARM64 qualification runner
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
-        run: bash tests/arm64-build.sh --case cross
+          CASE: ${{ matrix.cases }}
+        run: bash tests/arm64-build.sh --case "$CASE"
 
   linux-musl:
     name: Test (Linux ${{ matrix.arch }} musl)
@@ -201,24 +211,47 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4.4.1
-      - name: Build Linux image
-        uses: docker/build-push-action@v7.4.0
+      # Exact owned inputs: the lockfile, the pinned toolchain and the builder image
+      # pin in the Dockerfile. Workspace crates always rebuild (a fresh checkout is
+      # newer than any cached artifact); every dependency is restored.
+      - name: Restore build output and Cargo caches
+        uses: actions/cache@v6.1.0
         with:
-          context: .
-          file: Dockerfile
-          platforms: ${{ matrix.platform }}
-          load: true
-          tags: ctrs-builder:${{ matrix.target }}
-          cache-from: type=gha,scope=ctrs-${{ matrix.target }}
-      - name: Test in image
+          path: |
+            target
+            ${{ runner.temp }}/cargo-cache
+          key: linux-musl-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}
+      - name: Build the image and test in it
         env:
+          CARGO_CACHE: ${{ runner.temp }}/cargo-cache
           CTRS_GIT_COMMIT: ${{ github.sha }}
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-        run: docker run --rm --init --platform "$PLATFORM" -e CI -e CTRS_GIT_COMMIT -v "$GITHUB_WORKSPACE:/ctrs" -w /ctrs "ctrs-builder:$TARGET" sh -ec 'cargo test --workspace --exclude ctrs-init --lib --tests --no-fail-fast'
-      - name: Test init in privileged image
+        run: sh scripts/ci/linux-musl.sh
+
+  # The one gate to require: it fails unless every job above ran to success and the
+  # shards together cover every qualification case and musl platform exactly once.
+  # It runs even when a job fails, is skipped or is cancelled, so a missing or red
+  # shard can never leave the run green.
+  evidence:
+    name: CI evidence
+    needs:
+      - benchmark-harness
+      - macos
+      - arm64-compat-build
+      - arm64-compat
+      - arm64-compat-cross
+      - linux-musl
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the shard union and every job result
         env:
-          PLATFORM: ${{ matrix.platform }}
-          TARGET: ${{ matrix.target }}
-        run: docker run --rm --init --privileged --tmpfs /tmp:exec --platform "$PLATFORM" -e CI -v "$GITHUB_WORKSPACE:/ctrs" -w /ctrs "ctrs-builder:$TARGET" sh -ec 'cargo test -p ctrs-init --tests --no-fail-fast'
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 .github/workflows/scripts/check-ci-evidence.py
