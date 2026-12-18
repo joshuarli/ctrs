@@ -280,7 +280,16 @@ Workload: a clean offline `cargo build --release --frozen` of hyperfine
 2.0.0 from the pinned source with a vendored crate archive (no network,
 `--network none`), verified by `hyperfine --version` output, in a
 host-bind workspace so filesystem transport is part of the measurement.
-The incremental build appends a newline to `src/main.rs` on the host.
+The incremental build appends a newline to `src/main.rs` on the host,
+then requires cargo's compile log and an advanced binary mtime — evidence
+that recompilation happened, not that the produced artifact carries the
+edit. Owner review (2026-12-18) corrected this: the harness now makes a
+semantic source edit instead (a marker retagged into hyperfine's clap
+about text) and requires the rebuilt binary's own `--help` output to
+prove it was compiled from the edited source. The numbers below are the
+newline-fixture measurements; the central comparison is unaffected
+because both engines faced the same gate, but future runs use the
+stronger verification.
 Concurrency cells run 1, 4, and 8 independent workspaces as parallel
 containerized builds and measure makespan. Both engines ran 4 matched
 vCPUs.
@@ -293,10 +302,14 @@ output verified each build):
 | Clean offline release build | 22.6 s | 21.8 s | 1.039 (0.985–1.065) |
 | Incremental, edit-to-correct-binary end to end | 8.8 s | 14.0 s | 0.627 (0.618–0.639) |
 
-Clean compile throughput is parity within noise — the CPUs are the same
-and the filesystem transport is not the bottleneck for a compile that
-reads sources once and writes objects locally inside the workspace. The
-incremental result is the coherence story quantified: ctrs recompiled
+Clean compile throughput is near parity — the point estimate is close
+to 1, but the interval extends to 1.065, beyond the paired 95% upper
+bound of 1.03 that this repository's performance campaign requires for
+qualified parity, so parity here is indicative rather than established.
+That is the expected shape for a compile that reads sources once and
+writes objects locally inside the workspace: the CPUs are the same and
+the filesystem transport is not the bottleneck. The incremental
+result is the coherence story quantified: ctrs recompiled
 correctly in exactly one build attempt in all 8 pairs; Studio needed
 exactly 6 attempts in all 8 pairs — five no-op builds racing the
 propagation window, then the real one. Even if a user never notices the
@@ -313,11 +326,12 @@ containerized clean builds):
 | `build-parallel-4` makespan | 69.5 s | 74.4 s | 0.933 (0.809–1.305) |
 | `build-parallel-8` | failed all 3 pairs | failed all 3 pairs | n/a — saturated on both engines |
 
-`build-parallel-1` is the clean-build parity result reproduced. At
-`build-parallel-4` the intervals overlap widely across 3 pairs (the
-pair ordering even inverted once): concurrency to 4 jobs is
-resource-bound parity, not an engine differentiator, at this sample
-size.
+`build-parallel-1` reproduces the clean-build result, with the same
+near-parity caveat (interval to 1.079). At `build-parallel-4` the
+intervals overlap widely across 3 pairs (the pair ordering even
+inverted once): 3 pairs cannot support a definitive scaling claim, and
+none is made — no engine difference is demonstrated at this sample
+size, in either direction.
 
 `build-parallel-8` did not complete on **either** engine in any pair.
 The failure mode is guest memory exhaustion, demonstrated rather than
@@ -469,7 +483,8 @@ The follow-up changes nothing about the verdict and sharpens everything
 about the mechanism map. ctrs' vertically integrated architecture wins
 the fleet-relevant measurements that involve engine overhead — lifecycle,
 cold start, notification delivery, correct incremental iteration — while
-compile throughput itself is CPU-bound parity. Smol's filesystem transport
+compile throughput itself is CPU-bound near parity (indicative, not
+formally established). Smol's filesystem transport
 is the one place it wins measurements (steady-state small-file writes),
 and the same caching that wins them is what produces its silent-staleness
 correctness defects. The technology-acquisition lesson is therefore not
