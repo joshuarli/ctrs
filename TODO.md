@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 253
+Next: 255
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -82,7 +82,7 @@ Next: 253
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-252 · P4 · Build context transfer runs at about 30 to 50 MB/s
+### CTRS-254 · P4 · Build context transfer runs at about 30 to 50 MB/s
 
 - **Area:** perf · builder
 - **Where:** `crates/ctrs/src/daemon/buildgrpc.rs` (`/session` proxy), `crates/ctrs/src/daemon/builder.rs` (`dial`)

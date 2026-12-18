@@ -511,7 +511,7 @@ The 2026-11-20 watch-recovery e2e run reported `refusing to remove a path outsid
   - How it was timed: two disposable engines on m1-max, each with its builder already started. Each timed run was `docker buildx build --output type=cacheonly` of a fresh 256 MiB random file (`FROM scratch`, `COPY big /big`). 10 ABBA pairs, with `perf-gate-ready` passing before and after.
   - Result: median 6,839 ms (dial-stdio) against 7,199 ms (relay), ratio 0.977 (CI 0.867 to 1.341).
   - BuildKit reported `transferring context` at 5.3 to 9.2 s on both routes, about 30 to 50 MB/s. The same VM receives a 112 MB layer in under 0.8 s, so the route between host and builder is not what limits the context transfer.
-  - The relay added a protocol message and a second route, and the dial-stdio route had to stay for protocol 12 agents. It is not landed. CTRS-252 tracks the context-transfer limit.
+  - The relay added a protocol message and a second route, and the dial-stdio route had to stay for protocol 12 agents. It is not landed. CTRS-254 tracks the context-transfer limit.
 - **CTRS-207: the guest-initiated fallback for published ports, measured.**
   - Setup: two disposable engines from `d15a593` on m1-max, one default and one with `CTRS_TEST_NO_NAT_LEGS=1`. Each ran `nginx:1.29-alpine` published on 127.0.0.1.
   - Probes: one 256 MiB GET, whose content was hashed, then 200 sequential new connections, each making one small GET. `GET /ctrs/relays` counted the route of each probe's connections: the default engine put all of them on NAT legs, and the other put all of them on the vsock fallback.
