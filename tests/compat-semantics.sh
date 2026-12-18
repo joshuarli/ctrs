@@ -3263,6 +3263,11 @@ if want api; then
   eq api-image-field-order-1.52 "Id,RepoTags,RepoDigests" first_keys 3 1.52 "$IMG"
   eq api-image-sorted-1.51 "Architecture,Author,Comment" first_keys 3 1.51 "$IMG"
   eq api-image-descriptor-1.48 '"application/vnd.oci.image.index.v1+json"' got 1.48 "$IMG" value Descriptor mediaType
+  target_id=$(got 1.48 "$IMG" value Descriptor digest)
+  eq api-image-id-target "$target_id" got 1.48 "$IMG" value Id
+  eq api-images-id-target "$target_id" got 1.48 "$ALPINE" value 0 Id
+  eq api-container-image-target "$target_id" got 1.48 /containers/cs-api-bridge/json value Image
+  eq api-containers-image-target "$target_id" got 1.48 "$BRIDGE_ROW" value 0 ImageID
   eq api-image-manifests-1.48 yes got 1.48 "$IMG?manifests=1" has Manifests
   eq api-image-manifests-ignored-1.47 no got 1.47 "$IMG?manifests=1" has Manifests
   inspected_identity() {

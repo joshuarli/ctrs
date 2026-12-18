@@ -601,7 +601,7 @@ fn desired_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<ctrs_imag
     // from the digest reference.
     let name = tag_record_name();
     engine.store.put_image(ctrs_image::Image { name: name.clone(), ..pulled.clone() })?;
-    engine.emit_image("pull", &pulled.config_digest, &name);
+    engine.emit_image("pull", pulled.identity(), &name);
     Ok(pulled)
 }
 
@@ -1459,7 +1459,7 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
     let result = run(req, engine, &mut o, r, &mut out, &probe);
     match result {
         Ok(images) => {
-            let id = images[0].config_digest.clone();
+            let id = images[0].identity();
             let short: String = id.trim_start_matches("sha256:").chars().take(12).collect();
             if o.quiet {
                 out.stream(&format!("{id}\n"));
@@ -1468,7 +1468,7 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
                 out.stream(&format!("Successfully built {short}\n"));
             }
             for i in images.iter().filter(|i| !i.is_dangling()) {
-                engine.emit_image("tag", &i.config_digest, &i.name);
+                engine.emit_image("tag", i.identity(), &i.name);
                 if !o.quiet {
                     out.stream(&format!("Successfully tagged {}\n", i.name));
                 }

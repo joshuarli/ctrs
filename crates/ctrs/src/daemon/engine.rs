@@ -418,6 +418,8 @@ pub struct Declared {
     /// kept, which inspect then looks up in the image store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_manifest: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_target: Option<String>,
 }
 
 impl Declared {
@@ -549,6 +551,10 @@ struct BindSource<'a> {
 }
 
 impl Spec {
+    pub(super) fn display_image_id(&self) -> &str {
+        self.declared.image_target.as_deref().unwrap_or(&self.image_id)
+    }
+
     fn bind_sources(&self) -> impl Iterator<Item = BindSource<'_>> {
         self.mount_info.iter().filter(|m| m["Type"] == "bind").filter_map(|m| {
             let (given, dst) = (m["Source"].as_str()?, m["Destination"].as_str()?);
@@ -1836,7 +1842,7 @@ impl Engine {
     /// Restores saved containers. Ones that were running when the daemon
     /// stopped are recorded as exited, as Docker does without live restore.
     fn load(&self) -> io::Result<()> {
-        let saved: Vec<Saved> = match std::fs::read(&self.records) {
+        let mut saved: Vec<Saved> = match std::fs::read(&self.records) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 crate::diag::error!("ignoring unreadable container records", file = self.records.display(), error = e);
                 Vec::new()
@@ -1845,6 +1851,19 @@ impl Engine {
             Err(e) => return Err(e),
         };
         let now = SystemTime::now();
+        if saved.iter().any(|s| s.spec.declared.image_target.is_none()) {
+            match self.store.images() {
+                Ok(images) => {
+                    for s in saved.iter_mut().filter(|s| s.spec.declared.image_target.is_none()) {
+                        let mut targets = images.iter().filter(|i| i.config_digest == s.spec.image_id).map(Image::identity);
+                        if let Some(first) = targets.next() && targets.all(|id| id == first) {
+                            s.spec.declared.image_target = Some(first.to_owned());
+                        }
+                    }
+                }
+                Err(e) => crate::diag::error!("cannot recover image targets for older containers", error = e),
+            }
+        }
         let mut restart = Vec::new();
         {
             let mut st = self.lock();
@@ -5164,13 +5183,14 @@ mod record_compat_tests {
         let declared = Declared {
             binds: Some(vec!["data:/data".into(), "/srv:/srv:ro".into()]),
             volumes_from: Some(Vec::new()),
+            image_target: Some("sha256:target".into()),
             image_manifest: Some(json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaa", "size": 1})),
             ..Declared::default()
         };
         let saved: Vec<Saved> = serde_json::from_slice(&records(serde_json::to_value(&declared).unwrap())).unwrap();
         assert_eq!(saved[0].spec.declared, declared);
         let none = serde_json::to_value(Declared::default()).unwrap();
-        for key in ["binds", "volumes_from", "image_manifest"] {
+        for key in ["binds", "volumes_from", "image_manifest", "image_target"] {
             assert!(none.get(key).is_none(), "{key} is left out when there is none, so such a record is what an older engine wrote");
         }
     }

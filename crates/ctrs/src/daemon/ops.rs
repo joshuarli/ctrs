@@ -384,9 +384,10 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let name = target.unwrap_or_else(|| config_digest.clone());
     let mut image = ctrs_image::archive::from_config(name, &config_digest, &cfg, layers).map_err(Error::Io)?;
     ctrs_image::archive::put_made_manifest(&lease, &mut image, ctrs_image::archive::MadeManifest::Commit)?;
+    let target = image.identity().to_owned();
     engine.store.put_image(image)?;
     engine.emit_container("commit", &id, &[]);
-    Ok(json!({"Id": config_digest}))
+    Ok(json!({"Id": target}))
 }
 
 /// Adds `keys` to a config set such as `ExposedPorts` (`{"80/tcp": {}}`).
@@ -454,10 +455,10 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         if engine.store.remove_image(&i.name)?.is_some() {
             reclaimed += present.iter().filter(|(d, _)| !engine.store.blob_path(d).is_ok_and(|p| p.is_file())).map(|(_, len)| len).sum::<u64>();
             deleted.push(json!({"Untagged": i.name}));
-            engine.emit_image("untag", &i.config_digest, &i.name);
-            if !engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest) {
-                deleted.push(json!({"Deleted": i.config_digest}));
-                engine.emit_image("delete", &i.config_digest, &i.name);
+            engine.emit_image("untag", i.identity(), &i.name);
+            if !engine.store.images()?.iter().any(|o| o.same_image(&i)) {
+                deleted.push(json!({"Deleted": i.identity()}));
+                engine.emit_image("delete", i.identity(), &i.name);
             }
         }
     }
@@ -619,7 +620,7 @@ fn disk_usage(engine: &Engine) -> Result<DiskUsageRows, Error> {
             let size = image_size(i);
             let shared: u64 = i.layers.iter().filter(|l| users.get(l.digest.as_str()).is_some_and(|n| *n > 1)).map(layer_size).sum();
             json!({
-                "Id": i.config_digest,
+                "Id": i.identity(),
                 "ParentId": "",
                 "RepoTags": names.iter().filter(|n| !n.is_dangling()).map(|n| n.name.as_str()).collect::<Vec<_>>(),
                 "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
@@ -638,7 +639,7 @@ fn disk_usage(engine: &Engine) -> Result<DiskUsageRows, Error> {
             "Id": c.id,
             "Names": [format!("/{}", c.name)],
             "Image": c.spec.image,
-            "ImageID": c.spec.image_id,
+            "ImageID": c.spec.display_image_id(),
             "Command": c.argv().join(" "),
             "Created": time::unix(c.created),
             "State": c.status.as_str(),
@@ -702,7 +703,7 @@ fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
         .collect();
     rows.reverse();
     if let Some(top) = rows.first_mut() {
-        top["Id"] = i.config_digest.clone().into();
+        top["Id"] = i.identity().into();
         top["Tags"] = json!([i.name]);
     }
     Ok(Value::Array(rows))

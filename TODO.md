@@ -28,11 +28,6 @@ Next: 259
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-178 · P4 · Image IDs follow the image's config digest, where Docker's containerd store answers its target digest
+### CTRS-178 · P4 · Qualify target IDs across upgrades
 
-- **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`image_inspect`, `container_inspect`, `list`, the image list), `crates/ctrs/src/daemon/engine.rs` (`Spec.image_id`)
-- **Problem:** The rest of this ticket is done (`ExecIDs`, image `Metadata`, `HostConfig.Binds` and `VolumesFrom` kept as given in the container record, and the host-file and sandbox fields shown empty; see [compatibility](docs/compatibility.md)). What is left is the image ID. Docker 29.9.0 with the containerd image store answers the image's target digest (the index digest, or the manifest's when there is no index); ctrs answers the config digest. Exact before and after, one archive (`alpine:3.22`, saved from Docker 29.9.0) loaded into each, 2026-12-18: ctrs `docker image inspect` `Id`, `docker images` and a container's `Image` read `sha256:812e99317af7009fea987b5ad913e63f8494c2d6e596b59b6ac8b8f91f7766e8` (`812e99317af7`); Docker reads `sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f` (`49340b346798`), which is the `Descriptor.digest` ctrs already reports for that image. Following Docker changes every ID users see in `images`, `ps`, `inspect`, `history`, `--filter ancestor=ID` and scripts that keep an ID, and a container's record keeps only the config digest (`spec.image_id`), so its `Image` after `rmi` needs one more recorded value.
-- **Recommendation:** Owner decision: follow Docker's ID (the image root's digest). If yes: show it in the image list and inspect, container inspect `Image` and list `ImageID`; accept both IDs wherever an ID names an image, so scripts holding the config digest keep working; record the target digest in the container record as one more additive defaulted `Declared` field (the CTRS-198 pattern, both directions proved the same way) and fall back to the image store's for older records. If no, record the difference as permanent in `docs/compatibility.md`.
-- **Fix with:** reference-parity
-- **Effort:** M
+The API uses Docker target IDs and accepts legacy config IDs. During release qualification, load the same Docker 29.9.0 `alpine:3.22` archive on both engines. Compare image and container inspect, list, history and ancestor filtering. The recorded target starts with `49340b346798` and the previous config ID with `812e99317af7`. Check that both still resolve on ctrs. Start each engine version against records written by the other and verify the [record fallback](docs/compatibility.md).

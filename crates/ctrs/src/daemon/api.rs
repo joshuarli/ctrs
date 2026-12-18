@@ -633,7 +633,7 @@ fn images(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             let created = time::parse_unix(&i.created);
             let mut m = manifest_rows(&engine.store.manifest_summaries(i), &unpacked, &users);
             let mut row = json!({
-                "Id": i.config_digest,
+                "Id": i.identity(),
                 "ParentId": "",
                 "RepoTags": repo_tags(names),
                 "RepoDigests": i.name_digest().into_iter().collect::<Vec<_>>(),
@@ -854,7 +854,7 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
     let summaries = engine.store.manifest_summaries(&i);
     let root = engine.store.root_descriptor(&i);
     let (id, config, descriptor, size) = match &platform {
-        None => (i.config_digest.clone(), i.config_digest.clone(), root.clone(), engine.store.inspect_size(&i)),
+        None => (i.identity().to_owned(), i.config_digest.clone(), root.clone(), engine.store.inspect_size(&i)),
         Some(p) => {
             let found = summaries.iter().find_map(|m| match &m.kind {
                 ManifestKind::Image { platform, config, .. } if p.matches(platform) => Some((m, config.clone())),
@@ -869,7 +869,7 @@ fn image_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Shaped, E
                 let index = root.as_ref().filter(|d| d["mediaType"] != m.descriptor["mediaType"]).and_then(|d| d["size"].as_u64()).unwrap_or(0);
                 index + m.content
             };
-            (if config.is_empty() { m.digest.clone() } else { config.clone() }, config, Some(m.descriptor.clone()), size)
+            (m.digest.clone(), config, Some(m.descriptor.clone()), size)
         }
     };
     let cfg: Value = match engine.store.read_config(&config) {
@@ -1142,13 +1142,13 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     // type=image`): Docker refuses to remove either.
     let mounts_it = |c: &super::engine::Container| c.spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten().any(|d| held.contains(d));
     let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| (held.contains(&c.spec.image_id) || mounts_it(c)).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
-    let id: String = i.config_digest.trim_start_matches("sha256:").chars().take(12).collect();
+    let id: String = i.identity().trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {
         return match (by_name, *running, force) {
             (true, _, false) => Err(Error::Conflict(format!("conflict: unable to delete {} (must be forced) - container {c} is using its referenced image {id}", i.name))),
             (true, _, true) => {
                 engine.store.untag_image(&i.name)?;
-                engine.emit_image("untag", &i.config_digest, &i.name);
+                engine.emit_image("untag", i.identity(), &i.name);
                 Ok(json!([{"Untagged": i.name}]))
             }
             (false, true, _) => Err(Error::Conflict(format!("conflict: unable to delete {id} (cannot be forced) - image is being used by running container {c}"))),
@@ -1162,12 +1162,12 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
         engine.store.remove_image(&i.name)?;
         let mut out = Vec::new();
         if !i.is_dangling() {
-            engine.emit_image("untag", &i.config_digest, &i.name);
+            engine.emit_image("untag", i.identity(), &i.name);
             out.push(json!({"Untagged": i.name}));
         }
         if !other_names {
-            engine.emit_image("delete", &i.config_digest, &i.name);
-            out.push(json!({"Deleted": i.config_digest}));
+            engine.emit_image("delete", i.identity(), &i.name);
+            out.push(json!({"Deleted": i.identity()}));
         }
         return Ok(Value::Array(out));
     }
@@ -1177,11 +1177,11 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     let mut out = Vec::new();
     for n in &names {
         engine.store.remove_image(&n.name)?;
-        engine.emit_image("untag", &n.config_digest, &n.name);
+        engine.emit_image("untag", n.identity(), &n.name);
         out.push(json!({"Untagged": n.name}));
     }
-    engine.emit_image("delete", &i.config_digest, &i.name);
-    out.push(json!({"Deleted": i.config_digest}));
+    engine.emit_image("delete", i.identity(), &i.name);
+    out.push(json!({"Deleted": i.identity()}));
     Ok(Value::Array(out))
 }
 
@@ -1253,7 +1253,7 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
     })?;
     let name = target.short();
     engine.store.put_image(i.tagged(name.clone()))?;
-    engine.emit_image("tag", &i.config_digest, &name);
+    engine.emit_image("tag", i.identity(), &name);
     Ok(Some(name))
 }
 
@@ -1279,7 +1279,7 @@ fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut
         Ok(images) => {
             http::begin_stream(w, 200, "application/json")?;
             for i in &images {
-                engine.emit_image("load", &i.config_digest, &i.name);
+                engine.emit_image("load", i.identity(), &i.name);
                 let line = if i.is_dangling() { format!("Loaded image ID: {}\n", i.name) } else { format!("Loaded image: {}\n", i.name) };
                 http::chunk(w, format!("{}\n", json!({"stream": line})).as_bytes())?;
             }
@@ -1384,8 +1384,8 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
         // As moby's import unpacks what it made, and fails with the image
         // recorded when that fails.
         engine.unpack(&image).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("failed to unpack image: {e}"))))?;
-        engine.emit_image("import", &config_digest, &name);
-        Ok(config_digest)
+        engine.emit_image("import", image.identity(), &name);
+        Ok(image.identity().to_owned())
     })();
     match result {
         Ok(id) => {
@@ -1954,7 +1954,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
             line(json!({"status": format!("Digest: {}", image.index_digest.as_ref().unwrap_or(&image.digest))}));
             let status = if before.as_ref() == Some(&target(&image)) { "Image is up to date" } else { "Downloaded newer image" };
             line(json!({"status": format!("Status: {status} for {}", image.name)}));
-            engine.emit_image("pull", &image.config_digest, &image.name);
+            engine.emit_image("pull", image.identity(), &image.name);
             crate::diag::info!("image pulled", image = reference.short(), ms = began.elapsed().as_millis());
             Ok(())
         }
@@ -2651,6 +2651,7 @@ fn declared(body: &Value, image_cfg: &Value, image_manifest: Option<Value>) -> D
         stop_signal: [&body["StopSignal"], &image_cfg["config"]["StopSignal"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty()).unwrap_or_default().to_owned(),
         binds: host["Binds"].is_array().then(|| strings(&host["Binds"]).unwrap_or_default()),
         volumes_from: host["VolumesFrom"].is_array().then(|| strings(&host["VolumesFrom"]).unwrap_or_default()),
+        image_target: None,
         image_manifest,
     }
 }
@@ -3182,7 +3183,8 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => fallback.to_owned(),
     };
-    let declared = declared(&body, &image_cfg, manifest_descriptor(engine, std::slice::from_ref(&image), &image.config_digest));
+    let mut declared = declared(&body, &image_cfg, manifest_descriptor(engine, std::slice::from_ref(&image), &image.config_digest));
+    declared.image_target = Some(image.identity().to_owned());
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
@@ -3799,7 +3801,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     // moby's ancestor filter: each value an image, looked up as `GetImage`
     // looks one up (one that names none is passed over), and the
     // containers made from one of them.
-    let ancestors: Option<Vec<String>> = f.values("ancestor").map(|v| v.iter().filter_map(|a| find_image(engine, a).ok()).map(|i| i.config_digest).collect());
+    let ancestors: Option<Vec<_>> = f.values("ancestor").map(|v| v.iter().filter_map(|a| find_image(engine, a).ok()).collect());
     let mut rows = engine.each(|c| {
         if !all && !c.status.running_for_docker() {
             return None;
@@ -3811,7 +3813,9 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             && f.labels(&labels)
             && f.any("status", |v| v == state_word(c))
             && f.any("exited", |v| c.status == Status::Exited && v.parse() == Ok(c.exit_code))
-            && ancestors.as_ref().is_none_or(|ids| ids.contains(&c.spec.image_id))
+            && ancestors.as_ref().is_none_or(|images| images.iter().any(|i| {
+                c.spec.declared.image_target.as_deref().map_or(i.config_digest == c.spec.image_id, |target| target == i.identity())
+            }))
             && f.any("network", |v| net.is_some_and(|n| n.name == v || n.id.starts_with(v)))
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
             && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()));
@@ -3822,7 +3826,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "Id": c.id,
             "Names": [format!("/{}", c.name)],
             "Image": c.spec.image,
-            "ImageID": c.spec.image_id,
+            "ImageID": c.spec.display_image_id(),
             "Command": c.argv().join(" "),
             "Created": time::unix(c.created),
             "State": state_word(c),
@@ -3849,21 +3853,20 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             let h = health.get(&c.id);
             row["Health"] = json!({"Status": h.map_or("none", |h| h.status.as_str()), "FailingStreak": h.map_or(0, |h| h.failing_streak)});
         }
-        Some((c.created, row))
+        Some((c.created, row, c.spec.image_id.clone()))
     });
-    if req.api_at_least("1.48") && rows.iter().any(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
+    if req.api_at_least("1.48") && rows.iter().any(|(_, row, _)| row.get("ImageManifestDescriptor").is_none()) {
         let images = engine.store.images().unwrap_or_default();
         let mut descriptors: HashMap<String, Option<Value>> = HashMap::new();
-        for (_, row) in rows.iter_mut().filter(|(_, row)| row.get("ImageManifestDescriptor").is_none()) {
-            let config = row["ImageID"].as_str().unwrap_or_default().to_owned();
-            if let Some(d) = descriptors.entry(config.clone()).or_insert_with(|| manifest_descriptor(engine, &images, &config)) {
+        for (_, row, config) in rows.iter_mut().filter(|(_, row, _)| row.get("ImageManifestDescriptor").is_none()) {
+            if let Some(d) = descriptors.entry(config.clone()).or_insert_with(|| manifest_descriptor(engine, &images, config)) {
                 row["ImageManifestDescriptor"] = d.clone();
             }
         }
     }
     // Docker leaves out a size of 0.
     if let Some(sizes) = &sizes {
-        for (_, row) in &mut rows {
+        for (_, row, _) in &mut rows {
             if let Some(&(rw, root)) = row["Id"].as_str().and_then(|id| sizes.get(id)) {
                 for (key, bytes) in [("SizeRw", rw), ("SizeRootFs", root)] {
                     if bytes > 0 {
@@ -3878,7 +3881,7 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     if let Some(n) = limit {
         rows.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
-    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, v)| v).collect()), shape: &shape::CONTAINER_LIST })
+    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, v, _)| v).collect()), shape: &shape::CONTAINER_LIST })
 }
 
 fn inspect(c: &Container) -> Value {
@@ -3902,7 +3905,7 @@ fn inspect(c: &Container) -> Value {
             "StartedAt": when(c.started),
             "FinishedAt": when(c.finished),
         },
-        "Image": c.spec.image_id,
+        "Image": c.spec.display_image_id(),
         // Host files and a network namespace ctrs does not keep on the host:
         // empty, as Docker shows a field it has no value for.
         "ResolvConfPath": "",
@@ -5735,8 +5738,16 @@ mod network_option_tests {
                 "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
             })
         };
+        let mut restored = record("restored-old", json!({}));
+        restored["spec"]["image_id"] = json!("sha256:old");
+        let image = json!({
+            "name": "app:latest", "digest": "sha256:manifest", "root": "sha256:index", "config_digest": "sha256:old",
+            "layers": [], "size": 0, "platform": "linux/arm64", "pulled_at": 0, "config": {}
+        });
+        store.put_image(serde_json::from_value(image).unwrap()).unwrap();
         let records = json!([
-            record("recorded", json!({"binds": ["data:/data", "/srv:/srv:ro"], "volumes_from": ["db:ro"], "image_manifest": descriptor})),
+            restored,
+            record("recorded", json!({"binds": ["data:/data", "/srv:/srv:ro"], "volumes_from": ["db:ro"], "image_target": "sha256:target", "image_manifest": descriptor})),
             record("emptied", json!({"binds": [], "volumes_from": []})),
             record("legacy", json!({"port_bindings": {}})),
         ]);
@@ -5746,6 +5757,11 @@ mod network_option_tests {
         let (recorded, emptied, legacy) = (inspected("recorded"), inspected("emptied"), inspected("legacy"));
         assert_eq!(recorded["HostConfig"]["Binds"], json!(["data:/data", "/srv:/srv:ro"]));
         assert_eq!(recorded["HostConfig"]["VolumesFrom"], json!(["db:ro"]));
+        assert_eq!(recorded["Image"], "sha256:target");
+        assert_eq!(inspected("restored-old")["Image"], "sha256:index");
+        assert_eq!(legacy["Image"], "sha256:x");
+        let rows = list(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()).at_api("1.54"), &engine).unwrap().value;
+        assert!(rows.as_array().unwrap().iter().any(|row| row["ImageID"] == "sha256:target"));
         assert_eq!(recorded["ImageManifestDescriptor"], descriptor, "the image store holds no image, so this is the record's");
         assert_eq!((&emptied["HostConfig"]["Binds"], &emptied["HostConfig"]["VolumesFrom"]), (&json!([]), &json!([])), "an empty list is echoed as moby echoes it");
         assert_eq!((&legacy["HostConfig"]["Binds"], &legacy["HostConfig"]["VolumesFrom"]), (&Value::Null, &Value::Null));
@@ -6186,13 +6202,19 @@ mod platform_archive_tests {
         let (engine, dir, _mp) = loaded("metatag");
         // The platform the record is not for: the fixture's configs name no layers,
         // which the record's own platform's inspect refuses.
-        let own = engine.store.find("metatag:latest").unwrap().unwrap().platform;
+        let stored = engine.store.find("metatag:latest").unwrap().unwrap();
+        let (status, body) = request(&engine, "GET", "/v1.54/images/json", b"");
+        assert_eq!(status, 200);
+        let images: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(images[0]["Id"], stored.root.as_deref().unwrap());
+        let own = stored.platform;
         let other = if own == "linux/arm64" { "amd64" } else { "arm64" };
         let query = platform_query(&format!(r#"{{"os":"linux","architecture":"{other}"}}"#));
         for version in ["v1.49", "v1.54"] {
             let (status, body) = request(&engine, "GET", &format!("/{version}/images/metatag:latest/json?platform={query}"), b"");
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             let image: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(image["Id"], image["Descriptor"]["digest"]);
             let tagged = image["Metadata"]["LastTagTime"].as_str().unwrap_or_else(|| panic!("{version}: {image}"));
             assert!(tagged.len() >= 20 && tagged.ends_with('Z') && tagged.as_bytes()[4] == b'-', "{version}: {tagged}");
         }

@@ -11,7 +11,7 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (`release-4a262b94` qualified on macOS arm64; Linux amd64 had one ECR 429 blocker, since fixed by CTRS-253), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed), #126 (CTRS-257 evidence gate in XSH, CTRS-258 build-container caches), #127 (CTRS-253, 255, 256), #128 (CTRS-252), #129 (CTRS-254: build context 0.79× at the default log level) and #130 (the bench harness test that broke main CI). Open, each with its blocker:
 
 - CTRS-11: OrbStack is not installed on m1-max, so the W1 run cannot start. L1 needs an SSH entry for the Ubuntu AWS host.
-- CTRS-150, CTRS-178: owner decisions recorded in their tickets (macOS verifier route; image ID policy).
+- CTRS-150 awaits the macOS verifier decision. CTRS-178 now follows Docker target IDs and accepts legacy config IDs. Verify the transition during release qualification.
 - CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
 1. **Cut the next release and move the hosts to it (owner approval).** `release-4a262b94` qualified on macOS arm64 (e2e 626/0/0, semantics 968/4/1 against Docker's 938/33/2, restart 4/0/0; [evidence](evidence/release-4a262b94-qualification-2026-12-18.md)). Main has since gained protocol 13 and the fixes above, so qualify a release cut from main in the four cells of [release qualification](development.md#release-qualification) rather than move hosts to `release-4a262b94`. The release's guest job must prove the buildlib kernel fetch (CTRS-16) on ubuntu-26.04-arm. The Linux arm64 cell still has no non-ctrs Docker Engine on an ARM64 host. The next release can drop the zip assets: usr installs the tar.xz ones.
@@ -23,7 +23,7 @@ Observed, not yet a ticket: on threadripper under load, a buildkit builder stall
 Deferred or excluded:
 
 - **Performance reopened by the owner (2026-12-18).** The [native performance campaign](#campaign-native-performance) resumes at its resume state (L1 first) with CTRS-11; CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
-- Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150 and CTRS-178.
+- Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150.
 - Kubernetes stays excluded.
 - Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
 ## Campaign: Docker replacement compatibility
