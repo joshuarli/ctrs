@@ -536,3 +536,11 @@ The 2026-11-20 watch-recovery e2e run reported `refusing to remove a path outsid
   - Time per connection: 868 µs against 777 µs, ratio 0.895 (CI 0.852 to 0.951).
   - So the fallback carries bulk data at about a third of a NAT leg's rate, and opens connections slightly faster.
   - The pre-D28 route, a host-initiated vsock stream, was removed for stalling the VM and could be reached only by a source edit, so it was not timed.
+- **CTRS-254: build context transfer was bound by an 8 KiB socket pair, and at debug level by per-frame log lines.**
+  - Profile (m1-max, temporary timers in the `/session` sender and the dial-stdio stdin pump, default log level): of about 2.0 s per 256 MiB context, the sender spent 1.36 s blocked writing into the `UnixStream::pair` between the proxy and the dial-stdio exec. macOS gives that pair 8 KiB each way, so the pump read about 4.4 KiB at a time and sent 61,000 `Input` messages per context. Window waits took under 10 ms.
+  - The 5.3 to 9.2 s that CTRS-140 recorded ran with `CTRS_LOG=debug`. The proxy then logged three events per 16 KiB h2 frame, about 66,000 redacted JSON lines per context, which alone took the transfer from about 1.8 s to about 7 s.
+  - Fix: `builder::buildkit_pair` gives both ends of the pair `INPUT_WINDOW` (4 MiB) of send and receive buffer, and the per-frame debug events are gone; the reset warning keeps its byte and window counts. No wire or on-disk change.
+  - Result, two disposable engines on m1-max (`af1ba36` against the fix, guest built from `af1ba36`), each timed run `docker buildx build --output type=cacheonly` of a fresh 256 MiB random file, 10 ABBA pairs, `perf-gate-ready` passing before and after each cohort:
+    - Default log level: median wall time 1,870 ms against 1,458 ms, paired ratio 0.791 (bootstrap 95% CI 0.671 to 0.813); BuildKit's `transferring context` 1.55 s against 1.20 s, ratio 0.750 (CI 0.710 to 0.800), about 225 MB/s.
+    - `CTRS_LOG=debug`: 7,130 ms against 1,454 ms, ratio 0.206 (CI 0.156 to 0.228).
+  - What limits it now: the sender spends most of the transfer waiting on the client socket, which buildx fills about 6 KiB per read, its own 8 KiB macOS send buffer. Widening ctrs's end of that socket changed nothing.

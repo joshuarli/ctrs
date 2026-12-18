@@ -55,15 +55,6 @@ Next: 259
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-254 · P4 · Build context transfer runs at about 30 to 50 MB/s
-
-- **Area:** perf · builder
-- **Where:** `crates/ctrs/src/daemon/buildgrpc.rs` (`/session` proxy), `crates/ctrs/src/daemon/builder.rs` (`dial`)
-- **Problem:** On m1-max, `docker buildx build` reports `transferring context` for a fresh 256 MiB context at 5.3 to 9.2 s. That is the same over `buildctl dial-stdio` and over a guest relay straight to buildkitd's socket (CTRS-140, docs/decisions.md 2026-12-18), while the same VM receives a 112 MB layer in under 0.8 s. So the limit is somewhere other than the route between the host and the builder.
-- **Recommendation:** Profile one context upload across the client's `/session` stream, ctrs's proxy and buildkitd's filesync, and look at HTTP/2 flow-control windows and the per-message round trips. Compare with Docker Desktop or OrbStack on the same Mac. Acceptance: the median of 10 gated ABBA pairs of a fresh 256 MiB context drops, by a strict win (ratio ≤ 0.95), against the current route.
-- **Fix with:** make-it-fast
-- **Effort:** M
-
 ### CTRS-255 · P3 · exec, pull and build still wait while the data disk waits for Mac space
 
 - **Area:** engine · data disk (macOS)
