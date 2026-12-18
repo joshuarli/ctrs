@@ -633,6 +633,73 @@ mod tests {
         assert!(kernel_docker_args("KPAGES=4k", "c:/build", Path::new("/s"), &bare, Path::new("/o")).is_err());
     }
 
+    /// The cached kernel tree after a patch's text changes (CTRS-256): the build used to reverse
+    /// the current patches from the tree and then apply them, which fails once the text differs
+    /// from what was applied. Runs the patch step of build.sh on a small tree.
+    #[test]
+    fn a_cached_kernel_tree_is_rebuilt_when_a_patch_changes() {
+        // The Alpine image CI tests the Linux crates in has no patch; the macOS job runs this.
+        if Command::new("patch").arg("--version").output().is_err() {
+            eprintln!("skipped: patch is not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("xtask-kernel-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (build, inputs, src) = (dir.join("build"), dir.join("inputs"), dir.join("src"));
+        let tree = dir.join("tree/linux-9.9");
+        for d in [&build, &inputs, &src.join("patches"), &tree.join("scripts")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(tree.join("Makefile"), "all:\n").unwrap();
+        fs::write(tree.join("scripts/Kbuild.include"), "").unwrap();
+        fs::write(tree.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let tar = Command::new("tar").arg("cJf").arg(inputs.join("linux-9.9.tar.xz")).arg("-C").arg(dir.join("tree")).arg("linux-9.9").status().unwrap();
+        assert!(tar.success());
+        // Patch 2 changes the file patch 1 creates, as the real series does.
+        let first = |two: &str, line: &str| {
+            format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+{two}\n three\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+{line}\n")
+        };
+        let second = |from: &str, to: &str| format!("--- a/new.txt\n+++ b/new.txt\n@@ -1,2 +1,2 @@\n a\n-{from}\n+{to}\n");
+        let write_patches = |one: String, two: String| {
+            fs::write(src.join("patches/0001-first.patch"), one).unwrap();
+            fs::write(src.join("patches/0002-second.patch"), two).unwrap();
+        };
+        let patch_step = || {
+            let out = Command::new("sh")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest/kernel/build.sh"))
+                .env("KVER", "9.9")
+                .env("CTRS_KERNEL_PATCHES_ONLY", "1")
+                .env("CTRS_KERNEL_BUILD", &build)
+                .env("CTRS_KERNEL_INPUTS", &inputs)
+                .env("CTRS_KERNEL_SRC", &src)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        };
+        let read = |file: &str| fs::read_to_string(build.join("linux-9.9").join(file)).unwrap();
+
+        write_patches(first("TWO", "b"), second("b", "B"));
+        patch_step();
+        assert_eq!((read("a.txt").as_str(), read("new.txt").as_str()), ("one\nTWO\nthree\n", "a\nB\n"));
+        // Build output in the tree survives a build whose patches have not changed.
+        fs::write(build.join("linux-9.9/built.o"), "object").unwrap();
+        patch_step();
+        assert_eq!(read("built.o"), "object", "the cached tree is kept while its patches are the same");
+
+        write_patches(first("second", "beta"), second("beta", "BETA"));
+        patch_step();
+        assert_eq!((read("a.txt").as_str(), read("new.txt").as_str()), ("one\nsecond\nthree\n", "a\nBETA\n"));
+        assert!(!build.join("linux-9.9/built.o").exists(), "a changed series rebuilds from the pristine tarball");
+
+        // A tree cached before the stamp existed is extracted again, not trusted.
+        fs::remove_file(build.join("linux-9.9.patches")).unwrap();
+        fs::write(build.join("linux-9.9/built.o"), "object").unwrap();
+        patch_step();
+        assert_eq!(read("new.txt"), "a\nBETA\n");
+        assert!(!build.join("linux-9.9/built.o").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn arch_aliases() {
         for (given, want) in [

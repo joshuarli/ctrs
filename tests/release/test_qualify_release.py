@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -424,6 +425,39 @@ class HubBudget(unittest.TestCase):
             port = closed.getsockname()[1]
         with mock.patch.object(q, "HUB_TOKEN_URL", f"http://127.0.0.1:{port}/token"):
             self.assertRegex(q.hub_budget(timeout=5), r"^unknown \(")
+
+
+class MacPlugins(Scratch):
+    FAKE = ("import os, sys\n"
+            "plugin = os.path.join(os.environ['DOCKER_CONFIG'], 'cli-plugins', 'docker-' + sys.argv[1])\n"
+            "if not os.access(plugin, os.X_OK):\n"
+            "    sys.exit('docker: unknown command: docker ' + sys.argv[1])\n"
+            "os.execv(plugin, [plugin, *sys.argv[1:]])\n")
+
+    def link(self, broken: str = "") -> None:
+        docker, plugins, config = self.dir / "docker", self.dir / "plugins", self.dir / "config"
+        docker.write_text(f"#!{sys.executable}\n{self.FAKE}")
+        (config / "cli-plugins").mkdir(parents=True)
+        plugins.mkdir()
+        for name in ("compose", "buildx"):
+            if name == broken:
+                (plugins / f"docker-{name}").symlink_to(self.dir / "removed" / f"docker-{name}")
+            else:
+                (plugins / f"docker-{name}").write_text("#!/bin/sh\necho \"$0 $*\"\n")
+        for script in (docker, *(p for p in plugins.iterdir() if not p.is_symlink())):
+            script.chmod(0o755)
+        q.link_plugins(str(docker), plugins, {"DOCKER_CONFIG": str(config), "PATH": os.environ["PATH"]})
+
+    def test_links_plugins_that_run(self) -> None:
+        self.link()
+        self.assertEqual(sorted(p.name for p in (self.dir / "config/cli-plugins").iterdir()), ["docker-buildx", "docker-compose"])
+
+    def test_refuses_a_plugin_that_does_not_run(self) -> None:
+        for name in ("compose", "buildx"):
+            with self.subTest(name), self.assertRaisesRegex(q.Refused, f"docker-{name} from .* does not run.*unknown command"):
+                self.link(broken=name)
+            for path in ("plugins", "config"):
+                shutil.rmtree(self.dir / path)
 
 
 class LinuxCell(Scratch):

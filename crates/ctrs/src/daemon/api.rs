@@ -1784,6 +1784,11 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
         http::error(w, 400, &format!("invalid platform {p:?}: want os/arch (e.g. linux/arm64, linux/amd64)"))?;
         return Ok(Next::KeepAlive);
     }
+    // A pull unpacks into the VM, which waits for the Mac's space (CTRS-255).
+    if let Err(e) = engine.check_mac_space() {
+        error(w, Error::Io(e))?;
+        return Ok(Next::KeepAlive);
+    }
     // Every tag is listed first, so a repository the registry lacks fails
     // the request itself, as dockerd's does.
     let tags = if all_tags {

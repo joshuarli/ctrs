@@ -2852,7 +2852,7 @@ impl Engine {
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
-        if let Err(e) = crate::data_disk::check_writable(self.store.root()) {
+        if let Err(e) = self.check_mac_space() {
             let e = Error::Io(e);
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
@@ -4234,6 +4234,15 @@ impl Engine {
         known
     }
 
+    /// Refuses work that makes the VM write while the Mac's disk is short of
+    /// space (CTRS-249, CTRS-255): once its writes wait, so does whatever the
+    /// guest agent does on the data disk, and its one request loop answers
+    /// nothing else. A container start, a user's exec, a pull and a build
+    /// each call this before they ask the VM for anything.
+    pub fn check_mac_space(&self) -> io::Result<()> {
+        crate::data_disk::check_writable(self.store.root())
+    }
+
     /// `docker exec` step one: record what to run.
     pub fn exec_create(&self, key: &str, config: ExecConfig) -> Result<String, Error> {
         let mut st = self.lock();
@@ -4257,6 +4266,12 @@ impl Engine {
         }
         if config.argv.is_empty() {
             return Err(Error::BadRequest("no exec command specified".into()));
+        }
+        // The engine's own execs (the builder's, the health checks') are not refused.
+        if !config.internal {
+            drop(st);
+            self.check_mac_space().map_err(Error::Io)?;
+            st = self.lock();
         }
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
@@ -4317,7 +4332,11 @@ impl Engine {
         if !config.internal {
             self.emit_container(&format!("exec_start: {}", exec_command(&config.argv)), &container_id, &[("execID", exec_id.to_owned())]);
         }
-        let started = self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2);
+        // An exec created before the Mac filled is refused too.
+        let started = match if config.internal { Ok(()) } else { self.check_mac_space() } {
+            Ok(()) => self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2),
+            Err(e) => Err(e),
+        };
         if let Ok(pid) = started
             && let Some(x) = self.lock().execs.get_mut(exec_id).filter(|x| x.exit_code.is_none()) {
                 x.pid = pid;

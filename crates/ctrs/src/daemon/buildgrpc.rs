@@ -1440,7 +1440,11 @@ fn relay_c2b_run<R: Read>(
                         let msg = &buf[..take];
                         let rest = &buf[take..];
                         let mut targets = Vec::new();
-                        let plan = if msg.len() >= 5 && msg[0] == 0 {
+                        // BuildKit writes to the VM's data disk, which waits for the Mac's space (CTRS-255).
+                        let mac_full = if solves.get(&f.sid) == Some(&true) { engine.check_mac_space().err() } else { None };
+                        let plan = if let Some(e) = mac_full {
+                            SolvePlan::Refuse(e.to_string())
+                        } else if msg.len() >= 5 && msg[0] == 0 {
                             let mut mirror = || {
                                 let target = super::mirror::push_target(&engine);
                                 targets.extend(target.as_ref().map(|t| t.repo.clone()));

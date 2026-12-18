@@ -573,6 +573,17 @@ def images_file(args: argparse.Namespace) -> Path | None:
     return images
 
 
+def link_plugins(docker: str, plugins: Path, env: dict[str, str]) -> None:
+    """Links PLUGINS' docker-* files into the cell's DOCKER_CONFIG; refuses unless compose and buildx run from there."""
+    for plugin in sorted(plugins.glob("docker-*")):
+        (Path(env["DOCKER_CONFIG"]) / "cli-plugins" / plugin.name).symlink_to(plugin.resolve())
+    for name in ("compose", "buildx"):
+        try:
+            run([docker, name, "version"], env, timeout=60)
+        except Refused as e:
+            raise Refused(f"docker-{name} from {plugins} does not run, so the suites' {name} checks cannot: {e}") from e
+
+
 def macos(args: argparse.Namespace) -> int:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise Refused("the macos cell runs on Apple silicon")
@@ -591,18 +602,17 @@ def macos(args: argparse.Namespace) -> int:
     sockets = Path.home() / ".s" / f"rq{os.getpid()}"
     cand, ref_sock = sockets / "c.sock", sockets / "r.sock"
     tmp, config, tools = work / "tmp", work / "docker", work / "bin"
-    for d in (sockets, tmp, config / "cli-plugins", tools, work / "home"):
-        d.mkdir(parents=True, exist_ok=d == sockets)
+    for d in (tmp, config / "cli-plugins", tools, work / "home"):
+        d.mkdir(parents=True)
     (tools / "docker").symlink_to(docker)
     (tools / "python3").symlink_to(Path(sys.executable).resolve())
-    plugins = Path(args.plugins or Path.home() / ".docker/cli-plugins")
-    for plugin in sorted(plugins.glob("docker-*")):
-        (config / "cli-plugins" / plugin.name).symlink_to(plugin.resolve())
     env = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL")}
     env.update(HOME=str(work / "home"), TMPDIR=str(tmp), DOCKER_CONFIG=str(config),
                PATH=os.pathsep.join([str(tools), str(release / MAC), *system_path()]),
                CTRS_BINARY=str(ctrs), CTRS_DATA_DIR=str(work / "data"), CTRS_STATE_DIR=str(work / "state"),
                CTRS_SOCKET=str(cand), CTRS_GUEST_DIR=str(guest), CTRS_CPUS="4", CTRS_MEMORY_MIB="8192")
+    link_plugins(docker, Path(args.plugins or Path.home() / ".docker/cli-plugins"), env)
+    sockets.mkdir(parents=True, exist_ok=True)
     on_cand = [docker, "-H", f"unix://{cand}"]
     ref = f"rq{os.getpid()}-ref"
     relay = None
