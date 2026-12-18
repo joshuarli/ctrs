@@ -80,6 +80,15 @@ RUST
 RUSTC_WRAPPER='' CARGO_ENCODED_RUSTFLAGS='' rustc --edition=2024 --target aarch64-unknown-linux-musl -C linker=rust-lld -O "$ROOT/watch-probe.rs" -o "$ROOT/watch-probe" || exit 1
 printf 'fixture: %s\n' "$ROOT"
 FAIL=0
+# A running container keeps the VM awake (CTRS_IDLE_SECS, 60 s by default). The
+# VM powering off during the 200,000-name rename would make its next boot
+# rewrite vm-console.log, which the degradation checks read by byte offset.
+KEEPALIVE=$(docker run -d --name "wr-keepalive-$$" alpine sleep 86400) || { echo "FAIL: keepalive container start"; exit 1; }
+CREATED_CONTAINERS+=("$KEEPALIVE")
+BOOT_ID=$(docker exec "$KEEPALIVE" cat /proc/sys/kernel/random/boot_id) || BOOT_ID=
+if [ -z "$BOOT_ID" ]; then echo "FAIL: cannot read the guest boot id"; exit 1; fi
+# True while the VM is the one the offsets were taken in: a reboot kills the keepalive container.
+same_boot() { [ "$(docker exec "$KEEPALIVE" cat /proc/sys/kernel/random/boot_id 2>/dev/null)" = "$BOOT_ID" ]; }
 for CASE in host-loss guest-overflow; do
   if [ -n "${CTRS_WATCH_CASE:-}" ] && [ "$CTRS_WATCH_CASE" != "$CASE" ]; then continue; fi
   ADDED=
@@ -231,7 +240,9 @@ PY2
       if tail -c +"$CONSOLE_OFFSET" "$DATA/vm-console.log" | rg -q 'host change events did not fit; the share is rescanned'; then break; fi
       sleep .1
     done
-    if ! tail -c +"$CONSOLE_OFFSET" "$DATA/vm-console.log" | rg -q 'host change events did not fit; the share is rescanned'; then triggered=0; fi
+    if ! same_boot; then
+      echo "FAIL $CASE: the VM restarted during the case; vm-console.log was rewritten"; FAIL=1; triggered=0
+    elif ! tail -c +"$CONSOLE_OFFSET" "$DATA/vm-console.log" | rg -q 'host change events did not fit; the share is rescanned'; then triggered=0; fi
     # The daemon flushes the buffered gate events on the next FSEvents
     # callback, which can arrive after the guest's rescan. Wait for that
     # flush before asserting that each real event was captured.
@@ -489,7 +500,8 @@ LONG
       done
       if [ "$ready" != 1 ]; then echo "FAIL cap: degraded watch not ready"; FAIL=1
       else
-        if ! tail -c +"$CONSOLE_OFFSET" "$DATA/vm-console.log" | rg -q 'watched directory name retention exhausted'; then echo "FAIL cap: missing degradation log"; FAIL=1; fi
+        if ! same_boot; then echo "FAIL cap: the VM restarted during the case; vm-console.log was rewritten"; FAIL=1
+        elif ! tail -c +"$CONSOLE_OFFSET" "$DATA/vm-console.log" | rg -q 'watched directory name retention exhausted'; then echo "FAIL cap: missing degradation log"; FAIL=1; fi
         LOG_OFFSET=$(($(wc -c < "$LOG") + 1))
         touch "$GATE"
         printf 'changed\n' >> "$LARGE/$(python3 -c 'print("f000000" + "x" * 210)')"
