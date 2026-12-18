@@ -502,12 +502,20 @@ Actions jobs API, not the logs.
   each in one shard, and the musl matrix covers `linux/amd64` and `linux/arm64`.
   Its negative cases are `make test-ci` (`tests/ci/check_ci_evidence_test.xsh`), which the offline harness job
   runs. No branch protection requires `evidence` yet; that is an owner action.
-- Not reduced: the `arm64-compat-build` to qualification-case chain. It and the
-  `cross` halves are CPU-bound release builds from `cargo xtask linux`, which runs in
-  a container that fetches the pinned nightly and the git dependencies on every run
-  (about 60 s of each build) because `xtask` mounts only a Cargo registry volume;
-  mounting the git directory and rustup home there would shorten both (an `xtask/`
-  change). Running the cross case's three builds at once on the 4-vCPU runner took
+- `cargo xtask linux` runs in a container, and a CI runner starts with no Docker
+  volumes, so each build used to fetch the pinned nightly (12 s of rustup), the `xsh`
+  git dependency (42 s) and the `musl-dev` package (5 s) every run. `xtask` now mounts the
+  Cargo git directory (both architectures) and, for AMD64, a rustup home that holds the
+  pinned nightly (`RUSTUP_HOME=/ctrs-rustup`, its profile set to minimal as the image's
+  own home has it). Locally these are Docker volumes beside the registry volume
+  (`ctrs-cargo-git-<arch>`, `ctrs-rustup-amd64`). With `CTRS_LINUX_CACHE_DIR` set to an
+  absolute directory, each is a subdirectory there instead, and CI persists that
+  directory with `actions/cache` keyed by `Cargo.lock`, `rust-toolchain.toml` and
+  `xtask/src/main.rs` (which names the images and what is installed in them): the
+  exact inputs. `arm64-compat-build` and each `cross` half restore it, then hand it back
+  from root. `apk add musl-dev` is not cached; it is the 5 s that remain. The
+  compile of the workspace crates (about 160 s in `arm64-compat-build`) is the rest of
+  the chain. Running the cross case's three builds at once on the 4-vCPU runner took
   270 s against about 277 s one after another, so each half keeps them sequential.
 
 ## Release qualification

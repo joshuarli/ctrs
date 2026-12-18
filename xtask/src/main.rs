@@ -124,13 +124,53 @@ impl Arch {
         }
     }
 
-    /// The cargo cache for the Linux build (separate per architecture).
+    /// The cargo registry cache for the Linux build (separate per architecture).
     fn linux_cache(self) -> &'static str {
         match self {
             Arch::Arm64 => "ctrs-cargo-aarch64-musl",
             Arch::X86_64 => "ctrs-cargo-amd64",
         }
     }
+
+    /// The cargo git cache: the git dependencies' databases and checkouts.
+    fn linux_git_cache(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "ctrs-cargo-git-aarch64-musl",
+            Arch::X86_64 => "ctrs-cargo-git-amd64",
+        }
+    }
+}
+
+/// The AMD64 build container's rustup home: the pinned nightly lives here, so it is
+/// installed once per cache instead of on every run.
+const LINUX_RUSTUP_CACHE: &str = "ctrs-rustup-amd64";
+const LINUX_RUSTUP_HOME: &str = "/ctrs-rustup";
+
+/// Where a Linux build cache lives: the Docker volume `name`, or, when
+/// `CTRS_LINUX_CACHE_DIR` names a directory, that directory's `name` entry. A CI
+/// runner starts with no volumes, so it sets the variable and persists the
+/// directory with its cache action; a developer's volumes persist on their own.
+fn cache_source(dir: Option<&Path>, name: &str) -> String {
+    match dir {
+        Some(dir) => dir.join(name).display().to_string(),
+        None => name.to_string(),
+    }
+}
+
+/// `cache_source` for this process, creating the directory a bind mount needs.
+fn cache_mount(name: &str) -> io::Result<String> {
+    let dir = match std::env::var_os("CTRS_LINUX_CACHE_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(io::Error::other(format!("CTRS_LINUX_CACHE_DIR must be an absolute path, got {}", dir.display())));
+            }
+            fs::create_dir_all(dir.join(name))?;
+            Some(dir)
+        }
+        None => None,
+    };
+    Ok(cache_source(dir.as_deref(), name))
 }
 
 /// guest/out, where the kernel, initramfs and disk template land.
@@ -348,14 +388,16 @@ fn link_client_entrypoint(bin: &Path) -> io::Result<PathBuf> {
 /// natively (x86_64 under it compiles straight for x86_64); arm64 runs a
 /// pinned cross toolchain on the *build* platform — the compiler and build
 /// scripts run natively there, targeting aarch64 musl, never a target
-/// emulator for compilation. The cargo registry is cached per architecture.
+/// emulator for compilation. The cargo registry and git caches, and the AMD64
+/// build's rustup home, are cached per architecture (see `cache_source`).
 fn linux(root: &Path, arch: Arch) -> io::Result<()> {
     linux_build(root, arch)
 }
 
 fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
     let out = arch.linux_out();
-    let cache = arch.linux_cache();
+    let cache = cache_mount(arch.linux_cache())?;
+    let git_cache = cache_mount(arch.linux_git_cache())?;
     let commit = format!("CTRS_GIT_COMMIT={}", source_revision(root));
     /// The platform the Linux builds run on: the host's own architecture.
     /// The arm64 cross path runs the matching variant of the pinned
@@ -379,6 +421,8 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                 .args([
                     "-v",
                     &format!("{cache}:/root/.cargo/registry"),
+                    "-v",
+                    &format!("{git_cache}:/root/.cargo/git"),
                     "-w",
                     "/src",
                     "-e",
@@ -409,12 +453,17 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                 ]))?;
         }
         Arch::X86_64 => {
+            let rustup_cache = cache_mount(LINUX_RUSTUP_CACHE)?;
             run(Command::new("docker")
                 .args(["run", "--rm", "--platform", "linux/amd64", "-v"])
                 .arg(format!("{}:/src", root.display()))
                 .args([
                     "-v",
                     &format!("{cache}:/usr/local/cargo/registry"),
+                    "-v",
+                    &format!("{git_cache}:/usr/local/cargo/git"),
+                    "-v",
+                    &format!("{rustup_cache}:{LINUX_RUSTUP_HOME}"),
                     "-w",
                     "/src",
                     "-e",
@@ -427,10 +476,14 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                     // The user's global config injects a mold -B path; override it.
                     "-e",
                     "CARGO_ENCODED_RUSTFLAGS=",
+                    "-e",
+                    &format!("RUSTUP_HOME={LINUX_RUSTUP_HOME}"),
                     "rust:1.100.0-alpine@sha256:de1e0058543a81ed7b046629167db587c67a94bdf37cce14eb27f0ec83baaffb",
                     "sh",
                     "-c",
-                    "apk add -q musl-dev && cargo build --release -p ctrs -p ctrs-init",
+                    // The cached rustup home starts empty: the image's own home sets the
+                    // minimal profile, which the pinned nightly's install must keep.
+                    "set -e; rustup set profile minimal; apk add -q musl-dev && cargo build --release -p ctrs -p ctrs-init",
                 ]))?;
         }
     }
@@ -659,6 +712,16 @@ mod tests {
         }
         let e = parse("kernel", &args(&["--page-size", "64k"]), Arch::Arm64).unwrap_err();
         assert!(e.contains("64k") && e.contains("16k"), "{e}");
+    }
+
+    #[test]
+    fn cache_sources_are_volumes_unless_a_directory_is_named() {
+        assert_eq!(cache_source(None, "ctrs-cargo-amd64"), "ctrs-cargo-amd64");
+        assert_eq!(cache_source(Some(Path::new("/tmp/c")), "ctrs-cargo-amd64"), "/tmp/c/ctrs-cargo-amd64");
+        for arch in [Arch::Arm64, Arch::X86_64] {
+            assert_ne!(arch.linux_cache(), arch.linux_git_cache());
+        }
+        assert_ne!(Arch::Arm64.linux_git_cache(), Arch::X86_64.linux_git_cache());
     }
 
     #[test]
