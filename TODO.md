@@ -154,15 +154,6 @@ Next: 252
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-220 · P4 · Client rejects octal --umask values above 0777
-
-- **Area:** client
-- **Where:** `crates/ctrs/src/docker_client/commands/copts.rs` (`check_umask`)
-- **Problem:** The native client restricts `--umask` to 0000–0777. Docker CLI 29.10.0 accepted octal values above 0777 in the CTRS-189 comparison.
-- **Recommendation:** Match the pinned Docker CLI's parsing and range behavior, and cover the boundary with offline comparisons.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
 
 - **Area:** tests · bind mounts
