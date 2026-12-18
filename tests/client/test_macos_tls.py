@@ -17,7 +17,7 @@ import testca
 @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("DOCKER_CLI") and os.environ.get("CTRS_BIN"),
                      "requires macOS, DOCKER_CLI and CTRS_BIN")
 class PlatformTrust(unittest.TestCase):
-    def test_missing_issuer(self):
+    def test_missing_issuer(self) -> None:
         with tempfile.TemporaryDirectory(dir=scratch.root()) as directory:
             root = Path(directory)
             ca = testca.authority(root, "uninstalled CA")
@@ -30,7 +30,7 @@ class PlatformTrust(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
-                    def failure(*command):
+                    def failure(*command: str) -> str:
                         result = subprocess.run(
                             [*command, "-H", "unix:///nonexistent/engine.sock", "login",
                              "--username", "fixture", "--password-stdin", address],

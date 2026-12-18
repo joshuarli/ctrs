@@ -11,7 +11,6 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (`release-4a262b94` qualified on macOS arm64; Linux amd64 had one ECR 429 blocker, since fixed by CTRS-253), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed), #126 (CTRS-257 evidence gate in XSH, CTRS-258 build-container caches), #127 (CTRS-253, 255, 256), #128 (CTRS-252), #129 (CTRS-254: build context 0.79× at the default log level) and #130 (the bench harness test that broke main CI). Open, each with its blocker:
 
 - L1 needs an SSH entry for the Ubuntu AWS host.
-- CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
 1. **Sustained fleet use.** [Release 7d96729](https://github.com/joshuarli/ctrs/releases/tag/release-7d96729a1c1dbfd9c8843b26466eb4b8fa8c1a90) is installed on m1, m1-max and threadripper with matching protocol 13 assets. Check persistent workloads, named volumes and BuildKit cache reuse across upgrades. Capture stopped and never-started container records before the next maintenance window.
 2. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)). #131 took kache from its pinned release instead of a `cargo install` in each ARM64 qualification job: one run each, trigger-to-green 373 to 285 s, cross-amd64 255 to 192 s, the qualification cases 93–124 to 79–99 s. The workspace compile in the build job varies 116–158 s on identical inputs.
@@ -60,15 +59,16 @@ gate as the native client arrives.
 
 ### D2: Long Linux buildx load checkpoint
 
-[CTRS-248](../TODO.md#ctrs-248--p3--buildx---load-from-a-docker-container-builder-fails-after-a-long-layer-export) remains open. The current compatibility harness covers a small `--load` and a large OCI file export separately. The new fixture check ran without an engine: two 1 MiB streams matched SHA-256 `daa3f10e1a8b697514660905bee69cfbb0296fcef6b69658b222be86106f9f60`, gzip did not shrink them, and six invalid size inputs were rejected. This proves fixture generation, not ctrs or Docker behavior.
+CTRS-248 passed the 4 GiB acceptance case on Linux x86-64 with
+`release-7d96729` and Docker Engine 29.9.0. The earlier session expiry
+on 772088f under load averages of 100–190 did not reproduce at the lower
+load tested. No timeout change or alternate layer path was needed.
 
-On a disposable Linux x86-64 host with room for two engine stores, build
-caches, and exports, use already-running local Unix sockets for ctrs
-`release-772088ff6548ecde426e5b838601634e27076828` and Docker Engine 29
-with its containerd image store. Record the exact Docker patch version.
-Use the same CLI/buildx binaries and preloaded BuildKit image digest,
-a matched eight-CPU limit, and separate scratch client configs and
-explicit docker-container builders. Do not restart any live engine.
+For each engine, use a disposable single-node docker-container builder
+with the same BuildKit digest and an eight-CPU quota. Set `DOCKER_HOST`
+to that engine's local Unix socket, unset `DOCKER_CONTEXT`, and use a
+separate scratch `DOCKER_CONFIG`. Allow 60 GiB free for a paired run.
+Leave live daemons and selected builders alone.
 
 Materialize one 4 GiB input in a scratch build context. These constants
 are public, test-only fixture inputs, not credentials:
@@ -82,26 +82,17 @@ dd if=/dev/zero bs=1048576 count=4096 status=none |
 printf 'FROM scratch\nCOPY payload /ctrs248.bin\n' > Dockerfile
 ```
 
-Record the input bytes and digest. Run matched cold builds with
-`--platform linux/amd64 --provenance=false --progress=rawjson` and unique
-tags: first `--load`, then separate `--output type=docker,dest=…`, then
-`docker load -i` of the same reference export on both engines. Capture
-phase timings, exit/session errors, host load and archive bytes/digest.
-Verify the loaded tag and platform and stream the file out of a
-created-but-not-started container to verify its digest. Split results
-distinguish exporter failure from ingest failure; shared or combined-only
-failure does not establish root cause. The current cloud runner lacks
-both engines, so the paired run remains pending. macOS and heavyweight
-source-image rebuilds are deferred; this case does not require either.
+From the checkout root, set `CTRS_LOAD_BUILDER` to the builder name and
+`CTRS_LOAD_CONTEXT` to the fixture directory. Run
+`python3 -m unittest discover -s tests/qualification -p test_buildx_load.py`
+on both endpoints. The case checks the input, runs Buildx `--load`, checks
+the image platform and hashes the payload streamed out of a never-started
+container. Without a builder the case skips.
 
-A parked, unqualified fix hypothesis is on branch
-`fix/ctrs-248-load-session` (11f94fad): on a Linux host the engine sends a
-`LayerFetch` naming the store file instead of streaming the blob, so a long
-layer install no longer holds the agent control connection, and the agent
-verifies the file's SHA-256 before installing. It passes `cargo check` and
-the macOS `vmlink` tests; its Linux-only unit test and the paired run above
-have not run. Use the paired run to decide whether the branch addresses the
-failure before reviving it.
+If the session failure recurs, record the load and raw Buildx events.
+Compare cold `--output type=docker,dest=…` exports, then `docker load -i`
+on both engines using the same reference archive. Verify the payload
+again to separate export, ingest and combined-session failures.
 
 Replacement trial after D1 to D3: a frozen candidate runs the owner's projects through normal use, restart, sleep/wake, interrupted operations, persistence, export/restore and cleanup, then the long reliability leg. The engine trial can proceed before the native client is complete; C5 repeats the applicable workflows through `ctrs client` before claiming a replacement that needs no Docker CLI. Full-bind performance losses stay recorded separately.
 
