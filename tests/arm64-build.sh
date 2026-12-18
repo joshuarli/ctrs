@@ -840,8 +840,33 @@ case_cross() {
   out=$(cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo run -q -p xtask -- linux --arch 2>&1); rc=$?
   [ $rc = 2 ] && ok "--arch without a value refused with exit 2" || { miss "--arch without a value: exit $rc, output: $out"; cross_rc=1; }
 
+  # The three builds below are independent: each xtask build runs in its own
+  # container with its own target/ subdirectory and Cargo cache volume, and the
+  # example builds run in the buildx builder. They run together so the case costs
+  # about its slowest build rather than their sum; results are checked in the
+  # original order once all three have finished.
+  echo "-- starting the AMD64, ARM64 and example builds together"
+  local rust_tag="ctrsaccel/cross-rust:$$" cpp_tag="ctrsaccel/cross-cpp:$$"
+  local amd64_pid arm64_pid rust_pid="" cpp_pid="" amd64_rc arm64_rc rust_rc=0 cpp_rc=0 have_buildx=1
+  (cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo xtask linux) > "$SCRATCH/cross-amd64.log" 2>&1 &
+  amd64_pid=$!
+  (cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo xtask linux --arch arm64) > "$SCRATCH/cross-arm64.log" 2>&1 &
+  arm64_pid=$!
+  if "$D" buildx version >/dev/null 2>&1; then
+    DOCKER_BUILDKIT=1 "$D" buildx build --progress plain --no-cache --platform linux/arm64 --load -t "$rust_tag" -f "$ROOT/examples/cross/rust-musl/Dockerfile" "$ROOT/examples/cross/rust-musl" > "$SCRATCH/cross-rust.log" 2>&1 &
+    rust_pid=$!
+    DOCKER_BUILDKIT=1 "$D" buildx build --progress plain --no-cache --platform linux/arm64 --load -t "$cpp_tag" -f "$ROOT/examples/cross/c-cpp-musl/Dockerfile" "$ROOT/examples/cross/c-cpp-musl" > "$SCRATCH/cross-cpp.log" 2>&1 &
+    cpp_pid=$!
+  else
+    have_buildx=0
+  fi
+  wait "$amd64_pid"; amd64_rc=$?
+  wait "$arm64_pid"; arm64_rc=$?
+  if [ -n "$rust_pid" ]; then wait "$rust_pid"; rust_rc=$?; fi
+  if [ -n "$cpp_pid" ]; then wait "$cpp_pid"; cpp_rc=$?; fi
+
   echo "-- default Linux execution on an AMD64 host (bare xtask, no flag)"
-  if (cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo xtask linux) > "$SCRATCH/cross-amd64.log" 2>&1; then
+  if [ $amd64_rc = 0 ]; then
     ok "bare cargo xtask linux"
   else
     miss "bare cargo xtask linux (log: $SCRATCH/cross-amd64.log)"; cross_rc=1
@@ -853,7 +878,7 @@ case_cross() {
   [ "$machine" = 3e00 ] && ok "default AMD64 ctrs-init e_machine 0x3e00" || { miss "default AMD64 ctrs-init e_machine 0x$machine (want 0x3e00)"; cross_rc=1; }
 
   echo "-- explicit ARM64 output"
-  if (cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo xtask linux --arch arm64) > "$SCRATCH/cross-arm64.log" 2>&1; then
+  if [ $arm64_rc = 0 ]; then
     ok "cargo xtask linux --arch arm64"
   else
     miss "cargo xtask linux --arch arm64 (log: $SCRATCH/cross-arm64.log)"; cross_rc=1
@@ -864,17 +889,16 @@ case_cross() {
   [ "$machine" = b700 ] && ok "explicit ARM64 ctrs-init e_machine 0xb700" || { miss "explicit ARM64 ctrs-init e_machine 0x$machine (want 0xb700)"; cross_rc=1; }
 
   echo "-- examples cross-build on the build platform, never under a target emulator"
-  if ! "$D" buildx version >/dev/null 2>&1; then
+  if [ $have_buildx = 0 ]; then
     note_unavailable "cross: docker buildx not available for the example builds"
     return 1
   fi
-  local rust_tag="ctrsaccel/cross-rust:$$" cpp_tag="ctrsaccel/cross-cpp:$$"
-  if DOCKER_BUILDKIT=1 "$D" buildx build --progress plain --no-cache --platform linux/arm64 --load -t "$rust_tag" -f "$ROOT/examples/cross/rust-musl/Dockerfile" "$ROOT/examples/cross/rust-musl" > "$SCRATCH/cross-rust.log" 2>&1; then
+  if [ $rust_rc = 0 ]; then
     ok "rust-musl example built ($rust_tag)"
   else
     miss "rust-musl example build failed (log: $SCRATCH/cross-rust.log)"; tail -5 "$SCRATCH/cross-rust.log"; cross_rc=1
   fi
-  if DOCKER_BUILDKIT=1 "$D" buildx build --progress plain --no-cache --platform linux/arm64 --load -t "$cpp_tag" -f "$ROOT/examples/cross/c-cpp-musl/Dockerfile" "$ROOT/examples/cross/c-cpp-musl" > "$SCRATCH/cross-cpp.log" 2>&1; then
+  if [ $cpp_rc = 0 ]; then
     ok "c-cpp-musl example built ($cpp_tag)"
   else
     miss "c-cpp-musl example build failed (log: $SCRATCH/cross-cpp.log)"; tail -5 "$SCRATCH/cross-cpp.log"; cross_rc=1

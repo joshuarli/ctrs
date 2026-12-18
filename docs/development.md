@@ -463,6 +463,35 @@ discarded; the host must be quiet).
 `binfmt` handler-free proof is unavailable on hosts where the handlers
 are global; the runner fails closed under `--require-no-binfmt`.
 
+### CI critical path
+
+`.github/workflows/ci.yml` runs six jobs at once and a final `evidence` job. The goal is
+trigger-to-green under 8 minutes with warm caches; read per-step times from the
+Actions jobs API, not the logs.
+
+- `linux-musl` (x86_64 and ARM64) runs `scripts/ci/linux-musl.sh`: it builds the
+  canonical builder image with the runner's own Docker (no buildx builder, which
+  would export the whole image and load it back) and runs the workspace tests and the
+  privileged `ctrs-init` tests in it. `target/` and Cargo's registry and git caches
+  persist through one `actions/cache` entry keyed by `Cargo.lock`,
+  `rust-toolchain.toml` and the `Dockerfile` (which pins the builder image), so a
+  warm run compiles only the workspace crates. A change to any of the three starts
+  cold and saves a new entry. The tests themselves take about 30 s; compiling and
+  fetching dominated before.
+- The ARM64 qualification `cross` case builds the AMD64 engine, the ARM64 engine
+  and the two example images concurrently; the checks run in the same order after
+  all three finish.
+- `evidence` (`.github/workflows/scripts/check-ci-evidence.py`) runs even when a
+  job fails or is skipped. It fails unless every job of the workflow succeeded, the
+  qualification cases the workflow names are exactly `tests/arm64-build.sh --list`,
+  each in one shard, and the musl matrix covers `linux/amd64` and `linux/arm64`.
+  Its negative cases are `make test-ci` (`tests/ci`), which the offline harness job
+  runs. No branch protection requires `evidence` yet; that is an owner action.
+- Not yet reduced: the `arm64-compat-build` to qualification-case chain. `cargo xtask
+  linux` runs in a container that fetches the pinned nightly and the git dependencies
+  on every run, because `xtask` mounts only a Cargo registry volume; mounting the
+  git directory and rustup home there would shorten the chain (a `xtask/` change).
+
 ## Release qualification
 
 A release is qualified from the artifacts users install, not from a
