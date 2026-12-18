@@ -124,13 +124,53 @@ impl Arch {
         }
     }
 
-    /// The cargo cache for the Linux build (separate per architecture).
+    /// The cargo registry cache for the Linux build (separate per architecture).
     fn linux_cache(self) -> &'static str {
         match self {
             Arch::Arm64 => "ctrs-cargo-aarch64-musl",
             Arch::X86_64 => "ctrs-cargo-amd64",
         }
     }
+
+    /// The cargo git cache: the git dependencies' databases and checkouts.
+    fn linux_git_cache(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "ctrs-cargo-git-aarch64-musl",
+            Arch::X86_64 => "ctrs-cargo-git-amd64",
+        }
+    }
+}
+
+/// The AMD64 build container's rustup home: the pinned nightly lives here, so it is
+/// installed once per cache instead of on every run.
+const LINUX_RUSTUP_CACHE: &str = "ctrs-rustup-amd64";
+const LINUX_RUSTUP_HOME: &str = "/ctrs-rustup";
+
+/// Where a Linux build cache lives: the Docker volume `name`, or, when
+/// `CTRS_LINUX_CACHE_DIR` names a directory, that directory's `name` entry. A CI
+/// runner starts with no volumes, so it sets the variable and persists the
+/// directory with its cache action; a developer's volumes persist on their own.
+fn cache_source(dir: Option<&Path>, name: &str) -> String {
+    match dir {
+        Some(dir) => dir.join(name).display().to_string(),
+        None => name.to_string(),
+    }
+}
+
+/// `cache_source` for this process, creating the directory a bind mount needs.
+fn cache_mount(name: &str) -> io::Result<String> {
+    let dir = match std::env::var_os("CTRS_LINUX_CACHE_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(io::Error::other(format!("CTRS_LINUX_CACHE_DIR must be an absolute path, got {}", dir.display())));
+            }
+            fs::create_dir_all(dir.join(name))?;
+            Some(dir)
+        }
+        None => None,
+    };
+    Ok(cache_source(dir.as_deref(), name))
 }
 
 /// guest/out, where the kernel, initramfs and disk template land.
@@ -348,14 +388,16 @@ fn link_client_entrypoint(bin: &Path) -> io::Result<PathBuf> {
 /// natively (x86_64 under it compiles straight for x86_64); arm64 runs a
 /// pinned cross toolchain on the *build* platform — the compiler and build
 /// scripts run natively there, targeting aarch64 musl, never a target
-/// emulator for compilation. The cargo registry is cached per architecture.
+/// emulator for compilation. The cargo registry and git caches, and the AMD64
+/// build's rustup home, are cached per architecture (see `cache_source`).
 fn linux(root: &Path, arch: Arch) -> io::Result<()> {
     linux_build(root, arch)
 }
 
 fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
     let out = arch.linux_out();
-    let cache = arch.linux_cache();
+    let cache = cache_mount(arch.linux_cache())?;
+    let git_cache = cache_mount(arch.linux_git_cache())?;
     let commit = format!("CTRS_GIT_COMMIT={}", source_revision(root));
     /// The platform the Linux builds run on: the host's own architecture.
     /// The arm64 cross path runs the matching variant of the pinned
@@ -379,6 +421,8 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                 .args([
                     "-v",
                     &format!("{cache}:/root/.cargo/registry"),
+                    "-v",
+                    &format!("{git_cache}:/root/.cargo/git"),
                     "-w",
                     "/src",
                     "-e",
@@ -409,12 +453,17 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                 ]))?;
         }
         Arch::X86_64 => {
+            let rustup_cache = cache_mount(LINUX_RUSTUP_CACHE)?;
             run(Command::new("docker")
                 .args(["run", "--rm", "--platform", "linux/amd64", "-v"])
                 .arg(format!("{}:/src", root.display()))
                 .args([
                     "-v",
                     &format!("{cache}:/usr/local/cargo/registry"),
+                    "-v",
+                    &format!("{git_cache}:/usr/local/cargo/git"),
+                    "-v",
+                    &format!("{rustup_cache}:{LINUX_RUSTUP_HOME}"),
                     "-w",
                     "/src",
                     "-e",
@@ -427,10 +476,14 @@ fn linux_build(root: &Path, arch: Arch) -> io::Result<()> {
                     // The user's global config injects a mold -B path; override it.
                     "-e",
                     "CARGO_ENCODED_RUSTFLAGS=",
+                    "-e",
+                    &format!("RUSTUP_HOME={LINUX_RUSTUP_HOME}"),
                     "rust:1.100.0-alpine@sha256:de1e0058543a81ed7b046629167db587c67a94bdf37cce14eb27f0ec83baaffb",
                     "sh",
                     "-c",
-                    "apk add -q musl-dev && cargo build --release -p ctrs -p ctrs-init",
+                    // The cached rustup home starts empty: the image's own home sets the
+                    // minimal profile, which the pinned nightly's install must keep.
+                    "set -e; rustup set profile minimal; apk add -q musl-dev && cargo build --release -p ctrs -p ctrs-init",
                 ]))?;
         }
     }
@@ -580,6 +633,73 @@ mod tests {
         assert!(kernel_docker_args("KPAGES=4k", "c:/build", Path::new("/s"), &bare, Path::new("/o")).is_err());
     }
 
+    /// The cached kernel tree after a patch's text changes (CTRS-256): the build used to reverse
+    /// the current patches from the tree and then apply them, which fails once the text differs
+    /// from what was applied. Runs the patch step of build.sh on a small tree.
+    #[test]
+    fn a_cached_kernel_tree_is_rebuilt_when_a_patch_changes() {
+        // The Alpine image CI tests the Linux crates in has no patch; the macOS job runs this.
+        if Command::new("patch").arg("--version").output().is_err() {
+            eprintln!("skipped: patch is not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("xtask-kernel-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (build, inputs, src) = (dir.join("build"), dir.join("inputs"), dir.join("src"));
+        let tree = dir.join("tree/linux-9.9");
+        for d in [&build, &inputs, &src.join("patches"), &tree.join("scripts")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(tree.join("Makefile"), "all:\n").unwrap();
+        fs::write(tree.join("scripts/Kbuild.include"), "").unwrap();
+        fs::write(tree.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let tar = Command::new("tar").arg("cJf").arg(inputs.join("linux-9.9.tar.xz")).arg("-C").arg(dir.join("tree")).arg("linux-9.9").status().unwrap();
+        assert!(tar.success());
+        // Patch 2 changes the file patch 1 creates, as the real series does.
+        let first = |two: &str, line: &str| {
+            format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+{two}\n three\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+{line}\n")
+        };
+        let second = |from: &str, to: &str| format!("--- a/new.txt\n+++ b/new.txt\n@@ -1,2 +1,2 @@\n a\n-{from}\n+{to}\n");
+        let write_patches = |one: String, two: String| {
+            fs::write(src.join("patches/0001-first.patch"), one).unwrap();
+            fs::write(src.join("patches/0002-second.patch"), two).unwrap();
+        };
+        let patch_step = || {
+            let out = Command::new("sh")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest/kernel/build.sh"))
+                .env("KVER", "9.9")
+                .env("CTRS_KERNEL_PATCHES_ONLY", "1")
+                .env("CTRS_KERNEL_BUILD", &build)
+                .env("CTRS_KERNEL_INPUTS", &inputs)
+                .env("CTRS_KERNEL_SRC", &src)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        };
+        let read = |file: &str| fs::read_to_string(build.join("linux-9.9").join(file)).unwrap();
+
+        write_patches(first("TWO", "b"), second("b", "B"));
+        patch_step();
+        assert_eq!((read("a.txt").as_str(), read("new.txt").as_str()), ("one\nTWO\nthree\n", "a\nB\n"));
+        // Build output in the tree survives a build whose patches have not changed.
+        fs::write(build.join("linux-9.9/built.o"), "object").unwrap();
+        patch_step();
+        assert_eq!(read("built.o"), "object", "the cached tree is kept while its patches are the same");
+
+        write_patches(first("second", "beta"), second("beta", "BETA"));
+        patch_step();
+        assert_eq!((read("a.txt").as_str(), read("new.txt").as_str()), ("one\nsecond\nthree\n", "a\nBETA\n"));
+        assert!(!build.join("linux-9.9/built.o").exists(), "a changed series rebuilds from the pristine tarball");
+
+        // A tree cached before the stamp existed is extracted again, not trusted.
+        fs::remove_file(build.join("linux-9.9.patches")).unwrap();
+        fs::write(build.join("linux-9.9/built.o"), "object").unwrap();
+        patch_step();
+        assert_eq!(read("new.txt"), "a\nBETA\n");
+        assert!(!build.join("linux-9.9/built.o").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn arch_aliases() {
         for (given, want) in [
@@ -659,6 +779,16 @@ mod tests {
         }
         let e = parse("kernel", &args(&["--page-size", "64k"]), Arch::Arm64).unwrap_err();
         assert!(e.contains("64k") && e.contains("16k"), "{e}");
+    }
+
+    #[test]
+    fn cache_sources_are_volumes_unless_a_directory_is_named() {
+        assert_eq!(cache_source(None, "ctrs-cargo-amd64"), "ctrs-cargo-amd64");
+        assert_eq!(cache_source(Some(Path::new("/tmp/c")), "ctrs-cargo-amd64"), "/tmp/c/ctrs-cargo-amd64");
+        for arch in [Arch::Arm64, Arch::X86_64] {
+            assert_ne!(arch.linux_cache(), arch.linux_git_cache());
+        }
+        assert_ne!(Arch::Arm64.linux_git_cache(), Arch::X86_64.linux_git_cache());
     }
 
     #[test]

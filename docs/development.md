@@ -128,6 +128,12 @@ kernel, `guest/out/Image-16k`, beside the default one. Its config is
 builds in its own `ctrs-kbuild-16k` volume. Release artifacts do not include
 it.
 
+Each volume keeps its extracted, patched kernel tree between builds, with a
+stamp beside it that holds the digest of the patch series (names and text) the
+tree has. A build whose series differs, or whose tree has no stamp, extracts the
+pristine tarball again and applies the series, so editing a patch needs no manual
+volume removal; a build whose series is the same keeps the tree and its objects.
+
 The release workflow builds the arm64 guest assets at the release commit.
 It packages them with `.github/workflows/scripts/package-guest.py`, preserving
 the sparse disk template, as `ctrs-guest-aarch64.tar.xz` and, for installers
@@ -495,18 +501,29 @@ Actions jobs API, not the logs.
   the example images and their checks), each on its own runner; `--case cross` still
   runs both halves in one host. The halves were one job of about 330 s, the slowest
   after the musl fix.
-- `evidence` (`.github/workflows/scripts/check-ci-evidence.py`) runs even when a
+- `evidence` (`.github/workflows/scripts/check-ci-evidence.xsh`, XSH on the pinned runtime
+  `scripts/ci/xsh-runtime.lock` through `scripts/ci/xsh`, copies of usr's launcher and lock) runs even when a
   job fails or is skipped. It fails unless every job of the workflow succeeded, the
   qualification cases the workflow names are exactly `tests/arm64-build.sh --list`,
   each in one shard, and the musl matrix covers `linux/amd64` and `linux/arm64`.
-  Its negative cases are `make test-ci` (`tests/ci`), which the offline harness job
+  Its negative cases are `make test-ci` (`tests/ci/check_ci_evidence_test.xsh`), which the offline harness job
   runs. No branch protection requires `evidence` yet; that is an owner action.
-- Not reduced: the `arm64-compat-build` to qualification-case chain. It and the
-  `cross` halves are CPU-bound release builds from `cargo xtask linux`, which runs in
-  a container that fetches the pinned nightly and the git dependencies on every run
-  (about 60 s of each build) because `xtask` mounts only a Cargo registry volume;
-  mounting the git directory and rustup home there would shorten both (an `xtask/`
-  change). Running the cross case's three builds at once on the 4-vCPU runner took
+- `cargo xtask linux` runs in a container, and a CI runner starts with no Docker
+  volumes, so each build used to fetch the pinned nightly (12 s of rustup) and the `xsh`
+  git dependency (42 s) every run: 51 to 55 s from the image pull to the first crate compiled, in
+  three runs on `main`. `xtask` now mounts the
+  Cargo git directory (both architectures) and, for AMD64, a rustup home that holds the
+  pinned nightly (`RUSTUP_HOME=/ctrs-rustup`, its profile set to minimal as the image's
+  own home has it). Locally these are Docker volumes beside the registry volume
+  (`ctrs-cargo-git-<arch>`, `ctrs-rustup-amd64`). With `CTRS_LINUX_CACHE_DIR` set to an
+  absolute directory, each is a subdirectory there instead, and CI persists that
+  directory with `actions/cache` keyed by `Cargo.lock`, `rust-toolchain.toml` and
+  `xtask/src/main.rs` (which names the images and what is installed in them): the
+  exact inputs. `arm64-compat-build` and each `cross` half restore it, then hand it back
+  from root. With a cache hit the same span is 1 to 5 s (restoring the entry costs 7 to
+  8 s in `arm64-compat-build`, saving it 6 s on a miss); `apk add musl-dev` takes about 1 s
+  and is not cached. The compile of the workspace crates (116 to 158 s across runs of the
+  same inputs on the hosted runners) is the rest of the chain. Running the cross case's three builds at once on the 4-vCPU runner took
   270 s against about 277 s one after another, so each half keeps them sequential.
 
 ## Release qualification
@@ -585,7 +602,11 @@ and recursive read-only binds inside its container, procps `top` output,
 xz imports and copies, and pull error statuses.
 
 The suites pull from Docker Hub and public.ecr.aws without credentials.
-Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
+`tests/compat-semantics.sh` pulls from public.ecr.aws through `pull_retry`
+(`tests/lib/pull-retry.sh`), which tries a pull the registry refuses for its
+rate limit again after 5, 10, 20, 40 and 60 s (six tries;
+`CTRS_TEST_PULL_TRIES` and `CTRS_TEST_PULL_RETRY_SECS` change them), so a
+burst of 429 answers no longer ends a suite. Docker Hub serves 100 anonymous pulls an hour to each IPv4 address or IPv6
 /64, shared by every engine behind it, and a refused pull ends a suite,
 which then counts as not finished and blocks. Give every cell of one
 architecture the same `--images FILE`: the first engine pulls the suites'

@@ -86,6 +86,16 @@ miss() { printf '  MISS %s\n' "$1"; FAIL=$((FAIL + 1)); }
 note_unavailable() { printf '  UNV  %s\n' "$1"; UNAVAILABLE=$((UNAVAILABLE + 1)); }
 
 elf_machine() { od -A n -t x1 -j 18 -N 2 "$1" | tr -d ' \n'; }
+
+# A Linux build cache exists: the directory under CTRS_LINUX_CACHE_DIR when the build
+# was told to keep its caches there (CI), else the Docker volume of that name.
+linux_cache_exists() {
+  if [ -n "${CTRS_LINUX_CACHE_DIR:-}" ]; then
+    [ -d "$CTRS_LINUX_CACHE_DIR/$1" ]
+  else
+    "$D" volume inspect "$1" >/dev/null 2>&1
+  fi
+}
 elf_class()   { od -A n -t x1 -j 4 -N 1 "$1" | tr -d ' \n'; }
 
 case_environment() {
@@ -869,9 +879,15 @@ case_cross() {
     [ "$machine" = 3e00 ] && ok "default AMD64 ctrs-init e_machine 0x3e00" || { miss "default AMD64 ctrs-init e_machine 0x$machine (want 0x3e00)"; cross_rc=1; }
 
     echo "-- outputs and caches are per architecture"
-    "$D" volume inspect ctrs-cargo-amd64 >/dev/null 2>&1 \
-      && ok "cargo cache volume ctrs-cargo-amd64 exists" \
-      || { miss "cargo cache volume ctrs-cargo-amd64 missing"; cross_rc=1; }
+    linux_cache_exists ctrs-cargo-amd64 \
+      && ok "cargo cache ctrs-cargo-amd64 exists" \
+      || { miss "cargo cache ctrs-cargo-amd64 missing"; cross_rc=1; }
+    linux_cache_exists ctrs-cargo-git-amd64 \
+      && ok "cargo git cache ctrs-cargo-git-amd64 exists" \
+      || { miss "cargo git cache ctrs-cargo-git-amd64 missing"; cross_rc=1; }
+    linux_cache_exists ctrs-rustup-amd64 \
+      && ok "rustup cache ctrs-rustup-amd64 exists" \
+      || { miss "rustup cache ctrs-rustup-amd64 missing"; cross_rc=1; }
   else
     echo "-- explicit ARM64 output"
     if (cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS='' cargo xtask linux --arch arm64) > "$SCRATCH/cross-arm64.log" 2>&1; then
@@ -937,9 +953,12 @@ case_cross() {
     done
 
     echo "-- outputs and caches are per architecture"
-    "$D" volume inspect ctrs-cargo-aarch64-musl >/dev/null 2>&1 \
-      && ok "cargo cache volume ctrs-cargo-aarch64-musl exists" \
-      || { miss "cargo cache volume ctrs-cargo-aarch64-musl missing"; cross_rc=1; }
+    linux_cache_exists ctrs-cargo-aarch64-musl \
+      && ok "cargo cache ctrs-cargo-aarch64-musl exists" \
+      || { miss "cargo cache ctrs-cargo-aarch64-musl missing"; cross_rc=1; }
+    linux_cache_exists ctrs-cargo-git-aarch64-musl \
+      && ok "cargo git cache ctrs-cargo-git-aarch64-musl exists" \
+      || { miss "cargo git cache ctrs-cargo-git-aarch64-musl missing"; cross_rc=1; }
     grep -q 'TARGETARCH' "$ROOT/examples/cross/rust-musl/Dockerfile" \
       && grep -q 'TARGETARCH' "$ROOT/examples/cross/c-cpp-musl/Dockerfile" \
       && ok "example Dockerfiles select the target via TARGETARCH" \

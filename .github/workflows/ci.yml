@@ -70,12 +70,27 @@ jobs:
       - uses: swatinem/rust-cache@v2.9.3
         with:
           key: ubuntu-26.04-arm64-qual-build
+      # What the build container would otherwise fetch on every run: the pinned nightly,
+      # and the git dependencies' databases. Exact inputs: the toolchain pin, the lockfile
+      # and xtask, which names the build image and what is installed in it.
+      - name: Restore the build container's toolchain and git caches
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ctrs-linux-cache
+          key: ctrs-linux-cache-amd64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/main.rs') }}
       - name: Build the Linux engine (native AMD64)
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
+          CTRS_LINUX_CACHE_DIR: ${{ runner.temp }}/ctrs-linux-cache
         run: |
           cargo xtask linux --arch amd64
           tar -C target -cf linux-x86_64.tar linux-x86_64/release/ctrs linux-x86_64/release/ctrs-init linux-x86_64/release/ctrs-client
+      # The container runs as root; the cache save runs as this user and must read it all.
+      - name: Hand the cache back
+        if: ${{ always() }}
+        env:
+          CACHE_DIR: ${{ runner.temp }}/ctrs-linux-cache
+        run: sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: arm64-compat-engine
@@ -170,6 +185,13 @@ jobs:
       - uses: swatinem/rust-cache@v2.9.3
         with:
           key: ubuntu-26.04-arm64-qual-${{ matrix.cases }}
+      # The build container's toolchain and git caches, as in arm64-compat-build; each
+      # half builds its own architecture.
+      - name: Restore the build container's toolchain and git caches
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ctrs-linux-cache
+          key: ctrs-linux-cache-${{ matrix.cases }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/main.rs') }}
       - uses: docker/setup-buildx-action@v4.4.1
       # The qualification RUN steps for arm64 execute under a binfmt handler;
       # ubuntu runners ship none by default. This does not (and cannot) prove
@@ -187,7 +209,13 @@ jobs:
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
           CASE: ${{ matrix.cases }}
+          CTRS_LINUX_CACHE_DIR: ${{ runner.temp }}/ctrs-linux-cache
         run: bash tests/arm64-build.sh --case "$CASE"
+      - name: Hand the cache back
+        if: ${{ always() }}
+        env:
+          CACHE_DIR: ${{ runner.temp }}/ctrs-linux-cache
+        run: sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
 
   linux-musl:
     name: Test (Linux ${{ matrix.arch }} musl)
@@ -254,4 +282,4 @@ jobs:
       - name: Check the shard union and every job result
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 .github/workflows/scripts/check-ci-evidence.py
+        run: sh scripts/ci/xsh .github/workflows/scripts/check-ci-evidence.xsh

@@ -13,27 +13,38 @@ case "$KPAGES" in
   16k) image=Image-16k kconfig=.config-16k ;;
   *) echo "KPAGES must be 4k or 16k" >&2; exit 1 ;;
 esac
-apk add --no-cache bc bison diffutils elfutils-dev findutils flex gawk linux-headers lz4 make pahole patch perl xz >/dev/null
-cd /build
-[ -f "linux-$KVER/Makefile" ] && [ -f "linux-$KVER/scripts/Kbuild.include" ] || { rm -rf "linux-$KVER"; tar xJf "/inputs/linux-$KVER.tar.xz"; }
+# CTRS_KERNEL_PATCHES_ONLY=1 stops after the patches; the CTRS_KERNEL_* directories let a test
+# run this step on a small tree. The container's paths are the defaults.
+BUILD="${CTRS_KERNEL_BUILD:-/build}" INPUTS="${CTRS_KERNEL_INPUTS:-/inputs}" SRC="${CTRS_KERNEL_SRC:-/src}"
+if [ -z "${CTRS_KERNEL_PATCHES_ONLY:-}" ]; then
+  apk add --no-cache bc bison diffutils elfutils-dev findutils flex gawk linux-headers lz4 make pahole patch perl xz >/dev/null
+fi
+cd "$BUILD"
+# ctrs's kernel patches. The cached tree keeps them applied, and a stamp beside it holds the
+# digest of the series it has (names and text, in order). A tree that has another series is
+# extracted again from the pristine tarball: a patch whose text changed cannot be reversed
+# from its new text, and its forward apply fails on the old one (CTRS-256). A tree with no
+# stamp, as after an interrupted patch step or from before the stamp, is extracted again too.
+digest() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+series=$(for p in "$SRC"/patches/*.patch; do echo "${p##*/}"; cat "$p"; done | digest)
+stamp="linux-$KVER.patches"
+if [ ! -f "linux-$KVER/Makefile" ] || [ ! -f "linux-$KVER/scripts/Kbuild.include" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$series" ]; then
+  rm -rf "linux-$KVER" "$stamp"
+  tar xJf "$INPUTS/linux-$KVER.tar.xz"
+  cd "linux-$KVER"
+  for p in "$SRC"/patches/*.patch; do
+    patch -p1 -s < "$p"
+  done
+  cd "$BUILD"
+  echo "$series" > "$stamp"
+fi
+[ -z "${CTRS_KERNEL_PATCHES_ONLY:-}" ] || exit 0
 cd "linux-$KVER"
-# ctrs's kernel patches. On a cached tree, reverse them newest first (later
-# patches change files earlier ones create), then apply them all in order.
-set --
-for p in /src/patches/*.patch; do
-  set -- "$p" "$@"
-done
-for p in "$@"; do
-  patch -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1 && patch -p1 -R -s < "$p"
-done
-for p in /src/patches/*.patch; do
-  patch -p1 -s < "$p"
-done
-config=/src/ctrs.config
+config="$SRC/ctrs.config"
 if [ "$KPAGES" = 16k ]; then
   config=/tmp/ctrs-16k.all.config
-  grep -vx 'CONFIG_ARM64_4K_PAGES=y' /src/ctrs.config > "$config"
-  cat /src/ctrs-16k.config >> "$config"
+  grep -vx 'CONFIG_ARM64_4K_PAGES=y' "$SRC/ctrs.config" > "$config"
+  cat "$SRC/ctrs-16k.config" >> "$config"
 fi
 make -s ARCH=arm64 LLVM=1 allnoconfig KCONFIG_ALLCONFIG="$config"
 missing=0
