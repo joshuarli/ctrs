@@ -82,15 +82,6 @@ Next: 259
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-257 · P3 · The CI evidence gate is new Python automation
-
-- **Area:** CI
-- **Where:** `.github/workflows/scripts/check-ci-evidence.py`, `tests/ci/test_check_ci_evidence.py` (#111)
-- **Problem:** Fleet policy writes new first-party automation in XSH (Stuff AGENTS.md, "Owned automation: XSH first"); #111 added the evidence gate in Python.
-- **Recommendation:** Port the gate and its negative cases to XSH on the pinned runtime (the fleet's `xsh-run` launcher), keeping every check, then delete the Python files.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-258 · P3 · Each `cargo xtask linux` CI build spends about 60 s installing its toolchain inside the container
 
 - **Area:** CI · build

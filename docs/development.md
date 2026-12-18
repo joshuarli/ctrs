@@ -495,11 +495,12 @@ Actions jobs API, not the logs.
   the example images and their checks), each on its own runner; `--case cross` still
   runs both halves in one host. The halves were one job of about 330 s, the slowest
   after the musl fix.
-- `evidence` (`.github/workflows/scripts/check-ci-evidence.py`) runs even when a
+- `evidence` (`.github/workflows/scripts/check-ci-evidence.xsh`, XSH on the pinned runtime
+  `scripts/ci/xsh-runtime.lock` through `scripts/ci/xsh`, copies of usr's launcher and lock) runs even when a
   job fails or is skipped. It fails unless every job of the workflow succeeded, the
   qualification cases the workflow names are exactly `tests/arm64-build.sh --list`,
   each in one shard, and the musl matrix covers `linux/amd64` and `linux/arm64`.
-  Its negative cases are `make test-ci` (`tests/ci`), which the offline harness job
+  Its negative cases are `make test-ci` (`tests/ci/check_ci_evidence_test.xsh`), which the offline harness job
   runs. No branch protection requires `evidence` yet; that is an owner action.
 - Not reduced: the `arm64-compat-build` to qualification-case chain. It and the
   `cross` halves are CPU-bound release builds from `cargo xtask linux`, which runs in

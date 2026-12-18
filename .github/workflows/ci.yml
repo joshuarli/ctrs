@@ -254,4 +254,4 @@ jobs:
       - name: Check the shard union and every job result
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 .github/workflows/scripts/check-ci-evidence.py
+        run: sh scripts/ci/xsh .github/workflows/scripts/check-ci-evidence.xsh

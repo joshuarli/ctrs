@@ -21,11 +21,10 @@ test-release:
 	mkdir -p $(TMPDIR)
 	python3 -m unittest discover -s tests/release -p 'test_*.py' -v
 
-# Offline tests of the CI evidence gate (tests/ci). Linux CI runs them; they need python3 and bash only.
-test-ci: export TMPDIR := $(CURDIR)/.work/tmp
+# Offline tests of the CI evidence gate (tests/ci), run on the pinned XSH runtime
+# (scripts/ci/xsh fetches it once; it needs sh, curl and sha256sum). Linux CI runs them.
 test-ci:
-	mkdir -p $(TMPDIR)
-	python3 -m unittest discover -s tests/ci -p 'test_*.py' -v
+	sh scripts/ci/xsh tests/ci/check_ci_evidence_test.xsh
 
 lint:
 	! git grep -nIE '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$$)'
