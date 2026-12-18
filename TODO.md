@@ -180,15 +180,6 @@ Next: 252
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-227 · P4 · Recheck the conformance localnet fixture on the current guest kernel
-
-- **Area:** tests · conformance
-- **Where:** conformance/fixtures/netns-localnet.sh:7, conformance/fixtures/README.md:26
-- **Problem:** The localnet fixture and its README both describe behavior observed on Linux 6.18.58. The default guest kernel is 7.3.7, and neither location cites a rerun on that version.
-- **Recommendation:** Run the fixture on the default guest kernel and update the behavior and version in both locations.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
 
 - **Area:** guest · kernel
