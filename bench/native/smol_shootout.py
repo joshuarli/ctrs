@@ -452,11 +452,32 @@ def rust_workspace(engine, tag: str) -> Path:
     return ws
 
 
-def cargo_build(engine, ws: Path, timeout: float = 1200) -> subprocess.CompletedProcess:
+def cargo_build(engine, ws: Path, timeout: float = 1200,
+                verify: str = "--version") -> subprocess.CompletedProcess:
     return engine.sh(["run", "--rm", "--network", "none", "--pull", "never",
                       "-v", f"{ws}:/src", "-w", "/src", RUST_REF,
-                      "sh", "-c", "cargo build --release --frozen 2>&1 && "
-                                  "./target/release/hyperfine --version"], timeout=timeout)
+                      "sh", "-c", f"cargo build --release --frozen 2>&1 && "
+                                  f"./target/release/hyperfine {verify}"], timeout=timeout)
+
+
+COHERENCE_MARKER = "ctrs-coherence-probe"
+ABOUT_PLAIN = '.about("A command-line benchmarking tool.")'
+ABOUT_MARKED = '.about("A command-line benchmarking tool. ctrs-coherence-probe")'
+
+
+def apply_coherence_marker(ws: Path) -> None:
+    # Host-side semantic edit: retag hyperfine's clap about text so the
+    # rebuilt binary's own --help output proves it was compiled from the
+    # edited source. A whitespace edit can only prove that recompilation
+    # happened; this proves the produced artifact is correct, which is the
+    # property a silent no-op rebuild violates.
+    cli = ws / "src" / "cli.rs"
+    text = cli.read_text()
+    if ABOUT_MARKED in text:
+        raise ValueError("coherence marker already applied")
+    if text.count(ABOUT_PLAIN) != 1:
+        raise ValueError("pinned hyperfine cli.rs does not hold exactly one about literal")
+    cli.write_text(text.replace(ABOUT_PLAIN, ABOUT_MARKED))
 
 
 def build_rust(engine, pair: int) -> dict:
@@ -467,31 +488,31 @@ def build_rust(engine, pair: int) -> dict:
         clean_s = monotonic() - t0
         if "hyperfine 2.0.0" not in cp.stdout:
             raise ValueError(f"clean build output wrong: {cp.stdout[-300:]!r}")
-        binary = ws / "target" / "release" / "hyperfine"
-        before = binary.stat().st_mtime_ns
-        main = ws / "src" / "main.rs"
-        main.write_text(main.read_text() + "\n")
+        control = cargo_build(engine, ws, verify="--help")
+        if COHERENCE_MARKER in control.stdout:
+            raise ValueError("coherence marker present before the edit; fixture contaminated")
+        apply_coherence_marker(ws)
         # Measure the dev inner loop end to end: time from the host-side edit
-        # until cargo has produced a correct rewritten binary. A filesystem
-        # transport whose host edits reach the guest's stat view late makes
-        # cargo skip the recompile, so a single immediate build can no-op;
-        # that cost belongs to the measured latency, not to a hidden settle.
+        # until the guest has produced a verifiably correct binary — one whose
+        # own output proves it was compiled from the edited source. A
+        # filesystem transport whose host edits reach the guest's stat view
+        # late makes cargo skip the recompile, and the stale binary fails this
+        # semantic check no matter what its mtime or the build log says; that
+        # cost belongs to the measured latency, not to a hidden settle.
         t1 = monotonic()
         attempts = 0
-        recompiled = False
+        correct = False
         cp = None
         while monotonic() - t1 < 30:
             attempts += 1
-            cp = cargo_build(engine, ws)
-            if "hyperfine 2.0.0" not in cp.stdout:
-                raise ValueError(f"incremental build output wrong: {cp.stdout[-300:]!r}")
-            if "Compiling hyperfine" in cp.stdout and binary.stat().st_mtime_ns > before:
-                recompiled = True
+            cp = cargo_build(engine, ws, verify="--help")
+            if COHERENCE_MARKER in cp.stdout:
+                correct = True
                 break
             time.sleep(0.5)
         incremental_s = monotonic() - t1
-        if not recompiled:
-            raise ValueError(f"incremental rebuild never observed after {attempts} attempts over {incremental_s:.1f}s")
+        if not correct:
+            raise ValueError(f"correct binary never produced after {attempts} attempts over {incremental_s:.1f}s")
         return {"build_clean_s": clean_s, "build_incremental_s": incremental_s,
                 "build_incremental_attempts": attempts, "ok": True}
     finally:

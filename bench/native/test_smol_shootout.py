@@ -114,5 +114,50 @@ class AdmissionIdentityTests(unittest.TestCase):
         runner_mod.wake_vm.assert_not_called()
 
 
+class CoherenceMarkerTests(unittest.TestCase):
+    def workspace(self, directory: str, cli_text: str) -> Path:
+        ws = Path(directory) / f"ws-{len(list(Path(directory).iterdir()))}"
+        src = ws / "src"
+        src.mkdir(parents=True)
+        (src / "cli.rs").write_text(cli_text)
+        return ws
+
+    def test_marks_exactly_one_about_literal(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            ws = self.workspace(directory, f"pre {smol_shootout.ABOUT_PLAIN} post")
+            smol_shootout.apply_coherence_marker(ws)
+            text = (ws / "src" / "cli.rs").read_text()
+            self.assertIn(smol_shootout.COHERENCE_MARKER, text)
+            self.assertNotIn(smol_shootout.ABOUT_PLAIN, text)
+            self.assertTrue(text.startswith("pre "))
+            self.assertTrue(text.endswith(" post"))
+
+    def test_rejects_drifted_pin_and_reapplication(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            ws = self.workspace(directory, "no about literal here")
+            with self.assertRaises(ValueError):
+                smol_shootout.apply_coherence_marker(ws)
+            ws = self.workspace(directory, smol_shootout.ABOUT_PLAIN * 2)
+            with self.assertRaises(ValueError):
+                smol_shootout.apply_coherence_marker(ws)
+            ws = self.workspace(directory, smol_shootout.ABOUT_MARKED)
+            with self.assertRaises(ValueError):
+                smol_shootout.apply_coherence_marker(ws)
+
+    def test_pinned_hyperfine_source_holds_the_literal(self):
+        import tarfile
+        archive_path = runner.W6_DIR / runner.W6_RUST_SOURCE["file"]
+        if not archive_path.is_file():
+            self.skipTest("pinned hyperfine source archive not fetched")
+        with tarfile.open(archive_path, "r:gz") as archive:
+            member = next(m for m in archive.getmembers()
+                          if m.name.endswith("/src/cli.rs"))
+            text = archive.extractfile(member).read().decode()
+        self.assertEqual(text.count(smol_shootout.ABOUT_PLAIN), 1)
+        self.assertNotIn(smol_shootout.COHERENCE_MARKER, text)
+
+
 if __name__ == "__main__":
     unittest.main()
