@@ -953,6 +953,7 @@ pub fn tls_text(error: &SendError) -> Option<String> {
         SendError::NotTls => "http: server gave HTTP response to HTTPS client".to_owned(),
         SendError::NotTlsRecord => "tls: first record does not look like a TLS handshake".to_owned(),
         SendError::UnknownAuthority => "tls: failed to verify certificate: x509: certificate signed by unknown authority".to_owned(),
+        SendError::PlatformChainFailure(message) => format!("tls: failed to verify certificate: x509: {message}"),
         SendError::RemoteAlert(code) => format!("remote error: {}", alert_text(*code)),
         SendError::NameMismatch { host, dns, ips } => format!("tls: failed to verify certificate: {}", hostname_error(host, dns, ips)),
         SendError::LegacyCommonName => "tls: failed to verify certificate: x509: certificate relies on legacy Common Name field, use SANs instead".to_owned(),

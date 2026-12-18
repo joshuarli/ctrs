@@ -11,7 +11,6 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (`release-4a262b94` qualified on macOS arm64; Linux amd64 had one ECR 429 blocker, since fixed by CTRS-253), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed), #126 (CTRS-257 evidence gate in XSH, CTRS-258 build-container caches), #127 (CTRS-253, 255, 256), #128 (CTRS-252), #129 (CTRS-254: build context 0.79× at the default log level) and #130 (the bench harness test that broke main CI). Open, each with its blocker:
 
 - L1 needs an SSH entry for the Ubuntu AWS host.
-- CTRS-150 awaits the macOS verifier decision. CTRS-178 qualified in both directions with the previous release. Docker target IDs and legacy config IDs both resolve.
 - CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
 1. **Sustained fleet use.** [Release 7d96729](https://github.com/joshuarli/ctrs/releases/tag/release-7d96729a1c1dbfd9c8843b26466eb4b8fa8c1a90) is installed on m1, m1-max and threadripper with matching protocol 13 assets. Check persistent workloads, named volumes and BuildKit cache reuse across upgrades. Capture stopped and never-started container records before the next maintenance window.
@@ -23,7 +22,6 @@ Observed, not yet a ticket: on threadripper under load, a buildkit builder stall
 Deferred or excluded:
 
 - **Performance reopened by the owner (2026-12-18).** Prioritize sustained fleet workloads. CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no CI, correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
-- Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150.
 - Kubernetes stays excluded.
 - Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
 ## Campaign: Docker replacement compatibility

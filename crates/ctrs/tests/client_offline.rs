@@ -322,7 +322,7 @@ fn login_without_an_engine_answer_asks_the_registry_itself() {
     }
     let out = std::thread::scope(|s| {
         let run = s.spawn(|| login("unix:///nonexistent/x.sock", plain_port));
-        answer_handshakes(&plain, PLAIN_HTTP_ANSWER);
+        answer_handshake(plain, PLAIN_HTTP_ANSWER);
         run.join().unwrap()
     });
     assert_exit(&out, 1);
@@ -333,7 +333,7 @@ fn login_without_an_engine_answer_asks_the_registry_itself() {
     let garbage_port = garbage.local_addr().unwrap().port();
     let out = std::thread::scope(|s| {
         let run = s.spawn(|| login("unix:///nonexistent/x.sock", garbage_port));
-        answer_handshakes(&garbage, b"<html>an HTTP/0.9 style error page</html>\r\n");
+        answer_handshake(garbage, b"<html>an HTTP/0.9 style error page</html>\r\n");
         run.join().unwrap()
     });
     assert_exit(&out, 1);
@@ -370,27 +370,21 @@ fn a_refused_upload_prints_the_engines_answer_not_the_coming_broken_pipe() {
 
 const PLAIN_HTTP_ANSWER: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
 
-/// Answers the connections a login makes to a registry that does not speak
-/// TLS, as a server answers a handshake it cannot read: the login's own, and
-/// the second handshake the client makes to read the answer's first bytes.
-/// The second is not required (a client may reach its conclusion without it).
-fn answer_handshakes(listener: &std::net::TcpListener, answer: &[u8]) {
+fn answer_handshake(listener: std::net::TcpListener, answer: &[u8]) {
     listener.set_nonblocking(true).unwrap();
-    for wait in [Duration::from_secs(30), Duration::from_secs(2)] {
-        let deadline = std::time::Instant::now() + wait;
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) if wait < Duration::from_secs(30) => return,
-                Err(e) => panic!("the client never reached the registry: {e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        let mut buf = [0; 4096];
-        let _ = stream.read(&mut buf);
-        stream.write_all(answer).unwrap();
-    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("the client never reached the registry: {e}"),
+        }
+    };
+    drop(listener);
+    stream.set_nonblocking(false).unwrap();
+    let mut buf = [0; 4096];
+    assert!(stream.read(&mut buf).unwrap() > 0);
+    stream.write_all(answer).unwrap();
 }
 
 /// What Docker CLI 29.10.0 printed for socket paths at and past the

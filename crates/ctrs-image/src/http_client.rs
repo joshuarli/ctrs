@@ -652,12 +652,12 @@ pub enum SendError {
     /// TLS, as a plain HTTP server does.
     NotTls,
     /// The server answered the TLS handshake with something that is
-    /// neither TLS nor begins `HTTP/`. This client reads the bytes itself to
-    /// tell this from [`SendError::NotTls`]: on a proxied connection, and on a
-    /// direct one by a second handshake once h12tiny-client-sync reports `NotTls`.
+    /// neither TLS nor an HTTP response beginning with `HTTP/`.
     NotTlsRecord,
     /// The certificate chain leads to no trusted root.
     UnknownAuthority,
+    /// The system verifier could not construct a chain to the issuer.
+    PlatformChainFailure(String),
     /// The server ended the TLS session with this alert.
     RemoteAlert(u8),
     /// The certificate is not for `host`: the DNS names and IP addresses
@@ -889,6 +889,7 @@ impl std::fmt::Display for SendError {
             SendError::NotTls => f.write_str("the server answered TLS with something else"),
             SendError::NotTlsRecord => f.write_str("the server answered TLS with something that is not HTTP either"),
             SendError::UnknownAuthority => f.write_str("the server's certificate chain leads to no trusted root"),
+            SendError::PlatformChainFailure(message) => f.write_str(message),
             SendError::RemoteAlert(code) => write!(f, "the server sent TLS alert {code}"),
             SendError::NameMismatch { host, dns, ips } => write!(f, "the certificate is for {:?} {:?}, not {host}", dns, ips),
             SendError::LegacyCommonName => f.write_str("the certificate names the host only in its legacy common name"),
@@ -969,7 +970,6 @@ impl HttpClient {
                         let legacy = connect_tcp(host, port, self.connect_timeout).is_ok_and(|tcp| relies_on_common_name(&self.tls, tcp, host, self.connect_timeout));
                         return Err(if legacy { SendError::LegacyCommonName } else { error });
                     }
-                    Err(SendError::NotTls) => return Err(self.not_tls_reading(host, port)),
                     Err(error) => return Err(error),
                 };
                 let status = response.status();
@@ -977,22 +977,6 @@ impl HttpClient {
                 Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) })
             }
             Some(proxy) => self.send_proxied(proxy, built, &scheme, host, port, timeout),
-        }
-    }
-
-    /// What a direct connection's `NotTls` really is. h12tiny-client-sync
-    /// reports any answer whose first byte is no TLS record type alike and does
-    /// not expose the bytes, so a second connection makes the handshake here, where
-    /// [`handshake`] keeps the first five bytes and tells `HTTP/` from other
-    /// bytes as Go's `net/http` does. Any other outcome keeps `NotTls`.
-    fn not_tls_reading(&self, host: &str, port: u16) -> SendError {
-        let reread = connect_tcp(host, port, self.connect_timeout).map_err(SendError::Connect).and_then(|tcp| {
-            let mut stream = Stream::Tcp(tcp);
-            handshake(&self.tls, &mut stream, host, Some(Instant::now() + self.connect_timeout)).map(|_| ())
-        });
-        match reread {
-            Err(SendError::NotTlsRecord) => SendError::NotTlsRecord,
-            _ => SendError::NotTls,
         }
     }
 
@@ -1742,7 +1726,10 @@ impl Read for ProxiedBody {
 fn classify(error: h12tiny_client_sync::Error) -> SendError {
     use h12tiny_client_sync::ErrorKind;
     if let Some(tls) = tls_error(&error) {
-        return classify_tls(tls);
+        return match classify_tls(tls) {
+            SendError::NotTls if error.first_record_header().is_some_and(|header| header != *b"HTTP/") => SendError::NotTlsRecord,
+            other => other,
+        };
     }
     match error.kind() {
         ErrorKind::Timeout => SendError::Timeout,
@@ -1761,6 +1748,8 @@ fn classify_tls(error: &rustls::Error) -> SendError {
         // content type, which is how a plain HTTP answer arrives.
         rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => SendError::NotTls,
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => SendError::UnknownAuthority,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(reason))
+            if reason.0.is::<h12tiny_client_sync::PlatformChainFailure>() => SendError::PlatformChainFailure(reason.to_string()),
         rustls::Error::AlertReceived(alert) => SendError::RemoteAlert(u8::from(*alert)),
         // webpki presents a certificate's names as its GeneralName Debug
         // text: DnsName("name"), IpAddress(address).
@@ -1771,9 +1760,6 @@ fn classify_tls(error: &rustls::Error) -> SendError {
         },
         rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext { time, not_after }) => SendError::Validity { now: time.as_secs(), bound: not_after.as_secs(), expired: true },
         rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYetContext { time, not_before }) => SendError::Validity { now: time.as_secs(), bound: not_before.as_secs(), expired: false },
-        // rustls-platform-verifier reports Security.framework's
-        // errSecNotTrusted (-67843) only as text ending in its code.
-        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) if other.to_string().ends_with(": -67843") => SendError::UnknownAuthority,
         other => SendError::Tls(other.to_string()),
     }
 }
@@ -1972,24 +1958,21 @@ mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
         assert_eq!(received.len(), 16 * 1024 + 200 * 100, "a full record and the small ones after it all arrive, so no read gives the session more than it can hold");
     }
 
-    /// What a direct HTTPS request reports when the server answers the handshake with
-    /// `first`, over `answers` connections (the request, then the second
-    /// handshake that reads its bytes).
-    fn direct_answer_to_a_handshake(first: &'static [u8], answers: usize) -> SendError {
+    fn direct_answer_to_a_handshake(first: &'static [u8]) -> SendError {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Not joined: a client that makes one connection leaves the second accept waiting.
-        std::thread::spawn(move || {
-            for _ in 0..answers {
-                let (mut conn, _) = listener.accept().unwrap();
-                let mut hello = [0u8; 4096];
-                let _ = conn.read(&mut hello).unwrap();
-                conn.write_all(first).unwrap();
-            }
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut hello = [0u8; 4096];
+            assert!(conn.read(&mut hello).unwrap() > 0);
+            conn.write_all(first).unwrap();
         });
         let client = HttpClient::new(&TlsSettings::default(), Duration::from_secs(5), Proxies::default()).unwrap();
         let url = format!("https://127.0.0.1:{port}/v2/");
-        match client.send(HttpRequest { method: "GET", url: &url, headers: &[], body: &[] }, Some(Duration::from_secs(5))) {
+        let result = client.send(HttpRequest { method: "GET", url: &url, headers: &[], body: &[] }, Some(Duration::from_secs(5)));
+        peer.join().unwrap();
+        match result {
             Err(error) => error,
             Ok(response) => panic!("answered {}", response.status),
         }
@@ -2000,9 +1983,9 @@ mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
     /// look like a TLS handshake". CTRS-150.
     #[test]
     fn a_direct_non_tls_answer_is_told_from_http_by_its_first_bytes() {
-        let plain = direct_answer_to_a_handshake(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", 2);
+        let plain = direct_answer_to_a_handshake(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         assert!(matches!(plain, SendError::NotTls), "{plain:?}");
-        let other = direct_answer_to_a_handshake(b"<html>an HTTP/0.9 style error page</html>\r\n", 2);
+        let other = direct_answer_to_a_handshake(b"<html>an HTTP/0.9 style error page</html>\r\n");
         assert!(matches!(other, SendError::NotTlsRecord), "{other:?}");
     }
 

@@ -71,10 +71,9 @@ of the guest assets.
 | `flate2` | 1.1.10 | MIT OR Apache-2.0 | crates.io |
 | `getrandom` | 0.2.17 | MIT OR Apache-2.0 | crates.io |
 | `getrandom` | 0.4.3 | MIT OR Apache-2.0 | crates.io |
-| `graviola` | 0.4.5 | Apache-2.0 OR ISC OR MIT-0 | crates.io |
-| `h12tiny-client-normalize` | 0.9.0 | MIT | crates.io |
-| `h12tiny-client-sync` | 0.9.0 | MIT | crates.io |
-| `h12tiny-tls-system` | 0.9.0 | MIT | crates.io |
+| `h12tiny-client-normalize` | 0.9.0 | MIT | smolith git |
+| `h12tiny-client-sync` | 0.9.0 | MIT | smolith git |
+| `h12tiny-tls-system` | 0.9.0 | MIT | smolith git |
 | `http` | 1.5.0 | MIT OR Apache-2.0 | crates.io |
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | crates.io |
 | `itoa` | 1.0.18 | MIT OR Apache-2.0 | crates.io |
@@ -82,6 +81,8 @@ of the guest assets.
 | `jni-macros` | 0.22.4 | MIT OR Apache-2.0 | crates.io |
 | `jni-sys` | 0.4.1 | MIT OR Apache-2.0 | crates.io |
 | `jni-sys-macros` | 0.4.1 | MIT OR Apache-2.0 | crates.io |
+| `laputa-graviola` | 0.4.5 | Apache-2.0 OR ISC OR MIT-0 | crates.io |
+| `laputa-rustls-graviola` | 0.4.0 | Apache-2.0 OR ISC OR MIT-0 | crates.io |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | crates.io |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | `log` | 0.4.34 | MIT OR Apache-2.0 | crates.io |
@@ -101,7 +102,6 @@ of the guest assets.
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 | crates.io |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | crates.io |
-| `rustls-graviola` | 0.4.0 | Apache-2.0 OR ISC OR MIT-0 | crates.io |
 | `rustls-native-certs` | 0.8.5 | Apache-2.0 OR ISC OR MIT | crates.io |
 | `rustls-pki-types` | 1.15.1 | MIT OR Apache-2.0 | crates.io |
 | `rustls-platform-verifier` | 0.7.1 | MIT OR Apache-2.0 | crates.io |
