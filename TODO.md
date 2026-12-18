@@ -37,15 +37,6 @@ Next: 252
 - **Fix with:** dead-code-archaeology
 - **Effort:** M
 
-### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
-
-- **Area:** build inputs
-- **Where:** `guest/kernel/build.sh:6` and `:15`, `scripts/ci/kernel-source.sh:11` and `:15`, `bench/native/assets.lock` (`w6_zlib`, `w7_httpie`), `bench/install-ubuntu.sh`
-- **Problem:** The guest kernel tarball (`linux-$KVER.tar.xz`, 7.3.7 since CTRS-223) is downloaded with no checksum by both the kernel build and the release source-archive step, and its version lives only in `build.sh`. Bench source inputs keep their own pins in `assets.lock` and shell `fetch_verified` calls. `sources.lock.json` and laputa-buildlib now pin the development tools only.
-- **Recommendation:** Add the kernel tarball (version, URL, sha256, size, `license: GPL-2.0-only`) to `sources.lock.json`. Fetch it on the host with `buildlib.locks.fetch_input` and mount it into the kernel build container, and read KVER from the lock in `build.sh` and `kernel-source.sh`. Move the bench source pins the same way. Accept: `cargo xtask kernel` and the release workflow's source archive build from the verified tarball, and a corrupted tarball fails with buildlib's size or hash error. The release workflow changes need the owner's go-ahead.
-- **Fix with:** single-source-of-truth
-- **Effort:** M
-
 ### CTRS-81 · P3 · Native Linux qualification lacks a usable disk and io controller for kernel-effect checks
 
 - **Area:** tests · reference

@@ -108,7 +108,19 @@ cargo xtask linux     # ctrs and ctrs-init as static musl binaries (Linux host b
 `CARGO_ENCODED_RUSTFLAGS=""` is required on hosts whose global cargo config
 injects `-B` flags for musl targets; see docs/decisions.md.
 
-The guest kernel builds with Clang and LLD from the fleet musl image.
+The guest kernel builds with Clang and LLD from the fleet musl image. Its
+source tarball is the `linux` input of `sources.lock.json` (version, URL, size,
+SHA-256): `cargo xtask kernel` fetches it on the host through
+`sh bootstrap/buildlib-run -- scripts/fetch-input.py linux` into
+`~/.cache/ctrs-inputs` (`CTRS_INPUTS_DIR` overrides), where buildlib refuses a
+download or an existing file that misses the pinned size or SHA-256, and mounts
+it read-only into the build container. `build.sh` takes the version from
+`KVER`, which `cargo xtask kernel` sets from the lock, and downloads nothing.
+`scripts/ci/kernel-source.sh` (the GPL source archive) uses the same fetch. To
+move to a new kernel, change that one entry; the fetch then needs the host to
+run buildlib's pinned Python (see Linux development setup). The benchmark
+source archives (`zlib`, `hyperfine`, `httpie`) and the Ubuntu benchmark host's
+tools (`bench/install-ubuntu.sh`) are pinned in the same file.
 
 `cargo xtask kernel --page-size 16k` builds the opt-in 16 KiB base-page
 kernel, `guest/out/Image-16k`, beside the default one. Its config is
