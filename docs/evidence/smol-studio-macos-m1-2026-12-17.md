@@ -144,10 +144,12 @@ python3 bench/native/smol_shootout.py bench \
 The run's machine-local raw outputs were `.work/tmp/smol-shootout/smoke`,
 `.work/tmp/smol-shootout/installed-default`, and
 `.work/tmp/smol-shootout/matched`, with pins in
-`.work/tmp/smol-studio-pins`. Those paths are disposable scratch. This
-report preserves the summary, correctness result, rejection identities,
-and primary paired samples. Rerun the commands to produce complete raw
-JSONL, process samples, and gate receipts.
+`.work/tmp/smol-studio-pins`. Those paths are disposable scratch; their
+raw samples, summaries, host facts, perf-gate receipts and pin
+verification are preserved compressed at
+`docs/evidence/smol-studio-macos-m1-2026-12-17-raw.tar.xz`. Rerun the
+commands to produce complete raw JSONL, process samples, and gate
+receipts.
 
 ## Scope
 
