@@ -30,6 +30,11 @@ DOCKER_HOST="unix://$SOCK"
 export DOCKER_HOST
 unset DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM
 D=docker
+# The pulls from public.ecr.aws wait out its rate limit; the waits are announced past the captured output.
+. "$here/lib/pull-retry.sh"
+CTRS_TEST_PULL_NOTICE_FD=8
+export CTRS_TEST_PULL_NOTICE_FD
+exec 8>&2
 I=alpine:3.23
 PY=python:3.13-alpine
 SECCOMP_DEFAULT_URL=https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
@@ -296,11 +301,11 @@ setup_pull() {
       *) setup_name=library/$setup_image ;;
     esac
     setup_ref=$CTRS_TEST_MIRROR/$setup_name
-    $D pull -q "$@" "$setup_ref" >/dev/null || return 1
+    pull_retry $D pull -q "$@" "$setup_ref" >/dev/null || return 1
     $D tag "$setup_ref" "$setup_image" || return 1
     $D rmi "$setup_ref" >/dev/null || return 1
   else
-    $D pull -q "$@" "$setup_image" >/dev/null || return 1
+    pull_retry $D pull -q "$@" "$setup_image" >/dev/null || return 1
   fi
 }
 
@@ -1128,7 +1133,7 @@ if want images; then
   # Any Linux architecture the index has is pulled, as Docker pulls it.
   other=public.ecr.aws/docker/library/hello-world:latest
   $D rmi -f "$other" >/dev/null 2>&1
-  eq pull-other-architecture "$other" $D pull -q --platform linux/s390x "$other"
+  eq pull-other-architecture "$other" pull_retry $D pull -q --platform linux/s390x "$other"
   $D rmi -f "$other" >/dev/null 2>&1
 fi
 
@@ -3379,7 +3384,7 @@ if want mirrors && [ -n "${CTRS_TEST_MIRROR_SOCKET:-}" ]; then
     fail mirror-pull 'docker.io pull succeeds' 'pull failed'
   fi
   mirror_logs >"$TMPDIR/cs-mirror-before"
-  if $D pull public.ecr.aws/docker/library/busybox:1.37.0 >/dev/null 2>&1; then
+  if pull_retry $D pull public.ecr.aws/docker/library/busybox:1.37.0 >/dev/null 2>&1; then
     mirror_logs >"$TMPDIR/cs-mirror-after"
     if cmp -s "$TMPDIR/cs-mirror-before" "$TMPDIR/cs-mirror-after"; then pass; else fail mirror-non-hub 'no mirror requests' 'mirror log changed'; fi
   else

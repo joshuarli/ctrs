@@ -46,15 +46,6 @@ Next: 259
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-253 · P4 · The suites' public.ecr.aws pulls are not retried when the registry answers 429
-
-- **Area:** tests · release qualification
-- **Where:** tests/compat-semantics.sh (`setup_pull` of `public.ecr.aws/docker/library/*`, `pull-other-architecture`, the `pull and push` and `image sizes` sections); tests/release/qualify_release.py (`BASE_IMAGES`)
-- **Problem:** Anonymous public.ecr.aws answers 429 `Rate exceeded` to a few requests a second from threadripper (8 of 40 manifest requests, 2026-12-18) while Docker Hub's budget is untouched. The archive step retries such a pull, the suites do not: in the Linux amd64 cell of `release-4a262b94` the first run blocked on `pull-other-architecture` and two of three semantics reruns ended on the candidate at an ECR pull (`did not finish`), while the reference, run later, passed.
-- **Recommendation:** Retry a rate-limited pull in `setup_pull` and in the checks that pull from public.ecr.aws, as the qualifier's `pull` does, or add `hello-world`, `busybox:1.37`, `httpd:2.4-alpine` and `registry:2` to the `--images` archive; report the ECR budget the way each cell reports Docker Hub's.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-254 · P4 · Build context transfer runs at about 30 to 50 MB/s
 
 - **Area:** perf · builder
