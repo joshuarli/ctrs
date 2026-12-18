@@ -9,7 +9,7 @@ PORT_WAIT_LIMIT_SECONDS = 45
 
 def ephemeral_ports_free():
     def sysctl(name):
-        return int(subprocess.run(['sysctl', '-n', name], capture_output=True, text=True, check=True).stdout)
+        return int(subprocess.run(['/usr/sbin/sysctl', '-n', name], capture_output=True, text=True, check=True).stdout)
     size = sysctl('net.inet.ip.portrange.last') - sysctl('net.inet.ip.portrange.first') + 1
     return size - sysctl('net.inet.tcp.pcbcount')
 
