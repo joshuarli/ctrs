@@ -132,6 +132,35 @@ impl Health {
     }
 }
 
+/// Refuses work that needs the VM to write while the Mac's volume that holds
+/// the data disk is within the headroom. The guest then fails the write with
+/// ENOSPC at once, unless the Mac has run out of space entirely: its writes
+/// wait for space, and the agent, which makes a container's directories on
+/// the data disk itself, would wait with them and answer no other request.
+#[cfg(target_os = "macos")]
+pub(crate) fn check_writable(root: &Path) -> io::Result<()> {
+    let Ok(image) = std::fs::File::open(crate::guest::data_disk_image(root)) else { return Ok(()) };
+    let host_available = available(&image)?;
+    if host_available > HEADROOM_BYTES {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::StorageFull,
+        format!(
+            "{}: the Mac's disk has {} free, and ctrs leaves {} of it unused so that the VM's data disk never fails a write; \
+             free space on the Mac, or remove unused images, containers and volumes",
+            io::Error::from_raw_os_error(libc::ENOSPC),
+            gib(host_available),
+            gib(HEADROOM_BYTES)
+        ),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_writable(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))

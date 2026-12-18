@@ -64,15 +64,6 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** M
 
-### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
-
-- **Area:** guest · agent
-- **Where:** `crates/ctrs-init/src/linux/agent.rs` (`serve`), `crates/ctrs-init/src/linux/trim.rs` (`spawn`), `tests/data-disk.sh` (case 4)
-- **Problem:** While data-disk writes wait for Mac space (CTRS-237), the single request loop stops answering. The blocking operation has not been identified. Scheduled trim calls `syncfs` and `FITRIM` in a forked child. `docker run`, `exec`, `pull` and `build` can wait without an error until space returns. `docker info` and `ctrs engine status` already answer and report the wait.
-- **Recommendation:** Identify the operation blocking the request loop and move it out of that loop, or return the Mac-full error to requests that need to write while the guard detects the condition. In `tests/data-disk.sh` case 4, `docker run` must succeed or return an error within 10 s while writes wait.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
 
 - **Area:** perf · builder

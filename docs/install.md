@@ -101,8 +101,12 @@ the writes wait:
 - `docker info` and `ctrs engine status` answer, and their warning says
   the VM's writes wait for space. `docker ps` answers too.
 - Containers that write to the data disk stop until you free space on the
-  Mac. So may `docker run`, `exec`, `pull`, `build` and the other
-  operations that need the VM, without an error (CTRS-249).
+  Mac.
+- `docker run` and `docker start` fail at once with "no space left on
+  device" and say why: the daemon refuses a container start while the Mac
+  has 2 GiB or less free, before it asks the VM. `exec`, `pull`, `build`
+  and the other operations that need the VM may still wait without an
+  error.
 - `ctrs engine stop` stops the VM 10 s after asking it to power off, since
   the guest cannot write out what it holds. What containers wrote since
   their last `sync` is lost, as after a power cut. The next boot replays the
