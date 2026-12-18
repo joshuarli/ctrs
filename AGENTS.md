@@ -37,7 +37,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
   none (`docker::tests::delegates_argv_and_env_to_a_stub_docker` covers delegation only). API: `daemon::api` and `daemon::http` unit tests; `conformance/run.sh` and
   `tests/e2e.sh` need a running engine (Needs environment; no CI job).
 - `vm.json`: `config::tests::vm_json_round_trip`. Image records, blobs, archives: `ctrs-image`
-  store and archive tests. Container records: none.
+  store and archive tests. Container records: `daemon::engine::record_compat_tests` (round trip, older records, unknown fields).
 - Host/guest wire: `ctrs-proto::tests::round_trip`, `rejects_oversized_unknown_and_truncated`.
 - Layer and `docker cp` extraction, isolation: `ctrs-init` `layers::tests` and `copy`/`inroot`
   tests (CI `linux-musl`); symlink-entry xattrs: `layers::tests::symlink_entry_xattrs_do_not_follow_the_link`. Privileged `tests/linux-host.sh`, `tests/kernel-features.sh`,

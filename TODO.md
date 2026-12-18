@@ -46,23 +46,14 @@ Next: 254
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-178 · P4 · Remaining inspect fields and image ID policy
+### CTRS-178 · P4 · Image IDs follow the image's config digest, where Docker's containerd store answers its target digest
 
 - **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `host_config`, `image_inspect`); `crates/ctrs/src/daemon/api/shape.rs` (response field ordering)
-- **Problem:** Done: `ExecIDs` (the container's execs not yet exited, null for none) and image `Metadata` (always present; `LastTagTime` is the image's arrival time, not Docker's last tag time, and zero for a built image). Still differing, with Docker 29.9.0's values read from a live engine (read-only): `HostConfig.Binds` (the `-v` strings as given, null for none) and `VolumesFrom` (as given) need those lists kept as given, which is an additive defaulted field of `containers.json` (an on-disk change, as CTRS-75's and CTRS-152's were); `ResolvConfPath`, `HostnamePath` and `HostsPath` (`/var/lib/docker/containers/ID/resolv.conf`, `hostname`, `hosts`) and `NetworkSettings.SandboxID` (64 hex) and `SandboxKey` (`/var/run/docker/netns/` and 12 hex) name host files and namespaces that ctrs does not keep on the host; and the image ID policy (Docker's containerd store answers the manifest or index digest, ctrs the config digest).
-- **Recommendation:** Owner decisions: (1) the additive `Declared` fields for Binds and VolumesFrom, with the CTRS-198 descriptor; (2) whether the five path and sandbox fields show a path ctrs would own (a per-container directory with real `resolv.conf`, `hostname` and `hosts` files) or stay unset; (3) whether image IDs follow the containerd store's manifest or index digest. Then fill each as moby does and keep the field order in `shape.rs`.
+- **Where:** `crates/ctrs/src/daemon/api.rs` (`image_inspect`, `container_inspect`, `list`, the image list), `crates/ctrs/src/daemon/engine.rs` (`Spec.image_id`)
+- **Problem:** The rest of this ticket is done (`ExecIDs`, image `Metadata`, `HostConfig.Binds` and `VolumesFrom` kept as given in the container record, and the host-file and sandbox fields shown empty; see [compatibility](docs/compatibility.md)). What is left is the image ID. Docker 29.9.0 with the containerd image store answers the image's target digest (the index digest, or the manifest's when there is no index); ctrs answers the config digest. Exact before and after, one archive (`alpine:3.22`, saved from Docker 29.9.0) loaded into each, 2026-12-18: ctrs `docker image inspect` `Id`, `docker images` and a container's `Image` read `sha256:812e99317af7009fea987b5ad913e63f8494c2d6e596b59b6ac8b8f91f7766e8` (`812e99317af7`); Docker reads `sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f` (`49340b346798`), which is the `Descriptor.digest` ctrs already reports for that image. Following Docker changes every ID users see in `images`, `ps`, `inspect`, `history`, `--filter ancestor=ID` and scripts that keep an ID, and a container's record keeps only the config digest (`spec.image_id`), so its `Image` after `rmi` needs one more recorded value.
+- **Recommendation:** Owner decision: follow Docker's ID (the image root's digest). If yes: show it in the image list and inspect, container inspect `Image` and list `ImageID`; accept both IDs wherever an ID names an image, so scripts holding the config digest keep working; record the target digest in the container record as one more additive defaulted `Declared` field (the CTRS-198 pattern, both directions proved the same way) and fall back to the image store's for older records. If no, record the difference as permanent in `docs/compatibility.md`.
 - **Fix with:** reference-parity
 - **Effort:** M
-
-### CTRS-198 · P4 · D23 small gap: ImageManifestDescriptor after rmi
-
-- **Area:** engine · api
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`container_inspect`, `manifest_descriptor`); the container record in `crates/ctrs/src/daemon/engine.rs`
-- **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. (The plain-500 half of this ticket is done: explicit Docker-worded refusals use `Error::Internal`, not `Error::Io`.)
-- **Recommendation:** Owner decision: an additive optional container-record field for the manifest descriptor, recorded at create and read as before when absent (old records and old engines stay readable), changes an on-disk format that AGENTS.md calls stable. If agreed, add the field, record it at create, and prefer it over the image-store lookup in `container_inspect`; prove with create, `rmi -f`, inspect on a private engine against Docker.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-207 · P4 · Measure the guest-initiated fallback relay
 
