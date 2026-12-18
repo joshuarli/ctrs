@@ -319,20 +319,23 @@ def _ensure_tar_archive(root: Path, tar_pin: dict) -> Path:
         ("oci-layout", oci_layout, 0o444, tarfile.REGTYPE),
     ]
     temporary = archive.with_name(archive.name + ".part")
-    with tarfile.open(temporary, "w") as tar:
-        for name, data, mode, kind in members:
-            info = tarfile.TarInfo(name)
-            info.mode = mode
-            info.uid = info.gid = 0
-            info.mtime = 0
-            if kind is None:
-                info.type = tarfile.DIRTYPE
-                tar.addfile(info)
-            else:
-                info.type = kind
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-    temporary.replace(archive)
+    try:
+        with tarfile.open(temporary, "w") as tar:
+            for name, data, mode, kind in members:
+                info = tarfile.TarInfo(name)
+                info.mode = mode
+                info.uid = info.gid = 0
+                info.mtime = 0
+                if kind is None:
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                else:
+                    info.type = kind
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+        temporary.replace(archive)
+    finally:
+        temporary.unlink(missing_ok=True)
     return archive
 
 

@@ -489,13 +489,13 @@ def bench(runner, pins_dir: Path, pins: dict, out_dir: Path, args) -> int:
 
     warm_roots = {}
     warm_engines = {}
-    if any(cell in ("warm-lifecycle", "idle", "stopped-restart") for cell in cells):
-        for arm in ARMS:
-            root = short_root(f"{arm[:2]}-warm-")
-            warm_roots[arm] = root
-            warm_engines[arm] = warm_arm(runner, arm, args.run_id, root, args.resource_lane,
-                                         pins_dir, pins)
     try:
+        if any(cell in ("warm-lifecycle", "idle", "stopped-restart") for cell in cells):
+            for arm in ARMS:
+                root = short_root(f"{arm[:2]}-warm-")
+                warm_roots[arm] = root
+                warm_engines[arm] = warm_arm(runner, arm, args.run_id, root,
+                                             args.resource_lane, pins_dir, pins)
         for cell in cells:
             for pair in range(1, args.pairs + 1):
                 order = ARMS if pair % 2 == 1 else ARMS[::-1]
