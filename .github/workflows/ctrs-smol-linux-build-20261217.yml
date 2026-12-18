@@ -1,0 +1,413 @@
+name: Linux paired offline build timings (one-shot)
+on:
+  push:
+    branches: [dot/ctrs-smol-linux-build-20261217]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Verify disposable Linux host and KVM access
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srmo
+          rustc -Vv
+          sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
+          sudo -n unshare --net --mount --propagation private true
+      - name: Verify reused exact Studio package and stage release ctrs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          parent=$(mktemp -d /tmp/cm.XXXXXX)
+          mkdir "$parent/inputs"
+          echo "SHOOTOUT_ROOT=$parent" >> "$GITHUB_ENV"
+          echo "STUDIO_SOURCE=9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1" >> "$GITHUB_ENV"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libfontconfig1-dev libsecret-1-0 desktop-file-utils libglib2.0-bin musl-tools
+          cd "$parent/inputs"
+          fetch() {
+            local file=$1 hash=$2 url=$3
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 "$url" -o "$file"
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c
+          }
+          fetch ctrs-init-x86_64-unknown-linux-musl.tar.xz d6c06ca0025dcf1e38df8c43786553856a5eec76361ffd61a5c640180218c1af 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-init-x86_64-unknown-linux-musl.tar.xz'
+          fetch ctrs-x86_64-unknown-linux-musl.tar.xz 1ac4b2f6e7fee5ef07ced5d42674cd18a09a8369703ce0a76f0d2499ec998037 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-x86_64-unknown-linux-musl.tar.xz'
+          fetch SHA256SUMS 5eca2a9d5dd32ff10fbb9b40137db136b1b1f30c4dd67b7bba5423536d421cbc 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/SHA256SUMS'
+          grep -E 'ctrs(-init)?-x86_64-unknown-linux-musl.tar.xz$' SHA256SUMS | sha256sum -c
+          mkdir "$parent/ctrs" "$parent/studio"
+          tar -xf ctrs-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          tar -xf ctrs-init-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          mv "$parent/ctrs/ctrs-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs"
+          mv "$parent/ctrs/ctrs-init-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs-init"
+          ln -s ctrs "$parent/ctrs/ctrs-client"
+          curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/joshuarli/ctrs/actions/artifacts/17190965828/zip -o studio.zip
+          echo '3c731803181f736c58d5787877af04bc86a38fe5503ca95a0e9c3cb180ba4903  studio.zip' | sha256sum -c
+          tarname=smol-studio-1.0.5-linux-x86_64.tar.gz
+          unzip -p studio.zip "$tarname" > "$tarname"
+          echo "ee7a1e43366abeea26c09e5207b984afd5c68626bf8c3678237ba26aca365aea  $tarname" | sha256sum -c
+          tar -xzf "$tarname" -C "$parent/studio" --strip-components=1
+          printf '%s  %s\n' 532171ec340ec1c61107669ff0e7460c87d0547e0a0a2cf44087e1aa04b00757 "$parent/studio/smol-studio" | sha256sum -c
+          cat "$parent/studio/build.json"
+          file "$parent/studio/smol-studio" "$parent/ctrs/ctrs" "$parent/ctrs/ctrs-init"
+          sha256sum "$parent/studio/smol-studio" "$parent"/ctrs/{ctrs,ctrs-init}
+          find "$parent/studio/engine" -name 'libkrunfw.so.*.*' -type f -exec sha256sum {} +
+      - name: Stage immutable BuildKit OCI and compile static workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import hashlib, json, os, subprocess as sp, tarfile
+          from pathlib import Path
+          root = Path(os.environ["SHOOTOUT_ROOT"])
+          index_d = "sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb"
+          manifest_d = "sha256:a521fc1fd903a46c611c733dd692548512232fba2e0386d6055846a903d05a71"
+          config_d = "sha256:04715b97f7210e7d3fa070701cc44fbd15b2bfceeecf060b2bbba8237c60a9fb"
+          curl = ["curl", "-fLsS", "--retry", "2", "--connect-timeout", "10", "--max-time", "90"]
+          turl = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:moby/buildkit:pull"
+          token = json.loads(sp.check_output([*curl, turl]))["token"]
+          prefix = "https://registry-1.docker.io/v2/moby/buildkit/"
+          index_type = "application/vnd.oci.image.index.v1+json"
+          manifest_type = "application/vnd.oci.image.manifest.v1+json"
+          accept = f"{index_type}, {manifest_type}, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          layout = root / "buildkit-oci"
+          blobs = layout / "blobs/sha256"
+          blobs.mkdir(parents=True)
+          def fetch(group, digest):
+              method, sep, h = digest.partition(":")
+              assert method == "sha256" and sep and len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+              p = blobs / h
+              result = sp.run([*curl, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}",
+                               prefix + group + "/" + digest, "-o", p], stderr=sp.PIPE)
+              if result.returncode:
+                  raise RuntimeError(f"pinned BuildKit {group} {digest} fetch failed ({result.returncode})")
+              with p.open("rb") as f:
+                  assert hashlib.file_digest(f, "sha256").hexdigest() == h, digest
+              return p
+          index_file = fetch("manifests", index_d)
+          index = json.loads(index_file.read_bytes())
+          targets = [x for x in index["manifests"]
+                     if x.get("platform", {}).get("os") == "linux" and x.get("platform", {}).get("architecture") == "amd64"]
+          assert len(targets) == 1 and targets[0]["digest"] == manifest_d, targets
+          manifest = json.loads(fetch("manifests", manifest_d).read_bytes())
+          assert manifest["config"]["digest"] == config_d
+          config = json.loads(fetch("blobs", config_d).read_bytes())
+          assert config["os"] == "linux" and config["architecture"] == "amd64"
+          assert len(config["rootfs"]["diff_ids"]) == len(manifest["layers"])
+          for layer in manifest["layers"]:
+              p = fetch("blobs", layer["digest"])
+              assert p.stat().st_size == layer["size"], layer
+          (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n')
+          (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "mediaType": index_type, "manifests": [{
+              "mediaType": index.get("mediaType", index_type), "digest": index_d,
+              "size": index_file.stat().st_size, "annotations": {
+                  "io.containerd.image.name": "docker.io/moby/buildkit:buildx-stable-1",
+                  "org.opencontainers.image.ref.name": "buildx-stable-1",
+              },
+          }]}))
+          # Original index and manifest bytes, plus complete Linux/amd64 blobs only.
+          archive = root / "buildkit-amd64.oci.tar"
+          def stable_metadata(info):
+              info.uid = info.gid = info.mtime = 0
+              info.uname = info.gname = ""
+              info.mode = 0o644
+              return info
+          with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
+              for p in sorted(layout.rglob("*")):
+                  if p.is_file():
+                      tar.add(p, arcname=p.relative_to(layout), recursive=False, filter=stable_metadata)
+          context = root / "fixture"
+          context.mkdir()
+          payload = b"paired linux headless build fixture\n" * 65536
+          (context / "payload").write_bytes(payload)
+          (root / "witness.c").write_text(r'''
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+              (void)argv;
+              FILE *file = fopen("/payload", "rb");
+              if (!file) return 1;
+              unsigned char buffer[4096];
+              size_t total = 0, n;
+              while ((n = fread(buffer, 1, sizeof buffer, file))) {
+                  total += n;
+                  if (argc == 1 && fwrite(buffer, 1, n, stdout) != n) return 2;
+              }
+              if (ferror(file) || fclose(file) || total != PAYLOAD_SIZE) return 3;
+              return fflush(stdout) == 0 ? 0 : 4;
+          }
+          ''')
+          sp.run(["musl-gcc", "-static", "-O2", "-s", f"-DPAYLOAD_SIZE={len(payload)}",
+                  "-o", context / "witness", root / "witness.c"], check=True)
+          (context / "Dockerfile").write_text(
+              'FROM scratch\nCOPY witness /witness\nCOPY payload /payload\n'
+              'RUN ["/witness", "--check"]\nENTRYPOINT ["/witness"]\n')
+          for p in (archive, *(context / x for x in ("Dockerfile", "witness", "payload"))):
+              with p.open("rb") as f:
+                  print("PINNED", p.name, hashlib.file_digest(f, "sha256").hexdigest(), p.stat().st_size, flush=True)
+          print("BUILDKIT", index_d, manifest_d, config_d, flush=True)
+          PY
+      - name: Measure verified no-cache build on a single runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import grp
+          import tarfile
+          import subprocess as sp
+          import time
+          import traceback
+          
+          root = Path(os.environ["SHOOTOUT_ROOT"])
+          results = root / "results"
+          results.mkdir()
+          docker = root / "studio/docker/bin/docker"
+          studio = root / "studio/smol-studio"
+          engine = root / "studio/engine/smolvm"
+          archive = root / "studio/docker/engine-image.tar"
+          image = "sha256:9701238475ce12ce9acc36ee0b81a162348599d701e35b99cc934a6c58439a58"
+          assert hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == \
+              "c071c37398d5b30c1e107a45503b335f3cbc7c6bf40626d0d7d615e273fd6158"
+          assert docker.is_file() and studio.is_file() and engine.is_file()
+          def archive_identity(path):
+              with tarfile.open(path, "r:*") as f:
+                  docs = json.load(f.extractfile("manifest.json"))
+                  assert len(docs) == 1, docs
+                  raw = f.extractfile(docs[0]["Config"]).read()
+                  cfg = json.loads(raw)
+                  assert (cfg["os"], cfg["architecture"]) == ("linux", "amd64")
+                  return "sha256:" + hashlib.sha256(raw).hexdigest(), cfg["rootfs"]["diff_ids"], docs[0]["RepoTags"]
+          
+          cfg_digest, layer_ids, tags = archive_identity(archive)
+          assert cfg_digest == image and len(tags) == 1, (cfg_digest, tags)
+          image_tag = tags[0].removeprefix("index.docker.io/library/").removeprefix("docker.io/library/")
+          assert image_tag == "docker:i-was-a-digest", tags
+          env = {k: v for k, v in os.environ.items() if k not in (
+              "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER", "DOCKER_BUILDKIT",
+              "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+          )}
+          uid = os.getuid()
+          kvm = grp.getgrnam("kvm").gr_gid
+          absent = object()
+          
+          def cmd(args, *, timeout=45, data=None):
+              return sp.run([str(x) for x in args], input=data, capture_output=True,
+                            check=True, env=env, timeout=timeout).stdout
+          
+          def receipt(row):
+              line = json.dumps(row, sort_keys=True)
+              with (results / "samples.jsonl").open("a") as f:
+                  f.write(line + "\n")
+              print("SHOOTOUT", line, flush=True)
+          
+          def measure(fn):
+              start = time.monotonic_ns()
+              result = fn()
+              return result, round((time.monotonic_ns() - start) / 1e6, 3)
+          
+          def case(pair, arm, order):
+              place = root / str(pair) / arm[0]
+              home, config, data = (place / x for x in ("h", "c", "v"))
+              # Let ctrs create its own root as root, as its daemon requires.
+              for parent in ((home, config) if arm == "ctrs" else (home, config, data)):
+                  parent.mkdir(parents=True)
+              sock = place / "c.sock" if arm == "ctrs" else absent
+              variables = [f"HOME={home}", f"DOCKER_CONFIG={config}"]
+              smol_exec = ["sudo", "-n", "setpriv", f"--reuid={uid}", f"--regid={kvm}",
+                           "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+                           "--bounding-set=-all", "--no-new-privs", "env", *variables,
+                           f"SMOLVM_DATA_DIR={data}", f"XDG_DATA_HOME={home/'data'}",
+                           f"XDG_CONFIG_HOME={home/'config'}", f"XDG_CACHE_HOME={home/'cache'}",
+                           f"XDG_STATE_HOME={home/'state'}"]
+              log = results / f"{pair:02}-{arm}.log"
+              current = None
+              app_launched = False
+              phase = "setup"
+              row = dict(pair=pair, arm=arm, order=order, status="failed", timings_ms={})
+              times = row["timings_ms"]
+          
+              # Same client, same explicit endpoint selection, same sudo/environment wrapper.
+              # The Studio VM itself still runs as the normal user with existing KVM access.
+              def d(*args, timeout=45):
+                  assert sock is not absent
+                  return cmd(["sudo", "-n", "env", *variables, docker, "-H", f"unix://{sock}", *args],
+                             timeout=timeout)
+          
+              def start():
+                  nonlocal current, sock, app_launched
+                  if arm == "ctrs":
+                      with log.open("ab") as sink:
+                          current = sp.Popen([
+                              "sudo", "-n", "unshare", "--net", "--mount", "--propagation", "private",
+                              "bash", "-ceu", 'ip link set lo up; printf "%s\n" "$BASHPID" > "$1"; shift; exec env "$@"',
+                              "shootout", str(place / "pid"), f"HOME={home}", f"CTRS_SOCKET={sock}",
+                              f"CTRS_DATA_DIR={data}", str(root / "ctrs/ctrs"), "daemon",
+                          ], stdout=sink, stderr=sp.STDOUT, env=env)
+                      deadline = time.monotonic() + 30
+                      # Client is run as root for both endpoints; probe with that same client.
+                      while time.monotonic() < deadline:
+                          if current.poll() is not None:
+                              raise RuntimeError(f"ctrs exited {current.returncode}")
+                          if sock.is_socket():
+                              try:
+                                  return d("info", "--format", "{{.ID}}", timeout=3)
+                              except (sp.CalledProcessError, sp.TimeoutExpired):
+                                  pass
+                          time.sleep(.025)
+                      raise RuntimeError("ctrs did not reach docker info")
+                  app_launched = True
+                  with log.open("ab") as sink:
+                      sp.run([*smol_exec, studio, "--prepare-containers"], stdout=sink,
+                             stderr=sp.STDOUT, check=True, timeout=420, env=env)
+                  target = cmd([*smol_exec, docker, "context", "inspect", "smol",
+                                "--format", "{{.Endpoints.docker.Host}}"]).decode().strip()
+                  assert target.startswith("unix://"), target
+                  sock = Path(target.removeprefix("unix://"))
+                  assert sock.resolve().is_relative_to(place.resolve()) and sock.is_socket(), target
+                  return d("info", "--format", "{{.ID}}", timeout=3)
+          
+              def stop():
+                  nonlocal current, app_launched
+                  if current is not None:
+                      pid = place / "pid"
+                      if current.poll() is None and pid.is_file():
+                          # The process was created by this case and waits under this sudo child.
+                          cmd(["sudo", "-n", "kill", "-TERM", str(int(pid.read_text()))])
+                      current.wait(timeout=25)
+                      current = None
+                  if app_launched:
+                      cmd([*smol_exec, engine, "machine", "stop", "--name", "smol-studio-containers"], timeout=45)
+                      app_launched = False
+                  if sock is not absent:
+                      for _ in range(60):
+                          # The scratch endpoints are required to go away before another arm starts.
+                          # A stale socket pathname with no answering listener is allowed.
+                          if not sock.is_socket():
+                              break
+                          try:
+                              d("info", "--format", "{{.ID}}", timeout=2)
+                          except (sp.CalledProcessError, sp.TimeoutExpired):
+                              break
+                          time.sleep(.05)
+                      else:
+                          raise RuntimeError("owned endpoint still answering after stop")
+          
+              try:
+                  phase = "cold_ready"
+                  ident, times[phase] = measure(start)
+                  assert ident.strip(), "empty daemon ID"
+                  info = json.loads(d("info", "--format", "{{json .}}"))
+                  version = json.loads(d("version", "--format", "{{json .Server}}"))
+                  row["identity"] = {
+                      "version": version,
+                      "kernel": info.get("KernelVersion"),
+                      "cpus": info.get("NCPU"),
+                      "memory": info.get("MemTotal"),
+                      "driver": info.get("Driver"),
+                      "security_options": info.get("SecurityOptions"),
+                  }
+                  phase = "prepare_buildx"
+                  plug = config / "cli-plugins"
+                  plug.mkdir(exist_ok=True)
+                  plugin = plug / "docker-buildx"
+                  bundle_plugin = root / "studio/docker/cli-plugins/docker-buildx"
+                  if not plugin.exists():
+                      plugin.symlink_to(bundle_plugin)
+                  assert hashlib.file_digest(plugin.open("rb"), "sha256").digest() == \
+                      hashlib.file_digest(bundle_plugin.open("rb"), "sha256").digest()
+                  row["buildx"] = d("buildx", "version").decode().strip()
+                  if arm == "ctrs":
+                      phase = "seed_pinned_builder"
+                      d("load", "-i", root / "buildkit-amd64.oci.tar", timeout=90)
+                      pin = "moby/buildkit@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb"
+                      seeded = json.loads(d("image", "inspect", pin))[0]
+                      assert seeded["Id"] == "sha256:04715b97f7210e7d3fa070701cc44fbd15b2bfceeecf060b2bbba8237c60a9fb", seeded
+                  phase = "bootstrap_builder"
+                  row["builder"] = d("buildx", "inspect", "--bootstrap", timeout=70).decode()
+                  context = root / "fixture"
+                  digest = hashlib.file_digest((context / "payload").open("rb"), "sha256").hexdigest()
+                  def build(tag):
+                      return d("buildx", "build", "--load", "--no-cache", "--pull=false", "--network=none",
+                               "--platform=linux/amd64", "--provenance=false", "--progress=plain",
+                               "-t", tag, context, timeout=75)
+                  def verify(tag, name):
+                      value = d("run", "--name", name, "--rm", "--network", "none", "--pull", "never",
+                                tag, timeout=30)
+                      assert hashlib.sha256(value).hexdigest() == digest, "built image output differs"
+                      assert d("ps", "-aq", "--filter", f"name=^{name}$").strip() == b""
+                  phase = "warmup_build"
+                  (results / f"{pair:02}-{arm}-warmup.log").write_bytes(build("shootout-warm:locked"))
+                  verify("shootout-warm:locked", "shootout-warm-project")
+                  phase = "verified_build"
+                  logs, elapsed = measure(lambda: build("shootout-timed:locked"))
+                  (results / f"{pair:02}-{arm}-build.log").write_bytes(logs)
+                  info = json.loads(d("image", "inspect", "shootout-timed:locked"))[0]
+                  assert (info["Os"], info["Architecture"]) == ("linux", "amd64"), info
+                  verify("shootout-timed:locked", "shootout-timed-project")
+                  row["build_output"] = digest
+                  times["build"] = elapsed
+                  row["status"] = "ok"
+              except Exception as err:
+                  row.update(status="failed", failure_phase=phase, error=repr(err))
+                  if isinstance(err, (sp.CalledProcessError, sp.TimeoutExpired)):
+                      row["stderr"] = (err.stderr or b"").decode(errors="replace")[-3500:]
+                  traceback.print_exc()
+                  if log.exists():
+                      print(log.read_text(errors="replace")[-6000:], flush=True)
+              finally:
+                  try:
+                      stop()
+                  except Exception as err:
+                      row.update(status="failed", cleanup_error=repr(err))
+                      traceback.print_exc()
+                  if not row.get("cleanup_error"):
+                      cmd(["sudo", "-n", "rm", "-rf", "--", place])
+                  receipt(row)
+              return row
+          
+          metadata = {
+              "variant": "hosted default-resource pilot; not a quiet host or parity gate",
+              "host": cmd(["uname", "-srmo"]).decode().strip(),
+              "cpus": os.cpu_count(), "load_before": os.getloadavg(),
+              "cpu_model": next((l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                                 if l.startswith("model name")), None),
+              "studio_source": os.environ["STUDIO_SOURCE"],
+              "studio_hash": hashlib.file_digest(studio.open("rb"), "sha256").hexdigest(),
+              "ctrs_hash": hashlib.file_digest((root / "ctrs/ctrs").open("rb"), "sha256").hexdigest(),
+              "ctrs_release": "4a262b94b927e57da7f7b5b7a48a554fc6af72ed",
+              "fixture_config_sha256": cfg_digest, "fixture_tag": image_tag, "fixture_layer_diff_ids": layer_ids,
+              "docker_client": cmd([docker, "--version"]).decode().strip(),
+          }
+          receipt(metadata)
+          rows = []
+          for pair in range(1, 11):
+              # Fixed order planned before running; one engine at a time, balanced AB/BA.
+              arms = ("ctrs", "smol") if pair % 2 else ("smol", "ctrs")
+              for position, arm in enumerate(arms, 1):
+                  row = case(pair, arm, position)
+                  rows.append(row)
+                  if row.get("cleanup_error"):
+                      raise SystemExit("Stopping: cannot verify isolated endpoint cleanup")
+              if any(row["status"] != "ok" for row in rows[-2:]):
+                  raise SystemExit("Stopping: unmatched correctness or readiness")
+              assert rows[-1]["build_output"] == rows[-2]["build_output"]
+          receipt({"load_after": os.getloadavg(), "matched_pairs": len(rows) // 2})
+          PY
+      - name: Retain raw samples and owned logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ctrs-smol-linux-paired-build
+          path: ${{ env.SHOOTOUT_ROOT }}/results
+          if-no-files-found: warn
+          retention-days: 14
