@@ -14,9 +14,9 @@ Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (
 - CTRS-150 awaits the macOS verifier decision. CTRS-178 qualified in both directions with the previous release. Docker target IDs and legacy config IDs both resolve.
 - CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
-1. **Move the hosts to [release-7d96729](https://github.com/joshuarli/ctrs/releases/tag/release-7d96729a1c1dbfd9c8843b26466eb4b8fa8c1a90) during a maintenance window.** Protocol 13 and the buildlib kernel fetch qualified on 2026-12-18. All four cells passed after the semantics reruns with `2eb71ff`, including native ARM64 Linux in an Ubuntu VM on m1-max. Use matching engine and guest assets. Check running workloads before restarting engines. The next release can drop the zip assets since usr installs tar.xz.
+1. **Sustained fleet use.** [Release 7d96729](https://github.com/joshuarli/ctrs/releases/tag/release-7d96729a1c1dbfd9c8843b26466eb4b8fa8c1a90) is installed on m1, m1-max and threadripper with matching protocol 13 assets. Check persistent workloads, named volumes and BuildKit cache reuse across upgrades. Capture stopped and never-started container records before the next maintenance window.
 2. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)). #131 took kache from its pinned release instead of a `cargo install` in each ARM64 qualification job: one run each, trigger-to-green 373 to 285 s, cross-amd64 255 to 192 s, the qualification cases 93–124 to 79–99 s. The workspace compile in the build job varies 116–158 s on identical inputs.
-3. **Performance.** Buildx's own 8 KiB macOS send buffer now limits build context transfer (CTRS-254 decision).
+3. **Performance.** Start with [CTRS-259](#named-volume-writes). Buildx's own 8 KiB macOS send buffer now limits build context transfer (CTRS-254 decision).
 
 Observed, not yet a ticket: on threadripper under load, a buildkit builder stalled with `no such job` and hung at `listing workers`. It has not been reproduced; file it with a reproduction.
 
@@ -302,6 +302,21 @@ before this gate.
 Measure correct useful work, CPU, memory, storage, recovery and reliability on fleet workloads. Preserve durability. Compare Linux performance with dockerd separately. Docker Engine remains the compatibility reference.
 
 The previous macOS comparison campaign ended on 2026-12-18. Its paired gates, setup instructions and rankings below are historical. They do not block development, qualification or releases. Prior reports are in tracked docs and archived scratch is on `archive/ctrs-scratch`.
+
+### Named-volume writes
+
+CTRS-259 tracks the guest-local overwrite gap. On the M1, truncating
+1,000 existing 1 KiB files produced about 1,000 virtual block writes
+before sync. In-place writes to the same files produced none before sync.
+Both paths flushed twice on sync and wrote comparable byte counts on
+the host. The operation changes the request count even with identical
+final file sizes. The in-place control cannot replace truncation.
+
+Profile the build's open flags, ext4 allocation and block requests before
+changing the storage path. Keep cached VZ disk access and Fsync semantics.
+Require equivalent output, recovery after interruption and a measured
+fleet build improvement. The original cross-engine difference remains
+unattributed.
 
 ### Smol Studio headless shootout
 
