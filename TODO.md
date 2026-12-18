@@ -64,15 +64,6 @@ Next: 259
 - **Fix with:** make-it-fast
 - **Effort:** M
 
-### CTRS-255 · P3 · exec, pull and build still wait while the data disk waits for Mac space
-
-- **Area:** engine · data disk (macOS)
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (exec, pull, build paths), `crates/ctrs-init/src/linux/agent.rs`; `tests/data-disk.sh`
-- **Problem:** CTRS-249 (#117) made `docker run` and `docker start` fail at once with a reason while the Mac is out of space, but `exec`, `pull` and `build` can still wait on a jbd2 commit stuck behind the full host disk (recorded in `docs/install.md`).
-- **Recommendation:** Apply the CTRS-249 refusal to exec, pull and build, with `tests/data-disk.sh` cases that require each to exit within 10 s and say why during the stall.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-256 · P4 · A cached guest kernel tree fails to build after a patch's text changes
 
 - **Area:** build · guest kernel

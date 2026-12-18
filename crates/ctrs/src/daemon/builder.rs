@@ -1472,6 +1472,8 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut dy
 
 fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut dyn http::DynBufRead, out: &mut Out<'_>, probe: &UnixStream) -> Result<Vec<ctrs_image::Image>, String> {
     let quiet = o.quiet;
+    // BuildKit writes to the VM's data disk, which waits for the Mac's space (CTRS-255).
+    engine.check_mac_space().map_err(|e| e.to_string())?;
     let id = ensure_running(engine, &mut |m| {
         if !quiet {
             out.stream(&format!("{m}\n"));
