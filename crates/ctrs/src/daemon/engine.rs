@@ -1440,6 +1440,13 @@ fn ns(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
+/// The timestamp of a chunk of output in the log: the guest's, which reads the clock to the
+/// nanosecond where the Mac's resolves 1 us (CTRS-61, CTRS-175), else, from an
+/// agent that does not stamp, the time the host received it.
+fn output_time(guest_ns: u64) -> u64 {
+    if guest_ns != 0 { guest_ns } else { ns(SystemTime::now()) }
+}
+
 fn from_ns(n: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_nanos(n)
 }
@@ -1949,13 +1956,13 @@ impl Engine {
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
         match ev {
-            Event::Output { id, stream, data, carrier } => {
+            Event::Output { id, stream, data, time_ns, carrier } => {
                 let mut st = self.lock();
                 if let Some(c) = st.containers.get_mut(id) {
                     c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                     let log = c.log.clone();
                     drop(st);
-                    super::logfile::take(&log, stream, ns(SystemTime::now()), data, carrier);
+                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
                 } else if let Some(e) = st.execs.get_mut(id) {
                     e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
                 }
@@ -5347,12 +5354,20 @@ mod unpacked_tests {
 }
 
 #[cfg(test)]
-mod exec_ids_tests {
+mod stamp_and_exec_tests {
     use super::*;
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
         Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Vec::new() }
+    }
+
+    #[test]
+    fn output_is_stamped_by_the_guest_when_it_stamps() {
+        assert_eq!(output_time(1_792_800_000_123_456_789), 1_792_800_000_123_456_789, "the guest's nanoseconds, untouched");
+        let before = ns(SystemTime::now());
+        let host = output_time(0);
+        assert!(host >= before && host <= ns(SystemTime::now()), "an unstamped chunk gets the receipt time");
     }
 
     /// inspect's `ExecIDs` (CTRS-178): the container's execs not yet exited, as moby's

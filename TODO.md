@@ -60,7 +60,7 @@ Next: 252
 - **Area:** perf · pull
 - **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
 - **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
-- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
+- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 (CTRS-175's `Output` stamp is additive and landed), and compare against a paired baseline on the same host.
 - **Fix with:** architect
 - **Effort:** M
 
@@ -108,15 +108,6 @@ Next: 252
 - **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-175 · P4 · Log timestamps need guest-side nanosecond stamps
-
-- **Area:** engine · logs
-- **Where:** `crates/ctrs/src/daemon/engine.rs` (`logfile::take` call), `crates/ctrs/src/daemon/logfile.rs` (capture timestamps)
-- **Problem:** macOS wall clock resolves 1 µs, so ctrs log timestamps have microsecond resolution where Docker has nanoseconds (CTRS-61, D21).
-- **Recommendation:** Stamp container output in the guest and carry the stamp on the wire (additive).
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### CTRS-178 · P4 · Remaining inspect fields and image ID policy
 

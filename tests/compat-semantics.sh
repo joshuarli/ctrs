@@ -1637,6 +1637,8 @@ if want logs; then
   all="line1|line2|line3|line4|line5|err1"
   stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z'
   matches logs-timestamps "^($stamp line[1-5]\|){5}$stamp err1$" $D logs -t cs-logs
+  # Docker stamps to the nanosecond; a 1 us clock gives all six stamps three trailing zeros (CTRS-175).
+  matches logs-timestamps-nanoseconds "\.[0-9]{6}([0-9]{2}[1-9]|[0-9][1-9]0|[1-9]00)Z" $D logs -t cs-logs
   eq logs-all "$all" $D logs cs-logs
   eq logs-tail "line5|err1" $D logs --tail 2 cs-logs
   eq logs-tail-zero "" $D logs --tail 0 cs-logs
