@@ -28,15 +28,6 @@ Next: 252
 - **Fix with:** worker
 - **Effort:** M
 
-### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
-
-- **Area:** Needs owner · firewall feature
-- **Where:** crates/ctrs-init/src/linux/firewall.rs; crates/ctrs-init/Cargo.toml
-- **Problem:** The Linux force-warn scan reports the typed firewall policy and transaction API unused by production; its crabtables backend is feature gated and used by its own tests. The live networking path uses netlink.rs.
-- **Recommendation:** Decide whether to wire the optional backend into production or remove the feature and policy together; preserve the existing build feature until that decision.
-- **Fix with:** dead-code-archaeology
-- **Effort:** M
-
 ### CTRS-16 · P3 · Pin the guest kernel source and bench inputs in sources.lock.json
 
 - **Area:** build inputs
@@ -163,14 +154,6 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-221 · P4 · cargo clippy --features h12tiny fails on three lints
-
-- **Area:** build · lint
-- **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
-- **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
-- **Recommendation:** Fix the three lints and lint the feature build too.
-- **Fix with:** none
-- **Effort:** S
 ### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
 
 - **Area:** tests · bind mounts
