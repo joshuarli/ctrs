@@ -8,6 +8,14 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
 **Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
+In flight (2026-12-18, coordinator lanes; each opens a PR and does not merge or release):
+
+- `fix/mac-bind-identity` (m1-max): CTRS-250, CTRS-251, CTRS-249, CTRS-247.
+- `test/qualify-release-4a262b94`: release qualification (item 1, without the host move), CTRS-226, CTRS-227, CTRS-236, CTRS-242.
+- `fix/client-api-gaps`: CTRS-221, CTRS-220, CTRS-150, CTRS-198, CTRS-178, CTRS-197, CTRS-175.
+- `fix/linux-build-kernel`: CTRS-16, CTRS-239, CTRS-81, CTRS-214, CTRS-248.
+- `ci/fast-critical-path`: item 4, modeled on big-pile-of-zig #65.
+
 1. **Qualify `release-4a262b94` and move the hosts to it.**
    - [`release-4a262b94`](https://github.com/joshuarli/ctrs/releases/tag/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed) (2026-12-09) is the third release. It ships #62 (CTRS-244 gateway hairpin under br_netfilter, CTRS-235 service stop windows), #63 and #65 (CTRS-238 virtiofs directories without owner read, preload retry on HTTP 429), #64 (CTRS-245 `Connection: close`), #66 (no Intel Mac hosts) and #68 (CTRS-237 fallocate zero-fill and virtio-blk write retry), with its guest built from the same tree, and tar.xz assets beside the zips. usr pins its tar.xz assets (usr `614ced20`).
    - Its qualification is not recorded. Qualify it from its published artifacts in the four cells of [release qualification](development.md#release-qualification), the macOS arm64 cell on m1-max, and compare against `release-772088ff` below. Then record which hosts run it and upgrade the rest with the [runbook](install.md#upgrade-and-rollback).
