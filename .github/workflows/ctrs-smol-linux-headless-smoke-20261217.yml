@@ -62,12 +62,20 @@ jobs:
           file "$parent/studio/smol-studio" "$parent/ctrs/ctrs" "$parent/ctrs/ctrs-init"
           sha256sum "$parent/studio/smol-studio" "$parent"/ctrs/{ctrs,ctrs-init}
           find "$parent/studio/engine" -name 'libkrunfw.so.*.*' -type f -exec sha256sum {} +
+      - name: Retain exact-source Studio package for diagnostic replay
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: studio-d800ec81-linux-source-pilot
+          path: ${{ env.SHOOTOUT_ROOT }}/dist/smol-studio-*-linux-x86_64.tar.gz*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Run comparable explicit-endpoint correctness smoke (no timings)
         shell: bash
         run: |
           set -euo pipefail
           root=$SHOOTOUT_ROOT
-          docker="$root/studio/docker/docker"
+          docker="$root/studio/docker/bin/docker"
           fixture="$root/studio/docker/engine-image.tar"
           test -x "$docker" && test -r "$fixture"
           "$docker" --version
@@ -94,7 +102,7 @@ jobs:
           trap stop_ctrs EXIT
           ready=0
           for _ in $(seq 1 80); do
-            if curl -fsS --unix-socket "$root/c.sock" http://localhost/_ping 2>/dev/null | grep -qx OK; then ready=1; break; fi
+            if sudo -n curl -fsS --unix-socket "$root/c.sock" http://localhost/_ping 2>/dev/null | grep -qx OK; then ready=1; break; fi
             sleep .25
           done
           test "$ready" = 1 || { cat "$root/ctrs.log"; exit 1; }
@@ -109,10 +117,10 @@ jobs:
           trap - EXIT
           smol_env() {
             sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
-              HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" "$@"
+              HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" XDG_CONFIG_HOME="$root/smolhome/config" XDG_CACHE_HOME="$root/smolhome/cache" XDG_STATE_HOME="$root/smolhome/state" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" "$@"
           }
-          timeout 180 bash -c 'exec "$@"' _ sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
-            HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" \
+          timeout 420 bash -c 'exec "$@"' _ sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
+            HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" XDG_CONFIG_HOME="$root/smolhome/config" XDG_CACHE_HOME="$root/smolhome/cache" XDG_STATE_HOME="$root/smolhome/state" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" \
             "$root/studio/smol-studio" --prepare-containers
           endpoint=$(smol_env "$docker" context inspect smol --format '{{.Endpoints.docker.Host}}')
           case "$endpoint" in "unix://$root/smol-data/"*|"unix://$root/smolhome/"*) ;; *) echo "unexpected socket: $endpoint"; exit 1;; esac
@@ -126,3 +134,4 @@ jobs:
           cmp "$root/out-ctrs" "$root/out-smol"
           cat "$root/out-ctrs"
           echo HEADLESS_CORRECTNESS_SMOKE_MATCHED
+          smol_env "$root/studio/engine/smolvm" machine stop --name smol-studio-containers
