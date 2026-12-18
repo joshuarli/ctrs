@@ -1,5 +1,7 @@
 # CTRS-15 — h12tiny pilot: HTTP/1.1 on `laputa-hyper-futures-lite` vs the handwritten parser
 
+> Historical. The `h12tiny` feature and pilot this file describes were removed on 2026-12-18 (CTRS-15; see `docs/decisions.md`).
+
 Date: 2026-11-14. Verdict: **no win — the handwritten `http.rs` stays production;
 the h12tiny path remains behind the `h12tiny` cargo feature, off by default.**
 

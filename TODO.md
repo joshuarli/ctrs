@@ -28,15 +28,6 @@ Next: 252
 - **Fix with:** worker
 - **Effort:** M
 
-### CTRS-15 · P3 · Decide the unused firewall policy and optional backend
-
-- **Area:** Needs owner · firewall feature
-- **Where:** crates/ctrs-init/src/linux/firewall.rs; crates/ctrs-init/Cargo.toml
-- **Problem:** The Linux force-warn scan reports the typed firewall policy and transaction API unused by production; its crabtables backend is feature gated and used by its own tests. The live networking path uses netlink.rs.
-- **Recommendation:** Decide whether to wire the optional backend into production or remove the feature and policy together; preserve the existing build feature until that decision.
-- **Fix with:** dead-code-archaeology
-- **Effort:** M
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
@@ -76,9 +67,9 @@ Next: 252
 ### CTRS-150 · P4 · Client TLS diagnostics differ for macOS platform errors and direct non-TLS replies
 
 - **Area:** client · registry
-- **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`, `relies_on_common_name`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
-- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed. Stopped 2026-12-18 on the plan to use smolith's verifier: ctrs-image depends on smolith only through `h12tiny-client-sync`, which re-exports `ClientTrustSource` and `SystemTrustSource` and nothing of the verifier, at the pinned `448a24c` and at smolith's current `a88c056`; `SystemVerifier` is in `h12tiny-tls-system`, which ctrs-image reaches only transitively and cannot name without a direct dependency, the one the standing decision refuses. Nothing was changed and no macOS run was needed.
-- **Recommendation:** Owner decision: (a) smolith re-exports the verifier (or a leaf-aware error) from `h12tiny-client-sync`, then ctrs takes it with a pin bump, no new dependency; or (b) no smolith change: ctrs already reads a refused certificate with a second handshake (`Capture`, `relies_on_common_name`), so on macOS a `NotValidForName` or chain failure could read the leaf's names and subject from that probe and format Go's text, with no new dependency but a probe per such failure and new DER code; or (c) record the macOS wording as a permanent difference. Either way the proof is on m1-max against Docker's CLI (`tests/client/proxy.py`, `certs_d.py`).
+- **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed.
+- **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -90,15 +81,6 @@ Next: 252
 - **Recommendation:** Owner decision: follow Docker's ID (the image root's digest). If yes: show it in the image list and inspect, container inspect `Image` and list `ImageID`; accept both IDs wherever an ID names an image, so scripts holding the config digest keep working; record the target digest in the container record as one more additive defaulted `Declared` field (the CTRS-198 pattern, both directions proved the same way) and fall back to the image store's for older records. If no, record the difference as permanent in `docs/compatibility.md`.
 - **Fix with:** reference-parity
 - **Effort:** M
-
-### CTRS-197 · P4 · Image Identity lacks the Signature part
-
-- **Area:** engine · images
-- **Where:** image inspect Identity
-- **Problem:** API 1.53 Identity carries Pull and (since 2026-11-30) Build, but not Signature: moby fills it only by verifying sigstore bundles and simple signing (daemon/containerd image_identity.go imageIdentity policyVerifier), which needs a signature-verification dependency ctrs does not have (D23).
-- **Recommendation:** Decide whether to take a sigstore verification dependency (vet maintenance, weight, license); if yes, fill Signature from referrers (D24) as moby does; if no, record the refusal as permanent in docs/compatibility.md.
-- **Fix with:** reference-parity
-- **Effort:** S
 
 ### CTRS-207 · P4 · Measure the guest-initiated fallback relay
 
@@ -153,4 +135,3 @@ Next: 252
 - **Recommendation:** Extend 0023's override to `FUSE_OPEN` of a regular file (owner read for a read open, owner write for a write open) and to the directory-changing requests (owner write and search on the parent), keeping its rule that only an access the guest already allowed is retried and only owner bits are added; `fuse_open` can already hold the inode lock for a truncating open, so the file path cannot take it again. Add a `tests/e2e.sh` case for each.
 - **Fix with:** root-cause
 - **Effort:** M
-
