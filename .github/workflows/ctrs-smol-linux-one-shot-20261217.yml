@@ -54,3 +54,41 @@ jobs:
             echo "ARCHIVE $file"
             tar -tf "$file" | sed -n '1,35p'
           done
+          mkdir "$scratch/root-home" "$scratch/docker-config"
+          tar -xf ctrs-x86_64-unknown-linux-musl.tar.xz
+          tar -xf ctrs-init-x86_64-unknown-linux-musl.tar.xz
+          mv ctrs-x86_64-unknown-linux-musl ctrs
+          mv ctrs-init-x86_64-unknown-linux-musl ctrs-init
+          ln -s ctrs ctrs-client
+          file ctrs ctrs-init
+          sha256sum ctrs ctrs-init
+          sudo -n unshare --net --mount --propagation private bash -c '
+            set -e
+            scratch=$1
+            ip link set lo up
+            echo "$$" > "$scratch/ctrs-owner.pid"
+            export HOME="$scratch/root-home" CTRS_SOCKET="$scratch/c.sock" CTRS_DATA_DIR="$scratch/ctrs-data"
+            exec "$scratch/ctrs" daemon
+          ' bash "$scratch" >ctrs.log 2>&1 &
+          daemon=$!
+          stop_ctrs() {
+            if test -f "$scratch/ctrs-owner.pid"; then
+              sudo -n kill -TERM "$(cat "$scratch/ctrs-owner.pid")" 2>/dev/null || true
+            fi
+            wait "$daemon" 2>/dev/null || true
+            cat "$scratch/ctrs.log"
+            sudo -n rm -rf -- "$scratch"
+          }
+          trap stop_ctrs EXIT
+          ready=0
+          for _ in $(seq 1 80); do
+            if curl -fsS --unix-socket "$scratch/c.sock" http://localhost/_ping 2>/dev/null | grep -qx OK; then
+              ready=1
+              break
+            fi
+            sleep .25
+          done
+          test "$ready" = 1
+          env -u DOCKER_HOST -u DOCKER_CONTEXT DOCKER_CONFIG="$scratch/docker-config" docker -H "unix://$scratch/c.sock" version --format '{{json .Server}}'
+          test -z "$(env -u DOCKER_HOST -u DOCKER_CONTEXT DOCKER_CONFIG="$scratch/docker-config" docker -H "unix://$scratch/c.sock" ps -aq)"
+          echo CTRS_PRIVATE_DAEMON_READY_NO_WORKLOAD
