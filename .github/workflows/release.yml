@@ -175,6 +175,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      - name: Refresh Ubuntu package indexes
+        run: sudo apt-get update
+      - name: Install the musl loader for buildlib
+        run: sudo apt-get install -y --no-install-recommends musl
       - name: Build and package guest assets
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
