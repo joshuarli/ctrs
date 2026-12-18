@@ -27,7 +27,3 @@ Next: 259
 - **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
-
-### CTRS-178 · P4 · Qualify target IDs across upgrades
-
-The API uses Docker target IDs and accepts legacy config IDs. During release qualification, load the same Docker 29.9.0 `alpine:3.22` archive on both engines. Compare image and container inspect, list, history and ancestor filtering. The recorded target starts with `49340b346798` and the previous config ID with `812e99317af7`. Check that both still resolve on ctrs. Start each engine version against records written by the other and verify the [record fallback](docs/compatibility.md).
