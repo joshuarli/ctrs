@@ -96,7 +96,7 @@ jobs:
           
           cfg_digest, layer_ids, tags = archive_identity(archive)
           assert cfg_digest == image and len(tags) == 1, (cfg_digest, tags)
-          image_tag = tags[0].removeprefix("docker.io/library/")
+          image_tag = tags[0].removeprefix("index.docker.io/library/").removeprefix("docker.io/library/")
           assert image_tag == "docker:i-was-a-digest", tags
           env = {k: v for k, v in os.environ.items() if k not in (
               "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER", "DOCKER_BUILDKIT",
@@ -124,7 +124,8 @@ jobs:
           def case(pair, arm, order, try_build):
               place = root / str(pair) / arm[0]
               home, config, data = (place / x for x in ("h", "c", "v"))
-              for parent in (home, config, data):
+              # Let ctrs create its own root as root, as its daemon requires.
+              for parent in ((home, config) if arm == "ctrs" else (home, config, data)):
                   parent.mkdir(parents=True)
               sock = place / "c.sock" if arm == "ctrs" else absent
               variables = [f"HOME={home}", f"DOCKER_CONFIG={config}"]
