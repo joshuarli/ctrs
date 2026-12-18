@@ -503,8 +503,9 @@ Actions jobs API, not the logs.
   Its negative cases are `make test-ci` (`tests/ci/check_ci_evidence_test.xsh`), which the offline harness job
   runs. No branch protection requires `evidence` yet; that is an owner action.
 - `cargo xtask linux` runs in a container, and a CI runner starts with no Docker
-  volumes, so each build used to fetch the pinned nightly (12 s of rustup), the `xsh`
-  git dependency (42 s) and the `musl-dev` package (5 s) every run. `xtask` now mounts the
+  volumes, so each build used to fetch the pinned nightly (12 s of rustup) and the `xsh`
+  git dependency (42 s) every run: 51 to 55 s from the image pull to the first crate compiled, in
+  three runs on `main`. `xtask` now mounts the
   Cargo git directory (both architectures) and, for AMD64, a rustup home that holds the
   pinned nightly (`RUSTUP_HOME=/ctrs-rustup`, its profile set to minimal as the image's
   own home has it). Locally these are Docker volumes beside the registry volume
@@ -513,9 +514,10 @@ Actions jobs API, not the logs.
   directory with `actions/cache` keyed by `Cargo.lock`, `rust-toolchain.toml` and
   `xtask/src/main.rs` (which names the images and what is installed in them): the
   exact inputs. `arm64-compat-build` and each `cross` half restore it, then hand it back
-  from root. `apk add musl-dev` is not cached; it is the 5 s that remain. The
-  compile of the workspace crates (about 160 s in `arm64-compat-build`) is the rest of
-  the chain. Running the cross case's three builds at once on the 4-vCPU runner took
+  from root. With a cache hit the same span is 1 to 5 s (restoring the entry costs 7 to
+  8 s in `arm64-compat-build`, saving it 6 s on a miss); `apk add musl-dev` takes about 1 s
+  and is not cached. The compile of the workspace crates (116 to 158 s across runs of the
+  same inputs on the hosted runners) is the rest of the chain. Running the cross case's three builds at once on the 4-vCPU runner took
   270 s against about 277 s one after another, so each half keeps them sequential.
 
 ## Release qualification
