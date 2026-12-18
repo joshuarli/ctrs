@@ -189,3 +189,21 @@ Next: 252
 - **Fix with:** root-cause
 - **Effort:** M
 
+
+### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
+
+- **Area:** tests · release qualification
+- **Where:** tests/release/qualify_release.py (macos, `--plugins`)
+- **Problem:** The macos cell links every `docker-*` file of `--plugins` (default ~/.docker/cli-plugins) into its private DOCKER_CONFIG without running them. On m1-max `docker-compose` was a symlink to a removed OrbStack path, so `docker compose` answered `unknown shorthand flag: 'p' in -p` and six e2e checks (`compose-up`, `-port`, `-dns`, `-ps`, `-down`, `compose-multi-net`) blocked `release-4a262b94` for a host fault (2026-12-18).
+- **Recommendation:** Before starting an engine, run `docker compose version` and `docker buildx version` with the cell's DOCKER_CONFIG and refuse, naming the plugin, when either fails.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-253 · P4 · The suites' public.ecr.aws pulls are not retried when the registry answers 429
+
+- **Area:** tests · release qualification
+- **Where:** tests/compat-semantics.sh (`setup_pull` of `public.ecr.aws/docker/library/*`, `pull-other-architecture`, the `pull and push` and `image sizes` sections); tests/release/qualify_release.py (`BASE_IMAGES`)
+- **Problem:** Anonymous public.ecr.aws answers 429 `Rate exceeded` to a few requests a second from threadripper (8 of 40 manifest requests, 2026-12-18) while Docker Hub's budget is untouched. The archive step retries such a pull, the suites do not: in the Linux amd64 cell of `release-4a262b94` the first run blocked on `pull-other-architecture` and two of three semantics reruns ended on the candidate at an ECR pull (`did not finish`), while the reference, run later, passed.
+- **Recommendation:** Retry a rate-limited pull in `setup_pull` and in the checks that pull from public.ecr.aws, as the qualifier's `pull` does, or add `hello-world`, `busybox:1.37`, `httpd:2.4-alpine` and `registry:2` to the `--images` archive; report the ECR budget the way each cell reports Docker Hub's.
+- **Fix with:** none
+- **Effort:** S
