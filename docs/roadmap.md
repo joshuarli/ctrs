@@ -8,34 +8,24 @@ As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
 **Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
-Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (release-4a262b94 qualified on macOS arm64; Linux amd64 has one ECR 429 blocker), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed). Open, each with its blocker or next lane:
+Landed 2026-12-18: #111 (CI critical path 440 to 311 s warm), #112, #113, #114 (CTRS-15), #115, #116 (`release-4a262b94` qualified on macOS arm64; Linux amd64 had one ECR 429 blocker, since fixed by CTRS-253), #117 (CTRS-247, 249, 250, 251), #120 (CTRS-191 layer streaming, protocol 13; CTRS-140 and CTRS-207 measured and closed), #126 (CTRS-257 evidence gate in XSH, CTRS-258 build-container caches), #127 (CTRS-253, 255, 256), #128 (CTRS-252), #129 (CTRS-254: build context 0.79× at the default log level) and #130 (the bench harness test that broke main CI). Open, each with its blocker:
 
 - CTRS-11: OrbStack is not installed on m1-max, so the W1 run cannot start. L1 needs an SSH entry for the Ubuntu AWS host.
 - CTRS-150, CTRS-178: owner decisions recorded in their tickets (macOS verifier route; image ID policy).
-- CTRS-248: needs a Linux x86-64 host with 60 GiB free.
-- CTRS-252: m1-max's `docker-compose` plugin is a broken OrbStack symlink (host setup).
-- CTRS-253, CTRS-255, CTRS-256: correctness lane. CTRS-257, CTRS-258: CI lane. CTRS-254: performance.
+- CTRS-248: needs a Linux x86-64 host with 60 GiB free (threadripper has about 28 GiB).
 
-1. **Qualify `release-4a262b94` and move the hosts to it.**
-   - [`release-4a262b94`](https://github.com/joshuarli/ctrs/releases/tag/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed) (2026-12-09) is the third release. It ships #62 (CTRS-244 gateway hairpin under br_netfilter, CTRS-235 service stop windows), #63 and #65 (CTRS-238 virtiofs directories without owner read, preload retry on HTTP 429), #64 (CTRS-245 `Connection: close`), #66 (no Intel Mac hosts) and #68 (CTRS-237 fallocate zero-fill and virtio-blk write retry), with its guest built from the same tree, and tar.xz assets beside the zips. usr pins its tar.xz assets (usr `614ced20`).
-   - Its qualification is not recorded. Qualify it from its published artifacts in the four cells of [release qualification](development.md#release-qualification), the macOS arm64 cell on m1-max, and compare against `release-772088ff` below. Then record which hosts run it and upgrade the rest with the [runbook](install.md#upgrade-and-rollback).
-   - Baseline, `release-772088ff` (qualified in three of four cells with `--images`): macOS arm64 e2e 625/0/0 and semantics 966/7/1 against Docker's 939/33/2; Linux amd64 e2e 583/8/34 against 558/16/43 and semantics 943/23/8 against 938/28/8; restart 4/0/0 on both; emulation 24 of 24. The Linux arm64 cell did not run: no ARM64 host has a Docker Engine that is not ctrs.
-   - The next release can drop the zip assets: usr installs the tar.xz ones.
-2. **P2 macOS bind correctness, on m1-max.** CTRS-250 (a bind of a just-recreated Mac path resolves to the deleted directory) and CTRS-251 (GNU tar loses directory identity during a Linux kernel extraction on a Mac bind).
-3. **P3 correctness.** CTRS-248 (`buildx --load` fails after a long layer export; see [D2](#d2-long-linux-buildx-load-checkpoint)), CTRS-249 (guest-agent operations wait while the data disk waits for Mac space), CTRS-16 (pin the guest kernel source and bench inputs) and CTRS-81 (native Linux qualification lacks a disk and io controller).
-4. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)), once `repomod ci rank` places it.
-5. **P4 harness and release qualification.** CTRS-221, CTRS-226, CTRS-227, CTRS-236 and CTRS-242.
+1. **Cut the next release and move the hosts to it (owner approval).** `release-4a262b94` qualified on macOS arm64 (e2e 626/0/0, semantics 968/4/1 against Docker's 938/33/2, restart 4/0/0; [evidence](evidence/release-4a262b94-qualification-2026-12-18.md)). Main has since gained protocol 13 and the fixes above, so qualify a release cut from main in the four cells of [release qualification](development.md#release-qualification) rather than move hosts to `release-4a262b94`. The release's guest job must prove the buildlib kernel fetch (CTRS-16) on ubuntu-26.04-arm. The Linux arm64 cell still has no non-ctrs Docker Engine on an ARM64 host. The next release can drop the zip assets: usr installs the tar.xz ones.
+2. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)). #131 takes kache from its pinned release instead of a 100 s `cargo install` in each ARM64 qualification job. The workspace compile in the build job varies 116–158 s on identical inputs.
+3. **Performance.** CTRS-11 once its hosts exist; buildx's own 8 KiB macOS send buffer now limits build context transfer (CTRS-254 decision).
 
 Observed, not yet a ticket: on threadripper under load, a buildkit builder stalled with `no such job` and hung at `listing workers`. It has not been reproduced; file it with a reproduction.
 
 Deferred or excluded:
 
-- **Performance reopened by the owner (2026-12-18).** The [native performance campaign](#campaign-native-performance) resumes at its resume state (L1 first) with CTRS-11, CTRS-140, CTRS-191 and CTRS-207. Scored measurements need a quiet host: on m1-max they wait until the macOS correctness and qualification lanes release it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
-- Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150, CTRS-175, CTRS-178, CTRS-197, CTRS-198 and CTRS-220.
+- **Performance reopened by the owner (2026-12-18).** The [native performance campaign](#campaign-native-performance) resumes at its resume state (L1 first) with CTRS-11; CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
+- Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150 and CTRS-178.
 - Kubernetes stays excluded.
 - Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
-- CTRS-239 (socket timeouts round to the guest's 4 ms tick) and CTRS-247 (root and mode-restricted macOS bind files) are P4.
-
 ## Campaign: Docker replacement compatibility
 
 ### Goal
