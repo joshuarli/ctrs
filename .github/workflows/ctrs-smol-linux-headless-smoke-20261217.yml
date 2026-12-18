@@ -15,7 +15,7 @@ jobs:
           set -euo pipefail
           uname -srmo
           rustc -Vv
-          sudo -n -u "$(id -un)" -g kvm python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
+          sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
           sudo -n unshare --net --mount --propagation private true
       - name: Package exact Studio donor and stage release ctrs
         shell: bash
@@ -108,10 +108,10 @@ jobs:
           stop_ctrs
           trap - EXIT
           smol_env() {
-            sudo -n -u "$(id -un)" -g kvm env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
+            sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
               HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" "$@"
           }
-          timeout 180 bash -c 'exec "$@"' _ sudo -n -u "$(id -un)" -g kvm env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
+          timeout 180 bash -c 'exec "$@"' _ sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs env -u DISPLAY -u WAYLAND_DISPLAY -u DOCKER_HOST -u DOCKER_CONTEXT \
             HOME="$root/smolhome" XDG_DATA_HOME="$root/smolhome/data" DOCKER_CONFIG="$root/smol-config" SMOLVM_DATA_DIR="$root/smol-data" \
             "$root/studio/smol-studio" --prepare-containers
           endpoint=$(smol_env "$docker" context inspect smol --format '{{.Endpoints.docker.Host}}')
