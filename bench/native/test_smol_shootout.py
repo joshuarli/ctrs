@@ -66,6 +66,7 @@ class CeilingCalibrationTests(unittest.TestCase):
                                   side_effect=Sentinel) as probe, \
                 mock.patch.object(runner, "matched_resources", return_value=(4, STUDIO_MEM_TOTAL)), \
                 mock.patch.object(runner.Engine, "sh", side_effect=RuntimeError("down")), \
+                mock.patch.object(runner.sys, "platform", "darwin"), \
                 mock.patch.dict(runner.os.environ, {}, clear=False):
             runner.os.environ.pop("CTRS_MEMORY_MIB", None)
             runner.os.environ.pop("CTRS_CPUS", None)
@@ -82,6 +83,7 @@ class CeilingCalibrationTests(unittest.TestCase):
                 mock.patch.object(runner, "probe_ctrs_memory_ceiling") as probe, \
                 mock.patch.object(runner, "matched_resources", return_value=(4, STUDIO_MEM_TOTAL)), \
                 mock.patch.object(runner.Engine, "sh", side_effect=RuntimeError("down")), \
+                mock.patch.object(runner.sys, "platform", "darwin"), \
                 mock.patch.object(runner.subprocess, "Popen", side_effect=RuntimeError("no spawn")), \
                 mock.patch.dict(runner.os.environ, {"CTRS_MEMORY_MIB": "4096"}, clear=False):
             engine = self.matched_engine(directory)
