@@ -3197,7 +3197,12 @@ if want api; then
   eq api-images-identity-ignored-1.53 200 status_at 1.53 GET '/images/json?identity=1'
   # The repositories content was pulled from add up (containerd's
   # distribution.source labels), in Go's map order: another section may
-  # pull the same image from a mirror.
+  # pull the same image from a mirror. A loaded image (qualify_release.py
+  # --images) has no pull source, and Docker's BuildKit records one only
+  # when a build resolves its base from the registry, which ctrs's builder
+  # does not (CTRS-242), so $I is pulled again here: the checks then test
+  # a pull's identity, not a build's side effect.
+  setup_pull "$I" || fail api-images-identity-pull "pull of $I succeeds" "pull failed"
   manifest_identity() {
     manifest_identity_body=$(curl -fsS --unix-socket "$SOCK" "http://engine/v$1$ALPINE&manifests=1&identity=1") || return 1
     printf '%s' "$manifest_identity_body" | python3 "$H/pull_identity.py" "$PULL_HOST/library/alpine"

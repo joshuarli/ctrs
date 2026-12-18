@@ -198,15 +198,6 @@ Next: 252
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
-
-- **Area:** tests · release qualification
-- **Where:** `tests/compat-semantics.sh:3205` (`api-images-manifest-identity-1.54`) and `:3228` (`api-image-identity-1.53`); `tests/release/qualify_release.py` (`--images`)
-- **Problem:** With `--images` the suites' alpine:3.23 is loaded, not pulled, so neither engine records a docker.io pull source for it. Docker's BuildKit then resolves `FROM alpine:3.23` from Docker Hub during the suite's build sections and labels the engine's content, which gives the image `Identity.Pull` docker.io/library/alpine; ctrs's builder keeps its own content store and leaves the engine's image untouched. Shown on 2026-12-05 against Docker 29.5.2 and `release-29c194f1`: after load both report `Identity: null`, after a classic build both still null, after `docker buildx build` Docker reports docker.io/library/alpine and ctrs null. Both checks therefore fail on the candidate only and `qualify_release.py` reports them as blockers in the macOS and amd64 cells, although a pulled image passes them on both engines.
-- **Recommendation:** Owner decision: either make the API section pull `$I` from `$PULL_HOST` before the identity checks, so they test a pull's identity and not a build's side effect (one Docker Hub pull per engine), or record a builder-resolved base image's source on the engine's content as Docker does. Acceptance: with `--images` both checks agree on the candidate and the reference.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
 
 - **Area:** guest · kernel · virtiofs

@@ -528,12 +528,12 @@ the anonymous pulls its address has left before the cell, after its suites
 and, when a step fails, where it stopped. If a cell needs more than the
 budget leaves, the owner chooses between a read-only Docker Hub token
 mounted as the cell's `DOCKER_CONFIG` for both engines and a docker.io
-pull-through mirror set up the same in both. On a
-loaded image `api-images-manifest-identity-1.54` and
-`api-image-identity-1.53` fail on ctrs alone and the command names them
-as blockers: Docker's BuildKit fetches the image from Docker Hub during
-the suite's builds and records that source, and ctrs's builder does not
-(CTRS-242).
+pull-through mirror set up the same in both. A loaded image has no
+pull source, so the semantics suite's api section pulls `alpine:3.23` once
+more before its image identity checks (one Docker Hub pull per engine, or
+one through `CTRS_TEST_MIRROR`): the checks then compare a pull's identity
+on both engines, not the source Docker's BuildKit records when a build
+fetches its base image, which ctrs's builder does not do.
 Run a cell when the budget is high and rerun an unfinished suite alone
 (`--suite semantics`) once it recovers. The count comes from a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
