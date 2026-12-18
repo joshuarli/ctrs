@@ -189,15 +189,6 @@ Next: 252
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-236 · P4 · Release qualification omits the remaining Docker Hub pull budget
-
-- **Area:** tests · release qualification
-- **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** `--images` preloads the suites' base images into both engines from one archive. The qualifier's archive-building step retries rate-limited pulls every 60 s for up to five attempts. In the `release-29c194f1` run, each cell using the archive finished with anonymous pulls remaining. The suites' pull checks still reach Docker Hub, and the per-cell report omits the remaining budget needed to diagnose rate-limit failures.
-- **Recommendation:** Report Docker Hub's remaining budget in each cell's report (a `HEAD` of `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an anonymous token spends no pull). If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both; the fleet's oci.17166969.xyz serves only published repositories, not a pull-through.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-239 · P4 · SO_RCVTIMEO and SO_SNDTIMEO read back rounded up to the guest's 4 ms tick (HZ=250)
 
 - **Area:** guest · kernel

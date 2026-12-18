@@ -523,17 +523,23 @@ base images once from `public.ecr.aws/docker/library`, trying a pull that
 registry refuses for its rate limit again every 60 s up to 5 times, names
 them as Docker Hub does and saves them to FILE, and every engine, candidate and
 reference, loads FILE before its suites, so no suite pulls a base image.
-The suites' own pull checks still reach Docker Hub (CTRS-236). On a
+The suites' own pull checks still reach Docker Hub, so each cell prints
+the anonymous pulls its address has left before the cell, after its suites
+and, when a step fails, where it stopped. If a cell needs more than the
+budget leaves, the owner chooses between a read-only Docker Hub token
+mounted as the cell's `DOCKER_CONFIG` for both engines and a docker.io
+pull-through mirror set up the same in both. On a
 loaded image `api-images-manifest-identity-1.54` and
 `api-image-identity-1.53` fail on ctrs alone and the command names them
 as blockers: Docker's BuildKit fetches the image from Docker Hub during
 the suite's builds and records that source, and ctrs's builder does not
 (CTRS-242).
 Run a cell when the budget is high and rerun an unfinished suite alone
-(`--suite semantics`) once it recovers; a `HEAD` of
+(`--suite semantics`) once it recovers. The count comes from a `HEAD` of
 `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an
-anonymous token reports the remaining pulls without spending one.
+anonymous token, which spends no pull.
 
 `make test-release` runs the script's offline tests: digest refusals, the
-oracle comparison, the CLI contract, an interrupted download, and the Linux
-cell's engines and image loading on a fake Docker host.
+oracle comparison, the CLI contract, an interrupted download, the Docker Hub
+budget reader on a local stand-in, and the Linux cell's engines, image loading
+and budget lines on a fake Docker host.
