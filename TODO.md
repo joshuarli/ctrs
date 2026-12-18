@@ -55,15 +55,6 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
-
-- **Area:** perf · pull
-- **Where:** `crates/ctrs/src/daemon/api.rs` (`run_pull`), `crates/ctrs/src/daemon/engine.rs` (`unpack_downloads`), `crates/ctrs-init/src/linux/agent.rs` (`LayerBegin` and `LayerFetch`)
-- **Problem:** Pulls already overlap guest unpacking of completed layers with downloads of other layers. A single large layer still has to finish downloading before its guest unpack can start. In D24's historical `postgres:17-alpine` result, pulls took about 700–900 ms and the layer download took about 230 ms.
-- **Recommendation:** When performance work resumes, design an install stream that overlaps download and unpack within a layer. Coordinate any wire change with CTRS-140 and CTRS-175, and compare against a paired baseline on the same host.
-- **Fix with:** architect
-- **Effort:** M
-
 ### CTRS-214 · P3 · threadripper's kernel lacks userfaultfd, dnotify and the io controller
 
 - **Area:** tests · Linux host kernel

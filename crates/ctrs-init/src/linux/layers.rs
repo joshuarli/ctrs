@@ -143,14 +143,54 @@ pub fn finish_job(root: &Path, job: &InstallJob) -> io::Result<u64> {
     }
 }
 
+/// A layer streamed while the host downloads it: the first frame of a
+/// copy-port connection. Its blob is unpacked as it arrives into a staging
+/// directory of this process's own, so it never meets another install of
+/// the same layer, and is installed only once the host sends
+/// [`ctrs_proto::LAYER_COMMIT`] after the blob's last byte, which it does
+/// once the blob has passed its digest check. Returns the unpacked bytes.
+pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, root: &Path) -> io::Result<u64> {
+    let tmp = root.join(format!(".tmp-{}-{}", hex(begin.digest)?, std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    let result = (|| -> io::Result<u64> {
+        let mut blob = (&mut *stream).take(begin.size);
+        let unpacked = unpack(&mut blob, begin.media_type, &tmp, begin.size)?;
+        io::copy(&mut blob, &mut io::sink())?;
+        if blob.limit() != 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the layer stream ended before its blob did"));
+        }
+        let mut verdict = [0u8; 1];
+        stream.read_exact(&mut verdict)?;
+        if verdict[0] != ctrs_proto::LAYER_COMMIT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the host did not confirm the layer's digest"));
+        }
+        Ok(unpacked)
+    })();
+    match result.and_then(|unpacked| install(root, begin.digest, &tmp, &dir(root, begin.digest)?).map(|()| unpacked)) {
+        Ok(unpacked) => Ok(unpacked),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e)
+        }
+    }
+}
+
 /// Puts an unpacked layer in place: its files reach the disk first, then
-/// the directory is renamed in, then the marker says it is whole.
+/// the directory is renamed in, then the marker says it is whole. Installs
+/// of one layer can run in several processes at once (an install child and
+/// a streamed layer), so the check and the rename hold the store's lock.
 fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path) -> io::Result<()> {
     if present(root, digest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
     }
     sync_fs(tmp)?;
+    let _installing = lock_store(root)?;
+    if present(root, digest) {
+        let _ = fs::remove_dir_all(tmp);
+        return Ok(());
+    }
     if final_dir.exists() {
         // A copy without a marker was cut short and may hold empty files.
         // Moved aside rather than deleted here, which can take a while;
@@ -161,6 +201,19 @@ fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path) -> io::Resul
     fs::rename(tmp, final_dir)?;
     fs::File::create(marker(root, digest)?)?.sync_all()?;
     fs::File::open(root)?.sync_all()
+}
+
+/// Holds the layer store for one install until the file drops.
+fn lock_store(root: &Path) -> io::Result<fs::File> {
+    let store = fs::File::open(root)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&store);
+    loop {
+        // SAFETY: a valid descriptor that outlives the call.
+        match sys::check(unsafe { libc::flock(fd, libc::LOCK_EX) } as _, "flock") {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            locked => return locked.map(|_| store),
+        }
+    }
 }
 
 /// Flushes the filesystem holding `path` to disk.
@@ -762,6 +815,48 @@ mod tests {
         let begin = LayerBegin { digest: D1, media_type: "application/vnd.oci.image.layer.v1.tar+gzip", size: blob.len() as u64 };
         receive(&mut &blob[..], &begin, &root).unwrap();
         assert_eq!(fs::read(dir(&root, D1).unwrap().join("file")).unwrap(), b"contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A streamed layer is installed only after the host's commit byte, and
+    /// a stream that ends without it, or cut short, leaves nothing behind.
+    #[test]
+    fn a_streamed_layer_installs_only_once_the_host_commits_it() {
+        let root = scratch("stream");
+        let blob = gzip(&layer_blob(&[("file", b"contents")]));
+        let begin = |digest| LayerBegin { digest, media_type: "application/vnd.oci.image.layer.v1.tar+gzip", size: blob.len() as u64 };
+        let committed = [&blob[..], &[ctrs_proto::LAYER_COMMIT]].concat();
+        receive_stream(&mut &committed[..], &begin(D1), &root).unwrap();
+        assert!(present(&root, D1));
+        assert_eq!(fs::read(dir(&root, D1).unwrap().join("file")).unwrap(), b"contents");
+        for unconfirmed in [blob.clone(), [&blob[..], &[0]].concat(), blob[..blob.len() - 1].to_vec()] {
+            assert!(receive_stream(&mut &unconfirmed[..], &begin(D2), &root).is_err());
+            assert!(!present(&root, D2));
+        }
+        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(names.iter().all(|n| !n.starts_with(".tmp-")), "no staging left: {names:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Installs of one layer can run in two processes at once (a streamed
+    /// layer and an install child, for two pulls sharing it): each waits
+    /// for the store's lock to check for the layer and rename its own in,
+    /// so neither moves the other's whole layer aside.
+    #[test]
+    fn an_install_waits_for_the_store_lock() {
+        let root = scratch("stream-lock");
+        let blob = gzip(&layer_blob(&[("file", b"contents")]));
+        let begin = LayerBegin { digest: D1, media_type: "application/vnd.oci.image.layer.v1.tar+gzip", size: blob.len() as u64 };
+        let committed = [&blob[..], &[ctrs_proto::LAYER_COMMIT]].concat();
+        let held = lock_store(&root).unwrap();
+        std::thread::scope(|s| {
+            let streamed = s.spawn(|| receive_stream(&mut &committed[..], &begin, &root));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!present(&root, D1), "installed while another install held the store");
+            drop(held);
+            streamed.join().unwrap().unwrap();
+        });
+        assert!(present(&root, D1));
         fs::remove_dir_all(root).unwrap();
     }
 
