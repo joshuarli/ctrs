@@ -310,8 +310,12 @@ Both paths flushed twice on sync and wrote comparable byte counts on
 the host. The operation changes the request count even with identical
 final file sizes. The in-place control cannot replace truncation.
 
-Profile the build's open flags, ext4 allocation and block requests before
-changing the storage path. Keep cached VZ disk access and Fsync semantics.
+Recompiling the 195 Python modules in `bench/native` produced the same
+pattern. Renaming a file over an existing destination produced one write
+per file before sync. Renaming to a new path produced none. Both match
+the replacement patterns protected by [ext4 auto_da_alloc](https://docs.kernel.org/admin-guide/ext4.html).
+Keep that protection, cached VZ disk access and Fsync semantics.
+Trace allocation and request batching at the virtual block device next.
 Require equivalent output, recovery after interruption and a measured
 fleet build improvement. The original cross-engine difference remains
 unattributed.
