@@ -81,7 +81,8 @@ def covered_cases(blocks: dict[str, list[str]]) -> Counter[str]:
         for entry in matrix_list(block, "cases"):
             count.update(entry.split())
         for line in block:
-            count.update(re.findall(r"--case[ =]([a-z][a-z-]*)", line))
+            if not line.lstrip().startswith("#"):
+                count.update(re.findall(r"--case[ =]([a-z][a-z-]*)", line))
     return count
 
 

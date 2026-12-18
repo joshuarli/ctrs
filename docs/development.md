@@ -478,19 +478,24 @@ Actions jobs API, not the logs.
   warm run compiles only the workspace crates. A change to any of the three starts
   cold and saves a new entry. The tests themselves take about 30 s; compiling and
   fetching dominated before.
+- The ARM64 qualification `cross` case runs as two shards, `cross-amd64` (xtask
+  argument parsing and the default AMD64 build) and `cross-arm64` (the ARM64 build,
+  the example images and their checks), each on its own runner; `--case cross` still
+  runs both halves in one host. The halves were one job of about 330 s, the slowest
+  after the musl fix.
 - `evidence` (`.github/workflows/scripts/check-ci-evidence.py`) runs even when a
   job fails or is skipped. It fails unless every job of the workflow succeeded, the
   qualification cases the workflow names are exactly `tests/arm64-build.sh --list`,
   each in one shard, and the musl matrix covers `linux/amd64` and `linux/arm64`.
   Its negative cases are `make test-ci` (`tests/ci`), which the offline harness job
   runs. No branch protection requires `evidence` yet; that is an owner action.
-- Not reduced: the `arm64-compat-build` to qualification-case chain and the `cross`
-  case. Both are CPU-bound release builds from `cargo xtask linux`, which runs in a
-  container that fetches the pinned nightly and the git dependencies on every run
+- Not reduced: the `arm64-compat-build` to qualification-case chain. It and the
+  `cross` halves are CPU-bound release builds from `cargo xtask linux`, which runs in
+  a container that fetches the pinned nightly and the git dependencies on every run
   (about 60 s of each build) because `xtask` mounts only a Cargo registry volume;
   mounting the git directory and rustup home there would shorten both (an `xtask/`
   change). Running the cross case's three builds at once on the 4-vCPU runner took
-  270 s against about 277 s one after another, so they stay sequential.
+  270 s against about 277 s one after another, so each half keeps them sequential.
 
 ## Release qualification
 

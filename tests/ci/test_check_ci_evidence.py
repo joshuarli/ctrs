@@ -83,6 +83,12 @@ class CheckCiEvidence(unittest.TestCase):
         runner.write_text("#!/bin/bash\nprintf '%s\\n' environment compatibility identity platform cross lifecycle newcase\n")
         self.assert_fails(self.run_gate(runner=runner), "qualification case newcase runs in no shard")
 
+    def test_a_case_flag_in_a_comment_or_a_matrix_name_is_not_a_shard(self) -> None:
+        commented = self.text.replace("  arm64-compat-cross:\n", "  # run it with --case platform\n  arm64-compat-cross:\n", 1)
+        self.assertEqual(self.run_gate(commented).returncode, 0)
+        self.assert_fails(self.run_gate(self.text + "        run: bash tests/arm64-build.sh --case platform\n"),
+                          "qualification case platform runs in 2 shards")
+
     def test_a_musl_platform_dropped_from_the_matrix_fails(self) -> None:
         dropped = self.text.replace("            platform: linux/arm64\n", "")
         self.assert_fails(self.run_gate(dropped), "linux-musl covers linux/arm64 0 times")

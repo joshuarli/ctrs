@@ -144,13 +144,20 @@ jobs:
           bash tests/arm64-build.sh "${args[@]}"
 
   arm64-compat-cross:
-    name: ARM64 qualification (cross)
+    name: ARM64 qualification (${{ matrix.cases }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
-    # The cross case builds the engine for both architectures itself, so it
-    # starts at once instead of waiting for the shared build.
+    # The cross case builds its architecture's engine itself, so each half starts at
+    # once instead of waiting for the shared build. The halves share nothing but the
+    # checkout, and together they are the whole cross case (`--case cross`).
+    strategy:
+      fail-fast: false
+      matrix:
+        cases:
+          - cross-amd64
+          - cross-arm64
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -162,7 +169,7 @@ jobs:
           rustup toolchain install --profile minimal "$channel"
       - uses: swatinem/rust-cache@v2.9.3
         with:
-          key: ubuntu-26.04-arm64-qual-cross
+          key: ubuntu-26.04-arm64-qual-${{ matrix.cases }}
       - uses: docker/setup-buildx-action@v4.4.1
       # The qualification RUN steps for arm64 execute under a binfmt handler;
       # ubuntu runners ship none by default. This does not (and cannot) prove
@@ -179,7 +186,8 @@ jobs:
       - name: Run the ARM64 qualification runner
         env:
           CARGO_ENCODED_RUSTFLAGS: ''
-        run: bash tests/arm64-build.sh --case cross
+          CASE: ${{ matrix.cases }}
+        run: bash tests/arm64-build.sh --case "$CASE"
 
   linux-musl:
     name: Test (Linux ${{ matrix.arch }} musl)
