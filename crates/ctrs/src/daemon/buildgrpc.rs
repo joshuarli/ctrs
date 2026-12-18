@@ -1914,7 +1914,6 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
                     if sender_done.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    crate::diag::debug!("session DATA", len = n2, off = off, msg_len = msg.len());
                     send_ep.frame(F_DATA, 0, 1, &msg[off..off + n2])?;
                     send_win.take(1, n2);
                     send_bytes_ctr.fetch_add(n2 as u64, Ordering::Relaxed);
@@ -1932,7 +1931,6 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
             Ok(None) => break Err(io_err("builder closed the session")),
             Err(e) => break Err(e),
         };
-        crate::diag::debug!("session rx frame", ty = f.ftype, flags = f.flags, sid = f.sid, len = f.payload.len());
         if let Err(e) = credit(&be_ep, &f) {
             break Err(e);
         }
@@ -1955,7 +1953,6 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
             }
             F_WINDOW_UPDATE if f.payload.len() >= 4 => {
                 let inc = u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) & 0x7fff_ffff;
-                crate::diag::debug!("session WINDOW_UPDATE", sid = f.sid, inc = inc);
                 be_send.update(f.sid, inc);
             }
             F_PING if f.flags & FL_ACK == 0 => {

@@ -1013,7 +1013,7 @@ impl Drop for BuildkitConn {
 
 pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
     let id = ensure_for_driver(engine)?;
-    let (ours, theirs) = UnixStream::pair()?;
+    let (ours, theirs) = buildkit_pair()?;
     let exec = engine.exec_create(&id, internal_exec(&["buildctl".into(), "dial-stdio".into()], true, Vec::new()))?;
     let rx = match engine.exec_start(&exec) {
         Ok((_, rx)) => rx,
@@ -1060,6 +1060,26 @@ pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
         }
     })?);
     Ok(conn)
+}
+
+/// Room in each direction of the pair between a buildkitd connection and its
+/// dial-stdio exec: one stdin window of bytes. macOS gives a Unix socket pair
+/// 8 KiB, so a build context crossed it 8 KiB at a time, each piece a thread
+/// handoff and its own message to the guest.
+const PAIR_BUFFER: libc::c_int = ctrs_proto::INPUT_WINDOW as libc::c_int;
+
+fn buildkit_pair() -> io::Result<(UnixStream, UnixStream)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    for end in [&ours, &theirs] {
+        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            // SAFETY: setsockopt with an int of the stated size on a socket we own.
+            let rc = unsafe { libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(end), libc::SOL_SOCKET, opt, (&PAIR_BUFFER as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+            if rc != 0 {
+                crate::diag::warn!("buildkit socket buffer refused", option = opt, error = io::Error::last_os_error());
+            }
+        }
+    }
+    Ok((ours, theirs))
 }
 
 fn internal_exec(argv: &[String], stdin: bool, env: Vec<String>) -> ExecConfig {
@@ -1907,6 +1927,29 @@ fn du_rows(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stdin pump forwards what one read returns as one message to the
+    /// guest, so the pair must hold a whole chunk while nobody reads it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_buildkit_pair_holds_a_stdin_chunk_unread_each_way() {
+        fn unread_capacity(from: &UnixStream) -> usize {
+            use std::io::Write as _;
+            from.set_nonblocking(true).unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            let mut held = 0;
+            loop {
+                match (&mut &*from).write(&chunk) {
+                    Ok(n) => held += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return held,
+                    Err(e) => panic!("write: {e}"),
+                }
+            }
+        }
+        let (ours, theirs) = buildkit_pair().unwrap();
+        assert!(unread_capacity(&ours) >= ctrs_proto::MAX_OUTPUT_CHUNK);
+        assert!(unread_capacity(&theirs) >= ctrs_proto::MAX_OUTPUT_CHUNK);
+    }
 
     fn snap(owned: bool, status: Status, paused: bool, image_id: &str) -> BuilderSnapshot {
         BuilderSnapshot {
