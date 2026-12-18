@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 252
+Next: 253
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -82,12 +82,12 @@ Next: 252
 - **Fix with:** root-cause
 - **Effort:** M
 
-### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
+### CTRS-252 · P4 · Build context transfer runs at about 30 to 50 MB/s
 
 - **Area:** perf · builder
-- **Where:** `crates/ctrs/src/daemon/builder.rs` (`dial`)
-- **Problem:** CTRS-132 moved buildkitd off TCP; the engine now reaches it by exec of buildctl dial-stdio, and a fresh 256 MiB context upload takes a median 3.27 s against 2.81 s (3 runs, loaded host, indicative).
-- **Recommendation:** When performance work resumes, measure a guest relay from vsock to the builder's Unix socket against the current route. Coordinate the relay's wire change with the next protocol bump.
+- **Where:** `crates/ctrs/src/daemon/buildgrpc.rs` (`/session` proxy), `crates/ctrs/src/daemon/builder.rs` (`dial`)
+- **Problem:** On m1-max, `docker buildx build` reports `transferring context` for a fresh 256 MiB context at 5.3 to 9.2 s. That is the same over `buildctl dial-stdio` and over a guest relay straight to buildkitd's socket (CTRS-140, docs/decisions.md 2026-12-18), while the same VM receives a 112 MB layer in under 0.8 s. So the limit is somewhere other than the route between the host and the builder.
+- **Recommendation:** Profile one context upload across the client's `/session` stream, ctrs's proxy and buildkitd's filesync, and look at HTTP/2 flow-control windows and the per-message round trips. Compare with Docker Desktop or OrbStack on the same Mac. Acceptance: the median of 10 gated ABBA pairs of a fresh 256 MiB context drops, by a strict win (ratio ≤ 0.95), against the current route.
 - **Fix with:** make-it-fast
 - **Effort:** M
 
@@ -134,15 +134,6 @@ Next: 252
 - **Problem:** Container inspect looks up `ImageManifestDescriptor` in the image store, so it disappears once the image is removed. Moby keeps it. Docker-compatible HTTP 500 refusals, such as the interface-specific sysctl refusal, use `Error::Io`.
 - **Recommendation:** Agree on an additive optional container-record field for the manifest descriptor, then record it at create. Give the explicit HTTP 500 refusals their own error variant and update the API and builder error mappings.
 - **Fix with:** reference-parity
-- **Effort:** S
-
-### CTRS-207 · P4 · Measure the guest-initiated fallback relay
-
-- **Area:** perf · ports
-- **Where:** `crates/ctrs/src/daemon/ports.rs` (`dial_back`); [native performance roadmap](docs/roadmap.md#campaign-native-performance)
-- **Problem:** Connection rate and throughput of the new dial-back fallback were not measured against base because the host was busy (D28).
-- **Recommendation:** When performance work resumes, run paired, interleaved connection-rate and throughput comparisons on a quiet host. Use `CTRS_TEST_NO_NAT_LEGS` to select the fallback route.
-- **Fix with:** make-it-fast
 - **Effort:** S
 
 ### CTRS-220 · P4 · Client rejects octal --umask values above 0777

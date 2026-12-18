@@ -506,3 +506,17 @@ The 2026-11-20 watch-recovery e2e run reported `refusing to remove a path outsid
   - VM asleep, unpaced, with no wake pull first: median 1,142 to 1,149 ms, ratio 1.005 (CI 0.990 to 1.023). The VM boots during the pull, so this is non-inferior with no gain.
   - An earlier candidate opened each stream with `Engine::vm()`, which boots the VM and holds the link lock through the boot, so every download waited for the boot. Asleep, it was slower: ratio 1.099 (CI 1.081 to 1.171). `Engine::stream_layer` now takes the link with `try_lock` and streams only to a VM that is already awake. A layer whose download starts while the VM is asleep or booting goes from the store as before.
   - No candidate run fell back from a stream to the store.
+- **CTRS-140: a guest relay to buildkitd is not faster than `buildctl dial-stdio`; not landed.**
+  - What was built: a `UnixDial { id, path }` first frame on `COPY_PORT`. The agent connected to `/proc/<pid>/root<path>` and copied bytes both ways, and `builder::dial` used it for agents of protocol 13.
+  - How it was timed: two disposable engines on m1-max, each with its builder already started. Each timed run was `docker buildx build --output type=cacheonly` of a fresh 256 MiB random file (`FROM scratch`, `COPY big /big`). 10 ABBA pairs, with `perf-gate-ready` passing before and after.
+  - Result: median 6,839 ms (dial-stdio) against 7,199 ms (relay), ratio 0.977 (CI 0.867 to 1.341).
+  - BuildKit reported `transferring context` at 5.3 to 9.2 s on both routes, about 30 to 50 MB/s. The same VM receives a 112 MB layer in under 0.8 s, so the route between host and builder is not what limits the context transfer.
+  - The relay added a protocol message and a second route, and the dial-stdio route had to stay for protocol 12 agents. It is not landed. CTRS-252 tracks the context-transfer limit.
+- **CTRS-207: the guest-initiated fallback for published ports, measured.**
+  - Setup: two disposable engines from `d15a593` on m1-max, one default and one with `CTRS_TEST_NO_NAT_LEGS=1`. Each ran `nginx:1.29-alpine` published on 127.0.0.1.
+  - Probes: one 256 MiB GET, whose content was hashed, then 200 sequential new connections, each making one small GET. `GET /ctrs/relays` counted the route of each probe's connections: the default engine put all of them on NAT legs, and the other put all of them on the vsock fallback.
+  - Procedure: 10 ABBA pairs, with `perf-gate-ready` passing before and after. Earlier cohorts were discarded: two because the gate failed, and one because a connection-rate probe that ran first used up the idle NAT legs and moved the throughput connection to the fallback.
+  - Throughput: 1,784 MiB/s on a NAT leg against 564 MiB/s on the fallback, ratio 0.314 (CI 0.305 to 0.327).
+  - Time per connection: 868 µs against 777 µs, ratio 0.895 (CI 0.852 to 0.951).
+  - So the fallback carries bulk data at about a third of a NAT leg's rate, and opens connections slightly faster.
+  - The pre-D28 route, a host-initiated vsock stream, was removed for stalling the VM and could be reached only by a source edit, so it was not timed.
