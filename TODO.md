@@ -10,24 +10,6 @@ Next: 254
 - **Fix with:** deslop
 - **Effort:** M
 
-### CTRS-250 · P2 · A bind mount of a just-recreated Mac path resolves to the deleted directory
-
-- **Area:** guest · virtiofs bind mounts
-- **Where:** guest/kernel virtiofs patches; bind-mount path resolution
-- **Problem:** Deleting a Mac directory and recreating it at the same path, then starting a container with `-v PATH:/in:ro` within about 1 s, gives a container that sees the old (deleted) directory: `/in/spec.json`, written into the new directory before `docker run`, is ENOENT. Reproduced with a bounded stress loop in xsh's bench (12 workers, path deleted and recreated per run, node reading /in/spec.json): 209/300 failed; 11/15 with one worker; 0/300 with fresh paths; 0/6 after a 2 s or 6 s gap. Renaming the old directory and recreating the path: 5/6 failed and the container silently read and wrote the renamed old directory. Host: macOS arm64, ctrs engine on /Volumes/CodemodeRuns (a separate case-sensitive APFS volume). Found by laputa-systems/xsh bench/codemode, which now avoids the pattern (merge e6dcb20a: fixture spec on stdin, retries in fresh directories). A separate rare EACCES creating a file in a fresh non-root bind mount under load (VM console showed many `bind mount change notifications were lost`) preceded each failure; it may be CTRS-210's case and was not reproduced (0/660).
-- **Recommendation:** Make a bind source resolve to the Mac path's current directory at container start (revalidate the source's dentry/inode on mount, or drop cached entries for a path the host reports deleted before attaching it). Acceptance: the delete-and-recreate stress (12 workers, 300 runs, the file written before `docker run`) has 0 failures, and the rename case reads the new directory.
-- **Fix with:** root-cause
-- **Effort:** M
-
-### CTRS-251 · P2 · GNU tar loses directory identity during Linux kernel extraction on a Mac bind
-
-- **Area:** virtiofs
-- **Where:** macOS bind mounts, GNU tar directory metadata restoration
-- **Problem:** On arm64 macOS with ctrs docker client 4a262b9 and the local arm64 Linux engine, Niceforge bc195e2 make vm failed extracting the checksum-verified linux-6.18.67.tar.xz in the /work bind. GNU tar on Debian 13.7 reported Directory renamed before its status could be extracted for arch/arm64/tools, arch/powerpc/configs and their parents, then exited 2. No concurrent directory rename was requested. Extraction inside the same container image on its writable layer succeeded and reached kernel compilation.
-- **Recommendation:** Compare tar xf linux-6.18.67.tar.xz on a fresh writable Mac bind with a container-local extraction. Check directory identities across the full extraction including delayed chmod and mtime. Add an arm64 macOS regression requiring exit 0 and matching extracted directory metadata without suppressing warnings.
-- **Fix with:** worker
-- **Effort:** M
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
@@ -44,15 +26,6 @@ Next: 254
 - **Problem:** On threadripper (load 100-190), `docker buildx build --builder <docker-container builder, cpu-quota 8 CPUs> --load` failed three times at the final step with `ERROR: no active session for <id>: context deadline exceeded` after `exporting layers` took 92 s, 340 s and 925 s (laputa-systems/stuff docker/musl build-graviola-native stage, about 3 GB; laputa-systems/asterinas osdk-final, about 4 GB), every build step having succeeded. The same osdk-final build with --load through the default ctrs builder on m1-max loaded normally. Whether the session expires in the buildx client or the load stream into ctrs stalls is not yet established.
 - **Recommendation:** Reproduce with a multi-GB image through a docker-container builder on a Linux host, compare with Docker Engine on the same host, and fix the load path (or document the limit) so --load succeeds; acceptance: an e2e case loads a 4 GB image from a docker-container builder. An unqualified hypothesis is parked on branch `fix/ctrs-248-load-session`; see the [D2 checkpoint](docs/roadmap.md#d2-long-linux-buildx-load-checkpoint).
 - **Fix with:** reference-parity
-- **Effort:** M
-
-### CTRS-249 · P3 · Operations that need the guest agent wait while the data disk waits for Mac space
-
-- **Area:** guest · agent
-- **Where:** `crates/ctrs-init/src/linux/agent.rs` (`serve`), `crates/ctrs-init/src/linux/trim.rs` (`spawn`), `tests/data-disk.sh` (case 4)
-- **Problem:** While data-disk writes wait for Mac space (CTRS-237), the single request loop stops answering. The blocking operation has not been identified. Scheduled trim calls `syncfs` and `FITRIM` in a forked child. `docker run`, `exec`, `pull` and `build` can wait without an error until space returns. `docker info` and `ctrs engine status` already answer and report the wait.
-- **Recommendation:** Identify the operation blocking the request loop and move it out of that loop, or return the Mac-full error to requests that need to write while the guard detects the condition. In `tests/data-disk.sh` case 4, `docker run` must succeed or return an error within 10 s while writes wait.
-- **Fix with:** root-cause
 - **Effort:** M
 
 ### CTRS-140 · P4 · Build context upload ~16% slower through buildctl dial-stdio
@@ -90,15 +63,6 @@ Next: 254
 - **Recommendation:** When performance work resumes, run paired, interleaved connection-rate and throughput comparisons on a quiet host. Use `CTRS_TEST_NO_NAT_LEGS` to select the fallback route.
 - **Fix with:** make-it-fast
 - **Effort:** S
-
-### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
-
-- **Area:** guest · kernel · virtiofs
-- **Where:** guest/kernel/patches/0023-fuse-virtiofs-open-unreadable-dirs.patch (the directory open it fixes); fs/fuse/file.c fuse_open, fs/fuse/dir.c create, mkdir, unlink and rename paths
-- **Problem:** Apple's virtiofs server performs every open and directory change with the access of the Mac user that owns the share, so it refuses what the entry's owner bits deny even when the guest allowed the caller. On `release-772088ff` (2026-12-05, m1-max private engine) root in a container got EACCES reading a file it created with `umask 577`, appending to a mode-0400 file and touching a file in a mode-0500 directory; Linux and Docker allow all three through `CAP_DAC_OVERRIDE`. Patch 0023 covers only listing a directory without owner read (CTRS-238).
-- **Recommendation:** Extend 0023's override to `FUSE_OPEN` of a regular file (owner read for a read open, owner write for a write open) and to the directory-changing requests (owner write and search on the parent), keeping its rule that only an access the guest already allowed is retried and only owner bits are added; `fuse_open` can already hold the inode lock for a truncating open, so the file path cannot take it again. Add a `tests/e2e.sh` case for each.
-- **Fix with:** root-cause
-- **Effort:** M
 
 ### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
 

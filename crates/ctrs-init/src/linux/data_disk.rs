@@ -15,7 +15,6 @@ const DEVICE: &str = "/dev/vda";
 const RESERVED_CLUSTERS: &str = "/sys/fs/ext4/vda/reserved_clusters";
 const DELAYED_BLOCKS: &str = "/sys/fs/ext4/vda/delayed_allocation_blocks";
 const ERRORS_COUNT: &str = "/sys/fs/ext4/vda/errors_count";
-const HOST_SHARE: &str = "/mnt/mac";
 const GUARD_PERIOD: Duration = Duration::from_secs(1);
 const REOPEN_ALLOWANCE: u64 = 256 << 20;
 
@@ -121,7 +120,7 @@ fn host_dir() -> Option<PathBuf> {
 
 fn guest_path(host_dir: &OsStr) -> PathBuf {
     let host_dir = Path::new(host_dir);
-    Path::new(HOST_SHARE).join(host_dir.strip_prefix("/").unwrap_or(host_dir))
+    Path::new(super::MAC_SHARE).join(host_dir.strip_prefix("/").unwrap_or(host_dir))
 }
 
 fn statvfs(path: &Path) -> io::Result<libc::statvfs> {

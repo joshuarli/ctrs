@@ -320,8 +320,20 @@ count back, so the server's counts stay exact. Each held node keeps one Mac
 descriptor open outside 0017's bound, and a held node whose file the Mac
 then deletes keeps that file's storage until the VM stops. An entry the Mac
 made unreadable before the guest looked it up stays out of reach, as it
-always was. 0022 holds directories as well as files, since it tests the
-mode alone.
+always was.
+
+The server also gives a node a new inode number at the lookup after a
+forget, so a directory the guest evicted came back with another number.
+GNU tar checks each directory's device and inode number before it restores
+the directory's mode and times, after the symbolic links it holds back, and
+a Linux source tree extracted on a bind while memory reclaim evicted
+directories failed with "Directory renamed before its status could be
+extracted" (CTRS-251). 0022 therefore also holds every evicted directory's
+node, up to 16,384 per connection; past that a new one displaces the held
+directory with the lowest node id, which the server made first, and that one
+is forgotten. `tests/e2e.sh` checks it in `bind-identity-gnu-tar-eviction`,
+which drops the guest's caches at every 512-byte record of a GNU tar
+extraction.
 
 The server also opens a directory with its owner's access to answer
 `FUSE_OPENDIR`, so root could create in a directory made with
@@ -329,8 +341,14 @@ The server also opens a directory with its owner's access to answer
 refusal by setting owner read, opening again and restoring the mode, under
 the inode lock; the guest has already allowed the open, and the owner could
 set that bit itself. `tests/e2e.sh` checks it in `bind-mkdir-0300-list`.
-Root's read of a mode-0200 file, write of a mode-0400 file and create in a
-mode-0500 directory are refused the same way and stay open (CTRS-247).
+The server refuses root's read of a mode-0200 file, write of a mode-0400
+file and create, remove or rename in a mode-0500 directory the same way
+(CTRS-247). 0023 answers those refusals alike: owner read or write for a
+regular file's open, owner write and search on each directory a create,
+mknod, mkdir, symlink, link, unlink, rmdir or rename changes; the VFS already
+holds those directories' locks. `tests/e2e.sh` checks them in
+`bind-root-read-0200`, `bind-root-append-0400` and
+`bind-root-change-0500-dir`.
 
 `tests/e2e.sh` checks it in `bind-0200-after-eviction`: a root container
 creates a 0200 file, the guest's `drop_caches` evicts its unused inodes, and
