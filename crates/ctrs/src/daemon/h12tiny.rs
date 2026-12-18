@@ -194,7 +194,7 @@ impl hyper::service::Service<hyper::Request<Incoming>> for Pilot {
                 builder = builder.header("connection", "close");
             }
             let body = Full { bytes: Some(hyper::body::Bytes::from(body_bytes)) };
-            Ok(builder.body(body).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?)
+            builder.body(body).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
         })
     }
 }
@@ -207,7 +207,7 @@ pub fn serve_conn(conn: UnixStream, engine: Arc<Engine>) -> io::Result<()> {
     let service = Pilot { engine };
     let exec = h12tiny_core::runtime::BoxExecutor::new(h12tiny_core::runtime::FnExecutor::new(|f| {
         std::thread::spawn(move || {
-            let _ = futures_lite::future::block_on(f);
+            futures_lite::future::block_on(f);
         });
     }));
     let builder = h12tiny_server::conn::auto::Builder::new(exec).http1_only();

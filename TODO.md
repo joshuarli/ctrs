@@ -163,14 +163,6 @@ Next: 252
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### CTRS-221 · P4 · cargo clippy --features h12tiny fails on three lints
-
-- **Area:** build · lint
-- **Where:** crates/ctrs/src/daemon/h12tiny.rs:197, :210; crates/ctrs/src/daemon/mod.rs:317
-- **Problem:** make lint covers default features only; with the off-by-default h12tiny pilot feature, clippy -D warnings reports three lints (pre-existing, seen by the CTRS-198 lane).
-- **Recommendation:** Fix the three lints and lint the feature build too.
-- **Fix with:** none
-- **Effort:** S
 ### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
 
 - **Area:** tests · bind mounts
