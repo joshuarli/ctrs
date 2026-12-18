@@ -1,0 +1,349 @@
+name: Linux paired headless timings (one-shot)
+on:
+  push:
+    branches: [dot/ctrs-smol-linux-timing-20261217]
+permissions:
+  contents: read
+jobs:
+  timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Verify disposable Linux host and KVM access
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srmo
+          rustc -Vv
+          sudo -n setpriv --reuid="$(id -u)" --regid="$(getent group kvm | cut -d: -f3)" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); version=fcntl.ioctl(fd, 0xae00, 0); print("KVM API version",version); assert version==12'
+          sudo -n unshare --net --mount --propagation private true
+      - name: Package exact Studio fork and stage release ctrs
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=$(mktemp -d /tmp/cm.XXXXXX)
+          mkdir "$parent/inputs"
+          echo "SHOOTOUT_ROOT=$parent" >> "$GITHUB_ENV"
+          echo "STUDIO_SOURCE=9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1" >> "$GITHUB_ENV"
+          git init -q "$parent/src"
+          git -C "$parent/src" fetch --depth=1 https://github.com/laputa-systems/smol-studio.git 9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1
+          git -C "$parent/src" checkout --detach FETCH_HEAD
+          test "$(git -C "$parent/src" rev-parse HEAD)" = 9980c2f1e7f4c24fe2f9d39f5e6f14c8b820cdc1
+          # Studio's own build prerequisites, on this disposable runner only.
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libfontconfig1-dev libsecret-1-0 desktop-file-utils libglib2.0-bin
+          cd "$parent/inputs"
+          fetch() {
+            local file=$1 hash=$2 url=$3
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 "$url" -o "$file"
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c
+          }
+          fetch ctrs-init-x86_64-unknown-linux-musl.tar.xz d6c06ca0025dcf1e38df8c43786553856a5eec76361ffd61a5c640180218c1af 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-init-x86_64-unknown-linux-musl.tar.xz'
+          fetch ctrs-x86_64-unknown-linux-musl.tar.xz 1ac4b2f6e7fee5ef07ced5d42674cd18a09a8369703ce0a76f0d2499ec998037 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/ctrs-x86_64-unknown-linux-musl.tar.xz'
+          fetch SHA256SUMS 5eca2a9d5dd32ff10fbb9b40137db136b1b1f30c4dd67b7bba5423536d421cbc 'https://github.com/joshuarli/ctrs/releases/download/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed/SHA256SUMS'
+          fetch smolvm-1.41.3-linux-x86_64.tar.gz a53803f076b7b434661fcb21fce01c73f57b45a6a66b0a90da163ab705ec2a48 'https://github.com/smol-machines/smolvm/releases/download/v1.41.3/smolvm-1.41.3-linux-x86_64.tar.gz'
+          fetch smol-1.41.3-linux-x86_64.tar.gz b62dddd35f586e2fb2a990e2660dc3ec6ccdf6b631709e36e28307377654b3d9 'https://github.com/smol-machines/smol/releases/download/v1.41.3/smol-1.41.3-linux-x86_64.tar.gz'
+          grep -E 'ctrs(-init)?-x86_64-unknown-linux-musl.tar.xz$' SHA256SUMS | sha256sum -c
+          mkdir "$parent/ctrs" "$parent/studio"
+          tar -xf ctrs-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          tar -xf ctrs-init-x86_64-unknown-linux-musl.tar.xz -C "$parent/ctrs"
+          mv "$parent/ctrs/ctrs-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs"
+          mv "$parent/ctrs/ctrs-init-x86_64-unknown-linux-musl" "$parent/ctrs/ctrs-init"
+          ln -s ctrs "$parent/ctrs/ctrs-client"
+          lock="$parent/src/packaging/linux-x86_64-inputs.sha256"
+          sha256sum -c "$lock"
+          CARGO_BUILD_JOBS=4 python3 "$parent/src/packaging/package.py" \
+            --cli-archive smol-1.41.3-linux-x86_64.tar.gz --cli-checksums "$lock" \
+            --runtime-archive smolvm-1.41.3-linux-x86_64.tar.gz --checksums "$lock" \
+            --output "$parent/dist"
+          sha256sum "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz
+          tar -xzf "$parent"/dist/smol-studio-*-linux-x86_64.tar.gz -C "$parent/studio" --strip-components=1
+          cat "$parent/studio/build.json"
+          file "$parent/studio/smol-studio" "$parent/ctrs/ctrs" "$parent/ctrs/ctrs-init"
+          sha256sum "$parent/studio/smol-studio" "$parent"/ctrs/{ctrs,ctrs-init}
+          find "$parent/studio/engine" -name 'libkrunfw.so.*.*' -type f -exec sha256sum {} +
+      - name: Measure verified headless workload on a single runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+                    import grp
+          import socket
+          import subprocess as sp
+          import time
+          import traceback
+          
+          root = Path(os.environ["SHOOTOUT_ROOT"])
+          results = root / "results"
+          results.mkdir()
+          docker = root / "studio/docker/bin/docker"
+          studio = root / "studio/smol-studio"
+          engine = root / "studio/engine/smolvm"
+          archive = root / "studio/docker/engine-image.tar"
+          image = "sha256:9701238475ce12ce9acc36ee0b81a162348599d701e35b99cc934a6c58439a58"
+          assert hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == \
+              "c071c37398d5b30c1e107a45503b335f3cbc7c6bf40626d0d7d615e273fd6158"
+          assert docker.is_file() and studio.is_file() and engine.is_file()
+          env = {k: v for k, v in os.environ.items() if k not in (
+              "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER", "DOCKER_BUILDKIT",
+              "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+          )}
+          uid = os.getuid()
+          kvm = grp.getgrnam("kvm").gr_gid
+          absent = object()
+          
+          def cmd(args, *, timeout=45, data=None):
+              return sp.run([str(x) for x in args], input=data, capture_output=True,
+                            check=True, env=env, timeout=timeout).stdout
+          
+          def ping(path):
+              try:
+                  with socket.socket(socket.AF_UNIX) as s:
+                      s.settimeout(.25)
+                      s.connect(str(path))
+                      s.sendall(b"GET /_ping HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                      with s.makefile("rb") as response:
+                          return b" 200 " in response.readline() and response.read().endswith(b"OK")
+              except OSError:
+                  return False
+          
+          def receipt(row):
+              line = json.dumps(row, sort_keys=True)
+              with (results / "samples.jsonl").open("a") as f:
+                  f.write(line + "\n")
+              print("SHOOTOUT", line, flush=True)
+          
+          def measure(fn):
+              start = time.monotonic_ns()
+              result = fn()
+              return result, round((time.monotonic_ns() - start) / 1e6, 3)
+          
+          def case(pair, arm, order):
+              place = root / str(pair) / arm[0]
+              home, config, data = (place / x for x in ("h", "c", "v"))
+              for parent in (home, config, data):
+                  parent.mkdir(parents=True)
+              sock = place / "c.sock" if arm == "ctrs" else absent
+              variables = [f"HOME={home}", f"DOCKER_CONFIG={config}"]
+              smol_exec = ["sudo", "-n", "setpriv", f"--reuid={uid}", f"--regid={kvm}",
+                           "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+                           "--bounding-set=-all", "--no-new-privs", "env", *variables,
+                           f"SMOLVM_DATA_DIR={data}", f"XDG_DATA_HOME={home/'data'}",
+                           f"XDG_CONFIG_HOME={home/'config'}", f"XDG_CACHE_HOME={home/'cache'}",
+                           f"XDG_STATE_HOME={home/'state'}"]
+              log = results / f"{pair:02}-{arm}.log"
+              current = None
+              app_launched = False
+              phase = "setup"
+              row = dict(pair=pair, arm=arm, order=order, status="failed", timings_ms={})
+              times = row["timings_ms"]
+          
+              # Same client, same explicit endpoint selection, same sudo/environment wrapper.
+              # The Studio VM itself still runs as the normal user with existing KVM access.
+              def d(*args, timeout=45):
+                  assert sock is not absent
+                  return cmd(["sudo", "-n", "env", *variables, docker, "-H", f"unix://{sock}", *args],
+                             timeout=timeout)
+          
+              def start():
+                  nonlocal current, sock, app_launched
+                  if arm == "ctrs":
+                      with log.open("ab") as sink:
+                          current = sp.Popen([
+                              "sudo", "-n", "unshare", "--net", "--mount", "--propagation", "private",
+                              "bash", "-ceu", 'ip link set lo up; echo "$$" > "$1"; shift; exec env "$@"',
+                              "shootout", str(place / "pid"), f"HOME={home}", f"CTRS_SOCKET={sock}",
+                              f"CTRS_DATA_DIR={data}", str(root / "ctrs/ctrs"), "daemon",
+                          ], stdout=sink, stderr=sp.STDOUT, env=env)
+                      deadline = time.monotonic() + 30
+                      # Client is run as root for both endpoints; probe with that same client.
+                      while time.monotonic() < deadline:
+                          if current.poll() is not None:
+                              raise RuntimeError(f"ctrs exited {current.returncode}")
+                          if sock.is_socket():
+                              try:
+                                  return d("info", "--format", "{{.ID}}", timeout=3)
+                              except (sp.CalledProcessError, sp.TimeoutExpired):
+                                  pass
+                          time.sleep(.025)
+                      raise RuntimeError("ctrs did not reach docker info")
+                  app_launched = True
+                  with log.open("ab") as sink:
+                      sp.run([*smol_exec, studio, "--prepare-containers"], stdout=sink,
+                             stderr=sp.STDOUT, check=True, timeout=420, env=env)
+                  target = cmd([*smol_exec, docker, "context", "inspect", "smol",
+                                "--format", "{{.Endpoints.docker.Host}}"]).decode().strip()
+                  assert target.startswith("unix://"), target
+                  sock = Path(target.removeprefix("unix://"))
+                  assert sock.resolve().is_relative_to(place.resolve()) and sock.is_socket(), target
+                  return d("info", "--format", "{{.ID}}", timeout=3)
+          
+              def stop():
+                  nonlocal current, app_launched
+                  if current is not None:
+                      pid = place / "pid"
+                      if current.poll() is None and pid.is_file():
+                          # The process was created by this case and waits under this sudo child.
+                          cmd(["sudo", "-n", "kill", "-TERM", pid.read_text().strip()])
+                      current.wait(timeout=25)
+                      current = None
+                  if app_launched:
+                      cmd([*smol_exec, engine, "machine", "stop", "--name", "smol-studio-containers"], timeout=45)
+                      app_launched = False
+                  if sock is not absent:
+                      for _ in range(60):
+                          # The scratch endpoints are required to go away before another arm starts.
+                          # A stale socket pathname with no answering listener is allowed.
+                          if not sock.is_socket():
+                              break
+                          try:
+                              d("info", "--format", "{{.ID}}", timeout=2)
+                          except (sp.CalledProcessError, sp.TimeoutExpired):
+                              break
+                          time.sleep(.05)
+                      else:
+                          raise RuntimeError("owned endpoint still answering after stop")
+          
+              try:
+                  phase = "cold_ready"
+                  ident, times[phase] = measure(start)
+                  assert ident.strip(), "empty daemon ID"
+                  info = json.loads(d("info", "--format", "{{json .}}"))
+                  version = json.loads(d("version", "--format", "{{json .Server}}"))
+                  row["identity"] = {
+                      "version": version,
+                      "kernel": info.get("KernelVersion"),
+                      "cpus": info.get("NCPU"),
+                      "memory": info.get("MemTotal"),
+                      "driver": info.get("Driver"),
+                      "security_options": info.get("SecurityOptions"),
+                  }
+                  phase = "image_load"
+                  assert d("ps", "-aq") == b""
+                  _, times[phase] = measure(lambda: d("load", "-i", archive, timeout=120))
+                  assert d("image", "inspect", image, "--format", "{{.Id}} {{.Os}} {{.Architecture}}").decode().strip() == \
+                      image + " linux amd64"
+                  phase = "warm_smoke"
+                  expected = d("run", "--rm", "--network", "none", "--pull", "never",
+                               "--entrypoint", "docker", image, "--version")
+                  assert expected.startswith(b"Docker version 29.10.0,"), expected
+                  assert d("ps", "-aq") == b""
+                  row["fixture_output"] = expected.decode().strip()
+                  phase = "warm_lifecycle"
+                  for j in range(3):
+                      name = f"shootout-{j}"
+                      run_args = ("run", "-d", "--name", name, "--network", "none",
+                                  "--pull", "never", "--entrypoint", "/bin/sh", image,
+                                  "-c", 'while :; do sleep 1; done')
+                      _, boot = measure(lambda: d(*run_args))
+                      output, execute = measure(lambda: d("exec", name, "docker", "--version"))
+                      assert output == expected, output
+                      gone, remove = measure(lambda: d("rm", "-f", name))
+                      assert gone == (name + "\n").encode()
+                      assert d("ps", "-aq") == b""
+                      times[f"warm_run_{j}"] = boot
+                      times[f"warm_exec_{j}"] = execute
+                      times[f"warm_rm_{j}"] = remove
+                      times[f"warm_lifecycle_{j}"] = round(boot + execute + remove, 3)
+                  row["status"] = "ok"
+                  phase = "build"
+                  try:
+                      # Same preloaded base, byte-identical context and stock Buildx plugin.
+                      # A missing local base must fail, not fall back to a registry.
+                      plug = config / "cli-plugins"
+                      plug.mkdir(exist_ok=True)
+                      plugin = plug / "docker-buildx"
+                      bundle_plugin = root / "studio/docker/cli-plugins/docker-buildx"
+                      if not plugin.exists():
+                          plugin.symlink_to(bundle_plugin)
+                      assert plugin.is_file()
+                      assert hashlib.file_digest(plugin.open("rb"), "sha256").digest() == \
+                          hashlib.file_digest(bundle_plugin.open("rb"), "sha256").digest()
+                      row["buildx"] = d("buildx", "version").decode().strip()
+                      base, tag = "localhost/shootout-base:locked", f"shootout-built:{pair}"
+                      d("image", "tag", image, base)
+                      context = place / "build"
+                      context.mkdir()
+                      payload = (b"paired headless build fixture\n" * 65536)
+                      (context / "payload").write_bytes(payload)
+                      (context / "Dockerfile").write_text(
+                          f"FROM {base}\nCOPY payload /payload\nRUN sha256sum /payload > /digest\n"
+                      )
+                      build, elapsed = measure(lambda: d("buildx", "build", "--load", "--no-cache",
+                          "--pull=false", "--network=none", "--platform=linux/amd64",
+                          "--provenance=false", "--progress=plain", "-t", tag, context, timeout=50))
+                      digest = d("run", "--rm", "--network", "none", "--pull", "never",
+                                 "--entrypoint", "cat", tag, "/digest").split()[0].decode()
+                      assert digest == hashlib.sha256(payload).hexdigest(), digest
+                      assert d("ps", "-aq") == b""
+                      row["build_output"] = digest
+                      times["build"] = elapsed
+                  except (AssertionError, RuntimeError, OSError, sp.SubprocessError) as err:
+                      row["build_error"] = repr(err)
+                      if isinstance(err, (sp.CalledProcessError, sp.TimeoutExpired)):
+                          row["build_stderr"] = (err.stderr or b"").decode(errors="replace")[-3500:]
+                  phase = "restart_ready"
+                  stop()
+                  restarted, elapsed = measure(start)
+                  assert restarted.strip(), "empty post-restart daemon ID"
+                  assert d("image", "inspect", image, "--format", "{{.Id}}").strip().decode() == image
+                  assert d("ps", "-aq") == b""
+                  times[phase] = elapsed
+              except Exception as err:
+                  row.update(status="failed", failure_phase=phase, error=repr(err))
+                  if isinstance(err, (sp.CalledProcessError, sp.TimeoutExpired)):
+                      row["stderr"] = (err.stderr or b"").decode(errors="replace")[-3500:]
+                  traceback.print_exc()
+                  if log.exists():
+                      print(log.read_text(errors="replace")[-6000:], flush=True)
+              finally:
+                  try:
+                      stop()
+                  except Exception as err:
+                      row.update(status="failed", cleanup_error=repr(err))
+                      traceback.print_exc()
+                  if not row.get("cleanup_error"):
+                      cmd(["sudo", "-n", "rm", "-rf", "--", place])
+                  receipt(row)
+              return row
+          
+          metadata = {
+              "variant": "hosted default-resource pilot; not a quiet host or parity gate",
+              "host": cmd(["uname", "-srmo"]).decode().strip(),
+              "cpus": os.cpu_count(), "load_before": os.getloadavg(),
+              "cpu_model": next((l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                                 if l.startswith("model name")), None),
+              "studio_source": os.environ["STUDIO_SOURCE"],
+              "studio_hash": hashlib.file_digest(studio.open("rb"), "sha256").hexdigest(),
+              "ctrs_hash": hashlib.file_digest((root / "ctrs/ctrs").open("rb"), "sha256").hexdigest(),
+              "ctrs_release": "4a262b94b927e57da7f7b5b7a48a554fc6af72ed",
+              "fixture_image": image,
+              "docker_client": cmd([docker, "--version"]).decode().strip(),
+          }
+          receipt(metadata)
+          rows = []
+          for pair in range(1, 11):
+              # Fixed order planned before running; one engine at a time, balanced AB/BA.
+              arms = ("ctrs", "smol") if pair % 2 else ("smol", "ctrs")
+              for position, arm in enumerate(arms, 1):
+                  row = case(pair, arm, position)
+                  rows.append(row)
+                  if row.get("cleanup_error"):
+                      raise SystemExit("Stopping: cannot verify isolated endpoint cleanup")
+              if any(row["status"] != "ok" for row in rows[-2:]):
+                  raise SystemExit("Stopping: unmatched correctness or readiness")
+              assert rows[-1]["fixture_output"] == rows[-2]["fixture_output"]
+          receipt({"load_after": os.getloadavg(), "matched_pairs": len(rows) // 2})
+          PY
+      - name: Retain raw samples and owned logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ctrs-smol-linux-paired-timings
+          path: ${{ env.SHOOTOUT_ROOT }}/results
+          if-no-files-found: warn
+          retention-days: 14
