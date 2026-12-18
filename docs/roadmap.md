@@ -4,42 +4,29 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-As of 2026-12-05. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
+As of 2026-12-18. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
 
-**Immediate owner-triggered spike (2026-12-17): [Smol Studio headless shootout](#smol-studio-headless-shootout).** Ready to start only on explicit owner instruction to run this spike. Ordinary roadmap resume skips it; the general performance pause remains in force. Correctness/release work continues independently.
+**Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
-1. **P1 storage reliability: CTRS-231 and CTRS-233 released in `release-772088ff`.**
-   - An engine fscks a data disk with recorded errors, mounts it read-only until it is repaired, and `ctrs engine check-disk` and `repair-disk` bring it back without losing its workloads.
-   - The release's qualification on an isolated macOS engine passed `tests/data-disk.sh` (33 of 33) and an upgrade check: a data disk with an ext4 error recorded under `release-29c194f1` booted read-only under `release-772088ff`, and after check-disk (exit 1), repair-disk (exit 0) and check-disk (exit 0) its volume, image and restart-policy container were back and writable.
-2. **P2 startup and process safety: landed in #46, released in `release-29c194f1`.**
-   - CTRS-222 and CTRS-228 are closed. `cb4beea` passed each ticket's reproduction loop on macOS: 120 of 120 starts, against 15 of 120 on its parent.
-   - The agent now refuses to fork or clone while it has a second thread.
-   - CTRS-217 is closed: take-over identifies `agent.lock` holders by their lock and signals them by pidfd.
-   - On Linux the release's agent passed CTRS-222/228's loop in its qualification: 120 of 120 starts, four at a time, while two `docker system df -v` loops scanned a 30,000-file volume (threadripper, 2026-12-05).
-3. **P3 correctness.**
-   - Released in `release-772088ff` and passed in its qualification: CTRS-224 and CTRS-225 (macOS bind-mount races), CTRS-157 and CTRS-216 (rebuild blob leak, image-mount overlays), CTRS-187 (stdin EOF over a mounted engine socket) and CTRS-232 (guest Yama and AF_UNIX out-of-band data). Also released: CTRS-218 (`docker load` platform mismatch), #43 and #44.
-   - CTRS-244: on a Linux host with br_netfilter loaded, a container cannot reach a published port through its bridge gateway. Both `release-29c194f1` and `release-772088ff` fail e2e `port-gateway-*` there and pass with `bridge-nf-call-iptables` 0 in the engine's netns.
-   - CTRS-245: a docker-container builder's start intermittently fails with EOF on Linux engines (3 of 24 isolated starts on `release-29c194f1`).
-   - CTRS-235: the OpenRC service kills the daemon 30 s into a shutdown the daemon bounds at 120 s; lisa's first stop in the 2026-12-05 upgrade left its containers `Exited (255)`.
-4. **P4 release qualification and delivery.**
-   - `release-772088ff` is qualified in three of the four cells, with `--images`; no check fails on it that is a regression from `release-29c194f1`.
-     - macOS arm64: e2e 625/0/0, every new case run; semantics 966/7/1 against Docker's 939/33/2 (rerun after an ECR 429 stopped the first); restart 4/0/0 on both.
-     - Linux amd64: e2e 583/8/34 against 558/16/43; semantics 943/23/8 against 938/28/8; restart 4/0/0 on both.
-     - The emulation cell passed (24 of 24). The Linux arm64 cell did not run: no ARM64 host has a Docker Engine that is not ctrs.
-     - Failures on ctrs and not on Docker: the identity checks (CTRS-242), `fluentd-forward` (CTRS-246), `port-relays-counted` (CTRS-240), `update-before` (CTRS-241), `port-gateway-*` (CTRS-244, shared with `release-29c194f1` since the host loaded br_netfilter) and four build cases from one builder-start EOF (CTRS-245).
-   - `release-29c194f1` was qualified in the same three cells; `release-02e67a1` was not, because of CTRS-219.
-   - Qualify each release from its published artifacts in the four cells of [release qualification](development.md#release-qualification), and upgrade hosts with the [runbook](install.md#upgrade-and-rollback).
-   - A1-e: publish `tar.xz` release assets so buildlib can install ctrs; play#48 had to hand-roll its install.
-   - CTRS-16 (pin the guest kernel source), and the harness tickets CTRS-221, CTRS-226, CTRS-227, CTRS-236, CTRS-240, CTRS-242, CTRS-243 and CTRS-246. CTRS-241 (NCPU under a CPU quota) is the engine's.
+1. **Qualify `release-4a262b94` and move the hosts to it.**
+   - [`release-4a262b94`](https://github.com/joshuarli/ctrs/releases/tag/release-4a262b94b927e57da7f7b5b7a48a554fc6af72ed) (2026-12-09) is the third release. It ships #62 (CTRS-244 gateway hairpin under br_netfilter, CTRS-235 service stop windows), #63 and #65 (CTRS-238 virtiofs directories without owner read, preload retry on HTTP 429), #64 (CTRS-245 `Connection: close`), #66 (no Intel Mac hosts) and #68 (CTRS-237 fallocate zero-fill and virtio-blk write retry), with its guest built from the same tree, and tar.xz assets beside the zips. usr pins its tar.xz assets (usr `614ced20`).
+   - Its qualification is not recorded. Qualify it from its published artifacts in the four cells of [release qualification](development.md#release-qualification), the macOS arm64 cell on m1-max, and compare against `release-772088ff` below. Then record which hosts run it and upgrade the rest with the [runbook](install.md#upgrade-and-rollback).
+   - Baseline, `release-772088ff` (qualified in three of four cells with `--images`): macOS arm64 e2e 625/0/0 and semantics 966/7/1 against Docker's 939/33/2; Linux amd64 e2e 583/8/34 against 558/16/43 and semantics 943/23/8 against 938/28/8; restart 4/0/0 on both; emulation 24 of 24. The Linux arm64 cell did not run: no ARM64 host has a Docker Engine that is not ctrs.
+   - The next release can drop the zip assets: usr installs the tar.xz ones.
+2. **P2 macOS bind correctness, on m1-max.** CTRS-250 (a bind of a just-recreated Mac path resolves to the deleted directory) and CTRS-251 (GNU tar loses directory identity during a Linux kernel extraction on a Mac bind).
+3. **P3 correctness.** CTRS-248 (`buildx --load` fails after a long layer export; see [D2](#d2-long-linux-buildx-load-checkpoint)), CTRS-249 (guest-agent operations wait while the data disk waits for Mac space), CTRS-16 (pin the guest kernel source and bench inputs) and CTRS-81 (native Linux qualification lacks a disk and io controller).
+4. **CI speed.** Bring ctrs's slowest CI job toward the fleet target of about 8 minutes at p90 ([Stuff roadmap](https://github.com/laputa-systems/stuff/blob/main/docs/roadmap.md)), once `repomod ci rank` places it.
+5. **P4 harness and release qualification.** CTRS-221, CTRS-226, CTRS-227, CTRS-236 and CTRS-242.
 
 Observed, not yet a ticket: on threadripper under load, a buildkit builder stalled with `no such job` and hung at `listing workers`. It has not been reproduced; file it with a reproduction.
 
 Deferred or excluded:
 
-- Performance, including any comparison with OrbStack, is deferred by the owner (2026-12-05): no measurement until the owner reopens it. [Native performance](#campaign-native-performance) keeps its resume state; its tickets are CTRS-11, CTRS-140, CTRS-191 and CTRS-207.
+- Performance, including any comparison with OrbStack, is deferred by the owner (2026-12-05): no measurement until the owner reopens it. [Native performance](#campaign-native-performance) keeps its resume state; its tickets are CTRS-11, CTRS-140, CTRS-191 and CTRS-207. The owner-triggered [Smol Studio headless shootout](#smol-studio-headless-shootout) ran its compact first pass on 2026-12-17 (`docs/evidence/smol-studio-*-2026-12-17.md`); further runs wait for the owner.
 - Cosmetic CLI and output-fidelity gaps wait behind correctness: CTRS-150, CTRS-175, CTRS-178, CTRS-197, CTRS-198 and CTRS-220.
 - Kubernetes stays excluded.
 - Waiting on the owner: CTRS-15 (firewall backend and policy) and N-4 (public release). CTRS-214 is a fact of threadripper's kernel, not an engine defect.
+- CTRS-239 (socket timeouts round to the guest's 4 ms tick) and CTRS-247 (root and mode-restricted macOS bind files) are P4.
 
 ## Campaign: Docker replacement compatibility
 
@@ -335,7 +322,7 @@ Paused 2026-11-28 after the W12/W13 diagnosis; the owner deferred all performanc
 
 ### Smol Studio headless shootout
 
-**State: immediate, parked until Joshua explicitly triggers this spike.** This is a narrow exception to the 2026-12-05 performance pause only when triggered; no automatic claim, scheduled run, CI gate, or reopening of the full native performance campaign. No GUI, Kubernetes, new engine dependency, or production changes are in scope.
+**State: the compact first pass ran on 2026-12-17 (`docs/evidence/smol-studio-*.md`); further runs only on Joshua's explicit instruction.** This is a narrow exception to the 2026-12-05 performance pause only when triggered; no automatic claim, scheduled run, CI gate, or reopening of the full native performance campaign. No GUI, Kubernetes, new engine dependency, or production changes are in scope.
 
 Question: is ctrs still the best headless Docker-compatible engine for the fleet, and what concrete mechanisms can it learn from the new Apache-2.0 Smol Studio/smolvm stack? Keep OrbStack as a third-arm reference if available, not a prerequisite. Docker remains the compatibility oracle. Compare shipped usable engines, not a bare microVM versus an entire container engine.
 
