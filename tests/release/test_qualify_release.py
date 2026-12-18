@@ -109,6 +109,10 @@ if command == "exec":
             held.extend(json.load(open(host_path(rest[-1]))))
             done()
         done(1, "fake docker in %s: %s failed\\n" % (box, inner))
+    if any("losetup -f" in a for a in argv):
+        disks = state.setdefault("disks", [])
+        disks.append([box, argv[-1]])
+        done(out="/dev/loop%d\\n" % (8 + len(disks)))
     if "--version" in argv:
         done(out="ctrs 0.0.0, build test\\n")
     if any(a.startswith("tests/") or "tests/" in a for a in argv):
@@ -382,6 +386,21 @@ class LinuxCell(Scratch):
         calls = self.cell("plain")["calls"]
         runs = [call[call.index("--name") + 1] for call in calls if call[0] == "run" and "--name" in call]
         self.assertEqual([name.rsplit("-", 1)[1] for name in runs], ["candidate", "reference"])
+
+    def test_each_engine_gets_a_loop_disk_under_its_data_root_that_the_suite_throttles(self) -> None:
+        left = self.cell("disks")
+        calls = left["calls"]
+        self.assertEqual([(box.rsplit("-", 1)[1], root) for box, root in left["disks"]],
+                         [("candidate", q.LINUX_ROOT), ("reference", "/var/lib/docker")])
+        for engine, device in (("candidate", "/dev/loop9"), ("reference", "/dev/loop10")):
+            index = {tag: next(i for i, call in enumerate(calls) if call[0] == "exec" and any(a.endswith(f"-{engine}") for a in call) and test(call))
+                     for tag, test in (("disk", lambda call: any("losetup -f" in a for a in call)),
+                                       ("suite", lambda call: any("tests/" in a for a in call)))}
+            self.assertLess(index["disk"], index["suite"], engine)
+            self.assertIn(f"CTRS_TEST_DISK={device}", calls[index["suite"]], engine)
+        starts = [i for i, call in enumerate(calls) if "start" in call and "engine" in call]
+        disk = next(i for i, call in enumerate(calls) if any("losetup -f" in a for a in call))
+        self.assertLess(disk, starts[0], "the disk is mounted before the candidate engine starts")
 
     def test_every_engine_loads_one_image_archive_that_the_first_run_makes(self) -> None:
         images = self.dir / "base-images.tar"
