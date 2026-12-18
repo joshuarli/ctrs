@@ -104,8 +104,8 @@ Next: 252
 
 - **Area:** client · registry
 - **Where:** `crates/ctrs-image/src/http_client.rs` (`send`, `handshake`, `classify_tls`); `crates/ctrs/src/docker_client/registry_client.rs` (TLS error formatting)
-- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies. Some macOS platform-verifier failures still lack Go-compatible details. On the direct registry path, a non-TLS reply without an `HTTP/` prefix produces `http: server gave HTTP response to HTTPS client` where Docker says `tls: first record does not look like a TLS handshake`.
-- **Recommendation:** Use smolith's verifier and first-record access when available to match Docker's remaining platform errors and classify the direct reply. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
+- **Problem:** C12 matched Go for webpki-verified failures and proxied non-TLS replies, and CTRS-150 closed the direct non-TLS reply (a second handshake reads its first bytes). Some macOS platform-verifier failures (a name mismatch, a chain Security.framework rejects other than as `errSecNotTrusted`) still lack Go-compatible details. Only macOS can reproduce them, so they stay unproven and unfixed.
+- **Recommendation:** When the owner's macOS laptop is connected, use smolith's verifier to match Docker's remaining platform errors. Keep the existing decision against a direct `h12tiny-tls-system` dependency.
 - **Fix with:** reference-parity
 - **Effort:** S
 

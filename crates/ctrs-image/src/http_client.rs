@@ -652,8 +652,9 @@ pub enum SendError {
     /// TLS, as a plain HTTP server does.
     NotTls,
     /// The server answered the TLS handshake with something that is
-    /// neither TLS nor begins `HTTP/`. Only a proxied connection, whose
-    /// bytes this client reads itself, tells this from [`SendError::NotTls`].
+    /// neither TLS nor begins `HTTP/`. This client reads the bytes itself to
+    /// tell this from [`SendError::NotTls`]: on a proxied connection, and on a
+    /// direct one by a second handshake once h12tiny-client-sync reports `NotTls`.
     NotTlsRecord,
     /// The certificate chain leads to no trusted root.
     UnknownAuthority,
@@ -968,6 +969,7 @@ impl HttpClient {
                         let legacy = connect_tcp(host, port, self.connect_timeout).is_ok_and(|tcp| relies_on_common_name(&self.tls, tcp, host, self.connect_timeout));
                         return Err(if legacy { SendError::LegacyCommonName } else { error });
                     }
+                    Err(SendError::NotTls) => return Err(self.not_tls_reading(host, port)),
                     Err(error) => return Err(error),
                 };
                 let status = response.status();
@@ -975,6 +977,22 @@ impl HttpClient {
                 Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) })
             }
             Some(proxy) => self.send_proxied(proxy, built, &scheme, host, port, timeout),
+        }
+    }
+
+    /// What a direct connection's `NotTls` really is. h12tiny-client-sync
+    /// reports any answer whose first byte is no TLS record type alike and does
+    /// not expose the bytes, so a second connection makes the handshake here, where
+    /// [`handshake`] keeps the first five bytes and tells `HTTP/` from other
+    /// bytes as Go's `net/http` does. Any other outcome keeps `NotTls`.
+    fn not_tls_reading(&self, host: &str, port: u16) -> SendError {
+        let reread = connect_tcp(host, port, self.connect_timeout).map_err(SendError::Connect).and_then(|tcp| {
+            let mut stream = Stream::Tcp(tcp);
+            handshake(&self.tls, &mut stream, host, Some(Instant::now() + self.connect_timeout)).map(|_| ())
+        });
+        match reread {
+            Err(SendError::NotTlsRecord) => SendError::NotTlsRecord,
+            _ => SendError::NotTls,
         }
     }
 
@@ -1952,6 +1970,40 @@ mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
         (&stream).read_to_end(&mut received).unwrap();
         serving.join().unwrap();
         assert_eq!(received.len(), 16 * 1024 + 200 * 100, "a full record and the small ones after it all arrive, so no read gives the session more than it can hold");
+    }
+
+    /// What a direct HTTPS request reports when the server answers the handshake with
+    /// `first`, over `answers` connections (the request, then the second
+    /// handshake that reads its bytes).
+    fn direct_answer_to_a_handshake(first: &'static [u8], answers: usize) -> SendError {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Not joined: a client that makes one connection leaves the second accept waiting.
+        std::thread::spawn(move || {
+            for _ in 0..answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut hello = [0u8; 4096];
+                let _ = conn.read(&mut hello).unwrap();
+                conn.write_all(first).unwrap();
+            }
+        });
+        let client = HttpClient::new(&TlsSettings::default(), Duration::from_secs(5), Proxies::default()).unwrap();
+        let url = format!("https://127.0.0.1:{port}/v2/");
+        match client.send(HttpRequest { method: "GET", url: &url, headers: &[], body: &[] }, Some(Duration::from_secs(5))) {
+            Err(error) => error,
+            Ok(response) => panic!("answered {}", response.status),
+        }
+    }
+
+    /// Docker (Go's `crypto/tls` and `net/http`): `HTTP/` first gives "server gave
+    /// HTTP response to HTTPS client", any other first bytes "first record does not
+    /// look like a TLS handshake". CTRS-150.
+    #[test]
+    fn a_direct_non_tls_answer_is_told_from_http_by_its_first_bytes() {
+        let plain = direct_answer_to_a_handshake(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", 2);
+        assert!(matches!(plain, SendError::NotTls), "{plain:?}");
+        let other = direct_answer_to_a_handshake(b"<html>an HTTP/0.9 style error page</html>\r\n", 2);
+        assert!(matches!(other, SendError::NotTlsRecord), "{other:?}");
     }
 
     #[test]
