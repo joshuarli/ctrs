@@ -510,11 +510,20 @@ a test never reaches a live ctrs. Every cell refuses to start below
 when it ends or is interrupted, unless `--keep`.
 
 The Linux reference runs on the host's own kernel, so kernel effects compare
-on a native kernel, within what that kernel has: threadripper's lacks the
-io controller (CTRS-214), so the blkio checks skip there. The suites run
-inside the cell's containers, whose root is an overlay, so the device
-throttle checks look for `/dev/vda`, which the host lacks, and fail; the
-reference's container has the same root (CTRS-81). The macOS reference
+on a native kernel, within what that kernel has. The suites run inside the
+cell's containers, whose root is an overlay, so the cell gives each engine
+a loop-backed ext4 disk (32 GiB, sparse, in the container's layer) mounted
+over its Docker root (`/var/lib/ctrs` for the candidate, `/var/lib/docker` for
+the reference) before the engine starts, switches that loop device to the BFQ
+scheduler, and names it to the suite in `CTRS_TEST_DISK`. The device
+throttle and blkio checks then act on the disk the containers' writes reach,
+the same way on both engines and on any host with a loop driver; the cell
+stops with a message when it cannot attach one. `compat-semantics.sh` reads
+the blkio weight from `io.weight` (iocost) or, when the kernel has BFQ and no
+iocost, from `io.bfq.weight`, where runc and ctrs write it. On threadripper
+(`7.2.9-2-stable`, Alpine) `resources` and `update` ran 66 checks with none
+skipped (CTRS-81, CTRS-214). Without `CTRS_TEST_DISK` the suite names the
+host's root disk, or `/dev/vda` in the VM. The macOS reference
 shares the guest kernel and the Mac file transport: e2e's Mac-boundary
 checks run against the release alone there, and every e2e failure blocks.
 Use disposable engines only: never point a cell at a live engine, its data

@@ -37,15 +37,6 @@ Next: 252
 - **Fix with:** dead-code-archaeology
 - **Effort:** M
 
-### CTRS-81 · P3 · Native Linux qualification lacks a usable disk and io controller for kernel-effect checks
-
-- **Area:** tests · reference
-- **Where:** `tests/compat-semantics.sh:61-74` (`DISK` and `have_io_weight`); `tests/release/qualify_release.py` (`linux`); threadripper
-- **Problem:** The Linux release cell already runs its reference dockerd on the host kernel. The 2026-12-05 qualification host, threadripper, lacked the io controller (CTRS-214), so the blkio weight checks skipped. The suites run in privileged containers with an overlay root, so disk detection falls back to `/dev/vda`. The candidate's throttle check failed with `stat /dev/vda: no such file or directory`, and the reference container has the same overlay layout.
-- **Recommendation:** Let the linux cell name the host's root disk to the suite (an environment override of `DISK`, which a privileged container can open), and run the cell's resources and update sections on a host whose kernel has the io controller.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### CTRS-191 · P3 · Stream a large layer into the guest while it downloads
 
 - **Area:** perf · pull
