@@ -23,7 +23,8 @@ self-contained, cleans up with a trap, and exits non-zero on failure.
 Nothing here is run in ordinary CI.
 
 `netns-localnet.sh` asserts the guard's match semantics with nft counters
-around an L2-injected attack packet: on kernel 6.18.58 packets with
-destination 127.0.0.0/8 are dropped on non-loopback interfaces regardless
-of `route_localnet`, so the fixture does not claim an end-to-end delivery
-the kernel refuses to perform.
+around an L2-injected attack packet. On the default guest kernel (7.3.7,
+rerun 2026-12-18 with rp_filter 0), with `route_localnet=1` such a packet
+reaches a listener on 127.0.0.1 unless the guard drops it, and with
+`route_localnet=0` the kernel drops it as a martian; the fixture runs with
+`route_localnet=1` and asserts the drop counter and the silent sink.

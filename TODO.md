@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 252
+Next: 254
 
 ### CTRS-11 · P2 · Bench: audit and prove the pyramid
 
@@ -100,42 +100,6 @@ Next: 252
 - **Fix with:** make-it-fast
 - **Effort:** S
 
-### CTRS-226 · P4 · watch-recovery.sh: inode-identity checks flake and the log check misses messages across an idle sleep
-
-- **Area:** tests · bind mounts
-- **Where:** tests/watch-recovery.sh
-- **Problem:** The guest-created inode identity checks failed 2 of 2 runs on 6.18.58 and 1 of 5 on 7.3.7; and the degradation-log check reads vm-console.log by byte offset, which the next boot rewrites when the VM idles out during the 200,000-name rename, so it passes only with CTRS_IDLE_SECS=0 (CTRS-223 lane, 2026-11-30). 2026-12-04 (CTRS-230): patch 0018 left every entry a root lookup named stale, including the agent's lookups of host echoes of guest writes, and virtiofs deleted such entries at their last dput, evicting the inode; Apple's server gives a forgotten file a new inode number, so this check's stat and ls -i could disagree. Patch 0020 keeps those inodes; the identity check passed in 3 of 3 watch-recovery.sh runs on it. That is consistent with this flake but does not prove it is the cause.
-- **Recommendation:** Root-cause the identity flake; read the log from the daemon's console capture across boots (or hold the VM awake for the test) instead of a byte offset.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### CTRS-227 · P4 · Recheck the conformance localnet fixture on the current guest kernel
-
-- **Area:** tests · conformance
-- **Where:** conformance/fixtures/netns-localnet.sh:7, conformance/fixtures/README.md:26
-- **Problem:** The localnet fixture and its README both describe behavior observed on Linux 6.18.58. The default guest kernel is 7.3.7, and neither location cites a rerun on that version.
-- **Recommendation:** Run the fixture on the default guest kernel and update the behavior and version in both locations.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-236 · P4 · Release qualification omits the remaining Docker Hub pull budget
-
-- **Area:** tests · release qualification
-- **Where:** tests/release/qualify_release.py (fresh candidate and reference engines per cell); tests/e2e.sh, tests/compat-semantics.sh, tests/arm64-build.sh (Docker Hub and public.ecr.aws pulls)
-- **Problem:** `--images` preloads the suites' base images into both engines from one archive. The qualifier's archive-building step retries rate-limited pulls every 60 s for up to five attempts. In the `release-29c194f1` run, each cell using the archive finished with anonymous pulls remaining. The suites' pull checks still reach Docker Hub, and the per-cell report omits the remaining budget needed to diagnose rate-limit failures.
-- **Recommendation:** Report Docker Hub's remaining budget in each cell's report (a `HEAD` of `registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest` with an anonymous token spends no pull). If a cell still needs more than the budget leaves, owner decision: a read-only Docker Hub token mounted as the cell's DOCKER_CONFIG for both engines, or a docker.io pull-through mirror configured identically in both; the fleet's oci.17166969.xyz serves only published repositories, not a pull-through.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-242 · P4 · The image identity checks depend on Docker's builder having fetched the base image from Docker Hub
-
-- **Area:** tests · release qualification
-- **Where:** `tests/compat-semantics.sh:3205` (`api-images-manifest-identity-1.54`) and `:3228` (`api-image-identity-1.53`); `tests/release/qualify_release.py` (`--images`)
-- **Problem:** With `--images` the suites' alpine:3.23 is loaded, not pulled, so neither engine records a docker.io pull source for it. Docker's BuildKit then resolves `FROM alpine:3.23` from Docker Hub during the suite's build sections and labels the engine's content, which gives the image `Identity.Pull` docker.io/library/alpine; ctrs's builder keeps its own content store and leaves the engine's image untouched. Shown on 2026-12-05 against Docker 29.5.2 and `release-29c194f1`: after load both report `Identity: null`, after a classic build both still null, after `docker buildx build` Docker reports docker.io/library/alpine and ctrs null. Both checks therefore fail on the candidate only and `qualify_release.py` reports them as blockers in the macOS and amd64 cells, although a pulled image passes them on both engines.
-- **Recommendation:** Owner decision: either make the API section pull `$I` from `$PULL_HOST` before the identity checks, so they test a pull's identity and not a build's side effect (one Docker Hub pull per engine), or record a builder-resolved base image's source on the engine's content as Docker does. Acceptance: with `--images` both checks agree on the candidate and the reference.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-247 · P4 · Root cannot read a mode-0200 bind file, write a mode-0400 one or create in a mode-0500 bind directory on macOS
 
 - **Area:** guest · kernel · virtiofs
@@ -145,3 +109,20 @@ Next: 252
 - **Fix with:** root-cause
 - **Effort:** M
 
+### CTRS-252 · P4 · qualify_release.py macos runs the suites with a plugin that does not run
+
+- **Area:** tests · release qualification
+- **Where:** tests/release/qualify_release.py (macos, `--plugins`)
+- **Problem:** The macos cell links every `docker-*` file of `--plugins` (default ~/.docker/cli-plugins) into its private DOCKER_CONFIG without running them. On m1-max `docker-compose` was a symlink to a removed OrbStack path, so `docker compose` answered `unknown shorthand flag: 'p' in -p` and six e2e checks (`compose-up`, `-port`, `-dns`, `-ps`, `-down`, `compose-multi-net`) blocked `release-4a262b94` for a host fault (2026-12-18).
+- **Recommendation:** Before starting an engine, run `docker compose version` and `docker buildx version` with the cell's DOCKER_CONFIG and refuse, naming the plugin, when either fails.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-253 · P4 · The suites' public.ecr.aws pulls are not retried when the registry answers 429
+
+- **Area:** tests · release qualification
+- **Where:** tests/compat-semantics.sh (`setup_pull` of `public.ecr.aws/docker/library/*`, `pull-other-architecture`, the `pull and push` and `image sizes` sections); tests/release/qualify_release.py (`BASE_IMAGES`)
+- **Problem:** Anonymous public.ecr.aws answers 429 `Rate exceeded` to a few requests a second from threadripper (8 of 40 manifest requests, 2026-12-18) while Docker Hub's budget is untouched. The archive step retries such a pull, the suites do not: in the Linux amd64 cell of `release-4a262b94` the first run blocked on `pull-other-architecture` and two of three semantics reruns ended on the candidate at an ECR pull (`did not finish`), while the reference, run later, passed.
+- **Recommendation:** Retry a rate-limited pull in `setup_pull` and in the checks that pull from public.ecr.aws, as the qualifier's `pull` does, or add `hello-world`, `busybox:1.37`, `httpd:2.4-alpine` and `registry:2` to the `--images` archive; report the ECR budget the way each cell reports Docker Hub's.
+- **Fix with:** none
+- **Effort:** S

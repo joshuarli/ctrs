@@ -4,13 +4,14 @@
 # container arriving on a ctrs bridge with destination 127.0.0.0/8 must not
 # be accepted by host-local services.
 #
-# What this kernel (6.18.58) does: packets with destination 127.0.0.0/8
-# arriving on any non-loopback interface are dropped as martians
-# regardless of route_localnet, rp_filter or which interface is configured;
-# the attack packet cannot be delivered here anyway. The fixture therefore
-# asserts what the guard itself owns: the drop rule *matches* the
-# injected attack packet (counter fires), and a same-shape packet to a
-# non-loopback destination passes the same chain.
+# What the default guest kernel (7.3.7, rerun on 2026-12-18) does, with
+# rp_filter 0 as in a container: with route_localnet=1 on the bridge a
+# packet with destination 127.0.0.0/8 arriving on it is routed to the
+# host's local sockets, so without the guard it reaches a sink bound to
+# 127.0.0.1; with route_localnet=0 the kernel drops it as a martian. The
+# fixture asserts what the guard itself owns: the drop rule *matches* the
+# injected attack packet (counter fires) and the sink hears nothing, and a
+# same-shape packet to a non-loopback destination passes the same chain.
 #
 # NEEDS LINUX ROOT and AF_PACKET. Not executed on the macOS development
 # host; CTRS-13 runs it inside the Linux guest.
