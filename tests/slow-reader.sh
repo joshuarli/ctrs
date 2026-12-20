@@ -1,0 +1,134 @@
+#!/bin/sh
+# Clients that read more slowly than a process writes (#134): for an attached
+# exec, an attach and `logs -f`, the process writes 1 GiB of numbered lines
+# and the reader waits PAUSE seconds (20) before it reads anything. Each case
+# passes when the daemon's resident memory stays within LIMIT_MIB (64) of what
+# it was idle, and the reader still gets every byte in order and the process's
+# exit status. Runs as root on a Linux host (a VM, or a privileged container)
+# with a private engine of its own, driven by `ctrs client`:
+#
+#   BIN=<dir with ctrs and ctrs-init> sh tests/slow-reader.sh
+#
+# IMAGE is the Alpine image the cases run: loaded from IMAGE_TAR (`docker
+# save`) when that is set, else pulled when missing. The scratch
+# directory, under TMPDIR, needs about 3 GiB. KEEP=1 keeps it.
+# Exit status: 0 every case held, 1 one did not, 2 setup failed. Interrupted, it
+# stops its engine, removes the scratch directory and dies by the signal.
+set -eu
+BIN=${BIN:?BIN names the directory with ctrs and ctrs-init}
+IMAGE=${IMAGE:-public.ecr.aws/docker/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
+PAUSE=${PAUSE:-20}
+LIMIT_MIB=${LIMIT_MIB:-64}
+WAIT=${WAIT:-600}
+work=$(mktemp -d "${TMPDIR:-/tmp}/slow-reader.XXXXXX") || exit 2
+export CTRS_DATA_DIR="$work/data" CTRS_STATE_DIR="$work/state" CTRS_SOCKET="$work/ctrs.sock"
+unset DOCKER_HOST DOCKER_CONTEXT
+client() { "$BIN/ctrs" client "$@"; }
+
+"$BIN/ctrs" daemon >"$work/daemon.log" 2>&1 &
+daemon=$!
+cleanup() {
+  trap - EXIT
+  touch "$work/stop"
+  client rm -f sr-exec sr-attach sr-logs >/dev/null 2>&1 || true
+  kill "$daemon" 2>/dev/null || true
+  wait "$daemon" 2>/dev/null || true
+  if [ "${KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -TERM "$$"' TERM
+
+i=0
+until client version >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -le 60 ] || { echo "setup FAIL: the engine did not answer in 60 s"; tail -20 "$work/daemon.log"; exit 2; }
+  sleep 1
+done
+if [ -n "${IMAGE_TAR:-}" ]; then
+  client load -q -i "$IMAGE_TAR" >/dev/null || { echo "setup FAIL: load $IMAGE_TAR"; exit 2; }
+fi
+client image inspect "$IMAGE" >/dev/null 2>&1 || client pull -q "$IMAGE" >/dev/null || { echo "setup FAIL: pull $IMAGE"; exit 2; }
+
+# 1 GiB of 1 KiB lines, each starting with its number: a byte out of place or
+# missing changes the digest.
+awk 'BEGIN { pad = sprintf("%1014s", ""); for (i = 1; i <= 1048576; i++) printf "%09d%s\n", i, pad }' >"$work/out" || exit 2
+digest=$(sha256sum <"$work/out")
+want=${digest%% *}
+[ -n "$want" ] || { echo "setup FAIL: no digest of the output"; exit 2; }
+
+rss() { awk '/^VmRSS/ { print int($2 / 1024) }' "/proc/$daemon/status" 2>/dev/null; }
+
+# Samples the daemon's resident MiB every 0.2 s into $work/peak until $work/stop.
+sample() {
+  peak=0
+  echo 0 >"$work/peak"
+  while [ ! -e "$work/stop" ]; do
+    now=$(rss) || now=
+    [ -n "$now" ] || { echo gone >"$work/peak"; return; }
+    if [ "$now" -gt "$peak" ]; then peak=$now; echo "$peak" >"$work/peak"; fi
+    sleep 0.2
+  done
+}
+
+# The slow reader: nothing for PAUSE seconds, then the digest of all of it.
+slow() {
+  sleep "$PAUSE"
+  got=$(sha256sum) || got=
+  printf '%s\n' "${got%% *}" >"$work/sum"
+}
+
+failed=0
+# check NAME IDLE STATUS: the case's verdict from $work/peak, $work/sum and STATUS.
+check() {
+  name=$1 idle=$2 status=$3
+  peak=$(cat "$work/peak")
+  sum=$(cat "$work/sum" 2>/dev/null) || sum=
+  verdict=ok
+  case $peak in
+    gone) verdict="FAIL (the daemon died)" ;;
+    *) [ $((peak - idle)) -lt "$LIMIT_MIB" ] || verdict=FAIL ;;
+  esac
+  [ "$sum" = "$want" ] || verdict=FAIL
+  [ "$status" = 7 ] || verdict=FAIL
+  [ "$verdict" = ok ] || failed=1
+  output=differs
+  [ "$sum" = "$want" ] && output=whole
+  echo "$name: daemon idle $idle MiB, peak $peak MiB (limit idle + $LIMIT_MIB), output $output, exit status $status (want 7): $verdict"
+}
+
+start_sampling() { rm -f "$work/stop" "$work/sum"; sample & sampler=$!; }
+stop_sampling() { touch "$work/stop"; wait "$sampler"; }
+
+# exec: the process writes while its client does not read.
+client run -d --name sr-exec -v "$work:/w:ro" "$IMAGE" sleep 3600 >/dev/null || exit 2
+sleep 1
+idle=$(rss)
+start_sampling
+{ s=0; timeout "$WAIT" "$BIN/ctrs" client exec sr-exec sh -c 'cat /w/out; exit 7' || s=$?; echo "$s" >"$work/status"; } | slow
+stop_sampling
+check exec "$idle" "$(cat "$work/status")"
+client rm -f sr-exec >/dev/null
+
+# attach: `start -a` of a container that writes and exits.
+client create --name sr-attach -v "$work:/w:ro" "$IMAGE" sh -c 'cat /w/out; exit 7' >/dev/null || exit 2
+idle=$(rss)
+start_sampling
+{ s=0; timeout "$WAIT" "$BIN/ctrs" client start -a sr-attach || s=$?; echo "$s" >"$work/status"; } | slow
+stop_sampling
+check attach "$idle" "$(cat "$work/status")"
+client rm -f sr-attach >/dev/null
+
+# logs -f: following a container that writes and exits; its status from wait.
+idle=$(rss)
+start_sampling
+client run -d --name sr-logs -v "$work:/w:ro" "$IMAGE" sh -c 'sleep 2; cat /w/out; exit 7' >/dev/null || exit 2
+{ s=0; timeout "$WAIT" "$BIN/ctrs" client logs -f sr-logs || s=$?; echo "$s" >"$work/logs-status"; } | slow
+stop_sampling
+status=$(timeout 60 "$BIN/ctrs" client wait sr-logs) || status="wait failed"
+[ "$(cat "$work/logs-status")" = 0 ] || status="$status (logs -f exited $(cat "$work/logs-status"))"
+check "logs -f" "$idle" "$status"
+client rm -f sr-logs >/dev/null
+
+cleanup
+exit "$failed"

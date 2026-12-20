@@ -4722,8 +4722,8 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     }
     http::chunk(w, &out)?;
     out.clear();
-    if let (Some(rx), false) = (logs.live, ended) {
-        'live: while let Ok(r) = rx.recv() {
+    if let (Some(mut live), false) = (logs.live, ended) {
+        'live: while let Some(r) = live.recv() {
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -4732,7 +4732,7 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
                     break 'live;
                 }
                 put(&r, &mut out)?;
-                next = if out.len() < 32 << 10 { rx.try_recv().ok() } else { None };
+                next = if out.len() < 32 << 10 { live.try_recv() } else { None };
             }
             http::chunk(w, &out)?;
             out.clear();

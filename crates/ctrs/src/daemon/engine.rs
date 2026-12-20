@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,7 @@ use ctrs_image::{Image, Store};
 use ctrs_proto::{Stream, run_flags};
 
 use super::network::Networks;
-use super::vmlink::{Event, VmLink};
+use super::vmlink::{Carrier, Event, VmLink};
 
 const MEMORY_HEADROOM: u64 = 256 << 20;
 const MEMORY_FLOOR: u64 = 256 << 20;
@@ -660,8 +660,60 @@ impl Spec {
     }
 }
 
+/// A chunk of a process's output and the stream it was written to.
+type Chunk = (Stream, Vec<u8>);
+
 /// A container output subscription: the stream and the chunks written to it.
-type Output = Receiver<(Stream, Vec<u8>)>;
+type Output = Receiver<Chunk>;
+
+/// Chunks of output an attached client may have waiting, each at most
+/// `ctrs_proto::MAX_OUTPUT_CHUNK`: 4 MiB a client at most.
+const OUTPUT_QUEUE: usize = 8;
+
+/// The clients attached to a process's output, each with a bounded queue.
+#[derive(Debug, Default)]
+struct Attached {
+    clients: Vec<SyncSender<Chunk>>,
+    /// Output was dropped for a client that fell behind on the shared
+    /// connection, and the daemon's log said so.
+    warned: bool,
+}
+
+impl Attached {
+    fn subscribe(&mut self) -> Output {
+        let (tx, rx) = mpsc::sync_channel(OUTPUT_QUEUE);
+        self.clients.push(tx);
+        rx
+    }
+
+    fn clear(&mut self) {
+        self.clients.clear();
+    }
+
+    /// Queues a chunk for every client that has room, and returns those
+    /// that have none, each with its chunk, for the caller to wait on with
+    /// the engine unlocked. Output on the shared connection never waits: a
+    /// client with no room misses that chunk.
+    fn offer(&mut self, id: &str, stream: Stream, data: &[u8], carrier: Carrier) -> Vec<(SyncSender<Chunk>, Chunk)> {
+        let mut full = Vec::new();
+        let mut dropped = false;
+        self.clients.retain(|tx| match tx.try_send((stream, data.to_vec())) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(chunk)) => {
+                match carrier {
+                    Carrier::Own => full.push((tx.clone(), chunk)),
+                    Carrier::Shared => dropped = true,
+                }
+                true
+            }
+        });
+        if dropped && !std::mem::replace(&mut self.warned, true) {
+            crate::diag::warn!("an attached client is too slow for output on the guest's shared connection, which never waits; dropping output", id = &id[..id.len().min(12)]);
+        }
+        full
+    }
+}
 
 /// A container on a network: (id, name, ip, IPv6 ip).
 pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>, Option<Endpoint>);
@@ -937,7 +989,7 @@ pub struct Container {
     early_close: bool,
     /// `docker logs`: its output on disk, and who follows it.
     log: Arc<Mutex<super::logfile::Log>>,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Attached,
 }
 
 impl Container {
@@ -1004,14 +1056,14 @@ pub struct Exec {
     pub exit_code: Option<i32>,
     /// Its process while running; 0 otherwise.
     pub pid: u32,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Attached,
 }
 
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
-    pub live: Option<Receiver<super::logfile::Record>>,
+    pub live: Option<super::logfile::Follow>,
     /// What `--details` puts before each line (`labels`, `env`, `tag`).
     pub details: String,
 }
@@ -1900,7 +1952,7 @@ impl Engine {
                 extra_ip6s: Vec::new(),
                 endpoint_networks: s.endpoint_networks,
                     log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
-                    attached: Vec::new(),
+                    attached: Attached::default(),
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -1995,13 +2047,21 @@ impl Engine {
         match ev {
             Event::Output { id, stream, data, time_ns, carrier } => {
                 let mut st = self.lock();
-                if let Some(c) = st.containers.get_mut(id) {
-                    c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
-                    let log = c.log.clone();
-                    drop(st);
-                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
+                let (full, log) = if let Some(c) = st.containers.get_mut(id) {
+                    (c.attached.offer(id, stream, data, carrier), Some(c.log.clone()))
                 } else if let Some(e) = st.execs.get_mut(id) {
-                    e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    (e.attached.offer(id, stream, data, carrier), None)
+                } else {
+                    return;
+                };
+                drop(st);
+                // Only this process's own connection waits here: its later
+                // output, and its exit after it, wait for the slowest client.
+                for (tx, chunk) in full {
+                    let _ = tx.send(chunk);
+                }
+                if let Some(log) = log {
+                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
                 }
             }
             Event::Exited { id, code, oom } => {
@@ -2789,7 +2849,7 @@ impl Engine {
                 extra_ip6s: Vec::new(),
                 endpoint_networks: BTreeMap::new(),
                 log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
-                attached: Vec::new(),
+                attached: Attached::default(),
             },
         );
         drop(st);
@@ -3532,14 +3592,11 @@ impl Engine {
     pub fn attach(&self, key: &str) -> Result<(String, bool, Output), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
-        let (tx, rx) = mpsc::channel();
         let c = st.containers.get_mut(&id).expect("resolved");
         if c.status == Status::Restarting {
             return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
         }
-        if c.status != Status::Exited || !c.spec.auto_remove {
-            c.attached.push(tx);
-        }
+        let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe() } else { mpsc::sync_channel(0).1 };
         let (tty, image, attrs) = (c.spec.tty, c.spec.image.clone(), container_attrs(c));
         drop(st);
         self.emit_container_with("attach", &id, &image, attrs, &[]);
@@ -3559,16 +3616,11 @@ impl Engine {
         let details = c.spec.log_config.attrs(&c.log_context());
         // Under the engine's lock, so an exit can't end followers between
         // the status check and joining them.
-        let log = c.log.clone();
-        let mut log = lock_log(&log);
+        let shared = c.log.clone();
+        let mut log = lock_log(&shared);
         drop(st);
-        let (tx, live) = if follow && running {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let past = log.snapshot(tx);
+        let past = log.snapshot();
+        let live = (follow && running).then(|| log.follow(&shared));
         Ok(Some(Logs { tty, past, live, details }))
     }
 
@@ -4295,7 +4347,7 @@ impl Engine {
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
         let internal = config.internal;
-        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Vec::new() });
+        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default() });
         drop(st);
         if !internal {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
@@ -4306,7 +4358,7 @@ impl Engine {
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
     pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Output), Error> {
-        let (tx, rx) = mpsc::channel();
+        let rx;
         let exec_security;
         let (container_id, config, env) = {
             let mut st = self.lock();
@@ -4316,7 +4368,7 @@ impl Engine {
             }
             e.running = true;
             // Subscribe before the process exists, so no output is missed.
-            e.attached.push(tx);
+            rx = e.attached.subscribe();
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
             let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
@@ -5512,7 +5564,7 @@ mod stamp_and_exec_tests {
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
-        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Vec::new() }
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default() }
     }
 
     #[test]
@@ -5537,6 +5589,40 @@ mod stamp_and_exec_tests {
             }
         }
         assert_eq!(engine.exec_ids("c1"), ["a", "b"], "sorted, without the exited, the engine's own and another container's");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #134: a client that does not read has at most `OUTPUT_QUEUE` chunks
+    /// waiting. Then its process's own connection waits, with the engine
+    /// free, and output on the shared connection is dropped for it.
+    #[test]
+    fn a_slow_attached_client_holds_back_only_its_own_process() {
+        let root = std::env::temp_dir().join(format!("ctrs-slow-client-{}", random_hex(8)));
+        let engine = Arc::new(Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap());
+        let rx = {
+            let mut st = engine.lock();
+            st.execs.insert("slow".into(), exec("slow", "c1", None, false));
+            st.execs.get_mut("slow").unwrap().attached.subscribe()
+        };
+        let output = |engine: &Engine, byte: u8, carrier: Carrier| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &[byte; 1024], time_ns: 0, carrier });
+        for i in 0..OUTPUT_QUEUE {
+            output(&engine, i as u8, Carrier::Own);
+        }
+        let waiting = {
+            let engine = engine.clone();
+            std::thread::spawn(move || output(&engine, b'w', Carrier::Own))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "the next chunk on its own connection waits for the client");
+        assert!(engine.with_exec("slow", |e| e.running).unwrap(), "with the engine free meanwhile");
+        output(&engine, b's', Carrier::Shared);
+        let got: Vec<u8> = (0..=OUTPUT_QUEUE).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().1[0]).collect();
+        waiting.join().unwrap();
+        let mut want: Vec<u8> = (0..OUTPUT_QUEUE as u8).collect();
+        want.push(b'w');
+        assert_eq!(got, want, "every chunk on its own connection, in order");
+        assert!(rx.try_recv().is_err(), "the chunk on the shared connection was not queued");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

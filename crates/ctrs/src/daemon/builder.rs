@@ -1135,19 +1135,25 @@ fn copy_in(engine: &Engine, id: &str, path: &str, archive: &mut dyn Read) -> Res
 fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn Read) -> Result<(i32, String), Error> {
     let exec = engine.exec_create(id, internal_exec(argv, true, Vec::new()))?;
     let (_, rx) = engine.exec_start(&exec)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match input.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if engine.input(&exec, &buf[..n]).is_err() {
-                    break;
+    // Output is read while input is sent: the output queue is bounded, so a
+    // command that writes before it has read all its input would otherwise
+    // wait for a reader that is still sending.
+    let out = std::thread::scope(|s| {
+        let output = s.spawn(move || rx.into_iter().flat_map(|(_, d)| d).collect::<Vec<u8>>());
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if engine.input(&exec, &buf[..n]).is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
-    let _ = engine.close_stdin(&exec);
-    let out: Vec<u8> = rx.into_iter().flat_map(|(_, d)| d).collect();
+        let _ = engine.close_stdin(&exec);
+        output.join().unwrap_or_default()
+    });
     let code = engine.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
     engine.forget_exec(&exec);
     Ok((code, String::from_utf8_lossy(&out).into_owned()))
