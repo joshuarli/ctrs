@@ -57,15 +57,21 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// connection: a layer streamed while the host downloads it. A 12 agent
 /// answers it with `Error` on that connection alone, and the host does not
 /// send it to one.
-pub const PROTOCOL: u16 = 13;
+/// 14 added `Reaped`, which a 13 host would take for the reply to the next
+/// request; a 13 host refuses a 14 agent.
+pub const PROTOCOL: u16 = 14;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
 pub const COPY_PORT_STREAMS_SINCE: u16 = 13;
 
+/// The first protocol whose agent sends `Reaped`.
+pub const REAPED_SINCE: u16 = 14;
+
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
-/// asks for on a connection of its own, only of an agent that has it.
+/// asks for on a connection of its own, only of an agent that has it, or,
+/// for `Reaped`, does without.
 pub const MIN_AGENT_PROTOCOL: u16 = 12;
 
 /// Whether a host speaking [`PROTOCOL`] works with an agent that speaks
@@ -124,6 +130,10 @@ pub enum Msg<'a> {
     /// Docker's log timestamps are nanoseconds.
     Output { id: &'a str, stream: Stream, data: &'a [u8], time_ns: u64 },
     Exited(Exited<'a>),
+    /// Guest → host, no reply: a process whose output and exit go on its own
+    /// connection ([`EXEC_PORT`]) was reaped. Its `Exited` follows on that
+    /// connection after its output, which a slow reader can hold up.
+    Reaped { id: &'a str },
     /// Host → guest: send `signal` to the container's process. No reply;
     /// the effect shows up as `Exited`.
     Kill { id: &'a str, signal: u32 },
@@ -1026,6 +1036,7 @@ mod kind {
     pub const HOST_FS_EVENTS: u16 = 77;
     pub const HOST_RELAY: u16 = 78;
     pub const RELAY_DIAL: u16 = 79;
+    pub const REAPED: u16 = 80;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1396,6 +1407,7 @@ impl Msg<'_> {
                 put_u32(o, u32::from(p.to_port));
             }),
             Msg::Unpublish { id } => frame(out, kind::UNPUBLISH, |o| put_str(o, id)),
+            Msg::Reaped { id } => frame(out, kind::REAPED, |o| put_str(o, id)),
             Msg::Exited(e) => frame(out, kind::EXITED, |o| {
                 put_str(o, e.id);
                 put_u32(o, e.code as u32);
@@ -1648,6 +1660,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             to_port: r.u32()? as u16,
         }),
         kind::UNPUBLISH => Msg::Unpublish { id: r.str()? },
+        kind::REAPED => Msg::Reaped { id: r.str()? },
         other => return Err(DecodeError::UnknownKind(other)),
     })
 }
@@ -1721,6 +1734,7 @@ mod tests {
         round(Msg::InputConsumed { id: "c1", bytes: 65_536 });
         round(Msg::Publish(Publish { id: "c1", udp: true, host_ip: [0, 0, 0, 0], host_port: 8080, to_ip: [172, 17, 0, 2], to_port: 80 }));
         round(Msg::Unpublish { id: "c1" });
+        round(Msg::Reaped { id: "c1" });
     }
 
     #[test]

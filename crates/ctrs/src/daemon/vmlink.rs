@@ -41,6 +41,8 @@ pub enum Reply {
 pub enum Event<'a> {
     /// `time_ns` is the guest's stamp (Unix nanoseconds), 0 when the agent gave none.
     Output { id: &'a str, stream: Stream, data: &'a [u8], time_ns: u64, carrier: Carrier },
+    /// The agent reaped the process; its `Exited` follows its output.
+    Reaped { id: &'a str },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now.
@@ -205,6 +207,10 @@ impl VmLink {
                     Ok(Msg::Exited(e)) => {
                         wins.close(e.id);
                         on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
+                        continue;
+                    }
+                    Ok(Msg::Reaped { id }) => {
+                        on_event(Event::Reaped { id });
                         continue;
                     }
                     Ok(Msg::InputConsumed { id, bytes }) => {
@@ -577,6 +583,12 @@ impl VmLink {
     /// an older one does not.
     pub fn copy_port_streams(&self) -> bool {
         self.agent_protocol >= ctrs_proto::COPY_PORT_STREAMS_SINCE
+    }
+
+    /// Whether the agent says when it reaps a process whose output and exit
+    /// come on its own connection; an older one does not.
+    pub fn reports_reaped(&self) -> bool {
+        self.agent_protocol >= ctrs_proto::REAPED_SINCE
     }
 
     /// A connection to the agent's copy port opened with `first`, a

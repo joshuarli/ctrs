@@ -37,6 +37,8 @@ pub(super) struct Proc {
     /// dialed back at start. Its `Output` and `Exited` frames bypass the
     /// multiplexed control connection, which is the bulk-stream ceiling.
     bulk: Option<BulkConn>,
+    /// The host was told this process was reaped (`Msg::Reaped`).
+    reaped_sent: bool,
 }
 
 /// A per-exec vsock connection carrying this process's `Output` and
@@ -682,6 +684,17 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             conn.write_all(&out)?;
         }
 
+        // Its exit waits behind its output on its own connection, which a
+        // slow reader holds up: the host hears of the reaping at once.
+        for p in procs.values_mut() {
+            if p.exited.is_some() && p.bulk.is_some() && !p.reaped_sent {
+                out.clear();
+                Msg::Reaped { id: &p.run.id }.encode(&mut out);
+                conn.write_all(&out)?;
+                p.reaped_sent = true;
+            }
+        }
+
         // Report processes that have exited and whose output is fully read,
         // then tear containers down after the host already has its answer.
         // A process on a bulk connection gets its exit report queued there
@@ -1151,7 +1164,7 @@ fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::p
 }
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None }
+    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false }
 }
 
 /// Writes as much pending input as the process will take without blocking,

@@ -8,17 +8,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use ctrs_image::{Image, Store};
-use ctrs_proto::{Stream, run_flags};
+use ctrs_proto::run_flags;
 
 use super::network::Networks;
-use super::vmlink::{Carrier, Event, VmLink};
+use super::output::{self, Attached, Output, Reader};
+use super::vmlink::{Event, VmLink};
 
 const MEMORY_HEADROOM: u64 = 256 << 20;
 const MEMORY_FLOOR: u64 = 256 << 20;
@@ -657,61 +658,6 @@ impl Spec {
             f |= run_flags::READONLY_ROOTFS;
         }
         Ok(f)
-    }
-}
-
-/// A chunk of a process's output and the stream it was written to.
-type Chunk = (Stream, Vec<u8>);
-
-/// A container output subscription: the stream and the chunks written to it.
-type Output = Receiver<Chunk>;
-
-/// Chunks of output an attached client may have waiting, each at most
-/// `ctrs_proto::MAX_OUTPUT_CHUNK`: 4 MiB a client at most.
-const OUTPUT_QUEUE: usize = 8;
-
-/// The clients attached to a process's output, each with a bounded queue.
-#[derive(Debug, Default)]
-struct Attached {
-    clients: Vec<SyncSender<Chunk>>,
-    /// Output was dropped for a client that fell behind on the shared
-    /// connection, and the daemon's log said so.
-    warned: bool,
-}
-
-impl Attached {
-    fn subscribe(&mut self) -> Output {
-        let (tx, rx) = mpsc::sync_channel(OUTPUT_QUEUE);
-        self.clients.push(tx);
-        rx
-    }
-
-    fn clear(&mut self) {
-        self.clients.clear();
-    }
-
-    /// Queues a chunk for every client that has room, and returns those
-    /// that have none, each with its chunk, for the caller to wait on with
-    /// the engine unlocked. Output on the shared connection never waits: a
-    /// client with no room misses that chunk.
-    fn offer(&mut self, id: &str, stream: Stream, data: &[u8], carrier: Carrier) -> Vec<(SyncSender<Chunk>, Chunk)> {
-        let mut full = Vec::new();
-        let mut dropped = false;
-        self.clients.retain(|tx| match tx.try_send((stream, data.to_vec())) {
-            Ok(()) => true,
-            Err(TrySendError::Disconnected(_)) => false,
-            Err(TrySendError::Full(chunk)) => {
-                match carrier {
-                    Carrier::Own => full.push((tx.clone(), chunk)),
-                    Carrier::Shared => dropped = true,
-                }
-                true
-            }
-        });
-        if dropped && !std::mem::replace(&mut self.warned, true) {
-            crate::diag::warn!("an attached client is too slow for output on the guest's shared connection, which never waits; dropping output", id = &id[..id.len().min(12)]);
-        }
-        full
     }
 }
 
@@ -1705,7 +1651,7 @@ impl Engine {
             detach_keys: Vec::new(),
         };
         let id = self.exec_create(key, config)?;
-        let (_, rx) = self.exec_start(&id)?;
+        let (_, rx) = self.exec_start(&id, Reader::Engine)?;
         let mut out = Vec::new();
         for (_, data) in rx {
             out.extend_from_slice(&data);
@@ -2047,21 +1993,36 @@ impl Engine {
         match ev {
             Event::Output { id, stream, data, time_ns, carrier } => {
                 let mut st = self.lock();
-                let (full, log) = if let Some(c) = st.containers.get_mut(id) {
-                    (c.attached.offer(id, stream, data, carrier), Some(c.log.clone()))
+                let ((full, mut cut), log) = if let Some(c) = st.containers.get_mut(id) {
+                    (c.attached.offer(stream, data, carrier), Some(c.log.clone()))
                 } else if let Some(e) = st.execs.get_mut(id) {
-                    (e.attached.offer(id, stream, data, carrier), None)
+                    (e.attached.offer(stream, data, carrier), None)
                 } else {
                     return;
                 };
                 drop(st);
                 // Only this process's own connection waits here: its later
-                // output, and its exit after it, wait for the slowest client.
-                for (tx, chunk) in full {
-                    let _ = tx.send(chunk);
+                // output, and its exit after it, wait for the slowest reader.
+                // An agent that does not say when it reaps a process gives no
+                // deadline after an exit, so a reader that stalls is cut.
+                let stall = !full.is_empty() && self.awake().is_some_and(|vm| !vm.reports_reaped());
+                for f in full {
+                    cut |= f.wait(stall);
+                }
+                if cut {
+                    crate::diag::warn!("a reader of a process's output fell behind; its stream ended early", id = &id[..id.len().min(12)]);
                 }
                 if let Some(log) = log {
                     super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
+                }
+            }
+            Event::Reaped { id } => {
+                let at = std::time::Instant::now() + output::GRACE;
+                let mut st = self.lock();
+                if let Some(c) = st.containers.get_mut(id) {
+                    c.attached.abandon(at);
+                } else if let Some(e) = st.execs.get_mut(id) {
+                    e.attached.abandon(at);
                 }
             }
             Event::Exited { id, code, oom } => {
@@ -3596,7 +3557,7 @@ impl Engine {
         if c.status == Status::Restarting {
             return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
         }
-        let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe() } else { mpsc::sync_channel(0).1 };
+        let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe(Reader::Client) } else { Output::ended() };
         let (tty, image, attrs) = (c.spec.tty, c.spec.image.clone(), container_attrs(c));
         drop(st);
         self.emit_container_with("attach", &id, &image, attrs, &[]);
@@ -4113,6 +4074,7 @@ impl Engine {
         let sig = signal.or_else(|| self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
         self.emit_container("kill", &id, &[("signal", sig.to_string())]);
         self.vm()?.kill(&id, sig)?;
+        self.abandon_output(&id);
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
         while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
@@ -4129,6 +4091,20 @@ impl Engine {
         drop(st);
         self.emit_container("stop", &id, &[]);
         Ok(())
+    }
+
+    /// The container, and with it its execs, was told to stop: readers that
+    /// take nothing hold up their output, and so its exit, for at most
+    /// `output::GRACE` more.
+    fn abandon_output(&self, id: &str) {
+        let at = std::time::Instant::now() + output::GRACE;
+        let mut st = self.lock();
+        if let Some(c) = st.containers.get_mut(id) {
+            c.attached.abandon(at);
+        }
+        for e in st.execs.values_mut().filter(|e| e.container_id == id) {
+            e.attached.abandon(at);
+        }
     }
 
     /// A frozen process cannot handle a signal; Docker thaws it first.
@@ -4168,6 +4144,7 @@ impl Engine {
         // Like Docker: a SIGKILL returns only once the exit is recorded, so
         // an immediate inspect, start or rm sees the container stopped.
         if signal == libc::SIGKILL as u32 {
+            self.abandon_output(&id);
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
@@ -4201,6 +4178,7 @@ impl Engine {
             self.mark_stopped(&id);
             self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
             self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+            self.abandon_output(&id);
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
                 st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
@@ -4357,7 +4335,7 @@ impl Engine {
 
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
-    pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Output), Error> {
+    pub fn exec_start(&self, exec_id: &str, reader: Reader) -> Result<(bool, Output), Error> {
         let rx;
         let exec_security;
         let (container_id, config, env) = {
@@ -4368,7 +4346,7 @@ impl Engine {
             }
             e.running = true;
             // Subscribe before the process exists, so no output is missed.
-            rx = e.attached.subscribe();
+            rx = e.attached.subscribe(reader);
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
             let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
@@ -4895,6 +4873,7 @@ impl Engine {
             self.thaw_for_signal(id);
             self.emit_container("kill", id, &[("signal", sig.to_string())]);
             let _ = vm.kill(id, sig);
+            self.abandon_output(id);
             pending.push((id.clone(), t0 + stop_wait(secs).min(SHUTDOWN_WAIT_CAP), None));
         }
         let mut st = self.lock();
@@ -5043,7 +5022,7 @@ impl Engine {
             Ok(e) => e,
             Err(e) => return (-1, error_text(&e)),
         };
-        let rx = match self.exec_start(&exec_id) {
+        let rx = match self.exec_start(&exec_id, Reader::Engine) {
             Ok((_, rx)) => rx,
             Err(e) => {
                 self.lock().execs.remove(&exec_id);
@@ -5560,7 +5539,9 @@ mod unpacked_tests {
 
 #[cfg(test)]
 mod stamp_and_exec_tests {
+    use super::super::vmlink::Carrier;
     use super::*;
+    use ctrs_proto::Stream;
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
@@ -5593,36 +5574,76 @@ mod stamp_and_exec_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// #134: a client that does not read has at most `OUTPUT_QUEUE` chunks
-    /// waiting. Then its process's own connection waits, with the engine
-    /// free, and output on the shared connection is dropped for it.
+    /// #134: a client that does not read holds back its own process's
+    /// connection, with the engine free meanwhile, and a reader that keeps
+    /// up is not held back. Once the agent says the process was reaped, the
+    /// client holds it for at most `output::GRACE`: then its stream ends
+    /// after what was queued for it, and the exit is recorded.
     #[test]
-    fn a_slow_attached_client_holds_back_only_its_own_process() {
+    fn a_stalled_client_holds_back_only_its_process_and_its_exit_for_the_grace() {
         let root = std::env::temp_dir().join(format!("ctrs-slow-client-{}", random_hex(8)));
         let engine = Arc::new(Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap());
-        let rx = {
+        let (slow, quick) = {
             let mut st = engine.lock();
             st.execs.insert("slow".into(), exec("slow", "c1", None, false));
-            st.execs.get_mut("slow").unwrap().attached.subscribe()
+            let attached = &mut st.execs.get_mut("slow").unwrap().attached;
+            (attached.subscribe(Reader::Client), attached.subscribe(Reader::Engine))
         };
-        let output = |engine: &Engine, byte: u8, carrier: Carrier| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &[byte; 1024], time_ns: 0, carrier });
-        for i in 0..OUTPUT_QUEUE {
-            output(&engine, i as u8, Carrier::Own);
+        let quick = std::thread::spawn(move || quick.map(|(_, d)| d[0]).collect::<Vec<u8>>());
+        let chunk = ctrs_proto::MAX_OUTPUT_CHUNK;
+        let output = move |engine: &Engine, byte: u8| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &vec![byte; chunk], time_ns: 0, carrier: Carrier::Own });
+        let queued = (output::QUEUE_BYTES / chunk) as u8;
+        for i in 0..queued {
+            output(&engine, i);
         }
         let waiting = {
             let engine = engine.clone();
-            std::thread::spawn(move || output(&engine, b'w', Carrier::Own))
+            std::thread::spawn(move || output(&engine, b'w'))
         };
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(300));
         assert!(!waiting.is_finished(), "the next chunk on its own connection waits for the client");
         assert!(engine.with_exec("slow", |e| e.running).unwrap(), "with the engine free meanwhile");
-        output(&engine, b's', Carrier::Shared);
-        let got: Vec<u8> = (0..=OUTPUT_QUEUE).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().1[0]).collect();
+        let reaped = std::time::Instant::now();
+        engine.on_event(Event::Reaped { id: "slow" });
         waiting.join().unwrap();
-        let mut want: Vec<u8> = (0..OUTPUT_QUEUE as u8).collect();
-        want.push(b'w');
-        assert_eq!(got, want, "every chunk on its own connection, in order");
-        assert!(rx.try_recv().is_err(), "the chunk on the shared connection was not queued");
+        let waited = reaped.elapsed();
+        assert!(waited >= output::GRACE - Duration::from_millis(50) && waited < output::GRACE + Duration::from_secs(2), "held for {waited:?}");
+        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false });
+        assert_eq!(engine.with_exec("slow", |e| e.exit_code).unwrap(), Some(3));
+        assert_eq!(slow.map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
+        let mut all: Vec<u8> = (0..queued).collect();
+        all.push(b'w');
+        assert_eq!(quick.join().unwrap(), all, "the reader that kept up has every chunk");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stop, kill or `rm -f` gives the readers of a container's execs,
+    /// as of its own process, `output::GRACE` and no longer.
+    #[test]
+    fn a_stopped_containers_stalled_exec_client_holds_it_for_the_grace() {
+        let root = std::env::temp_dir().join(format!("ctrs-stop-client-{}", random_hex(8)));
+        let engine = Arc::new(Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap());
+        let slow = {
+            let mut st = engine.lock();
+            st.execs.insert("slow".into(), exec("slow", "c1", None, false));
+            st.execs.get_mut("slow").unwrap().attached.subscribe(Reader::Client)
+        };
+        let output = |engine: &Engine| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &[0; 1 << 20], time_ns: 0, carrier: Carrier::Own });
+        for _ in 0..output::QUEUE_BYTES >> 20 {
+            output(&engine);
+        }
+        let waiting = {
+            let engine = engine.clone();
+            std::thread::spawn(move || output(&engine))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        let stopped = std::time::Instant::now();
+        engine.abandon_output("c1");
+        waiting.join().unwrap();
+        assert!(stopped.elapsed() < output::GRACE + Duration::from_secs(2), "held for {:?}", stopped.elapsed());
+        assert_eq!(slow.count(), output::QUEUE_BYTES >> 20, "the queued chunks, then the end");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

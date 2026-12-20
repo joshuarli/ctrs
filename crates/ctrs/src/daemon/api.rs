@@ -4372,7 +4372,7 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 
 /// Sends output to an attached client: raw for a terminal, Docker's
 /// multiplexed frames otherwise. Ends when the process exits.
-fn pump(rx: std::sync::mpsc::Receiver<(Stream, Vec<u8>)>, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
     for (stream, data) in rx {
         let wanted = match stream {
             Stream::Stdout => want_out,
@@ -4443,7 +4443,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         engine.exec_console(id, size);
     }
     let (stdin, exec_tty) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or_default();
-    let (tty, rx) = match engine.exec_start(id) {
+    let (tty, rx) = match engine.exec_start(id, super::output::Reader::Client) {
         Ok(v) => v,
         Err(e @ (Error::NotFound(_) | Error::Conflict(_))) => {
             error(w, e)?;

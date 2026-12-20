@@ -27,6 +27,7 @@ use ctrs_proto::Stream;
 
 use super::api::{self, Next};
 use super::engine::{Engine, Error, ExecConfig, Status};
+use super::output::Reader;
 use super::http::{self, Request};
 
 /// The image buildx's docker-container driver runs, by the tag it uses. A
@@ -1015,7 +1016,7 @@ pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
     let id = ensure_for_driver(engine)?;
     let (ours, theirs) = buildkit_pair()?;
     let exec = engine.exec_create(&id, internal_exec(&["buildctl".into(), "dial-stdio".into()], true, Vec::new()))?;
-    let rx = match engine.exec_start(&exec) {
+    let rx = match engine.exec_start(&exec, Reader::Engine) {
         Ok((_, rx)) => rx,
         Err(e) => {
             engine.forget_exec(&exec);
@@ -1134,7 +1135,7 @@ fn copy_in(engine: &Engine, id: &str, path: &str, archive: &mut dyn Read) -> Res
 /// exit code and output.
 fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn Read) -> Result<(i32, String), Error> {
     let exec = engine.exec_create(id, internal_exec(argv, true, Vec::new()))?;
-    let (_, rx) = engine.exec_start(&exec)?;
+    let (_, rx) = engine.exec_start(&exec, Reader::Engine)?;
     // Output is read while input is sent: the output queue is bounded, so a
     // command that writes before it has read all its input would otherwise
     // wait for a reader that is still sending.
@@ -1589,7 +1590,7 @@ pub fn cancel(req: &Request, engine: &Engine) -> Result<Value, Error> {
 #[allow(clippy::too_many_arguments)]
 fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<String>, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push_repo: Option<&str>) -> Result<Vec<ctrs_image::Image>, String> {
     let exec = engine.exec_create(id, internal_exec(&argv, false, env)).map_err(|e| format!("{e:?}"))?;
-    let (_, rx) = engine.exec_start(&exec).map_err(|e| format!("{e:?}"))?;
+    let (_, rx) = engine.exec_start(&exec, Reader::Engine).map_err(|e| format!("{e:?}"))?;
     let mut cancelled = false;
     let mut tail: Vec<String> = Vec::new();
     let loaded = std::thread::scope(|s| {

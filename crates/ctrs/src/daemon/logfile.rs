@@ -59,7 +59,9 @@ const FLUSH_BYTES: usize = 32 << 10;
 const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
 /// Bytes of records a `docker logs -f` reader may have waiting. One that
-/// falls further behind reads on from the files instead.
+/// falls further behind reads on from the files instead, with a batch of
+/// up to [`READ_AHEAD`] in memory and, once its file has rotated away, a
+/// descriptor open for each newer file: as many as the log's `max-file`.
 const FOLLOW_BYTES: usize = 1 << 20;
 /// How much of a file a reader that fell behind reads at a time.
 const READ_AHEAD: u64 = 256 << 10;
@@ -642,8 +644,9 @@ impl Log {
         if self.off {
             return None;
         }
-        if self.file.is_none() && self.open().is_err() {
-            return None;
+        if self.file.is_none() {
+            self.open().ok()?;
+            self.reopened();
         }
         let len = 17 + line.len() as u64;
         if let Rotation::BySize { size, files, compress } = self.rotation
@@ -669,7 +672,7 @@ impl Log {
         self.followers.retain(|weak| {
             let Some(feed) = weak.upgrade() else { return false };
             let mut s = feed.lock();
-            if s.from_files || s.end.is_some() {
+            if s.from_files.is_some() || s.end.is_some() {
                 return true;
             }
             let size = rec.data.len() + 17;
@@ -678,7 +681,7 @@ impl Log {
                 s.records.push_back(rec.clone());
             } else if let (Some(at), Some(file)) = (at, file.and_then(|f| f.try_clone().ok())) {
                 s.behind = Some((at, file));
-                s.from_files = true;
+                s.from_files = Some(at.file);
             } else {
                 // Nowhere to read on from: the stream ends.
                 s.end = Some(End::AfterQueue);
@@ -698,18 +701,46 @@ impl Log {
     }
 
     /// Ends every follower's stream. One reading from the files reads up to
-    /// the end of what is kept now first, unless `now`.
+    /// the end of what is kept now first, unless `now`; the files it has
+    /// still to read are opened for it now, as they may be removed next.
     fn end_followers(&mut self, now: bool) {
         let here = (!now && self.file.is_some()).then_some(Mark { file: self.rotations, offset: self.size });
-        for feed in self.followers.drain(..).filter_map(|w| w.upgrade()) {
+        let followers: Vec<_> = self.followers.drain(..).filter_map(|w| w.upgrade()).collect();
+        for feed in followers {
             let mut s = feed.lock();
-            s.end = Some(match here {
-                Some(here) if s.from_files => End::At(here),
+            s.end = Some(match (here, s.from_files) {
+                (Some(here), Some(file)) => {
+                    s.rest = self.files_since(file);
+                    End::At(here)
+                }
                 _ => End::AfterQueue,
             });
             drop(s);
             feed.changed.notify_all();
         }
+    }
+
+    /// The file was opened again after a write failed. The records in what
+    /// failed were lost, and the next starts where the last that was kept
+    /// ends. A follower reading from the files further on than that, where
+    /// the lost records were, reads on from there instead.
+    fn reopened(&mut self) {
+        let at = Mark { file: self.rotations, offset: self.size };
+        let file = self.file.as_ref();
+        self.followers.retain(|weak| {
+            let Some(feed) = weak.upgrade() else { return false };
+            let mut s = feed.lock();
+            if s.from_files.is_none() || s.behind.as_ref().is_some_and(|(m, _)| *m <= at) {
+                return true;
+            }
+            match file.and_then(|f| f.try_clone().ok()) {
+                Some(f) => s.behind = Some((at, f)),
+                None => s.end = Some(End::AfterQueue),
+            }
+            drop(s);
+            feed.changed.notify_all();
+            true
+        });
     }
 
     /// The files that came after the one `file` rotations in, oldest first,
@@ -907,7 +938,7 @@ pub fn take(log: &Mutex<Log>, stream: Stream, time: u64, data: &[u8], carrier: C
 
 /// Where a record starts: in the file that came after `file` rotations,
 /// at `offset`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Mark {
     file: u64,
     offset: u64,
@@ -936,10 +967,14 @@ struct FeedState {
     /// What `records` hold, bounded by [`FOLLOW_BYTES`].
     bytes: usize,
     /// The reader fell behind: after the queued records it reads on from
-    /// the files, from this record in this file. It takes them.
+    /// the files, from this record in this file. It takes them. Set again
+    /// while it reads them, it reads on from here if it is further on.
     behind: Option<(Mark, File)>,
-    /// Reading from the files, so sent nothing until it catches up.
-    from_files: bool,
+    /// Reading from the files since the one that came after this many
+    /// rotations, so sent nothing until it catches up.
+    from_files: Option<u64>,
+    /// The files after that one, opened as the stream was ended.
+    rest: VecDeque<(u64, Kept)>,
     end: Option<End>,
 }
 
@@ -1022,7 +1057,15 @@ impl Follow {
     /// False once the stream is over.
     fn read_on(&mut self) -> bool {
         let r = self.reading.as_mut().expect("reading from the files");
-        let end = self.feed.lock().end;
+        let end = {
+            let mut s = self.feed.lock();
+            if let Some((at, file)) = s.behind.take()
+                && r.at > at
+            {
+                *r = Reading { file, at, next: VecDeque::new() };
+            }
+            s.end
+        };
         let limit = match end {
             Some(End::AfterQueue) => return false,
             Some(End::At(m)) if m.file < r.at.file => return false,
@@ -1056,20 +1099,23 @@ impl Follow {
             _ => {}
         }
         if log.rotations == r.at.file {
-            if r.at.offset >= len && s.end.is_none() {
-                s.from_files = false;
+            // Caught up with what is kept, or with what could be: the file
+            // is not open after a write failed.
+            if r.at.offset >= log.size || log.file.is_none() {
+                s.from_files = None;
                 self.reading = None;
             }
             return true;
         }
-        r.next = log.files_since(r.at.file);
+        let rest = std::mem::take(&mut s.rest);
+        r.next = if rest.is_empty() { log.files_since(r.at.file) } else { rest.into_iter().filter(|(file, _)| *file > r.at.file).collect() };
         if r.next.is_empty() {
             // Nothing newer on disk: the file after the rotation is not
             // written yet.
             if s.end.is_some() {
                 return false;
             }
-            s.from_files = false;
+            s.from_files = None;
             self.reading = None;
         }
         true
@@ -1152,6 +1198,7 @@ fn gzip_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(from)
 }
 
+#[derive(Debug)]
 enum Kept {
     Plain(File, u64),
     Gzipped(File),
@@ -1774,7 +1821,7 @@ mod tests {
                 assert_eq!((r.time, r.data), (i, line(i).into_bytes()), "line {i} in order");
             }
         };
-        let from_files = || feed.lock().from_files;
+        let from_files = || feed.lock().from_files.is_some();
 
         let started = Instant::now();
         write(0, 8000);
@@ -1799,6 +1846,107 @@ mod tests {
         reader.join().unwrap();
         assert!(most.get() <= FOLLOW_BYTES);
         shared.lock().unwrap().remove();
+    }
+
+    fn follow_line(i: u64) -> String {
+        format!("line-{i:06} {}\n", "x".repeat(1000))
+    }
+
+    /// Everything a follower is sent until its stream ends, as line numbers.
+    fn followed(mut live: Follow) -> Vec<u64> {
+        std::iter::from_fn(|| live.recv()).map(|r| r.time).collect()
+    }
+
+    /// #135: a half record at the end of the file, as a write that ran out
+    /// of space leaves, does not keep a follower that fell behind reading
+    /// it over and over: it catches up and is sent what is kept next.
+    #[test]
+    fn a_half_record_left_by_a_failed_write_does_not_keep_a_follower_reading() {
+        let config = host("json-file", serde_json::json!({})).unwrap();
+        let shared = Arc::new(Mutex::new(Log::new(tmp("half"), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let mut live = shared.lock().unwrap().follow(&shared);
+        for i in 0..2000 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind");
+        {
+            let mut log = shared.lock().unwrap();
+            log.flush();
+            let half = [0, 0, 0, 40, 1, 2, 3];
+            log.file.as_ref().unwrap().write_all(&half).unwrap();
+            log.size += 48;
+            log.file = None;
+        }
+        for i in 0..2000 {
+            assert_eq!(live.recv().map(|r| r.time), Some(i));
+        }
+        let mut steps = 0;
+        while live.reading.is_some() {
+            assert!(live.read_on(), "the stream goes on");
+            steps += 1;
+            assert!(steps < 10, "still reading the files after {steps} steps");
+        }
+        take(&shared, Stream::Stdout, 2000, follow_line(2000).as_bytes(), Carrier::Own);
+        assert_eq!(live.try_recv().map(|r| r.time), Some(2000), "sent what is kept next");
+        shared.lock().unwrap().remove();
+    }
+
+    /// #135: a follower that fell behind at a record whose write then
+    /// failed reads on from the records kept once the file is open again,
+    /// not from the offset the lost record would have had.
+    #[test]
+    fn a_follower_that_fell_behind_in_a_failed_write_reads_on_from_what_is_kept_after_it() {
+        let config = host("json-file", serde_json::json!({})).unwrap();
+        let dir = tmp("failed-write");
+        let shared = Arc::new(Mutex::new(Log::new(dir.clone(), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let live = shared.lock().unwrap().follow(&shared);
+        let queued = (FOLLOW_BYTES / (follow_line(0).len() + 17)) as u64;
+        for i in 0..queued - 5 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        {
+            let mut log = shared.lock().unwrap();
+            log.flush();
+            log.file = Some(File::open(dir.join(FILE)).unwrap());
+        }
+        let mut i = queued - 5;
+        while shared.lock().unwrap().file.is_some() {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+            i += 1;
+        }
+        assert!(i > queued, "the write failed after the reader fell behind");
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind in what failed");
+        let kept = i..i + 100;
+        for i in kept.clone() {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        shared.lock().unwrap().end_follow();
+        let want: Vec<u64> = (0..queued).chain(kept).collect();
+        assert_eq!(followed(live), want, "what was queued, then what was kept after the failure");
+        shared.lock().unwrap().remove();
+    }
+
+    /// #135: a container started with --rm takes its log with it as it
+    /// exits. A follower still reading the rotated files reads to the end.
+    #[test]
+    fn a_follower_behind_when_the_log_is_removed_reads_to_the_end() {
+        let config = host("json-file", serde_json::json!({"max-size": "1m", "max-file": "10"})).unwrap();
+        let shared = Arc::new(Mutex::new(Log::new(tmp("removed"), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let live = shared.lock().unwrap().follow(&shared);
+        for i in 0..4000 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind");
+        {
+            let mut log = shared.lock().unwrap();
+            assert!(log.rotations >= 3, "the log rotated");
+            log.end_follow();
+            log.remove();
+        }
+        assert_eq!(followed(live), (0..4000).collect::<Vec<u64>>());
     }
 
     #[test]

@@ -385,8 +385,8 @@ release cell. Containers without a restart policy, and any started with
 BuildKit builder stops with the rest; run them again after the start.
 
 The daemon and the agent must come from the same release. Each speaks one
-wire protocol. A daemon works with an agent of its own protocol or the one
-before it, and refuses any other (`the VM agent speaks protocol X, this ctrs
+wire protocol. A daemon works with an agent of its own protocol or an older
+one it still supports (`MIN_AGENT_PROTOCOL`, 12), and refuses any other (`the VM agent speaks protocol X, this ctrs
 speaks Y`). Any mixed pair, including one that the daemon accepts, is
 unqualified. `usr` sync and the Alpine
 provisioner replace the installed files in place and do not restart the

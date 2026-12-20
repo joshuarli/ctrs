@@ -4,8 +4,11 @@
 # and the reader waits PAUSE seconds (20) before it reads anything. Each case
 # passes when the daemon's resident memory stays within LIMIT_MIB (64) of what
 # it was idle, and the reader still gets every byte in order and the process's
-# exit status. Runs as root on a Linux host (a VM, or a privileged container)
-# with a private engine of its own, driven by `ctrs client`:
+# exit status. Then, for a container whose attached client reads nothing for
+# PAUSE seconds (#135): a stop, an `rm -f` and a restart after it crashes
+# each pass when done within STALL_LIMIT (10) seconds, not held until that
+# client reads. Runs as root on a Linux host (a VM, or a privileged
+# container) with a private engine of its own, driven by `ctrs client`:
 #
 #   BIN=<dir with ctrs and ctrs-init> sh tests/slow-reader.sh
 #
@@ -20,6 +23,7 @@ IMAGE=${IMAGE:-public.ecr.aws/docker/library/alpine@sha256:49340b346798875b5592e
 PAUSE=${PAUSE:-20}
 LIMIT_MIB=${LIMIT_MIB:-64}
 WAIT=${WAIT:-600}
+STALL_LIMIT=${STALL_LIMIT:-10}
 work=$(mktemp -d "${TMPDIR:-/tmp}/slow-reader.XXXXXX") || exit 2
 export CTRS_DATA_DIR="$work/data" CTRS_STATE_DIR="$work/state" CTRS_SOCKET="$work/ctrs.sock"
 unset DOCKER_HOST DOCKER_CONTEXT
@@ -30,7 +34,8 @@ daemon=$!
 cleanup() {
   trap - EXIT
   touch "$work/stop"
-  client rm -f sr-exec sr-attach sr-logs >/dev/null 2>&1 || true
+  [ -z "${reader:-}" ] || kill "$reader" 2>/dev/null || true
+  client rm -f sr-exec sr-attach sr-logs sr-stop sr-rm sr-restart >/dev/null 2>&1 || true
   kill "$daemon" 2>/dev/null || true
   wait "$daemon" 2>/dev/null || true
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
@@ -129,6 +134,53 @@ status=$(timeout 60 "$BIN/ctrs" client wait sr-logs) || status="wait failed"
 [ "$(cat "$work/logs-status")" = 0 ] || status="$status (logs -f exited $(cat "$work/logs-status"))"
 check "logs -f" "$idle" "$status"
 client rm -f sr-logs >/dev/null
+
+# The stalled client: attached to NAME, it reads nothing for PAUSE seconds.
+stalled() {
+  { timeout "$WAIT" "$BIN/ctrs" client attach "$1" || :; } | { sleep "$PAUSE"; cat >/dev/null; } &
+  reader=$!
+}
+
+# stall_check NAME T0 STATUS: done with STATUS 0 within STALL_LIMIT seconds of
+# T0, and before the stalled client read anything.
+stall_check() {
+  took=$(($(date +%s) - $2))
+  verdict=ok
+  [ "$3" = 0 ] && [ "$took" -le "$STALL_LIMIT" ] && [ "$took" -lt "$PAUSE" ] || { verdict=FAIL; failed=1; }
+  echo "$1 with a stalled client: done in $took s with status $3 (limit $STALL_LIMIT s, the client reads after $PAUSE s): $verdict"
+  wait "$reader" || :
+}
+
+writer='while :; do cat /w/out; done'
+client run -d --name sr-stop -v "$work:/w:ro" "$IMAGE" sh -c "$writer" >/dev/null || exit 2
+stalled sr-stop
+sleep 3
+t0=$(date +%s)
+s=0
+client stop -t 1 sr-stop >/dev/null || s=$?
+[ "$s" != 0 ] || timeout 60 "$BIN/ctrs" client wait sr-stop >/dev/null || s=$?
+stall_check "stop, then wait" "$t0" "$s"
+client rm -f sr-stop >/dev/null
+
+client run -d --name sr-rm -v "$work:/w:ro" "$IMAGE" sh -c "$writer" >/dev/null || exit 2
+stalled sr-rm
+sleep 3
+t0=$(date +%s)
+s=0
+timeout 60 "$BIN/ctrs" client rm -f sr-rm >/dev/null || s=$?
+stall_check "rm -f" "$t0" "$s"
+
+# It crashes 3 s after it starts, while its output waits for the client.
+t0=$(date +%s)
+client run -d --name sr-restart --restart on-failure:1 -v "$work:/w:ro" "$IMAGE" sh -c 'cat /w/out & sleep 3; exit 3' >/dev/null || exit 2
+stalled sr-restart
+s=1
+while [ $(($(date +%s) - t0)) -le $((PAUSE + 10)) ]; do
+  [ "$(client inspect -f '{{.RestartCount}}' sr-restart)" -ge 1 ] && { s=0; break; }
+  sleep 0.5
+done
+stall_check "a restart after a crash" "$t0" "$s"
+client rm -f sr-restart >/dev/null
 
 cleanup
 exit "$failed"
