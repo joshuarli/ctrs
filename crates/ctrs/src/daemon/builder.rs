@@ -1140,7 +1140,11 @@ fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn R
     // command that writes before it has read all its input would otherwise
     // wait for a reader that is still sending.
     let out = std::thread::scope(|s| {
-        let output = s.spawn(move || rx.into_iter().flat_map(|(_, d)| d).collect::<Vec<u8>>());
+        let output = s.spawn(move || {
+            let mut rx = rx;
+            let out: Vec<u8> = rx.by_ref().flat_map(|(_, d)| d).collect();
+            (out, rx.cut())
+        });
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match input.read(&mut buf) {
@@ -1157,6 +1161,10 @@ fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn R
     });
     let code = engine.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
     engine.forget_exec(&exec);
+    let (out, cut) = out;
+    if cut {
+        return Err(Error::Internal(format!("the output of {} was cut short", argv.join(" "))));
+    }
     Ok((code, String::from_utf8_lossy(&out).into_owned()))
 }
 
@@ -1654,6 +1662,9 @@ fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<Str
     engine.forget_exec(&exec);
     if cancelled {
         return Err("build cancelled".into());
+    }
+    if rx.cut() {
+        return Err("BuildKit's output was cut short: the daemon fell too far behind reading it".into());
     }
     if code != 0 {
         return Err(failure(&tail, code));

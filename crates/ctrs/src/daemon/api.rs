@@ -4372,8 +4372,12 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 
 /// Sends output to an attached client: raw for a terminal, Docker's
 /// multiplexed frames otherwise. Ends when the process exits.
-fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
-    for (stream, data) in rx {
+/// Writes a process's output to a hijacked connection. A stream cut short
+/// ends with a system-error frame (type 3), which the Docker CLI reports
+/// as an error, exiting non-zero; a terminal's raw stream has no way to
+/// say so.
+fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+    for (stream, data) in rx.by_ref() {
         let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
@@ -4387,8 +4391,14 @@ fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w:
             http::mux_frame(w, stream as u8, &data)?;
         }
     }
+    if rx.cut() && !tty {
+        http::mux_frame(w, 3, OUTPUT_CUT.as_bytes())?;
+    }
     Ok(())
 }
+
+/// What a stream cut short ends with.
+const OUTPUT_CUT: &str = "the output stream was cut short: this client fell behind reading it";
 
 fn resize(req: &Request, engine: &Engine, key: &str) -> Result<(), Error> {
     let n = |k: &str| req.query(k).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
@@ -4991,6 +5001,37 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #135: a client's stream cut short ends with a system-error frame,
+    /// which the Docker CLI reports; a terminal's raw stream cannot say so.
+    #[test]
+    fn a_stream_cut_short_ends_with_a_system_error_frame() {
+        use super::super::output::{Attached, QUEUE_BYTES, Reader};
+        use super::super::vmlink::Carrier;
+        for tty in [false, true] {
+            let mut attached = Attached::default();
+            let rx = attached.subscribe(Reader::Client);
+            for _ in 0..2 {
+                attached.offer(Stream::Stdout, &vec![b'x'; QUEUE_BYTES], Carrier::Shared);
+            }
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                io::Read::read_to_end(&mut theirs, &mut got).unwrap();
+                got
+            });
+            pump(rx, tty, true, true, &mut ours).unwrap();
+            drop(ours);
+            let got = reader.join().unwrap();
+            if tty {
+                assert_eq!(got.len(), QUEUE_BYTES, "the raw output alone");
+            } else {
+                let error = &got[8 + QUEUE_BYTES..];
+                assert_eq!(error[0], 3, "a system-error frame");
+                assert_eq!(&error[8..], OUTPUT_CUT.as_bytes());
+            }
+        }
+    }
     use std::io::{Read, Write};
 
     #[test]

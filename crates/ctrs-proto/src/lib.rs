@@ -65,9 +65,6 @@ pub const PROTOCOL: u16 = 14;
 /// a [`COPY_PORT`] connection.
 pub const COPY_PORT_STREAMS_SINCE: u16 = 13;
 
-/// The first protocol whose agent sends `Reaped`.
-pub const REAPED_SINCE: u16 = 14;
-
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
 /// asks for on a connection of its own, only of an agent that has it, or,

@@ -1651,13 +1651,16 @@ impl Engine {
             detach_keys: Vec::new(),
         };
         let id = self.exec_create(key, config)?;
-        let (_, rx) = self.exec_start(&id, Reader::Engine)?;
+        let (_, mut rx) = self.exec_start(&id, Reader::Engine)?;
         let mut out = Vec::new();
-        for (_, data) in rx {
+        for (_, data) in rx.by_ref() {
             out.extend_from_slice(&data);
         }
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
         self.lock().execs.remove(&id);
+        if rx.cut() {
+            return Err(Error::Internal(format!("the output of {} was cut short", argv.join(" "))));
+        }
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
     }
 
@@ -2003,11 +2006,8 @@ impl Engine {
                 drop(st);
                 // Only this process's own connection waits here: its later
                 // output, and its exit after it, wait for the slowest reader.
-                // An agent that does not say when it reaps a process gives no
-                // deadline after an exit, so a reader that stalls is cut.
-                let stall = !full.is_empty() && self.awake().is_some_and(|vm| !vm.reports_reaped());
                 for f in full {
-                    cut |= f.wait(stall);
+                    cut |= f.wait();
                 }
                 if cut {
                     crate::diag::warn!("a reader of a process's output fell behind; its stream ended early", id = &id[..id.len().min(12)]);
@@ -2017,12 +2017,12 @@ impl Engine {
                 }
             }
             Event::Reaped { id } => {
-                let at = std::time::Instant::now() + output::GRACE;
+                let at = std::time::Instant::now();
                 let mut st = self.lock();
                 if let Some(c) = st.containers.get_mut(id) {
-                    c.attached.abandon(at);
+                    c.attached.reaped(at);
                 } else if let Some(e) = st.execs.get_mut(id) {
-                    e.attached.abandon(at);
+                    e.attached.reaped(at);
                 }
             }
             Event::Exited { id, code, oom } => {
@@ -3140,6 +3140,9 @@ impl Engine {
             if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
+        }
+        if let Some(c) = self.lock().containers.get_mut(&id) {
+            c.attached.rearm();
         }
         match vm.run(&id, &layers, &argv, &daemon_environment(&spec.env, &hostname, spec.tty), &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
@@ -5610,7 +5613,9 @@ mod stamp_and_exec_tests {
         assert!(waited >= output::GRACE - Duration::from_millis(50) && waited < output::GRACE + Duration::from_secs(2), "held for {waited:?}");
         engine.on_event(Event::Exited { id: "slow", code: 3, oom: false });
         assert_eq!(engine.with_exec("slow", |e| e.exit_code).unwrap(), Some(3));
-        assert_eq!(slow.map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
+        let mut slow = slow;
+        assert_eq!(slow.by_ref().map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
+        assert!(slow.cut(), "and the stream says it was cut");
         let mut all: Vec<u8> = (0..queued).collect();
         all.push(b'w');
         assert_eq!(quick.join().unwrap(), all, "the reader that kept up has every chunk");
@@ -5619,7 +5624,8 @@ mod stamp_and_exec_tests {
     }
 
     /// A stop, kill or `rm -f` gives the readers of a container's execs,
-    /// as of its own process, `output::GRACE` and no longer.
+    /// as of its own process, `output::GRACE` and no longer, without word
+    /// of the reaping, which an older agent never sends.
     #[test]
     fn a_stopped_containers_stalled_exec_client_holds_it_for_the_grace() {
         let root = std::env::temp_dir().join(format!("ctrs-stop-client-{}", random_hex(8)));

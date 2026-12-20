@@ -7,7 +7,9 @@
 # exit status. Then, for a container whose attached client reads nothing for
 # PAUSE seconds (#135): a stop, an `rm -f` and a restart after it crashes
 # each pass when done within STALL_LIMIT (10) seconds, not held until that
-# client reads. Runs as root on a Linux host (a VM, or a privileged
+# client reads, and the client's stream ends with an error rather than
+# silently. Last, an exec whose client reads 64 KiB every 50 ms, well after
+# the process exits, still gets all 32 MiB and the exit status. Runs as root on a Linux host (a VM, or a privileged
 # container) with a private engine of its own, driven by `ctrs client`:
 #
 #   BIN=<dir with ctrs and ctrs-init> sh tests/slow-reader.sh
@@ -35,7 +37,7 @@ cleanup() {
   trap - EXIT
   touch "$work/stop"
   [ -z "${reader:-}" ] || kill "$reader" 2>/dev/null || true
-  client rm -f sr-exec sr-attach sr-logs sr-stop sr-rm sr-restart >/dev/null 2>&1 || true
+  client rm -f sr-exec sr-attach sr-logs sr-stop sr-rm sr-restart sr-steady >/dev/null 2>&1 || true
   kill "$daemon" 2>/dev/null || true
   wait "$daemon" 2>/dev/null || true
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
@@ -136,19 +138,26 @@ check "logs -f" "$idle" "$status"
 client rm -f sr-logs >/dev/null
 
 # The stalled client: attached to NAME, it reads nothing for PAUSE seconds.
+# Its exit status goes to $work/attach-status, its errors to $work/attach-err.
 stalled() {
-  { timeout "$WAIT" "$BIN/ctrs" client attach "$1" || :; } | { sleep "$PAUSE"; cat >/dev/null; } &
+  rm -f "$work/attach-status" "$work/attach-err"
+  { s=0; timeout "$WAIT" "$BIN/ctrs" client attach "$1" 2>"$work/attach-err" || s=$?; echo "$s" >"$work/attach-status"; } | { sleep "$PAUSE"; cat >/dev/null; } &
   reader=$!
 }
 
 # stall_check NAME T0 STATUS: done with STATUS 0 within STALL_LIMIT seconds of
-# T0, and before the stalled client read anything.
+# T0, before the stalled client read anything, and the client then exited
+# with the daemon's error that its stream was cut short.
 stall_check() {
   took=$(($(date +%s) - $2))
-  verdict=ok
-  [ "$3" = 0 ] && [ "$took" -le "$STALL_LIMIT" ] && [ "$took" -lt "$PAUSE" ] || { verdict=FAIL; failed=1; }
-  echo "$1 with a stalled client: done in $took s with status $3 (limit $STALL_LIMIT s, the client reads after $PAUSE s): $verdict"
   wait "$reader" || :
+  attach=$(cat "$work/attach-status" 2>/dev/null) || attach=
+  verdict=ok
+  [ "$3" = 0 ] && [ "$took" -le "$STALL_LIMIT" ] && [ "$took" -lt "$PAUSE" ] || verdict=FAIL
+  case $attach in '' | 0) verdict=FAIL ;; esac
+  grep -q 'cut short' "$work/attach-err" 2>/dev/null || verdict=FAIL
+  [ "$verdict" = ok ] || failed=1
+  echo "$1 with a stalled client: done in $took s with status $3 (limit $STALL_LIMIT s, the client reads after $PAUSE s), the client exited $attach with \"$(head -c 200 "$work/attach-err" 2>/dev/null)\" (want the cut reported): $verdict"
 }
 
 writer='while :; do cat /w/out; done'
@@ -181,6 +190,29 @@ while [ $(($(date +%s) - t0)) -le $((PAUSE + 10)) ]; do
 done
 stall_check "a restart after a crash" "$t0" "$s"
 client rm -f sr-restart >/dev/null
+
+# A client that reads slowly but steadily, 64 KiB at a time, long after the
+# process has exited: it is not cut, and gets every byte and the status.
+client run -d --name sr-steady -v "$work:/w:ro" "$IMAGE" sleep 3600 >/dev/null || exit 2
+head -c 33554432 "$work/out" >"$work/steady-want"
+: >"$work/steady-got"
+steady() {
+  while n=$(dd bs=65536 count=1 2>/dev/null | tee -a "$work/steady-got" | wc -c) && [ "$n" -gt 0 ]; do
+    sleep 0.05
+  done
+}
+t0=$(date +%s)
+{ s=0; timeout "$WAIT" "$BIN/ctrs" client exec sr-steady sh -c 'head -c 33554432 /w/out; exit 7' || s=$?; echo "$s" >"$work/status"; } | steady
+took=$(($(date +%s) - t0))
+status=$(cat "$work/status")
+verdict=ok
+cmp -s "$work/steady-want" "$work/steady-got" || verdict=FAIL
+[ "$status" = 7 ] || verdict=FAIL
+[ "$verdict" = ok ] || failed=1
+output=differs
+cmp -s "$work/steady-want" "$work/steady-got" && output=whole
+echo "a steady slow reader: $(wc -c <"$work/steady-got") bytes in $took s, output $output, exit status $status (want 7): $verdict"
+client rm -f sr-steady >/dev/null
 
 cleanup
 exit "$failed"

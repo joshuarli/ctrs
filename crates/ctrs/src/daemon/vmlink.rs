@@ -585,12 +585,6 @@ impl VmLink {
         self.agent_protocol >= ctrs_proto::COPY_PORT_STREAMS_SINCE
     }
 
-    /// Whether the agent says when it reaps a process whose output and exit
-    /// come on its own connection; an older one does not.
-    pub fn reports_reaped(&self) -> bool {
-        self.agent_protocol >= ctrs_proto::REAPED_SINCE
-    }
-
     /// A connection to the agent's copy port opened with `first`, a
     /// `LayerBegin` frame, for an agent that takes it.
     pub fn open_stream(&self, first: Msg<'_>) -> io::Result<CopyPortStream> {
