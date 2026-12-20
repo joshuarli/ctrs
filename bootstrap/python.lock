@@ -1,5 +1,5 @@
 release release-6f7c0d46e2eda7f66c705022f1950034045f74d0
-wheel https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.16.0-py3-none-any.whl 886c92d6f8a67fab47fba0277dcfff7d33040bda05176ccaad74b4630a3926f0
+wheel https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.16.1-py3-none-any.whl 452bf33d3d7e9b9f653bad99358724db2394446dfad5f6b17b004f9be60fd71e
 python aarch64-apple-darwin https://github.com/laputa-systems/python-build/releases/download/release-6f7c0d46e2eda7f66c705022f1950034045f74d0/cpython-3.15.1-aarch64-apple-darwin.tar.xz 7382296 81b336d7f1813fac0803316c150b67de295880c4eebb22755fb1e186f5bd5ef2
 python aarch64-unknown-linux-musl https://github.com/laputa-systems/python-build/releases/download/release-6f7c0d46e2eda7f66c705022f1950034045f74d0/cpython-3.15.1-aarch64-unknown-linux-musl.tar.xz 8425748 3baf1fbd660807b5b4c08c6c6ee5a7221ac82b2416f88239a4b61107f73fcfa5
 python x86_64-unknown-linux-musl https://github.com/laputa-systems/python-build/releases/download/release-6f7c0d46e2eda7f66c705022f1950034045f74d0/cpython-3.15.1-x86_64-unknown-linux-musl.tar.xz 9313868 9cb15d2b4f1d984063a0102e69e84cec29ee00007e801a4c04e57d144e9e03a2
