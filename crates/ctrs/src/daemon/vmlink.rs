@@ -347,6 +347,15 @@ impl VmLink {
         if g.0 == asked { None } else { g.1.clone() }
     }
 
+    /// A round trip on the control connection: what the agent wrote on it
+    /// before it read this has been handled when it returns.
+    pub fn ping(&self) -> io::Result<()> {
+        match self.call(|o| Msg::Ping(0).encode(o), None)? {
+            Reply::Pong => Ok(()),
+            other => Err(io::Error::other(format!("expected Pong, got {other:?}"))),
+        }
+    }
+
     pub fn has_layer(&self, digest: &str) -> io::Result<bool> {
         match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
             Reply::LayerStatus(have) => Ok(have),

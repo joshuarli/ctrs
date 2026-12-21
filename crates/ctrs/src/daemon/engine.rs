@@ -3141,6 +3141,17 @@ impl Engine {
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
+        // The agent writes a process's `Reaped` on the control connection
+        // before it queues its `Exited`, which has been handled by now. A
+        // round trip on that connection therefore has the last run's
+        // `Reaped` handled first, so it cannot land after the rearm.
+        if let Err(e) = vm.ping() {
+            let e = Error::Io(e);
+            #[cfg(target_os = "macos")]
+            if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
+            self.fail_start(&id, &spec, &e, prior);
+            return Err(e);
+        }
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.attached.rearm();
         }
@@ -4077,7 +4088,6 @@ impl Engine {
         let sig = signal.or_else(|| self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
         self.emit_container("kill", &id, &[("signal", sig.to_string())]);
         self.vm()?.kill(&id, sig)?;
-        self.abandon_output(&id);
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
         while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
@@ -4086,6 +4096,7 @@ impl Engine {
                 drop(st);
                 self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
                 self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+                self.abandon_output(&id);
                 self.emit_container("stop", &id, &[]);
                 return Ok(());
             }
@@ -4096,9 +4107,11 @@ impl Engine {
         Ok(())
     }
 
-    /// The container, and with it its execs, was told to stop: readers that
-    /// take nothing hold up their output, and so its exit, for at most
-    /// `output::GRACE` more.
+    /// The container, and with it its execs, was killed or removed, or the
+    /// daemon is shutting down: readers without room hold up their output,
+    /// and so its exit, for at most `output::GRACE` more. A stop's own
+    /// signal does not do this, as the process may run on until its
+    /// timeout; once it is reaped, the idle rule applies.
     fn abandon_output(&self, id: &str) {
         let at = std::time::Instant::now() + output::GRACE;
         let mut st = self.lock();

@@ -8,9 +8,14 @@
 # PAUSE seconds (#135): a stop, an `rm -f` and a restart after it crashes
 # each pass when done within STALL_LIMIT (10) seconds, not held until that
 # client reads, and the client's stream ends with an error rather than
-# silently. Last, an exec whose client reads 64 KiB every 50 ms, well after
-# the process exits, still gets all 32 MiB and the exit status. Runs as root on a Linux host (a VM, or a privileged
-# container) with a private engine of its own, driven by `ctrs client`:
+# silently. Last, execs that write 512 KiB at a time, more than the daemon
+# queues for a client, whose clients read long after the process exits: one
+# reading 64 KiB every 50 ms gets all 32 MiB and the exit status, and ones
+# reading 64 KiB every 500 ms and 16 KiB every 330 ms, too slow to take a
+# 512 KiB chunk in the 2 s the daemon allows a client that takes nothing, get
+# all 8 MiB and 6 MiB.
+# Runs as root on a Linux host (a VM, or a privileged container) with a
+# private engine of its own, driven by `ctrs client`:
 #
 #   BIN=<dir with ctrs and ctrs-init> sh tests/slow-reader.sh
 #
@@ -191,27 +196,31 @@ done
 stall_check "a restart after a crash" "$t0" "$s"
 client rm -f sr-restart >/dev/null
 
-# A client that reads slowly but steadily, 64 KiB at a time, long after the
-# process has exited: it is not cut, and gets every byte and the status.
-client run -d --name sr-steady -v "$work:/w:ro" "$IMAGE" sleep 3600 >/dev/null || exit 2
-head -c 33554432 "$work/out" >"$work/steady-want"
-: >"$work/steady-got"
+# steady NAME BYTES BLOCK PAUSE: an exec writes BYTES, 512 KiB at a time so
+# that the daemon gets them in chunks that size, and exits 7, while its
+# client reads BLOCK bytes at a time with PAUSE seconds between, long after
+# the exit. It passes when the client is not cut and gets every byte and the
+# status.
 steady() {
-  while n=$(dd bs=65536 count=1 2>/dev/null | tee -a "$work/steady-got" | wc -c) && [ "$n" -gt 0 ]; do
-    sleep 0.05
-  done
+  head -c "$2" "$work/out" >"$work/steady-want"
+  : >"$work/steady-got"
+  t0=$(date +%s)
+  { s=0; timeout "$WAIT" "$BIN/ctrs" client exec sr-steady sh -c "dd if=/w/out bs=524288 count=$(($2 / 524288)) 2>/dev/null; exit 7" || s=$?; echo "$s" >"$work/status"; } |
+    while n=$(dd bs="$3" count=1 2>/dev/null | tee -a "$work/steady-got" | wc -c) && [ "$n" -gt 0 ]; do
+      sleep "$4"
+    done
+  took=$(($(date +%s) - t0))
+  status=$(cat "$work/status")
+  output=differs
+  cmp -s "$work/steady-want" "$work/steady-got" && output=whole
+  verdict=ok
+  [ "$output" = whole ] && [ "$status" = 7 ] || { verdict=FAIL; failed=1; }
+  echo "$1: $(wc -c <"$work/steady-got") of $2 bytes in $took s, output $output, exit status $status (want 7): $verdict"
 }
-t0=$(date +%s)
-{ s=0; timeout "$WAIT" "$BIN/ctrs" client exec sr-steady sh -c 'head -c 33554432 /w/out; exit 7' || s=$?; echo "$s" >"$work/status"; } | steady
-took=$(($(date +%s) - t0))
-status=$(cat "$work/status")
-verdict=ok
-cmp -s "$work/steady-want" "$work/steady-got" || verdict=FAIL
-[ "$status" = 7 ] || verdict=FAIL
-[ "$verdict" = ok ] || failed=1
-output=differs
-cmp -s "$work/steady-want" "$work/steady-got" && output=whole
-echo "a steady slow reader: $(wc -c <"$work/steady-got") bytes in $took s, output $output, exit status $status (want 7): $verdict"
+client run -d --name sr-steady -v "$work:/w:ro" "$IMAGE" sleep 3600 >/dev/null || exit 2
+steady "a reader at about 1 MiB/s" 33554432 65536 0.05
+steady "a reader at about 128 KiB/s" 8388608 65536 0.5
+steady "a reader at about 48 KiB/s" 6291456 16384 0.33
 client rm -f sr-steady >/dev/null
 
 cleanup

@@ -47,7 +47,8 @@ struct State {
     chunks: VecDeque<Chunk>,
     /// What `chunks` hold.
     bytes: usize,
-    /// When the reader last took a chunk, or subscribed.
+    /// When the reader last took a chunk or wrote out part of one, or
+    /// subscribed.
     taken: Instant,
     /// Nothing more will be queued: the process exited or is gone.
     closed: bool,
@@ -124,6 +125,12 @@ impl Output {
     /// The next chunk, waiting at most `wait` for it.
     pub fn recv_timeout(&self, wait: Duration) -> Result<Chunk, RecvTimeoutError> {
         self.recv_until(Some(Instant::now() + wait))
+    }
+
+    /// The reader has written out part of a chunk it took: it counts as
+    /// taking output, though it has taken no chunk since.
+    pub fn progress(&self) {
+        self.0.lock().taken = Instant::now();
     }
 
     /// Whether the stream was cut, ending before its process's output did:
@@ -288,7 +295,7 @@ impl Full {
             if s.gone || s.cut {
                 return false;
             }
-            if s.has_room(chunk.1.len(), QUEUE_BYTES) {
+            if !s.closed && s.has_room(chunk.1.len(), QUEUE_BYTES) {
                 s.push(chunk);
                 drop(s);
                 queue.changed.notify_all();
@@ -399,6 +406,19 @@ mod tests {
                 assert!(client.cut());
             }
         }
+    }
+
+    /// #135: a chunk waiting for room when its process's readers are ended
+    /// is not queued for a reader that has finished, which is cut instead.
+    #[test]
+    fn a_waiting_chunk_goes_to_no_ended_reader() {
+        let mut attached = Attached::default();
+        let mut client = attached.subscribe(Reader::Client);
+        let full = filled(&mut attached);
+        assert_eq!(client.next().map(|(_, d)| d[0]), Some(1), "room now");
+        attached.clear();
+        assert!(full.wait(), "cut: its process is gone");
+        assert!(client.next().is_none() && client.cut());
     }
 
     /// #135: after the reaping, a client that keeps taking output, however
