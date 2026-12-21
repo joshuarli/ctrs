@@ -25,6 +25,7 @@ mod logfile;
 mod names;
 mod network;
 mod ops;
+mod output;
 pub(crate) mod ports;
 mod pulls;
 pub mod time;

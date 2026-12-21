@@ -41,6 +41,8 @@ pub enum Reply {
 pub enum Event<'a> {
     /// `time_ns` is the guest's stamp (Unix nanoseconds), 0 when the agent gave none.
     Output { id: &'a str, stream: Stream, data: &'a [u8], time_ns: u64, carrier: Carrier },
+    /// The agent reaped the process; its `Exited` follows its output.
+    Reaped { id: &'a str },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now.
@@ -207,6 +209,10 @@ impl VmLink {
                         on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
                         continue;
                     }
+                    Ok(Msg::Reaped { id }) => {
+                        on_event(Event::Reaped { id });
+                        continue;
+                    }
                     Ok(Msg::InputConsumed { id, bytes }) => {
                         wins.add(id, bytes as usize);
                         continue;
@@ -339,6 +345,15 @@ impl VmLink {
         let g = self.usage.lines.lock().unwrap_or_else(|e| e.into_inner());
         let (g, _) = self.usage.arrived.wait_timeout_while(g, wait, |g| g.0 == asked).unwrap_or_else(|e| e.into_inner());
         if g.0 == asked { None } else { g.1.clone() }
+    }
+
+    /// A round trip on the control connection: what the agent wrote on it
+    /// before it read this has been handled when it returns.
+    pub fn ping(&self) -> io::Result<()> {
+        match self.call(|o| Msg::Ping(0).encode(o), None)? {
+            Reply::Pong => Ok(()),
+            other => Err(io::Error::other(format!("expected Pong, got {other:?}"))),
+        }
     }
 
     pub fn has_layer(&self, digest: &str) -> io::Result<bool> {

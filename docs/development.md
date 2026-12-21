@@ -218,7 +218,14 @@ docker run --rm --cap-add SYS_NICE alpine numactl --hardware   # after apk add n
 
 `tests/guest-memory.sh` checks huge pages, hugetlbfs and NUMA placement in a
 container. `tests/sched-fifo-progress.sh` checks `SCHED_FIFO` progress.
-Both scripts' headers show how to run them.
+Both scripts' headers show how to run them. `tests/slow-reader.sh` checks
+that an exec, an attach and `logs -f` whose client pauses for 20 s while the
+process writes 1 GiB keep the daemon within 64 MiB of its idle memory and
+still deliver every byte and the exit status (#134), and that a stop, an
+`rm -f` and a restart after a crash are not held back by an attached client
+that reads nothing, whose stream then ends with the daemon's error, and that
+a client reading slowly long after the exit still gets everything (#135). It starts a private engine from `BIN` and needs
+root on a Linux host, such as a VM.
 
 ### Cache compatibility-test setup pulls
 

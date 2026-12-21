@@ -33,13 +33,12 @@
 
 mod remote;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +58,13 @@ const MAX_RECORD: u32 = (MAX_LINE as u32) + 9;
 const FLUSH_BYTES: usize = 32 << 10;
 const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
+/// Bytes of records a `docker logs -f` reader may have waiting. One that
+/// falls further behind reads on from the files instead, with a batch of
+/// up to [`READ_AHEAD`] in memory and, once its file has rotated away, a
+/// descriptor open for each newer file: as many as the log's `max-file`.
+const FOLLOW_BYTES: usize = 1 << 20;
+/// How much of a file a reader that fell behind reads at a time.
+const READ_AHEAD: u64 = 256 << 10;
 
 /// One line of output (or a piece of one, without its newline).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,7 +523,10 @@ pub struct Log {
     buf: Vec<u8>,
     flushed: Instant,
     /// `docker logs -f` readers, sent each record as it is kept.
-    followers: Vec<Sender<Record>>,
+    followers: Vec<Weak<Feed>>,
+    /// How many times the files have rotated since the log was opened:
+    /// which file a [`Mark`] is in.
+    rotations: u64,
     /// A remote driver's destination while the container runs; shared
     /// with whoever is delivering output to it, outside this log's lock.
     remote: Option<Arc<remote::Sink>>,
@@ -543,6 +552,7 @@ impl Log {
             buf: Vec::new(),
             flushed: Instant::now(),
             followers: Vec::new(),
+            rotations: 0,
             remote: None,
             partial: [Vec::new(), Vec::new()],
             draining: None,
@@ -618,32 +628,136 @@ impl Log {
             return;
         }
         for line in records {
+            let at = self.write(stream, time, line);
             if !self.followers.is_empty() {
-                let rec = Record { stream, time, data: line.clone() };
-                self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
+                self.feed(&Record { stream, time, data: line.clone() }, at);
             }
-            if self.off {
-                continue;
-            }
-            if self.file.is_none() && self.open().is_err() {
-                continue;
-            }
-            let len = 17 + line.len() as u64;
-            if let Rotation::BySize { size, files, compress } = self.rotation
-                && self.size > 0
-                && self.size + len > size
-            {
-                self.rotate(files, compress);
-                if self.file.is_none() && self.open().is_err() {
-                    continue;
-                }
-            }
-            encode(&mut self.buf, stream, time, line);
-            self.size += len;
         }
         if self.buf.len() >= FLUSH_BYTES || self.flushed.elapsed() >= FLUSH_AFTER {
             self.flush();
         }
+    }
+
+    /// Appends a record, rotating first if it does not fit: where it
+    /// starts, or `None` when it is not kept.
+    fn write(&mut self, stream: Stream, time: u64, line: &[u8]) -> Option<Mark> {
+        if self.off {
+            return None;
+        }
+        if self.file.is_none() {
+            self.open().ok()?;
+            self.reopened();
+        }
+        let len = 17 + line.len() as u64;
+        if let Rotation::BySize { size, files, compress } = self.rotation
+            && self.size > 0
+            && self.size + len > size
+        {
+            self.rotate(files, compress);
+            if self.file.is_none() && self.open().is_err() {
+                return None;
+            }
+        }
+        let at = Mark { file: self.rotations, offset: self.size };
+        encode(&mut self.buf, stream, time, line);
+        self.size += len;
+        Some(at)
+    }
+
+    /// Queues a record for each follower with room for it. One without
+    /// room reads on from the files, starting with this record (`at`), so
+    /// a slow reader holds up nothing and is held in no more memory.
+    fn feed(&mut self, rec: &Record, at: Option<Mark>) {
+        let file = self.file.as_ref();
+        self.followers.retain(|weak| {
+            let Some(feed) = weak.upgrade() else { return false };
+            let mut s = feed.lock();
+            if s.from_files.is_some() || s.end.is_some() {
+                return true;
+            }
+            let size = rec.data.len() + 17;
+            if s.bytes + size <= FOLLOW_BYTES {
+                s.bytes += size;
+                s.records.push_back(rec.clone());
+            } else if let (Some(at), Some(file)) = (at, file.and_then(|f| f.try_clone().ok())) {
+                s.behind = Some((at, file));
+                s.from_files = Some(at.file);
+            } else {
+                // Nowhere to read on from: the stream ends.
+                s.end = Some(End::AfterQueue);
+            }
+            drop(s);
+            feed.changed.notify_all();
+            true
+        });
+    }
+
+    /// Follows what is kept from now on; `me` is this log, which a reader
+    /// that falls behind reads on from.
+    pub fn follow(&mut self, me: &Arc<Mutex<Log>>) -> Follow {
+        let feed = Arc::new(Feed::default());
+        self.followers.push(Arc::downgrade(&feed));
+        Follow { log: me.clone(), feed, dir: self.dir.clone(), reading: None, batch: VecDeque::new() }
+    }
+
+    /// Ends every follower's stream. One reading from the files reads up to
+    /// the end of what is kept now first, unless `now`; the files it has
+    /// still to read are opened for it now, as they may be removed next.
+    fn end_followers(&mut self, now: bool) {
+        let here = (!now && self.file.is_some()).then_some(Mark { file: self.rotations, offset: self.size });
+        let followers: Vec<_> = self.followers.drain(..).filter_map(|w| w.upgrade()).collect();
+        for feed in followers {
+            let mut s = feed.lock();
+            s.end = Some(match (here, s.from_files) {
+                (Some(here), Some(file)) => {
+                    s.rest = self.files_since(file);
+                    End::At(here)
+                }
+                _ => End::AfterQueue,
+            });
+            drop(s);
+            feed.changed.notify_all();
+        }
+    }
+
+    /// The file was opened again after a write failed. The records in what
+    /// failed were lost, and the next starts where the last that was kept
+    /// ends. A follower reading from the files further on than that, where
+    /// the lost records were, reads on from there instead.
+    fn reopened(&mut self) {
+        let at = Mark { file: self.rotations, offset: self.size };
+        let file = self.file.as_ref();
+        self.followers.retain(|weak| {
+            let Some(feed) = weak.upgrade() else { return false };
+            let mut s = feed.lock();
+            if s.from_files.is_none() || s.behind.as_ref().is_some_and(|(m, _)| *m <= at) {
+                return true;
+            }
+            match file.and_then(|f| f.try_clone().ok()) {
+                Some(f) => s.behind = Some((at, f)),
+                None => s.end = Some(End::AfterQueue),
+            }
+            drop(s);
+            feed.changed.notify_all();
+            true
+        });
+    }
+
+    /// The files that came after the one `file` rotations in, oldest first,
+    /// each with the rotations before it. Those rotated away are left out.
+    fn files_since(&self, file: u64) -> VecDeque<(u64, Kept)> {
+        let newer = self.rotations.saturating_sub(file).min(MAX_FILES as u64 + 1) as u32;
+        (0..newer)
+            .rev()
+            .filter_map(|i| {
+                let kept = match File::open(self.file_path(i)) {
+                    Ok(f) => Kept::Plain(f, 0),
+                    Err(_) if i > 0 => Kept::Gzipped(File::open(self.gzipped_path(i)).ok()?),
+                    Err(_) => return None,
+                };
+                Some((self.rotations - u64::from(i), kept))
+            })
+            .collect()
     }
 
     /// Writes what is buffered (no fsync).
@@ -679,7 +793,7 @@ impl Log {
             }
             self.keep(stream, time, &[rest]);
         }
-        self.followers.clear();
+        self.end_followers(false);
         self.close_remote();
         self.flush();
     }
@@ -691,7 +805,7 @@ impl Log {
         self.partial = [Vec::new(), Vec::new()];
         self.close_remote();
         self.wait_for_drain();
-        self.followers.clear();
+        self.end_followers(true);
         self.buf.clear();
         self.file = None;
         if let Err(e) = fs::remove_dir_all(&self.dir)
@@ -700,15 +814,11 @@ impl Log {
             }
     }
 
-    /// Everything kept so far, and (if `follow`) a subscription to what
-    /// comes after it: taken under this log's lock, so nothing is missed or
-    /// sent twice. The files are opened now, so rotation later does not
-    /// move them under the reader.
-    pub fn snapshot(&mut self, follow: Option<Sender<Record>>) -> Snapshot {
+    /// Everything kept so far. With [`Log::follow`] under the same lock,
+    /// nothing is missed or sent twice. The files are opened now, so
+    /// rotation later does not move them under the reader.
+    pub fn snapshot(&mut self) -> Snapshot {
         self.flush();
-        if let Some(tx) = follow {
-            self.followers.push(tx);
-        }
         let mut files = Vec::new();
         if self.off || self.gone {
             return Snapshot { files, dir: self.dir.clone() };
@@ -784,6 +894,7 @@ impl Log {
     /// logger does it, before the next rotation.
     fn rotate(&mut self, files: u32, compress: bool) {
         self.flush();
+        self.rotations += 1;
         self.file = None;
         self.size = 0;
         self.wait_for_compression();
@@ -823,6 +934,228 @@ pub fn take(log: &Mutex<Log>, stream: Stream, time: u64, data: &[u8], carrier: C
         }
     }
     log.lock().unwrap_or_else(|e| e.into_inner()).keep(stream, time, &records);
+}
+
+/// Where a record starts: in the file that came after `file` rotations,
+/// at `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mark {
+    file: u64,
+    offset: u64,
+}
+
+/// How a follower's stream ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Once the records queued for it are read.
+    AfterQueue,
+    /// Once it has read the files up to here: it was reading from them
+    /// when the container stopped.
+    At(Mark),
+}
+
+/// What a log shares with one `docker logs -f` reader.
+#[derive(Debug, Default)]
+struct Feed {
+    state: Mutex<FeedState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct FeedState {
+    records: VecDeque<Record>,
+    /// What `records` hold, bounded by [`FOLLOW_BYTES`].
+    bytes: usize,
+    /// The reader fell behind: after the queued records it reads on from
+    /// the files, from this record in this file. It takes them. Set again
+    /// while it reads them, it reads on from here if it is further on.
+    behind: Option<(Mark, File)>,
+    /// Reading from the files since the one that came after this many
+    /// rotations, so sent nothing until it catches up.
+    from_files: Option<u64>,
+    /// The files after that one, opened as the stream was ended.
+    rest: VecDeque<(u64, Kept)>,
+    end: Option<End>,
+}
+
+impl Feed {
+    fn lock(&self) -> MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl FeedState {
+    fn pop(&mut self) -> Option<Record> {
+        let r = self.records.pop_front()?;
+        self.bytes -= r.data.len() + 17;
+        Some(r)
+    }
+}
+
+/// A `docker logs -f` reader's live records: queued as they are kept, and
+/// once it falls behind, read from the files until it has caught up.
+pub struct Follow {
+    log: Arc<Mutex<Log>>,
+    feed: Arc<Feed>,
+    dir: PathBuf,
+    reading: Option<Reading>,
+    batch: VecDeque<Record>,
+}
+
+/// Where a reader that fell behind is in the files.
+struct Reading {
+    file: File,
+    /// The file it reads and the next record's offset in it.
+    at: Mark,
+    /// The files that came after it, once it has rotated away.
+    next: VecDeque<(u64, Kept)>,
+}
+
+impl Follow {
+    /// The next record, waiting for it; `None` once the stream is over.
+    pub fn recv(&mut self) -> Option<Record> {
+        loop {
+            if let Some(r) = self.batch.pop_front() {
+                return Some(r);
+            }
+            if self.reading.is_some() {
+                if !self.read_on() {
+                    return None;
+                }
+                continue;
+            }
+            let mut s = self.feed.lock();
+            loop {
+                if let Some(r) = s.pop() {
+                    return Some(r);
+                }
+                if let Some((at, file)) = s.behind.take() {
+                    self.reading = Some(Reading { file, at, next: VecDeque::new() });
+                    break;
+                }
+                if s.end.is_some() {
+                    return None;
+                }
+                s = self.feed.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    /// The next record if one is ready now.
+    pub fn try_recv(&mut self) -> Option<Record> {
+        if let Some(r) = self.batch.pop_front() {
+            return Some(r);
+        }
+        if self.reading.is_some() {
+            return None;
+        }
+        self.feed.lock().pop()
+    }
+
+    /// One step of reading from the files: a batch of records, the next
+    /// file, or back to queued records once there is nothing left to read.
+    /// False once the stream is over.
+    fn read_on(&mut self) -> bool {
+        let r = self.reading.as_mut().expect("reading from the files");
+        let end = {
+            let mut s = self.feed.lock();
+            if let Some((at, file)) = s.behind.take()
+                && r.at > at
+            {
+                *r = Reading { file, at, next: VecDeque::new() };
+            }
+            s.end
+        };
+        let limit = match end {
+            Some(End::AfterQueue) => return false,
+            Some(End::At(m)) if m.file < r.at.file => return false,
+            Some(End::At(m)) if m.file == r.at.file => m.offset,
+            _ => u64::MAX,
+        };
+        let (records, offset) = read_records(&r.file, r.at.offset, limit);
+        r.at.offset = offset;
+        if !records.is_empty() {
+            self.batch.extend(records);
+            return true;
+        }
+        if let Some((file, kept)) = r.next.pop_front() {
+            if let Some((f, _)) = kept.into_readable(&self.dir) {
+                r.file = f;
+                r.at = Mark { file, offset: 0 };
+            }
+            return true;
+        }
+        // At the end of what this file has: has it more, has it rotated, or
+        // has the reader caught up? Asked under the log's lock, so nothing
+        // kept meanwhile is missed or read twice.
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.flush();
+        let mut s = self.feed.lock();
+        let len = r.file.metadata().map_or(0, |m| m.len());
+        match s.end {
+            Some(End::AfterQueue) => return false,
+            Some(End::At(m)) if m.file < r.at.file || (m.file == r.at.file && r.at.offset >= m.offset.min(len)) => return false,
+            Some(End::At(m)) if m.file == r.at.file => return true,
+            _ => {}
+        }
+        if log.rotations == r.at.file {
+            // Caught up with what is kept, or with what could be: the file
+            // is not open after a write failed.
+            if r.at.offset >= log.size || log.file.is_none() {
+                s.from_files = None;
+                self.reading = None;
+            }
+            return true;
+        }
+        let rest = std::mem::take(&mut s.rest);
+        r.next = if rest.is_empty() { log.files_since(r.at.file) } else { rest.into_iter().filter(|(file, _)| *file > r.at.file).collect() };
+        if r.next.is_empty() {
+            // Nothing newer on disk: the file after the rotation is not
+            // written yet.
+            if s.end.is_some() {
+                return false;
+            }
+            s.from_files = None;
+            self.reading = None;
+        }
+        true
+    }
+}
+
+/// The whole records in `f` from `from`, up to `limit` and about
+/// [`READ_AHEAD`] at a time, and where the next one starts. A record that
+/// does not add up ends the file: its offset comes back as `u64::MAX`.
+fn read_records(f: &File, from: u64, limit: u64) -> (Vec<Record>, u64) {
+    let want = limit.saturating_sub(from).min(READ_AHEAD) as usize;
+    let mut buf = vec![0u8; want];
+    let mut have = 0;
+    while have < want {
+        match f.read_at(&mut buf[have..], from + have as u64) {
+            Ok(0) => break,
+            Ok(n) => have += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let mut records = Vec::new();
+    let mut at = 0;
+    while have - at >= 4 {
+        let n = u32::from_be_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
+        let total = n as usize + 8;
+        let sized = (9..=MAX_RECORD).contains(&n);
+        if sized && have - at < total {
+            break;
+        }
+        let rec = &buf[at..at + total.min(have - at)];
+        let stream = if sized && rec[total - 4..] == n.to_be_bytes() { stream_of(rec[4]) } else { None };
+        let Some(stream) = stream else {
+            return if records.is_empty() { (records, u64::MAX) } else { (records, from + at as u64) };
+        };
+        let time = u64::from_be_bytes(rec[5..13].try_into().expect("8 bytes"));
+        records.push(Record { stream, time, data: rec[13..total - 4].to_vec() });
+        at += total;
+    }
+    (records, from + at as u64)
 }
 
 /// Where a file's records end: its length if the last one is whole, else
@@ -865,6 +1198,7 @@ fn gzip_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(from)
 }
 
+#[derive(Debug)]
 enum Kept {
     Plain(File, u64),
     Gzipped(File),
@@ -1202,7 +1536,7 @@ mod tests {
         log.flush();
         log.wait_for_compression();
         assert!(!d.join("container.log.1").exists());
-        let kept: Vec<Vec<u8>> = log.snapshot(None).tail(None).map(|r| r.data).collect();
+        let kept: Vec<Vec<u8>> = log.snapshot().tail(None).map(|r| r.data).collect();
         assert_eq!(kept.first().map(Vec::as_slice), Some(&b"kept-through-a-restart\n"[..]));
         assert_eq!(kept.last().map(Vec::as_slice), Some(&b"line-79\n"[..]));
     }
@@ -1224,11 +1558,11 @@ mod tests {
         let mut unpacked = Vec::new();
         flate2::read::GzDecoder::new(File::open(d.join("container.log.1.gz")).unwrap()).read_to_end(&mut unpacked).unwrap();
         assert!(unpacked.windows(5).any(|w| w == b"line-"), "the gzipped file holds records");
-        let kept: Vec<u64> = log.snapshot(None).tail(None).map(|r| String::from_utf8(r.data).unwrap().trim_start_matches("line-").trim_end().parse().unwrap()).collect();
+        let kept: Vec<u64> = log.snapshot().tail(None).map(|r| String::from_utf8(r.data).unwrap().trim_start_matches("line-").trim_end().parse().unwrap()).collect();
         assert_eq!(kept.last(), Some(&399));
         assert!(kept.windows(2).all(|w| w[1] == w[0] + 1), "{kept:?}");
         assert!(kept.len() > 1000 / 26, "more than the current file's records, so the gzipped ones were read");
-        let tail: Vec<Vec<u8>> = log.snapshot(None).tail(Some(kept.len() - 1)).map(|r| r.data).collect();
+        let tail: Vec<Vec<u8>> = log.snapshot().tail(Some(kept.len() - 1)).map(|r| r.data).collect();
         assert_eq!(tail.len(), kept.len() - 1);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "reading leaves no unpacked copy behind");
     }
@@ -1245,7 +1579,7 @@ mod tests {
         log.flush();
         assert!(n as usize * line.len() > 40 << 20);
         assert!(!d.join("container.log.1").exists());
-        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let all: Vec<Record> = log.snapshot().tail(None).collect();
         assert_eq!(all.len(), n as usize);
         assert!(all.iter().enumerate().all(|(i, r)| r.time == i as u64 && r.data == line));
         log.remove();
@@ -1259,12 +1593,12 @@ mod tests {
             append(&mut log, Stream::Stdout, i, format!("line {i}\n").as_bytes());
         }
         log.flush();
-        let before: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let before: Vec<Record> = log.snapshot().tail(None).collect();
         assert!(d.join("container.log.2").exists());
         drop(log);
         let mut log = Log::new(d.clone(), &LogConfig::default());
         append(&mut log, Stream::Stdout, 100, b"after\n");
-        let after: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let after: Vec<Record> = log.snapshot().tail(None).collect();
         assert_eq!(after.len(), before.len() + 1);
         assert_eq!(after[..before.len()], before[..]);
         log.remove();
@@ -1404,7 +1738,7 @@ mod tests {
         assert_eq!(log.complete(Stream::Stdout, b"\n").iter().map(Vec::len).collect::<Vec<_>>(), [12]);
         append(&mut log, Stream::Stdout, 1, b"unended");
         log.end_follow();
-        assert_eq!(text(log.snapshot(None).tail(None)), "unended", "kept as it is when the container stops");
+        assert_eq!(text(log.snapshot().tail(None)), "unended", "kept as it is when the container stops");
         log.remove();
     }
 
@@ -1417,38 +1751,202 @@ mod tests {
         }
         log.flush();
         assert!(d.join("container.log.1").exists() && d.join("container.log.2").exists() && !d.join("container.log.3").exists());
-        let all: Vec<Record> = log.snapshot(None).tail(None).collect();
+        let all: Vec<Record> = log.snapshot().tail(None).collect();
         // The oldest were rotated away; what is left runs to the end in order.
         assert!(all.len() > 50 && all.len() < 200, "{}", all.len());
         assert_eq!(all.last().unwrap().data, b"line 199\n");
         assert!(all.windows(2).all(|w| w[0].time + 1 == w[1].time));
-        assert_eq!(text(log.snapshot(None).tail(Some(3))), "line 197\nline 198\nline 199\n");
-        assert_eq!(log.snapshot(None).tail(Some(0)).count(), 0);
+        assert_eq!(text(log.snapshot().tail(Some(3))), "line 197\nline 198\nline 199\n");
+        assert_eq!(log.snapshot().tail(Some(0)).count(), 0);
         // A tail reaching into the rotated files.
         let n = all.len() - 2;
-        assert_eq!(log.snapshot(None).tail(Some(n)).next().unwrap(), all[2]);
-        assert_eq!(log.snapshot(None).tail(Some(100_000)).count(), all.len());
+        assert_eq!(log.snapshot().tail(Some(n)).next().unwrap(), all[2]);
+        assert_eq!(log.snapshot().tail(Some(100_000)).count(), all.len());
         // A new daemon carries on from the same files.
         drop(log);
         let mut log = Log::new(d.clone(), &config("1k", "3"));
         append(&mut log, Stream::Stdout, 1000, b"after\n");
-        assert_eq!(text(log.snapshot(None).tail(Some(2))), "line 199\nafter\n");
+        assert_eq!(text(log.snapshot().tail(Some(2))), "line 199\nafter\n");
         log.remove();
         assert!(!d.exists());
     }
 
     #[test]
     fn follow_has_no_gap_or_repeat() {
-        let d = tmp("follow");
-        let mut log = Log::new(d, &LogConfig::default());
+        let shared = Arc::new(Mutex::new(Log::new(tmp("follow"), &LogConfig::default())));
+        let mut log = shared.lock().unwrap();
         append(&mut log, Stream::Stdout, 1, b"one\ntw");
-        let (tx, rx) = mpsc::channel();
-        let snap = log.snapshot(Some(tx));
+        let snap = log.snapshot();
+        let mut live = log.follow(&shared);
         append(&mut log, Stream::Stdout, 2, b"o\nthree\n");
         log.end_follow();
+        drop(log);
         assert_eq!(text(snap.tail(None)), "one\n");
-        assert_eq!(text(rx.iter()), "two\nthree\n");
-        log.remove();
+        assert_eq!(text(std::iter::from_fn(|| live.recv())), "two\nthree\n");
+        shared.lock().unwrap().remove();
+    }
+
+    #[test]
+    fn a_follower_that_falls_behind_reads_on_from_the_files_and_holds_up_nothing() {
+        // Rotated and gzipped, so reading on crosses files of both kinds.
+        let config = host("json-file", serde_json::json!({"max-size": "1m", "max-file": "100", "compress": "true"})).unwrap();
+        let shared = Arc::new(Mutex::new(Log::new(tmp("behind"), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let live = shared.lock().unwrap().follow(&shared);
+        let feed = live.feed.clone();
+        let line = |i: u64| format!("line-{i:06} {}\n", "x".repeat(1000));
+        let most = std::cell::Cell::new(0);
+        let write = |from: u64, to: u64| {
+            for i in from..to {
+                take(&shared, Stream::Stdout, i, line(i).as_bytes(), Carrier::Own);
+                most.set(most.get().max(feed.lock().bytes));
+            }
+        };
+        // The reader hands over one record at a time, so it reads only as
+        // fast as the test takes them.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let reader = std::thread::spawn(move || {
+            let mut live = live;
+            loop {
+                let r = live.recv();
+                let over = r.is_none();
+                if tx.send(r).is_err() || over {
+                    break;
+                }
+            }
+        });
+        let take_records = |from: u64, to: u64| {
+            for i in from..to {
+                let r = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap_or_else(|| panic!("the stream ended before line {i}"));
+                assert_eq!((r.time, r.data), (i, line(i).into_bytes()), "line {i} in order");
+            }
+        };
+        let from_files = || feed.lock().from_files.is_some();
+
+        let started = Instant::now();
+        write(0, 8000);
+        assert!(started.elapsed() < Duration::from_secs(10), "8 MiB kept while nobody reads");
+        assert!(from_files(), "the reader fell behind");
+        assert!(most.get() <= FOLLOW_BYTES, "at most {FOLLOW_BYTES} bytes queued, saw {}", most.get());
+        take_records(0, 8000);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while from_files() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!from_files(), "having caught up, it is sent records again");
+        write(8000, 8100);
+        take_records(8000, 8100);
+
+        write(8100, 12_100);
+        assert!(from_files(), "behind again");
+        shared.lock().unwrap().end_follow();
+        take(&shared, Stream::Stdout, 0, b"a later start's output\n", Carrier::Own);
+        take_records(8100, 12_100);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), None, "the stream ends where the container stopped");
+        reader.join().unwrap();
+        assert!(most.get() <= FOLLOW_BYTES);
+        shared.lock().unwrap().remove();
+    }
+
+    fn follow_line(i: u64) -> String {
+        format!("line-{i:06} {}\n", "x".repeat(1000))
+    }
+
+    /// Everything a follower is sent until its stream ends, as line numbers.
+    fn followed(mut live: Follow) -> Vec<u64> {
+        std::iter::from_fn(|| live.recv()).map(|r| r.time).collect()
+    }
+
+    /// #135: a half record at the end of the file, as a write that ran out
+    /// of space leaves, does not keep a follower that fell behind reading
+    /// it over and over: it catches up and is sent what is kept next.
+    #[test]
+    fn a_half_record_left_by_a_failed_write_does_not_keep_a_follower_reading() {
+        let config = host("json-file", serde_json::json!({})).unwrap();
+        let shared = Arc::new(Mutex::new(Log::new(tmp("half"), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let mut live = shared.lock().unwrap().follow(&shared);
+        for i in 0..2000 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind");
+        {
+            let mut log = shared.lock().unwrap();
+            log.flush();
+            let half = [0, 0, 0, 40, 1, 2, 3];
+            log.file.as_ref().unwrap().write_all(&half).unwrap();
+            log.size += 48;
+            log.file = None;
+        }
+        for i in 0..2000 {
+            assert_eq!(live.recv().map(|r| r.time), Some(i));
+        }
+        let mut steps = 0;
+        while live.reading.is_some() {
+            assert!(live.read_on(), "the stream goes on");
+            steps += 1;
+            assert!(steps < 10, "still reading the files after {steps} steps");
+        }
+        take(&shared, Stream::Stdout, 2000, follow_line(2000).as_bytes(), Carrier::Own);
+        assert_eq!(live.try_recv().map(|r| r.time), Some(2000), "sent what is kept next");
+        shared.lock().unwrap().remove();
+    }
+
+    /// #135: a follower that fell behind at a record whose write then
+    /// failed reads on from the records kept once the file is open again,
+    /// not from the offset the lost record would have had.
+    #[test]
+    fn a_follower_that_fell_behind_in_a_failed_write_reads_on_from_what_is_kept_after_it() {
+        let config = host("json-file", serde_json::json!({})).unwrap();
+        let dir = tmp("failed-write");
+        let shared = Arc::new(Mutex::new(Log::new(dir.clone(), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let live = shared.lock().unwrap().follow(&shared);
+        let queued = (FOLLOW_BYTES / (follow_line(0).len() + 17)) as u64;
+        for i in 0..queued - 5 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        {
+            let mut log = shared.lock().unwrap();
+            log.flush();
+            log.file = Some(File::open(dir.join(FILE)).unwrap());
+        }
+        let mut i = queued - 5;
+        while shared.lock().unwrap().file.is_some() {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+            i += 1;
+        }
+        assert!(i > queued, "the write failed after the reader fell behind");
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind in what failed");
+        let kept = i..i + 100;
+        for i in kept.clone() {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        shared.lock().unwrap().end_follow();
+        let want: Vec<u64> = (0..queued).chain(kept).collect();
+        assert_eq!(followed(live), want, "what was queued, then what was kept after the failure");
+        shared.lock().unwrap().remove();
+    }
+
+    /// #135: a container started with --rm takes its log with it as it
+    /// exits. A follower still reading the rotated files reads to the end.
+    #[test]
+    fn a_follower_behind_when_the_log_is_removed_reads_to_the_end() {
+        let config = host("json-file", serde_json::json!({"max-size": "1m", "max-file": "10"})).unwrap();
+        let shared = Arc::new(Mutex::new(Log::new(tmp("removed"), &config)));
+        shared.lock().unwrap().connect(&config, &ctx()).unwrap();
+        let live = shared.lock().unwrap().follow(&shared);
+        for i in 0..4000 {
+            take(&shared, Stream::Stdout, i, follow_line(i).as_bytes(), Carrier::Own);
+        }
+        assert!(live.feed.lock().from_files.is_some(), "the reader fell behind");
+        {
+            let mut log = shared.lock().unwrap();
+            assert!(log.rotations >= 3, "the log rotated");
+            log.end_follow();
+            log.remove();
+        }
+        assert_eq!(followed(live), (0..4000).collect::<Vec<u64>>());
     }
 
     #[test]
@@ -1461,7 +1959,7 @@ mod tests {
         OpenOptions::new().append(true).open(d.join(FILE)).unwrap().write_all(&[0, 0, 0, 20, 1, 2]).unwrap();
         let mut log = Log::new(d.clone(), &LogConfig::default());
         append(&mut log, Stream::Stderr, 2, b"next\n");
-        assert_eq!(text(log.snapshot(None).tail(None)), "whole\nnext\n");
+        assert_eq!(text(log.snapshot().tail(None)), "whole\nnext\n");
         log.remove();
     }
 
@@ -1484,7 +1982,7 @@ mod tests {
         assert!(!writer.is_finished(), "the stalled container's output waits");
 
         let readable = (0..100).any(|_| {
-            let got = stalled.try_lock().is_ok_and(|mut log| log.snapshot(None).tail(Some(1)).count() == 1);
+            let got = stalled.try_lock().is_ok_and(|mut log| log.snapshot().tail(Some(1)).count() == 1);
             got || {
                 std::thread::sleep(Duration::from_millis(20));
                 false
@@ -1500,14 +1998,14 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1), "another container's output does not wait");
         other.lock().unwrap().end_follow();
         assert!(String::from_utf8_lossy(&other_rx.join().unwrap()).contains(": flowing\n"));
-        assert_eq!(text(other.lock().unwrap().snapshot(None).tail(None)), "flowing\n");
+        assert_eq!(text(other.lock().unwrap().snapshot().tail(None)), "flowing\n");
 
         release.send(()).unwrap();
         writer.join().unwrap();
         stalled.lock().unwrap().end_follow();
         let got = String::from_utf8_lossy(&stalled_rx.join().unwrap()).matches(": stalled-").count();
         assert_eq!(got, 100_000, "and loses no line once the destination reads again");
-        assert!(stalled.lock().unwrap().snapshot(None).tail(Some(1)).next().is_some_and(|r| r.data.starts_with(b"stalled-099")), "the local copy has the last line too");
+        assert!(stalled.lock().unwrap().snapshot().tail(Some(1)).next().is_some_and(|r| r.data.starts_with(b"stalled-099")), "the local copy has the last line too");
         other.lock().unwrap().remove();
         stalled.lock().unwrap().remove();
     }
@@ -1520,6 +2018,6 @@ mod tests {
         log.flush();
         assert!(!d.exists());
         assert_eq!(log.path(), "");
-        assert_eq!(log.snapshot(None).tail(None).count(), 0);
+        assert_eq!(log.snapshot().tail(None).count(), 0);
     }
 }

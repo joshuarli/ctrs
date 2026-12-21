@@ -27,6 +27,7 @@ use ctrs_proto::Stream;
 
 use super::api::{self, Next};
 use super::engine::{Engine, Error, ExecConfig, Status};
+use super::output::Reader;
 use super::http::{self, Request};
 
 /// The image buildx's docker-container driver runs, by the tag it uses. A
@@ -1015,7 +1016,7 @@ pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
     let id = ensure_for_driver(engine)?;
     let (ours, theirs) = buildkit_pair()?;
     let exec = engine.exec_create(&id, internal_exec(&["buildctl".into(), "dial-stdio".into()], true, Vec::new()))?;
-    let rx = match engine.exec_start(&exec) {
+    let rx = match engine.exec_start(&exec, Reader::Engine) {
         Ok((_, rx)) => rx,
         Err(e) => {
             engine.forget_exec(&exec);
@@ -1134,22 +1135,36 @@ fn copy_in(engine: &Engine, id: &str, path: &str, archive: &mut dyn Read) -> Res
 /// exit code and output.
 fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn Read) -> Result<(i32, String), Error> {
     let exec = engine.exec_create(id, internal_exec(argv, true, Vec::new()))?;
-    let (_, rx) = engine.exec_start(&exec)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match input.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if engine.input(&exec, &buf[..n]).is_err() {
-                    break;
+    let (_, rx) = engine.exec_start(&exec, Reader::Engine)?;
+    // Output is read while input is sent: the output queue is bounded, so a
+    // command that writes before it has read all its input would otherwise
+    // wait for a reader that is still sending.
+    let out = std::thread::scope(|s| {
+        let output = s.spawn(move || {
+            let mut rx = rx;
+            let out: Vec<u8> = rx.by_ref().flat_map(|(_, d)| d).collect();
+            (out, rx.cut())
+        });
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if engine.input(&exec, &buf[..n]).is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
-    let _ = engine.close_stdin(&exec);
-    let out: Vec<u8> = rx.into_iter().flat_map(|(_, d)| d).collect();
+        let _ = engine.close_stdin(&exec);
+        output.join().unwrap_or_default()
+    });
     let code = engine.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
     engine.forget_exec(&exec);
+    let (out, cut) = out;
+    if cut {
+        return Err(Error::Internal(format!("the output of {} was cut short", argv.join(" "))));
+    }
     Ok((code, String::from_utf8_lossy(&out).into_owned()))
 }
 
@@ -1583,7 +1598,7 @@ pub fn cancel(req: &Request, engine: &Engine) -> Result<Value, Error> {
 #[allow(clippy::too_many_arguments)]
 fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<String>, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push_repo: Option<&str>) -> Result<Vec<ctrs_image::Image>, String> {
     let exec = engine.exec_create(id, internal_exec(&argv, false, env)).map_err(|e| format!("{e:?}"))?;
-    let (_, rx) = engine.exec_start(&exec).map_err(|e| format!("{e:?}"))?;
+    let (_, rx) = engine.exec_start(&exec, Reader::Engine).map_err(|e| format!("{e:?}"))?;
     let mut cancelled = false;
     let mut tail: Vec<String> = Vec::new();
     let loaded = std::thread::scope(|s| {
@@ -1647,6 +1662,9 @@ fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<Str
     engine.forget_exec(&exec);
     if cancelled {
         return Err("build cancelled".into());
+    }
+    if rx.cut() {
+        return Err("BuildKit's output was cut short: the daemon fell too far behind reading it".into());
     }
     if code != 0 {
         return Err(failure(&tail, code));

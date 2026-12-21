@@ -37,6 +37,8 @@ pub(super) struct Proc {
     /// dialed back at start. Its `Output` and `Exited` frames bypass the
     /// multiplexed control connection, which is the bulk-stream ceiling.
     bulk: Option<BulkConn>,
+    /// The host was told this process was reaped (`Msg::Reaped`).
+    reaped_sent: bool,
 }
 
 /// A per-exec vsock connection carrying this process's `Output` and
@@ -87,6 +89,11 @@ fn bulk_flush(b: &mut BulkConn) -> io::Result<()> {
     }
     if b.drained() {
         b.pending.clear();
+        b.pos = 0;
+    } else if b.pos >= BULK_HIGH {
+        // A host that never quite catches up never drains the buffer:
+        // without this, what it has already taken would stay in it.
+        b.pending.drain(..b.pos);
         b.pos = 0;
     }
     Ok(())
@@ -677,6 +684,17 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             conn.write_all(&out)?;
         }
 
+        // Its exit waits behind its output on its own connection, which a
+        // slow reader holds up: the host hears of the reaping at once.
+        for p in procs.values_mut() {
+            if p.exited.is_some() && p.bulk.is_some() && !p.reaped_sent {
+                out.clear();
+                Msg::Reaped { id: &p.run.id }.encode(&mut out);
+                conn.write_all(&out)?;
+                p.reaped_sent = true;
+            }
+        }
+
         // Report processes that have exited and whose output is fully read,
         // then tear containers down after the host already has its answer.
         // A process on a bulk connection gets its exit report queued there
@@ -1146,7 +1164,7 @@ fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::p
 }
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None }
+    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false }
 }
 
 /// Writes as much pending input as the process will take without blocking,
@@ -1352,6 +1370,45 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
             p.input.clear();
             p.run.stdin = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::{BULK_HIGH, BulkConn, bulk_flush};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// #134: a host that always reads a little less than is written never
+    /// lets the buffer drain. What it has taken goes anyway, so the buffer
+    /// stays near `BULK_HIGH` instead of holding all the output.
+    #[test]
+    fn a_host_that_never_catches_up_leaves_the_buffer_bounded() {
+        let mut fds = [0; 2];
+        // SAFETY: socketpair writes two new descriptors into `fds`, owned at once below.
+        let made = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+        assert_eq!(made, 0, "socketpair: {}", std::io::Error::last_os_error());
+        // SAFETY: fds[0] is a fresh descriptor owned by nothing else.
+        let ours = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: fds[1] is a fresh descriptor owned by nothing else.
+        let host = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let mut b = BulkConn { fd: ours, pending: Vec::new(), pos: 0, closing: false };
+        let chunk = vec![1u8; 64 << 10];
+        let mut sink = vec![0u8; 32 << 10];
+        let (mut read, mut most) = (0, 0);
+        while read < 64 << 20 {
+            // The agent reads a process's pipes only while no more than
+            // BULK_HIGH waits to be sent.
+            if b.pending.len() - b.pos <= BULK_HIGH {
+                b.pending.extend_from_slice(&chunk);
+            }
+            bulk_flush(&mut b).unwrap();
+            most = most.max(b.pending.len());
+            // SAFETY: reading into a buffer we own from a descriptor we own.
+            let n = unsafe { libc::recv(host.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len(), libc::MSG_DONTWAIT) };
+            read += n.max(0) as usize;
+        }
+        assert!(b.pos < b.pending.len(), "the host never caught up");
+        assert!(most <= 2 * BULK_HIGH + chunk.len(), "the buffer held {most} bytes");
     }
 }
 

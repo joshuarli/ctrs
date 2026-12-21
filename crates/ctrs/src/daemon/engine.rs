@@ -8,16 +8,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use ctrs_image::{Image, Store};
-use ctrs_proto::{Stream, run_flags};
+use ctrs_proto::run_flags;
 
 use super::network::Networks;
+use super::output::{self, Attached, Output, Reader};
 use super::vmlink::{Event, VmLink};
 
 const MEMORY_HEADROOM: u64 = 256 << 20;
@@ -660,9 +661,6 @@ impl Spec {
     }
 }
 
-/// A container output subscription: the stream and the chunks written to it.
-type Output = Receiver<(Stream, Vec<u8>)>;
-
 /// A container on a network: (id, name, ip, IPv6 ip).
 pub type Member = (String, String, Option<[u8; 4]>, Option<[u8; 16]>, Option<Endpoint>);
 
@@ -937,7 +935,7 @@ pub struct Container {
     early_close: bool,
     /// `docker logs`: its output on disk, and who follows it.
     log: Arc<Mutex<super::logfile::Log>>,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Attached,
 }
 
 impl Container {
@@ -1004,14 +1002,14 @@ pub struct Exec {
     pub exit_code: Option<i32>,
     /// Its process while running; 0 otherwise.
     pub pid: u32,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Attached,
 }
 
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
-    pub live: Option<Receiver<super::logfile::Record>>,
+    pub live: Option<super::logfile::Follow>,
     /// What `--details` puts before each line (`labels`, `env`, `tag`).
     pub details: String,
 }
@@ -1653,13 +1651,16 @@ impl Engine {
             detach_keys: Vec::new(),
         };
         let id = self.exec_create(key, config)?;
-        let (_, rx) = self.exec_start(&id)?;
+        let (_, mut rx) = self.exec_start(&id, Reader::Engine)?;
         let mut out = Vec::new();
-        for (_, data) in rx {
+        for (_, data) in rx.by_ref() {
             out.extend_from_slice(&data);
         }
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
         self.lock().execs.remove(&id);
+        if rx.cut() {
+            return Err(Error::Internal(format!("the output of {} was cut short", argv.join(" "))));
+        }
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
     }
 
@@ -1900,7 +1901,7 @@ impl Engine {
                 extra_ip6s: Vec::new(),
                 endpoint_networks: s.endpoint_networks,
                     log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
-                    attached: Vec::new(),
+                    attached: Attached::default(),
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -1995,13 +1996,33 @@ impl Engine {
         match ev {
             Event::Output { id, stream, data, time_ns, carrier } => {
                 let mut st = self.lock();
-                if let Some(c) = st.containers.get_mut(id) {
-                    c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
-                    let log = c.log.clone();
-                    drop(st);
-                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
+                let ((full, mut cut), log) = if let Some(c) = st.containers.get_mut(id) {
+                    (c.attached.offer(stream, data, carrier), Some(c.log.clone()))
                 } else if let Some(e) = st.execs.get_mut(id) {
-                    e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    (e.attached.offer(stream, data, carrier), None)
+                } else {
+                    return;
+                };
+                drop(st);
+                // Only this process's own connection waits here: its later
+                // output, and its exit after it, wait for the slowest reader.
+                for f in full {
+                    cut |= f.wait();
+                }
+                if cut {
+                    crate::diag::warn!("a reader of a process's output fell behind; its stream ended early", id = &id[..id.len().min(12)]);
+                }
+                if let Some(log) = log {
+                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
+                }
+            }
+            Event::Reaped { id } => {
+                let at = std::time::Instant::now();
+                let mut st = self.lock();
+                if let Some(c) = st.containers.get_mut(id) {
+                    c.attached.reaped(at);
+                } else if let Some(e) = st.execs.get_mut(id) {
+                    e.attached.reaped(at);
                 }
             }
             Event::Exited { id, code, oom } => {
@@ -2789,7 +2810,7 @@ impl Engine {
                 extra_ip6s: Vec::new(),
                 endpoint_networks: BTreeMap::new(),
                 log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
-                attached: Vec::new(),
+                attached: Attached::default(),
             },
         );
         drop(st);
@@ -3119,6 +3140,20 @@ impl Engine {
             if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
+        }
+        // The agent writes a process's `Reaped` on the control connection
+        // before it queues its `Exited`, which has been handled by now. A
+        // round trip on that connection therefore has the last run's
+        // `Reaped` handled first, so it cannot land after the rearm.
+        if let Err(e) = vm.ping() {
+            let e = Error::Io(e);
+            #[cfg(target_os = "macos")]
+            if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
+            self.fail_start(&id, &spec, &e, prior);
+            return Err(e);
+        }
+        if let Some(c) = self.lock().containers.get_mut(&id) {
+            c.attached.rearm();
         }
         match vm.run(&id, &layers, &argv, &daemon_environment(&spec.env, &hostname, spec.tty), &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
@@ -3532,14 +3567,11 @@ impl Engine {
     pub fn attach(&self, key: &str) -> Result<(String, bool, Output), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
-        let (tx, rx) = mpsc::channel();
         let c = st.containers.get_mut(&id).expect("resolved");
         if c.status == Status::Restarting {
             return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
         }
-        if c.status != Status::Exited || !c.spec.auto_remove {
-            c.attached.push(tx);
-        }
+        let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe(Reader::Client) } else { Output::ended() };
         let (tty, image, attrs) = (c.spec.tty, c.spec.image.clone(), container_attrs(c));
         drop(st);
         self.emit_container_with("attach", &id, &image, attrs, &[]);
@@ -3559,16 +3591,11 @@ impl Engine {
         let details = c.spec.log_config.attrs(&c.log_context());
         // Under the engine's lock, so an exit can't end followers between
         // the status check and joining them.
-        let log = c.log.clone();
-        let mut log = lock_log(&log);
+        let shared = c.log.clone();
+        let mut log = lock_log(&shared);
         drop(st);
-        let (tx, live) = if follow && running {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let past = log.snapshot(tx);
+        let past = log.snapshot();
+        let live = (follow && running).then(|| log.follow(&shared));
         Ok(Some(Logs { tty, past, live, details }))
     }
 
@@ -4069,6 +4096,7 @@ impl Engine {
                 drop(st);
                 self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
                 self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+                self.abandon_output(&id);
                 self.emit_container("stop", &id, &[]);
                 return Ok(());
             }
@@ -4077,6 +4105,22 @@ impl Engine {
         drop(st);
         self.emit_container("stop", &id, &[]);
         Ok(())
+    }
+
+    /// The container, and with it its execs, was killed or removed, or the
+    /// daemon is shutting down: readers without room hold up their output,
+    /// and so its exit, for at most `output::GRACE` more. A stop's own
+    /// signal does not do this, as the process may run on until its
+    /// timeout; once it is reaped, the idle rule applies.
+    fn abandon_output(&self, id: &str) {
+        let at = std::time::Instant::now() + output::GRACE;
+        let mut st = self.lock();
+        if let Some(c) = st.containers.get_mut(id) {
+            c.attached.abandon(at);
+        }
+        for e in st.execs.values_mut().filter(|e| e.container_id == id) {
+            e.attached.abandon(at);
+        }
     }
 
     /// A frozen process cannot handle a signal; Docker thaws it first.
@@ -4116,6 +4160,7 @@ impl Engine {
         // Like Docker: a SIGKILL returns only once the exit is recorded, so
         // an immediate inspect, start or rm sees the container stopped.
         if signal == libc::SIGKILL as u32 {
+            self.abandon_output(&id);
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
@@ -4149,6 +4194,7 @@ impl Engine {
             self.mark_stopped(&id);
             self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
             self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+            self.abandon_output(&id);
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
                 st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
@@ -4295,7 +4341,7 @@ impl Engine {
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
         let internal = config.internal;
-        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Vec::new() });
+        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default() });
         drop(st);
         if !internal {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
@@ -4305,8 +4351,8 @@ impl Engine {
 
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
-    pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Output), Error> {
-        let (tx, rx) = mpsc::channel();
+    pub fn exec_start(&self, exec_id: &str, reader: Reader) -> Result<(bool, Output), Error> {
+        let rx;
         let exec_security;
         let (container_id, config, env) = {
             let mut st = self.lock();
@@ -4316,7 +4362,7 @@ impl Engine {
             }
             e.running = true;
             // Subscribe before the process exists, so no output is missed.
-            e.attached.push(tx);
+            rx = e.attached.subscribe(reader);
             let (container_id, config) = (e.container_id.clone(), e.config.clone());
             let (security, caps) = st.containers.get(&container_id).map(|c| (c.spec.security_flags().unwrap_or_default() & !run_flags::READONLY_ROOTFS, c.spec.caps)).unwrap_or_default();
             // Execs get the container's ulimits and groups, as with runc.
@@ -4843,6 +4889,7 @@ impl Engine {
             self.thaw_for_signal(id);
             self.emit_container("kill", id, &[("signal", sig.to_string())]);
             let _ = vm.kill(id, sig);
+            self.abandon_output(id);
             pending.push((id.clone(), t0 + stop_wait(secs).min(SHUTDOWN_WAIT_CAP), None));
         }
         let mut st = self.lock();
@@ -4991,7 +5038,7 @@ impl Engine {
             Ok(e) => e,
             Err(e) => return (-1, error_text(&e)),
         };
-        let rx = match self.exec_start(&exec_id) {
+        let rx = match self.exec_start(&exec_id, Reader::Engine) {
             Ok((_, rx)) => rx,
             Err(e) => {
                 self.lock().execs.remove(&exec_id);
@@ -5508,11 +5555,13 @@ mod unpacked_tests {
 
 #[cfg(test)]
 mod stamp_and_exec_tests {
+    use super::super::vmlink::Carrier;
     use super::*;
+    use ctrs_proto::Stream;
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
-        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Vec::new() }
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default() }
     }
 
     #[test]
@@ -5537,6 +5586,83 @@ mod stamp_and_exec_tests {
             }
         }
         assert_eq!(engine.exec_ids("c1"), ["a", "b"], "sorted, without the exited, the engine's own and another container's");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #134: a client that does not read holds back its own process's
+    /// connection, with the engine free meanwhile, and a reader that keeps
+    /// up is not held back. Once the agent says the process was reaped, the
+    /// client holds it for at most `output::GRACE`: then its stream ends
+    /// after what was queued for it, and the exit is recorded.
+    #[test]
+    fn a_stalled_client_holds_back_only_its_process_and_its_exit_for_the_grace() {
+        let root = std::env::temp_dir().join(format!("ctrs-slow-client-{}", random_hex(8)));
+        let engine = Arc::new(Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap());
+        let (slow, quick) = {
+            let mut st = engine.lock();
+            st.execs.insert("slow".into(), exec("slow", "c1", None, false));
+            let attached = &mut st.execs.get_mut("slow").unwrap().attached;
+            (attached.subscribe(Reader::Client), attached.subscribe(Reader::Engine))
+        };
+        let quick = std::thread::spawn(move || quick.map(|(_, d)| d[0]).collect::<Vec<u8>>());
+        let chunk = ctrs_proto::MAX_OUTPUT_CHUNK;
+        let output = move |engine: &Engine, byte: u8| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &vec![byte; chunk], time_ns: 0, carrier: Carrier::Own });
+        let queued = (output::QUEUE_BYTES / chunk) as u8;
+        for i in 0..queued {
+            output(&engine, i);
+        }
+        let waiting = {
+            let engine = engine.clone();
+            std::thread::spawn(move || output(&engine, b'w'))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "the next chunk on its own connection waits for the client");
+        assert!(engine.with_exec("slow", |e| e.running).unwrap(), "with the engine free meanwhile");
+        let reaped = std::time::Instant::now();
+        engine.on_event(Event::Reaped { id: "slow" });
+        waiting.join().unwrap();
+        let waited = reaped.elapsed();
+        assert!(waited >= output::GRACE - Duration::from_millis(50) && waited < output::GRACE + Duration::from_secs(2), "held for {waited:?}");
+        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false });
+        assert_eq!(engine.with_exec("slow", |e| e.exit_code).unwrap(), Some(3));
+        let mut slow = slow;
+        assert_eq!(slow.by_ref().map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
+        assert!(slow.cut(), "and the stream says it was cut");
+        let mut all: Vec<u8> = (0..queued).collect();
+        all.push(b'w');
+        assert_eq!(quick.join().unwrap(), all, "the reader that kept up has every chunk");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stop, kill or `rm -f` gives the readers of a container's execs,
+    /// as of its own process, `output::GRACE` and no longer, without word
+    /// of the reaping, which an older agent never sends.
+    #[test]
+    fn a_stopped_containers_stalled_exec_client_holds_it_for_the_grace() {
+        let root = std::env::temp_dir().join(format!("ctrs-stop-client-{}", random_hex(8)));
+        let engine = Arc::new(Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap());
+        let slow = {
+            let mut st = engine.lock();
+            st.execs.insert("slow".into(), exec("slow", "c1", None, false));
+            st.execs.get_mut("slow").unwrap().attached.subscribe(Reader::Client)
+        };
+        let output = |engine: &Engine| engine.on_event(Event::Output { id: "slow", stream: Stream::Stdout, data: &[0; 1 << 20], time_ns: 0, carrier: Carrier::Own });
+        for _ in 0..output::QUEUE_BYTES >> 20 {
+            output(&engine);
+        }
+        let waiting = {
+            let engine = engine.clone();
+            std::thread::spawn(move || output(&engine))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        let stopped = std::time::Instant::now();
+        engine.abandon_output("c1");
+        waiting.join().unwrap();
+        assert!(stopped.elapsed() < output::GRACE + Duration::from_secs(2), "held for {:?}", stopped.elapsed());
+        assert_eq!(slow.count(), output::QUEUE_BYTES >> 20, "the queued chunks, then the end");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

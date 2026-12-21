@@ -4371,9 +4371,25 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 }
 
 /// Sends output to an attached client: raw for a terminal, Docker's
-/// multiplexed frames otherwise. Ends when the process exits.
-fn pump(rx: std::sync::mpsc::Receiver<(Stream, Vec<u8>)>, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
-    for (stream, data) in rx {
+/// multiplexed frames otherwise. Ends when the process exits. A stream cut
+/// short ends with a system-error frame (type 3), which the Docker CLI
+/// reports as an error, exiting non-zero; a terminal's raw stream has no
+/// way to say so. Each chunk goes out in pieces of at most `PUMP_PIECE`,
+/// and each piece written counts as progress, so a client that reads
+/// slowly is not taken for one that stopped.
+fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+    // Linux keeps a writer blocked on a full Unix socket until all but a
+    // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
+    // so a client reading 64 KiB a second would show no progress for over
+    // `output::GRACE`. Linux doubles the size it is given: this makes the
+    // buffer one piece.
+    #[cfg(target_os = "linux")]
+    {
+        let size = (PUMP_PIECE / 2) as libc::c_int;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+    while let Some((stream, data)) = rx.next() {
         let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
@@ -4381,14 +4397,26 @@ fn pump(rx: std::sync::mpsc::Receiver<(Stream, Vec<u8>)>, tty: bool, want_out: b
         if !wanted {
             continue;
         }
-        if tty {
-            io::Write::write_all(w, &data)?;
-        } else {
-            http::mux_frame(w, stream as u8, &data)?;
+        for piece in data.chunks(PUMP_PIECE) {
+            if tty {
+                io::Write::write_all(w, piece)?;
+            } else {
+                http::mux_frame(w, stream as u8, piece)?;
+            }
+            rx.progress();
         }
+    }
+    if rx.cut() && !tty {
+        http::mux_frame(w, 3, OUTPUT_CUT.as_bytes())?;
     }
     Ok(())
 }
+
+/// The most of a chunk `pump` writes before it counts progress.
+const PUMP_PIECE: usize = 64 << 10;
+
+/// What a stream cut short ends with.
+const OUTPUT_CUT: &str = "the output stream was cut short: this client fell behind reading it";
 
 fn resize(req: &Request, engine: &Engine, key: &str) -> Result<(), Error> {
     let n = |k: &str| req.query(k).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
@@ -4443,7 +4471,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         engine.exec_console(id, size);
     }
     let (stdin, exec_tty) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or_default();
-    let (tty, rx) = match engine.exec_start(id) {
+    let (tty, rx) = match engine.exec_start(id, super::output::Reader::Client) {
         Ok(v) => v,
         Err(e @ (Error::NotFound(_) | Error::Conflict(_))) => {
             error(w, e)?;
@@ -4722,8 +4750,8 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     }
     http::chunk(w, &out)?;
     out.clear();
-    if let (Some(rx), false) = (logs.live, ended) {
-        'live: while let Ok(r) = rx.recv() {
+    if let (Some(mut live), false) = (logs.live, ended) {
+        'live: while let Some(r) = live.recv() {
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -4732,7 +4760,7 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
                     break 'live;
                 }
                 put(&r, &mut out)?;
-                next = if out.len() < 32 << 10 { rx.try_recv().ok() } else { None };
+                next = if out.len() < 32 << 10 { live.try_recv() } else { None };
             }
             http::chunk(w, &out)?;
             out.clear();
@@ -4991,6 +5019,100 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #135: a client's stream cut short ends with a system-error frame,
+    /// which the Docker CLI reports; a terminal's raw stream cannot say so.
+    #[test]
+    fn a_stream_cut_short_ends_with_a_system_error_frame() {
+        use super::super::output::{Attached, QUEUE_BYTES, Reader};
+        use super::super::vmlink::Carrier;
+        for tty in [false, true] {
+            let mut attached = Attached::default();
+            let rx = attached.subscribe(Reader::Client);
+            for _ in 0..2 {
+                attached.offer(Stream::Stdout, &vec![b'x'; QUEUE_BYTES], Carrier::Shared);
+            }
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                io::Read::read_to_end(&mut theirs, &mut got).unwrap();
+                got
+            });
+            pump(rx, tty, true, true, &mut ours).unwrap();
+            drop(ours);
+            let got = reader.join().unwrap();
+            if tty {
+                assert_eq!(got.len(), QUEUE_BYTES, "the raw output alone");
+            } else {
+                let frames = frames(&got);
+                let (last, output) = frames.split_last().unwrap();
+                assert!(output.iter().all(|(kind, data)| *kind == 1 && data.len() <= PUMP_PIECE), "stdout, in pieces");
+                assert_eq!(output.iter().map(|(_, data)| data.len()).sum::<usize>(), QUEUE_BYTES);
+                assert_eq!(*last, (3, OUTPUT_CUT.as_bytes().to_vec()), "then a system-error frame");
+            }
+        }
+    }
+
+    /// Docker's multiplexed frames: (stream type, data).
+    fn frames(mut wire: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !wire.is_empty() {
+            let len = u32::from_be_bytes(wire[4..8].try_into().unwrap()) as usize;
+            out.push((wire[0], wire[8..8 + len].to_vec()));
+            wire = &wire[8 + len..];
+        }
+        out
+    }
+
+    /// #135: `pump` counts each piece it writes as progress, so a client
+    /// that takes longer than `output::GRACE` to read one chunk is not
+    /// taken for one that stopped, and is not cut after the reaping.
+    #[test]
+    fn a_client_slow_to_read_one_chunk_is_not_cut_after_the_reaping() {
+        use super::super::output::{Attached, GRACE, QUEUE_BYTES, Reader};
+        use super::super::vmlink::Carrier;
+        use std::time::Instant;
+        let mut attached = Attached::default();
+        let rx = attached.subscribe(Reader::Client);
+        let big = 2 << 20;
+        assert!(attached.offer(Stream::Stdout, &vec![1; big], Carrier::Own).0.is_empty());
+        assert!(attached.offer(Stream::Stdout, &vec![2; QUEUE_BYTES - big], Carrier::Own).0.is_empty());
+        attached.reaped(Instant::now());
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 8 << 10];
+            let started = Instant::now();
+            while started.elapsed() < GRACE + Duration::from_millis(1500) {
+                let n = theirs.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            theirs.read_to_end(&mut got).unwrap();
+            got
+        });
+        let pump = std::thread::spawn(move || {
+            pump(rx, false, true, true, &mut ours).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (full, cut) = attached.offer(Stream::Stdout, &vec![3; big], Carrier::Own);
+        assert!(!cut);
+        for f in full {
+            assert!(!f.wait());
+        }
+        let (full, cut) = attached.offer(Stream::Stdout, &[4], Carrier::Own);
+        assert!(!cut);
+        let started = Instant::now();
+        for f in full {
+            assert!(!f.wait(), "not cut while the client is still reading");
+        }
+        assert!(started.elapsed() > GRACE, "it waited past the grace, {:?}", started.elapsed());
+        attached.clear();
+        pump.join().unwrap();
+        let frames = frames(&reader.join().unwrap());
+        assert!(frames.iter().all(|(kind, _)| *kind == 1), "no system-error frame");
+        assert_eq!(frames.iter().map(|(_, data)| data.len()).sum::<usize>(), QUEUE_BYTES + big + 1);
+    }
     use std::io::{Read, Write};
 
     #[test]
