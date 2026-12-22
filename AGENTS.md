@@ -47,7 +47,7 @@ CARGO_ENCODED_RUSTFLAGS="" cargo xtask all   # guest assets + signed host binary
 - Performance: `bench/native/pyramid.py` (`check`, `run --tier edit|change`) over the workloads in
   `docs/roadmap.md`; hot paths are container lifecycle, image pull and bind IO.
   Scenario and full tiers need a named workload and an engine.
-- `bootstrap/` holds the `buildlib-run` launcher and its Python lock.
+- `bootstrap/buildlib-tasks` runs an XSH script on the runtime and Buildlib modules its lock pins.
 
 ## Hard invariants
 
