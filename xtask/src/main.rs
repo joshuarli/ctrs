@@ -262,19 +262,19 @@ fn kernel(root: &Path, page_size: PageSize) -> io::Result<()> {
     run(Command::new("docker").args(kernel_docker_args(kpages, cache, &src, &source, &out)?))
 }
 
-/// An input that `sources.lock.json` pins, as `scripts/fetch-input.py` reports it.
+/// An input that `sources.lock.json` pins, as `scripts/fetch-input.xsh` reports it.
 #[derive(Debug, PartialEq, Eq)]
 struct PinnedInput {
     version: String,
     path: PathBuf,
 }
 
-/// Fetches the named input through buildlib, which refuses bytes that miss the pinned size or
+/// Fetches the named input, which refuses bytes that miss the pinned size or
 /// SHA-256, and returns its version and path.
 fn fetch_pinned(root: &Path, name: &str) -> io::Result<PinnedInput> {
     let output = Command::new("sh")
         .current_dir(root)
-        .args(["bootstrap/buildlib-run", "--", "scripts/fetch-input.py", name])
+        .args(["bootstrap/buildlib-tasks", "scripts/fetch-input.xsh", name])
         .stderr(Stdio::inherit())
         .output()?;
     if !output.status.success() {
@@ -283,13 +283,13 @@ fn fetch_pinned(root: &Path, name: &str) -> io::Result<PinnedInput> {
     parse_pinned_input(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Reads the `VERSION PATH` line `scripts/fetch-input.py` prints.
+/// Reads the `VERSION PATH` line `scripts/fetch-input.xsh` prints.
 fn parse_pinned_input(stdout: &str) -> io::Result<PinnedInput> {
     match stdout.trim_end().split_once(' ') {
         Some((version, path)) if !version.is_empty() && !path.is_empty() && !path.contains('\n') => {
             Ok(PinnedInput { version: version.to_owned(), path: PathBuf::from(path) })
         }
-        _ => Err(io::Error::other(format!("scripts/fetch-input.py printed {stdout:?}, not \"VERSION PATH\""))),
+        _ => Err(io::Error::other(format!("scripts/fetch-input.xsh printed {stdout:?}, not \"VERSION PATH\""))),
     }
 }
 

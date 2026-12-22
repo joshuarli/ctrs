@@ -8,11 +8,11 @@ case $out in
   /* | [A-Za-z]:*) ;;
   *) out=$PWD/$out ;;
 esac
-# The version and tarball come from sources.lock.json; buildlib checks the tarball's size and SHA-256.
-fetched=$(sh bootstrap/buildlib-run -- scripts/fetch-input.py linux)
+# The version and tarball come from sources.lock.json; the fetch checks the tarball's size and SHA-256.
+fetched=$(sh bootstrap/buildlib-tasks scripts/fetch-input.xsh linux)
 kver=${fetched%% *}
 tarball=${fetched#* }
-[ -f "$tarball" ] || { echo "scripts/fetch-input.py printed \"$fetched\", not VERSION PATH" >&2; exit 1; }
+[ -f "$tarball" ] || { echo "scripts/fetch-input.xsh printed \"$fetched\", not VERSION PATH" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar -xJf "$tarball" -C "$tmp"

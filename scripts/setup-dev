@@ -19,11 +19,11 @@ else
 fi
 
 # Linux builds use a musl Rust host linked by the owned musl clang that
-# scripts/dev-tools.py installs; no distribution compiler is installed. The
+# scripts/dev-tools.xsh installs; no distribution compiler is installed. The
 # musl package supplies the loader the musl Rust, clang, CPython and Node
 # need; on Debian and Ubuntu that needs musl 1.2.5 or newer (Debian 13,
 # Ubuntu 26.04). Debian's musl-dev depends on GCC, so only Alpine installs
-# musl-dev, for C headers. dev-tools.py builds the
+# musl-dev, for C headers. dev-tools.xsh builds the
 # libgcc_s.so.1 the Rust toolchain loads from the owned libunwind, so no GCC
 # runtime package is installed either. Node has no pinned build for ARM64
 # Linux, so the distribution's nodejs stays.
@@ -52,9 +52,9 @@ esac
 PATH="${XDG_DATA_HOME:-$HOME/.local/share}/ctrs-dev/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 export PATH
 cd "$(dirname "$0")/.."
-# dev-tools.py puts the owned clang's cc wrapper on PATH before rustup looks
+# dev-tools.xsh puts the owned clang's cc wrapper on PATH before rustup looks
 # for a linker.
-sh bootstrap/buildlib-run -- scripts/dev-tools.py
+sh bootstrap/buildlib-tasks scripts/dev-tools.xsh
 if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] && ! command -v rustup >/dev/null 2>&1; then
     rustup_init=$(mktemp)
     curl --proto '=https' --tlsv1.2 -sSf -o "$rustup_init" https://sh.rustup.rs
@@ -66,7 +66,7 @@ rustup set default-host "$host"
 # toolchain non-host; the musl loader from the musl package runs it.
 rustup toolchain install --profile minimal --force-non-host
 # rustc and cargo load libgcc_s.so.1 through their $ORIGIN/../lib rpath;
-# dev-tools.py built it from the owned libunwind.
+# dev-tools.xsh built it from the owned libunwind.
 channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 [ -n "$channel" ] || { echo 'setup-dev: no channel in rust-toolchain.toml' >&2; exit 1; }
 ln -sf "${XDG_DATA_HOME:-$HOME/.local/share}/ctrs-dev/lib/libgcc_s.so.1" \

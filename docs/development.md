@@ -16,25 +16,24 @@ make lint
 As a non-root user the setup escalates with `sudo` or `doas`. It installs
 the distribution packages below and sets rustup's default host to the
 musl triple (`<arch>-unknown-linux-musl`), so Rust builds and links as
-musl on every distribution. Then it runs `scripts/dev-tools.py` through
-`bootstrap/buildlib-run`, which is vendored from
-[laputa-systems/buildlib](https://github.com/laputa-systems/buildlib/blob/main/docs/bootstrap.md)
-as stuff's `fleet/policy/buildlib-bootstrap/` approves it (buildlib 0.3.2).
-The shim fetches the pinned CPython 3.15 from python-build and the
-laputa-buildlib wheel (`bootstrap/python.lock`) and checks each one's size
-and SHA-256 before using it; on Debian and Ubuntu it needs the `musl`
-loader at 1.2.5 or newer, so Ubuntu 24.04 is not supported. `dev-tools.py`
-then uses buildlib to fetch the Node pinned in `sources.lock.json` and, on
-Linux, the owned musl clang from laputa-systems/llvm-prebuilt-musl pinned in
-`.github/tools.lock.json`, and the owned git from laputa-systems/git-build
-pinned there. It links `python3`, `node`, `git`, `ar` (llvm-ar) and a
+musl on every distribution. Then it runs `scripts/dev-tools.xsh` through
+`bootstrap/buildlib-tasks`, which is vendored from
+[laputa-systems/buildlib](https://github.com/laputa-systems/buildlib/blob/main/docs/bootstrap.md).
+The launcher fetches the static XSH runtime and the Buildlib modules pinned
+in `bootstrap/buildlib-tasks.lock` and checks each one's size and SHA-256
+before using it. `dev-tools.xsh` then fetches the Node pinned in
+`sources.lock.json`, and from `.github/tools.lock.json` the owned CPython
+(laputa-systems/python-build), the owned git (laputa-systems/git-build) and,
+on Linux, the owned musl clang (laputa-systems/llvm-prebuilt-musl). On Debian
+and Ubuntu these need the `musl` loader at 1.2.5 or newer, so Ubuntu 24.04 is
+not supported. It links `python3`, `node`, `git`, `ar` (llvm-ar) and a
 `cc` wrapper into `~/.local/share/ctrs-dev/bin`. `cc` runs that clang for
 the musl target against a sysroot of the system's musl loader
 (`~/.local/share/ctrs-dev/sysroot`), and is the linker Cargo uses for the
 musl host. The sysroot has C headers only on Alpine, from `musl-dev`:
 Debian's `musl-dev` depends on GCC, so on Debian and Ubuntu `cc` links but
 does not compile C. Nothing ctrs builds on Linux compiles C. The Rust toolchain's `rustc` and `cargo` load
-`libgcc_s.so.1` for `_Unwind_*`; `dev-tools.py` builds it from that
+`libgcc_s.so.1` for `_Unwind_*`; `dev-tools.xsh` builds it from that
 clang's libunwind and compiler-rt into `~/.local/share/ctrs-dev/lib`, and
 setup-dev links it into the toolchain's `lib/`. No GCC, GCC runtime,
 binutils or distribution clang is installed. Where the pinned Node
@@ -46,8 +45,8 @@ build from macOS. Finally setup-dev installs the pinned Rust nightly
 (`rust-toolchain.toml`) and the locked Cargo dependencies; rerun it after a
 rustup update of that toolchain.
 Both steps are safe to repeat. Run the setup again after clearing
-`~/.cache/laputa-buildlib`, since the linked `python3` lives there. On an
-Apple Silicon Mac, run `sh bootstrap/buildlib-run -- scripts/dev-tools.py`
+`~/.cache/laputa-tools`, since the linked `python3`, `git` and clang live there. On an
+Apple Silicon Mac, run `sh bootstrap/buildlib-tasks scripts/dev-tools.xsh`
 on its own.
 
 | Package | Consumer |
@@ -62,9 +61,11 @@ on its own.
 
 To change the Node version, edit its entries in `sources.lock.json`, in the
 [build repository lock format](https://github.com/laputa-systems/stuff/blob/main/docs/build-repos.md#pinned-inputs).
-To change Python or buildlib, copy `bootstrap/` again from stuff's
-`fleet/policy/buildlib-bootstrap/`. To change clang, run
-`sh bootstrap/buildlib-run -- -m buildlib tools lock llvm --tag <release> --lock .github/tools.lock.json`.
+To change the XSH runtime or Buildlib modules, copy `bootstrap/` again from
+the Buildlib release stuff's `fleet/policy/buildlib.toml` approves. To change
+clang, Python or git, run `tools lock` as
+[Buildlib's tools guide](https://github.com/laputa-systems/buildlib/blob/main/docs/tools.md)
+describes, with `--lock .github/tools.lock.json`.
 
 On a Linux host, as opposed to a container, `ctrs-init`'s
 `dns::tests::every_forwarded_query_has_its_own_port_and_its_answer_goes_back`
@@ -111,9 +112,9 @@ injects `-B` flags for musl targets; see docs/decisions.md.
 The guest kernel builds with Clang and LLD from the fleet musl image. Its
 source tarball is the `linux` input of `sources.lock.json` (version, URL, size,
 SHA-256): `cargo xtask kernel` fetches it on the host through
-`sh bootstrap/buildlib-run -- scripts/fetch-input.py linux` into
-`~/.cache/ctrs-inputs` (`CTRS_INPUTS_DIR` overrides), where buildlib refuses a
-download or an existing file that misses the pinned size or SHA-256, and mounts
+`sh bootstrap/buildlib-tasks scripts/fetch-input.xsh linux` into
+`~/.cache/ctrs-inputs` (`CTRS_INPUTS_DIR` overrides), which refuses a
+download that misses the pinned size or SHA-256, and mounts
 it read-only into the build container. `build.sh` takes the version from
 `KVER`, which `cargo xtask kernel` sets from the lock, and downloads nothing.
 `scripts/ci/kernel-source.sh` (the GPL source archive) uses the same fetch. To
