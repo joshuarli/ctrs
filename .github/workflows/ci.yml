@@ -16,8 +16,30 @@ defaults:
     shell: bash -euo pipefail {0}
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04
+    permissions: {}
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/scripts/path_filter.py
+      - name: test workflow scripts
+        run: python3 .github/scripts/workflow_scripts_test.py
   benchmark-harness:
     name: Benchmark harness (offline)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -33,6 +55,8 @@ jobs:
 
   macos:
     name: Test (macOS)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ github.repository == 'joshuarli/ctrs' && github.ref == 'refs/heads/main' && github.event_name == 'push' && 'smol-macos-arm64-xcode27' || 'xcode-27' }}
     timeout-minutes: 30
     permissions:
@@ -68,6 +92,8 @@ jobs:
 
   arm64-compat-build:
     name: ARM64 qualification build (native AMD64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -114,7 +140,10 @@ jobs:
 
   arm64-compat:
     name: ARM64 qualification (${{ matrix.cases }})
-    needs: arm64-compat-build
+    needs:
+      - changes
+      - arm64-compat-build
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -172,6 +201,8 @@ jobs:
 
   arm64-compat-cross:
     name: ARM64 qualification (${{ matrix.cases }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -229,6 +260,8 @@ jobs:
 
   linux-musl:
     name: Test (Linux ${{ matrix.arch }} musl)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -274,6 +307,7 @@ jobs:
   evidence:
     name: CI evidence
     needs:
+      - changes
       - benchmark-harness
       - macos
       - arm64-compat-build
@@ -291,5 +325,6 @@ jobs:
           persist-credentials: false
       - name: Check the shard union and every job result
         env:
+          CODE: ${{ needs.changes.outputs.code }}
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: sh scripts/ci/xsh .github/workflows/scripts/check-ci-evidence.xsh
