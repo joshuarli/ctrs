@@ -4,7 +4,9 @@
 # Reads the `needs` context as JSON from NEEDS_JSON. Fails when
 #
 # - a job of the workflow (other than this gate) is not awaited by the gate;
-# - an awaited job did not succeed (failed, was skipped or cancelled, or is absent);
+# - an awaited job did not succeed (failed, was skipped or cancelled, or is absent),
+#   or, when the path filter reports CODE=false, an awaited build job did not skip
+#   (the filter job itself must always succeed);
 # - the ARM64 qualification cases the workflow names, in the matrix shards and in
 #   fixed `--case` arguments, are not exactly the runner's own case list, each once;
 # - the musl test matrix does not cover exactly the required platforms, each once.
@@ -13,6 +15,7 @@
 # Run it on the pinned runtime: sh scripts/ci/xsh .github/workflows/scripts/check-ci-evidence.xsh
 
 const GATE = "evidence"
+const FILTER_JOB = "changes"
 const MUSL_JOB = "linux-musl"
 const MUSL_PLATFORMS = ["linux/amd64", "linux/arm64"]
 
@@ -109,7 +112,7 @@ pure covered_cases(blocks: Map[List[Str]]) -> Map[Int] {
   count
 }
 
-pure check(workflow: Str, needs: Map[Any], runner_cases: List[Str]) -> List[Str] {
+pure check(workflow: Str, needs: Map[Any], runner_cases: List[Str], code: Str) -> List[Str] {
   var problems: List[Str] = []
   let blocks = job_blocks(workflow)
   let declared = [name for name in blocks.keys() if name != GATE]
@@ -125,12 +128,20 @@ pure check(workflow: Str, needs: Map[Any], runner_cases: List[Str]) -> List[Str]
       problems = problems + [f"{GATE} awaits {name}, which the workflow does not define"]
     }
   }
+  let filtered = code == "false"
+  if code != "true" and !filtered {
+    problems = problems + [f"CODE must be true or false, got '{code}'"]
+  }
   for name in awaited |> sort() {
     let result = match needs[name].require(Entry) {
       Ok(entry) => entry.result
       Err(_) => "missing"
     }
-    if result != "success" { problems = problems + [f"job {name} did not succeed: {result}"] }
+    if filtered and name != FILTER_JOB {
+      if result != "skipped" { problems = problems + [f"job {name} did not skip: {result}"] }
+    } else if result != "success" {
+      problems = problems + [f"job {name} did not succeed: {result}"]
+    }
   }
 
   let count = covered_cases(blocks)
@@ -180,10 +191,15 @@ cli main(workflow: Path = p".github/workflows/ci.yml", runner: Path = p"tests/ar
     eprint f"check-ci-evidence: {runner} --list failed: {listed.stderr.trim()}"
     exit 2
   }
-  let problems = check(workflow.read_text()?, needs, runner_cases)
+  let code = env.get_or("CODE", "")?
+  let problems = check(workflow.read_text()?, needs, runner_cases, code)
   if problems.len() > 0 {
     for problem in problems { eprint f"check-ci-evidence: {problem}" }
     exit 1
   }
-  print f"check-ci-evidence: {needs.len()} jobs succeeded; {runner_cases.len()} qualification cases ran exactly once; {MUSL_JOB} covered {MUSL_PLATFORMS.join(" ")}"
+  if code == "false" {
+    print f"check-ci-evidence: filter skipped the build jobs; {runner_cases.len()} qualification cases are covered exactly once in the workflow; {MUSL_JOB} covers {MUSL_PLATFORMS.join(" ")}"
+  } else {
+    print f"check-ci-evidence: {needs.len()} jobs succeeded; {runner_cases.len()} qualification cases ran exactly once; {MUSL_JOB} covered {MUSL_PLATFORMS.join(" ")}"
+  }
 }
