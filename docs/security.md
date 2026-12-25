@@ -173,7 +173,9 @@ gives a container more of the guest than the default:
 - `--uts host` gives the VM's hostname (`ctrs`); with `CAP_SYS_ADMIN` the
   container could change it for the whole VM.
 - `--cgroupns host` shows the VM's whole cgroup tree, read-only unless the
-  container is privileged or asks for `writable-cgroups=true`.
+  container is privileged or asks for `writable-cgroups=true`. It gets the
+  host's own cgroup mount, because a new one would reset the options of the
+  whole hierarchy (`nsdelegate`, `memory_recursiveprot`).
 - The VM's root mount is shared, as Docker Desktop's is, so `rshared` and
   `rslave` binds propagate. A mount a container makes under an `rshared`
   bind appears in the VM at the source path and in every container that

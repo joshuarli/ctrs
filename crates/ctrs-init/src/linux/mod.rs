@@ -270,13 +270,20 @@ pub fn containers_cgroup(ctrs: &std::path::Path) {
 
 /// `ip netns exec` mounts a fresh /sys for its network namespace, without
 /// the cgroup tree, and every container start then failed with ENOENT. An
-/// empty /sys/fs/cgroup gets cgroup2 mounted on it (in that command's
-/// private mount namespace, so nothing outside changes); anything else
-/// there (cgroup v1) fails the start now, saying why.
+/// empty /sys/fs/cgroup gets cgroup2 mounted on it, in that command's
+/// private mount namespace; anything else there (cgroup v1) fails the start
+/// now, saying why.
+///
+/// The mount is private but its options are not: the kernel applies them to
+/// the one hierarchy, and an option left out is turned off for the whole
+/// machine. So it repeats the options that the machine's init sees.
 fn mount_cgroup2(root: &std::path::Path) -> io::Result<()> {
     let empty = std::fs::read_dir(root).map(|mut d| d.next().is_none());
+    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}; cannot tell which options cgroup2 has")));
     match empty {
-        Ok(true) => mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)
+        Ok(true) => std::ffi::CString::new(cgroup::options_in_force(&read("/proc/1/mountinfo")?, &read("/sys/kernel/cgroup/features")?))
+            .map_err(io::Error::from)
+            .and_then(|options| mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some(&options)))
             .map_err(|e| io::Error::new(e.kind(), format!("/sys/fs/cgroup has no cgroup tree (ip netns exec remounts /sys) and mounting cgroup2 there failed: {e}"))),
         Ok(false) => Err(io::Error::new(io::ErrorKind::Unsupported, "ctrs needs cgroup v2 at /sys/fs/cgroup (this machine has cgroup v1 or a hybrid tree there)")),
         Err(e) => Err(io::Error::new(e.kind(), format!("/sys/fs/cgroup: {e}; ctrs needs cgroup v2 mounted there"))),

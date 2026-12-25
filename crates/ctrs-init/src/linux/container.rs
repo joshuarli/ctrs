@@ -161,6 +161,7 @@ struct Prepared {
     /// links resolve inside it; None for a privileged container.
     system_paths: Option<super::hostopts::SystemPaths>,
     writable_cgroups: bool,
+    cgroupns_host: bool,
     shm: Shm,
     /// `--init`: PID 1 supervises the program instead of being it.
     init: bool,
@@ -395,6 +396,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         prepared.system_paths = Some(host.system_paths.clone().unwrap_or_default());
     }
     prepared.writable_cgroups = host.writable_cgroups;
+    prepared.cgroupns_host = host.cgroupns_host;
     prepared.console_size = host.console;
     prepared.domainname = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()).map(|d| d.as_bytes().to_vec());
     let mut netns = 0;
@@ -1086,6 +1088,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
         readonly_rootfs: flags & run_flags::READONLY_ROOTFS != 0,
         system_paths: None,
         writable_cgroups: false,
+        cgroupns_host: false,
         shm: Shm::Own(64 << 20),
         init: flags & run_flags::INIT != 0,
         host: HostApplied::default(),
@@ -1782,7 +1785,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     }
     let root = inroot::open_root(Path::new(".")).unwrap_or_else(|e| fail("enter rootfs", e));
     let root = root.as_fd();
-    mount_container_filesystems(p.privileged, p.writable_cgroups, &p.shm).unwrap_or_else(|e| fail("mount", e));
+    mount_container_filesystems(p).unwrap_or_else(|e| fail("mount", e));
     super::hostopts::make_nodes(root, &p.host.nodes).unwrap_or_else(|e| fail("devices", e));
     for (src, target) in &p.etc_files {
         bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
@@ -2044,7 +2047,8 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
 /// /dev/pts, /dev/shm, /dev/mqueue and a read-only cgroup view. Relative
 /// paths: the current directory is the container root. A privileged
 /// container gets the VM's devices and writable /sys and cgroups instead.
-fn mount_container_filesystems(privileged: bool, writable_cgroups: bool, shm: &Shm) -> io::Result<()> {
+fn mount_container_filesystems(p: &Prepared) -> io::Result<()> {
+    let privileged = p.privileged;
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let ro = if privileged { 0 } else { libc::MS_RDONLY };
     for d in [c"proc", c"sys", c"dev"] {
@@ -2103,7 +2107,7 @@ fn mount_container_filesystems(privileged: bool, writable_cgroups: bool, shm: &S
         sys::mkdir(d, 0o755);
     }
     sys::mount(c"devpts", c"dev/pts", c"devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5"))?;
-    match shm {
+    match &p.shm {
         Shm::Own(size) => {
             sys::mkdir(c"dev/shm", 0o755);
             let opts = CString::new(format!("mode=1777,size={}k", size.div_ceil(1024))).expect("no NUL");
@@ -2117,8 +2121,16 @@ fn mount_container_filesystems(privileged: bool, writable_cgroups: bool, shm: &S
     }
     sys::mount(c"mqueue", c"dev/mqueue", c"mqueue", nosuid_nodev_noexec, None)?;
     sys::mkdir(c"sys/fs/cgroup", 0o755);
-    let cgroups_ro = if writable_cgroups { 0 } else { ro };
-    sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", nosuid_nodev_noexec | cgroups_ro, None)?;
+    let flags = nosuid_nodev_noexec | if p.writable_cgroups { 0 } else { ro };
+    if p.cgroupns_host {
+        // A cgroup2 mount made in the host's cgroup namespace sets the
+        // options of the host's whole hierarchy, so this takes the mount
+        // that is there instead of making one.
+        sys::mount(c"/sys/fs/cgroup", c"sys/fs/cgroup", c"none", libc::MS_BIND, None)?;
+        sys::remount(c"sys/fs/cgroup", libc::MS_REMOUNT | libc::MS_BIND | flags)?;
+    } else {
+        sys::mount(c"cgroup2", c"sys/fs/cgroup", c"cgroup2", flags, None)?;
+    }
     Ok(())
 }
 

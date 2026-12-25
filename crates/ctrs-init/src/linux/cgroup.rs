@@ -168,6 +168,14 @@ fn pids(dir: &Path, out: &mut Vec<libc::pid_t>) {
     }
 }
 
+/// The options in force on a cgroup2 hierarchy, as mount data: those of the
+/// kernel's own options (`/sys/kernel/cgroup/features`) that a process's
+/// `mountinfo` shows on its cgroup2 mount.
+pub fn options_in_force(mountinfo: &str, features: &str) -> String {
+    let mounted = mountinfo.lines().find_map(|l| l.split_once(" - cgroup2 ")).and_then(|(_, rest)| rest.split_once(' ')).map_or("", |(_, options)| options);
+    mounted.split(',').filter(|o| features.lines().any(|f| f == *o)).collect::<Vec<_>>().join(",")
+}
+
 /// Every process in the cgroup and the ones below it, by PID.
 pub fn processes(dir: &Path) -> Vec<libc::pid_t> {
     let mut list = Vec::new();
@@ -185,6 +193,15 @@ mod tests {
         let psi = "some avg10=100.00 avg60=100.00 avg300=98.32 total=1712105326\nfull avg10=91.73 avg60=94.09 avg300=81.92 total=1200142082\n";
         assert_eq!(full_avg10(psi), Some(9173));
         assert_eq!(full_avg10("some avg10=1.00 avg60=0 avg300=0 total=1\n"), None, "no full line");
+    }
+
+    #[test]
+    fn options_in_force_are_the_kernels_own() {
+        let features = "nsdelegate\nfavordynmods\nmemory_localevents\nmemory_recursiveprot\n";
+        let table = |options: &str| format!("24 1 0:22 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n31 24 0:27 / /sys/fs/cgroup rw,nosuid,nodev,noexec shared:9 - cgroup2 cgroup2 {options}\n40 1 0:30 / /tmp rw - tmpfs tmpfs rw,nsdelegate\n");
+        assert_eq!(options_in_force(&table("rw,seclabel,nsdelegate,memory_recursiveprot"), features), "nsdelegate,memory_recursiveprot");
+        assert_eq!(options_in_force(&table("rw"), features), "");
+        assert_eq!(options_in_force("24 1 0:22 / /sys rw - sysfs sysfs rw,nsdelegate\n", features), "", "no cgroup2 mount");
     }
 
     #[test]
