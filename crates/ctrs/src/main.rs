@@ -75,6 +75,7 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if matches!(args.as_slice(), [flag] if flag == cli_long_version!()) {
         println!("ctrs {}, build {}", env!("CARGO_PKG_VERSION"), env!("CTRS_GIT_COMMIT"));
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) { println!("{FOOTER}"); }
         return ExitCode::SUCCESS;
     }
     #[cfg(unix)]
