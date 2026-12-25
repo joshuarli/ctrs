@@ -98,4 +98,31 @@ fn version_flag_prints_the_version_and_revision_offline() {
     let rest = text.strip_prefix(&format!("ctrs {}, build ", env!("CARGO_PKG_VERSION"))).unwrap();
     assert_eq!(rest.lines().count(), 1);
     assert!(!rest.trim().is_empty());
+
+    let shown = output_on_a_terminal(Command::new(env!("CARGO_BIN_EXE_ctrs")).arg("--version").env_clear());
+    let footer = shown.strip_prefix(&text).unwrap();
+    let help = Command::new(env!("CARGO_BIN_EXE_ctrs")).arg("--help").env_clear().output().unwrap();
+    assert!(footer.starts_with("Maintained by Joshua Li: https://github.com/joshuarli/ctrs\n"), "{footer}");
+    assert!(String::from_utf8(help.stdout).unwrap().ends_with(&format!("\n\n{footer}")), "{footer}");
+}
+
+fn output_on_a_terminal(command: &mut Command) -> String {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let (mut primary, mut secondary) = (-1, -1);
+    // SAFETY: both descriptors are valid out-pointers, and the optional name,
+    // termios and size arguments may be null.
+    let opened = unsafe { libc::openpty(&mut primary, &mut secondary, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty succeeded, so both descriptors are open and unowned.
+    let (primary, secondary) = unsafe { (OwnedFd::from_raw_fd(primary), OwnedFd::from_raw_fd(secondary)) };
+    let held = secondary.try_clone().unwrap();
+    let status = command.stdout(secondary).status().unwrap();
+    assert!(status.success(), "{status}");
+    let mut shown = vec![0; 4096];
+    let length = std::fs::File::from(primary).read(&mut shown).unwrap();
+    drop(held);
+    shown.truncate(length);
+    String::from_utf8(shown).unwrap().replace("\r\n", "\n")
 }
