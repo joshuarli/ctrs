@@ -484,8 +484,12 @@ if want namespaces; then
   eq net-container "$b_net" $D run --rm --network container:cs-b "$I" readlink /proc/self/ns/net
   eq net-none "lo" $D run --rm --network none "$I" sh -c "ip -o link | awk -F': ' '{print \$2}'"
   host_cg=$(host_ns cgroup)
+  cgroup_options() { $D run --rm "$I" awk '$3 == "cgroup2" { print $4 }' /proc/mounts; }
+  cg_options=$(cgroup_options)
   eq cgroupns-host "$host_cg" $D run --rm --cgroupns host "$I" readlink /proc/self/ns/cgroup
   matches cgroupns-host-path "^0::/.+" $D run --rm --cgroupns host "$I" cat /proc/self/cgroup
+  # A cgroup2 mount in the host's cgroup namespace sets the options of the host's hierarchy, which every container sees.
+  eq cgroupns-host-keeps-options "$cg_options" cgroup_options
   eq cgroupns-private "0::/" $D run --rm --cgroupns private "$I" cat /proc/self/cgroup
   eq cgroupns-inspect "private" $D inspect -f '{{.HostConfig.CgroupnsMode}}' cs-b
   host_user=$(host_ns user)
