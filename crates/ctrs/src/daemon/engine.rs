@@ -2073,8 +2073,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes `containers.json`. `--rm` containers are left out.
+    /// Writes `containers.json`. `--rm` containers are left out. Not to be
+    /// called with the state locked.
     fn save(&self) {
+        // Held from before the records are read, so the last writer has the
+        // newest: one that read first and wrote last put back what had
+        // changed meanwhile, and a container missing from the file is
+        // deleted with its data at the next start.
+        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let json = {
             let st = self.lock();
             let saved: Vec<Saved> = st
@@ -2104,7 +2110,6 @@ impl Engine {
             serde_json::to_vec(&saved)
         };
         let Ok(json) = json else { return };
-        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = self.records.with_extension("json.tmp");
         if let Err(e) = super::write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &self.records)) {
             crate::diag::error!("saving containers failed", error = e);
@@ -5412,6 +5417,27 @@ mod record_compat_tests {
         let engine = Engine::boot(ctrs_image::Store::open(root).unwrap()).unwrap();
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         engine
+    }
+
+    #[test]
+    fn a_save_that_waited_for_another_writes_what_changed_meanwhile() {
+        let root = std::env::temp_dir().join(format!("ctrs-save-order-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let other_writer = engine.saving.lock().unwrap();
+        let waiting = {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.save())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        engine.lock().containers.values_mut().next().unwrap().name = "renamed".into();
+        drop(other_writer);
+        waiting.join().unwrap();
+        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
+        assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
