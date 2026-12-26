@@ -718,7 +718,7 @@ impl Networks {
     /// See [`super::write_records`] for `must`.
     fn save(&self, must: bool) -> io::Result<()> {
         let user: Vec<&Network> = self.list.iter().filter(|n| !n.builtin()).collect();
-        super::write_records(&self.path, &serde_json::to_vec(&user)?, must)
+        super::write_records(&self.path, &serde_json::to_vec(&user)?, must).map(drop)
     }
 
     pub fn all(&self) -> &[Network] {

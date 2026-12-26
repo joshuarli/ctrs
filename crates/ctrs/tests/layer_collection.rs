@@ -161,6 +161,8 @@ struct Guest {
     removed: Mutex<Vec<String>>,
     /// While set, a start is not answered.
     starting: AtomicBool,
+    /// While set, new volumes are not filled.
+    filling: AtomicBool,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -214,6 +216,10 @@ impl Guest {
                     let used: HashSet<&str> = used.iter().collect();
                     self.layers.lock().unwrap().retain(|d| used.contains(d.as_str()));
                     continue;
+                }
+                Msg::Run(r) if r.mounts.iter().any(|m| m.contains("copyup")) && r.flags & ctrs_proto::run_flags::FILL_APART != 0 => {
+                    self.log("to fill");
+                    encoded(Msg::Error(ctrs_proto::VOLUMES_TO_FILL))
                 }
                 Msg::Run(r) => {
                     self.log("start");
@@ -270,6 +276,13 @@ impl Guest {
                 std::thread::sleep(Duration::from_millis(100));
                 self.log(if whole { "copied" } else { "cut short" });
                 encoded(Msg::CopyDone)
+            }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::FILL => {
+                assert!(c.mounts.iter().any(|m| m.contains("copyup")) && !c.layers.is_empty());
+                self.log("fill");
+                wait_until("the fill may end", || !self.filling.load(Ordering::SeqCst));
+                self.log("filled");
+                encoded(Msg::Ack)
             }
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
                 *self.asked.lock().unwrap() = c.id.to_owned();
@@ -368,6 +381,7 @@ impl Engine {
             log: Mutex::default(),
             asked: Mutex::default(),
             removed: Mutex::default(),
+            filling: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -590,6 +604,78 @@ fn a_collection_during_a_create_spares_its_layers() {
         engine.ok("DELETE", &format!("/containers/{image}"), b"");
         engine.layers_become(&["web"]);
     }
+}
+
+/// The guest fills a new volume from the image apart from the start, which
+/// waits for it, while other containers start.
+#[test]
+fn a_volume_being_filled_holds_up_no_other_container() {
+    let Some(engine) = Engine::start("fill", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Binds": ["new:/data"]}}).to_string();
+    engine.ok("POST", "/containers/create?name=filling", body.as_bytes());
+    engine.create("beside", "web");
+    engine.guest.filling.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        let start = s.spawn(|| engine.ok("POST", "/containers/filling/start", b""));
+        wait_until("the volume is being filled", || engine.guest.logged() == ["to fill", "fill"]);
+        engine.ok("POST", "/containers/beside/start", b"");
+        assert!(!start.is_finished());
+        engine.guest.filling.store(false, Ordering::SeqCst);
+        start.join().unwrap();
+    });
+    assert_eq!(engine.guest.logged(), ["to fill", "fill", "start", "started", "filled", "start", "started"]);
+}
+
+/// overlayfs stacks 500 directories, and a container's init layer is one.
+#[test]
+fn an_image_with_too_many_layers_is_refused_before_anything_is_made() {
+    let Some(engine) = Engine::start("many", ctrs_proto::PROTOCOL) else { return };
+    let names: Vec<String> = (0..=ctrs_proto::MAX_LAYERS).map(|n| format!("layer{n}")).collect();
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    engine.registry.push("over", &names);
+    names.pop();
+    // The same layer again is stacked once.
+    names.push(names[0]);
+    engine.registry.push("most", &names);
+    engine.pull("over");
+    engine.pull("most");
+    let body = |image: &str| json!({"Image": format!("{}:1", engine.image(image)), "HostConfig": {"NetworkMode": "none"}}).to_string();
+    let (status, why) = engine.request("POST", "/containers/create", body("over").as_bytes());
+    assert_eq!(status, 400, "{why}");
+    assert!(why.contains("has 500 layers, and a container can have at most 499"), "{why}");
+    let left = engine.ok("GET", "/containers/json?all=1", b"");
+    assert!(left.ends_with("\r\n\r\n[]\n"), "{left}");
+    engine.ok("POST", "/containers/create", body("most").as_bytes());
+}
+
+/// A large layer takes the guest seconds. Meanwhile containers whose layers it
+/// has are made and started, and nothing asked of the guest waits.
+#[test]
+fn a_layer_being_unpacked_holds_up_no_other_container() {
+    let Some(engine) = Engine::start("unpack", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.load("large");
+    *engine.guest.unanswered.lock().unwrap() = layer_digest("large");
+    std::thread::scope(|s| {
+        let create = s.spawn(|| engine.ok("POST", "/containers/create", json!({"Image": "large:1", "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes()));
+        wait_until("the layer is being unpacked", || engine.guest.has(&["large"]));
+        let (started, start) = std::sync::mpsc::channel();
+        let engine = &engine;
+        s.spawn(move || {
+            engine.create("beside", "web");
+            engine.ok("POST", "/containers/beside/start", b"");
+            let _ = started.send(());
+        });
+        let start = start.recv_timeout(Duration::from_secs(10));
+        let unpacking = !create.is_finished();
+        *engine.guest.unanswered.lock().unwrap() = String::new();
+        engine.guest.answer.notify_all();
+        create.join().unwrap();
+        assert!(start.is_ok() && unpacking, "the start waited for the other image's layer");
+    });
 }
 
 /// A pull its client leaves holds nothing after it: what it had unpacked

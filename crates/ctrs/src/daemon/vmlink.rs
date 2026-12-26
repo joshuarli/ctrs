@@ -45,7 +45,7 @@ pub enum Event<'a> {
     /// The agent reaped the process; its `Exited` follows its output.
     Reaped { id: &'a str },
     /// `oom` when the kernel killed a process in it for memory.
-    Exited { id: &'a str, code: i32, oom: bool },
+    Exited { id: &'a str, code: i32, oom: bool, carrier: Carrier },
     /// The guest measured what is on its disk: the lines of `Msg::Usage`,
     /// None if it failed.
     Measured(Option<&'a [String]>),
@@ -263,7 +263,7 @@ impl VmLink {
                     }
                     Ok(Msg::Exited(e)) => {
                         wins.close(e.id);
-                        on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
+                        on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed, carrier: Carrier::Shared });
                         continue;
                     }
                     Ok(Msg::Reaped { id }) => {
@@ -439,38 +439,41 @@ impl VmLink {
         }
     }
 
+    /// Sends a layer's blob over a connection of its own, and returns once
+    /// the guest has it unpacked. On the one that every request shares, the
+    /// answers to whatever is asked meanwhile would wait for that.
     pub fn send_layer(&self, digest: &str, media_type: &str, blob: &Path) -> io::Result<()> {
-        Self::fetch_reply(self.send_layer_defer(digest, media_type, blob)?)
-    }
-
-    pub fn send_layer_defer(&self, digest: &str, media_type: &str, blob: &Path) -> io::Result<std::sync::mpsc::Receiver<Reply>> {
-        let size = std::fs::metadata(blob)?.len();
-        self.post(|o| Msg::LayerBegin(LayerBegin { digest, media_type, size }).encode(o), Some((blob, size)))
+        let mut file = File::open(blob)?;
+        let size = file.metadata()?.len();
+        let begin = Msg::LayerBegin(LayerBegin { digest, media_type, size });
+        if !self.copy_port_streams() {
+            return Self::layer_reply(self.post(|o| begin.encode(o), Some((blob, size)))?);
+        }
+        let mut stream = self.open_stream(begin)?;
+        let sent = io::copy(&mut io::Read::by_ref(&mut file).take(size), &mut stream.file).and_then(|_| stream.file.write_all(&[ctrs_proto::LAYER_COMMIT]));
+        if let Err(e) = sent {
+            // The guest stops reading when it can't unpack the layer, and
+            // says why. If it still waits for the rest, this ends that.
+            // SAFETY: shutting down a socket we hold open.
+            unsafe { libc::shutdown(stream.file.as_raw_fd(), libc::SHUT_WR) };
+            return Err(stream.reply().err().filter(|why| why.kind() == io::ErrorKind::Other).unwrap_or(e));
+        }
+        stream.reply()
     }
 
     /// The same layer, but the guest reads the blob itself from `path` on
-    /// the virtiofs share — the store file, no copy and no vsock bytes.
+    /// the virtiofs share: the store file, no copy and no vsock bytes.
     #[cfg(target_os = "macos")]
     pub fn send_layer_fetch(&self, digest: &str, media_type: &str, path: &str, size: u64) -> io::Result<()> {
-        self.call(|o| Msg::LayerFetch(LayerFetch { path, digest, media_type, size }).encode(o), None).map(drop)
+        let fetch = Msg::LayerFetch(LayerFetch { path, digest, media_type, size });
+        if self.agent_protocol < ctrs_proto::COPY_PORT_FETCHES_SINCE {
+            return Self::layer_reply(self.post(|o| fetch.encode(o), None)?);
+        }
+        self.open_stream(fetch)?.reply()
     }
 
-    /// A `LayerFetch` whose reply the caller awaits later, so several
-    /// fetches can be in flight while the guest installs them in
-    /// parallel. Await with [`VmLink::fetch_reply`].
-    #[cfg(target_os = "macos")]
-    pub fn send_layer_fetch_defer(
-        &self,
-        digest: &str,
-        media_type: &str,
-        path: &str,
-        size: u64,
-    ) -> io::Result<std::sync::mpsc::Receiver<Reply>> {
-        self.post(|o| Msg::LayerFetch(LayerFetch { path, digest, media_type, size }).encode(o), None)
-    }
-
-    /// The verdict of a deferred [`VmLink::send_layer_fetch_defer`].
-    pub fn fetch_reply(rx: std::sync::mpsc::Receiver<Reply>) -> io::Result<()> {
+    /// The answer to a layer sent on the connection every request shares.
+    fn layer_reply(rx: std::sync::mpsc::Receiver<Reply>) -> io::Result<()> {
         match rx.recv() {
             Ok(Reply::Error(e)) => Err(io::Error::other(e)),
             Ok(_) => Ok(()),
@@ -495,7 +498,18 @@ impl VmLink {
         opts: &[String],
     ) -> io::Result<u32> {
         self.windows.open(id);
-        let r = self.call(|o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts), None).and_then(started);
+        let run = |flags| self.call(|o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, ctrs_proto::Net { ..net }, mounts, limits, caps, opts), None).and_then(started);
+        let mut r = run(flags | ctrs_proto::run_flags::FILL_APART);
+        if r.as_ref().is_err_and(|e| e.to_string() == ctrs_proto::VOLUMES_TO_FILL) {
+            // On a connection of its own, as everything asked of the guest
+            // meanwhile would wait for it. What fails there fails the start
+            // too, which says so in its own words.
+            let filled = self.open_copy_port(|o| ctrs_proto::encode_copy(o, ctrs_proto::copy_op::FILL, id, "", 0, layers, "", mounts)).and_then(|mut s| s.reply());
+            if let Err(e) = filled {
+                crate::diag::info!("volumes not filled before the start", id = id, error = e);
+            }
+            r = run(flags);
+        }
         if r.is_err() {
             self.windows.close(id);
         }
@@ -694,7 +708,7 @@ impl VmLink {
     }
 
     /// A connection to the agent's copy port opened with `first`, a
-    /// `LayerBegin` frame, for an agent that takes it.
+    /// `LayerBegin` or `LayerFetch` frame, for an agent that takes it.
     pub fn open_stream(&self, first: Msg<'_>) -> io::Result<CopyPortStream> {
         if !self.copy_port_streams() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the agent predates copy-port streams"));
@@ -859,8 +873,8 @@ mod tests {
         let (second_tx, second_rx) = mpsc::sync_channel(1);
         second_tx.send(Reply::LayerStored).unwrap();
         first_tx.send(Reply::Error("unpack failed".into())).unwrap();
-        assert_eq!(VmLink::fetch_reply(first_rx).unwrap_err().to_string(), "unpack failed");
-        VmLink::fetch_reply(second_rx).unwrap();
+        assert_eq!(VmLink::layer_reply(first_rx).unwrap_err().to_string(), "unpack failed");
+        VmLink::layer_reply(second_rx).unwrap();
     }
 
     #[test]
@@ -868,7 +882,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Reply::LayerStored).unwrap();
         drop(tx);
-        VmLink::fetch_reply(rx).unwrap();
+        VmLink::layer_reply(rx).unwrap();
     }
 
     #[test]
@@ -884,6 +898,6 @@ mod tests {
     fn disconnected_install_does_not_succeed_without_a_reply() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(tx);
-        assert_eq!(VmLink::fetch_reply(rx).unwrap_err().to_string(), "the VM stopped");
+        assert_eq!(VmLink::layer_reply(rx).unwrap_err().to_string(), "the VM stopped");
     }
 }

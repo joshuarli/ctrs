@@ -67,7 +67,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// the next request; a 15 host refuses a 16 agent.
 /// 17 added the mounts to [`CopySpec`], a trailing field a 16 agent ignores:
 /// it copies into a stopped container's root below its volumes.
-pub const PROTOCOL: u16 = 17;
+/// 18 added `LayerFetch` as the first frame on a [`COPY_PORT`] connection. A
+/// 17 agent answers it with `Error` there, and the host does not send it one.
+pub const PROTOCOL: u16 = 18;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -83,6 +85,10 @@ pub const VOLUME_REMOVED_SINCE: u16 = 16;
 /// The first protocol whose agent mounts a stopped container's volumes for a
 /// copy ([`CopySpec::mounts`]).
 pub const COPY_MOUNTS_SINCE: u16 = 17;
+
+/// The first protocol whose agent takes `LayerFetch` as the first frame on a
+/// [`COPY_PORT`] connection.
+pub const COPY_PORT_FETCHES_SINCE: u16 = 18;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -112,6 +118,10 @@ pub const DOUBT_UNMATCHED: &str = "unmatched";
 pub fn agent_supported(agent: u16) -> bool {
     (MIN_AGENT_PROTOCOL..=PROTOCOL).contains(&agent)
 }
+
+/// The most different layers an image may have: overlayfs stacks 500
+/// directories, and one is the container's init layer.
+pub const MAX_LAYERS: usize = 499;
 
 /// The byte a host sends after a streamed layer's last blob byte on a
 /// [`COPY_PORT`] connection, once the blob has passed its digest check: the
@@ -143,7 +153,8 @@ pub enum Msg<'a> {
     /// Host → guest: the layer blob is a file the guest reads itself over
     /// the Mac's virtiofs share (faster than the conn's byte stream).
     /// `path` is the guest-side absolute path under `/mnt/mac`. Answered
-    /// by `LayerStored` like `LayerBegin`, or `Error` when unreadable.
+    /// by `LayerStored` like `LayerBegin`, or `Error` when unreadable. Also
+    /// the first frame on a [`COPY_PORT`] connection (protocol 18).
     LayerFetch(LayerFetch<'a>),
     /// Host → guest: the next `size` raw bytes on the stream are this layer's
     /// blob. Answered by `LayerStored` or `Error`. Also the first frame on a
@@ -325,6 +336,10 @@ pub mod copy_op {
     /// `docker commit`: the writable layer as an OCI layer tar (whiteouts as
     /// `.wh.` files).
     pub const COMMIT: u8 = 6;
+    /// Fills the new volumes in `mounts` from the image of a container that
+    /// is about to start, with `layers`, and answers `Ack`. Asked for only
+    /// after [`super::VOLUMES_TO_FILL`].
+    pub const FILL: u8 = 7;
 }
 
 pub mod copy_flags {
@@ -511,7 +526,15 @@ pub mod run_flags {
     /// program as its child, forwards signals to it, reaps orphans and exits
     /// with the program's status, as tini does for Docker.
     pub const INIT: u32 = 1 << 16;
+    /// Start nothing and answer `Error` with [`super::VOLUMES_TO_FILL`] if a
+    /// new volume has yet to be filled from the image, which can take long
+    /// and would hold up every other answer. An agent from before
+    /// `copy_op::FILL` ignores this and fills it during the start.
+    pub const FILL_APART: u32 = 1 << 17;
 }
+
+/// What a `Run` with [`run_flags::FILL_APART`] fails with.
+pub const VOLUMES_TO_FILL: &str = "new volumes are to be filled first";
 
 /// Docker's default `MaskedPaths`: what leaks host memory or kernel
 /// addresses, hidden in every unprivileged container.

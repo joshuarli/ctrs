@@ -22,6 +22,7 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Accepts every pending copy and forks a child for each. `running` maps
 /// container ids to their init pids.
 pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+    let agent = std::process::id();
     loop {
         // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
         let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
@@ -36,7 +37,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
         // SAFETY: the child only uses what it inherited, then exits.
         match unsafe { sys::fork() } {
             Ok(0) => {
-                let code = match job(sock, running, paths) {
+                let code = match job(sock, running, paths, agent) {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("ctrs-init: copy: {e}");
@@ -53,7 +54,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
     }
 }
 
-fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
+fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     // Only the connection (and the console) stays open: the child must not
     // hold the agent's pipes, which would keep containers' stdin from closing.
@@ -67,12 +68,26 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     read_frame(&mut conn, &mut frame)?;
     let spec = match ctrs_proto::decode(&frame) {
         Ok(Msg::Copy(c)) => c,
-        Ok(Msg::LayerBegin(begin)) => return stream_layer(&mut conn, &begin, paths),
+        Ok(Msg::LayerBegin(begin)) => {
+            super::agent::end_with(agent);
+            return stream_layer(&mut conn, &begin, paths);
+        }
+        Ok(Msg::LayerFetch(fetch)) => {
+            super::agent::end_with(agent);
+            return fetch_layer(&mut conn, &fetch, paths);
+        }
         Ok(Msg::CollectLayers(keep)) => return collect_layers(&mut conn, keep, paths),
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
     let result = match spec.op {
+        copy_op::FILL => {
+            super::agent::end_with(agent);
+            return match own_mounts().and_then(|()| container::fill_volumes(paths, spec.id, spec.layers, spec.mounts)) {
+                Ok(()) => ack(&mut conn),
+                Err(e) => reply_error(&mut conn, &super::data_disk::explain(&e)),
+            };
+        }
         // These read the writable layer itself, next to the image's layers.
         copy_op::DIFF | copy_op::COMMIT => layer_job(&mut conn, &spec, paths),
         _ => {
@@ -93,6 +108,13 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     }
 }
 
+/// Gives this process mounts of its own, which disappear with it.
+fn own_mounts() -> io::Result<()> {
+    // SAFETY: unshare with a valid flag.
+    sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
+    sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)
+}
+
 /// Makes the container's root this process's `/`.
 fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
     let root = match running.iter().find(|(id, _)| *id == spec.id) {
@@ -105,10 +127,7 @@ fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) ->
             if spec.layers.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "no such container"));
             }
-            // A private namespace: the mount disappears with this process.
-            // SAFETY: unshare with a valid flag.
-            sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
-            sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)?;
+            own_mounts()?;
             container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
             std::path::PathBuf::from(".")
         }
@@ -836,13 +855,34 @@ fn writable_layer(dir: &std::path::Path, legacy: bool) -> io::Result<Vec<(std::p
 /// connection as `LayerBegin` is on the control connection.
 fn stream_layer(conn: &mut fs::File, begin: &ctrs_proto::LayerBegin<'_>, paths: &Paths) -> io::Result<()> {
     let started = std::time::Instant::now();
-    match super::layers::receive_stream(conn, begin, &paths.layers) {
+    let unpacked = super::layers::receive_stream(conn, begin, &paths.layers);
+    layer_stored(conn, begin.digest, started, unpacked)
+}
+
+/// Unpacks a layer whose blob is a whole file of the host's store on the
+/// Mac's share.
+fn fetch_layer(conn: &mut fs::File, fetch: &ctrs_proto::LayerFetch<'_>, paths: &Paths) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let unpacked = (|| {
+        let blob = fs::File::open(fetch.path)?;
+        let len = blob.metadata()?.len();
+        if len != fetch.size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("layer blob is {len} bytes, not {}", fetch.size)));
+        }
+        let begin = ctrs_proto::LayerBegin { digest: fetch.digest, media_type: fetch.media_type, size: fetch.size };
+        super::layers::receive_stream(&mut blob.chain(&[ctrs_proto::LAYER_COMMIT][..]), &begin, &paths.layers)
+    })();
+    layer_stored(conn, fetch.digest, started, unpacked)
+}
+
+fn layer_stored(conn: &mut fs::File, digest: &str, started: std::time::Instant, unpacked: io::Result<u64>) -> io::Result<()> {
+    match unpacked {
         Ok(unpacked_bytes) => {
             let mut out = Vec::new();
             Msg::LayerStored(ctrs_proto::LayerStored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64 }).encode(&mut out);
             conn.write_all(&out)
         }
-        Err(e) => reply_error(conn, &format!("unpack {}: {}", begin.digest, super::data_disk::explain(&e))),
+        Err(e) => reply_error(conn, &format!("unpack {digest}: {}", super::data_disk::explain(&e))),
     }
 }
 
@@ -853,10 +893,14 @@ fn collect_layers(conn: &mut fs::File, keep: ctrs_proto::StrList<'_>, paths: &Pa
     if !paths.handed_over && let Err(e) = super::layers::set_aside(&paths.layers, keep.iter()) {
         return reply_error(conn, &format!("collect layers: {}", super::data_disk::explain(&e)));
     }
+    ack(conn)?;
+    super::layers::delete_stale(&paths.layers)
+}
+
+fn ack(conn: &mut fs::File) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::Ack.encode(&mut out);
-    conn.write_all(&out)?;
-    super::layers::delete_stale(&paths.layers)
+    conn.write_all(&out)
 }
 
 fn reply_error(conn: &mut fs::File, msg: &str) -> io::Result<()> {
@@ -876,6 +920,79 @@ fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next agent clears the store first, and one that still unpacked
+    /// into it could install its layer with files missing.
+    #[test]
+    fn a_layers_unpacking_ends_with_its_agent() {
+        let dir = std::env::temp_dir().join(format!("ctrs-orphan-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        let paths = Paths { layers: dir.join("layers"), containers: dir.join("containers"), cgroup: dir.join("cgroup"), handed_over: false };
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("copies")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut host = std::os::unix::net::UnixStream::connect(dir.join("copies")).unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut begin = Vec::new();
+        Msg::LayerBegin(ctrs_proto::LayerBegin { digest: &format!("sha256:{}", "ab".repeat(32)), media_type: "application/vnd.oci.image.layer.v1.tar", size: 1 << 20 }).encode(&mut begin);
+        host.write_all(&begin).unwrap();
+        host.write_all(&[0; 512]).unwrap();
+        // SAFETY: the child is the agent: it forks one for the layer and ends.
+        let agent = unsafe { libc::fork() };
+        if agent == 0 {
+            accept(&listener.into(), &[], &paths);
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: plain waitpid on the child just forked.
+        unsafe { libc::waitpid(agent, std::ptr::null_mut(), 0) };
+        // Closed, or reset for what the child had not read.
+        let mut answer = Vec::new();
+        let ended = host.read_to_end(&mut answer).map_err(|e| e.kind());
+        assert!(matches!(ended, Ok(0) | Err(io::ErrorKind::ConnectionReset)), "it goes on without its agent: {ended:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On a connection of its own, as a layer streamed from the host is.
+    #[test]
+    fn a_layer_is_unpacked_from_the_macs_share() {
+        let dir = std::env::temp_dir().join(format!("ctrs-fetch-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        let paths = Paths { layers: dir.join("layers"), containers: dir.join("containers"), cgroup: dir.join("cgroup"), handed_over: false };
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        tar.append_data(&mut header, "hello", &b"world"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        fs::write(dir.join("blob"), &tar).unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let fetch = |size| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let path = dir.join("blob").display().to_string();
+            let fetch = ctrs_proto::LayerFetch { path: &path, digest: &digest, media_type: "application/vnd.oci.image.layer.v1.tar", size };
+            fetch_layer(&mut fs::File::from(OwnedFd::from(theirs)), &fetch, &paths).unwrap();
+            let mut frame = Vec::new();
+            read_frame(&mut fs::File::from(OwnedFd::from(ours)), &mut frame).unwrap();
+            match ctrs_proto::decode(&frame).unwrap() {
+                Msg::LayerStored(l) => Ok(l.unpacked_bytes),
+                Msg::Error(e) => Err(e.to_owned()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let size = tar.len() as u64;
+        for wrong in [size - 1, size + 1] {
+            assert_eq!(fetch(wrong), Err(format!("unpack {digest}: layer blob is {size} bytes, not {wrong}")));
+            assert!(!super::super::layers::present(&paths.layers, &digest));
+        }
+        assert_eq!(fetch(size), Ok(5));
+        assert_eq!(fs::read(super::super::layers::dir(&paths.layers, &digest).unwrap().join("hello")).unwrap(), b"world");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn copied_out_members_are_named_as_mobys_rebase_names_them() {
@@ -1090,7 +1207,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         if child == 0 {
             // As the agent does, whose working directory is the layer store.
-            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths));
+            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths, std::os::unix::process::parent_id()));
             // SAFETY: ends the child at once.
             unsafe { libc::_exit(served.is_err().into()) };
         }
@@ -1157,6 +1274,62 @@ mod tests {
         fs::write(volume.join("backup"), "of the volume").unwrap();
         let out = copy_with_stopped(&paths, copy_op::OUT, "/data/backup", &mounts, &[]);
         assert!(out.windows(13).any(|w| w == b"of the volume"), "{}", String::from_utf8_lossy(&out));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Before its container starts, which then finds nothing left to do, and
+    /// as it would have done it.
+    #[test]
+    fn new_volumes_are_filled_apart_from_the_start() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root for overlayfs");
+            eprintln!("skipped: needs root for overlayfs");
+            return;
+        }
+        let d = scratch("fill-apart").canonicalize().unwrap();
+        let paths = Paths { layers: d.join("layers"), containers: d.join("containers"), cgroup: d.join("cgroup"), handed_over: false };
+        let layer = paths.layers.join("a".repeat(64));
+        fs::create_dir_all(layer.join("data/sub")).unwrap();
+        fs::write(layer.join("data/seed"), "the image's").unwrap();
+        fs::write(layer.join("data/sub/deep"), "too").unwrap();
+        fs::set_permissions(layer.join("data"), std::os::unix::fs::PermissionsExt::from_mode(0o1770)).unwrap();
+        std::os::unix::fs::chown(layer.join("data"), Some(7), Some(8)).unwrap();
+        std::os::unix::fs::symlink("/data", layer.join("link")).unwrap();
+        fs::write(paths.layers.join(format!("{}.done", "a".repeat(64))), "").unwrap();
+        let volume = |name: &str| d.join("volumes").join(name).join("_data");
+        let lines: Vec<String> = [("top", "/link"), ("inner", "/data/sub"), ("nothing", "/absent/here"), ("used", "/data")].map(|(v, at)| format!("{}\t{at}\tcreate,copyup", volume(v).display())).into();
+        let to_fill = |lines: &[String]| {
+            let mut frame = Vec::new();
+            ctrs_proto::encode_copy(&mut frame, copy_op::FILL, "c1", "", 0, &[""; 0], "", lines);
+            let Ok(Msg::Copy(c)) = ctrs_proto::decode(&frame) else { panic!("{frame:?}") };
+            container::volumes_to_fill(c.mounts)
+        };
+        fs::create_dir_all(volume("used")).unwrap();
+        fs::write(volume("used").join("mine"), "").unwrap();
+        assert!(to_fill(&lines[..1]) && !to_fill(&lines[3..]) && !to_fill(&["/etc\t/data\t".into(), "\t/tmp\ttmpfs".into()]));
+
+        let mut done = Vec::new();
+        Msg::Ack.encode(&mut done);
+        assert_eq!(copy_with_stopped(&paths, copy_op::FILL, "", &lines, &[]), done);
+        let of = |name: &str| {
+            let mut names: Vec<String> = fs::read_dir(volume(name)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            let m = fs::metadata(volume(name)).unwrap();
+            (names.join(" "), m.mode() & 0o7777, m.uid(), m.gid())
+        };
+        assert_eq!(of("top"), ("seed sub".into(), 0o1770, 7, 8));
+        assert_eq!(of("inner"), ("deep".into(), 0o755, 0, 0));
+        assert_eq!((of("nothing").0, of("used").0), (String::new(), "mine".into()));
+        assert!(!to_fill(&lines[..2]), "the start would ask for it again");
+        assert!(!paths.containers.join("c1/upper/absent/here").exists(), "the start makes the mount points");
+
+        // One that was cut short goes on.
+        fs::write(volume("top").with_file_name(".filling"), "").unwrap();
+        fs::remove_file(volume("top").join("seed")).unwrap();
+        assert!(to_fill(&lines[..1]));
+        assert_eq!(copy_with_stopped(&paths, copy_op::FILL, "", &lines[..1], &[]), done);
+        assert_eq!((of("top").0.as_str(), to_fill(&lines[..1])), ("seed sub", false));
         fs::remove_dir_all(&d).unwrap();
     }
 

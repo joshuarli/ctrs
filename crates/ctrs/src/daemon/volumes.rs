@@ -58,7 +58,7 @@ impl Volumes {
 
     /// See [`super::write_records`] for `must`.
     fn save(&self, must: bool) -> io::Result<()> {
-        super::write_records(&self.path, &serde_json::to_vec(&self.list)?, must)
+        super::write_records(&self.path, &serde_json::to_vec(&self.list)?, must).map(drop)
     }
 
     pub fn all(&self) -> &[Volume] {

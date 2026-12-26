@@ -722,8 +722,7 @@ fn make_cgroup_parent(parent: &str) -> io::Result<()> {
 pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
-    // Lower dirs are relative to the agent's working directory (the layer
-    // store), which keeps the option string short enough for many layers.
+    // Relative to the agent's working directory, the layer store.
     let mut lower = String::with_capacity(image_layers.len() * 65);
     let mut seen = Vec::new();
     for digest in image_layers.iter() {
@@ -753,8 +752,7 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
         Some(init) => format!("{}:{lower}", init.display()),
         None => lower,
     };
-    let opts = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
-    sys::mount(c"overlay", &sys::cstr(&rootfs)?, c"overlay", 0, Some(&CString::new(opts)?))?;
+    super::overlay::mount(&lower, Some((&upper, &work)), &rootfs).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", rootfs.display())))?;
     Ok(rootfs)
 }
 
@@ -778,6 +776,37 @@ pub fn mount_stopped(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts:
         })?;
     }
     Ok(())
+}
+
+/// Whether a new volume among `mounts` has yet to be filled from the image,
+/// or seems so: the image may have nothing for it.
+pub fn volumes_to_fill(mounts: StrList<'_>) -> bool {
+    mounts.iter().filter_map(|m| Entry::parse(m).ok()).filter(|e| e.has("copyup")).any(|e| match e.driver() {
+        // Filled apart, it would be gone with the mount made for that.
+        Some(("tmpfs", ..)) => false,
+        Some(_) if !super::volmount::mounted(e.source) => true,
+        _ => unfilled(Path::new(e.source)),
+    })
+}
+
+/// Fills the new volumes among `mounts` from the image of a container that is
+/// not running, as its start would. For a process as [`mount_stopped`] is for.
+pub fn fill_volumes(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: StrList<'_>) -> io::Result<()> {
+    let rootfs = mount_rootfs(paths, id, image_layers)?;
+    let filled = (|| {
+        let lines: Vec<String> = mounts.iter().filter(|m| Entry::parse(m).is_ok_and(|e| e.has("copyup"))).map(without_propagation).collect();
+        let root = inroot::open_root(&rootfs)?;
+        for m in parse_mounts(&paths.layers, &mut ImageMounts::new(super::volmount::IMAGES), id, lines.iter().map(String::as_str))? {
+            let at = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
+            if m.dir && let (Some(volume), Ok(from)) = (&m.source, inroot::open(root.as_fd(), at, Last::Exists)) {
+                fill_volume(Path::new(std::ffi::OsStr::from_bytes(from.proc_path().to_bytes())), Path::new(std::ffi::OsStr::from_bytes(volume.to_bytes())))?;
+            }
+        }
+        Ok(())
+    })();
+    // The start mounts it again, and may come before this process is gone.
+    sys::umount(&rootfs)?;
+    filled
 }
 
 /// Why an exec did not start.
@@ -1347,7 +1376,7 @@ impl<'a> Entry<'a> {
         self.flags.contains(&flag)
     }
 
-    /// The image's layer digests, top first, and the subpath of it to mount
+    /// The image's layer digests, the bottom first, and the subpath of it to mount
     /// instead of all of it: an image mount (`--mount type=image`).
     fn image(&self) -> Option<(&'a str, Option<&'a str>)> {
         self.has("image").then(|| (self.tail.first().copied().unwrap_or_default(), self.tail.get(1).copied().filter(|s| !s.is_empty())))
@@ -1734,14 +1763,22 @@ const FILLING_FILE: &str = ".ctrs-filling";
 fn fill_volume(from: &Path, to: &Path) -> io::Result<()> {
     let volume = to.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a volume's data"))?;
     let _one_at_a_time = super::layers::lock_dir(volume)?;
-    let mark = volume.join(FILLING);
-    let empty = fs::read_dir(to).is_ok_and(|mut d| d.next().is_none());
-    if !from.is_dir() || !(empty || mark.exists()) {
+    if !from.is_dir() || !unfilled(to) {
         return Ok(());
     }
+    let mark = volume.join(FILLING);
     fs::File::create(&mark)?;
     copy_tree(from, to)?;
     fs::remove_file(&mark)
+}
+
+/// Whether the volume whose data is the directory `to` is new, or its fill
+/// was cut short.
+fn unfilled(to: &Path) -> bool {
+    match fs::read_dir(to) {
+        Ok(mut files) => files.next().is_none() || to.with_file_name(FILLING).exists(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Copies a directory tree keeping modes, owners and symlinks: what Docker
@@ -2815,7 +2852,7 @@ mod tests {
     }
 
     /// An image mount is the agent's to stack: read-only, from the image's
-    /// layers top first, with an optional directory or file of it alone.
+    /// layers as it lists them, with an optional directory or file of it alone.
     #[test]
     fn an_image_mount_keeps_its_layers_and_subpath_apart_from_a_drivers() {
         let image = super::Entry::parse("/run/ctrs/image-mounts/ab\t/img\tro,image\tsha256:11,sha256:22\tetc").unwrap();

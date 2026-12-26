@@ -204,7 +204,7 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
 /// a Linux host the next agent clears the layer store and may unpack the same
 /// layer; a child left from this one would write into that staging directory
 /// and could install it with files missing.
-fn end_with(agent: u32) {
+pub fn end_with(agent: u32) {
     // SAFETY: prctl takes no pointers here; it changes this child only.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     // The agent may have ended before the line above.
@@ -862,6 +862,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     pump_installs(&paths.layers, &mut install_queue, &mut install_waits, &mut done_jobs);
                     drain_outbox(&mut conn, &mut out, &mut outbox, &mut done_jobs)?;
                     continue;
+                }
+                Ok(Msg::Run(spec)) if spec.flags & ctrs_proto::run_flags::FILL_APART != 0 && container::volumes_to_fill(spec.mounts) => {
+                    Msg::Error(ctrs_proto::VOLUMES_TO_FILL).encode(&mut out);
                 }
                 Ok(Msg::Run(spec)) => {
                     // A container that wants the network must not start before the

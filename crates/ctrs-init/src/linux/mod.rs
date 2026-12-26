@@ -18,6 +18,7 @@ mod layers;
 mod memory;
 mod net;
 mod netlink;
+mod overlay;
 mod owner;
 mod pid1;
 mod ps;

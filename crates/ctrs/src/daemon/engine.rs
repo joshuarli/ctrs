@@ -19,7 +19,7 @@ use ctrs_proto::run_flags;
 
 use super::network::Networks;
 use super::output::{self, Attached, Output, Reader};
-use super::vmlink::{Event, VmLink};
+use super::vmlink::{Carrier, Event, VmLink};
 
 const MEMORY_HEADROOM: u64 = 256 << 20;
 const MEMORY_FLOOR: u64 = 256 << 20;
@@ -1108,6 +1108,16 @@ pub fn stop_wait(secs: i64) -> Duration {
     if secs < 0 { Duration::from_secs(365 * 86_400) } else { Duration::from_secs(secs as u64) }
 }
 
+/// Refuses an image with more layers than the guest can stack.
+pub(super) fn few_enough_layers(image: &Image) -> Result<(), Error> {
+    // The same layer twice, often the empty one, is stacked once.
+    let layers = image.layers.iter().map(|l| &l.digest).collect::<std::collections::HashSet<_>>().len();
+    if layers > ctrs_proto::MAX_LAYERS {
+        return Err(Error::BadRequest(format!("image {} has {layers} layers, and a container can have at most {}", image.name, ctrs_proto::MAX_LAYERS)));
+    }
+    Ok(())
+}
+
 /// Every layer a container uses: its image's, and those of the images it
 /// mounts (`--mount type=image`).
 fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
@@ -1158,6 +1168,10 @@ impl Drop for CopyHold<'_> {
         self.engine.changed.notify_all();
     }
 }
+
+/// How many layers the guest unpacks at once for the containers and images
+/// that wait for them, which bounds the memory and the disk's queue they take.
+const LAYERS_AT_ONCE: usize = 4;
 
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
 /// manifest is read, or unpack a layer now in the store. `streamed` is the
@@ -1251,6 +1265,16 @@ enum Collecting {
     Again,
 }
 
+/// What the last writes put in `containers.json`.
+#[derive(Default)]
+struct Saves {
+    /// How many of the saves asked for it has.
+    has: u64,
+    /// The file, or nothing when a power cut may still undo its last write:
+    /// the next save then writes it again, changed or not.
+    json: Vec<u8>,
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// Locked before `volumes` where both are.
@@ -1291,7 +1315,8 @@ pub struct Engine {
     layer_vfs: std::sync::atomic::AtomicBool,
     records: PathBuf,
     /// Serialises writes of `containers.json`.
-    saving: Mutex<()>,
+    saving: Mutex<Saves>,
+    saves_asked: std::sync::atomic::AtomicU64,
     me: OnceLock<Weak<Engine>>,
     /// Containers whose restart policy would have started them when the
     /// daemon came up, held because ctrs was stopped (Start starts them) or
@@ -1638,7 +1663,8 @@ impl Engine {
             unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
-            saving: Mutex::new(()),
+            saving: Mutex::new(Saves::default()),
+            saves_asked: std::sync::atomic::AtomicU64::new(0),
             me: OnceLock::new(),
             held_restarts: Mutex::new(Vec::new()),
             ceiling: std::sync::atomic::AtomicU64::new(ceiling),
@@ -2222,20 +2248,27 @@ impl Engine {
     }
 
     /// Writes `containers.json`. `--rm` containers are left out. Not to be
-    /// called with the state locked.
+    /// called with the state locked, and only once the change is made.
     fn try_save(&self) -> io::Result<()> {
         self.write_records(false)
     }
 
     fn write_records(&self, must: bool) -> io::Result<()> {
+        let this = self.saves_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         // Held from before the records are read, so the last writer has the
         // newest: one that read first and wrote last put back what had
         // changed meanwhile, and a container missing from the file is
         // deleted with its data at the next start.
-        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        // Each write waits for the disk, so those that waited here for one
+        // share the next: it has every change made before its save was asked.
+        if saved.has >= this {
+            return Ok(());
+        }
+        let asked = self.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
         let json = {
             let st = self.lock();
-            let saved: Vec<Saved> = st
+            let containers: Vec<Saved> = st
                 .containers
                 .values()
                 .filter(|c| !c.spec.auto_remove)
@@ -2259,9 +2292,14 @@ impl Engine {
                     endpoint_networks: c.endpoint_networks.clone(),
                 })
                 .collect();
-            serde_json::to_vec(&saved)
+            serde_json::to_vec(&containers)
         };
-        super::write_records(&self.records, &json?, must)
+        let mut json = json?;
+        if json != saved.json && !super::write_records(&self.records, &json, must)? {
+            json.clear();
+        }
+        *saved = Saves { has: asked, json };
+        Ok(())
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
@@ -2297,7 +2335,7 @@ impl Engine {
                     e.attached.reaped(at);
                 }
             }
-            Event::Exited { id, code, oom } => {
+            Event::Exited { id, code, oom, carrier } => {
                 let mut st = self.lock();
                 if let Some(e) = st.execs.get_mut(id) {
                     e.running = false;
@@ -2415,7 +2453,13 @@ impl Engine {
                 }
                 self.changed.notify_all();
                 if persist {
-                    self.save();
+                    // Not on the connection that all share: every container's
+                    // output and every answer would wait for the disk, once
+                    // for each of the containers that exit together.
+                    let apart = if carrier == Carrier::Shared { self.me.get().and_then(Weak::upgrade) } else { None };
+                    if apart.is_none_or(|me| std::thread::Builder::new().name("ctrs-exit-save".into()).spawn(move || me.save()).is_err()) {
+                        self.save();
+                    }
                 }
                 if let (Some((delay, exits)), Some(me)) = (restart_in, self.me.get().and_then(Weak::upgrade)) {
                     let id = id.to_owned();
@@ -2476,7 +2520,6 @@ impl Engine {
                 drop(closed);
                 self.changed.notify_all();
                 if !self.expected_vm_stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.save();
                     crate::diag::error!("the VM stopped unexpectedly; the next request boots a new one");
                     if let Some(tail) = vm_console_tail(self.store.root()) {
                         crate::diag::error!("the guest console tail", tail = tail);
@@ -2485,6 +2528,8 @@ impl Engine {
                     if let Ok(mut link) = self.link.try_lock() {
                         *link = None;
                     }
+                    // After that: requests meet the dead one until then.
+                    self.save();
                     // The VM dying is a daemon restart for its containers:
                     // the ones that were running come back under their
                     // restart policy once a fresh VM boots, and `--rm` ones
@@ -2732,63 +2777,61 @@ impl Engine {
     }
 
     /// Sends the guest every layer of these (digest, media type) it doesn't
-    /// have unpacked, from the blob store. Share-eligible fetches go out
-    /// without waiting so the guest's parallel installs overlap; replies
-    /// are FIFO, so all `has_layer` queries run before the first fetch.
+    /// have unpacked, from the blob store.
     fn ensure_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
         self.ensure_layers_with(layers, &|_, _| {})
     }
 
     /// [`Engine::ensure_layers`], telling `on` when each layer goes to the
     /// guest and when the guest has it, now or from before.
-    fn ensure_layers_with<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
-        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+    fn ensure_layers_with<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>, on: &(dyn Fn(&str, LayerUnpack) + Sync)) -> io::Result<()> {
         let vm = self.vm()?;
-        let mut missing = Vec::new();
+        // Each once: two unpackings of one layer would only race.
         let mut seen = std::collections::HashSet::new();
-        for (digest, media_type) in layers {
-            // All queries before any fetch: replies are FIFO, so a query
-            // sent after a fetch would wait behind that fetch's install.
-            // Dedup by digest: two fetches for one layer would race the
-            // same `.tmp-<digest>` staging directory in the guest.
-            if !seen.insert(digest.to_owned()) {
-                continue;
-            }
+        let mut missing = Vec::new();
+        for (digest, media_type) in layers.filter(|(digest, _)| seen.insert(*digest)) {
             if vm.has_layer(digest)? {
                 on(digest, LayerUnpack::Done);
             } else {
-                missing.push((digest.to_owned(), media_type.to_owned()));
+                missing.push((digest, media_type));
             }
         }
-        let send = || -> io::Result<()> {
-            let mut deferred = Vec::new();
-            for (digest, media_type) in &missing {
-                on(digest, LayerUnpack::Started);
-                let pending = if cfg!(target_os = "linux") {
-                    Some(vm.send_layer_defer(digest, media_type, &self.store.blob_path(digest)?)?)
-                } else {
-                    self.defer_layer_fetch(&vm, digest, media_type)?
-                };
-                if let Some(rx) = pending {
-                    deferred.push((digest.clone(), media_type.clone(), rx));
-                    continue;
+        // Only now, so that a container whose layers are all there does not
+        // wait for the image that another one unpacks.
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = Mutex::new(None);
+        let send = || {
+            while let Some((digest, media_type)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                // It may have come while this waited for the lock.
+                let sent = vm.has_layer(digest).and_then(|there| {
+                    if there {
+                        return Ok(());
+                    }
+                    on(digest, LayerUnpack::Started);
+                    self.push_layer(&vm, digest, media_type)
+                });
+                match sent {
+                    Ok(()) => on(digest, LayerUnpack::Done),
+                    Err(e) => {
+                        next.store(missing.len(), std::sync::atomic::Ordering::SeqCst);
+                        failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                    }
                 }
-                self.push_layer(digest, media_type)?;
-                on(digest, LayerUnpack::Done);
             }
-            for (digest, media_type, rx) in deferred {
-                if VmLink::fetch_reply(rx).is_err() {
-                    self.push_layer(&digest, &media_type)?;
-                }
-                on(&digest, LayerUnpack::Done);
-            }
-            Ok(())
         };
-        let sent = send();
-        if !missing.is_empty() {
-            self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        sent
+        std::thread::scope(|s| {
+            for _ in 1..missing.len().min(LAYERS_AT_ONCE) {
+                // One that doesn't start leaves its share to the others.
+                let _ = std::thread::Builder::new().name("ctrs-layer".into()).spawn_scoped(s, send);
+            }
+            send();
+        });
+        self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
     }
 
     /// The bytes each layer the guest has unpacked takes, by blob digest,
@@ -2816,7 +2859,7 @@ impl Engine {
     /// earlier ones unpack go to the guest together. `on` hears when each
     /// layer goes to the guest and when the guest has it; after a failure
     /// no more are sent and the first error is returned.
-    pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
+    pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &(dyn Fn(&str, LayerUnpack) + Sync)) -> io::Result<()> {
         let mut failed = None;
         while let Ok(first) = downloads.recv() {
             let mut batch: Vec<(String, String)> = Vec::new();
@@ -2934,38 +2977,10 @@ impl Engine {
         Some((path, size))
     }
 
-    /// A `LayerFetch` sent without waiting for its install verdict, for
-    /// pipelined deploys. Send failures latch the share path off like a
-    /// failed fetch does.
-    fn defer_layer_fetch(
-        &self,
-        vm: &VmLink,
-        digest: &str,
-        media_type: &str,
-    ) -> io::Result<Option<std::sync::mpsc::Receiver<super::vmlink::Reply>>> {
-        #[cfg(target_os = "macos")]
-        if let Some((path, size)) = self.layer_fetch_target(digest) {
-            return match vm.send_layer_fetch_defer(digest, media_type, &path, size) {
-                Ok(rx) => {
-                    crate::diag::debug!("layer fetch deferred", digest = &digest[..digest.len().min(19)], mib = size >> 20);
-                    Ok(Some(rx))
-                }
-                Err(e) => {
-                    crate::diag::info!("layer fetch send failed; streaming instead", error = e);
-                    self.layer_vfs.store(false, std::sync::atomic::Ordering::Relaxed);
-                    Ok(None)
-                }
-            };
-        }
-        let _ = (vm, digest, media_type);
-        Ok(None)
-    }
-
     /// One layer into the guest: read from the store blob over the
     /// virtiofs share when it takes it (several times the conn's rate,
     /// and the file is already there), else streamed on the conn.
-    fn push_layer(&self, digest: &str, media_type: &str) -> io::Result<()> {
-        let vm = self.vm()?;
+    fn push_layer(&self, vm: &VmLink, digest: &str, media_type: &str) -> io::Result<()> {
         let blob = self.store.blob_path(digest)?;
         #[cfg(target_os = "macos")]
         if let Some((path, size)) = self.layer_fetch_target(digest) {
@@ -3039,6 +3054,7 @@ impl Engine {
     /// can't be written, as on a full disk: the next start of the engine
     /// deletes a container that isn't in the file, with its data.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
+        few_enough_layers(image)?;
         // Until the container's record names them.
         let lease = self.store.lease();
         for l in &image.layers {
@@ -4457,22 +4473,43 @@ impl Engine {
         self.emit_container("kill", &id, &[("signal", sig.to_string())]);
         self.vm()?.kill(&id, sig)?;
         let deadline = std::time::Instant::now() + timeout;
+        let mut late = false;
         let mut st = self.lock();
         while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                drop(st);
-                self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-                self.vm()?.kill(&id, libc::SIGKILL as u32)?;
-                self.abandon_output(&id);
-                self.emit_container("stop", &id, &[]);
-                return Ok(());
+                late = true;
+                break;
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         drop(st);
+        if late {
+            self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
+            self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+            self.abandon_output(&id);
+        }
+        self.wait_recorded(&id);
         self.emit_container("stop", &id, &[]);
         Ok(())
+    }
+
+    /// Like Docker: a stop or a SIGKILL returns only once the exit is
+    /// recorded, so an immediate inspect, start or rm sees the container
+    /// stopped, and so does the engine after a power cut.
+    fn wait_recorded(&self, id: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut st = self.lock();
+        while st.containers.get(id).is_some_and(|c| c.status == Status::Running) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                crate::diag::warn!("a container was still running 10 seconds after it was killed", id = &id[..12.min(id.len())]);
+                break;
+            }
+            st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(st);
+        self.save();
     }
 
     /// The container, and with it its execs, was killed or removed, or the
@@ -4525,19 +4562,9 @@ impl Engine {
         }
         self.emit_container("kill", &id, &[("signal", signal.to_string())]);
         self.vm()?.kill(&id, signal)?;
-        // Like Docker: a SIGKILL returns only once the exit is recorded, so
-        // an immediate inspect, start or rm sees the container stopped.
         if signal == libc::SIGKILL as u32 {
             self.abandon_output(&id);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let mut st = self.lock();
-            while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
-            }
+            self.wait_recorded(&id);
         }
         Ok(())
     }
@@ -4960,6 +4987,8 @@ impl Engine {
             }
             vm.wait_removals(Duration::from_secs(1));
         }
+        // The exits above, which may still be on their way to the file.
+        self.save();
         self.end_event_streams();
     }
 
@@ -5621,7 +5650,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
+    use super::{Carrier, Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -5744,6 +5773,112 @@ mod record_compat_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Fifty containers started at once ask for fifty saves, each a wait for
+    /// the disk: those that waited for one write share the next.
+    #[test]
+    fn a_save_whose_change_is_in_the_file_does_not_write_it_again() {
+        let root = std::env::temp_dir().join(format!("ctrs-save-shared-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let asked = || engine.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
+        let mut other_writer = engine.saving.lock().unwrap();
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let engine = engine.clone();
+                std::thread::spawn(move || engine.try_save())
+            })
+            .collect();
+        while asked() < before + 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // As if the other writer had read the state after all three asked.
+        other_writer.has = asked();
+        std::fs::remove_file(root.join("containers.json")).unwrap();
+        drop(other_writer);
+        for save in waiting {
+            save.join().unwrap().unwrap();
+        }
+        assert!(!root.join("containers.json").exists(), "written again");
+        engine.try_save().unwrap();
+        assert!(root.join("containers.json").exists(), "a later save is not written");
+        std::fs::remove_file(root.join("containers.json")).unwrap();
+        engine.try_save().unwrap();
+        assert!(!root.join("containers.json").exists(), "the same file is written again");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder that can't be opened can't be flushed. The save is done all
+    /// the same, but the next one writes the file again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_a_power_cut_may_undo_is_written_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ctrs-save-again-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        engine.lock().containers.values_mut().next().unwrap().name = "renamed".into();
+        // SAFETY: a plain getter.
+        let uid = match unsafe { libc::geteuid() } {
+            0 => 65534,
+            own => own,
+        };
+        std::os::unix::fs::chown(&root, Some(uid), None).unwrap();
+        let mode = |mode| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        let saved = || {
+            let _ = std::fs::remove_file(root.join("containers.json"));
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                // SAFETY: changes how this thread alone is checked, and takes
+                // from root what lets it open every folder.
+                unsafe { libc::setfsuid(uid) };
+                engine.try_save()
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            root.join("containers.json").exists()
+        };
+        mode(0o300);
+        let unsure = [saved(), saved()];
+        mode(0o700);
+        assert_eq!((unsure, saved(), saved()), ([true, true], true, false));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// On the connection that every container shares, an exit's save must not
+    /// hold up what comes after it.
+    #[test]
+    fn an_exit_on_the_shared_connection_does_not_wait_for_the_disk() {
+        let root = std::env::temp_dir().join(format!("ctrs-exit-save-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        engine.lock().containers.values_mut().next().unwrap().status = Status::Running;
+        let slow_disk = engine.saving.lock().unwrap();
+        let (done, handled) = std::sync::mpsc::channel();
+        let link = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                engine.on_event(Event::Exited { id: &"a".repeat(64), code: 7, oom: false, carrier: Carrier::Shared });
+                let _ = done.send(());
+            })
+        };
+        let handled = handled.recv_timeout(Duration::from_secs(5));
+        drop(slow_disk);
+        link.join().unwrap();
+        handled.expect("the exit waited for the disk");
+        engine.wait_recorded(&"a".repeat(64));
+        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
+        assert_eq!((saved[0].status, saved[0].exit_code), (Status::Exited, 7));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `echo two | docker start -ai web`, for a container that ran before: the
     /// client attaches and sends its input before it asks for the start.
     #[test]
@@ -5763,7 +5898,7 @@ mod record_compat_tests {
         engine.close_stdin(&id, first).unwrap();
         assert_eq!(held(), (b"one".to_vec(), true));
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
-        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        engine.on_event(Event::Exited { id: &id, code: 0, oom: false, carrier: Carrier::Own });
         assert_eq!(held(), (Vec::new(), false), "the next run would read the last one's input");
         // The first run's client is still there, and closes only now.
         assert_eq!(engine.input(&id, first, b"late").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
@@ -5800,7 +5935,7 @@ mod record_compat_tests {
                 let c = st.containers.get_mut(&first).unwrap();
                 (c.status, c.spec.auto_remove) = (Status::Running, true);
                 drop(st);
-                engine.on_event(Event::Exited { id: &first, code: 0, oom: false });
+                engine.on_event(Event::Exited { id: &first, code: 0, oom: false, carrier: Carrier::Own });
             } else {
                 // Without a guest to delete the container's files.
                 assert!(engine.remove(&first, false, true).is_err());
@@ -6481,7 +6616,7 @@ mod stamp_and_exec_tests {
         waiting.join().unwrap();
         let waited = reaped.elapsed();
         assert!(waited >= output::GRACE - Duration::from_millis(50) && waited < output::GRACE + Duration::from_secs(2), "held for {waited:?}");
-        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false });
+        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false, carrier: Carrier::Own });
         assert_eq!(engine.with_exec("slow", |e| e.exit_code).unwrap(), Some(3));
         let mut slow = slow;
         assert_eq!(slow.by_ref().map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
