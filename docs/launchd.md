@@ -96,6 +96,11 @@ The engine needs root on Linux (namespaces, cgroups v2):
 sudo ctrs daemon
 ```
 
+Run it with the same data directory every time: `CTRS_DATA_DIR`, or
+`.local/share/ctrs/data` in the home directory that `sudo` sets, which a
+unit may not share. An engine with another one is refused; see
+[One data directory on a Linux host](install.md#one-data-directory-on-a-linux-host).
+
 If you want it supervised, write your own unit — for example a systemd
 service — but ctrs does not require systemd and ships no unit file. A
 minimal example is at the bottom of this file; it is an example, not an

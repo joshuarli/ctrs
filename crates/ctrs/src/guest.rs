@@ -40,6 +40,10 @@ pub struct BootOptions {
     pub memory_mib: Option<u64>,
     /// The VM's CPUs; 2 if not set.
     pub cpus: Option<usize>,
+    /// The engine's data directory: on a Linux host its agent refuses data
+    /// that belongs to another's records.
+    #[cfg(target_os = "linux")]
+    pub records: PathBuf,
     /// Opt-in guest kernel features; the default boots the 4 KiB kernel with
     /// no huge pages reserved and one NUMA node.
     pub kernel: KernelOptions,
@@ -203,6 +207,7 @@ impl Guest {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            env: vec![(ctrs_proto::RECORDS_ID_ENV, records_id(&opts.records)?.into()), (ctrs_proto::RECORDS_DIR_ENV, opts.records.canonicalize()?.into())],
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
@@ -273,6 +278,7 @@ impl Guest {
         };
         guest.hello = match guest.read()? {
             Msg::Hello(h) => h,
+            Msg::Error(why) => return Err(io::Error::other(why.to_owned())),
             other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
         };
         // The agent comes from the same install, so an unsupported version means
@@ -374,6 +380,34 @@ fn agent_binary() -> PathBuf {
         return PathBuf::from(p);
     }
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ctrs-init"))).unwrap_or_else(|| PathBuf::from("ctrs-init"))
+}
+
+/// The id of the records in an engine's data directory, made the first time.
+#[cfg(target_os = "linux")]
+fn records_id(dir: &std::path::Path) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(ctrs_proto::RECORDS_ID_FILE);
+    let read = || std::fs::read_to_string(&path).map(|id| id.trim().to_owned());
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let id = match read() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut b = [0u8; 16];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+            let tmp = path.with_extension("id.tmp");
+            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(named)?;
+            file.write_all(format!("{}\n", b.iter().map(|b| format!("{b:02x}")).collect::<String>()).as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            std::fs::File::open(dir)?.sync_all()?;
+            read()
+        }
+        id => id,
+    }
+    .map_err(named)?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other(format!("{} holds no engine id: restore it, or delete it for a new one", path.display())));
+    }
+    Ok(id)
 }
 
 /// The VM's data disk image in a data root.

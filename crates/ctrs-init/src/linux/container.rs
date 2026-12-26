@@ -60,6 +60,9 @@ pub struct Paths {
     pub layers: PathBuf,
     pub containers: PathBuf,
     pub cgroup: PathBuf,
+    /// The data was handed to this engine by hand ([`super::owner`]): what it
+    /// has no record of stays.
+    pub handed_over: bool,
 }
 
 /// A process the agent started: a container's PID 1, or an exec.

@@ -80,6 +80,8 @@ A removal drops the volume's record, then has the guest delete the data (`Engine
 
 `vm.json` (CPUs/memory) lives in the diag state dir; the image/VM data root is `CTRS_DATA_DIR` or `~/.local/share/ctrs/data` (0700, enforced on open). No migration planned; `CTRS_*` env vars stay compatible (D2). `CTRS_STATE_DIR` redirects the diag state dir for tests and `CTRS_DATA_DIR` for all image/VM state (`docs/decisions.md`).
 
+On a Linux host the agent's data is always under `/var/lib/ctrs`, so `CTRS_DATA_DIR` moves the records away from it. The daemon gives its data directory an id (`engine.id`) and starts the agent with the directory and the id in its environment. The agent keeps them in `/var/lib/ctrs/owner` and refuses others (`owner.rs` in `ctrs-init`) before it waits for the running agent's lock, and again under the lock, before it sweeps, deletes or says `Hello`. The daemon gets `Error` in place of `Hello` and returns its text to whoever needed the engine. In a VM the data disk is in the data directory, so none of this runs there.
+
 ## Restart policy
 
 `--restart always|unless-stopped|on-failure` re-runs an exited container after a delay of `RESTART_BASE << min(restart_count, 10)`, capped at `RESTART_CAP` (100 ms … 60 s, `engine.rs`). `restart_count` is persisted in `containers.json`, so it survives a daemon restart; it is zeroed by `docker start` (and `ctrs start`), and by any run that exits with code 0 — computed after this exit's backoff, so a crash loop grows to the cap and a clean run starts again from the base delay. `on-failure` additionally honors `--restart-max-retries`; `unless-stopped` and `always` re-run even after an exit code 0. Pinned by `conformance/failure.sh` S8 (RestartCount ≥ 2 under a crash loop).
@@ -110,6 +112,7 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Unit/integration | `cargo test --workspace` |
 | Engine round-trip | `conformance/smoke.sh` |
 | Layer collection | `cargo test -p ctrs --test layer_collection` (the daemon, a registry and a guest agent played by the test; Linux, root), `ctrs-init` `layers::tests` and `copy` tests |
+| Two data directories on a Linux host | `cargo test -p ctrs-init --test two_data_directories` (real daemons and agent in namespaces of their own; root), `ctrs-init` `owner::tests` |
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |
