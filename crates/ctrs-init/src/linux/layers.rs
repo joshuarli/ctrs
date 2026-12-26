@@ -419,29 +419,11 @@ fn decoded<'a>(blob: &'a mut (impl Read + Send), media_type: &str, compressed: u
     let inner: Box<dyn Read + Send + 'a> = if media_type.ends_with("gzip") {
         Box::new(flate2::read::MultiGzDecoder::new(buffered))
     } else if media_type.ends_with("zstd") {
-        Box::new(
-            ruzstd::decoding::StreamingDecoder::new(zstd_data_frame(buffered)?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd: {e}")))?,
-        )
+        Box::new(ctrs_zstd::Decoder::new(buffered)?)
     } else {
         Box::new(buffered)
     };
     Ok(Capped { inner, left: expansion_cap(compressed) })
-}
-
-fn zstd_data_frame(mut stream: impl Read) -> io::Result<impl Read> {
-    let mut prefix = [0; 4];
-    loop {
-        stream.read_exact(&mut prefix)?;
-        if u32::from_le_bytes(prefix) & 0xffff_fff0 != 0x184d_2a50 {
-            return Ok(io::Cursor::new(prefix).chain(stream));
-        }
-        stream.read_exact(&mut prefix)?;
-        let size = u64::from(u32::from_le_bytes(prefix));
-        if io::copy(&mut (&mut stream).take(size), &mut io::sink())? != size {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zstd skippable frame"));
-        }
-    }
 }
 
 /// Unpacks a layer tarball, translating OCI whiteouts into the form overlayfs
@@ -1276,5 +1258,34 @@ mod tests {
         assert!(expansion_cap(gzip_len) > RepeatedLayer::len());
         let mut blob = flate2::read::GzEncoder::new(RepeatedLayer::new(), flate2::Compression::none());
         assert_eq!(same_bytes(decoded(&mut blob, GZIP, gzip_len).unwrap(), RepeatedLayer::new()).unwrap(), RepeatedLayer::len());
+    }
+
+    /// Podman's zstd:chunked starts a frame with each file: a layer had its
+    /// first file alone, and nothing said that the others were missing.
+    #[test]
+    fn every_frame_of_a_zstd_layer_is_unpacked() {
+        let root = scratch("zstd-frames");
+        let names = ["one", "two", "three"];
+        let blob: Vec<u8> = names
+            .iter()
+            .map(|name| {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(name.len() as u64);
+                h.set_mode(0o644);
+                h.set_uid(0);
+                h.set_gid(0);
+                h.set_mtime(0);
+                let mut b = tar::Builder::new(Vec::new());
+                b.append_data(&mut h, name, name.as_bytes()).unwrap();
+                b.get_ref().clone()
+            })
+            .chain([vec![0; 1024]])
+            .flat_map(|part| ruzstd::encoding::compress_to_vec(&part[..], ruzstd::encoding::CompressionLevel::Fastest))
+            .collect();
+        receive(&mut &blob[..], &LayerBegin { digest: D1, media_type: ZSTD, size: blob.len() as u64 }, &root).unwrap();
+        for name in names {
+            assert_eq!(fs::read_to_string(dir(&root, D1).unwrap().join(name)).ok().as_deref(), Some(name));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

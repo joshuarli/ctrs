@@ -11,6 +11,7 @@ Verified against git state after CTRS-06/07 deletions. This is a reading map, no
 | `ctrs-vmm` | VMM backends: `apple.rs` (macOS, Virtualization.framework, `VZNATNetworkDeviceAttachment`) and `process.rs` (Linux native, agent as root child, vsock↔unix sockets) |
 | `ctrs-proto` | bounded host↔guest wire protocol + version negotiation |
 | `ctrs-dns` | DNS question decoding and response encoding (Hickory) shared by the guest resolver and the host relay |
+| `ctrs-zstd` | Reading a zstd stream of any number of frames, shared by the guest's unpacking and `docker load` |
 | `ctrs-image` | OCI resolution, registry client (h12tiny-client-sync), content-addressed blob store |
 | `xtask` | build orchestration: `guest`, `kernel`, `disk`, `host`, `linux`, `all` |
 

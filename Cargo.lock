@@ -175,9 +175,12 @@ dependencies = [
 name = "ctrs-image"
 version = "0.0.0"
 dependencies = [
+ "ctrs-zstd",
+ "flate2",
  "h12tiny-client-sync",
  "http",
  "rustls",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",
@@ -190,6 +193,7 @@ version = "0.0.0"
 dependencies = [
  "ctrs-dns",
  "ctrs-proto",
+ "ctrs-zstd",
  "flate2",
  "libc",
  "ruzstd",
@@ -210,6 +214,13 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",
+]
+
+[[package]]
+name = "ctrs-zstd"
+version = "0.0.0"
+dependencies = [
+ "ruzstd",
 ]
 
 [[package]]

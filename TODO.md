@@ -46,11 +46,11 @@ Next: 273
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-272 · P3 · Compressed layers of a loaded archive are not checked against their diff IDs
+### CTRS-272 · P4 · A pulled layer is not checked against its diff ID
 
 - **Area:** images
-- **Where:** crates/ctrs-init/src/linux/layers.rs (unpacking), `docker load` in the daemon
-- **Problem:** `docker load` checks an uncompressed layer against the image's config. A compressed one in a classic archive is stored as it is, so an archive whose config names other content loads and runs.
-- **Recommendation:** Hash what the guest unpacks and refuse a layer whose diff ID differs, which covers pulls too.
+- **Where:** crates/ctrs-init/src/linux/layers.rs (unpacking)
+- **Problem:** `docker load` checks the layers of a classic archive against the config. A pulled image and an OCI layout are checked only by the digests in their manifest. An image whose publisher put another diff ID in its config runs, where containerd refuses it.
+- **Recommendation:** Hash the tar while it is unpacked, in the decoder's thread, and send the expected diff ID with the layer. Measure what the hash costs a pull first.
 - **Fix with:** none
 - **Effort:** M

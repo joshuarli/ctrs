@@ -249,7 +249,7 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
             let media_type = media_type_of(&store.blob_path(&digest)?)?;
             layers.push(Layer { digest, size, media_type: media_type.to_owned() });
         }
-        check_layers(&config, &layers)?;
+        check_layers(store, &config, &layers)?;
         let root = roots.iter().find(|r| r.image.config_digest == config_digest);
         for name in rest {
             let image = match root {
@@ -265,21 +265,39 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
 
 /// Fails, as Docker's load does, when the layers of a classic archive are not
 /// those its config names: nothing else in the archive gives their digests,
-/// so a damaged one was loaded and run as it was. A compressed layer has
-/// another digest than the tar the config names; the checksum of its own
-/// format is read when it is unpacked.
-fn check_layers(config: &Value, layers: &[Layer]) -> io::Result<()> {
+/// so a damaged one was loaded and run as it was. The config names the tar of
+/// a compressed layer, which is decompressed here for its digest.
+fn check_layers(store: &Store, config: &Value, layers: &[Layer]) -> io::Result<()> {
     let Some(diff_ids) = config["rootfs"]["diff_ids"].as_array() else { return Ok(()) };
     if diff_ids.len() != layers.len() {
         return Err(invalid(format!("invalid manifest, layers length mismatch: expected {}, got {}", layers.len(), diff_ids.len())));
     }
     for (i, (expected, layer)) in diff_ids.iter().zip(layers).enumerate() {
         let expected = expected.as_str().unwrap_or_default();
-        if layer.media_type.ends_with(".tar") && layer.digest != expected {
-            return Err(invalid(format!("invalid diffID for layer {i}: expected {expected:?}, got {:?}", layer.digest)));
+        let actual = diff_id(store, layer).map_err(|e| io::Error::new(e.kind(), format!("layer {i}: {e}")))?;
+        if actual != expected {
+            return Err(invalid(format!("invalid diffID for layer {i}: expected {expected:?}, got {actual:?}")));
         }
     }
     Ok(())
+}
+
+/// The digest of a layer's tar.
+fn diff_id(store: &Store, layer: &Layer) -> io::Result<String> {
+    if layer.media_type.ends_with(".tar") {
+        return Ok(layer.digest.clone());
+    }
+    let blob = io::BufReader::with_capacity(256 << 10, std::fs::File::open(store.blob_path(&layer.digest)?)?);
+    let tar: Box<dyn Read> = if layer.media_type.ends_with("zstd") { Box::new(ctrs_zstd::Decoder::new(blob)?) } else { Box::new(flate2::bufread::MultiGzDecoder::new(blob)) };
+    let (mut tar, mut digest, mut buf) = (Capped { inner: tar, left: MAX_BLOB }, Sha256::new(), vec![0; 256 << 10]);
+    loop {
+        match tar.read(&mut buf) {
+            Ok(0) => return Ok(crate::store::digest_of(digest)),
+            Ok(n) => digest.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// One root an OCI layout's index.json names: the record for its platform
@@ -1009,6 +1027,10 @@ mod tests {
     /// Builds a docker-save-layout archive carrying `config` and one
     /// trivial layer; `tag` names the image (or none for an untagged id).
     fn archive_of(store: &Store, config: &Value, tag: Option<&str>) -> Vec<u8> {
+        archive_with(store, config, tag, b"layer-bytes")
+    }
+
+    fn archive_with(store: &Store, config: &Value, tag: Option<&str>, layer: &[u8]) -> Vec<u8> {
         let fixture = store.lease();
         let config_bytes = serde_json::to_vec(config).unwrap();
         let (config_digest, _) = {
@@ -1016,10 +1038,9 @@ mod tests {
             std::io::Write::write_all(&mut w, &config_bytes).unwrap();
             w.finish().unwrap()
         };
-        let layer = b"layer-bytes".to_vec();
         let (layer_digest, _) = {
             let mut w = fixture.ingest().unwrap();
-            std::io::Write::write_all(&mut w, &layer).unwrap();
+            std::io::Write::write_all(&mut w, layer).unwrap();
             w.finish().unwrap()
         };
         let mut b = tar::Builder::new(Vec::new());
@@ -1036,7 +1057,7 @@ mod tests {
             "Layers": [layer_digest],
         }]);
         add(&format!("{config_digest}.json").replace("sha256:", ""), &config_bytes);
-        add(&layer_digest, &layer);
+        add(&layer_digest, layer);
         add("manifest.json", &serde_json::to_vec(&manifest).unwrap());
         b.into_inner().unwrap()
     }
@@ -1078,6 +1099,40 @@ mod tests {
         assert_eq!(load_with(&[&real, &other]), Err("invalid manifest, layers length mismatch: expected 1, got 2".into()));
         assert!(store.images().unwrap().is_empty());
         assert_eq!(load_with(&[&real]), Ok(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// And a compressed layer's config names its tar: one with other content,
+    /// or cut short, loaded and ran.
+    #[test]
+    fn a_classic_archives_compressed_layers_are_its_configs_too() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let (tar, other) = (b"layer-bytes", b"layer-bytez");
+        let gzip = |data: &[u8]| {
+            let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut w, data).unwrap();
+            w.finish().unwrap()
+        };
+        let zstd = |data: &[u8]| ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest);
+        let load_layer = |layer: &[u8]| {
+            let config = json!({"os": "linux", "architecture": "arm64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [digest_of(tar)]}});
+            let made = scratch();
+            let bytes = archive_with(&Store::open(&made).unwrap(), &config, Some("layers:1"), layer);
+            std::fs::remove_dir_all(&made).unwrap();
+            load(&store, bytes.as_slice()).map(|images| images[0].layers[0].digest.clone()).map_err(|e| e.to_string())
+        };
+        for compress in [&gzip as &dyn Fn(&[u8]) -> Vec<u8>, &zstd] {
+            assert_eq!(load_layer(&compress(other)), Err(format!("invalid diffID for layer 0: expected {:?}, got {:?}", digest_of(tar), digest_of(other))));
+            let whole = compress(tar);
+            assert!(load_layer(&whole[..whole.len() - 3]).unwrap_err().starts_with("layer 0: "));
+            assert!(store.images().unwrap().is_empty());
+            assert_eq!(load_layer(&whole), Ok(digest_of(&whole)));
+            store.remove_image("layers:1").unwrap();
+        }
+        // A layer may be compressed in parts.
+        assert!(load_layer(&[zstd(&tar[..5]), zstd(&tar[5..])].concat()).is_ok());
+        assert!(load_layer(&[gzip(&tar[..5]), gzip(&tar[5..])].concat()).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
