@@ -381,6 +381,10 @@ taken as their owner.
   containers another one deleted before can also be refused, if a crash since
   then left only `--rm` containers there: hand the data over.
 
+`release-776ae9e5` keeps an owner but does not look for these signs. The first
+engine that starts with it takes data without an owner, so on a host with two
+data directories start the one whose containers you keep first.
+
 One case is not noticed: a data directory that was used before, and has no
 record of a container that ran. An engine that only ran `--rm` containers when
 the machine lost power looks the same, so it is not refused. On a host that
