@@ -183,35 +183,45 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
 /// of one layer can run in several processes at once (an install child and
 /// a streamed layer), so the check and the rename hold the store's lock.
 /// The marker keeps the layer's `unnamed` directories, each ended by a NUL.
+/// It is written beside `tmp` and renamed in too: [`present`] takes any
+/// marker for a whole one, and a layer that is present isn't unpacked again.
 fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path, unnamed: &BTreeSet<PathBuf>) -> io::Result<()> {
     if present(root, digest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
     }
-    sync_fs(tmp)?;
-    let _installing = lock_store(root)?;
-    if present(root, digest) {
-        let _ = fs::remove_dir_all(tmp);
-        return Ok(());
-    }
-    if final_dir.exists() {
-        // A copy without a marker was cut short and may hold empty files.
-        // Moved aside rather than deleted here, which can take a while;
-        // the next RetainLayers or CollectLayers clears it.
-        move_aside(root, hex(digest)?)?;
-    }
-    fs::rename(tmp, final_dir)?;
-    let mut whole = fs::File::create(marker(root, digest)?)?;
-    whole.write_all(&unnamed.iter().flat_map(|dir| dir.as_os_str().as_bytes().iter().chain(&[0])).copied().collect::<Vec<u8>>())?;
-    whole.sync_all()?;
-    fs::File::open(root)?.sync_all()
+    let mut list = tmp.as_os_str().to_owned();
+    list.push(".done");
+    let installed = (|| {
+        let mut file = fs::File::create(&list)?;
+        file.write_all(&unnamed.iter().flat_map(|dir| dir.as_os_str().as_bytes().iter().chain(&[0])).copied().collect::<Vec<u8>>())?;
+        file.sync_all()?;
+        sync_fs(tmp)?;
+        let _installing = lock_store(root)?;
+        if present(root, digest) {
+            let _ = fs::remove_dir_all(tmp);
+            return Ok(());
+        }
+        if final_dir.exists() {
+            // A copy without a marker was cut short and may hold empty files.
+            // Moved aside rather than deleted here, which can take a while;
+            // the next RetainLayers or CollectLayers clears it.
+            move_aside(root, hex(digest)?)?;
+        }
+        fs::rename(tmp, final_dir)?;
+        fs::rename(&list, marker(root, digest)?)?;
+        fs::File::open(root)?.sync_all()
+    })();
+    let _ = fs::remove_file(&list);
+    installed
 }
 
 /// The directories that the image `layers` (top first) makes shows with a
 /// metadata of its own because a layer has files in them and no entry for
 /// them, which Bazel and others leave out: each with the one of a layer below
 /// that names it, as containerd gives it to them. A layer is unpacked once for
-/// all images, so it can't have it itself.
+/// all images, so it can't have it itself. As there, a layer below counts
+/// even where one between them hides its directory with an opaque parent.
 pub fn unnamed_dirs(root: &Path, layers: &[&str]) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
     let mut unnamed = Vec::with_capacity(layers.len());
     for digest in layers {
@@ -1374,5 +1384,44 @@ mod tests {
             assert_eq!(fs::read_to_string(dir(&root, D1).unwrap().join(name)).ok().as_deref(), Some(name));
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A marker that is there says its layer is whole, list and all. Needs
+    /// root for a filesystem to fill.
+    #[test]
+    fn a_layer_whose_list_is_not_written_is_not_present() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for a tmpfs");
+            return;
+        }
+        let root = scratch("full");
+        sys::mount(c"tmpfs", &sys::cstr(&root).unwrap(), c"tmpfs", 0, Some(c"size=256k")).unwrap();
+        let unnamed = BTreeSet::from([PathBuf::from("home/user"), PathBuf::from("tmp")]);
+        let tmp = root.join(".tmp-layer");
+        let place = |digest: &str| {
+            fs::create_dir_all(&tmp).unwrap();
+            install(&root, digest, &tmp, &dir(&root, digest).unwrap(), &unnamed)
+        };
+        fs::write(root.join("filler"), vec![1; 512 << 10]).unwrap_err();
+        let full = place(D1);
+        let present_full = present(&root, D1);
+        fs::remove_file(root.join("filler")).unwrap();
+        // Something in the marker's place that a file can't replace.
+        fs::create_dir(marker(&root, D2).unwrap()).unwrap();
+        let blocked = place(D2);
+        let present_blocked = present(&root, D2);
+        let again = place(D1);
+        let (present_again, list) = (present(&root, D1), fs::read(marker(&root, D1).unwrap()));
+        let staged = fs::read_dir(&root).unwrap().filter(|e| e.as_ref().unwrap().file_name().as_bytes().ends_with(b"layer.done")).count();
+        sys::umount(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(full.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(!present_full, "a full disk");
+        assert!(blocked.is_err() && !present_blocked, "a marker that can't be renamed in");
+        again.unwrap();
+        assert!(present_again);
+        assert_eq!(list.unwrap(), b"home/user\0tmp\0");
+        assert_eq!(staged, 0);
     }
 }
