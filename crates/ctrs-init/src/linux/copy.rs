@@ -68,6 +68,7 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     let spec = match ctrs_proto::decode(&frame) {
         Ok(Msg::Copy(c)) => c,
         Ok(Msg::LayerBegin(begin)) => return stream_layer(&mut conn, &begin, paths),
+        Ok(Msg::LayerFetch(fetch)) => return fetch_layer(&mut conn, &fetch, paths),
         Ok(Msg::CollectLayers(keep)) => return collect_layers(&mut conn, keep, paths),
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
@@ -836,13 +837,34 @@ fn writable_layer(dir: &std::path::Path, legacy: bool) -> io::Result<Vec<(std::p
 /// connection as `LayerBegin` is on the control connection.
 fn stream_layer(conn: &mut fs::File, begin: &ctrs_proto::LayerBegin<'_>, paths: &Paths) -> io::Result<()> {
     let started = std::time::Instant::now();
-    match super::layers::receive_stream(conn, begin, &paths.layers) {
+    let unpacked = super::layers::receive_stream(conn, begin, &paths.layers);
+    layer_stored(conn, begin.digest, started, unpacked)
+}
+
+/// Unpacks a layer whose blob is a whole file of the host's store on the
+/// Mac's share.
+fn fetch_layer(conn: &mut fs::File, fetch: &ctrs_proto::LayerFetch<'_>, paths: &Paths) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let unpacked = (|| {
+        let blob = fs::File::open(fetch.path)?;
+        let len = blob.metadata()?.len();
+        if len != fetch.size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("layer blob is {len} bytes, not {}", fetch.size)));
+        }
+        let begin = ctrs_proto::LayerBegin { digest: fetch.digest, media_type: fetch.media_type, size: fetch.size };
+        super::layers::receive_stream(&mut blob.chain(&[ctrs_proto::LAYER_COMMIT][..]), &begin, &paths.layers)
+    })();
+    layer_stored(conn, fetch.digest, started, unpacked)
+}
+
+fn layer_stored(conn: &mut fs::File, digest: &str, started: std::time::Instant, unpacked: io::Result<u64>) -> io::Result<()> {
+    match unpacked {
         Ok(unpacked_bytes) => {
             let mut out = Vec::new();
             Msg::LayerStored(ctrs_proto::LayerStored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64 }).encode(&mut out);
             conn.write_all(&out)
         }
-        Err(e) => reply_error(conn, &format!("unpack {}: {}", begin.digest, super::data_disk::explain(&e))),
+        Err(e) => reply_error(conn, &format!("unpack {digest}: {}", super::data_disk::explain(&e))),
     }
 }
 
@@ -876,6 +898,47 @@ fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a connection of its own, as a layer streamed from the host is.
+    #[test]
+    fn a_layer_is_unpacked_from_the_macs_share() {
+        let dir = std::env::temp_dir().join(format!("ctrs-fetch-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        let paths = Paths { layers: dir.join("layers"), containers: dir.join("containers"), cgroup: dir.join("cgroup"), handed_over: false };
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        tar.append_data(&mut header, "hello", &b"world"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        fs::write(dir.join("blob"), &tar).unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let fetch = |size| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let path = dir.join("blob").display().to_string();
+            let fetch = ctrs_proto::LayerFetch { path: &path, digest: &digest, media_type: "application/vnd.oci.image.layer.v1.tar", size };
+            fetch_layer(&mut fs::File::from(OwnedFd::from(theirs)), &fetch, &paths).unwrap();
+            let mut frame = Vec::new();
+            read_frame(&mut fs::File::from(OwnedFd::from(ours)), &mut frame).unwrap();
+            match ctrs_proto::decode(&frame).unwrap() {
+                Msg::LayerStored(l) => Ok(l.unpacked_bytes),
+                Msg::Error(e) => Err(e.to_owned()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let size = tar.len() as u64;
+        for wrong in [size - 1, size + 1] {
+            assert_eq!(fetch(wrong), Err(format!("unpack {digest}: layer blob is {size} bytes, not {wrong}")));
+            assert!(!super::super::layers::present(&paths.layers, &digest));
+        }
+        assert_eq!(fetch(size), Ok(5));
+        assert_eq!(fs::read(super::super::layers::dir(&paths.layers, &digest).unwrap().join("hello")).unwrap(), b"world");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn copied_out_members_are_named_as_mobys_rebase_names_them() {

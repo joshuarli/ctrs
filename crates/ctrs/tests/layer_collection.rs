@@ -614,6 +614,34 @@ fn an_image_with_too_many_layers_is_refused_before_anything_is_made() {
     engine.ok("POST", "/containers/create", body("most").as_bytes());
 }
 
+/// A large layer takes the guest seconds. Meanwhile containers whose layers it
+/// has are made and started, and nothing asked of the guest waits.
+#[test]
+fn a_layer_being_unpacked_holds_up_no_other_container() {
+    let Some(engine) = Engine::start("unpack", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.load("large");
+    *engine.guest.unanswered.lock().unwrap() = layer_digest("large");
+    std::thread::scope(|s| {
+        let create = s.spawn(|| engine.ok("POST", "/containers/create", json!({"Image": "large:1", "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes()));
+        wait_until("the layer is being unpacked", || engine.guest.has(&["large"]));
+        let (started, start) = std::sync::mpsc::channel();
+        let engine = &engine;
+        s.spawn(move || {
+            engine.create("beside", "web");
+            engine.ok("POST", "/containers/beside/start", b"");
+            let _ = started.send(());
+        });
+        let start = start.recv_timeout(Duration::from_secs(10));
+        let unpacking = !create.is_finished();
+        *engine.guest.unanswered.lock().unwrap() = String::new();
+        engine.guest.answer.notify_all();
+        create.join().unwrap();
+        assert!(start.is_ok() && unpacking, "the start waited for the other image's layer");
+    });
+}
+
 /// A pull its client leaves holds nothing after it: what it had unpacked
 /// goes, without waiting for an image to be deleted.
 #[test]

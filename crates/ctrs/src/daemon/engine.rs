@@ -1169,6 +1169,10 @@ impl Drop for CopyHold<'_> {
     }
 }
 
+/// How many layers the guest unpacks at once for the containers and images
+/// that wait for them, which bounds the memory and the disk's queue they take.
+const LAYERS_AT_ONCE: usize = 4;
+
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
 /// manifest is read, or unpack a layer now in the store. `streamed` is the
 /// connection the guest unpacked the layer from as it downloaded, which
@@ -2773,63 +2777,61 @@ impl Engine {
     }
 
     /// Sends the guest every layer of these (digest, media type) it doesn't
-    /// have unpacked, from the blob store. Share-eligible fetches go out
-    /// without waiting so the guest's parallel installs overlap; replies
-    /// are FIFO, so all `has_layer` queries run before the first fetch.
+    /// have unpacked, from the blob store.
     fn ensure_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
         self.ensure_layers_with(layers, &|_, _| {})
     }
 
     /// [`Engine::ensure_layers`], telling `on` when each layer goes to the
     /// guest and when the guest has it, now or from before.
-    fn ensure_layers_with<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
-        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+    fn ensure_layers_with<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>, on: &(dyn Fn(&str, LayerUnpack) + Sync)) -> io::Result<()> {
         let vm = self.vm()?;
-        let mut missing = Vec::new();
+        // Each once: two unpackings of one layer would only race.
         let mut seen = std::collections::HashSet::new();
-        for (digest, media_type) in layers {
-            // All queries before any fetch: replies are FIFO, so a query
-            // sent after a fetch would wait behind that fetch's install.
-            // Dedup by digest: two fetches for one layer would race the
-            // same `.tmp-<digest>` staging directory in the guest.
-            if !seen.insert(digest.to_owned()) {
-                continue;
-            }
+        let mut missing = Vec::new();
+        for (digest, media_type) in layers.filter(|(digest, _)| seen.insert(*digest)) {
             if vm.has_layer(digest)? {
                 on(digest, LayerUnpack::Done);
             } else {
-                missing.push((digest.to_owned(), media_type.to_owned()));
+                missing.push((digest, media_type));
             }
         }
-        let send = || -> io::Result<()> {
-            let mut deferred = Vec::new();
-            for (digest, media_type) in &missing {
-                on(digest, LayerUnpack::Started);
-                let pending = if cfg!(target_os = "linux") {
-                    Some(vm.send_layer_defer(digest, media_type, &self.store.blob_path(digest)?)?)
-                } else {
-                    self.defer_layer_fetch(&vm, digest, media_type)?
-                };
-                if let Some(rx) = pending {
-                    deferred.push((digest.clone(), media_type.clone(), rx));
-                    continue;
+        // Only now, so that a container whose layers are all there does not
+        // wait for the image that another one unpacks.
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = Mutex::new(None);
+        let send = || {
+            while let Some((digest, media_type)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                // It may have come while this waited for the lock.
+                let sent = vm.has_layer(digest).and_then(|there| {
+                    if there {
+                        return Ok(());
+                    }
+                    on(digest, LayerUnpack::Started);
+                    self.push_layer(&vm, digest, media_type)
+                });
+                match sent {
+                    Ok(()) => on(digest, LayerUnpack::Done),
+                    Err(e) => {
+                        next.store(missing.len(), std::sync::atomic::Ordering::SeqCst);
+                        failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                    }
                 }
-                self.push_layer(digest, media_type)?;
-                on(digest, LayerUnpack::Done);
             }
-            for (digest, media_type, rx) in deferred {
-                if VmLink::fetch_reply(rx).is_err() {
-                    self.push_layer(&digest, &media_type)?;
-                }
-                on(&digest, LayerUnpack::Done);
-            }
-            Ok(())
         };
-        let sent = send();
-        if !missing.is_empty() {
-            self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        sent
+        std::thread::scope(|s| {
+            for _ in 1..missing.len().min(LAYERS_AT_ONCE) {
+                // One that doesn't start leaves its share to the others.
+                let _ = std::thread::Builder::new().name("ctrs-layer".into()).spawn_scoped(s, send);
+            }
+            send();
+        });
+        self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
     }
 
     /// The bytes each layer the guest has unpacked takes, by blob digest,
@@ -2857,7 +2859,7 @@ impl Engine {
     /// earlier ones unpack go to the guest together. `on` hears when each
     /// layer goes to the guest and when the guest has it; after a failure
     /// no more are sent and the first error is returned.
-    pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &dyn Fn(&str, LayerUnpack)) -> io::Result<()> {
+    pub fn unpack_downloads(&self, downloads: &std::sync::mpsc::Receiver<Downloaded>, on: &(dyn Fn(&str, LayerUnpack) + Sync)) -> io::Result<()> {
         let mut failed = None;
         while let Ok(first) = downloads.recv() {
             let mut batch: Vec<(String, String)> = Vec::new();
@@ -2975,38 +2977,10 @@ impl Engine {
         Some((path, size))
     }
 
-    /// A `LayerFetch` sent without waiting for its install verdict, for
-    /// pipelined deploys. Send failures latch the share path off like a
-    /// failed fetch does.
-    fn defer_layer_fetch(
-        &self,
-        vm: &VmLink,
-        digest: &str,
-        media_type: &str,
-    ) -> io::Result<Option<std::sync::mpsc::Receiver<super::vmlink::Reply>>> {
-        #[cfg(target_os = "macos")]
-        if let Some((path, size)) = self.layer_fetch_target(digest) {
-            return match vm.send_layer_fetch_defer(digest, media_type, &path, size) {
-                Ok(rx) => {
-                    crate::diag::debug!("layer fetch deferred", digest = &digest[..digest.len().min(19)], mib = size >> 20);
-                    Ok(Some(rx))
-                }
-                Err(e) => {
-                    crate::diag::info!("layer fetch send failed; streaming instead", error = e);
-                    self.layer_vfs.store(false, std::sync::atomic::Ordering::Relaxed);
-                    Ok(None)
-                }
-            };
-        }
-        let _ = (vm, digest, media_type);
-        Ok(None)
-    }
-
     /// One layer into the guest: read from the store blob over the
     /// virtiofs share when it takes it (several times the conn's rate,
     /// and the file is already there), else streamed on the conn.
-    fn push_layer(&self, digest: &str, media_type: &str) -> io::Result<()> {
-        let vm = self.vm()?;
+    fn push_layer(&self, vm: &VmLink, digest: &str, media_type: &str) -> io::Result<()> {
         let blob = self.store.blob_path(digest)?;
         #[cfg(target_os = "macos")]
         if let Some((path, size)) = self.layer_fetch_target(digest) {

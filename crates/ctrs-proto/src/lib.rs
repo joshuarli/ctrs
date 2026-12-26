@@ -67,7 +67,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// the next request; a 15 host refuses a 16 agent.
 /// 17 added the mounts to [`CopySpec`], a trailing field a 16 agent ignores:
 /// it copies into a stopped container's root below its volumes.
-pub const PROTOCOL: u16 = 17;
+/// 18 added `LayerFetch` as the first frame on a [`COPY_PORT`] connection. A
+/// 17 agent answers it with `Error` there, and the host does not send it one.
+pub const PROTOCOL: u16 = 18;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -83,6 +85,10 @@ pub const VOLUME_REMOVED_SINCE: u16 = 16;
 /// The first protocol whose agent mounts a stopped container's volumes for a
 /// copy ([`CopySpec::mounts`]).
 pub const COPY_MOUNTS_SINCE: u16 = 17;
+
+/// The first protocol whose agent takes `LayerFetch` as the first frame on a
+/// [`COPY_PORT`] connection.
+pub const COPY_PORT_FETCHES_SINCE: u16 = 18;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -147,7 +153,8 @@ pub enum Msg<'a> {
     /// Host → guest: the layer blob is a file the guest reads itself over
     /// the Mac's virtiofs share (faster than the conn's byte stream).
     /// `path` is the guest-side absolute path under `/mnt/mac`. Answered
-    /// by `LayerStored` like `LayerBegin`, or `Error` when unreadable.
+    /// by `LayerStored` like `LayerBegin`, or `Error` when unreadable. Also
+    /// the first frame on a [`COPY_PORT`] connection (protocol 18).
     LayerFetch(LayerFetch<'a>),
     /// Host → guest: the next `size` raw bytes on the stream are this layer's
     /// blob. Answered by `LayerStored` or `Error`. Also the first frame on a
