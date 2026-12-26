@@ -448,6 +448,14 @@ release cell. Containers without a restart policy, and any started with
 `--restart unless-stopped` before it. Builds in progress fail when their
 BuildKit builder stops with the rest; run them again after the start.
 
+### Images unpacked by an older release
+
+An image is unpacked once, and an upgrade does not unpack it again. Releases
+up to `release-776ae9e5` made empty regular files of the pipes and device
+files in an image, and gave its directories the time of the unpack. If a
+program needs those, remove the image's containers, which deletes what they
+wrote, and the image (`docker rmi`), and pull, load or build it again.
+
 The daemon and the agent must come from the same release. Each speaks one
 wire protocol. A daemon works with an agent of its own protocol or an older
 one it still supports (`MIN_AGENT_PROTOCOL`, 12), and refuses any other (`the VM agent speaks protocol X, this ctrs

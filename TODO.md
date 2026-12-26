@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 269
+Next: 270
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -34,4 +34,5 @@ Next: 269
 - **Where:** crates/ctrs/src/daemon/engine.rs (`Engine::create`, after `check`)
 - **Problem:** A create refused because its working directory is a file in the image drops the container's record, but `containers/<id>` stays on the guest's disk until the agent's next start.
 - **Recommendation:** Send the agent `Remove` for the ID when `check` fails, and test it with the agent stand-in of `crates/ctrs/tests/layer_collection.rs`.
+- **Fix with:** none
 - **Effort:** S
