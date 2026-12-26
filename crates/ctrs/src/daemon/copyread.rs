@@ -10,6 +10,9 @@ use ctrs_proto::COPY_WINDOW;
 
 const READ_SIZE: usize = 256 * 1024;
 
+/// The zeros a whole archive ends with: a tar's two last blocks.
+const ARCHIVE_END: usize = 1024;
+
 /// The longest the pump waits for the stream to become readable before it
 /// looks again. macOS can lose the wakeup a blocked read is owed when its
 /// peer shuts down writing (a plain socketpair missed it 3 times in 20,000),
@@ -41,6 +44,10 @@ pub struct CopyReader<C> {
     pos: usize,
     taken: u64,
     acked: Option<u64>,
+    /// For an archive, how many zeros what was read ends with, as far as
+    /// [`ARCHIVE_END`]. The stream itself has no mark of its end: a guest that
+    /// failed says so after what it sent, and one that died just stops.
+    zeros: Option<usize>,
     _conn: C,
 }
 
@@ -83,7 +90,28 @@ impl<C> CopyReader<C> {
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
         let pump = std::thread::Builder::new().name("ctrs-copy-read".into()).spawn(move || pump(from, &theirs))?;
-        Ok(CopyReader { shared, socket, pump: Some(pump), chunk: Vec::new(), pos: 0, taken: 0, acked: Some(0), _conn: conn })
+        Ok(CopyReader { shared, socket, pump: Some(pump), chunk: Vec::new(), pos: 0, taken: 0, acked: Some(0), zeros: None, _conn: conn })
+    }
+
+    /// [`CopyReader::new`] for a tar archive, which fails where the stream
+    /// ends before the archive does.
+    pub fn archive(fd: OwnedFd, conn: C) -> io::Result<CopyReader<C>> {
+        let mut r = CopyReader::new(fd, conn)?;
+        r.zeros = Some(0);
+        Ok(r)
+    }
+
+    /// Why an archive that ended without its last blocks was cut short.
+    fn cut_short(&self) -> io::Error {
+        // The guest's reason follows the last bytes of the archive.
+        let last = &self.chunk[self.chunk.len().saturating_sub(4096)..];
+        let said = (0..last.len()).map(|at| &last[at..]).find_map(|frame| match (frame.first_chunk().map(ctrs_proto::frame_len), ctrs_proto::decode(frame)) {
+            (Some(Ok(len)), Ok(ctrs_proto::Msg::Error(why))) if len == frame.len() => Some(why.to_owned()),
+            _ => None,
+        });
+        let why = said.unwrap_or_else(|| "the guest stopped sending it".into());
+        crate::diag::warn!("an archive was cut short", error = why);
+        io::Error::new(io::ErrorKind::UnexpectedEof, format!("the archive was cut short: {why}"))
     }
 }
 
@@ -147,12 +175,20 @@ impl<C> BufRead for CopyReader<C> {
                     g.held -= c.len() as u64;
                     drop(g);
                     self.shared.changed.notify_all();
+                    if let Some(zeros) = &mut self.zeros {
+                        let end = c.iter().rev().take(ARCHIVE_END).take_while(|b| **b == 0).count();
+                        *zeros = if end == c.len() { ARCHIVE_END.min(*zeros + end) } else { end };
+                    }
                     self.chunk = c;
                     self.pos = 0;
                     break;
                 }
                 match &mut g.tail {
                     Tail::Open => g = self.shared.wait(g),
+                    Tail::Ended if self.zeros.is_some_and(|z| z < ARCHIVE_END) => {
+                        drop(g);
+                        return Err(self.cut_short());
+                    }
                     Tail::Ended => return Ok(&[]),
                     Tail::Failed(e) => {
                         let again = io::Error::new(e.kind(), e.to_string());
@@ -250,6 +286,33 @@ mod tests {
             }
             Ok(got)
         }
+    }
+
+    /// A `docker export` whose guest failed half-way answered with what it had
+    /// so far, as a complete response.
+    #[test]
+    fn an_archive_that_ends_early_is_an_error_with_the_guests_reason() {
+        let read = |parts: &[&[u8]]| {
+            let (host, mut guest) = UnixStream::pair().unwrap();
+            let mut r = CopyReader::archive(OwnedFd::from(host), ()).unwrap();
+            for part in parts {
+                guest.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(guest);
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).map(|_| got.len()).map_err(|e| e.to_string())
+        };
+        let member = [&[b'm'; 512][..], &[b'd'; 512]].concat();
+        let mut failed = Vec::new();
+        ctrs_proto::Msg::Error("Input/output error (os error 5)").encode(&mut failed);
+        assert_eq!(read(&[&member, &[0; 1024]]), Ok(2048));
+        assert_eq!(read(&[&member, &[0; 700], &[0; 324]]), Ok(2048), "its end in two pieces");
+        let cut = |why: &str| Err(format!("the archive was cut short: {why}"));
+        assert_eq!(read(&[&member, &failed]), cut("Input/output error (os error 5)"));
+        assert_eq!(read(&[&member, &[0; 1024], &failed]), cut("Input/output error (os error 5)"), "an older guest writes an end before the reason");
+        assert_eq!(read(&[&member, &[0; 512]]), cut("the guest stopped sending it"));
+        assert_eq!(read(&[]), cut("the guest stopped sending it"));
     }
 
     #[test]

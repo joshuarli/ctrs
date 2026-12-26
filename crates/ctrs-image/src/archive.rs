@@ -249,6 +249,7 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
             let media_type = media_type_of(&store.blob_path(&digest)?)?;
             layers.push(Layer { digest, size, media_type: media_type.to_owned() });
         }
+        check_layers(&config, &layers)?;
         let root = roots.iter().find(|r| r.image.config_digest == config_digest);
         for name in rest {
             let image = match root {
@@ -257,6 +258,25 @@ fn load_inner(lease: &Lease, archive: impl Read, want: Option<&dyn Fn(&Value) ->
             };
             store.put_image(image.clone())?;
             loaded.push(image);
+        }
+    }
+    Ok(())
+}
+
+/// Fails, as Docker's load does, when the layers of a classic archive are not
+/// those its config names: nothing else in the archive gives their digests,
+/// so a damaged one was loaded and run as it was. A compressed layer has
+/// another digest than the tar the config names; the checksum of its own
+/// format is read when it is unpacked.
+fn check_layers(config: &Value, layers: &[Layer]) -> io::Result<()> {
+    let Some(diff_ids) = config["rootfs"]["diff_ids"].as_array() else { return Ok(()) };
+    if diff_ids.len() != layers.len() {
+        return Err(invalid(format!("invalid manifest, layers length mismatch: expected {}, got {}", layers.len(), diff_ids.len())));
+    }
+    for (i, (expected, layer)) in diff_ids.iter().zip(layers).enumerate() {
+        let expected = expected.as_str().unwrap_or_default();
+        if layer.media_type.ends_with(".tar") && layer.digest != expected {
+            return Err(invalid(format!("invalid diffID for layer {i}: expected {expected:?}, got {:?}", layer.digest)));
         }
     }
     Ok(())
@@ -1035,6 +1055,32 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn digest_of(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        format!("sha256:{}", sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    /// An archive that had lost a layer, or whose layer had changed on a disk
+    /// or on its way, loaded as a good image and ran with what it had.
+    #[test]
+    fn a_classic_archive_whose_layers_are_not_its_configs_does_not_load() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let load_with = |diff_ids: &[&str]| {
+            let config = json!({"os": "linux", "architecture": "arm64", "config": {}, "rootfs": {"type": "layers", "diff_ids": diff_ids}});
+            let made = scratch();
+            let bytes = archive_of(&Store::open(&made).unwrap(), &config, Some("layers:1"));
+            std::fs::remove_dir_all(&made).unwrap();
+            load(&store, bytes.as_slice()).map(|images| images.len()).map_err(|e| e.to_string())
+        };
+        let (real, other) = (digest_of(b"layer-bytes"), digest_of(b"layer-bytez"));
+        assert_eq!(load_with(&[&other]), Err(format!("invalid diffID for layer 0: expected {other:?}, got {real:?}")));
+        assert_eq!(load_with(&[&real, &other]), Err("invalid manifest, layers length mismatch: expected 1, got 2".into()));
+        assert!(store.images().unwrap().is_empty());
+        assert_eq!(load_with(&[&real]), Ok(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The classic docker-archive layout (podman save, older docker save):
     /// the config is a top-level `<hex>.json`, layers are `<hex>.tar`, with
     /// a `repositories` file and, in the legacy layout, per-layer json.
@@ -1054,7 +1100,7 @@ mod tests {
         let layer = layer.into_inner().unwrap();
         let config = json!({"architecture": "arm64", "os": "linux", "created": "2026-11-09T00:00:00Z",
             "config": {"Env": ["PATH=/usr/bin"], "Cmd": ["/bin/true"]},
-            "rootfs": {"type": "layers", "diff_ids": ["sha256:00"]}});
+            "rootfs": {"type": "layers", "diff_ids": [digest_of(&layer)]}});
         let config = serde_json::to_vec(&config).unwrap();
         let manifest = json!([{"Config": "91df036f.json", "RepoTags": ["minirepro:flat"], "Layers": ["5e1a.tar"]}]);
 

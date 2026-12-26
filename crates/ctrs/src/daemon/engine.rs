@@ -2008,6 +2008,15 @@ impl Engine {
         !super::records_unread(&self.records)
     }
 
+    /// An error while some container records can't be read: what those
+    /// containers use looks unused, and a prune would delete it.
+    pub fn can_prune(&self, what: &str) -> Result<(), Error> {
+        if self.records_whole() {
+            return Ok(());
+        }
+        Err(Error::Conflict(format!("cannot tell which {what} are in use: some container records could not be read and are kept as {}.unreadable; recover or remove that file, then prune", self.records.display())))
+    }
+
     /// Restores saved containers. Ones that were running when the daemon
     /// stopped are recorded as exited, as Docker does without live restore.
     fn load(&self) -> io::Result<()> {
@@ -3692,10 +3701,21 @@ impl Engine {
         self.lock_networks().allocate6(&n.name, super::network::parse_ip6(want), &avoid).map_err(Error::Conflict)
     }
 
-    /// Opens a `docker cp` session with the guest for a container, running
-    /// or not: the request frame is sent, the caller does the rest.
+    /// Opens a copy session with the guest for a container, running or not:
+    /// the request frame is sent, the caller does the rest. Of a container
+    /// that is not running it reaches the root alone, without its volumes.
     pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
-        let (id, layers, user) = {
+        self.open_copy(key, op, path, flags, owner, false)
+    }
+
+    /// [`Engine::copy`] for `docker cp`, which reaches the volumes and binds
+    /// of a container that is not running too.
+    pub fn copy_mounted(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
+        self.open_copy(key, op, path, flags, owner, true)
+    }
+
+    fn open_copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner, mounted: bool) -> Result<ctrs_vmm::VsockStream, Error> {
+        let (id, layers, user, mounts, running) = {
             let st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get(&id);
@@ -3704,12 +3724,18 @@ impl Engine {
                 CopyOwner::Archive => String::new(),
                 CopyOwner::ContainerUser => c.map(|c| c.spec.user.clone()).unwrap_or_default(),
             };
-            (id, layers, user)
+            // A running container's too: it may end before the guest looks.
+            let mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            let running = c.is_some_and(|c| c.status == Status::Running);
+            (id, layers, user, mounts, running)
         };
         let vm = self.vm()?;
+        if !running && !mounts.is_empty() && op == ctrs_proto::copy_op::IN && !vm.copies_into_volumes() {
+            return Err(Error::Conflict("the VM that is running is older than this ctrs, and would lose what is copied into a volume of a stopped container: start the container first, or restart ctrs".into()));
+        }
         let stream = vm.connect(ctrs_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user);
+        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user, &mounts);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(stream)
     }
@@ -5764,6 +5790,97 @@ mod record_compat_tests {
         std::thread::sleep(Duration::from_millis(200));
         phase(Status::Created, 0);
         assert!(matches!(asked.join().unwrap(), Err(Error::Conflict(_))));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A prune by the API's path, with `filters`, as its answer or its error.
+    fn prune(engine: &Engine, kind: &str, filters: &str) -> Result<Value, Error> {
+        let r = super::super::http::Request::internal("POST", &format!("/{kind}/prune"), &[("filters", filters)], Vec::new());
+        match kind {
+            "images" => super::super::ops::image_prune(&r, engine),
+            "volumes" => super::super::api::volume_prune(&r, engine),
+            _ => super::super::api::network_prune(&r, engine),
+        }
+    }
+
+    /// An image named `name`, with a layer of its own.
+    fn image(engine: &Engine, name: &str) -> ctrs_image::Image {
+        let lease = engine.store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = lease.ingest().unwrap();
+            std::io::Write::write_all(&mut w, bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (digest, size) = put(format!("layer of {name}").as_bytes());
+        let config = json!({"os": "linux", "architecture": "amd64", "comment": name, "config": {}, "rootfs": {"type": "layers", "diff_ids": [digest]}});
+        let (config_digest, _) = put(config.to_string().as_bytes());
+        let layer = ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let image = ctrs_image::archive::from_config(name.into(), &config_digest, &config, vec![layer]).unwrap();
+        engine.store.put_image(image.clone()).unwrap();
+        image
+    }
+
+    /// `docker rmi` refuses an image that a container mounts, and the prune
+    /// deleted it: the container could not start any more.
+    #[test]
+    fn an_image_prune_keeps_what_a_container_runs_or_mounts() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-images-{}", random_hex(8)));
+        let (run, mounted) = {
+            let engine = engine(&root);
+            image(&engine, "unused:1");
+            (image(&engine, "run:1"), image(&engine, "mounted:1"))
+        };
+        let mut saved: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+        saved[0]["spec"]["image_id"] = json!(run.config_digest);
+        saved[0]["spec"]["mounts"] = json!([format!("/images/x\t/mnt\tro,image\t{}", mounted.layers[0].digest)]);
+        std::fs::write(root.join("containers.json"), saved.to_string()).unwrap();
+        let engine = engine(&root);
+        let gone = prune(&engine, "images", r#"{"dangling":["false"]}"#).unwrap();
+        assert_eq!(gone["ImagesDeleted"][0], json!({"Untagged": "unused:1"}));
+        let mut left: Vec<String> = engine.store.images().unwrap().into_iter().map(|i| i.name).collect();
+        left.sort();
+        assert_eq!(left, ["mounted:1", "run:1"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With the containers' records unreadable, all volumes and images look
+    /// unused: `docker volume prune -a` deleted the data of a container whose
+    /// record was kept to be recovered.
+    #[test]
+    fn a_prune_deletes_nothing_while_some_container_records_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-unread-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), "[{").unwrap();
+        let unread = engine(&root);
+        unread.volume_ensure("data", Value::Null, true).unwrap();
+        image(&unread, "own:1");
+        for (kind, filters) in [("volumes", r#"{"all":["true"]}"#), ("images", r#"{"dangling":["false"]}"#)] {
+            let Err(Error::Conflict(why)) = prune(&unread, kind, filters) else { panic!("pruned {kind}") };
+            assert!(why.contains("containers.json.unreadable"), "{why}");
+        }
+        assert!(unread.volume_get("data").is_some() && unread.store.images().unwrap().len() == 1);
+        drop(unread);
+        std::fs::remove_file(root.join("containers.json.unreadable")).unwrap();
+        let engine = engine(&root);
+        assert_eq!(prune(&engine, "volumes", r#"{"all":["true"]}"#).unwrap()["VolumesDeleted"], json!(["data"]));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An IPv6-only network has its container in the IPv6 addresses alone.
+    #[test]
+    fn a_network_prune_names_only_the_networks_it_removed() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-networks-{}", random_hex(8)));
+        let engine = engine(&root);
+        for name in ["free", "six"] {
+            let six = name == "six";
+            engine.lock_net().create(name, super::super::network::Settings { ipv6: six, no_ipv4: six, ..Default::default() }).unwrap();
+        }
+        engine.lock_net().allocate6("six", None, &[]).unwrap().unwrap();
+        assert_eq!(prune(&engine, "networks", "{}").unwrap(), json!({"NetworksDeleted": ["free"]}));
+        assert!(engine.lock_net().find("six").is_some());
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

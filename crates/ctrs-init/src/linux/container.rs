@@ -456,7 +456,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
         }
     }
-    prepared.mounts = parse_mounts(&paths.layers, image_mounts, spec.id, spec.mounts).map_err(cleanup)?;
+    prepared.mounts = parse_mounts(&paths.layers, image_mounts, spec.id, spec.mounts.iter()).map_err(cleanup)?;
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
     // (that container already has them), keep what they have.
@@ -756,6 +756,28 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
     let opts = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
     sys::mount(c"overlay", &sys::cstr(&rootfs)?, c"overlay", 0, Some(&CString::new(opts)?))?;
     Ok(rootfs)
+}
+
+/// Mounts the root of a container that is not running and, in it, what its
+/// program would see mounted there, and makes it the working directory: a
+/// `docker cp` reaches its volumes as in a running one. For a process in a
+/// mount namespace of its own, whose end undoes it all. A tmpfs is left out,
+/// as on Docker: what is copied into one would be gone with this process.
+pub fn mount_stopped(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: StrList<'_>) -> io::Result<()> {
+    let rootfs = mount_rootfs(paths, id, image_layers)?;
+    // Nothing here is anyone's peer, so a bind's propagation says nothing.
+    let lines: Vec<String> = mounts.iter().filter(|m| !Entry::parse(m).is_ok_and(|e| e.has("tmpfs"))).map(without_propagation).collect();
+    let mounts = parse_mounts(&paths.layers, &mut ImageMounts::new(super::volmount::IMAGES), id, lines.iter().map(String::as_str))?;
+    chdir(&sys::cstr(&rootfs)?)?;
+    let root = inroot::open_root(Path::new("."))?;
+    let image = if mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
+    for m in &mounts {
+        apply_mount(root.as_fd(), image.as_ref().map(|f| f.as_fd()), m).map_err(|e| match e {
+            MountFailure::Bind(why) => io::Error::other(why),
+            MountFailure::Step(e) => io::Error::new(e.kind(), format!("mount /{}: {e}", m.target.to_string_lossy())),
+        })?;
+    }
+    Ok(())
 }
 
 /// Why an exec did not start.
@@ -1357,9 +1379,9 @@ impl<'a> Entry<'a> {
 /// first; after those (empty without a driver) may come a subpath of the
 /// volume to mount instead of all of it, as an image may have after its
 /// layers.
-fn parse_mounts(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, list: StrList<'_>) -> io::Result<Vec<Mount>> {
-    let mut out = Vec::with_capacity(list.len());
-    for m in list.iter() {
+fn parse_mounts<'a>(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, list: impl Iterator<Item = &'a str>) -> io::Result<Vec<Mount>> {
+    let mut out = Vec::new();
+    for m in list {
         let e = Entry::parse(m)?;
         let (src, flags) = (e.source, &e.flags);
         let ro = e.has("ro");
@@ -1468,6 +1490,15 @@ fn refresh_mac_path(src: &str) {
 }
 
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
+
+/// A `mounts` line without its propagation flags.
+fn without_propagation(line: &str) -> String {
+    let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+    if let Some(flags) = fields.get_mut(2) {
+        *flags = flags.split(',').filter(|f| !PROPAGATIONS.contains(f)).collect::<Vec<_>>().join(",");
+    }
+    fields.join("\t")
+}
 
 /// Docker's check before a shared or slave bind: the source must be on a
 /// shared mount (or a slave one, for `slave`), or there is nothing to
@@ -1596,12 +1627,8 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
             None => None,
         };
         if let Some(from_path) = from_path {
-            let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
-            let image_path = Path::new(std::ffi::OsStr::from_bytes(from_path.to_bytes()));
-            let empty = fs::read_dir(src_path).map(|mut d| d.next().is_none()).unwrap_or(false);
-            if empty && image_path.is_dir() {
-                copy_tree(image_path, src_path)?;
-            }
+            let volume = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
+            fill_volume(Path::new(std::ffi::OsStr::from_bytes(from_path.to_bytes())), volume)?;
         }
     }
     let flags = libc::MS_BIND | if m.recursive { libc::MS_REC } else { 0 };
@@ -1694,11 +1721,35 @@ fn image_tree() -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
+/// Beside a volume's data while it is being filled from the image.
+const FILLING: &str = ".filling";
+/// A file of the image on its way into a volume.
+const FILLING_FILE: &str = ".ctrs-filling";
+
+/// Fills an empty volume, whose data is the directory `to`, with the image's
+/// directory `from`. A fill cut short (the disk was full, the agent was
+/// killed) leaves a mark beside the data, so the next start goes on with it
+/// instead of taking the part that is there for a volume in use. Copies into
+/// stopped containers and starts fill from different processes, one at a time.
+fn fill_volume(from: &Path, to: &Path) -> io::Result<()> {
+    let volume = to.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a volume's data"))?;
+    let _one_at_a_time = super::layers::lock_dir(volume)?;
+    let mark = volume.join(FILLING);
+    let empty = fs::read_dir(to).is_ok_and(|mut d| d.next().is_none());
+    if !from.is_dir() || !(empty || mark.exists()) {
+        return Ok(());
+    }
+    fs::File::create(&mark)?;
+    copy_tree(from, to)?;
+    fs::remove_file(&mark)
+}
+
 /// Copies a directory tree keeping modes, owners and symlinks: what Docker
 /// does to fill a new volume from the image. `from` may be a
 /// `/proc/self/fd/N` path to the image's directory (see `apply_mount`): its
 /// own owner and mode are read through the link, never off the link itself,
-/// which is root's with mode 000.
+/// which is root's with mode 000. What is there already is whole, from a
+/// fill cut short or written since, and stays.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = fs::metadata(from)?;
@@ -1716,14 +1767,22 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
         let entry = entry?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         let m = fs::symlink_metadata(&src)?;
-        if m.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
-        } else if m.is_dir() {
+        let there = fs::symlink_metadata(&dst).ok();
+        if m.is_dir() && there.as_ref().is_none_or(fs::Metadata::is_dir) {
             fs::create_dir_all(&dst)?;
             copy_tree(&src, &dst)?;
             continue; // copy_tree set its owner and mode
+        } else if there.is_some() {
+            continue;
+        } else if m.file_type().is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
         } else if m.is_file() {
-            fs::copy(&src, &dst)?;
+            // Under its own name only once it is whole.
+            let part = to.join(FILLING_FILE);
+            fs::copy(&src, &part)?;
+            keep(&part, &m)?;
+            fs::rename(&part, &dst)?;
+            continue;
         } else {
             continue; // devices, fifos and sockets are not copied
         }
@@ -2658,6 +2717,53 @@ mod tests {
         assert_eq!(mode(&vol.join("sub")), 0o700);
         assert_eq!(std::fs::read_link(vol.join("link")).unwrap(), std::path::Path::new("conf"));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The disk was full at the first start. The second one took the part
+    /// that was copied for a volume in use, and the program ran on it.
+    #[test]
+    fn a_volume_whose_fill_was_cut_short_is_filled_by_the_next_start() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root to mount a small disk");
+            eprintln!("skipped: needs root to mount a small disk");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ctrs-fill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (img, disk) = (base.join("img"), base.join("disk"));
+        std::fs::create_dir_all(img.join("sub")).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+        for n in 0..8 {
+            std::fs::write(img.join(format!("sub/{n}")), vec![b'0' + n; 100_000]).unwrap();
+        }
+        let at = super::sys::cstr(&disk).unwrap();
+        let sized = |flags, size: &std::ffi::CStr| super::sys::mount(c"tmpfs", &at, c"tmpfs", flags, Some(size)).unwrap();
+        sized(0, c"size=400k");
+        let data = disk.join("v/_data");
+        std::fs::create_dir_all(&data).unwrap();
+        for _ in 0..2 {
+            let full = super::fill_volume(&img, &data).unwrap_err();
+            assert_eq!(full.raw_os_error(), Some(libc::ENOSPC), "a disk still full fails each start");
+        }
+        sized(libc::MS_REMOUNT, c"size=4m");
+        std::fs::write(data.join("sub/mine"), "written since").unwrap();
+        let filled = super::fill_volume(&img, &data);
+        let files: Vec<(String, usize)> = std::fs::read_dir(data.join("sub")).unwrap().flatten().map(|e| (e.file_name().into_string().unwrap(), std::fs::read(e.path()).unwrap().len())).collect();
+        // One in use is left alone, whatever its program deleted.
+        std::fs::remove_file(data.join("sub/3")).unwrap();
+        let again = super::fill_volume(&img, &data);
+        let left = data.join("sub/3").exists();
+        super::sys::umount_lazy(&disk).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        filled.unwrap();
+        again.unwrap();
+        let mut files = files;
+        files.sort();
+        let mut want: Vec<(String, usize)> = (0..8).map(|n| (n.to_string(), 100_000)).collect();
+        want.push(("mine".into(), 13));
+        assert_eq!(files, want, "every file of the image, whole, and what was there");
+        assert!(!left, "a volume that was filled once is not filled again");
     }
 
     /// Docker's CLI takes its exit code from these words: 126 for

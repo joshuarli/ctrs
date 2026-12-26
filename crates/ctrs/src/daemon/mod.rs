@@ -277,6 +277,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     prepare_root(&root)?;
     let _root_lock = root_lock(&root)?;
     let store = ctrs_image::Store::open(root)?;
+    match store.clear_unfinished() {
+        Ok(0) => {}
+        Ok(bytes) => diag::info!("freed what an unfinished pull or load had written", bytes = bytes),
+        Err(e) => diag::warn!("what an unfinished pull or load had written was not freed", error = e),
+    }
     match store.collect() {
         Ok(0) => {}
         Ok(bytes) => diag::info!("freed image blobs no image names", bytes = bytes),

@@ -206,7 +206,7 @@ mod tests {
                     // SAFETY: ready is a live poll descriptor and the wait is bounded.
                     assert!(unsafe { libc::poll(&raw mut ready, 1, 50) } >= 0);
                     worker.read_ready().unwrap();
-                    super::super::agent::reap(&mut std::collections::HashMap::new(), Some(&mut worker));
+                    let _ = super::super::agent::reap(&mut std::collections::HashMap::new(), Some(&mut worker));
                     assert!(std::time::Instant::now() < deadline, "usage helper did not finish");
                 }
                 let frame = worker.finish().unwrap();
@@ -219,7 +219,7 @@ mod tests {
                 assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 5000) }, 1);
                 failed.fail(std::io::Error::other("injected read failure"));
                 while !failed.complete() {
-                    super::super::agent::reap(&mut std::collections::HashMap::new(), Some(&mut failed));
+                    let _ = super::super::agent::reap(&mut std::collections::HashMap::new(), Some(&mut failed));
                     assert!(std::time::Instant::now() < deadline, "failed usage helper was not reaped");
                     // SAFETY: a zero-fd poll waits for at most ten milliseconds.
                     unsafe { libc::poll(std::ptr::null_mut(), 0, 10) };

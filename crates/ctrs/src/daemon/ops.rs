@@ -244,7 +244,8 @@ fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<CopyReader<ctrs_vmm::
     let mut f = std::fs::File::from(stream.fd.try_clone()?);
     let frame = guest_frame(&mut f)?;
     match ctrs_proto::decode(&frame) {
-        Ok(ctrs_proto::Msg::CopyDone) => Ok(CopyReader::new(f.into(), stream)?),
+        Ok(ctrs_proto::Msg::CopyDone) if op == ctrs_proto::copy_op::DIFF => Ok(CopyReader::new(f.into(), stream)?),
+        Ok(ctrs_proto::Msg::CopyDone) => Ok(CopyReader::archive(f.into(), stream)?),
         Ok(ctrs_proto::Msg::Error(m)) => Err(copy_error(m)),
         other => Err(Error::Io(io::Error::other(format!("unexpected copy reply: {other:?}")))),
     }
@@ -428,17 +429,18 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"ContainersDeleted": deleted, "SpaceReclaimed": reclaimed}))
 }
 
-fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
+pub(super) fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
     let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     // Without `-a` only dangling images go.
     let dangling_only = f.bool("dangling").unwrap_or(true);
-    let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
+    engine.can_prune("images")?;
     let mut deleted = Vec::new();
     let mut reclaimed = 0u64;
     for i in engine.store.images()? {
         let held = engine.store.blobs_of(&i);
-        if used.iter().any(|u| held.contains(u)) || (dangling_only && !i.is_dangling()) {
+        // Asked for each image, as a container may be created during a long prune.
+        if (dangling_only && !i.is_dangling()) || !engine.each(|c| super::api::uses_image(c, &held).then_some(())).is_empty() {
             continue;
         }
         let created = time::Timestamp { secs: time::parse_unix(&i.created), nanos: 0 };

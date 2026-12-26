@@ -1121,6 +1121,12 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
     Ok(json!({"Type": "layers", "Layers": diff_ids}))
 }
 
+/// Whether a container holds the image whose blobs are `held`: one it runs, or
+/// one it mounts (`--mount type=image`). Docker refuses to remove either.
+pub(super) fn uses_image(c: &super::engine::Container, held: &std::collections::BTreeSet<String>) -> bool {
+    held.contains(&c.spec.image_id) || c.spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten().any(|d| held.contains(d))
+}
+
 /// `docker rmi`, in the words of Docker's containerd store. A name whose
 /// image a container uses goes only with `force`, and the image stays
 /// dangling. An image ID names every name of its image: with several it
@@ -1139,10 +1145,7 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
     let other_names = names.iter().any(|o| o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    // A container holds an image it runs, and one it mounts (`--mount
-    // type=image`): Docker refuses to remove either.
-    let mounts_it = |c: &super::engine::Container| c.spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten().any(|d| held.contains(d));
-    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| (held.contains(&c.spec.image_id) || mounts_it(c)).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
+    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| uses_image(c, &held).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
     let id: String = i.identity().trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {
         return match (by_name, *running, force) {
@@ -2632,9 +2635,10 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 
 /// Docker's default prune: anonymous volumes no container uses.
 /// `all=true` takes named ones too.
-fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
+pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["label", "label!", "all"])?;
     let all = f.bool("all") == Some(true);
+    engine.can_prune("volumes")?;
     let deleted: Vec<String> = engine
         .volume_list()
         .into_iter()
@@ -4284,7 +4288,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(json!({"Id": n.id, "Warning": ""}))
 }
 
-fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
+pub(super) fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["until", "label", "label!"])?;
     let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     let nets = engine.lock_net();
@@ -4296,11 +4300,10 @@ fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .map(|n| n.name.clone())
         .collect();
     drop(nets);
-    for n in &unused {
-        let _ = engine.network_remove(n);
-    }
+    // A container may have come to one meanwhile: it stays, and is not named.
+    let deleted: Vec<String> = unused.into_iter().filter(|n| engine.network_remove(n).is_ok()).collect();
     engine.emit_prune("network", 0);
-    Ok(json!({"NetworksDeleted": unused}))
+    Ok(json!({"NetworksDeleted": deleted}))
 }
 
 fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
@@ -4888,7 +4891,7 @@ fn path_stat_header(e: &ctrs_proto::FsEntry<'_>, link: &str) -> String {
 fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
     let path = req.query("path").unwrap_or("/");
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
-    let stream = match engine.copy(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
+    let stream = match engine.copy_mounted(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
@@ -4913,7 +4916,7 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
         return Ok(Next::KeepAlive);
     }
     http::begin_stream_with(w, 200, "application/x-tar", &header)?;
-    http::chunk_all(w, &mut super::copyread::CopyReader::new(f.into(), stream)?)?;
+    http::chunk_all(w, &mut super::copyread::CopyReader::archive(f.into(), stream)?)?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
@@ -4933,7 +4936,7 @@ enum Unsent {
 
 /// Opens the guest's copy into `id` and sends it the tar `archive` is.
 fn upload(engine: &Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, archive: &mut dyn io::Read) -> Result<ctrs_vmm::VsockStream, Unsent> {
-    let stream = engine.copy(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
+    let stream = engine.copy_mounted(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
     let mut to_guest = std::fs::File::from(stream.fd.try_clone().map_err(Unsent::Send)?);
     send_chunks(archive, &mut to_guest).map_err(Unsent::Send)?;
     Ok(stream)
