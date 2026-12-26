@@ -4116,6 +4116,8 @@ fn net_error(m: String) -> Error {
         Error::Forbidden(m)
     } else if m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
         Error::Conflict(m)
+    } else if m.starts_with("saving the network failed") {
+        Error::Internal(m)
     } else {
         Error::BadRequest(m)
     }

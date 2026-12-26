@@ -715,14 +715,11 @@ impl Networks {
         Ok(Networks { list, path, ula })
     }
 
-    fn save(&self) {
+    fn save(&self) -> io::Result<()> {
         let user: Vec<&Network> = self.list.iter().filter(|n| !n.builtin()).collect();
-        if let Ok(json) = serde_json::to_vec(&user) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = super::write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
-                crate::diag::error!("saving networks failed", error = e);
-            }
-        }
+        let tmp = self.path.with_extension("json.tmp");
+        super::write_private(&tmp, &serde_json::to_vec(&user)?)?;
+        std::fs::rename(&tmp, &self.path)
     }
 
     pub fn all(&self) -> &[Network] {
@@ -844,7 +841,10 @@ impl Networks {
             used: BTreeSet::new(),
         };
         self.list.push(n.clone());
-        self.save();
+        if let Err(e) = self.save() {
+            self.list.pop();
+            return Err(format!("saving the network failed: {e}"));
+        }
         Ok(n)
     }
 
@@ -858,7 +858,9 @@ impl Networks {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
         self.list.retain(|n| n.name != name);
-        self.save();
+        if let Err(e) = self.save() {
+            crate::diag::error!("saving networks failed", error = e);
+        }
         Ok(())
     }
 

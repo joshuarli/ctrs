@@ -2188,9 +2188,17 @@ impl Engine {
         Ok(())
     }
 
+    /// [`Engine::try_save`], for a change that stands whether or not it is
+    /// recorded: the next save has it.
+    fn save(&self) {
+        if let Err(e) = self.try_save() {
+            crate::diag::error!("saving containers failed", error = e);
+        }
+    }
+
     /// Writes `containers.json`. `--rm` containers are left out. Not to be
     /// called with the state locked.
-    fn save(&self) {
+    fn try_save(&self) -> io::Result<()> {
         // Held from before the records are read, so the last writer has the
         // newest: one that read first and wrote last put back what had
         // changed meanwhile, and a container missing from the file is
@@ -2224,11 +2232,9 @@ impl Engine {
                 .collect();
             serde_json::to_vec(&saved)
         };
-        let Ok(json) = json else { return };
         let tmp = self.records.with_extension("json.tmp");
-        if let Err(e) = super::write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &self.records)) {
-            crate::diag::error!("saving containers failed", error = e);
-        }
+        super::write_private(&tmp, &json?)?;
+        std::fs::rename(&tmp, &self.records)
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
@@ -3002,7 +3008,9 @@ impl Engine {
     /// `start` has nothing left to do but run it.
     ///
     /// `check` runs once its record is there, before it is announced: an
-    /// error from it removes the record, from disk too.
+    /// error from it removes the record, from disk too. So does a record that
+    /// can't be written, as on a full disk: the next start of the engine
+    /// deletes a container that isn't in the file, with its data.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
         // Until the container's record names them.
         let lease = self.store.lease();
@@ -3071,7 +3079,8 @@ impl Engine {
         );
         drop(st);
         drop(lease);
-        if let Err(e) = check(&id) {
+        let saved = || if persist { self.try_save().map_err(|e| Error::from(e).wrapped("saving the container failed")) } else { Ok(()) };
+        if let Err(e) = check(&id).and_then(|()| saved()) {
             let removed = self.lock().containers.remove(&id);
             // The check had the guest mount its root, which made its files.
             if let Some(vm) = self.awake() {
@@ -3082,9 +3091,6 @@ impl Engine {
                 self.save();
             }
             return Err(e);
-        }
-        if persist {
-            self.save();
         }
         self.emit_container("create", &id, &[]);
         Ok(id)
@@ -4377,7 +4383,12 @@ impl Engine {
             let old = std::mem::replace(&mut c.name, new.to_owned());
             (id, old)
         };
-        self.save();
+        if let Err(e) = self.try_save() {
+            if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.name == new) {
+                c.name = old;
+            }
+            return Err(Error::from(e).wrapped("saving the new name failed"));
+        }
         self.emit_container("rename", &id, &[("oldName", format!("/{old}"))]);
         Ok(())
     }
@@ -4573,7 +4584,7 @@ impl Engine {
     /// the guest on first use.
     pub fn volume_ensure(&self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure(name, labels, anonymous).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure(name, labels, anonymous)?;
         if new {
             self.emit_volume("create", name);
         }
@@ -4584,7 +4595,7 @@ impl Engine {
     /// new volume keeps (an existing one keeps its own).
     pub fn volume_ensure_with(&self, name: &str, labels: serde_json::Value, options: Option<std::collections::BTreeMap<String, String>>) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure_with(name, labels, false, options).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure_with(name, labels, false, options)?;
         if new {
             self.emit_volume("create", name);
         }
