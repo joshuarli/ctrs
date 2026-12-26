@@ -743,7 +743,7 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
         }
         lower.push_str(layers::hex(digest)?);
     }
-    let init = super::initlayer::ensure(&base, &lower)?;
+    let init = super::initlayer::ensure(&base, &lower, || layers::unnamed_dirs(&paths.layers, &seen))?;
     let (upper, work, rootfs) = (base.join("upper"), base.join("work"), base.join("rootfs"));
     for d in [&upper, &work, &rootfs] {
         fs::create_dir_all(d)?;

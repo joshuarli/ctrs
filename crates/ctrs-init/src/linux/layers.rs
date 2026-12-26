@@ -5,8 +5,10 @@
 //! a VM that stops before the guest flushes can keep a layer's names but
 //! lose its contents, leaving every file empty.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -112,7 +114,7 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
     let tmp = root.join(format!(".tmp-{}", hex(digest)?));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
-    let result = (|| -> io::Result<u64> {
+    let result = (|| -> io::Result<Unpacked> {
         let file = fs::File::open(blob)?;
         let len = file.metadata()?.len();
         if len != size {
@@ -120,7 +122,7 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
         }
         unpack(&mut file.take(size), media_type, &tmp, size)
     })();
-    match result.and_then(|unpacked| install(root, digest, &tmp, &dir(root, digest)?).map(|()| unpacked)) {
+    match result.and_then(|unpacked| install(root, digest, &tmp, &dir(root, digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
         Ok(unpacked) => Ok(unpacked),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -153,7 +155,7 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
     let tmp = root.join(format!(".tmp-{}-{}", hex(begin.digest)?, std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
-    let result = (|| -> io::Result<u64> {
+    let result = (|| -> io::Result<Unpacked> {
         let mut blob = (&mut *stream).take(begin.size);
         let unpacked = unpack(&mut blob, begin.media_type, &tmp, begin.size)?;
         io::copy(&mut blob, &mut io::sink())?;
@@ -167,7 +169,7 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
         }
         Ok(unpacked)
     })();
-    match result.and_then(|unpacked| install(root, begin.digest, &tmp, &dir(root, begin.digest)?).map(|()| unpacked)) {
+    match result.and_then(|unpacked| install(root, begin.digest, &tmp, &dir(root, begin.digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
         Ok(unpacked) => Ok(unpacked),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -180,7 +182,8 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
 /// the directory is renamed in, then the marker says it is whole. Installs
 /// of one layer can run in several processes at once (an install child and
 /// a streamed layer), so the check and the rename hold the store's lock.
-fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path) -> io::Result<()> {
+/// The marker keeps the layer's `unnamed` directories, each ended by a NUL.
+fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path, unnamed: &BTreeSet<PathBuf>) -> io::Result<()> {
     if present(root, digest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
@@ -198,8 +201,48 @@ fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path) -> io::Resul
         move_aside(root, hex(digest)?)?;
     }
     fs::rename(tmp, final_dir)?;
-    fs::File::create(marker(root, digest)?)?.sync_all()?;
+    let mut whole = fs::File::create(marker(root, digest)?)?;
+    whole.write_all(&unnamed.iter().flat_map(|dir| dir.as_os_str().as_bytes().iter().chain(&[0])).copied().collect::<Vec<u8>>())?;
+    whole.sync_all()?;
     fs::File::open(root)?.sync_all()
+}
+
+/// The directories that the image `layers` (top first) makes shows with a
+/// metadata of its own because a layer has files in them and no entry for
+/// them, which Bazel and others leave out: each with the one of a layer below
+/// that names it, as containerd gives it to them. A layer is unpacked once for
+/// all images, so it can't have it itself.
+pub fn unnamed_dirs(root: &Path, layers: &[&str]) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+    let mut unnamed = Vec::with_capacity(layers.len());
+    for digest in layers {
+        let list = fs::read(marker(root, digest)?)?;
+        unnamed.push(list.split(|b| *b == 0).filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(std::ffi::OsStr::from_bytes(dir))).collect::<BTreeSet<_>>());
+    }
+    let dirs: BTreeSet<&PathBuf> = unnamed.iter().flatten().collect();
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trees = layers.iter().map(|digest| super::inroot::open_root(&dir(root, digest)?)).collect::<io::Result<Vec<_>>>()?;
+    let mut found = Vec::new();
+    for path in dirs {
+        let mut shown = false;
+        for (tree, unnamed) in trees.iter().zip(&unnamed) {
+            match super::inroot::open_dir(tree.as_fd(), path) {
+                Ok(_) if unnamed.contains(path) => shown = true,
+                Ok(named) => {
+                    if shown {
+                        found.push((path.clone(), fs::File::from(named).metadata()?));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // Something else hides what is below.
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Renames the layer directory `hex` to a `.stale-` name of its own, which
@@ -339,10 +382,12 @@ const DECODED_CHUNK: usize = 1 << 20;
 /// Decompressing a layer and writing its files take about as long as each
 /// other, so a compressed layer decodes on a thread of its own while this
 /// one untars; the slower of the two alone sets the time.
-fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compressed: u64) -> io::Result<u64> {
+fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compressed: u64) -> io::Result<Unpacked> {
     let mut tar = decoded(blob, media_type, compressed)?;
+    let mut dirs = Dirs::default();
     if !(media_type.ends_with("gzip") || media_type.ends_with("zstd")) {
-        return untar(tar, dest);
+        let bytes = untar_noting(tar, dest, &mut dirs)?;
+        return Ok(Unpacked { bytes, unnamed: dirs.unnamed });
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(DECODED_CHUNKS);
     let (read_tx, read_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODED_CHUNKS);
@@ -371,8 +416,44 @@ fn unpack(blob: &mut (impl Read + Send), media_type: &str, dest: &Path, compress
                 }
             }
         });
-        untar(Decoded { rx, read: read_tx, chunk: Vec::new(), at: 0, ended: false }, dest)
+        let bytes = untar_noting(Decoded { rx, read: read_tx, chunk: Vec::new(), at: 0, ended: false }, dest, &mut dirs)?;
+        Ok(Unpacked { bytes, unnamed: dirs.unnamed })
     })
+}
+
+struct Unpacked {
+    bytes: u64,
+    unnamed: BTreeSet<PathBuf>,
+}
+
+/// Which directories a layer has files in, but no entry for.
+#[derive(Default)]
+struct Dirs {
+    named: HashSet<PathBuf>,
+    unnamed: BTreeSet<PathBuf>,
+    /// The last entry's parent: most entries have the one before's.
+    last: PathBuf,
+}
+
+impl Dirs {
+    fn entry(&mut self, path: &Path, kind: tar::EntryType) {
+        // As it is unpacked: from the layer's root, whatever it starts with.
+        let path: PathBuf = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if parent != self.last {
+            for dir in parent.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
+                if self.named.contains(dir) || !self.unnamed.insert(dir.to_owned()) {
+                    break;
+                }
+            }
+            self.last = parent.to_owned();
+        }
+        // What is under a link is where that points.
+        if kind.is_dir() || kind.is_symlink() {
+            self.unnamed.remove(&path);
+            self.named.insert(path);
+        }
+    }
 }
 
 /// The tar a layer's decoder thread hands over, chunk by chunk, ending at
@@ -429,7 +510,12 @@ fn decoded<'a>(blob: &'a mut (impl Read + Send), media_type: &str, compressed: u
 /// Unpacks a layer tarball, translating OCI whiteouts into the form overlayfs
 /// reads: `.wh.name` becomes a 0:0 character device `name`, and
 /// `.wh..wh..opq` marks its directory opaque.
+#[cfg(test)]
 fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
+    untar_noting(reader, dest, &mut Dirs::default())
+}
+
+fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u64> {
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
@@ -439,6 +525,7 @@ fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
+        dirs.entry(&path, entry.header().entry_type());
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
             // `.wh.`, `.wh..` and `.wh...` would hide the directory itself or its parent.
