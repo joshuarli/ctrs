@@ -947,6 +947,15 @@ impl Container {
         self.status == Status::Running && self.exits == exits
     }
 
+    /// Counts the end of a run, or of a start that failed. Input still held
+    /// was for that one.
+    fn end_run(&mut self) {
+        self.exits += 1;
+        self.live = false;
+        self.early_input = Vec::new();
+        self.early_close = false;
+    }
+
     pub fn argv(&self) -> Vec<String> {
         self.spec.entrypoint.iter().chain(&self.spec.cmd).cloned().collect()
     }
@@ -2196,8 +2205,7 @@ impl Engine {
                         if oom {
                             crate::diag::warn!("container killed for memory", name = c.name.clone(), exit_code = code);
                         }
-                        c.exits += 1;
-                        c.live = false;
+                        c.end_run();
                         c.endpoints.clear();
                         if let Some(ip) = c.ip.take() {
                             self.release_ip(&c.spec.network_mode, ip);
@@ -2318,7 +2326,7 @@ impl Engine {
                     c.pid = 0;
                     if c.status == Status::Running {
                         c.status = Status::Exited;
-                        c.exits += 1;
+                        c.end_run();
                         c.exit_code = 255;
                         c.vm_stopped = true;
                         c.finished = Some(SystemTime::now());
@@ -3548,7 +3556,7 @@ impl Engine {
         let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c)));
         if let Some(c) = st.containers.get_mut(id) {
             c.status = if prior.started.is_some() { Status::Exited } else { Status::Created };
-            c.exits += 1;
+            c.end_run();
             c.exit_code = code;
             c.error = error_text(err);
             c.started = prior.started;
@@ -3720,9 +3728,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Subscribes to a container's output from now on. Returns the full id
-    /// and whether it runs on a terminal (raw stream, no multiplexing).
-    pub fn attach(&self, key: &str) -> Result<(String, bool, Output), Error> {
+    /// Subscribes to a container's output from now on. Returns the full id,
+    /// whether it runs on a terminal (raw stream, no multiplexing), and the
+    /// run it is now in, or next starts, which is all the input is for.
+    pub fn attach(&self, key: &str) -> Result<(String, bool, Output, u64), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let c = st.containers.get_mut(&id).expect("resolved");
@@ -3730,10 +3739,10 @@ impl Engine {
             return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
         }
         let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe(Reader::Client) } else { Output::ended() };
-        let (tty, image, attrs) = (c.spec.tty, c.spec.image.clone(), container_attrs(c));
+        let (tty, image, attrs, run) = (c.spec.tty, c.spec.image.clone(), container_attrs(c), c.exits);
         drop(st);
         self.emit_container_with("attach", &id, &image, attrs, &[]);
-        Ok((id, tty, rx))
+        Ok((id, tty, rx, run))
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -3762,29 +3771,38 @@ impl Engine {
         lock_log(&c.log).path()
     }
 
-    pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
+    /// Input for an exec, or from a container's client for its run `run`
+    /// ([`Engine::attach`]): held until that run has its process, and
+    /// refused once it has ended, though the container may run again.
+    pub fn input(&self, id: &str, run: Option<u64>, data: &[u8]) -> io::Result<()> {
         {
             let mut st = self.lock();
-            if let Some(c) = st.containers.get_mut(id)
-                && !c.live {
-                    if matches!(c.status, Status::Exited | Status::Restarting) {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
-                    }
+            if let Some(c) = st.containers.get_mut(id) {
+                if run.is_some_and(|r| r != c.exits) || c.status == Status::Restarting {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+                }
+                if !c.live {
                     c.early_input.extend_from_slice(data);
                     return Ok(());
                 }
+            }
         }
         self.vm()?.input(id, data)
     }
 
-    pub fn close_stdin(&self, id: &str) -> io::Result<()> {
+    /// The end of what [`Engine::input`] takes; nothing once the run ended.
+    pub fn close_stdin(&self, id: &str, run: Option<u64>) -> io::Result<()> {
         {
             let mut st = self.lock();
-            if let Some(c) = st.containers.get_mut(id)
-                && !c.live {
+            if let Some(c) = st.containers.get_mut(id) {
+                if run.is_some_and(|r| r != c.exits) {
+                    return Ok(());
+                }
+                if !c.live {
                     c.early_close = true;
                     return Ok(());
                 }
+            }
         }
         self.vm()?.close_stdin(id)
     }
@@ -5397,7 +5415,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Declared, Duration, Engine, Error, STOPPED, Saved, Status, random_hex};
+    use super::{Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -5475,6 +5493,39 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `echo two | docker start -ai web`, for a container that ran before: the
+    /// client attaches and sends its input before it asks for the start.
+    #[test]
+    fn a_container_that_ran_takes_input_for_its_next_run_only() {
+        let root = std::env::temp_dir().join(format!("ctrs-next-input-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        let held = || {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            (c.early_input.clone(), c.early_close)
+        };
+        let first = Some(engine.attach("web").unwrap().3);
+        engine.input(&id, first, b"one").unwrap();
+        engine.close_stdin(&id, first).unwrap();
+        assert_eq!(held(), (b"one".to_vec(), true));
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        assert_eq!(held(), (Vec::new(), false), "the next run would read the last one's input");
+        // The first run's client is still there, and closes only now.
+        assert_eq!(engine.input(&id, first, b"late").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        engine.close_stdin(&id, first).unwrap();
+        assert_eq!(held(), (Vec::new(), false), "the last run's client closed the next one's input");
+        let next = Some(engine.attach("web").unwrap().3);
+        engine.input(&id, next, b"two").unwrap();
+        engine.close_stdin(&id, next).unwrap();
+        assert_eq!(held(), (b"two".to_vec(), true));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

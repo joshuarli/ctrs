@@ -4320,7 +4320,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         return Ok(Next::KeepAlive);
     }
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx) = match engine.attach(key) {
+    let (id, tty, rx, run) = match engine.attach(key) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -4329,7 +4329,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     };
     http::hijack(w, req.header("Upgrade").is_some())?;
     if want_in {
-        forward_stdin(engine.clone(), id, r)?;
+        forward_stdin(engine.clone(), id, Some(run), r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -4348,14 +4348,15 @@ fn attach_detach_keys(req: &Request) -> Result<Vec<u8>, Error> {
 }
 
 /// Copies the client's side of a hijacked connection into the process's
-/// stdin, on its own thread, ending with CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut dyn http::DynBufRead) -> io::Result<()> {
+/// stdin (a container's for its run `run`), on its own thread, ending with
+/// CloseStdin at EOF.
+fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, r: &mut dyn http::DynBufRead) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let concrete = r.as_any_mut().downcast_mut::<BufReader<UnixStream>>().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "attach stdin needs the socket"))?;
     let early = concrete.buffer().to_vec();
     let mut stream = concrete.get_ref().try_clone()?;
     std::thread::Builder::new().name("ctrs-stdin".into()).spawn(move || {
-        if !early.is_empty() && engine.input(&id, &early).is_err() {
+        if !early.is_empty() && engine.input(&id, run, &early).is_err() {
             return;
         }
         // Read at the protocol's chunk size: smaller reads become one
@@ -4367,13 +4368,13 @@ fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut dyn http::DynBufRead) 
             match io::Read::read(&mut stream, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if engine.input(&id, &buf[..n]).is_err() {
+                    if engine.input(&id, run, &buf[..n]).is_err() {
                         return;
                     }
                 }
             }
         }
-        let _ = engine.close_stdin(&id);
+        let _ = engine.close_stdin(&id, run);
     })?;
     Ok(())
 }
@@ -4519,7 +4520,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     }
     http::hijack(w, req.header("Upgrade").is_some())?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), r)?;
+        forward_stdin(engine.clone(), id.to_owned(), None, r)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
