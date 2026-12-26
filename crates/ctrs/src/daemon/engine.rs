@@ -1290,8 +1290,10 @@ pub struct Engine {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     layer_vfs: std::sync::atomic::AtomicBool,
     records: PathBuf,
-    /// Serialises writes of `containers.json`.
-    saving: Mutex<()>,
+    /// Serialises writes of `containers.json`, and says how many of the saves
+    /// asked for the file has.
+    saving: Mutex<u64>,
+    saves_asked: std::sync::atomic::AtomicU64,
     me: OnceLock<Weak<Engine>>,
     /// Containers whose restart policy would have started them when the
     /// daemon came up, held because ctrs was stopped (Start starts them) or
@@ -1638,7 +1640,8 @@ impl Engine {
             unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
-            saving: Mutex::new(()),
+            saving: Mutex::new(0),
+            saves_asked: std::sync::atomic::AtomicU64::new(0),
             me: OnceLock::new(),
             held_restarts: Mutex::new(Vec::new()),
             ceiling: std::sync::atomic::AtomicU64::new(ceiling),
@@ -2222,20 +2225,27 @@ impl Engine {
     }
 
     /// Writes `containers.json`. `--rm` containers are left out. Not to be
-    /// called with the state locked.
+    /// called with the state locked, and only once the change is made.
     fn try_save(&self) -> io::Result<()> {
         self.write_records(false)
     }
 
     fn write_records(&self, must: bool) -> io::Result<()> {
+        let this = self.saves_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         // Held from before the records are read, so the last writer has the
         // newest: one that read first and wrote last put back what had
         // changed meanwhile, and a container missing from the file is
         // deleted with its data at the next start.
-        let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        // Each write waits for the disk, so those that waited here for one
+        // share the next: it has every change made before its save was asked.
+        if *saved >= this {
+            return Ok(());
+        }
+        let asked = self.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
         let json = {
             let st = self.lock();
-            let saved: Vec<Saved> = st
+            let containers: Vec<Saved> = st
                 .containers
                 .values()
                 .filter(|c| !c.spec.auto_remove)
@@ -2259,9 +2269,11 @@ impl Engine {
                     endpoint_networks: c.endpoint_networks.clone(),
                 })
                 .collect();
-            serde_json::to_vec(&saved)
+            serde_json::to_vec(&containers)
         };
-        super::write_records(&self.records, &json?, must)
+        super::write_records(&self.records, &json?, must)?;
+        *saved = asked;
+        Ok(())
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
@@ -4901,12 +4913,12 @@ impl Engine {
             let mut st = self.lock();
             match st.containers.get_mut(id) {
                 Some(c) => {
-                    c.stopped_by_user = true;
+                    let new = !std::mem::replace(&mut c.stopped_by_user, true);
                     let called_off = c.status == Status::Restarting;
                     if called_off {
                         c.status = Status::Exited;
                     }
-                    (!c.spec.auto_remove, called_off)
+                    (!c.spec.auto_remove && (new || called_off), called_off)
                 }
                 None => (false, false),
             }
@@ -5740,6 +5752,40 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fifty containers started at once ask for fifty saves, each a wait for
+    /// the disk: those that waited for one write share the next.
+    #[test]
+    fn a_save_whose_change_is_in_the_file_does_not_write_it_again() {
+        let root = std::env::temp_dir().join(format!("ctrs-save-shared-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let asked = || engine.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
+        let mut other_writer = engine.saving.lock().unwrap();
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let engine = engine.clone();
+                std::thread::spawn(move || engine.try_save())
+            })
+            .collect();
+        while asked() < before + 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // As if the other writer had read the state after all three asked.
+        *other_writer = asked();
+        std::fs::remove_file(root.join("containers.json")).unwrap();
+        drop(other_writer);
+        for save in waiting {
+            save.join().unwrap().unwrap();
+        }
+        assert!(!root.join("containers.json").exists(), "written again");
+        engine.try_save().unwrap();
+        assert!(root.join("containers.json").exists(), "a later save is not written");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -46,17 +46,19 @@ use crate::diag;
 /// secrets (`containers.json` Spec.env routinely holds API tokens, and a
 /// docker config may carry registry credentials). Create with 0600, not
 /// the umask's 0644.
-pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        f.write_all(bytes)
+        f.write_all(bytes)?;
+        Ok(f)
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes)
+        std::fs::write(path, bytes)?;
+        std::fs::File::open(path)
     }
 }
 
@@ -64,14 +66,17 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// dozens of containers.
 const ROOM: u64 = 256 << 10;
 
-/// Writes a record file whole: beside it, then renamed in. `must` is for a
-/// change that has been made already, such as a removal: on a full disk it
-/// may use the room kept for it.
+/// Writes a record file whole: beside it, then renamed in, each on the disk
+/// before the next step. A power cut leaves the old file or the new one, and
+/// what was answered as done is in it: a container that is not in its file is
+/// deleted with its data at the next start. `must` is for a change that has
+/// been made already, such as a removal: on a full disk it may use the room
+/// kept for it.
 pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<()> {
     let room = path.with_file_name("records.reserve");
     let tmp = path.with_extension("json.tmp");
     let write = || {
-        let written = write_private(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
+        let written = write_private(&tmp, json).and_then(|f| before_what_follows(&f)).and_then(|()| std::fs::rename(&tmp, path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -82,10 +87,29 @@ pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<
         written = write();
     }
     if written.is_ok() {
+        // The new file is in place and whole, whatever this says.
+        if let Err(e) = path.parent().map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all()) {
+            diag::warn!("a record file may be the one before after a power cut", file = path.display(), error = e);
+        }
         // The file this one replaced has made room again.
         let _ = keep_room(&room, ROOM.max(2 * json.len() as u64));
     }
     written
+}
+
+/// Has the disk keep what was written to `file` before anything written after
+/// this. On a Mac that needs no wait for its cache to empty, which the flush
+/// of the folder then does once for both.
+fn before_what_follows(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a valid descriptor; F_BARRIERFSYNC takes no third argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+    }
+    file.sync_all()
 }
 
 /// Has the file `room` take up `size` bytes of the disk, so that it can be

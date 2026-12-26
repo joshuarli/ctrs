@@ -19,15 +19,6 @@ Next: 273
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-267 · P2 · Decide whether record files are flushed to disk on every save
-
-- **Area:** storage
-- **Where:** crates/ctrs/src/daemon/mod.rs (`write_private`), crates/ctrs/src/daemon/engine.rs (`Engine::save`)
-- **Problem:** `containers.json`, `volumes.json` and `networks.json` are renamed into place without a flush, unlike `images.json`. On ext4 mounted with `noauto_da_alloc`, the disk as a power cut would leave it had a `containers.json` of 0 bytes; with ext4's defaults it was whole. Containers keep their data then, but their list has to be repaired by hand.
-- **Recommendation:** The owner decides, as every container start and exit saves. Measure a start with a full flush and, on macOS, with a barrier (`F_BARRIERFSYNC`), which keeps the order and costs less. Then flush the file before the rename and the directory after it.
-- **Fix with:** benchmark-checklist
-- **Effort:** S
-
 ### CTRS-270 · P3 · An image from a killed build stays under a made-up name
 
 - **Area:** builds
