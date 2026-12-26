@@ -190,6 +190,7 @@ version = "0.0.0"
 dependencies = [
  "ctrs-dns",
  "ctrs-proto",
+ "ctrs-zstd",
  "flate2",
  "libc",
  "ruzstd",
@@ -210,6 +211,13 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",
+]
+
+[[package]]
+name = "ctrs-zstd"
+version = "0.0.0"
+dependencies = [
+ "ruzstd",
 ]
 
 [[package]]
