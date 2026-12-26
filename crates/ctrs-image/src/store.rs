@@ -352,6 +352,23 @@ impl Store {
         Ok(Store { inner: Arc::new(Inner { root, leases: Mutex::default(), on_freed: OnceLock::new() }) })
     }
 
+    /// Removes what a killed daemon's pulls and loads left half-written in
+    /// `tmp`, and returns the bytes that frees: nothing reads such a file again,
+    /// and each may be as large as a layer. Only for the process that owns the
+    /// store, before it writes to it.
+    pub fn clear_unfinished(&self) -> io::Result<u64> {
+        let mut freed = 0;
+        for entry in fs::read_dir(self.root().join("tmp"))? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                fs::remove_file(entry.path())?;
+                freed += meta.len();
+            }
+        }
+        Ok(freed)
+    }
+
     pub fn root(&self) -> &Path {
         &self.inner.root
     }
@@ -1374,6 +1391,27 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_killed_daemons_half_written_blobs_are_cleared_and_the_store_stays() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-unfinished-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let lease = store.lease();
+        let mut kept = lease.ingest().unwrap();
+        kept.write_all(b"whole").unwrap();
+        let (kept, _) = kept.finish().unwrap();
+        let mut load = lease.ingest().unwrap();
+        load.write_all(b"half a layer").unwrap();
+        let mut pull = lease.blob_writer(&format!("sha256:{}", "a".repeat(64))).unwrap();
+        pull.write_all(b"half").unwrap();
+        // Killed: neither writer gets to remove its file.
+        std::mem::forget((load, pull));
+        assert_eq!(store.clear_unfinished().unwrap(), 16);
+        assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+        assert_eq!(store.clear_unfinished().unwrap(), 0);
+        assert!(store.has_blob(&kept, 5));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn rejects_paths_instead_of_digests() {

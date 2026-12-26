@@ -281,7 +281,11 @@ impl Engine {
         }
         let dir = std::env::temp_dir().join(format!("ctrs-layers-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // What a daemon killed during a load leaves behind.
+        let unfinished = dir.join("data/tmp/ingest.1.1");
+        std::fs::create_dir_all(dir.join("data/tmp")).unwrap();
+        std::fs::set_permissions(dir.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&unfinished, b"half a layer").unwrap();
         // The process the daemon starts as its agent only has to live; the
         // guest here answers for it.
         let agent = dir.join("agent");
@@ -322,6 +326,8 @@ impl Engine {
         let (registry, port) = Registry::start();
         let engine = Engine { dir, daemon, guest, registry, port };
         wait_until("the daemon answers", || engine.connect("GET", "/_ping", b"").is_ok());
+        engine.ok("GET", "/_ping", b"");
+        assert!(!unfinished.exists(), "a killed load's file takes its space for ever");
         Some(engine)
     }
 
