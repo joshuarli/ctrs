@@ -2321,6 +2321,9 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 let labels = if anonymous { json!({super::volumes::ANONYMOUS_LABEL: ""}) } else { Value::Null };
                 out.claims.claim(&name);
                 let v = engine.volume_ensure(&name, labels, anonymous)?;
+                if anonymous {
+                    out.claims.made(&name);
+                }
                 let path = super::volumes::guest_path(&name);
                 let copy = if extra.split(',').any(|f| f == "nocopy") || subpath.is_some() { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is

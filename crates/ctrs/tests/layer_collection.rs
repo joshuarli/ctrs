@@ -736,6 +736,11 @@ fn what_cannot_be_recorded_is_not_made() {
     engine.registry.push("web", &["web"]);
     engine.pull("web");
     engine.create("kept", "web");
+    let volumes = engine.ok("GET", "/volumes", b"");
+    // Refused for its name, once its anonymous volume is made.
+    let taken = json!({"Image": format!("{}:1", engine.image("web")), "Volumes": {"/data": {}}, "HostConfig": {"NetworkMode": "none"}}).to_string();
+    assert_eq!(engine.request("POST", "/containers/create?name=kept", taken.as_bytes()).0, 409);
+    assert!(volumes.contains(r#""Volumes":[]"#) && engine.ok("GET", "/volumes", b"").contains(r#""Volumes":[]"#), "{volumes}");
     let blocked = ["containers", "volumes", "networks"].map(|records| engine.dir.join(format!("data/{records}.json.tmp")));
     for tmp in &blocked {
         std::fs::create_dir(tmp).unwrap();
