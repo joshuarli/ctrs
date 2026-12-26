@@ -142,15 +142,8 @@ impl ImageMounts {
             fs::create_dir_all(&empty)?;
             lower.push(empty);
         }
-        let data = CString::new(format!("lowerdir={}", lower.join(":"))).map_err(|_| invalid("image mount path contains NUL"))?;
-        let target = CString::new(path).map_err(|_| invalid("image mount path contains NUL"))?;
-        // SAFETY: valid NUL-terminated strings; overlay takes its options as data.
-        let r = unsafe { libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), libc::MS_RDONLY, data.as_ptr().cast()) };
-        if r != 0 {
-            let e = io::Error::last_os_error();
-            return Err(io::Error::new(e.kind(), format!("error while mounting image at '{path}': mount overlay:{path}: {}", super::hostopts::errno_text(&e))));
-        }
-        Ok(())
+        super::overlay::mount(&lower.join(":"), None, Path::new(path))
+            .map_err(|e| io::Error::new(e.kind(), format!("error while mounting image at '{path}': mount overlay:{path}: {}", super::hostopts::errno_text(&e))))
     }
 
     /// The container `id` is gone: each overlay no other container was

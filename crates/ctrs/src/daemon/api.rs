@@ -2583,6 +2583,7 @@ fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts<'_>) -> Result<(), E
         return Err(invalid("subpath must be a relative path within the volume"));
     }
     let image = find_image(engine, source)?;
+    super::engine::few_enough_layers(&image)?;
     for l in &image.layers {
         out.layers.hold(&l.digest);
     }

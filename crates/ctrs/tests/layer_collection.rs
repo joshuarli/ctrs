@@ -592,6 +592,28 @@ fn a_collection_during_a_create_spares_its_layers() {
     }
 }
 
+/// overlayfs stacks 500 directories, and a container's init layer is one.
+#[test]
+fn an_image_with_too_many_layers_is_refused_before_anything_is_made() {
+    let Some(engine) = Engine::start("many", ctrs_proto::PROTOCOL) else { return };
+    let names: Vec<String> = (0..=ctrs_proto::MAX_LAYERS).map(|n| format!("layer{n}")).collect();
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    engine.registry.push("over", &names);
+    names.pop();
+    // The same layer again is stacked once.
+    names.push(names[0]);
+    engine.registry.push("most", &names);
+    engine.pull("over");
+    engine.pull("most");
+    let body = |image: &str| json!({"Image": format!("{}:1", engine.image(image)), "HostConfig": {"NetworkMode": "none"}}).to_string();
+    let (status, why) = engine.request("POST", "/containers/create", body("over").as_bytes());
+    assert_eq!(status, 400, "{why}");
+    assert!(why.contains("has 500 layers, and a container can have at most 499"), "{why}");
+    let left = engine.ok("GET", "/containers/json?all=1", b"");
+    assert!(left.ends_with("\r\n\r\n[]\n"), "{left}");
+    engine.ok("POST", "/containers/create", body("most").as_bytes());
+}
+
 /// A pull its client leaves holds nothing after it: what it had unpacked
 /// goes, without waiting for an image to be deleted.
 #[test]

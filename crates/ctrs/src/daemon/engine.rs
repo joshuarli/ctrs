@@ -1108,6 +1108,16 @@ pub fn stop_wait(secs: i64) -> Duration {
     if secs < 0 { Duration::from_secs(365 * 86_400) } else { Duration::from_secs(secs as u64) }
 }
 
+/// Refuses an image with more layers than the guest can stack.
+pub(super) fn few_enough_layers(image: &Image) -> Result<(), Error> {
+    // The same layer twice, often the empty one, is stacked once.
+    let layers = image.layers.iter().map(|l| &l.digest).collect::<std::collections::HashSet<_>>().len();
+    if layers > ctrs_proto::MAX_LAYERS {
+        return Err(Error::BadRequest(format!("image {} has {layers} layers, and a container can have at most {}", image.name, ctrs_proto::MAX_LAYERS)));
+    }
+    Ok(())
+}
+
 /// Every layer a container uses: its image's, and those of the images it
 /// mounts (`--mount type=image`).
 fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
@@ -3070,6 +3080,7 @@ impl Engine {
     /// can't be written, as on a full disk: the next start of the engine
     /// deletes a container that isn't in the file, with its data.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
+        few_enough_layers(image)?;
         // Until the container's record names them.
         let lease = self.store.lease();
         for l in &image.layers {

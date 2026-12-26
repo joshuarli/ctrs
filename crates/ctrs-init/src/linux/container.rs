@@ -722,8 +722,7 @@ fn make_cgroup_parent(parent: &str) -> io::Result<()> {
 pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
-    // Lower dirs are relative to the agent's working directory (the layer
-    // store), which keeps the option string short enough for many layers.
+    // Relative to the agent's working directory, the layer store.
     let mut lower = String::with_capacity(image_layers.len() * 65);
     let mut seen = Vec::new();
     for digest in image_layers.iter() {
@@ -753,8 +752,7 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
         Some(init) => format!("{}:{lower}", init.display()),
         None => lower,
     };
-    let opts = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
-    sys::mount(c"overlay", &sys::cstr(&rootfs)?, c"overlay", 0, Some(&CString::new(opts)?))?;
+    super::overlay::mount(&lower, Some((&upper, &work)), &rootfs).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", rootfs.display())))?;
     Ok(rootfs)
 }
 

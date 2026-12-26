@@ -113,6 +113,10 @@ pub fn agent_supported(agent: u16) -> bool {
     (MIN_AGENT_PROTOCOL..=PROTOCOL).contains(&agent)
 }
 
+/// The most different layers an image may have: overlayfs stacks 500
+/// directories, and one is the container's init layer.
+pub const MAX_LAYERS: usize = 499;
+
 /// The byte a host sends after a streamed layer's last blob byte on a
 /// [`COPY_PORT`] connection, once the blob has passed its digest check: the
 /// guest installs the layer only then. Any other byte, or the end of the

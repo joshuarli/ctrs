@@ -95,8 +95,7 @@ fn make(made: &Path, work: &Path, at: &Path, lower: &str, dirs: &[(PathBuf, fs::
     }
     fs::create_dir(work)?;
     fs::create_dir(at)?;
-    let opts = format!("lowerdir={lower},upperdir={},workdir={}", made.display(), work.display());
-    sys::mount(c"overlay", &sys::cstr(at)?, c"overlay", 0, Some(&std::ffi::CString::new(opts)?))?;
+    super::overlay::mount(lower, Some((made, work)), at).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", at.display())))?;
     let filled = give(at, dirs).and_then(|()| setup(at));
     filled.and(sys::umount(at))
 }
