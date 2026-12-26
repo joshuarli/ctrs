@@ -2213,9 +2213,10 @@ impl Engine {
     }
 
     /// [`Engine::try_save`], for a change that stands whether or not it is
-    /// recorded: the next save has it.
+    /// recorded: it uses the last of the disk if it has to. A removed
+    /// container that is still on record comes back empty at the next start.
     fn save(&self) {
-        if let Err(e) = self.try_save() {
+        if let Err(e) = self.write_records(true) {
             crate::diag::error!("saving containers failed", error = e);
         }
     }
@@ -2223,6 +2224,10 @@ impl Engine {
     /// Writes `containers.json`. `--rm` containers are left out. Not to be
     /// called with the state locked.
     fn try_save(&self) -> io::Result<()> {
+        self.write_records(false)
+    }
+
+    fn write_records(&self, must: bool) -> io::Result<()> {
         // Held from before the records are read, so the last writer has the
         // newest: one that read first and wrote last put back what had
         // changed meanwhile, and a container missing from the file is
@@ -2256,9 +2261,7 @@ impl Engine {
                 .collect();
             serde_json::to_vec(&saved)
         };
-        let tmp = self.records.with_extension("json.tmp");
-        super::write_private(&tmp, &json?)?;
-        std::fs::rename(&tmp, &self.records)
+        super::write_records(&self.records, &json?, must)
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {

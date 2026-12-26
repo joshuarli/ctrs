@@ -56,10 +56,9 @@ impl Volumes {
         Ok(Volumes { list, path, claimed: Vec::new() })
     }
 
-    fn save(&self) -> io::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        super::write_private(&tmp, &serde_json::to_vec(&self.list)?)?;
-        std::fs::rename(&tmp, &self.path)
+    /// See [`super::write_records`] for `must`.
+    fn save(&self, must: bool) -> io::Result<()> {
+        super::write_records(&self.path, &serde_json::to_vec(&self.list)?, must)
     }
 
     pub fn all(&self) -> &[Volume] {
@@ -92,7 +91,7 @@ impl Volumes {
             options,
         };
         self.list.push(v.clone());
-        if let Err(e) = self.save() {
+        if let Err(e) = self.save(false) {
             self.list.pop();
             return Err(Error::from(e).wrapped("saving the volume failed"));
         }
@@ -118,7 +117,7 @@ impl Volumes {
         let before = self.list.len();
         self.list.retain(|v| v.name != name);
         let removed = self.list.len() != before;
-        if removed && let Err(e) = self.save() {
+        if removed && let Err(e) = self.save(true) {
             crate::diag::error!("saving volumes failed", error = e);
         }
         removed
