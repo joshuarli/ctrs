@@ -1248,7 +1248,10 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
     if target.registry == "docker.io" && target.repository == "library/sha256" {
         return Err(Error::BadRequest("refusing to create an ambiguous tag using digest algorithm as name".into()));
     }
-    let i = find_image(engine, source).map_err(|e| match e {
+    // Held until the new name's record is there: a removal of the last name
+    // in between left the new one without content.
+    let lease = engine.store.lease();
+    let i = lease.hold_image(|| find_image(engine, source)).map_err(|e| match e {
         Error::BadRequest(m) => Error::NotFound(m),
         e => e,
     })?;
