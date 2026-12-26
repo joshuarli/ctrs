@@ -1495,9 +1495,12 @@ fn import_platform(p: &str) -> Result<(String, Option<String>), Error> {
 /// request names (Docker's from API 1.48), else every platform the store has.
 fn image_save(engine: &Engine, names: &[String], platforms: &[OciPlatform], w: &mut UnixStream) -> io::Result<Next> {
     let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
+    // Held until the archive is written: an image that is removed, or whose
+    // name another gets, meanwhile would leave it cut short.
+    let lease = engine.store.lease();
     let mut images = Vec::new();
     for n in names {
-        let image = match find_image(engine, n) {
+        let image = match lease.hold_image(|| find_image(engine, n)) {
             Ok(image) => image,
             Err(e) => return reply(w, Err(e), 200),
         };
@@ -1701,12 +1704,23 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
     let failed = |message: String| line(json!({"errorDetail": {"message": message}, "error": message}));
     let repo_name = if repository.registry == "docker.io" { format!("docker.io/{}", repository.repository) } else { format!("{}/{}", repository.registry, repository.repository) };
     line(json!({"status": format!("The push refers to repository [{repo_name}]")}));
+    // Held to the end of the push: a removal, or a build or a pull that gives
+    // the name to another image, would take the layers not yet sent.
+    let lease = engine.store.lease();
+    let held = |name: &str| {
+        lease.hold_image(|| match engine.image(name) {
+            Ok(Some(i)) => Ok(i),
+            Ok(None) => Err(None),
+            Err(e) => Err(Some(e.to_string())),
+        })
+    };
     let targets: Vec<(ctrs_image::Image, Reference)> = if tag.is_empty() {
         let mut all: Vec<(ctrs_image::Image, Reference)> = images
             .into_iter()
             .filter(|i| !i.is_dangling())
             .filter_map(|i| Reference::parse(&i.name).ok().map(|r| (i, r)))
             .filter(|(_, r)| !r.is_digest() && r.registry == repository.registry && r.repository == repository.repository)
+            .filter_map(|(i, r)| Some((held(&i.name).ok()?, r)))
             .collect();
         all.sort_by_key(|(_, r)| r.full());
         if all.is_empty() {
@@ -1715,13 +1729,13 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
         }
         all
     } else {
-        match engine.image(&full) {
-            Ok(Some(i)) => vec![(i, repository.clone())],
-            Err(e) => {
-                failed(e.to_string());
+        match held(&full) {
+            Ok(i) => vec![(i, repository.clone())],
+            Err(Some(e)) => {
+                failed(e);
                 Vec::new()
             }
-            Ok(None) => {
+            Err(None) => {
                 failed(format!("tag does not exist: {}", repository.short()));
                 Vec::new()
             }
@@ -6428,6 +6442,98 @@ mod platform_archive_tests {
             String::from_utf8_lossy(&body).trim_end(),
             "{\"message\":\"no suitable export target found: image with reference savemissing:latest was found but does not provide the specified platform (linux/arm/v7)\"}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An engine with the image `name` of four layers of 2 MB.
+    fn with_layers(name: &str) -> (Arc<Engine>, std::path::PathBuf) {
+        use std::io::Write as _;
+        let dir = scratch("held");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let lease = engine.store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = lease.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let layers: Vec<ctrs_image::Layer> = (0..4u8).map(|i| put(&vec![i; 2 << 20])).map(|(digest, size)| ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }).collect();
+        let config = json!({"os": "linux", "architecture": go_arch(), "config": {}, "rootfs": {"type": "layers", "diff_ids": layers.iter().map(|l| l.digest.clone()).collect::<Vec<_>>()}});
+        let (digest, _) = put(config.to_string().as_bytes());
+        engine.store.put_image(ctrs_image::archive::from_config(name.into(), &digest, &config, layers).unwrap()).unwrap();
+        drop(lease);
+        (engine, dir)
+    }
+
+    /// The image's layers were deleted under the archive, which ended there:
+    /// `docker save` said "unexpected EOF".
+    #[test]
+    fn an_image_removed_while_it_is_saved_is_saved_whole() {
+        let (engine, dir) = with_layers("held:1");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let serving = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine)
+        });
+        client.write_all(b"GET /images/get?names=held:1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = vec![0; 1000];
+        client.read_exact(&mut answer).unwrap();
+        engine.store.remove_image("held:1").unwrap().unwrap();
+        client.read_to_end(&mut answer).unwrap();
+        let _ = serving.join();
+        let body = find(&answer, b"\r\n\r\n").unwrap() + 4;
+        let archive = dechunk(&answer[body..]).expect("the answer ends as it should");
+        assert_eq!(member_names(&archive).iter().filter(|m| m.starts_with("blobs/sha256/") && !m.ends_with('/')).count(), 5, "the config and every layer");
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_removed_while_it_is_pushed_is_pushed_whole() {
+        use std::io::BufRead as _;
+        let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = registry.local_addr().unwrap();
+        let name = format!("{host}/held:1");
+        let (engine, dir) = with_layers(&name);
+        let serving = std::thread::spawn({
+            let engine = engine.clone();
+            move || {
+                let mut sizes = Vec::new();
+                loop {
+                    let (mut conn, _) = registry.accept().unwrap();
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    let (mut head, mut length) = (String::new(), 0);
+                    while r.read_line(&mut head).unwrap() > 2 {}
+                    for l in head.to_ascii_lowercase().lines() {
+                        if let Some(n) = l.strip_prefix("content-length: ") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    r.read_exact(&mut body).unwrap();
+                    // The first request, before any layer is sent.
+                    let _ = engine.store.remove_image(&name).unwrap();
+                    let answer = match head.split(' ').next().unwrap() {
+                        "HEAD" => "404 Not Found\r\n",
+                        "POST" => "202 Accepted\r\nLocation: /upload\r\n",
+                        "PUT" => {
+                            sizes.push(length);
+                            "201 Created\r\n"
+                        }
+                        _ => return sizes,
+                    };
+                    conn.write_all(format!("HTTP/1.1 {answer}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                }
+            }
+        });
+        let (status, body) = request(&engine, "POST", &format!("/images/{host}/held/push?tag=1"), b"");
+        let mut end = std::net::TcpStream::connect(host).unwrap();
+        end.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let sizes = serving.join().unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(status == 200 && body.contains("1: digest: sha256:") && !body.contains("error"), "{body}");
+        assert_eq!(sizes.iter().filter(|s| **s == 2 << 20).count(), 4, "every layer: {sizes:?}");
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
