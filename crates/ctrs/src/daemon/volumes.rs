@@ -42,13 +42,16 @@ pub struct Volume {
 pub struct Volumes {
     list: Vec<Volume>,
     path: PathBuf,
+    /// Volumes of containers being made, once for each: in use, though no
+    /// container's record names them yet.
+    claimed: Vec<String>,
 }
 
 impl Volumes {
     pub fn load(root: &std::path::Path) -> io::Result<Volumes> {
         let path = root.join("volumes.json");
         let list = super::read_records(&path)?;
-        Ok(Volumes { list, path })
+        Ok(Volumes { list, path, claimed: Vec::new() })
     }
 
     fn save(&self) {
@@ -94,7 +97,22 @@ impl Volumes {
         Ok(v)
     }
 
+    /// Keeps `name` from being forgotten until it is released as often.
+    pub fn claim(&mut self, name: &str) {
+        self.claimed.push(name.to_owned());
+    }
+
+    pub fn release(&mut self, name: &str) {
+        if let Some(at) = self.claimed.iter().position(|n| n == name) {
+            self.claimed.swap_remove(at);
+        }
+    }
+
+    /// False if there is no such volume, or it is claimed.
     pub fn forget(&mut self, name: &str) -> bool {
+        if self.claimed.iter().any(|n| n == name) {
+            return false;
+        }
         let before = self.list.len();
         self.list.retain(|v| v.name != name);
         let removed = self.list.len() != before;
@@ -307,6 +325,22 @@ fn cifs_device(device: &str, resolve: &impl Fn(&str) -> Option<String>) -> Strin
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_claimed_volume_is_forgotten_only_once_every_claim_is_gone() {
+        let root = std::env::temp_dir().join(format!("ctrs-claims-{}", super::super::engine::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut v = Volumes::load(&root).unwrap();
+        v.claim("a");
+        v.claim("a");
+        v.ensure("a", json!(null), false).unwrap();
+        assert!(!v.forget("a"));
+        v.release("a");
+        assert!(!v.forget("a") && v.get("a").is_some());
+        v.release("a");
+        assert!(v.forget("a") && v.get("a").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn local_options_like_docker() {

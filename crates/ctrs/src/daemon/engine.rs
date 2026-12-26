@@ -1511,6 +1511,31 @@ fn from_ns(n: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_nanos(n)
 }
 
+/// The volumes a container being made will use. One found, or made, for it
+/// could be removed or pruned before its record was there to say that it is
+/// in use.
+pub struct VolumeClaims<'a> {
+    engine: &'a Engine,
+    names: Vec<String>,
+}
+
+impl VolumeClaims<'_> {
+    /// To be called before the volume is looked up or made.
+    pub fn claim(&mut self, name: &str) {
+        self.engine.lock_volumes().claim(name);
+        self.names.push(name.to_owned());
+    }
+}
+
+impl Drop for VolumeClaims<'_> {
+    fn drop(&mut self) {
+        let mut volumes = self.engine.lock_volumes();
+        for name in &self.names {
+            volumes.release(name);
+        }
+    }
+}
+
 impl Engine {
     /// Boots the guest, loads saved containers and restarts the ones whose
     /// restart policy says so.
@@ -4471,7 +4496,15 @@ impl Engine {
             return Err(Error::Conflict(format!("remove {name}: volume is in use - [{}]", users.join(", "))));
         }
         self.delete_volume_data(name);
+        if self.volume_get(name).is_some() {
+            return Err(Error::Conflict(format!("remove {name}: volume is in use by a container being created")));
+        }
         Ok(())
+    }
+
+    /// Volumes to keep for a container until its record names them.
+    pub fn claim_volumes(&self) -> VolumeClaims<'_> {
+        VolumeClaims { engine: self, names: Vec::new() }
     }
 
     /// Forgets a volume and deletes its data in the guest, with its
@@ -4483,7 +4516,8 @@ impl Engine {
     }
 
     /// Forgets a volume and has the guest delete its data; false if there
-    /// was no such volume, or a container uses it: a removed container's
+    /// was no such volume, or a container uses it or is about to
+    /// ([`VolumeClaims`]): a removed container's
     /// anonymous volume can be another's too (`--volumes-from`), and stays
     /// then, as Docker's does. Data that stays is logged and reported
     /// ([`Engine::left_behind`]), now or when the guest answers.

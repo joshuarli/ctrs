@@ -15,7 +15,7 @@ use crate::archive_decode::{self, Caller, Compression, Failed, Undecoded};
 use ctrs_image::{Client, Platform, Progress, Reference};
 use ctrs_proto::Stream;
 
-use super::engine::{Container, CopyOwner, Declared, Engine, Error, ExecConfig, HostPort, RestartPolicy, Spec, Status};
+use super::engine::{Container, CopyOwner, Declared, Engine, Error, ExecConfig, HostPort, RestartPolicy, Spec, Status, VolumeClaims};
 use super::filters::Filters;
 use super::http::{self, Request};
 use super::time;
@@ -2136,7 +2136,7 @@ fn port_bindings(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Re
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 /// A container's mounts, worked out at create time.
-struct Mounts {
+struct Mounts<'a> {
     /// For the guest: `source\ttarget\tflags`, and the kind's own fields
     /// after those (see `image_mount_line` and `volumes::guest_mount_fields`).
     guest: Vec<String>,
@@ -2147,6 +2147,8 @@ struct Mounts {
     /// Holds the layers of the images mounted until the container's record
     /// names them.
     layers: ctrs_image::Lease,
+    /// Keeps the volumes until then too.
+    claims: VolumeClaims<'a>,
 }
 
 /// Where the Mac's filesystem appears in the VM (virtiofs). On a Linux host
@@ -2247,9 +2249,9 @@ fn merged_env(given: Vec<String>, proxy: Vec<String>, image: &[String]) -> Vec<S
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
 
 /// `-v`, `--mount`, `--tmpfs`, `-v /path` and the image's VOLUME lines.
-fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mounts, Error> {
+fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Result<Mounts<'a>, Error> {
     let host = &body["HostConfig"];
-    let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() };
+    let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease(), claims: engine.claim_volumes() };
     let check_target = |t: &str| -> Result<(), Error> {
         if !t.starts_with('/') {
             return Err(Error::BadRequest(format!("invalid mount target {t}: must be an absolute path")));
@@ -2261,7 +2263,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
     // and `extra` holds the guest's bind flags (propagation, recursion, kind
     // of read-only); for a volume, `nocopy`, and `subpath` mounts only that
     // directory of it.
-    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, subpath: Option<&str>, out: &mut Mounts| -> Result<(), Error> {
+    let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, subpath: Option<&str>, out: &mut Mounts<'_>| -> Result<(), Error> {
         check_target(dst)?;
         let flag = |more: &str| {
             let mut f: Vec<&str> = more.split(',').filter(|x| !x.is_empty()).collect();
@@ -2311,6 +2313,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
                 let labels = if anonymous { json!({super::volumes::ANONYMOUS_LABEL: ""}) } else { Value::Null };
+                out.claims.claim(&name);
                 let v = engine.volume_ensure(&name, labels, anonymous)?;
                 let path = super::volumes::guest_path(&name);
                 let copy = if extra.split(',').any(|f| f == "nocopy") || subpath.is_some() { "create" } else { "create,copyup" };
@@ -2452,6 +2455,7 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
                 d => return Err(no_volume_plugin(src, d)),
             }
             let options = super::volumes::local_options(&driver_opts["Options"]).map_err(Error::BadRequest)?;
+            out.claims.claim(src);
             engine.volume_ensure_with(src, volume_options["Labels"].clone(), options)?;
         }
         let create = extra.split(',').any(|f| f == "create");
@@ -2475,6 +2479,11 @@ fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mo
         };
         let id = engine.resolve(name).map_err(invalid_reference)?;
         let (guest, info, named, anonymous) = engine.with(&id, |c| (c.spec.mounts.clone(), c.spec.mount_info.clone(), c.spec.volumes.clone(), c.spec.anon_volumes.clone()))?;
+        for v in named.iter().chain(&anonymous) {
+            out.claims.claim(v);
+        }
+        // Its removal, which takes its volumes, has its record go first.
+        engine.with(&id, |_| ())?;
         for (line, mut i) in guest.into_iter().zip(info) {
             let dst = i["Destination"].as_str().unwrap_or("").trim_end_matches('/').to_owned();
             let taken = out.info.iter().any(|o| o["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.as_str()));
@@ -2544,7 +2553,7 @@ pub(super) fn image_mount_layers(line: &str) -> Option<impl Iterator<Item = &str
 /// target, read-only (moby `daemon/volumes.go`, `api/types/mount`). Docker
 /// gets the image from its store alone (no pull) and makes a read-only
 /// layer from it at create, so the guest has its layers before the start.
-fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts) -> Result<(), Error> {
+fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts<'_>) -> Result<(), Error> {
     let invalid = |why: &str| Error::BadRequest(format!("invalid mount config for type \"image\": {why}"));
     let (source, target) = (m["Source"].as_str().unwrap_or(""), m["Target"].as_str().unwrap_or(""));
     if target.is_empty() {
@@ -2623,16 +2632,14 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["label", "label!", "all"])?;
     let all = f.bool("all") == Some(true);
-    let unused: Vec<String> = engine
+    let deleted: Vec<String> = engine
         .volume_list()
         .into_iter()
         .filter(|v| (all || v.anonymous) && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
+        .filter(|n| engine.volume_remove(n, false).is_ok())
         .collect();
-    for n in &unused {
-        let _ = engine.volume_remove(n, false);
-    }
-    Ok(json!({"VolumesDeleted": unused, "SpaceReclaimed": 0}))
+    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -5179,7 +5186,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ctrs-image-mount-{}", super::super::engine::random_hex(8)));
         let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
         let reject = |m: Value, why: &str| -> String {
-            let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() };
+            let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease(), claims: engine.claim_volumes() };
             let e = image_mount(&engine, &m, &mut out).err().unwrap_or_else(|| panic!("{why} was accepted"));
             assert!(out.guest.is_empty() && out.info.is_empty(), "{why} mounts nothing");
             match e {
@@ -5198,7 +5205,7 @@ mod tests {
         // Docker looks the image up in its store alone: no pull, and the CLI's
         // cue to pull is the create's 404.
         let missing = json!({"Type": "image", "Source": "ctrs-none", "Target": "/img"});
-        let e = image_mount(&engine, &missing, &mut Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() }).err().unwrap();
+        let e = image_mount(&engine, &missing, &mut Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease(), claims: engine.claim_volumes() }).err().unwrap();
         assert!(matches!(e, Error::NotFound(ref m) if m == "No such image: ctrs-none:latest"), "{e:?}");
         let image = ctrs_image::Image {
             name: "busybox:latest".into(),
@@ -5223,6 +5230,39 @@ mod tests {
         assert!(matches!(extra("bind", "ImageOptions"), Some(Error::BadRequest(ref m)) if m == "ImageOptions must not be specified on mount type \"bind\""));
         assert!(matches!(extra("volume", "ImageOptions"), Some(Error::BadRequest(ref m)) if m == "ImageOptions must not be specified on mount type \"volume\""));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Until the container has its record, only the claims say its volumes
+    /// are in use: `docker volume prune` in that moment forgot them, and
+    /// their data was then nobody's.
+    #[test]
+    fn a_container_being_created_keeps_its_volumes() {
+        let root = std::env::temp_dir().join(format!("ctrs-claimed-volumes-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let image = ctrs_image::Image {
+            name: "busybox:latest".into(),
+            digest: String::new(),
+            index_digest: None,
+            config_digest: format!("sha256:{}", "c".repeat(64)),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+            root: None,
+        };
+        let body = json!({"Volumes": {"/anonymous": {}}, "HostConfig": {"Binds": ["named:/named"], "Mounts": [{"Type": "volume", "Source": "labelled", "Target": "/l", "VolumeOptions": {"Labels": {"a": "b"}}}]}});
+        let being_made = mounts(&body, &engine, &image).unwrap();
+        let made: Vec<String> = engine.volume_list().into_iter().map(|v| v.name).collect();
+        assert_eq!(made.len(), 3);
+        for v in &made {
+            assert!(matches!(engine.volume_remove(v, false), Err(Error::Conflict(_))), "{v} was removed from under a container being created");
+        }
+        assert_eq!(engine.volume_list().len(), 3);
+        drop(being_made);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
