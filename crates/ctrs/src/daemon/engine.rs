@@ -1078,6 +1078,12 @@ pub fn stop_wait(secs: i64) -> Duration {
     if secs < 0 { Duration::from_secs(365 * 86_400) } else { Duration::from_secs(secs as u64) }
 }
 
+/// Every layer a container uses: its image's, and those of the images it
+/// mounts (`--mount type=image`).
+fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
+    c.layers.iter().map(String::as_str).chain(c.spec.mounts.iter().filter_map(|m| super::api::image_mount_layers(m)).flatten())
+}
+
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
 /// manifest is read, or unpack a layer now in the store. `streamed` is the
 /// connection the guest unpacked the layer from as it downloaded, which
@@ -1158,6 +1164,18 @@ fn layer_sizes_of(lines: &[String]) -> HashMap<String, u64> {
         .collect()
 }
 
+/// Whether a thread frees unused layers, one at most
+/// ([`Engine::collect_layers_soon`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Collecting {
+    #[default]
+    Idle,
+    Running,
+    /// Asked for again since the running collection began, which may have
+    /// decided before the layers went unused.
+    Again,
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     pub registry_mirrors: ctrs_image::registry::RegistryMirrors,
@@ -1181,8 +1199,10 @@ pub struct Engine {
     /// Serialises sending layers, so two creates of a new image don't send
     /// the same layers twice.
     layers: Mutex<()>,
+    collecting: Mutex<Collecting>,
     /// Counts the changes to the guest's unpacked layers: each send of
-    /// layers it did not have, and each boot, which deletes unused ones.
+    /// layers it did not have, each collection of unused ones, and each
+    /// boot, which starts with one.
     layers_changed: std::sync::atomic::AtomicU64,
     /// The bytes each layer the guest has unpacked takes, by blob digest,
     /// and the value of `layers_changed` when the guest measured them.
@@ -1496,6 +1516,7 @@ impl Engine {
             state: Mutex::default(),
             changed: Condvar::new(),
             layers: Mutex::new(()),
+            collecting: Mutex::default(),
             layers_changed: std::sync::atomic::AtomicU64::new(0),
             unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
@@ -1514,6 +1535,12 @@ impl Engine {
             announced: Condvar::new(),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
+        let me = Arc::downgrade(&engine);
+        engine.store.on_freed(move || {
+            if let Some(engine) = me.upgrade() {
+                engine.collect_layers_soon();
+            }
+        });
         #[cfg(target_os = "macos")]
         let _ = engine.fs_events.set(super::fsevents::Watcher::start(Arc::downgrade(&engine)));
         engine.load()?;
@@ -1597,14 +1624,12 @@ impl Engine {
         // Everything else on the guest's disk belongs to containers that are gone.
         let keep: Vec<String> = self.lock().containers.keys().cloned().collect();
         vm.retain(&keep)?;
-        // And every unpacked layer no image or container uses. Skipped if
-        // the image list can't be read, rather than deleting everything.
-        match self.store.images() {
-            Ok(images) => {
-                let mut layers: std::collections::BTreeSet<String> = images.iter().flat_map(|i| i.layers.iter().map(|l| l.digest.clone())).collect();
-                layers.extend(self.lock().containers.values().flat_map(|c| c.layers.iter().cloned()));
-                vm.retain_layers(&layers.into_iter().collect::<Vec<_>>())?;
-            }
+        // And every unpacked layer nothing uses. Skipped if what is used
+        // can't be told, rather than deleting everything.
+        match self.with_used_layers(|used| vm.retain_layers(used)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidInput => crate::diag::warn!("kept every unpacked layer", error = e),
+            Ok(Err(e)) => return Err(e),
             Err(e) => crate::diag::warn!("kept every unpacked layer: images unreadable", error = e),
         }
         self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1613,6 +1638,86 @@ impl Engine {
         *link = Some(vm.clone());
         crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20);
         Ok(vm)
+    }
+
+    /// Gives `f` the blob digest of every layer an image, a container, or a
+    /// pull, load, build or create under way uses (and those of the other
+    /// blobs they hold). An error, without running `f`, if the images can't
+    /// be read.
+    ///
+    /// Until `f` returns nobody can come to use another layer: a user holds
+    /// it with a lease before it asks the guest for it, and a new container
+    /// is recorded before its create's lease ends.
+    fn with_used_layers<R>(&self, f: impl FnOnce(&[String]) -> R) -> io::Result<R> {
+        self.store.with_kept(|mut used| {
+            for c in self.lock().containers.values() {
+                used.extend(layers_of(c).map(str::to_owned));
+            }
+            f(&used.into_iter().collect::<Vec<_>>())
+        })
+    }
+
+    /// Has the guest free the unpacked layers nothing uses any more, on a
+    /// thread of its own: the store calls it when blobs were freed, and
+    /// whatever else may leave a layer unused. Requests that come while a
+    /// collection runs share the next one. Does nothing while the VM sleeps;
+    /// its next boot collects.
+    pub fn collect_layers_soon(&self) {
+        let collecting = || self.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut state = collecting();
+            if *state != Collecting::Idle {
+                *state = Collecting::Again;
+                return;
+            }
+            *state = Collecting::Running;
+        }
+        let me = self.me.get().cloned().unwrap_or_default();
+        let spawned = std::thread::Builder::new().name("ctrs-layers".into()).spawn(move || {
+            while let Some(engine) = me.upgrade() {
+                if let Err(e) = engine.collect_layers() {
+                    crate::diag::warn!("unused layers not freed", error = e);
+                }
+                let mut state = engine.collecting.lock().unwrap_or_else(|e| e.into_inner());
+                if *state == Collecting::Running {
+                    *state = Collecting::Idle;
+                    return;
+                }
+                *state = Collecting::Running;
+            }
+        });
+        if let Err(e) = spawned {
+            *collecting() = Collecting::Idle;
+            crate::diag::warn!("unused layers not freed", error = e);
+        }
+    }
+
+    fn collect_layers(&self) -> io::Result<()> {
+        let Some(vm) = self.awake() else { return Ok(()) };
+        if !vm.collects_layers() {
+            crate::diag::debug!("the agent predates live layer collection; its next start frees unused layers");
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let collected = self.with_used_layers(|used| vm.collect_layers(used));
+        // Not held while the guest deletes: a VM going to sleep is dropped
+        // by whoever holds it last.
+        drop(vm);
+        // On an error too, which may have come after some layers went.
+        let changed = || self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        changed();
+        collected??.wait_closed();
+        changed();
+        crate::diag::info!("unused layers collected", ms = started.elapsed().as_millis());
+        Ok(())
+    }
+
+    /// Collects if a container that is gone was the last to use one of its
+    /// `layers`: one whose blob no image keeps.
+    fn layers_let_go(&self, layers: &[String]) {
+        if layers.iter().any(|d| !self.store.blob_path(d).is_ok_and(|p| p.is_file())) {
+            self.collect_layers_soon();
+        }
     }
 
     /// The VM if it is awake; never boots it.
@@ -2108,14 +2213,17 @@ impl Engine {
                 };
                 let mut anon = Vec::new();
                 let mut removed_log = None;
+                let mut let_go = Vec::new();
                 if remove {
                     if let Some(c) = st.containers.remove(id) {
+                        let_go = layers_of(&c).map(str::to_owned).collect();
                         anon = c.spec.anon_volumes;
                         removed_log = Some(c.log);
                     }
                     note_removed(&mut st, id, code);
                 }
                 drop(st);
+                self.layers_let_go(&let_go);
                 // `--rm` takes the container's anonymous volumes with it,
                 // before the container's own destroy, as Docker's order is.
                 let destroyed: Vec<String> = anon.into_iter().filter(|v| self.forget_volume(v)).collect();
@@ -2753,6 +2861,11 @@ impl Engine {
     /// `check` runs once its record is there, before it is announced: an
     /// error from it removes the record, from disk too.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
+        // Until the container's record names them.
+        let lease = self.store.lease();
+        for l in &image.layers {
+            lease.hold(&l.digest);
+        }
         self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
         let id = random_hex(32);
         let persist = !spec.auto_remove;
@@ -2814,8 +2927,10 @@ impl Engine {
             },
         );
         drop(st);
+        drop(lease);
         if let Err(e) = check(&id) {
-            self.lock().containers.remove(&id);
+            let removed = self.lock().containers.remove(&id);
+            self.layers_let_go(&removed.iter().flat_map(layers_of).map(str::to_owned).collect::<Vec<_>>());
             if persist {
                 self.save();
             }
@@ -3429,6 +3544,7 @@ impl Engine {
             if let Some(vm) = self.awake() {
                 let _ = vm.remove(id);
             }
+            self.layers_let_go(&layers_of(&c).map(str::to_owned).collect::<Vec<_>>());
             lock_log(&c.log).remove();
             for v in c.spec.anon_volumes {
                 if self.forget_volume(&v) {
@@ -4217,11 +4333,13 @@ impl Engine {
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
         }
+        let let_go: Vec<String> = removed.iter().flat_map(layers_of).map(str::to_owned).collect();
         if removed.is_some_and(|c| !c.spec.auto_remove) {
             self.save();
         }
         // Its writable layer is still on the guest's disk.
         self.vm()?.remove(&id)?;
+        self.layers_let_go(&let_go);
         Ok(())
     }
 

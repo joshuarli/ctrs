@@ -1870,8 +1870,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         });
         // Docker's progress ticks every 100 ms and counts a layer's
         // unpack in whole seconds from the tick that first saw it. A pull
-        // keeps the VM awake: one asleep at boot drops every layer no
-        // image has yet, this pull's among them.
+        // keeps the VM awake: its sleep would cut short the unpacks under way.
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let ticker = s.spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(EXTRACTING_TICK) {
@@ -1944,6 +1943,11 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         ticker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         (result, unpacked)
     });
+    // The pull's lease is over, and its blobs went with it; a layer sent
+    // to the guest just before may have been installed after them.
+    if result.is_err() {
+        engine.collect_layers_soon();
+    }
     match result {
         Ok(image) => {
             if let Err(e) = unpacked {
@@ -2130,6 +2134,9 @@ struct Mounts {
     info: Vec<Value>,
     volumes: Vec<String>,
     anon: Vec<String>,
+    /// Holds the layers of the images mounted until the container's record
+    /// names them.
+    layers: ctrs_image::Lease,
 }
 
 /// Where the Mac's filesystem appears in the VM (virtiofs). On a Linux host
@@ -2232,7 +2239,7 @@ const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rs
 /// `-v`, `--mount`, `--tmpfs`, `-v /path` and the image's VOLUME lines.
 fn mounts(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Mounts, Error> {
     let host = &body["HostConfig"];
-    let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
+    let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() };
     let check_target = |t: &str| -> Result<(), Error> {
         if !t.starts_with('/') {
             return Err(Error::BadRequest(format!("invalid mount target {t}: must be an absolute path")));
@@ -2548,6 +2555,9 @@ fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts) -> Result<(), Error
         return Err(invalid("subpath must be a relative path within the volume"));
     }
     let image = find_image(engine, source)?;
+    for l in &image.layers {
+        out.layers.hold(&l.digest);
+    }
     engine.unpack(&image).map_err(Error::Io)?;
     let path = image_mount_path(&image.config_digest);
     out.guest.push(image_mount_line(&path, target, &image.layers, subpath));
@@ -5158,7 +5168,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ctrs-image-mount-{}", super::super::engine::random_hex(8)));
         let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
         let reject = |m: Value, why: &str| -> String {
-            let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() };
+            let mut out = Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() };
             let e = image_mount(&engine, &m, &mut out).err().unwrap_or_else(|| panic!("{why} was accepted"));
             assert!(out.guest.is_empty() && out.info.is_empty(), "{why} mounts nothing");
             match e {
@@ -5177,7 +5187,7 @@ mod tests {
         // Docker looks the image up in its store alone: no pull, and the CLI's
         // cue to pull is the create's 404.
         let missing = json!({"Type": "image", "Source": "ctrs-none", "Target": "/img"});
-        let e = image_mount(&engine, &missing, &mut Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new() }).err().unwrap();
+        let e = image_mount(&engine, &missing, &mut Mounts { guest: Vec::new(), info: Vec::new(), volumes: Vec::new(), anon: Vec::new(), layers: engine.store.lease() }).err().unwrap();
         assert!(matches!(e, Error::NotFound(ref m) if m == "No such image: ctrs-none:latest"), "{e:?}");
         let image = ctrs_image::Image {
             name: "busybox:latest".into(),

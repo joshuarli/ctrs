@@ -194,16 +194,23 @@ fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path) -> io::Resul
     if final_dir.exists() {
         // A copy without a marker was cut short and may hold empty files.
         // Moved aside rather than deleted here, which can take a while;
-        // the next RetainLayers clears it.
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        fs::rename(final_dir, root.join(format!(".stale-{}-{nanos}", hex(digest)?)))?;
+        // the next RetainLayers or CollectLayers clears it.
+        move_aside(root, hex(digest)?)?;
     }
     fs::rename(tmp, final_dir)?;
     fs::File::create(marker(root, digest)?)?.sync_all()?;
     fs::File::open(root)?.sync_all()
 }
 
-/// Holds the layer store for one install until the file drops.
+/// Renames the layer directory `hex` to a `.stale-` name of its own, which
+/// [`delete_stale`] and [`retain`] delete.
+fn move_aside(root: &Path, hex: &str) -> io::Result<()> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    fs::rename(root.join(hex), root.join(format!(".stale-{hex}-{nanos}")))
+}
+
+/// Holds the layer store for one install, or for [`set_aside`], until the
+/// file drops.
 fn lock_store(root: &Path) -> io::Result<fs::File> {
     let store = fs::File::open(root)?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&store);
@@ -224,9 +231,51 @@ fn sync_fs(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Takes every layer not in `keep` (blob digests) out of the store while
+/// containers run and other layers unpack: once it returns none of them is
+/// [`present`], and [`delete_stale`] frees their files. The staging of an
+/// unpack under way, and a layer in `keep` whatever its state, are left
+/// alone; what a stopped agent left half-done is [`retain`]'s to clear.
+pub fn set_aside<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    let keep: std::collections::HashSet<&str> = keep.filter_map(|d| hex(d).ok()).collect();
+    // An install checks for its layer and renames it in under this lock.
+    let _no_install = lock_store(root)?;
+    let mut unused = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
+        let Some(h) = name.to_str().map(|n| n.strip_suffix(".done").unwrap_or(n)) else { continue };
+        if hex(h).is_ok_and(|h| !keep.contains(h)) {
+            unused.insert(h.to_owned());
+        }
+    }
+    for h in &unused {
+        // The marker first: a layer without one is not used, so a stop
+        // between the two leaves nothing that looks whole.
+        for gone in [fs::remove_file(root.join(format!("{h}.done"))), move_aside(root, h)] {
+            match gone {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes what [`set_aside`] and installs moved aside.
+pub fn delete_stale(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name().as_bytes().starts_with(b".stale-") {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes every layer not in `keep` (blob digests), every layer without
 /// its marker, and whatever an unpack left half-done. Anything that isn't
-/// one of those names is left alone.
+/// one of those names is left alone. Only for a store nothing uses yet: it
+/// deletes unpacks under way too (see [`set_aside`]).
 pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     let keep: std::collections::HashSet<&str> = keep.filter_map(|d| hex(d).ok()).collect();
     let Ok(entries) = fs::read_dir(root) else { return };
@@ -945,6 +994,63 @@ mod tests {
         assert!(!root.join(format!(".stale-{broken}-1")).exists() && !root.join(format!(".tmp-{broken}")).exists());
         assert!(root.join("other").is_file());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// CTRS-262: a collection while the agent works takes unlisted layers out
+    /// of the store at once and their files after, and leaves the staging of
+    /// unpacks under way, so those still install.
+    #[test]
+    fn a_live_collection_spares_kept_layers_and_unpacks_under_way() {
+        let root = scratch("set-aside");
+        let blob = layer_blob(&[("f", b"x")]);
+        send(&root, D1, &blob);
+        send(&root, D2, &blob);
+        let unpacking = "3".repeat(64);
+        for staging in [format!(".tmp-{unpacking}"), format!(".tmp-{unpacking}-42"), "other".into()] {
+            fs::create_dir(root.join(staging)).unwrap();
+        }
+        fs::write(root.join(format!(".blob-7-{unpacking}")), "blob").unwrap();
+        let orphan = "4".repeat(64);
+        fs::write(root.join(format!("{orphan}.done")), "").unwrap();
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+
+        set_aside(&root, [D1].into_iter()).unwrap();
+        assert!(present(&root, D1));
+        assert!(!present(&root, D2) && !dir(&root, D2).unwrap().exists());
+        assert_eq!(names().iter().filter(|n| n.starts_with(".stale-")).count(), 1, "its files wait to be deleted");
+        // Sent again before they are, it is a new layer.
+        send(&root, D2, &blob);
+        delete_stale(&root).unwrap();
+        assert!(present(&root, D1) && present(&root, D2));
+
+        set_aside(&root, [D1].into_iter()).unwrap();
+        delete_stale(&root).unwrap();
+        let mut left = vec![format!(".blob-7-{unpacking}"), format!(".tmp-{unpacking}"), format!(".tmp-{unpacking}-42"), D1[7..].to_owned(), format!("{}.done", &D1[7..]), "other".to_owned()];
+        left.sort();
+        assert_eq!(names(), left);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An install that is about to find its layer in the store, or rename it
+    /// in, holds off a collection, so neither sees half of the other.
+    #[test]
+    fn a_live_collection_waits_for_the_store_lock() {
+        let root = scratch("set-aside-lock");
+        send(&root, D1, &layer_blob(&[("f", b"x")]));
+        let installing = lock_store(&root).unwrap();
+        std::thread::scope(|s| {
+            let collecting = s.spawn(|| set_aside(&root, std::iter::empty()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(present(&root, D1), "collected while an install held the store");
+            drop(installing);
+            collecting.join().unwrap().unwrap();
+        });
+        assert!(!present(&root, D1));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// A layer that expands past its cap is refused.

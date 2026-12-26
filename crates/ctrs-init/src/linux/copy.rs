@@ -68,6 +68,7 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     let spec = match ctrs_proto::decode(&frame) {
         Ok(Msg::Copy(c)) => c,
         Ok(Msg::LayerBegin(begin)) => return stream_layer(&mut conn, &begin, paths),
+        Ok(Msg::CollectLayers(keep)) => return collect_layers(&mut conn, keep, paths),
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
@@ -793,6 +794,19 @@ fn stream_layer(conn: &mut fs::File, begin: &ctrs_proto::LayerBegin<'_>, paths: 
     }
 }
 
+/// Frees the unpacked layers the host no longer uses. The host lets nobody
+/// start to use a layer until it has the answer, so that goes out once the
+/// others are out of the store, before their files are deleted.
+fn collect_layers(conn: &mut fs::File, keep: ctrs_proto::StrList<'_>, paths: &Paths) -> io::Result<()> {
+    if let Err(e) = super::layers::set_aside(&paths.layers, keep.iter()) {
+        return reply_error(conn, &format!("collect layers: {}", super::data_disk::explain(&e)));
+    }
+    let mut out = Vec::new();
+    Msg::Ack.encode(&mut out);
+    conn.write_all(&out)?;
+    super::layers::delete_stale(&paths.layers)
+}
+
 fn reply_error(conn: &mut fs::File, msg: &str) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::Error(msg).encode(&mut out);
@@ -1124,5 +1138,38 @@ mod tests {
         let wire = [&5u32.to_le_bytes()[..], b"ab"].concat();
         let err = Chunks::new(&wire[..]).read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// CTRS-262: the host is answered once the layers it does not name are
+    /// out of the store, and the connection closes once their files are gone.
+    #[test]
+    fn a_layer_collection_answers_then_closes_when_the_files_are_gone() {
+        let root = std::env::temp_dir().join(format!("ctrs-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: root.join("cgroup") };
+        let (kept, unused) = ("a".repeat(64), "b".repeat(64));
+        for layer in [&kept, &unused] {
+            fs::create_dir_all(paths.layers.join(layer).join("bin")).unwrap();
+            fs::write(paths.layers.join(layer).join("bin/app"), "app").unwrap();
+            fs::write(paths.layers.join(format!("{layer}.done")), "").unwrap();
+        }
+        let ask = |paths: &Paths| {
+            let (ours, mut host) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut frame = Vec::new();
+            ctrs_proto::encode_collect_layers(&mut frame, &[format!("sha256:{kept}")]);
+            let Ok(Msg::CollectLayers(keep)) = ctrs_proto::decode(&frame) else { panic!("not a collection") };
+            super::collect_layers(&mut fs::File::from(OwnedFd::from(ours)), keep, paths).unwrap();
+            let mut answer = Vec::new();
+            host.read_to_end(&mut answer).unwrap();
+            answer
+        };
+        assert!(matches!(ctrs_proto::decode(&ask(&paths)), Ok(Msg::Ack)));
+        let mut left: Vec<_> = fs::read_dir(&paths.layers).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [kept.clone(), format!("{kept}.done")]);
+
+        let gone = Paths { layers: root.join("no-store"), ..paths };
+        assert!(matches!(ctrs_proto::decode(&ask(&gone)), Ok(Msg::Error(_))));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

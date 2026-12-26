@@ -782,8 +782,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         // what is left is killed and torn down.
                         stop_containers(&mut procs);
                     } else {
-                        for p in procs.values() {
-                            // SAFETY: signalling a child we started.
+                        for p in procs.values().filter(|p| p.exited.is_none()) {
+                            // SAFETY: signalling a child we started and have not reaped.
                             unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
                         }
                     }
@@ -875,8 +875,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     }
                 }
                 Ok(Msg::Exec(spec)) => {
-                    let target = procs.values().find(|p| p.run.container.is_none() && p.run.id == spec.container_id);
-                    match target.and_then(|p| Some((p.run.pid, container::cgroup(&p.run)?.to_owned()))) {
+                    match running_pid(&procs, spec.container_id).zip(running_cgroup(&procs, spec.container_id)) {
                         None => Msg::Error(&format!("container {} is not running", spec.container_id)).encode(&mut out),
                         Some((pid, cgroup)) => match container::exec(&spec, pid, &cgroup) {
                             Ok(run) => {
@@ -933,10 +932,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::Kill { id, signal }) => {
-                    if let Some(p) = procs.values().find(|p| p.run.id == id) {
-                        // SAFETY: signalling a child we started and have not reaped.
-                        unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
-                    }
+                    signal_process(&procs, id, signal as libc::c_int);
                     continue; // no reply: the exit, if any, is reported as Exited
                 }
                 Ok(Msg::Remove { id }) => {
@@ -1156,6 +1152,16 @@ fn memory_pressure_trigger() -> Option<std::fs::File> {
 /// A running container's init (not an exec).
 fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid_t> {
     procs.iter().find(|(_, p)| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).map(|(pid, _)| *pid)
+}
+
+/// Signals the container or exec `id`, unless it was reaped: its entry stays
+/// until its exit is reported, which slow output holds up, while its PID may
+/// already be another process's (on a Linux host, one that is not ctrs's).
+fn signal_process(procs: &HashMap<libc::pid_t, Proc>, id: &str, signal: libc::c_int) {
+    if let Some(p) = procs.values().find(|p| p.run.id == id && p.exited.is_none()) {
+        // SAFETY: signalling a child we started and have not reaped.
+        unsafe { libc::kill(p.run.pid, signal) };
+    }
 }
 
 /// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
@@ -1409,6 +1415,37 @@ mod bulk_tests {
         }
         assert!(b.pos < b.pending.len(), "the host never caught up");
         assert!(most <= 2 * BULK_HIGH + chunk.len(), "the buffer held {most} bytes");
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::{BulkConn, Process, new_proc, signal_process};
+    use std::collections::HashMap;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+
+    /// CTRS-260: a reaped process keeps its entry while a reader that does
+    /// not read holds up its exit report, and the kernel may give its PID to
+    /// another process meanwhile. A kill then signals nothing.
+    #[test]
+    fn a_reaped_process_whose_exit_waits_behind_output_is_not_signalled() {
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = other.id() as libc::pid_t;
+        let (ours, _unread) = UnixStream::pair().unwrap();
+        let mut p = new_proc(Process::bare("web", pid), 0, 0);
+        p.bulk = Some(BulkConn { fd: OwnedFd::from(ours), pending: vec![0; 1 << 20], pos: 0, closing: true });
+        p.exited = Some((0, 1));
+        let mut procs = HashMap::from([(pid, p)]);
+        signal_process(&procs, "web", libc::SIGKILL);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(other.try_wait().unwrap().is_none(), "the process that has the PID now was killed");
+
+        // The same process not reaped yet gets the signal.
+        procs.get_mut(&pid).unwrap().exited = None;
+        signal_process(&procs, "web", libc::SIGKILL);
+        assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }
 

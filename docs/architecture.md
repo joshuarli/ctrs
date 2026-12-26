@@ -68,6 +68,10 @@ describes the current implementation, not a requirement to retain it.
 
 `ctrs-proto` carries: daemon↔agent lifecycle (create/start/exec/stop/remove/update/pause/stats/top/listening/logs), image storage, networks/routes/detach, copy (`docker cp`), DNS relay, memory pressure, volume/bridge removal, usage. The FS-view messages (`FsStat`/`FsList`/`FsRead`) and `UsbNodes` are deleted; `FsEntry` remains only for `docker cp`.
 
+## Unpacked layers
+
+The guest unpacks each layer once, into `layers/<blob hex>`, and stacks it for every container that uses it. A layer stays while an image record or a lease keeps its blob (`Store::with_kept`) or a container uses it (`Engine::with_used_layers`); whoever is about to use one holds it with a lease before asking the guest for it. When blobs are freed the engine has the guest free the other layers (`Engine::collect_layers_soon`, `Msg::CollectLayers`); an agent older than protocol 15 does it at its next start (`Msg::RetainLayers`). Decisions, 2026-12-26.
+
 ## On-disk state
 
 `vm.json` (CPUs/memory) lives in the diag state dir; the image/VM data root is `CTRS_DATA_DIR` or `~/.local/share/ctrs/data` (0700, enforced on open). No migration planned; `CTRS_*` env vars stay compatible (D2). `CTRS_STATE_DIR` redirects the diag state dir for tests and `CTRS_DATA_DIR` for all image/VM state (`docs/decisions.md`).
@@ -101,6 +105,7 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | --- | --- |
 | Unit/integration | `cargo test --workspace` |
 | Engine round-trip | `conformance/smoke.sh` |
+| Layer collection | `cargo test -p ctrs --test layer_collection` (the daemon, a registry and a guest agent played by the test; Linux, root), `ctrs-init` `layers::tests` and `copy` tests |
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |
