@@ -4319,39 +4319,40 @@ impl Engine {
     /// `docker rm`; a refusal names the container as the client did.
     pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let (restarting, paused) = self.lock().containers.get(&id).map(|c| (c.status == Status::Restarting, c.paused)).unwrap_or_default();
-        if restarting {
-            if !force {
-                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is restarting: stop the container before removing or force remove")));
+        // Again if it was started since it was last seen stopped: what runs
+        // is removed only by force, and never left without its record.
+        let mut st = loop {
+            let (restarting, paused) = self.lock().containers.get(&id).map(|c| (c.status == Status::Restarting, c.paused)).unwrap_or_default();
+            if restarting {
+                if !force {
+                    return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is restarting: stop the container before removing or force remove")));
+                }
+                self.mark_stopped(&id);
             }
-            self.mark_stopped(&id);
-        }
-        if self.is_running(&id) {
-            if !force && paused {
-                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is paused and must be unpaused first")));
+            if self.is_running(&id) {
+                if !force && paused {
+                    return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is paused and must be unpaused first")));
+                }
+                if !force {
+                    return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
+                }
+                self.mark_stopped(&id);
+                if self.runs_once_started(&id) {
+                    self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
+                    self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+                    self.abandon_output(&id);
+                }
+                let mut st = self.lock();
+                while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
+                    st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+                }
             }
-            if !force {
-                return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
+            let st = self.lock();
+            if !st.containers.get(&id).is_some_and(|c| c.status.running_for_docker()) {
+                break st;
             }
-            self.mark_stopped(&id);
-            if self.runs_once_started(&id) {
-                self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-                self.vm()?.kill(&id, libc::SIGKILL as u32)?;
-                self.abandon_output(&id);
-            }
-            let mut st = self.lock();
-            while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-                st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
-            }
-        }
-        if with_volumes {
-            let anon = self.lock().containers.get(&id).map(|c| c.spec.anon_volumes.clone()).unwrap_or_default();
-            for v in anon {
-                self.delete_volume_data(&v);
-            }
-        }
-        self.emit_container("destroy", &id, &[]);
-        let mut st = self.lock();
+        };
+        let actor = st.containers.get(&id).map(|c| (c.spec.image.clone(), container_attrs(c)));
         let removed = st.containers.remove(&id);
         // A `--rm` container went with its exit, which has noted its code.
         if let Some(c) = &removed {
@@ -4362,6 +4363,13 @@ impl Engine {
         self.changed.notify_all();
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
+            // Before the container's own destroy, as Docker's order is.
+            for v in c.spec.anon_volumes.iter().filter(|_| with_volumes) {
+                self.delete_volume_data(v);
+            }
+        }
+        if let Some((image, attrs)) = actor {
+            self.emit_container_with("destroy", &id, &image, attrs, &[]);
         }
         let let_go: Vec<String> = removed.iter().flat_map(layers_of).map(str::to_owned).collect();
         if removed.is_some_and(|c| !c.spec.auto_remove) {
@@ -5453,6 +5461,31 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker rm` and `docker start` at once: one of them wins. The program
+    /// used to run on with no record, so nothing could stop it.
+    #[test]
+    fn a_container_started_while_it_is_removed_keeps_its_record() {
+        let root = std::env::temp_dir().join(format!("ctrs-rm-start-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        // The removal finds it stopped, and waits here to announce itself.
+        let hold = engine.lock_events();
+        let removal = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || engine.remove(&id, false, true))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        // What a start does first, if there still is a container to start.
+        let started = engine.lock().containers.get_mut(&id).map(|c| c.status = Status::Running).is_some();
+        drop(hold);
+        let _ = removal.join().unwrap();
+        assert_eq!(engine.lock().containers.contains_key(&id), started, "a container that was started lost its record");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
