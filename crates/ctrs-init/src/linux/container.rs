@@ -66,6 +66,13 @@ pub struct Paths {
     pub handed_over: bool,
 }
 
+impl Paths {
+    /// Where the files of removed containers and volumes wait to be deleted.
+    pub fn removed(&self) -> PathBuf {
+        self.containers.with_file_name("removed")
+    }
+}
+
 /// A process the agent started: a container's PID 1, or an exec.
 #[derive(Debug)]
 pub struct Process {

@@ -426,6 +426,7 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
             deleted.push(id);
         }
     }
+    engine.wait_deleted(&deleted);
     engine.emit_prune("container", reclaimed);
     Ok(json!({"ContainersDeleted": deleted, "SpaceReclaimed": reclaimed}))
 }

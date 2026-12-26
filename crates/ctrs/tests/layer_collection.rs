@@ -163,6 +163,10 @@ struct Guest {
     starting: AtomicBool,
     /// While set, new volumes are not filled.
     filling: AtomicBool,
+    /// While set, the files of what the host had removed are still there.
+    deleting: AtomicBool,
+    /// What the host waited for the deletion of, one entry for each time.
+    waited: Mutex<Vec<Vec<String>>>,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -238,6 +242,7 @@ impl Guest {
                     self.removed.lock().unwrap().push(id.to_owned());
                     continue;
                 }
+                Msg::RemoveVolume { name } => encoded(Msg::VolumeRemoved { name, error: None }),
                 Msg::SetTime(_) | Msg::Retain(_) | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
                 other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
             };
@@ -283,6 +288,16 @@ impl Guest {
                 wait_until("the fill may end", || !self.filling.load(Ordering::SeqCst));
                 self.log("filled");
                 encoded(Msg::Ack)
+            }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::REMOVED => {
+                self.waited.lock().unwrap().push(c.layers.iter().map(str::to_owned).collect());
+                while self.deleting.load(Ordering::SeqCst) {
+                    if self.control.lock().unwrap().is_none() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                encoded(if c.layers.iter().any(|n| n == "stuck") { Msg::Error("it is still mounted") } else { Msg::Ack })
             }
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
                 *self.asked.lock().unwrap() = c.id.to_owned();
@@ -382,6 +397,8 @@ impl Engine {
             asked: Mutex::default(),
             removed: Mutex::default(),
             filling: AtomicBool::new(false),
+            deleting: AtomicBool::new(false),
+            waited: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -626,6 +643,111 @@ fn a_volume_being_filled_holds_up_no_other_container() {
         start.join().unwrap();
     });
     assert_eq!(engine.guest.logged(), ["to fill", "fill", "start", "started", "filled", "start", "started"]);
+}
+
+/// `docker rm`, `docker volume rm` and the prunes answer once the guest has
+/// deleted the files, as whoever removes something on a full disk needs the
+/// room. Nothing else waits, and the names are free at once.
+#[test]
+fn a_removal_is_answered_once_its_space_is_free() {
+    let Some(mut engine) = Engine::start("removal", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let id = |name: &str| {
+        let answer = engine.ok("GET", &format!("/containers/{name}/json"), b"");
+        serde_json::from_str::<Value>(answer.split_once("\r\n\r\n").unwrap().1).unwrap()["Id"].as_str().unwrap().to_owned()
+    };
+    let volume = |name: &str| drop(engine.ok("POST", "/volumes/create", json!({"Name": name}).to_string().as_bytes()));
+    engine.create("one", "web");
+    engine.create("two", "web");
+    let (one, two) = (id("one"), id("two"));
+    for name in ["data", "more", "less"] {
+        volume(name);
+    }
+    let removals = [
+        ("DELETE", "/containers/one", vec![one]),
+        ("DELETE", "/volumes/data", vec!["data".to_owned()]),
+        ("POST", "/containers/prune", vec![two]),
+        ("POST", "/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D", vec!["less".to_owned(), "more".to_owned()]),
+    ];
+    for (method, path, names) in removals {
+        engine.guest.deleting.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| engine.ok(method, path, b""));
+            wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+            let mut waited = engine.guest.waited.lock().unwrap().pop().unwrap();
+            waited.sort();
+            assert_eq!(waited, names, "{method} {path}");
+            // Beside it, by the same name too.
+            if path == "/volumes/data" {
+                volume("data");
+                engine.ok("GET", "/volumes/data", b"");
+            } else if path == "/containers/one" {
+                engine.create("one", "web");
+                engine.ok("POST", "/containers/one/start", b"");
+            }
+            engine.ok("GET", "/containers/json", b"");
+            assert!(!removal.is_finished(), "{method} {path}");
+            engine.guest.deleting.store(false, Ordering::SeqCst);
+            removal.join().unwrap();
+        });
+        // Taken by the prune otherwise.
+        if path == "/volumes/data" {
+            engine.ok("DELETE", "/volumes/data", b"");
+            engine.guest.waited.lock().unwrap().clear();
+        }
+    }
+
+    // Files that stay are said to, and the removal is one all the same.
+    volume("stuck");
+    engine.ok("DELETE", "/volumes/stuck", b"");
+    assert!(engine.log().lines().any(|l| l.contains("not all files of a removed container or volume may be deleted") && l.contains("it is still mounted")), "{}", engine.log());
+    engine.guest.waited.lock().unwrap().clear();
+
+    // An `--rm` container's end waits for nothing.
+    engine.guest.deleting.store(true, Ordering::SeqCst);
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "Volumes": {"/anonymous": {}}, "HostConfig": {"NetworkMode": "none", "AutoRemove": true}}).to_string();
+    engine.ok("POST", "/containers/create?name=once", body.as_bytes());
+    engine.ok("POST", "/containers/once/start", b"");
+    let once = id("once");
+    let exited = encoded(Msg::Exited(ctrs_proto::Exited { id: &once, code: 0, setup_ns: 1, run_ns: 1, oom_killed: false }));
+    engine.guest.control.lock().unwrap().as_mut().unwrap().write_all(&exited).unwrap();
+    wait_until("it is gone", || engine.request("GET", "/containers/once/json", b"").0 == 404);
+    assert!(engine.guest.waited.lock().unwrap().is_empty());
+
+    // The guest's end is the removal's too: its next start deletes the rest.
+    volume("cut-short");
+    std::thread::scope(|s| {
+        let removal = s.spawn(|| engine.ok("DELETE", "/volumes/cut-short", b""));
+        wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+        engine.stop_agent();
+        removal.join().unwrap();
+    });
+
+    // And the daemon stops as ever.
+    engine.guest.waited.lock().unwrap().clear();
+    volume("last");
+    let last = engine.connect("DELETE", "/volumes/last", b"").unwrap();
+    wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+    engine.ok("POST", "/ctrs/shutdown", b"");
+    engine.stop_agent();
+    wait_until("the daemon exits", || engine.daemon.try_wait().unwrap().is_some());
+    drop(last);
+}
+
+/// An agent from before protocol 19 is asked for nothing that it does not
+/// know, and deletes what it is told to as it did.
+#[test]
+fn an_older_agents_removals_are_answered_at_once() {
+    let Some(engine) = Engine::start("removal-older", ctrs_proto::REMOVED_SINCE - 1) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("one", "web");
+    engine.guest.deleting.store(true, Ordering::SeqCst);
+    engine.ok("DELETE", "/containers/one", b"");
+    engine.ok("POST", "/containers/prune", b"");
+    wait_until("the guest is told", || engine.guest.removed.lock().unwrap().len() == 1);
+    assert!(engine.guest.waited.lock().unwrap().is_empty());
 }
 
 /// overlayfs stacks 500 directories, and a container's init layer is one.

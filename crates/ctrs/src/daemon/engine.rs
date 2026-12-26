@@ -4569,8 +4569,10 @@ impl Engine {
         Ok(())
     }
 
-    /// `docker rm`; a refusal names the container as the client did.
-    pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<(), Error> {
+    /// `docker rm`; a refusal names the container as the client did. The
+    /// container and the volumes the guest was told to delete, for
+    /// [`Engine::wait_deleted`].
+    pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<Vec<String>, Error> {
         let id = self.resolve(key)?;
         // Again if it was started since it was last seen stopped: what runs
         // is removed only by force, and never left without its record.
@@ -4614,11 +4616,13 @@ impl Engine {
         st.execs.retain(|_, e| e.container_id != id);
         drop(st);
         self.changed.notify_all();
+        let mut gone = vec![id.clone()];
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
             // Before the container's own destroy, as Docker's order is.
             for v in c.spec.anon_volumes.iter().filter(|_| with_volumes) {
                 self.delete_volume_data(v);
+                gone.push(v.clone());
             }
         }
         if let Some((image, attrs)) = actor {
@@ -4631,7 +4635,23 @@ impl Engine {
         // Its writable layer is still on the guest's disk.
         self.vm()?.remove(&id)?;
         self.layers_let_go(&let_go);
-        Ok(())
+        Ok(gone)
+    }
+
+    /// Returns once the files of the removed containers and volumes `names`
+    /// are deleted and their space is free, or can't be. For a request's own
+    /// thread, with nothing held. The guest's end is one too: the next one
+    /// deletes what is left.
+    pub fn wait_deleted(&self, names: &[String]) {
+        // As many names as fit a frame, whatever they are.
+        for names in names.chunks(1000) {
+            let Some(asked) = self.awake().map(|vm| vm.deleted(names)) else { return };
+            // The VM is not held here: one that goes to sleep ends the wait.
+            match asked.and_then(|answer| answer.map_or(Ok(()), |mut a| a.reply())) {
+                Err(e) if e.kind() == io::ErrorKind::Other => crate::diag::warn!("not all files of a removed container or volume may be deleted", error = e),
+                _ => {}
+            }
+        }
     }
 
     fn lock_volumes(&self) -> MutexGuard<'_, super::volumes::Volumes> {
@@ -6080,7 +6100,7 @@ mod record_compat_tests {
         let ways: [(&str, fn(&Engine, &str) -> Result<(), Error>); 3] = [
             ("kill", |e, id| e.kill(id, libc::SIGKILL as u32)),
             ("stop", |e, id| e.stop(id, Duration::ZERO, None)),
-            ("rm -f", |e, id| e.remove(id, true, false)),
+            ("rm -f", |e, id| e.remove(id, true, false).map(drop)),
         ];
         for (what, signal) in ways {
             phase(Status::Running, 0);

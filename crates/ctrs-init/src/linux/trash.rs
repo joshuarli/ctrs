@@ -1,7 +1,9 @@
 //! Deletes the files of removed containers and volumes beside the event
 //! loop, which a million files would hold up for seconds or minutes. What is
 //! removed is renamed into a directory of its own, so its name is free at
-//! once, and a forked child empties that directory.
+//! once, and a forked child empties that directory. Whoever waits for its
+//! space does so in another child ([`wait`]), which deletes it itself unless
+//! the first is at it: a lock on each directory in there says who is.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -85,8 +87,9 @@ impl Trash {
     }
 
     fn take(&mut self, path: &Path) -> io::Result<OsString> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         loop {
-            let at = OsString::from(self.next.to_string());
+            let at = OsString::from(format!("{}-{}", self.next, short(&name)));
             self.next += 1;
             let to = self.dir.join(&at);
             if fs::symlink_metadata(&to).is_err() {
@@ -121,10 +124,14 @@ impl Trash {
             if why.is_none() && std::mem::take(&mut v.late) {
                 return true;
             }
-            // Where it was, unless there is a new one by that name.
-            let c = |p: &Path| sys::cstr(p).unwrap_or_default();
-            // SAFETY: valid NUL-terminated paths.
-            unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c(&at).as_ptr(), libc::AT_FDCWD, c(&v.from).as_ptr(), libc::RENAME_NOREPLACE) };
+            // Where it was, unless there is a new one by that name, or
+            // someone still deletes it.
+            let held = fs::File::open(&at).ok().filter(|dir| dir.try_lock().is_ok());
+            if held.is_some() {
+                let c = |p: &Path| sys::cstr(p).unwrap_or_default();
+                // SAFETY: valid NUL-terminated paths.
+                unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c(&at).as_ptr(), libc::AT_FDCWD, c(&v.from).as_ptr(), libc::RENAME_NOREPLACE) };
+            }
             told(&v.name, Some(why.unwrap_or("its deletion was cut short")));
             false
         });
@@ -156,19 +163,61 @@ fn spawn(dir: &Path) -> io::Result<Child> {
     if pid == 0 {
         super::agent::end_with(agent);
         let mut tell = only(tell);
-        let mut failed = HashSet::new();
-        // Until a look finds nothing new.
-        while let Some(name) = names(dir).find(|n| !failed.contains(n)) {
-            if let Err(e) = fs::remove_dir_all(dir.join(&name)) {
-                let _ = writeln!(tell, "{}\t{e}", name.to_string_lossy());
-                eprintln!("ctrs-init: not all of a removed container or volume is deleted: {e}");
-                failed.insert(name);
+        let (mut failed, mut others) = (HashSet::new(), HashSet::new());
+        // Until a look finds nothing new. What another child is at comes
+        // last, in case that one fails.
+        while let Some(name) = names(dir).find(|n| !failed.contains(n) && !others.contains(n)).or_else(|| others.iter().next().cloned()) {
+            let last = others.remove(&name);
+            match delete(&dir.join(&name), last) {
+                Ok(true) => {}
+                Ok(false) => drop(others.insert(name)),
+                Err(e) => {
+                    let _ = writeln!(tell, "{}\t{e}", name.to_string_lossy());
+                    eprintln!("ctrs-init: not all of a removed container or volume is deleted: {e}");
+                    failed.insert(name);
+                }
             }
         }
         // SAFETY: leaving the child without running the parent's destructors.
         unsafe { libc::_exit(0) }
     }
     Ok(Child { pid, said, missed: false })
+}
+
+/// Deletes `path`, a directory in a [`Trash`]. False: another child is at it,
+/// and `wait` was false.
+fn delete(path: &Path, wait: bool) -> io::Result<bool> {
+    let gone = |e: io::Error| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
+    let dir = match fs::File::open(path) {
+        Ok(dir) => dir,
+        Err(e) => return gone(e).map(|()| true),
+    };
+    if wait {
+        dir.lock()?;
+    } else if dir.try_lock().is_err() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(path).or_else(gone).map(|()| true)
+}
+
+/// Returns once what was removed as one of `removed`, container IDs and
+/// volume names, is no longer in the directory `dir` of a [`Trash`], or with
+/// why some of it still is. For a child of its own.
+pub fn wait(dir: &Path, removed: ctrs_proto::StrList<'_>) -> io::Result<()> {
+    let removed: HashSet<&str> = removed.iter().map(short).collect();
+    let mut result = Ok(());
+    for at in names(dir) {
+        if at.to_str().and_then(|at| at.split_once('-')).is_some_and(|(_, name)| removed.contains(name)) {
+            result = result.and(delete(&dir.join(at), true).map(drop));
+        }
+    }
+    result
+}
+
+/// As much of a name as fits behind a number. More than the one it is for may
+/// wait for it then.
+fn short(name: &str) -> &str {
+    name.get(..200).unwrap_or(name)
 }
 
 /// Closes every descriptor of this forked child but the standard ones and
@@ -253,6 +302,36 @@ mod tests {
             let told = reap(&mut trash);
             assert_eq!(told, [("v".into(), whole.then(|| "its deletion was cut short".into()))]);
             assert_eq!(root.join("v").exists(), whole);
+
+            // Whoever waits for one deletes it itself, or waits for the child
+            // that is at it, and for no other.
+            let list = |names: &[&str]| {
+                let mut frame = Vec::new();
+                ctrs_proto::encode_retain(&mut frame, names);
+                frame
+            };
+            let wait = |names: &[&str]| match ctrs_proto::decode(&list(names)) {
+                Ok(ctrs_proto::Msg::Retain(names)) => super::wait(&root.join("removed"), names),
+                other => panic!("{other:?}"),
+            };
+            trash.remove(&make("busy")).unwrap();
+            stop(&trash);
+            for name in ["b", "a", "long"] {
+                trash.remove(&make(&if name == "long" { name.repeat(60) } else { name.into() })).unwrap();
+            }
+            let busy = names(&root.join("removed")).find(|n| n.to_string_lossy().ends_with("-busy"));
+            let held = busy.map(|n| fs::File::open(root.join("removed").join(n)).unwrap());
+            if let Some(held) = &held {
+                let _ = held.try_lock();
+            }
+            wait(&["a", &"long".repeat(60), "never there"]).unwrap();
+            let still: Vec<String> = names(&root.join("removed")).map(|n| n.into_string().unwrap()).collect();
+            assert!(still.iter().any(|n| n.ends_with("-b")) && still.iter().all(|n| n.ends_with("-b") || n.ends_with("-busy")), "{still:?}");
+            drop(held);
+            signal(&trash, libc::SIGCONT);
+            wait(&["b", "busy"]).unwrap();
+            assert_eq!(left("removed"), 0);
+            assert!(reap(&mut trash).is_empty());
 
             // The agent ends first, and the next one goes on.
             assert!(!trash.remove_volume("last", &make("last")).unwrap());

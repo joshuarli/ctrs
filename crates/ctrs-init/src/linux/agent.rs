@@ -346,7 +346,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut usage: Option<super::usage_worker::UsageWorker> = None;
     // A Linux host's filesystem is the host's to trim.
     let mut trim = (!host_process).then(|| super::trim::Trim::new(std::time::Instant::now()));
-    let mut trash = super::trash::Trash::new(paths.containers.with_file_name("removed"));
+    let mut trash = super::trash::Trash::new(paths.removed());
     // Bulk layer installs run in forked children so decompression,
     // extraction and the filesystem flush never stall the event loop. A
     // child, not a thread: clone3 copies this process for container setup

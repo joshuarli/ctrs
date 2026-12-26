@@ -746,6 +746,19 @@ impl VmLink {
         Ok(stream)
     }
 
+    /// Asks when nothing is left on the disk of the removed containers and
+    /// volumes `names`, which the guest was told to delete before: the
+    /// answer is the connection's [`CopyPortStream::reply`]. None if the
+    /// agent predates the question.
+    pub fn deleted(&self, names: &[String]) -> io::Result<Option<CopyPortStream>> {
+        if self.agent_protocol < ctrs_proto::REMOVED_SINCE {
+            return Ok(None);
+        }
+        // It has read what it was told by then, on this connection.
+        self.ping()?;
+        self.open_copy_port(|o| ctrs_proto::encode_copy(o, ctrs_proto::copy_op::REMOVED, "", "", 0, names, "", &[""; 0])).map(Some)
+    }
+
     pub fn stats(&self) -> io::Result<Stats> {
         match self.call(|o| Msg::StatsRequest.encode(o), None)? {
             Reply::Stats(s) => Ok(s),

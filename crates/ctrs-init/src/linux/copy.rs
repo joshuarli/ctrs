@@ -88,6 +88,13 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32
                 Err(e) => reply_error(&mut conn, &super::data_disk::explain(&e)),
             };
         }
+        copy_op::REMOVED => {
+            super::agent::end_with(agent);
+            return match super::trash::wait(&paths.removed(), spec.layers) {
+                Ok(()) => ack(&mut conn),
+                Err(e) => reply_error(&mut conn, &e.to_string()),
+            };
+        }
         // These read the writable layer itself, next to the image's layers.
         copy_op::DIFF | copy_op::COMMIT => layer_job(&mut conn, &spec, paths),
         _ => {

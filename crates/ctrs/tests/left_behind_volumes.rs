@@ -402,6 +402,30 @@ fn a_volume_being_removed_is_not_reported() {
     assert!(engine.logged().is_empty());
 }
 
+/// A volume can be made again before the guest has answered for the one
+/// removed: a failure it tells of then is that one's.
+#[test]
+fn a_late_failure_is_not_taken_for_the_new_volume() {
+    let Some(engine) = Engine::start("late", ctrs_proto::PROTOCOL) else { return };
+    engine.volume("again", 512);
+    engine.deletes(Deletes::Hangs);
+    engine.remove("again");
+    engine.volume("again", 1024);
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late") }));
+    wait_until("the log says so", || !engine.logged().is_empty());
+    assert!(engine.ok("GET", "/volumes", "").contains("again"));
+    assert!(engine.df_shows().is_empty() && !engine.status().contains("again"), "{}", engine.status());
+
+    // Nor is the old one's success taken for the new one's, which fails.
+    engine.remove("again");
+    engine.volume("again", 2048);
+    engine.remove("again");
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: None }));
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late") }));
+    wait_until("the log says so", || engine.logged().len() == 2);
+    assert!(engine.status().contains("warning: volume data may be left behind: again"), "{}", engine.status());
+}
+
 /// `engine status` neither starts the agent nor waits for a measurement, and
 /// says that it can't know yet.
 #[test]

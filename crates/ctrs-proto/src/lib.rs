@@ -69,7 +69,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// it copies into a stopped container's root below its volumes.
 /// 18 added `LayerFetch` as the first frame on a [`COPY_PORT`] connection. A
 /// 17 agent answers it with `Error` there, and the host does not send it one.
-pub const PROTOCOL: u16 = 18;
+/// 19 added `copy_op::REMOVED`, which the host does not ask of an 18 agent.
+pub const PROTOCOL: u16 = 19;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -89,6 +90,9 @@ pub const COPY_MOUNTS_SINCE: u16 = 17;
 /// The first protocol whose agent takes `LayerFetch` as the first frame on a
 /// [`COPY_PORT`] connection.
 pub const COPY_PORT_FETCHES_SINCE: u16 = 18;
+
+/// The first protocol whose agent takes [`copy_op::REMOVED`].
+pub const REMOVED_SINCE: u16 = 19;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -340,6 +344,10 @@ pub mod copy_op {
     /// is about to start, with `layers`, and answers `Ack`. Asked for only
     /// after [`super::VOLUMES_TO_FILL`].
     pub const FILL: u8 = 7;
+    /// Answers `Ack` once nothing is left on the disk of what the guest was
+    /// told to remove by one of the names in `layers`, container IDs and
+    /// volume names, or `Error` if some of it stays (protocol 19).
+    pub const REMOVED: u8 = 8;
 }
 
 pub mod copy_flags {
