@@ -70,7 +70,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 18 added `LayerFetch` as the first frame on a [`COPY_PORT`] connection. A
 /// 17 agent answers it with `Error` there, and the host does not send it one.
 /// 19 added `copy_op::REMOVED`, which the host does not ask of an 18 agent.
-pub const PROTOCOL: u16 = 19;
+/// 20 added `Names`, which the host does not send to a 19 agent.
+pub const PROTOCOL: u16 = 20;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -93,6 +94,9 @@ pub const COPY_PORT_FETCHES_SINCE: u16 = 18;
 
 /// The first protocol whose agent takes [`copy_op::REMOVED`].
 pub const REMOVED_SINCE: u16 = 19;
+
+/// The first protocol whose agent takes `Names`.
+pub const NAMES_SINCE: u16 = 20;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -272,6 +276,10 @@ pub enum Msg<'a> {
     NetAttach { id: &'a str, ifname: &'a str, net: NetSpec<'a> },
     /// Host → guest: unplug it again. Answered by `Ack` or `Error`.
     NetDetach { id: &'a str, ifname: &'a str, bridge: &'a str, ip: [u8; 4] },
+    /// Host → guest: the names of the container that has `ip` on `bridge`
+    /// are these from now on, for the network's DNS. Answered by `Ack`, also
+    /// when no container there has that address (any more).
+    Names { bridge: &'a str, ip: [u8; 4], names: StrList<'a> },
     /// Host → guest: the TCP sockets a running container listens on.
     /// Answered by `Listening` or `Error`; an older agent answers `Error`.
     ListenQuery { id: &'a str },
@@ -1123,6 +1131,7 @@ mod kind {
     pub const REAPED: u16 = 80;
     pub const COLLECT_LAYERS: u16 = 81;
     pub const VOLUME_REMOVED: u16 = 82;
+    pub const NAMES: u16 = 83;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1211,6 +1220,15 @@ pub fn encode_top<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
 /// Encodes a `Listening` reply from the sender's lines.
 pub fn encode_listening<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::LISTENING, |out| StrList::put(out, lines));
+}
+
+/// Encodes a `Names` frame from the sender's names.
+pub fn encode_names<S: AsRef<str>>(out: &mut Vec<u8>, bridge: &str, ip: [u8; 4], names: &[S]) {
+    frame(out, kind::NAMES, |out| {
+        put_str(out, bridge);
+        out.extend_from_slice(&ip);
+        StrList::put(out, names);
+    });
 }
 
 /// Encodes a `Retain` frame from the sender's ids.
@@ -1475,6 +1493,12 @@ impl Msg<'_> {
                 put_str(o, ifname);
                 put_str(o, bridge);
                 o.extend_from_slice(&ip);
+            }),
+            Msg::Names { bridge, ip, names } => frame(out, kind::NAMES, |o| {
+                put_str(o, bridge);
+                o.extend_from_slice(&ip);
+                put_u32(o, names.count);
+                o.extend_from_slice(names.raw);
             }),
             Msg::Route { dst, prefix, via, add } => frame(out, kind::ROUTE, |o| {
                 o.extend_from_slice(&dst);
@@ -1747,6 +1771,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             via: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?,
             add: r.u8()? != 0,
         },
+        kind::NAMES => Msg::Names { bridge: r.str()?, ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?, names: r.list()? },
         kind::NET_DETACH => Msg::NetDetach { id: r.str()?, ifname: r.str()?, bridge: r.str()?, ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)? },
         kind::UPLINK_QUERY => Msg::UplinkQuery,
         kind::UPLINK => Msg::Uplink { ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?, gateway: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)? },
@@ -1937,6 +1962,11 @@ mod tests {
         let Msg::Listening(lines) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(lines.iter().collect::<Vec<_>>(), ["   0: 00000000:11D7 00000000:0000 0A"]);
         round(Msg::NetDetach { id: "c1", ifname: "eth1", bridge: "ctrs2", ip: [172, 18, 0, 2] });
+        let mut buf = Vec::new();
+        encode_names(&mut buf, "ctrs2", [172, 18, 0, 2], &["web-old", "0a1b"]);
+        let Msg::Names { bridge: "ctrs2", ip: [172, 18, 0, 2], names } = decode(&buf).unwrap() else { panic!("a Names frame") };
+        assert_eq!(names.iter().collect::<Vec<_>>(), ["web-old", "0a1b"]);
+        round(Msg::Names { bridge: "ctrs2", ip: [172, 18, 0, 2], names });
         let mut buf = Vec::new();
         encode_net_attach(&mut buf, "c1", "eth1", "ctrs2", [10, 5, 0, 9], 24, [10, 5, 0, 1], &["web"], &["mac=02:42:0a:05:00:09"]);
         let Msg::NetAttach { net, .. } = decode(&buf).unwrap() else { panic!() };

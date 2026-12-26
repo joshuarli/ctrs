@@ -87,7 +87,7 @@ A record file (`containers.json`, `volumes.json`, `networks.json`) that can't be
 
 ## Restart policy
 
-`--restart always|unless-stopped|on-failure` re-runs an exited container after a delay of `RESTART_BASE << min(restart_count, 10)`, capped at `RESTART_CAP` (100 ms … 60 s, `engine.rs`). `restart_count` is persisted in `containers.json`, so it survives a daemon restart; it is zeroed by `docker start` (and `ctrs start`), and by any run that exits with code 0 — computed after this exit's backoff, so a crash loop grows to the cap and a clean run starts again from the base delay. `on-failure` additionally honors `--restart-max-retries`; `unless-stopped` and `always` re-run even after an exit code 0. Pinned by `conformance/failure.sh` S8 (RestartCount ≥ 2 under a crash loop).
+`--restart always|unless-stopped|on-failure` re-runs an exited container after a delay of 100 ms that doubles with each failure in a row, up to a minute (`restart_backoff` in `engine.rs`). A run of 10 s or more ends the row, as in Docker, so a server that crashes once in a while is back at once, and so does a start by `docker start` or `docker restart`. A run that exits with code 0 ends it too: its own delay is still the one that was due, the next one is 100 ms. The row is kept in `containers.json`, so a crash loop goes on where it was after a daemon restart. `RestartCount` is another number: only a start by hand sets it back. `on-failure` additionally honors `--restart-max-retries`; `unless-stopped` and `always` re-run even after an exit code 0. Pinned by `conformance/failure.sh` S8 (RestartCount ≥ 2 under a crash loop).
 
 ## External delegations (audit, CTRS-10)
 
@@ -115,7 +115,7 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Unit/integration | `cargo test --workspace` |
 | Engine round-trip | `conformance/smoke.sh` |
 | Layer collection | `cargo test -p ctrs --test layer_collection` (the daemon, a registry and a guest agent played by the test; Linux, root), `ctrs-init` `layers::tests` and `copy` tests |
-| Two data directories on a Linux host | `cargo test -p ctrs-init --test two_data_directories` (real daemons and agent in namespaces of their own; root), `ctrs-init` `owner::tests` |
+| Two data directories on a Linux host | `cargo test -p ctrs-init --test real_engine data` (real daemons and agent in namespaces of their own; root), `ctrs-init` `owner::tests` |
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |

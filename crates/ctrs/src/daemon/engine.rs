@@ -139,6 +139,18 @@ fn physical_memory() -> u64 {
 /// Docker's restart backoff: 100 ms doubling, capped at one minute.
 const RESTART_BASE: Duration = Duration::from_millis(100);
 const RESTART_CAP: Duration = Duration::from_secs(60);
+/// A run this long was a good one, as in Docker: the crash that ends it is
+/// the first of a row again.
+const RESTART_GOOD_RUN: Duration = Duration::from_secs(10);
+
+/// How long a container waits to be started again after a run of `ran` that
+/// ended with `code`, and its failures in a row from here on, given those
+/// before.
+fn restart_backoff(failures: u32, ran: Duration, code: i32) -> (Duration, u32) {
+    let failures = if ran >= RESTART_GOOD_RUN { 0 } else { failures };
+    let wait = RESTART_BASE.saturating_mul(1 << failures.min(10)).min(RESTART_CAP);
+    (wait, if code == 0 { 0 } else { failures + 1 })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -899,8 +911,9 @@ pub struct Container {
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
     pub restart_count: u32,
-    /// Consecutive failed exits, for restart backoff only; `restart_count`
-    /// is Docker's cumulative count and never resets on a clean exit.
+    /// Consecutive failed exits, for restart backoff only (see
+    /// `restart_backoff`); `restart_count` is Docker's cumulative count and
+    /// never resets on a clean exit.
     fail_streak: u32,
     /// How many times it has exited; `wait?condition=next-exit` waits for this to grow.
     exits: u64,
@@ -962,6 +975,19 @@ impl Container {
 
     pub fn short_id(&self) -> &str {
         &self.id[..12]
+    }
+
+    /// moby's `buildEndpointDNSNames`: what a user-defined network's DNS
+    /// calls it, given its aliases there: its name, those, its short ID and
+    /// its hostname, each once.
+    pub fn dns_names(&self, aliases: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for n in std::iter::once(self.name.as_str()).chain(aliases.iter().map(String::as_str)).chain([self.short_id(), &self.spec.hostname]) {
+            if !n.is_empty() && !names.iter().any(|have| have == n) {
+                names.push(n.to_owned());
+            }
+        }
+        names
     }
 
     /// What its log driver knows of it.
@@ -1116,6 +1142,25 @@ pub(super) fn few_enough_layers(image: &Image) -> Result<(), Error> {
         return Err(Error::BadRequest(format!("image {} has {layers} layers, and a container can have at most {}", image.name, ctrs_proto::MAX_LAYERS)));
     }
     Ok(())
+}
+
+/// A volume that had the image's files once: the container may delete them.
+fn fill_no_more(mount: &mut String) {
+    let mut fields: Vec<&str> = mount.split('\t').collect();
+    if let Some(flags) = fields.get_mut(2)
+        && let Some(at) = flags.find(",copyup")
+    {
+        let without = [&flags[..at], &flags[at + ",copyup".len()..]].concat();
+        *flags = &without;
+        *mount = fields.join("\t");
+    }
+}
+
+/// Whether a container's mount, as the guest is told of it, is a volume in
+/// the guest that is filled from the image while it is empty.
+fn fills_from_image(mount: &str) -> bool {
+    let mut fields = mount.split('\t').skip(2);
+    fields.next().is_some_and(|flags| flags.split(',').any(|f| f == "copyup")) && fields.next().is_none_or(str::is_empty)
 }
 
 /// Every layer a container uses: its image's, and those of the images it
@@ -2430,18 +2475,12 @@ impl Engine {
                             _ => false,
                         };
                         if wants && !c.spec.auto_remove && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                            let backoff = RESTART_BASE.saturating_mul(1 << c.fail_streak.min(10)).min(RESTART_CAP);
+                            let ran = c.started.and_then(|t| t.elapsed().ok()).unwrap_or_default();
+                            let backoff;
+                            (backoff, c.fail_streak) = restart_backoff(c.fail_streak, ran, code);
                             c.restart_count += 1;
-                            c.fail_streak += 1;
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
-                        }
-                        // A run that ended cleanly zeroes the failure streak
-                        // for the next backoff; Docker's RestartCount is
-                        // cumulative and never resets here. (After the
-                        // decision above so this exit's delay is unchanged.)
-                        if code == 0 {
-                            c.fail_streak = 0;
                         }
                         c.spec.auto_remove
                     }
@@ -3209,7 +3248,8 @@ impl Engine {
         drop(st);
         drop(lease);
         let saved = || if persist { self.try_save().map_err(|e| Error::from(e).wrapped("saving the container failed")) } else { Ok(()) };
-        if let Err(e) = check(&id).and_then(|()| saved()) {
+        let checked = check(&id).map(|()| self.fill_new_volumes(&id));
+        if let Err(e) = checked.and_then(|()| saved()) {
             let removed = self.lock().containers.remove(&id);
             // The check had the guest mount its root, which made its files.
             if let Some(vm) = self.awake() {
@@ -3223,6 +3263,29 @@ impl Engine {
         }
         self.emit_container("create", &id, &[]);
         Ok(id)
+    }
+
+    /// Fills a new container's empty volumes from its image, as Docker does
+    /// at a create: another container may use them before this one starts,
+    /// or this one empty them, and then nothing is copied any more. One that
+    /// can't be filled now is left to the start, which says why. So is one
+    /// that a driver mounts, as its server may not answer.
+    fn fill_new_volumes(&self, id: &str) {
+        let waits = |st: &State| st.containers.get(id).is_some_and(|c| c.spec.mounts.iter().any(|m| fills_from_image(m)));
+        if !waits(&self.lock()) {
+            return;
+        }
+        let filled = self.open_copy(id, ctrs_proto::copy_op::FILL, "", 0, CopyOwner::Archive, true).and_then(|s| {
+            let CopyStream { stream, _hold } = s;
+            Ok(super::vmlink::CopyPortStream::over(stream)?.reply()?)
+        });
+        if let Err(e) = filled {
+            crate::diag::info!("volumes not filled at the create", id = &id[..12], error = error_text(&e));
+            return;
+        }
+        if let Some(c) = self.lock().containers.get_mut(id) {
+            c.spec.mounts.iter_mut().filter(|m| fills_from_image(m)).for_each(fill_no_more);
+        }
     }
 
     /// Resolves an id, an id prefix or a name to the full id.
@@ -3259,7 +3322,7 @@ impl Engine {
                 return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {given}")));
             }
         }
-        let (id, layers, argv, spec, size, actor, prior) = {
+        let (id, name, layers, argv, spec, size, actor, prior) = {
             let mut st = self.lock();
             let mut waited = None;
             let id = loop {
@@ -3296,9 +3359,10 @@ impl Engine {
             if by_user {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
+                c.fail_streak = 0;
             }
             let actor = (c.spec.image.clone(), container_attrs(c));
-            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
+            (id, c.name.clone(), c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
         let run = prior.run;
         if let Err(e) = self.check_mac_space() {
@@ -3390,10 +3454,7 @@ impl Engine {
                 // the default bridge does not.
                 if !n.builtin() {
                     flags |= run_flags::DNS_GATEWAY;
-                    let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
-                    dns_names.push(name);
-                    dns_names.extend(spec.aliases.iter().cloned());
-                    dns_names.push(hostname.clone());
+                    dns_names = self.lock().containers.get(&id).map(|c| c.dns_names(&spec.aliases)).unwrap_or_default();
                 }
                 (n.bridge.clone(), ip, n.prefix, n.gateway)
             }
@@ -3569,6 +3630,7 @@ impl Engine {
                 if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.in_run(run)) {
                     c.pid = pid;
                     c.ifaces = ifaces;
+                    c.spec.mounts.iter_mut().for_each(fill_no_more);
                 }
                 // Whoever waits to signal it (`runs_once_started`) can now.
                 self.changed.notify_all();
@@ -3586,6 +3648,10 @@ impl Engine {
         }
         if let (true, Some((rows, cols))) = (spec.tty, size) {
             let _ = vm.resize(&id, rows, cols);
+        }
+        // Renamed since: the guest may have its old name.
+        if self.lock().containers.get(&id).is_some_and(|c| c.name != name) {
+            self.tell_names(&id);
         }
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
@@ -3953,7 +4019,10 @@ impl Engine {
                 CopyOwner::ContainerUser => c.map(|c| c.spec.user.clone()).unwrap_or_default(),
             };
             // A running container's too: it may end before the guest looks.
-            let mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            let mut mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            if op == ctrs_proto::copy_op::FILL {
+                mounts.retain(|m| fills_from_image(m));
+            }
             let running = c.is_some_and(|c| c.status == Status::Running);
             (hold, layers, user, mounts, running)
         };
@@ -4173,9 +4242,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        let (name, hostname) = self.lock().containers.get(id).map(|c| (c.name.clone(), c.short_id().to_owned())).unwrap_or_default();
-        let mut names = vec![name, hostname];
-        names.extend(extra.aliases.iter().cloned());
+        let names = self.lock().containers.get(id).map(|c| c.dns_names(&extra.aliases)).unwrap_or_default();
         let endpoint = Endpoint::new(interface_mac(&extra.mac_address));
         let mut opts = vec![
             format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac),
@@ -4216,6 +4283,10 @@ impl Engine {
             c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
             c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
             c.endpoints.insert(extra.name.clone(), ep.endpoint);
+        }
+        // Renamed since: as at a start.
+        if self.lock().containers.get(id).is_some_and(|c| Some(&c.name) != ep.names.first()) {
+            self.tell_names(id);
         }
         Ok(())
     }
@@ -4522,8 +4593,33 @@ impl Engine {
             }
         }
         saved.map_err(|e| Error::from(e).wrapped("saving the new name failed"))?;
+        self.tell_names(&id);
         self.emit_container("rename", &id, &[("oldName", format!("/{old}"))]);
         Ok(())
+    }
+
+    /// Has the DNS of its networks answer by a running container's names as
+    /// they are now.
+    fn tell_names(&self, id: &str) {
+        let Some(vm) = self.awake() else { return };
+        let endpoints: Vec<(String, [u8; 4], Vec<String>)> = {
+            let st = self.lock();
+            let Some(c) = st.containers.get(id).filter(|c| c.status == Status::Running) else { return };
+            let main = c.ip.map(|ip| (c.spec.network_mode.clone(), ip, c.dns_names(&c.spec.aliases)));
+            let extra = c.extra_ips.iter().map(|(net, ip)| {
+                let aliases = c.spec.extra_networks.iter().find(|x| x.name == *net).map_or(&[][..], |x| &x.aliases);
+                (net.clone(), *ip, c.dns_names(aliases))
+            });
+            main.into_iter().chain(extra).collect()
+        };
+        for (net, ip, names) in endpoints {
+            let bridge = self.lock_networks().find(&net).filter(|n| !n.builtin()).map(|n| n.bridge.clone());
+            if let Some(bridge) = bridge
+                && let Err(e) = vm.names(&bridge, ip, &names)
+            {
+                crate::diag::warn!("a container's new name is not in its network's DNS", id = &id[..12], network = net, error = e);
+            }
+        }
     }
 
     /// Pauses an idle BuildKit container, and resumes it at once if an exec
@@ -5324,6 +5420,34 @@ fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
             || i.index_digest.as_deref().is_some_and(is_id)
             || i.root.as_deref().is_some_and(is_id)
     })
+}
+
+#[cfg(test)]
+mod restart_backoff_tests {
+    use super::restart_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn a_good_run_ends_a_row_of_failures() {
+        let ms = Duration::from_millis;
+        let mut failures = 0;
+        let mut after = |ran: u64, code: i32| {
+            let wait;
+            (wait, failures) = restart_backoff(failures, ms(ran), code);
+            wait
+        };
+        assert_eq!([0; 5].map(|ran| after(ran, 1)), [100, 200, 400, 800, 1600].map(ms));
+        // A server that ran for ten seconds or for days is back at once.
+        assert_eq!(after(9_999, 1), ms(3200));
+        assert_eq!(after(10_000, 1), ms(100));
+        assert_eq!(after(0, 1), ms(200));
+        // So is one that ended by itself, after the wait that was due.
+        assert_eq!([after(0, 0), after(0, 1)], [ms(400), ms(100)]);
+        for _ in 0..40 {
+            after(0, 1);
+        }
+        assert_eq!(after(0, 1), ms(60_000));
+    }
 }
 
 #[cfg(test)]

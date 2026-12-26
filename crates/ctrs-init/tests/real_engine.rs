@@ -1,7 +1,9 @@
-//! CTRS-265: an engine started with another data directory deletes nothing
-//! of the one whose containers, layers and volumes are on the machine. Real
-//! daemons and the real agent, in namespaces of their own with an empty
+//! Real daemons and the real agent, in namespaces of their own with an empty
 //! /var/lib/ctrs, so nothing of the machine's is touched. Needs root.
+//!
+//! CTRS-265: an engine started with another data directory deletes nothing
+//! of the one whose containers, layers and volumes are on the machine.
+//! The others test what Compose, health checks and servers rely on.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -77,6 +79,124 @@ fn private_dirs() -> PathBuf {
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
     }
     scratch
+}
+
+/// Compose reads the engine's time and asks for the events since then.
+/// Without it a `compose up` that stays attached fails.
+#[test]
+fn info_has_the_engines_time() {
+    in_namespaces("info_has_the_engines_time", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        let said = |v: &str, key: &str| v.split(&format!("\"{key}\":\"")).nth(1).and_then(|rest| rest.split('"').next()).map(str::to_owned);
+        let of_event = || {
+            a.ok("POST", "/volumes/create", r#"{"Name":"v"}"#);
+            let made = said(&a.ok("GET", "/volumes/v", ""), "CreatedAt").unwrap();
+            a.ok("DELETE", "/volumes/v", "");
+            made[..19].to_owned()
+        };
+        let before = of_event();
+        let time = said(&a.ok("GET", "/info", ""), "SystemTime").expect("the engine reports its time");
+        let after = of_event();
+        assert!(time.ends_with('Z') && *before <= time[..19] && time[..19] <= *after, "{before} {time} {after}");
+        a.stop();
+    });
+}
+
+/// A start by hand is a new beginning for a container that kept crashing.
+#[test]
+fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
+    in_namespaces("a_crash_after_a_start_by_hand_is_the_first_of_a_row", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=crash", &spec("exit 3", "").replace(r#""HostConfig":{"#, r#""HostConfig":{"RestartPolicy":{"Name":"always"},"#));
+        let crashes = |times: usize| {
+            let count = format!(r#""RestartCount":{times},"#);
+            let started = Instant::now();
+            while !a.ok("GET", "/containers/crash/json", "").contains(&count) {
+                assert!(started.elapsed() < WAIT, "it never crashed {times} times");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed()
+        };
+        a.ok("POST", "/containers/crash/start", "");
+        // Waits of 0.1, 0.2, 0.4 and 0.8 seconds, and the next one is 1.6.
+        assert!(crashes(5) > Duration::from_millis(1500));
+        a.ok("POST", "/containers/crash/stop", "");
+        a.ok("POST", "/containers/crash/start", "");
+        let took = crashes(3);
+        assert!(took < Duration::from_millis(1500), "two restarts took {took:?}");
+        a.ok("DELETE", "/containers/crash?force=1", "");
+        a.stop();
+    });
+}
+
+/// A created container's new volume has the image's files, for whoever uses
+/// it first, and those that were deleted since don't come back.
+#[test]
+fn a_new_volume_has_the_images_files_from_the_create_on() {
+    in_namespaces("a_new_volume_has_the_images_files_from_the_create_on", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(Path::new(DATA).join("volumes/v/_data")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let at_bin = |script: &str| spec(script, "").replace("v:/v", "v:/bin");
+        a.ok("POST", "/containers/create?name=data", &at_bin("exit"));
+        assert_eq!(files(), ["sh", "sleep"]);
+        a.ok("POST", "/containers/create?name=user", &spec("echo mine > /v/mine", ""));
+        a.ok("POST", "/containers/user/start", "");
+        a.ok("POST", "/containers/user/wait", "");
+        a.ok("POST", "/containers/data/start", "");
+        a.ok("POST", "/containers/data/wait", "");
+        assert_eq!(files(), ["mine", "sh", "sleep"]);
+        for file in files() {
+            std::fs::remove_file(Path::new(DATA).join("volumes/v/_data").join(file)).unwrap();
+        }
+        // It has no shell now, and says so.
+        let _ = a.request("POST", "/containers/data/start", b"");
+        assert_eq!(files(), [""; 0]);
+        a.stop();
+    });
+}
+
+/// A program that an exec leaves running holds its output open. The exec
+/// ends all the same, as on Docker, and the program can go on writing. A
+/// health check that leaves one is still a success.
+#[test]
+fn an_exec_ends_although_a_program_it_started_runs_on() {
+    in_namespaces("an_exec_ends_although_a_program_it_started_runs_on", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let health = r#""Healthcheck":{"Test":["CMD-SHELL","sleep 300 & exit 0"],"Interval":100000000},"#;
+        a.ok("POST", "/containers/create?name=busy", &spec("exec sleep 300", health));
+        a.ok("POST", "/containers/busy/start", "");
+        let state = a.ok("GET", "/containers/busy/json", "");
+        assert!(state.contains(r#""Running":true"#), "{state}\n{}", a.ok("GET", "/containers/busy/logs?stdout=1&stderr=1", ""));
+
+        let exec = |script: &str| {
+            let made = a.ok("POST", "/containers/busy/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{script}"],"AttachStdout":true,"AttachStderr":true}}"#));
+            let id = made.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+            let started = Instant::now();
+            let said = a.ok("POST", &format!("/exec/{id}/start"), r#"{"Detach":false}"#);
+            (said, a.ok("GET", &format!("/exec/{id}/json"), ""), started.elapsed())
+        };
+        let (said, ended, took) = exec("(sleep 4; echo late; echo again; echo on > /v/on; sleep 300) & echo hi; exit 4");
+        assert!(took < Duration::from_secs(4), "it took {took:?}");
+        assert!(said.contains("hi\n") && !said.contains("late"), "{said}");
+        assert!(ended.contains(r#""ExitCode":4"#) && ended.contains(r#""Running":false"#), "{ended}");
+        let (on, _, _) = exec("while ! [ -s /v/on ]; do sleep 0.1; done; cat() { read -r word < $1; echo $word; }; cat /v/on");
+        assert!(on.contains("on\n"), "{on}");
+
+        let deadline = Instant::now() + WAIT;
+        while !a.ok("GET", "/containers/busy/json", "").contains(r#""Status":"healthy""#) {
+            assert!(Instant::now() < deadline, "it never was healthy");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        a.ok("DELETE", "/containers/busy?force=1", "");
+        a.stop();
+    });
 }
 
 fn owned_data(daemon: &Path, scratch: &Path) {
@@ -311,11 +431,14 @@ fn spec(script: &str, more: &str) -> String {
     format!(r#"{{"Image":"shell","Cmd":["/bin/sh","-c","{script}"],{more}"HostConfig":{{"NetworkMode":"none","Binds":["v:/v"],{limits}}}}}"#)
 }
 
-/// This machine's shell and the libraries it loads, as a root filesystem.
+/// This machine's shell and `sleep` with the libraries they load, as a root
+/// filesystem.
 fn shell() -> Vec<u8> {
-    let libraries = Command::new("ldd").arg("/bin/sh").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // One at a time: musl's `ldd` looks at the first program alone.
+    let ldd = |program: &str| Command::new("ldd").arg(program).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let libraries = ldd("/bin/sh") + &ldd("/bin/sleep");
     let mut files: Vec<&str> = libraries.split_whitespace().filter(|w| w.starts_with('/')).map(|w| w.trim_end_matches(':')).collect();
-    files.push("/bin/sh");
+    files.extend(["/bin/sh", "/bin/sleep"]);
     files.sort_unstable();
     files.dedup();
     let mut tar = tar::Builder::new(Vec::new());

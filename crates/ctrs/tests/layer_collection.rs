@@ -169,10 +169,14 @@ struct Guest {
     starting: AtomicBool,
     /// While set, new volumes are not filled.
     filling: AtomicBool,
+    /// While set, filling one fails.
+    full: AtomicBool,
     /// While set, the files of what the host had removed are still there.
     deleting: AtomicBool,
     /// What the host waited for the deletion of, one entry for each time.
     waited: Mutex<Vec<Vec<String>>>,
+    /// What a network's DNS calls the container with an address there.
+    names: Mutex<HashMap<[u8; 4], Vec<String>>>,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -240,7 +244,12 @@ impl Guest {
                     self.log("start");
                     wait_until("the start may end", || !self.starting.load(Ordering::SeqCst));
                     self.log("started");
+                    self.names.lock().unwrap().insert(r.net.ip, r.net.dns_names.iter().map(str::to_owned).collect());
                     encoded(Msg::Started { id: r.id, pid: 4242 })
+                }
+                Msg::Names { ip, names, .. } => {
+                    self.names.lock().unwrap().insert(ip, names.iter().map(str::to_owned).collect());
+                    encoded(Msg::Ack)
                 }
                 Msg::Ping(v) => encoded(Msg::Pong(v)),
                 Msg::StatsRequest => encoded(Msg::Error("no stats here")),
@@ -300,6 +309,10 @@ impl Guest {
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::FILL => {
                 assert!(c.mounts.iter().any(|m| m.contains("copyup")) && !c.layers.is_empty());
                 self.log("fill");
+                if self.full.load(Ordering::SeqCst) {
+                    let _ = conn.write_all(&encoded(Msg::Error("No space left on device")));
+                    return;
+                }
                 wait_until("the fill may end", || !self.filling.load(Ordering::SeqCst));
                 self.log("filled");
                 encoded(Msg::Ack)
@@ -415,8 +428,10 @@ impl Engine {
             asked: Mutex::default(),
             removed: Mutex::default(),
             filling: AtomicBool::new(false),
+            full: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             waited: Mutex::default(),
+            names: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -646,26 +661,38 @@ fn a_collection_during_a_create_spares_its_layers() {
     }
 }
 
-/// The guest fills a new volume from the image apart from the start, which
-/// waits for it, while other containers start.
+/// A create has the guest fill a new volume from the image, while other
+/// containers start, and the start leaves the volume as it is by then.
 #[test]
-fn a_volume_being_filled_holds_up_no_other_container() {
+fn a_volume_is_filled_at_the_create_and_holds_up_no_other_container() {
     let Some(engine) = Engine::start("fill", ctrs_proto::PROTOCOL) else { return };
     engine.registry.push("web", &["web"]);
     engine.pull("web");
-    let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Binds": ["new:/data"]}}).to_string();
-    engine.ok("POST", "/containers/create?name=filling", body.as_bytes());
+    let create = |name: &str, volume: &str| {
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Binds": [format!("{volume}:/data")]}}).to_string();
+        engine.ok("POST", &format!("/containers/create?name={name}"), body.as_bytes());
+    };
     engine.create("beside", "web");
     engine.guest.filling.store(true, Ordering::SeqCst);
     std::thread::scope(|s| {
-        let start = s.spawn(|| engine.ok("POST", "/containers/filling/start", b""));
-        wait_until("the volume is being filled", || engine.guest.logged() == ["to fill", "fill"]);
+        let create = s.spawn(|| create("filling", "new"));
+        wait_until("the volume is being filled", || engine.guest.logged() == ["fill"]);
         engine.ok("POST", "/containers/beside/start", b"");
-        assert!(!start.is_finished());
+        assert!(!create.is_finished());
         engine.guest.filling.store(false, Ordering::SeqCst);
-        start.join().unwrap();
+        create.join().unwrap();
     });
-    assert_eq!(engine.guest.logged(), ["to fill", "fill", "start", "started", "filled", "start", "started"]);
+    engine.ok("POST", "/containers/filling/start", b"");
+    assert_eq!(engine.guest.logged(), ["fill", "start", "started", "filled", "start", "started"]);
+
+    // What couldn't be filled then is filled at the first start, and only
+    // then: the container may have deleted the files since.
+    engine.guest.log.lock().unwrap().clear();
+    engine.guest.full.store(true, Ordering::SeqCst);
+    create("later", "other");
+    engine.guest.full.store(false, Ordering::SeqCst);
+    engine.ok("POST", "/containers/later/start", b"");
+    assert_eq!(engine.guest.logged(), ["fill", "to fill", "fill", "filled", "start", "started"]);
 }
 
 /// `docker rm`, `docker volume rm` and the prunes answer once the guest has
@@ -990,6 +1017,42 @@ fn copies_into_a_stopped_container_take_turns() {
         }
     });
     assert_eq!(engine.guest.logged(), ["copy", "copied"].repeat(3));
+}
+
+/// A renamed container is found by its new name at once, and by the old one
+/// no more: another may have taken that. Also one renamed as it starts.
+#[test]
+fn a_renamed_container_has_its_new_name_on_its_network() {
+    let Some(engine) = Engine::start("renamed", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.ok("POST", "/networks/create", br#"{"Name":"n","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"}]}}"#);
+    let make = |name: &str, last: u8| {
+        let endpoint = json!({"n": {"Aliases": ["service"], "IPAMConfig": {"IPv4Address": format!("10.77.0.{last}")}}});
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "n"}, "NetworkingConfig": {"EndpointsConfig": endpoint}});
+        let made: Value = serde_json::from_str(engine.ok("POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes()).split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        made["Id"].as_str().unwrap()[..12].to_owned()
+    };
+    let names = |last: u8| engine.guest.names.lock().unwrap()[&[10, 77, 0, last]].clone();
+
+    let id = make("app", 10);
+    engine.ok("POST", "/containers/app/start", b"");
+    assert_eq!(names(10), ["app", "service", &id]);
+    engine.ok("POST", "/containers/app/rename?name=app-old", b"");
+    assert_eq!(names(10), ["app-old", "service", &id]);
+
+    let id = make("app", 11);
+    engine.guest.starting.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        let start = s.spawn(|| engine.ok("POST", "/containers/app/start", b""));
+        wait_until("the start has begun", || engine.guest.logged().last() == Some(&"start"));
+        let rename = s.spawn(|| engine.ok("POST", "/containers/app/rename?name=app-new", b""));
+        wait_until("it has its new name", || engine.request("GET", "/containers/app-new/json", b"").0 == 200);
+        engine.guest.starting.store(false, Ordering::SeqCst);
+        start.join().unwrap();
+        rename.join().unwrap();
+    });
+    assert_eq!(names(11), ["app-new", "service", &id]);
 }
 
 /// CTRS-268: the look at its files that refuses a container made them.

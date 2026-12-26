@@ -560,6 +560,16 @@ impl VmLink {
         self.ack(|o| ctrs_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
     }
 
+    /// Has the DNS of the network on `bridge` answer for the container at
+    /// `ip` by these names alone. An agent that predates the message goes on
+    /// with those from its start.
+    pub fn names(&self, bridge: &str, ip: [u8; 4], names: &[String]) -> io::Result<()> {
+        if self.agent_protocol < ctrs_proto::NAMES_SINCE {
+            return Ok(());
+        }
+        self.ack(|o| ctrs_proto::encode_names(o, bridge, ip, names))
+    }
+
     pub fn net_detach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
         let ifname = format!("eth{n}");
         self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))
@@ -719,12 +729,11 @@ impl VmLink {
     }
 
     fn open_copy_port(&self, first: impl FnOnce(&mut Vec<u8>)) -> io::Result<CopyPortStream> {
-        let vsock = self.connect(ctrs_proto::COPY_PORT)?;
-        let mut file = File::from(vsock.fd.try_clone()?);
+        let mut stream = CopyPortStream::over(self.connect(ctrs_proto::COPY_PORT)?)?;
         let mut out = Vec::new();
         first(&mut out);
-        file.write_all(&out)?;
-        Ok(CopyPortStream { file, _vsock: vsock })
+        stream.file.write_all(&out)?;
+        Ok(stream)
     }
 
     /// Whether the agent mounts a stopped container's volumes for a copy.
@@ -844,6 +853,10 @@ pub struct CopyPortStream {
 }
 
 impl CopyPortStream {
+    pub fn over(vsock: ctrs_vmm::VsockStream) -> io::Result<CopyPortStream> {
+        Ok(CopyPortStream { file: File::from(vsock.fd.try_clone()?), _vsock: vsock })
+    }
+
     /// The agent's answer: `LayerStored` and `Ack` are Ok, `Error` its text.
     pub fn reply(&mut self) -> io::Result<()> {
         let mut frame = Vec::new();
