@@ -139,6 +139,18 @@ fn physical_memory() -> u64 {
 /// Docker's restart backoff: 100 ms doubling, capped at one minute.
 const RESTART_BASE: Duration = Duration::from_millis(100);
 const RESTART_CAP: Duration = Duration::from_secs(60);
+/// A run this long was a good one, as in Docker: the crash that ends it is
+/// the first of a row again.
+const RESTART_GOOD_RUN: Duration = Duration::from_secs(10);
+
+/// How long a container waits to be started again after a run of `ran` that
+/// ended with `code`, and its failures in a row from here on, given those
+/// before.
+fn restart_backoff(failures: u32, ran: Duration, code: i32) -> (Duration, u32) {
+    let failures = if ran >= RESTART_GOOD_RUN { 0 } else { failures };
+    let wait = RESTART_BASE.saturating_mul(1 << failures.min(10)).min(RESTART_CAP);
+    (wait, if code == 0 { 0 } else { failures + 1 })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -899,8 +911,9 @@ pub struct Container {
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
     pub restart_count: u32,
-    /// Consecutive failed exits, for restart backoff only; `restart_count`
-    /// is Docker's cumulative count and never resets on a clean exit.
+    /// Consecutive failed exits, for restart backoff only (see
+    /// `restart_backoff`); `restart_count` is Docker's cumulative count and
+    /// never resets on a clean exit.
     fail_streak: u32,
     /// How many times it has exited; `wait?condition=next-exit` waits for this to grow.
     exits: u64,
@@ -2430,18 +2443,12 @@ impl Engine {
                             _ => false,
                         };
                         if wants && !c.spec.auto_remove && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                            let backoff = RESTART_BASE.saturating_mul(1 << c.fail_streak.min(10)).min(RESTART_CAP);
+                            let ran = c.started.and_then(|t| t.elapsed().ok()).unwrap_or_default();
+                            let backoff;
+                            (backoff, c.fail_streak) = restart_backoff(c.fail_streak, ran, code);
                             c.restart_count += 1;
-                            c.fail_streak += 1;
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
-                        }
-                        // A run that ended cleanly zeroes the failure streak
-                        // for the next backoff; Docker's RestartCount is
-                        // cumulative and never resets here. (After the
-                        // decision above so this exit's delay is unchanged.)
-                        if code == 0 {
-                            c.fail_streak = 0;
                         }
                         c.spec.auto_remove
                     }
@@ -3296,6 +3303,7 @@ impl Engine {
             if by_user {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
+                c.fail_streak = 0;
             }
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
@@ -5324,6 +5332,34 @@ fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
             || i.index_digest.as_deref().is_some_and(is_id)
             || i.root.as_deref().is_some_and(is_id)
     })
+}
+
+#[cfg(test)]
+mod restart_backoff_tests {
+    use super::restart_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn a_good_run_ends_a_row_of_failures() {
+        let ms = Duration::from_millis;
+        let mut failures = 0;
+        let mut after = |ran: u64, code: i32| {
+            let wait;
+            (wait, failures) = restart_backoff(failures, ms(ran), code);
+            wait
+        };
+        assert_eq!([0; 5].map(|ran| after(ran, 1)), [100, 200, 400, 800, 1600].map(ms));
+        // A server that ran for ten seconds or for days is back at once.
+        assert_eq!(after(9_999, 1), ms(3200));
+        assert_eq!(after(10_000, 1), ms(100));
+        assert_eq!(after(0, 1), ms(200));
+        // So is one that ended by itself, after the wait that was due.
+        assert_eq!([after(0, 0), after(0, 1)], [ms(400), ms(100)]);
+        for _ in 0..40 {
+            after(0, 1);
+        }
+        assert_eq!(after(0, 1), ms(60_000));
+    }
 }
 
 #[cfg(test)]

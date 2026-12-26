@@ -3,7 +3,7 @@
 //!
 //! CTRS-265: an engine started with another data directory deletes nothing
 //! of the one whose containers, layers and volumes are on the machine.
-//! The others test what Compose and health checks rely on.
+//! The others test what Compose, health checks and servers rely on.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -98,6 +98,34 @@ fn info_has_the_engines_time() {
         let time = said(&a.ok("GET", "/info", ""), "SystemTime").expect("the engine reports its time");
         let after = of_event();
         assert!(time.ends_with('Z') && *before <= time[..19] && time[..19] <= *after, "{before} {time} {after}");
+        a.stop();
+    });
+}
+
+/// A start by hand is a new beginning for a container that kept crashing.
+#[test]
+fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
+    in_namespaces("a_crash_after_a_start_by_hand_is_the_first_of_a_row", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=crash", &spec("exit 3", "").replace(r#""HostConfig":{"#, r#""HostConfig":{"RestartPolicy":{"Name":"always"},"#));
+        let crashes = |times: usize| {
+            let count = format!(r#""RestartCount":{times},"#);
+            let started = Instant::now();
+            while !a.ok("GET", "/containers/crash/json", "").contains(&count) {
+                assert!(started.elapsed() < WAIT, "it never crashed {times} times");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed()
+        };
+        a.ok("POST", "/containers/crash/start", "");
+        // Waits of 0.1, 0.2, 0.4 and 0.8 seconds, and the next one is 1.6.
+        assert!(crashes(5) > Duration::from_millis(1500));
+        a.ok("POST", "/containers/crash/stop", "");
+        a.ok("POST", "/containers/crash/start", "");
+        let took = crashes(3);
+        assert!(took < Duration::from_millis(1500), "two restarts took {took:?}");
+        a.ok("DELETE", "/containers/crash?force=1", "");
         a.stop();
     });
 }
