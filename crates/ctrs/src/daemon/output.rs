@@ -54,6 +54,10 @@ struct State {
     closed: bool,
     /// The stream ended early: what is queued is read, then nothing more.
     cut: bool,
+    /// Chunks offered on the own connection but not yet settled by Full::wait.
+    waiting: usize,
+    /// A close marked the first cut; one waiter reports it to the engine.
+    close_cut: bool,
     /// The reader went away.
     gone: bool,
     /// The process was stopped, killed or removed: a client without room
@@ -65,7 +69,7 @@ struct State {
 
 impl State {
     fn new(reader: Reader, deadline: Option<Instant>, reaped: Option<Instant>) -> State {
-        State { reader, chunks: VecDeque::new(), bytes: 0, taken: Instant::now(), closed: false, cut: false, gone: false, deadline, reaped }
+        State { reader, chunks: VecDeque::new(), bytes: 0, taken: Instant::now(), closed: false, cut: false, waiting: 0, close_cut: false, gone: false, deadline, reaped }
     }
 
     fn has_room(&self, len: usize, limit: usize) -> bool {
@@ -192,7 +196,15 @@ struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.queue.change(|s| s.closed = true);
+        self.queue.change(|s| {
+            // Closing and marking any lost waiting chunk must be atomic:
+            // the API pump can observe EOF before that waiter runs again.
+            if s.waiting != 0 && !s.gone && !s.cut {
+                s.cut = true;
+                s.close_cut = true;
+            }
+            s.closed = true;
+        });
     }
 }
 
@@ -261,6 +273,7 @@ impl Attached {
                 s.push((stream, data.to_vec()));
                 true
             } else if carrier == Carrier::Own && s.cut_at().is_none_or(|t| Instant::now() < t) {
+                s.waiting += 1;
                 full.push(Full { queue: c.queue.clone(), chunk: (stream, data.to_vec()) });
                 return true;
             } else {
@@ -293,9 +306,11 @@ impl Full {
         let mut s = queue.lock();
         loop {
             if s.gone || s.cut {
-                return false;
+                s.waiting -= 1;
+                return !s.gone && std::mem::take(&mut s.close_cut);
             }
             if !s.closed && s.has_room(chunk.1.len(), QUEUE_BYTES) {
+                s.waiting -= 1;
                 s.push(chunk);
                 drop(s);
                 queue.changed.notify_all();
@@ -304,6 +319,7 @@ impl Full {
             let now = Instant::now();
             let until = s.cut_at();
             if s.closed || until.is_some_and(|t| now >= t) {
+                s.waiting -= 1;
                 s.cut = true;
                 drop(s);
                 queue.changed.notify_all();
@@ -502,5 +518,44 @@ mod tests {
             assert_eq!(queue.lock().cut_at(), None);
         }
         full.clear();
+    }
+
+    /// CTRS-261: the API reader can drain and observe EOF before the
+    /// waiting connection runs again. The cut must already be visible.
+    #[test]
+    fn clearing_a_waiting_chunk_reports_cut_before_the_waiter_runs() {
+        let mut attached = Attached::default();
+        let mut client = attached.subscribe(Reader::Client);
+        let mut unaffected = attached.subscribe(Reader::Engine);
+        let (full, cut) = attached.offer(Stream::Stdout, &chunk(1, QUEUE_BYTES), Carrier::Own);
+        assert!(full.is_empty() && !cut);
+        assert_eq!(unaffected.next().map(|(_, d)| d[0]), Some(1));
+        let (mut full, cut) = attached.offer(Stream::Stdout, b"x", Carrier::Own);
+        assert_eq!(full.len(), 1);
+        assert!(!cut);
+        let waiting = full.pop().unwrap();
+        attached.clear();
+
+        // Deliberately don't call wait until after the API pump would
+        // have consumed EOF and checked cut.
+        assert_eq!(client.next().map(|(_, d)| d[0]), Some(1));
+        assert!(client.next().is_none() && client.cut(), "cut must precede EOF");
+        assert_eq!(unaffected.next().map(|(_, d)| d), Some(b"x".to_vec()));
+        assert!(unaffected.next().is_none() && !unaffected.cut(), "normal EOF is not a cut");
+        assert!(waiting.wait(), "cut is still reported to the connection");
+    }
+
+    /// A previous shared-connection cut has already been reported by offer.
+    #[test]
+    fn clearing_does_not_report_a_cut_twice() {
+        let mut attached = Attached::default();
+        let mut client = attached.subscribe(Reader::Client);
+        let waiting = filled(&mut attached);
+        let (full, cut) = attached.offer(Stream::Stdout, b"x", Carrier::Shared);
+        assert!(full.is_empty() && cut);
+        attached.clear();
+        assert_eq!(client.by_ref().map(|(_, d)| d[0]).collect::<Vec<_>>(), [1]);
+        assert!(client.cut());
+        assert!(!waiting.wait(), "already reported by offer");
     }
 }
