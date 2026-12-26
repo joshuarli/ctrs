@@ -162,6 +162,11 @@ impl V6 {
 }
 
 impl Network {
+    /// Whether a container has an address here, IPv4 or IPv6.
+    fn in_use(&self) -> bool {
+        !self.used.is_empty() || self.v6.as_ref().is_some_and(|v| !v.used.is_empty())
+    }
+
     /// `com.docker.network.driver.mtu`, unless it is the default.
     pub fn mtu(&self) -> Option<u32> {
         self.options["com.docker.network.driver.mtu"].as_str().and_then(|m| m.parse().ok()).filter(|m| *m != 0)
@@ -849,7 +854,7 @@ impl Networks {
         if n.builtin() {
             return Err(format!("{name} is a pre-defined network and cannot be removed"));
         }
-        if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
+        if n.in_use() {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
         self.list.retain(|n| n.name != name);
@@ -897,7 +902,7 @@ impl Networks {
     }
 
     pub fn in_use(&self, name: &str) -> bool {
-        self.list.iter().any(|n| n.name == name && !n.used.is_empty())
+        self.list.iter().any(|n| n.name == name && n.in_use())
     }
 }
 
