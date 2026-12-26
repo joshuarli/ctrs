@@ -7,6 +7,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+/// How much a pipe or a terminal holds that can be read now.
+pub fn readable(fd: &OwnedFd) -> usize {
+    let mut n: libc::c_int = 0;
+    // SAFETY: a descriptor we hold and an int the call writes.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD as _, &mut n) } < 0 { 0 } else { n as usize }
+}
+
 pub fn boottime_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid, writable timespec.

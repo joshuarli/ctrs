@@ -21,6 +21,14 @@ use super::{layers, memory, sys};
 /// rather than the agent holding unbounded memory.
 const MAX_PENDING_INPUT: usize = 2 * ctrs_proto::INPUT_WINDOW;
 
+/// How long an exec's output is waited for after its program has ended, as
+/// Docker waits: something it left running can hold the pipe open for good.
+const LEFT_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Outputs still read, and thrown away, for programs an exec left running. A
+/// closed pipe would end them at their next word. The oldest goes first.
+const LEFT_OPEN_MAX: usize = 64;
+
 pub(super) struct Proc {
     run: Process,
     received_ns: u64,
@@ -39,6 +47,27 @@ pub(super) struct Proc {
     bulk: Option<BulkConn>,
     /// The host was told this process was reaped (`Msg::Reaped`).
     reaped_sent: bool,
+    /// Set for an exec whose output is still open `LEFT_OPEN_WAIT` after its
+    /// end: what its stdout and stderr held then, the last that can be its own.
+    owed: Option<[usize; 2]>,
+}
+
+impl Proc {
+    /// How long until this ended exec's output counts as left open.
+    fn left_open_in(&self) -> Option<std::time::Duration> {
+        let (_, at) = self.exited.filter(|_| self.run.container.is_some() && self.owed.is_none())?;
+        (self.run.stdout.is_some() || self.run.stderr.is_some()).then(|| LEFT_OPEN_WAIT.saturating_sub(std::time::Duration::from_nanos(sys::boottime_ns().saturating_sub(at))))
+    }
+
+    /// The outputs that hold nothing more of this ended exec's own, taken
+    /// from it once their time is over.
+    fn take_left_open(&mut self) -> impl Iterator<Item = OwnedFd> + use<> {
+        if self.left_open_in().is_some_and(|t| t.is_zero()) {
+            self.owed = Some([&self.run.stdout, &self.run.stderr].map(|fd| fd.as_ref().map_or(0, sys::readable)));
+        }
+        let [out, err] = self.owed.map_or([false; 2], |o| o.map(|n| n == 0));
+        [self.run.stdout.take_if(|_| out), self.run.stderr.take_if(|_| err)].into_iter().flatten()
+    }
 }
 
 /// A per-exec vsock connection carrying this process's `Output` and
@@ -368,6 +397,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut relays: Vec<super::relay::Relay> = Vec::new();
     // By process number, until the process is reaped: see `reap`.
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
+    let mut left_open: Vec<OwnedFd> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     let fsnotify = super::fsnotify::start(super::transport::is_host_process());
     let mut nat_relay: Option<super::relay::NatRelay> = None;
@@ -402,6 +432,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
         for r in &relays {
             r.interest(&mut fds);
         }
+        for fd in &left_open {
+            fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
         let mut hung = false;
         for l in procs.values().filter_map(|p| p.run.loopback.as_ref()) {
             fds.push(libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -431,6 +464,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
         let mut timeout = dhcp.as_ref().map_or(-1, Dhcp::timeout_ms);
         if hung {
             let wait = TTY_HUP_WAIT.as_millis() as i32;
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
+        if let Some(wait) = procs.values().filter_map(Proc::left_open_in).min() {
+            let wait = wait.as_millis() as i32 + 1;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
         let wait = dns.timeout_ms();
@@ -621,6 +658,14 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 flush_input(&mut procs, pfd.fd, &mut conn, &mut out)?;
                 continue;
             }
+            if let Some(i) = left_open.iter().position(|fd| fd.as_raw_fd() == pfd.fd) {
+                // SAFETY: reading into a buffer we own from a descriptor we own.
+                let got = unsafe { libc::read(pfd.fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                if got == 0 || (got < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)) {
+                    left_open.remove(i);
+                }
+                continue;
+            }
             let Some((pid, stream)) = owner(&procs, pfd.fd) else { continue };
             let p = procs.get_mut(&pid).expect("owner found it");
             let slot = if stream == Stream::Stdout { &mut p.run.stdout } else { &mut p.run.stderr };
@@ -638,6 +683,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     break;
                 }
                 p.tty_hup = None;
+                if let Some(owed) = p.owed.as_mut().map(|o| &mut o[usize::from(stream != Stream::Stdout)]) {
+                    *owed = owed.saturating_sub(got as usize);
+                }
                 if let Some(b) = p.bulk.as_mut() {
                     // Encode straight into the pending buffer: one copy
                     // less per chunk on the bulk path.
@@ -725,6 +773,13 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 conn.write_all(&out)?;
                 p.reaped_sent = true;
             }
+        }
+
+        for p in procs.values_mut() {
+            left_open.extend(p.take_left_open());
+        }
+        if left_open.len() > LEFT_OPEN_MAX {
+            left_open.drain(..left_open.len() - LEFT_OPEN_MAX);
         }
 
         // Report processes that have exited and whose output is fully read,
@@ -1217,7 +1272,7 @@ fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::p
 }
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false }
+    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false, owed: None }
 }
 
 /// Writes as much pending input as the process will take without blocking,

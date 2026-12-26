@@ -3,7 +3,7 @@
 //!
 //! CTRS-265: an engine started with another data directory deletes nothing
 //! of the one whose containers, layers and volumes are on the machine.
-//! The others test what Compose relies on.
+//! The others test what Compose and health checks rely on.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -98,6 +98,42 @@ fn info_has_the_engines_time() {
         let time = said(&a.ok("GET", "/info", ""), "SystemTime").expect("the engine reports its time");
         let after = of_event();
         assert!(time.ends_with('Z') && *before <= time[..19] && time[..19] <= *after, "{before} {time} {after}");
+        a.stop();
+    });
+}
+
+/// A program that an exec leaves running holds its output open. The exec
+/// ends all the same, as on Docker, and the program can go on writing. A
+/// health check that leaves one is still a success.
+#[test]
+fn an_exec_ends_although_a_program_it_started_runs_on() {
+    in_namespaces("an_exec_ends_although_a_program_it_started_runs_on", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let health = r#""Healthcheck":{"Test":["CMD-SHELL","sleep 300 & exit 0"],"Interval":100000000},"#;
+        a.ok("POST", "/containers/create?name=busy", &spec("exec sleep 300", health));
+        a.ok("POST", "/containers/busy/start", "");
+
+        let exec = |script: &str| {
+            let made = a.ok("POST", "/containers/busy/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{script}"],"AttachStdout":true,"AttachStderr":true}}"#));
+            let id = made.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+            let started = Instant::now();
+            let said = a.ok("POST", &format!("/exec/{id}/start"), r#"{"Detach":false}"#);
+            (said, a.ok("GET", &format!("/exec/{id}/json"), ""), started.elapsed())
+        };
+        let (said, ended, took) = exec("(sleep 4; echo late; echo again; echo on > /v/on; sleep 300) & echo hi; exit 4");
+        assert!(took < Duration::from_secs(4), "it took {took:?}");
+        assert!(said.contains("hi\n") && !said.contains("late"), "{said}");
+        assert!(ended.contains(r#""ExitCode":4"#) && ended.contains(r#""Running":false"#), "{ended}");
+        let (on, _, _) = exec("while ! [ -s /v/on ]; do sleep 0.1; done; cat() { read -r word < $1; echo $word; }; cat /v/on");
+        assert!(on.contains("on\n"), "{on}");
+
+        let deadline = Instant::now() + WAIT;
+        while !a.ok("GET", "/containers/busy/json", "").contains(r#""Status":"healthy""#) {
+            assert!(Instant::now() < deadline, "it never was healthy");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        a.ok("DELETE", "/containers/busy?force=1", "");
         a.stop();
     });
 }
@@ -334,11 +370,12 @@ fn spec(script: &str, more: &str) -> String {
     format!(r#"{{"Image":"shell","Cmd":["/bin/sh","-c","{script}"],{more}"HostConfig":{{"NetworkMode":"none","Binds":["v:/v"],{limits}}}}}"#)
 }
 
-/// This machine's shell and the libraries it loads, as a root filesystem.
+/// This machine's shell and `sleep` with the libraries they load, as a root
+/// filesystem.
 fn shell() -> Vec<u8> {
-    let libraries = Command::new("ldd").arg("/bin/sh").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let libraries = Command::new("ldd").args(["/bin/sh", "/bin/sleep"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let mut files: Vec<&str> = libraries.split_whitespace().filter(|w| w.starts_with('/')).map(|w| w.trim_end_matches(':')).collect();
-    files.push("/bin/sh");
+    files.extend(["/bin/sh", "/bin/sleep"]);
     files.sort_unstable();
     files.dedup();
     let mut tar = tar::Builder::new(Vec::new());
