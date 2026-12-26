@@ -5117,7 +5117,7 @@ mod tests {
             while started.elapsed() < GRACE + Duration::from_millis(1500) {
                 let n = theirs.read(&mut buf).unwrap();
                 got.extend_from_slice(&buf[..n]);
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(50));
             }
             theirs.read_to_end(&mut got).unwrap();
             got
