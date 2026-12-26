@@ -19,15 +19,6 @@ Next: 265
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-264 · P2 · Report volume data that a removal leaves behind
-
-- **Area:** storage
-- **Where:** crates/ctrs-init/src/linux/container.rs `remove_volume`; crates/ctrs/src/daemon/engine.rs `forget_volume`
-- **Problem:** `volume rm` forgets the volume first and then ignores the agent's deletion error, and `RemoveVolume` has no reply. Nothing later looks for data without a record. A Linux host held a 68.8 GB directory under `volumes/` that `docker volume ls` does not list; how it was orphaned is unknown.
-- **Recommendation:** Log a failed deletion and list unregistered volume directories in `ctrs engine status` and `system df`. Never delete them automatically, since they may hold user data.
-- **Fix with:** root-cause
-- **Effort:** S
-
 ### CTRS-261 · P3 · Decide the cut of a waiting chunk under the output lock
 
 - **Area:** daemon

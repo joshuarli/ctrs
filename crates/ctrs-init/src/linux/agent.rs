@@ -989,9 +989,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::RemoveVolume { name }) => {
-                    container::remove_volume(name);
+                    let error = container::remove_volume(container::VOLUMES, name).err().map(|e| e.to_string());
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
-                    continue;
+                    Msg::VolumeRemoved { name, error: error.as_deref() }.encode(&mut out);
                 }
                 Ok(Msg::RemoveBridge { bridge }) => {
                     // Only ctrs's own bridges, never another interface.

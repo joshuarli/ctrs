@@ -63,7 +63,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// connection. A 14 agent answers it with `Error` on that connection alone,
 /// and the host does not send it to one: such an agent frees unused layers
 /// when it starts, from `RetainLayers`.
-pub const PROTOCOL: u16 = 15;
+/// 16 added `VolumeRemoved`, which a 15 host would take for the reply to
+/// the next request; a 15 host refuses a 16 agent.
+pub const PROTOCOL: u16 = 16;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -72,10 +74,14 @@ pub const COPY_PORT_STREAMS_SINCE: u16 = 13;
 /// The first protocol whose agent takes `CollectLayers`.
 pub const COLLECT_LAYERS_SINCE: u16 = 15;
 
+/// The first protocol whose agent answers `RemoveVolume` with
+/// `VolumeRemoved`.
+pub const VOLUME_REMOVED_SINCE: u16 = 16;
+
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
 /// asks for on a connection of its own, only of an agent that has it, or,
-/// for `Reaped`, does without.
+/// for `Reaped` and `VolumeRemoved`, does without.
 pub const MIN_AGENT_PROTOCOL: u16 = 12;
 
 /// Whether a host speaking [`PROTOCOL`] works with an agent that speaks
@@ -188,8 +194,13 @@ pub enum Msg<'a> {
     /// Guest → host: memory is tight right now (a PSI trigger fired); grow
     /// the VM's memory. No reply.
     MemoryPressure,
-    /// Host → guest: delete a named volume's data. No reply.
+    /// Host → guest: delete a named volume's data. Answered by
+    /// `VolumeRemoved`, which is not a reply in turn (protocol 16; an older
+    /// agent answers nothing).
     RemoveVolume { name: &'a str },
+    /// Guest → host, for each `RemoveVolume`: the volume's data is gone, or
+    /// was never there. With `error`, why some or all of it still is.
+    VolumeRemoved { name: &'a str, error: Option<&'a str> },
     /// Host → guest, first frame on a connection to [`COPY_PORT`]: copy
     /// files into or out of a container (`docker cp`). `layers` lets the
     /// guest mount a container that is not running. For `copy_op::IN` raw
@@ -1048,6 +1059,7 @@ mod kind {
     pub const RELAY_DIAL: u16 = 79;
     pub const REAPED: u16 = 80;
     pub const COLLECT_LAYERS: u16 = 81;
+    pub const VOLUME_REMOVED: u16 = 82;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1425,6 +1437,11 @@ impl Msg<'_> {
             }),
             Msg::Unpublish { id } => frame(out, kind::UNPUBLISH, |o| put_str(o, id)),
             Msg::Reaped { id } => frame(out, kind::REAPED, |o| put_str(o, id)),
+            Msg::VolumeRemoved { name, error } => frame(out, kind::VOLUME_REMOVED, |o| {
+                put_str(o, name);
+                o.push(error.is_some() as u8);
+                put_str(o, error.unwrap_or_default());
+            }),
             Msg::Exited(e) => frame(out, kind::EXITED, |o| {
                 put_str(o, e.id);
                 put_u32(o, e.code as u32);
@@ -1679,6 +1696,10 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         }),
         kind::UNPUBLISH => Msg::Unpublish { id: r.str()? },
         kind::REAPED => Msg::Reaped { id: r.str()? },
+        kind::VOLUME_REMOVED => {
+            let (name, failed, error) = (r.str()?, r.u8()? != 0, r.str()?);
+            Msg::VolumeRemoved { name, error: failed.then_some(error) }
+        }
         other => return Err(DecodeError::UnknownKind(other)),
     })
 }
@@ -1820,6 +1841,8 @@ mod tests {
     fn fs_messages_survive_encoding() {
         round(Msg::MemoryPressure);
         round(Msg::RemoveVolume { name: "pgdata" });
+        round(Msg::VolumeRemoved { name: "pgdata", error: None });
+        round(Msg::VolumeRemoved { name: "pgdata", error: Some("still mounted") });
         round(Msg::RemoveBridge { bridge: "ctrs3" });
         round(Msg::CopyStat { entry: FsEntry { name: "hosts", mode: 0o100644, size: 9, mtime: 3, mtime_nsec: 4, ino: 5 }, link: "" });
         round(Msg::CopyDone);

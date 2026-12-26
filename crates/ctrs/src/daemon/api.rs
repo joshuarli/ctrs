@@ -196,6 +196,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         ("PUT", "/ctrs/proxy/system") => return reply(w, set_host_proxy(req), 200),
         ("GET", "/ctrs/resources") => return reply(w, Ok(resources(engine)), 200),
         ("GET", "/ctrs/relays") => return reply(w, Ok(super::ports::relay_counts()), 200),
+        ("GET", "/ctrs/left-behind-volumes") => return reply(w, Ok(left_behind_volumes(engine)), 200),
         ("POST", "/ctrs/resources") => return reply(w, set_resources(req).map(|()| resources(engine)), 200),
         ("POST", p) if p.strip_prefix("/ctrs/containers/").and_then(|r| r.strip_suffix("/ports")).is_some_and(|id| !id.is_empty()) => {
             let id = p.strip_prefix("/ctrs/containers/").and_then(|r| r.strip_suffix("/ports")).unwrap_or_default();
@@ -1545,6 +1546,15 @@ fn resources(engine: &Engine) -> Value {
         "max_memory_mib": e::physical_memory_bytes() >> 20,
         "overridden": std::env::var_os("CTRS_CPUS").is_some() || std::env::var_os("CTRS_MEMORY_MIB").is_some(),
     })
+}
+
+/// Volume data without a volume, for `ctrs engine status`, which must
+/// neither wake the VM nor wait for a measurement: what the engine knows
+/// already. `measured`: the guest has said what is there since the engine
+/// started, so nothing is missing.
+fn left_behind_volumes(engine: &Engine) -> Value {
+    let (volumes, measured) = engine.left_behind();
+    json!({"measured": measured, "volumes": volumes.iter().map(|(name, bytes)| json!({"name": name, "size": bytes})).collect::<Vec<_>>()})
 }
 
 /// The host's system proxy, from ctrs-win on Windows: `{http, https,

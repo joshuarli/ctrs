@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,72 @@ impl Volumes {
             self.save();
         }
         removed
+    }
+}
+
+/// Volume data on the guest's disk that has no record: a removal forgets the
+/// record first, and its deletion can fail, be skipped or be cut short. Only
+/// ever reported, never deleted: it may be the user's.
+#[derive(Debug, Default)]
+pub struct LeftBehind {
+    /// Volumes whose deletion is under way, once for each.
+    deleting: Vec<String>,
+    /// Volumes deleted while the guest may have been measuring, whose next
+    /// answer can still name them.
+    deleted: HashSet<String>,
+    /// The bytes each takes, None until the guest has measured it.
+    found: BTreeMap<String, Option<u64>>,
+    /// The guest has said once what is there.
+    measured: bool,
+}
+
+impl LeftBehind {
+    pub fn deleting(&mut self, name: &str) {
+        self.deleting.push(name.to_owned());
+    }
+
+    /// A deletion ended, with the data gone or some of it still there.
+    /// `measuring`: the guest may be measuring its disk.
+    pub fn deleted(&mut self, name: &str, gone: bool, measuring: bool) {
+        if let Some(at) = self.deleting.iter().position(|n| n == name) {
+            self.deleting.remove(at);
+        }
+        if !gone {
+            self.deleted.remove(name);
+            self.found.insert(name.to_owned(), None);
+            return;
+        }
+        self.found.remove(name);
+        if measuring {
+            self.deleted.insert(name.to_owned());
+        }
+    }
+
+    /// Takes the volumes from the lines of a `Msg::Usage`, None if the
+    /// measurement failed.
+    pub fn measured(&mut self, lines: Option<&[String]>, recorded: &Volumes) {
+        // The next measurement starts after this one, so these are gone from it.
+        let deleted = std::mem::take(&mut self.deleted);
+        let Some(lines) = lines else { return };
+        self.measured = true;
+        self.found = lines
+            .iter()
+            .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                ["v", name, bytes] => Some((name.to_owned(), Some(bytes.parse().ok()?))),
+                _ => None,
+            })
+            .filter(|(name, _)| recorded.get(name).is_none() && !deleted.contains(name))
+            .collect();
+    }
+
+    /// Each volume left behind with the bytes it takes, and whether that is
+    /// all of them: until the guest has measured, only those a failed
+    /// removal told of.
+    pub fn report(&self, recorded: &Volumes) -> (Vec<(String, Option<u64>)>, bool) {
+        // One created again under the name has its data, and one being
+        // deleted is not left yet.
+        let left = |name: &String| recorded.get(name).is_none() && !self.deleting.contains(name);
+        (self.found.iter().filter(|(name, _)| left(name)).map(|(name, bytes)| (name.clone(), *bytes)).collect(), self.measured)
     }
 }
 
