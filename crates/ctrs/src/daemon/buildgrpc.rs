@@ -28,7 +28,7 @@
 //! on before the next is read, so the sockets bound what is in flight;
 //! sends wait on the peer's advertised windows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -210,11 +210,13 @@ impl<R: Read> FrameReader<R> {
 struct Win {
     m: Mutex<(u64, u64, HashMap<u32, u64>)>, // conn, default stream, per-stream
     cv: Condvar,
+    /// The peer has gone: no window will ever open again.
+    gone: AtomicBool,
 }
 
 impl Win {
     fn new() -> Self {
-        Win { m: Mutex::new((65535, 65535, HashMap::new())), cv: Condvar::new() }
+        Win { m: Mutex::new((65535, 65535, HashMap::new())), cv: Condvar::new(), gone: AtomicBool::new(false) }
     }
 
     /// The peer's SETTINGS_INITIAL_WINDOW_SIZE resizes flow windows.
@@ -247,20 +249,18 @@ impl Win {
         self.cv.notify_all();
     }
 
-    fn wait(&self, sid: u32, len: usize) {
-        let need = len as u64;
-        let mut w = self.m.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let dflt = w.1;
-            let sw = *w.2.entry(sid).or_insert(dflt);
-            if w.0 >= need && sw >= need {
-                return;
-            }
-            w = self.cv.wait(w).unwrap_or_else(|e| e.into_inner());
-        }
+    /// Waits for room to send `len` bytes; an error once the peer has gone.
+    fn wait(&self, sid: u32, len: usize) -> io::Result<()> {
+        if self.wait_dead(sid, len, &self.gone) { Ok(()) } else { Err(io::ErrorKind::BrokenPipe.into()) }
     }
 
-    /// `wait` that also returns false when `dead` is set — a peer that
+    /// Ends every `wait`, now and later: the peer has gone.
+    fn end(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+
+    /// Waits for room, or returns false when `dead` is set — a peer that
     /// ended its side never sends another WINDOW_UPDATE, so an
     /// unconditional wait could park the sender forever.
     fn wait_dead(&self, sid: u32, len: usize, dead: &AtomicBool) -> bool {
@@ -399,10 +399,10 @@ fn strip_flags(payload: &[u8], flags: u8) -> (Vec<u8>, u8) {
         end = end.saturating_sub(pad);
         start += 1;
         if flags & FL_PRIORITY != 0 {
-            start += 4;
+            start += 5;
         }
     } else if flags & FL_PRIORITY != 0 {
-        start += 4;
+        start += 5;
     }
     if flags & FL_PADDED != 0 || flags & FL_PRIORITY != 0 {
         keep &= !(FL_PADDED | FL_PRIORITY);
@@ -415,32 +415,46 @@ fn strip_flags(payload: &[u8], flags: u8) -> (Vec<u8>, u8) {
 
 // --- emit helpers ------------------------------------------------------------
 
-/// Writes `block` as HEADERS/CONTINUATION frames of ≤ OUT_FRAME on
-/// `ep`/`sid`, preserving END_STREAM and END_HEADERS placement.
-fn send_head(ep: &Endpoint, win: &Win, sid: u32, first: u8, block: &[u8], end_stream: bool, end_headers: bool) -> io::Result<()> {
-    let mut off = 0;
-    let mut first_frame = true;
+/// A header block: HEADERS, then CONTINUATION frames until one ends it,
+/// with no other frame in between (RFC 9113 §6.10).
+struct Head {
+    sid: u32,
+    block: Vec<u8>,
+    end_stream: bool,
+}
+
+/// Adds a HEADERS or CONTINUATION frame to the block that is arriving;
+/// returns the block once it is whole.
+fn head_frame(arriving: &mut Option<Head>, f: &Frame) -> Option<Head> {
+    if f.ftype == F_HEADERS {
+        *arriving = Some(Head { sid: f.sid, block: strip_flags(&f.payload, f.flags).0, end_stream: f.flags & FL_END_STREAM != 0 });
+    } else if let Some(head) = arriving.as_mut().filter(|h| h.sid == f.sid) {
+        head.block.extend_from_slice(&f.payload);
+    }
+    if f.flags & FL_END_HEADERS != 0 { arriving.take() } else { None }
+}
+
+/// Writes a whole header block as a HEADERS frame and the CONTINUATION
+/// frames it needs, each of ≤ OUT_FRAME, on `ep`/`sid`. In one write, as
+/// the other relay thread's frames may not come between them. Header
+/// blocks use no window (RFC 9113 §5.2.1).
+fn send_head(ep: &Endpoint, sid: u32, block: &[u8], end_stream: bool) -> io::Result<()> {
+    let mut out = Vec::with_capacity(block.len() + 9 * (1 + block.len() / OUT_FRAME));
+    let mut rest = block;
     loop {
-        let n = (block.len() - off).min(OUT_FRAME);
-        let last = off + n == block.len();
-        let ftype = if first_frame { first } else { F_CONTINUATION };
-        let mut flags = 0;
-        if last && end_headers {
-            flags |= FL_END_HEADERS;
-        }
-        if first_frame && end_stream {
+        let (part, after) = rest.split_at(rest.len().min(OUT_FRAME));
+        rest = after;
+        let ftype = if out.is_empty() { F_HEADERS } else { F_CONTINUATION };
+        let mut flags = if rest.is_empty() { FL_END_HEADERS } else { 0 };
+        if out.is_empty() && end_stream {
             flags |= FL_END_STREAM;
         }
-        win.wait(sid, n);
-        ep.frame(ftype, flags, sid, &block[off..off + n])?;
-        win.take(sid, n);
-        off += n;
-        first_frame = false;
-        if last {
-            break;
+        out.extend_from_slice(&frame_header(part.len(), ftype, flags, sid));
+        out.extend_from_slice(part);
+        if rest.is_empty() {
+            return ep.raw(&out);
         }
     }
-    Ok(())
 }
 
 /// Writes `payload` as DATA frames of ≤ OUT_FRAME on `ep`/`sid`,
@@ -454,7 +468,7 @@ fn send_data(ep: &Endpoint, win: &Win, sid: u32, payload: &[u8], end: bool) -> i
             break;
         }
         let flags = if last && end { FL_END_STREAM } else { 0 };
-        win.wait(sid, n);
+        win.wait(sid, n)?;
         ep.frame(F_DATA, flags, sid, &payload[off..off + n])?;
         win.take(sid, n);
         off += n;
@@ -475,8 +489,9 @@ struct Sids {
     b2c: HashMap<u32, u32>,
     /// next odd builder stream id we assign (we are the h2 client).
     next_b: u32,
-    /// client streams we've already ended (for cleanup only).
-    dead_c: HashSet<u32>,
+    /// builder stream id → client stream id of the calls the client gave
+    /// up, for the header blocks that were on their way to it.
+    cancelled: HashMap<u32, u32>,
 }
 
 impl Sids {
@@ -495,6 +510,11 @@ impl Sids {
         b
     }
 
+    fn cancel(&mut self, c: u32, b: u32) {
+        self.close(c, b);
+        self.cancelled.insert(b, c);
+    }
+
     fn c_of(&self, b: u32) -> Option<u32> {
         self.b2c.get(&b).copied()
     }
@@ -502,7 +522,7 @@ impl Sids {
     fn close(&mut self, c: u32, b: u32) {
         self.c2b.remove(&c);
         self.b2c.remove(&b);
-        self.dead_c.insert(c);
+        self.cancelled.remove(&b);
     }
 }
 
@@ -1350,8 +1370,7 @@ fn relay_c2b_run<R: Read>(
     // any other RPC, absent while the path is unread.
     let mut headers = Headers::new();
     let mut solves: HashMap<u32, bool> = HashMap::new();
-    // A header block still arriving in CONTINUATION frames, by stream.
-    let mut hblocks: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut arriving = None;
     let mut refused_builder_sid: HashMap<u32, u32> = HashMap::new();
     loop {
         if dead.load(Ordering::Relaxed) {
@@ -1392,23 +1411,13 @@ fn relay_c2b_run<R: Read>(
                 break Ok(());
             }
             F_HEADERS | F_CONTINUATION if f.sid != 0 => {
-                let (block, _) = strip_flags(&f.payload, f.flags);
-                let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
-                let end_headers = f.flags & FL_END_HEADERS != 0;
+                let Some(head) = head_frame(&mut arriving, &f) else { continue };
                 // The request's path says whether it is a `Control/Solve`;
                 // a trailer block names none, keeping the stream's answer.
                 // A block that does not decode leaves every later one
                 // unread, and the relay falls back to the first message's
                 // exporters.
-                if f.ftype == F_HEADERS {
-                    hblocks.insert(f.sid, block.clone());
-                } else if let Some(acc) = hblocks.get_mut(&f.sid) {
-                    acc.extend_from_slice(&block);
-                }
-                if end_headers
-                    && let Some(done) = hblocks.remove(&f.sid)
-                    && let Some(path) = headers.path(&done)
-                {
+                if let Some(path) = headers.path(&head.block) {
                     solves.insert(f.sid, path == SOLVE_PATH);
                 }
                 // A refused stream's header blocks still reach BuildKit:
@@ -1417,7 +1426,7 @@ fn relay_c2b_run<R: Read>(
                     Some(&b) => b,
                     None => sids.lock().unwrap_or_else(|e| e.into_inner()).open_b(f.sid),
                 };
-                send_head(&be_ep, &be_send, b, f.ftype, &block, end_stream, end_headers)?;
+                send_head(&be_ep, b, &head.block, head.end_stream)?;
             }
             F_DATA | F_RST if refused_builder_sid.contains_key(&f.sid) => {}
             F_DATA if f.sid != 0 => {
@@ -1481,7 +1490,7 @@ fn relay_c2b_run<R: Read>(
                                 crate::diag::warn!("build refused", error = why.clone());
                                 cli_ep.frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, f.sid, &grpc_error_block(&why))?;
                                 be_ep.frame(F_RST, 0, b, &RST_CANCEL.to_be_bytes())?;
-                                sids.lock().unwrap_or_else(|e| e.into_inner()).close(f.sid, b);
+                                sids.lock().unwrap_or_else(|e| e.into_inner()).cancel(f.sid, b);
                                 be_send.close(b);
                                 cli_send.close(f.sid);
                                 refused_builder_sid.insert(f.sid, b);
@@ -1502,14 +1511,13 @@ fn relay_c2b_run<R: Read>(
                     (b, f.sid)
                 };
                 cbuf.remove(&c);
-                hblocks.remove(&c);
                 solves.remove(&c);
                 for load in pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&b).into_iter().flatten() {
                     super::builder::discard_pushed(&engine, &load.repo);
                 }
                 {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
-                    s.close(c, b);
+                    s.cancel(c, b);
                 }
                 be_send.close(b);
                 if f.payload.len() >= 4 {
@@ -1523,6 +1531,8 @@ fn relay_c2b_run<R: Read>(
     }
     })();
     be_ep.shutdown();
+    // The other direction may be waiting for this client to read.
+    cli_send.end();
     r
 }
 
@@ -1620,10 +1630,13 @@ fn relay_b2c_run<R: Read>(
     let mut partial_responses: HashMap<u32, Vec<u8>> = HashMap::new();
     // Solves that ended without their image in the store, and why.
     let mut unstored: HashMap<u32, String> = HashMap::new();
+    let mut arriving = None;
     let r = (|| -> io::Result<()> {
     loop {
         let Some(f) = rd.frame()? else { break Ok(()) };
-        credit(&be_ep, &f)?;
+        // A builder that has gone takes no window back; what it sent last
+        // still goes to the client.
+        let _ = credit(&be_ep, &f);
         match f.ftype {
             F_SETTINGS if f.flags & FL_ACK == 0 => {
                 let mut i = 0;
@@ -1657,31 +1670,31 @@ fn relay_b2c_run<R: Read>(
                 break Ok(());
             }
             F_HEADERS | F_CONTINUATION if f.sid != 0 => {
-                let end_stream = f.ftype == F_HEADERS && f.flags & FL_END_STREAM != 0;
+                let Some(Head { mut block, end_stream, .. }) = head_frame(&mut arriving, &f) else { continue };
                 // gRPC ends a failed unary call with trailers and no
                 // response message: nothing that solve pushed is kept.
-                if f.ftype == F_HEADERS && end_stream {
+                if end_stream {
                     partial_responses.remove(&f.sid);
                     for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).into_iter().flatten() {
                         super::builder::discard_pushed(&engine, &load.repo);
                     }
                 }
+                // One for a call the client gave up goes on too: its HPACK
+                // decoder must see every block BuildKit encoded.
                 let c = {
                     let s = sids.lock().unwrap_or_else(|e| e.into_inner());
-                    match s.c_of(f.sid) {
+                    match s.c_of(f.sid).or_else(|| s.cancelled.get(&f.sid).copied()) {
                         Some(c) => c,
                         None => continue,
                     }
                 };
-                let (mut block, _) = strip_flags(&f.payload, f.flags);
-                let end_headers = f.flags & FL_END_HEADERS != 0;
                 // BuildKit's own trailers say that all went well. They are
                 // relayed as they are, for the client's HPACK table, and
                 // grpc-go takes the last status they name.
-                if end_headers && let Some(why) = unstored.remove(&f.sid) {
+                if let Some(why) = unstored.remove(&f.sid) {
                     put_grpc_status(&mut block, GRPC_UNKNOWN, &why);
                 }
-                send_head(&cli_ep, &cli_send, c, f.ftype, &block, end_stream, end_headers)?;
+                send_head(&cli_ep, c, &block, end_stream)?;
                 if end_stream {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
                     s.close(c, f.sid);
@@ -1756,6 +1769,7 @@ fn relay_b2c_run<R: Read>(
     }
     })();
     cli_ep.shutdown();
+    be_send.end();
     r
 }
 
@@ -1923,7 +1937,7 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
                 };
                 if n == 0 {
                     // Client half-closed: end our side of the stream.
-                    send_win.wait(1, 0);
+                    send_win.wait(1, 0)?;
                     send_ep.frame(F_DATA, FL_END_STREAM, 1, &[])?;
                     return Ok(());
                 }
@@ -1957,9 +1971,9 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
             Ok(None) => break Err(io_err("builder closed the session")),
             Err(e) => break Err(e),
         };
-        if let Err(e) = credit(&be_ep, &f) {
-            break Err(e);
-        }
+        // A builder that has gone takes no window back; what it sent last
+        // still goes to the client.
+        let _ = credit(&be_ep, &f);
         match f.ftype {
             F_SETTINGS if f.flags & FL_ACK == 0 => {
                 let mut i = 0;
@@ -2050,10 +2064,12 @@ fn session(req: &http::Request, early: Vec<u8>, sock: UnixStream, mut be: UnixSt
         }
     };
     // Every exit path stops the sender: peer_done releases a sender
-    // parked in wait_dead, dead covers the rest.
+    // parked in wait_dead, dead covers the rest, and one that reads from
+    // the client sees its end, as the client does.
     peer_done.store(true, Ordering::Relaxed);
     dead.store(true, Ordering::Relaxed);
     be_ep.shutdown();
+    let _ = sock.shutdown(Shutdown::Both);
     let _ = sender.join();
     let _ = be.shutdown(Shutdown::Both);
     result
@@ -2451,6 +2467,147 @@ mod tests {
             drop(client);
             bridge.join().unwrap().unwrap();
         });
+    }
+
+    /// What the client gets of `from_builder`, whose streams are `sids`'.
+    fn to_client(from_builder: Vec<u8>, sids: Sids) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let root = std::env::temp_dir().join(format!("ctrs-buildgrpc-answer-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let (builder, _to_builder) = UnixStream::pair().unwrap();
+        let (client_side, mut relayed) = UnixStream::pair().unwrap();
+        let (done, relay) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = relay_b2c_run(
+                FrameReader::new(std::io::Cursor::new(from_builder), Vec::new()),
+                Arc::new(Endpoint::new(client_side)),
+                Arc::new(Endpoint::new(builder)),
+                Arc::new(Win::new()),
+                Arc::new(Win::new()),
+                Arc::new(Mutex::new(sids)),
+                Arc::new(Mutex::new(HashMap::new())),
+                engine,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let _ = done.send(r);
+        });
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            relayed.read_to_end(&mut got).unwrap();
+            got
+        });
+        relay.recv_timeout(Duration::from_secs(10)).expect("the relay waits for a window that headers don't use").unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        frames(&reader.join().unwrap())
+    }
+
+    /// BuildKit answers a failed build with the Dockerfile and the step in
+    /// its trailers, which take several frames once the Dockerfile is a few
+    /// KB: the client got the first alone, and waited for the rest for good.
+    #[test]
+    fn a_failed_builds_trailers_arrive_whole_however_long() {
+        let mut trailers = Vec::new();
+        hpack_lit(&mut trailers, "grpc-status", "2");
+        hpack_lit(&mut trailers, "grpc-status-details-bin", &"x".repeat(100_000));
+        let mut sids = Sids::new();
+        sids.open_b(3);
+        let b = sids.open_b(5);
+        let mut from_builder = Vec::new();
+        for (i, part) in trailers.chunks(OUT_FRAME).enumerate() {
+            let last = if (i + 1) * OUT_FRAME >= trailers.len() { FL_END_HEADERS } else { 0 };
+            from_builder.extend_from_slice(&if i == 0 { h2_frame(F_HEADERS, last | FL_END_STREAM, b, part) } else { h2_frame(F_CONTINUATION, last, b, part) });
+        }
+        let got = to_client(from_builder, sids);
+        let ends = got.iter().map(|f| (f.0, f.1, f.2)).collect::<Vec<_>>();
+        assert_eq!((ends[0], *ends.last().unwrap()), ((F_HEADERS, FL_END_STREAM, 5), (F_CONTINUATION, FL_END_HEADERS, 5)));
+        assert!(got.iter().flat_map(|f| f.3.clone()).eq(trailers), "every byte of them");
+    }
+
+    /// The same bytes of headers on many short calls.
+    #[test]
+    fn headers_use_no_window() {
+        let mut sids = Sids::new();
+        let mut from_builder = Vec::new();
+        for i in 0..1000 {
+            let b = sids.open_b(2 * i + 1);
+            from_builder.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, b, &[0x88; 100]));
+        }
+        assert_eq!(to_client(from_builder, sids).len(), 1000);
+    }
+
+    /// Header blocks change the table that both ends decode the next ones
+    /// with, so one for a stream that the client has cancelled goes on too.
+    #[test]
+    fn an_answer_to_a_cancelled_call_still_reaches_the_clients_header_table() {
+        let mut sids = Sids::new();
+        sids.open_b(3);
+        let b = sids.open_b(7);
+        sids.cancel(7, b);
+        let mut from_builder = h2_frame(F_HEADERS, FL_END_HEADERS, b, &[0x88]);
+        from_builder.extend_from_slice(&h2_frame(F_DATA, 0, b, b"late"));
+        from_builder.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, b, &[0x89]));
+        let got = to_client(from_builder, sids);
+        assert_eq!(got.iter().map(|f| (f.0, f.2, f.3[0])).collect::<Vec<_>>(), [(F_HEADERS, 7, 0x88), (F_HEADERS, 7, 0x89)]);
+    }
+
+    /// A client that is killed while it is behind with a build's output
+    /// leaves no window to send in, ever.
+    #[test]
+    fn the_relay_ends_with_a_client_that_was_behind() {
+        let root = std::env::temp_dir().join(format!("ctrs-buildgrpc-gone-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let (mut client, sock) = UnixStream::pair().unwrap();
+        let (mut builder, backend) = UnixStream::pair().unwrap();
+        let (done, relay) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(grpc(&engine, Vec::new(), sock, backend));
+        });
+        client.write_all(H2_PREFACE).unwrap();
+        client.write_all(&h2_frame(F_HEADERS, FL_END_HEADERS, 1, STATUS_BLOCK)).unwrap();
+        let mut seen = FrameReader::new(builder.try_clone().unwrap(), Vec::new());
+        seen.preface().unwrap();
+        while seen.frame().unwrap().is_some_and(|f| f.ftype != F_HEADERS) {}
+        builder.write_all(&h2_frame(F_HEADERS, FL_END_HEADERS, 1, &[0x88])).unwrap();
+        for _ in 0..5 {
+            builder.write_all(&h2_frame(F_DATA, 0, 1, &[0; OUT_FRAME])).unwrap();
+        }
+        let mut seen = FrameReader::new(client.try_clone().unwrap(), Vec::new());
+        let mut got = 0;
+        while got < 3 * OUT_FRAME {
+            got += seen.frame().unwrap().filter(|f| f.ftype == F_DATA).map_or(0, |f| f.payload.len());
+        }
+        drop((client, seen));
+        let _ = relay.recv_timeout(Duration::from_secs(10)).expect("the relay goes on without its client");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A builder that stops ends the session, though the client has not
+    /// hung up: it learns of the end only from here.
+    #[test]
+    fn the_session_ends_with_its_builder() {
+        let (head_in, head_out) = UnixStream::pair().unwrap();
+        (&head_in).write_all(b"POST /session HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n").unwrap();
+        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_, _| false).unwrap().unwrap();
+        let (mut builder, be) = UnixStream::pair().unwrap();
+        let (mut client, sock) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::thread::spawn(move || session(&req, Vec::new(), sock, be));
+        let mut from_bridge = FrameReader::new(builder.try_clone().unwrap(), Vec::new());
+        from_bridge.preface().unwrap();
+        builder.write_all(&settings_frame(65_535)).unwrap();
+        while from_bridge.frame().unwrap().is_some_and(|f| f.ftype != F_HEADERS) {}
+        client.write_all(b"hello").unwrap();
+        while from_bridge.frame().unwrap().is_some_and(|f| f.ftype != F_DATA) {}
+        builder.write_all(&h2_frame(F_DATA, 0, 1, &grpc_frame(&bytes_message(b"last")))).unwrap();
+        builder.shutdown(Shutdown::Both).unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).expect("the client's connection ends");
+        assert_eq!(got, b"last");
+    }
+
+    #[test]
+    fn a_header_blocks_priority_is_left_out_whole() {
+        assert_eq!(strip_flags(&[0, 0, 0, 1, 16, 0x88], FL_PRIORITY | FL_END_HEADERS), (vec![0x88], FL_END_HEADERS));
+        assert_eq!(strip_flags(&[2, 0, 0, 0, 1, 16, 0x88, 0, 0], FL_PADDED | FL_PRIORITY), (vec![0x88], 0));
     }
 
     #[test]
