@@ -130,7 +130,7 @@ const MAX_COPY: u64 = 64 << 30;
 /// and `.` components dropped (Compose sends `/run/secrets/x`), `..`
 /// refused. Used for the pre-check and the xattrs, so neither can reach a
 /// path outside the destination.
-fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<PathBuf> {
+pub(super) fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<PathBuf> {
     use std::path::Component;
     let mut out = dest.to_path_buf();
     for part in path.components() {
