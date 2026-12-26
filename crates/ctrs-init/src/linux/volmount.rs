@@ -104,7 +104,8 @@ impl ImageMounts {
     /// Stacks an image's unpacked layers, read-only, at `path` for the
     /// container `id`, as Docker's read-only layer made from an image is:
     /// once, for every container started with it. `digests` are the
-    /// image's layer digests, top first, `,` between.
+    /// image's layer digests as the image lists them, the bottom first, `,`
+    /// between.
     pub fn mount(&mut self, id: &str, layer_store: &Path, path: &str, digests: &str) -> io::Result<()> {
         if !path.starts_with(&self.store) || path.split('/').any(|c| c == "..") {
             return Err(invalid("image mount outside the image mount store"));
@@ -120,7 +121,7 @@ impl ImageMounts {
         // An image can hold the same layer twice, and the store keeps it once:
         // overlayfs refuses a directory listed twice, with ELOOP.
         let mut lower: Vec<String> = Vec::new();
-        for digest in digests.split(',').filter(|d| !d.is_empty()) {
+        for digest in digests.rsplit(',').filter(|d| !d.is_empty()) {
             if !super::layers::present(layer_store, digest) {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("layer {digest} is not unpacked")));
             }
@@ -225,7 +226,8 @@ mod tests {
     }
 
     /// A scratch directory with a layer store of two unpacked layers, each
-    /// holding a file named after it, and their digests top first.
+    /// holding a file named after it and one that both have, and their
+    /// digests as an image lists them.
     fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
         let root = std::env::temp_dir().join(format!("ctrs-image-mounts-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -233,11 +235,12 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let layers = root.join("layers");
         let mut digests = Vec::new();
-        for (layer, file) in [("b", "top"), ("a", "base")] {
+        for (layer, file) in [("a", "base"), ("b", "top")] {
             let digest = format!("sha256:{}", layer.repeat(64));
             let dir = super::super::layers::dir(&layers, &digest).unwrap();
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(file), file).unwrap();
+            fs::write(dir.join("both"), file).unwrap();
             fs::write(layers.join(format!("{}.done", layer.repeat(64))), "").unwrap();
             digests.push(digest);
         }
@@ -269,6 +272,7 @@ mod tests {
         assert!(mounted(&shared) && mounted(&own));
         assert_eq!(fs::read_to_string(format!("{shared}/top")).unwrap(), "top", "the image's layers, stacked");
         assert_eq!(fs::read_to_string(format!("{shared}/base")).unwrap(), "base");
+        assert_eq!(fs::read_to_string(format!("{shared}/both")).unwrap(), "top", "the layers are upside down");
 
         mounts.removed("c1");
         assert!(mounted(&shared), "a container started with it remains");

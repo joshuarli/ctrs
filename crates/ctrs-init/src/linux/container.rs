@@ -1347,7 +1347,7 @@ impl<'a> Entry<'a> {
         self.flags.contains(&flag)
     }
 
-    /// The image's layer digests, top first, and the subpath of it to mount
+    /// The image's layer digests, the bottom first, and the subpath of it to mount
     /// instead of all of it: an image mount (`--mount type=image`).
     fn image(&self) -> Option<(&'a str, Option<&'a str>)> {
         self.has("image").then(|| (self.tail.first().copied().unwrap_or_default(), self.tail.get(1).copied().filter(|s| !s.is_empty())))
@@ -2815,7 +2815,7 @@ mod tests {
     }
 
     /// An image mount is the agent's to stack: read-only, from the image's
-    /// layers top first, with an optional directory or file of it alone.
+    /// layers as it lists them, with an optional directory or file of it alone.
     #[test]
     fn an_image_mount_keeps_its_layers_and_subpath_apart_from_a_drivers() {
         let image = super::Entry::parse("/run/ctrs/image-mounts/ab\t/img\tro,image\tsha256:11,sha256:22\tetc").unwrap();

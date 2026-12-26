@@ -2538,7 +2538,7 @@ fn image_mount_path(config_digest: &str) -> String {
 
 /// The guest's line for an image mount: where the agent stacks the image's
 /// layers read-only, the target, the `image` flag with `ro`, the image's
-/// layer digests top first (`,` between) and, in the field after, the
+/// layer digests as the image lists them (`,` between) and, in the field after, the
 /// subpath of the image to mount instead of all of it.
 fn image_mount_line(path: &str, target: &str, layers: &[ctrs_image::Layer], subpath: Option<&str>) -> String {
     let digests: Vec<&str> = layers.iter().map(|l| l.digest.as_str()).collect();
@@ -2550,7 +2550,7 @@ fn image_mount_line(path: &str, target: &str, layers: &[ctrs_image::Layer], subp
     line
 }
 
-/// The layer digests of one of the guest's image mount lines, top first;
+/// The layer digests of one of the guest's image mount lines;
 /// None for any other mount.
 pub(super) fn image_mount_layers(line: &str) -> Option<impl Iterator<Item = &str>> {
     let mut fields = line.split('\t');
@@ -5162,7 +5162,7 @@ mod tests {
     fn an_image_mount_is_a_read_only_overlay_of_the_images_layers() {
         let layer = |digest: &str| ctrs_image::store::Layer { digest: digest.into(), size: 0, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() };
         let layers = [layer("sha256:11"), layer("sha256:22")];
-        // Top first, as the guest stacks them, and read-only however it was asked for.
+        // The bottom one first, as the image lists them, and read-only however it was asked for.
         assert_eq!(image_mount_line("/run/ctrs/image-mounts/abc", "/img", &layers, None), "/run/ctrs/image-mounts/abc\t/img\tro,image\tsha256:11,sha256:22");
         assert_eq!(
             image_mount_line("/run/ctrs/image-mounts/abc", "/img", &layers, Some("etc")),
