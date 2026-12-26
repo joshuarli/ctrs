@@ -1596,12 +1596,8 @@ fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m: &Mount) -
             None => None,
         };
         if let Some(from_path) = from_path {
-            let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
-            let image_path = Path::new(std::ffi::OsStr::from_bytes(from_path.to_bytes()));
-            let empty = fs::read_dir(src_path).map(|mut d| d.next().is_none()).unwrap_or(false);
-            if empty && image_path.is_dir() {
-                copy_tree(image_path, src_path)?;
-            }
+            let volume = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
+            fill_volume(Path::new(std::ffi::OsStr::from_bytes(from_path.to_bytes())), volume)?;
         }
     }
     let flags = libc::MS_BIND | if m.recursive { libc::MS_REC } else { 0 };
@@ -1694,11 +1690,35 @@ fn image_tree() -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
+/// Beside a volume's data while it is being filled from the image.
+const FILLING: &str = ".filling";
+/// A file of the image on its way into a volume.
+const FILLING_FILE: &str = ".ctrs-filling";
+
+/// Fills an empty volume, whose data is the directory `to`, with the image's
+/// directory `from`. A fill cut short (the disk was full, the agent was
+/// killed) leaves a mark beside the data, so the next start goes on with it
+/// instead of taking the part that is there for a volume in use. Copies into
+/// stopped containers and starts fill from different processes, one at a time.
+fn fill_volume(from: &Path, to: &Path) -> io::Result<()> {
+    let volume = to.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a volume's data"))?;
+    let _one_at_a_time = super::layers::lock_dir(volume)?;
+    let mark = volume.join(FILLING);
+    let empty = fs::read_dir(to).is_ok_and(|mut d| d.next().is_none());
+    if !from.is_dir() || !(empty || mark.exists()) {
+        return Ok(());
+    }
+    fs::File::create(&mark)?;
+    copy_tree(from, to)?;
+    fs::remove_file(&mark)
+}
+
 /// Copies a directory tree keeping modes, owners and symlinks: what Docker
 /// does to fill a new volume from the image. `from` may be a
 /// `/proc/self/fd/N` path to the image's directory (see `apply_mount`): its
 /// own owner and mode are read through the link, never off the link itself,
-/// which is root's with mode 000.
+/// which is root's with mode 000. What is there already is whole, from a
+/// fill cut short or written since, and stays.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = fs::metadata(from)?;
@@ -1716,14 +1736,22 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
         let entry = entry?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         let m = fs::symlink_metadata(&src)?;
-        if m.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
-        } else if m.is_dir() {
+        let there = fs::symlink_metadata(&dst).ok();
+        if m.is_dir() && there.as_ref().is_none_or(fs::Metadata::is_dir) {
             fs::create_dir_all(&dst)?;
             copy_tree(&src, &dst)?;
             continue; // copy_tree set its owner and mode
+        } else if there.is_some() {
+            continue;
+        } else if m.file_type().is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
         } else if m.is_file() {
-            fs::copy(&src, &dst)?;
+            // Under its own name only once it is whole.
+            let part = to.join(FILLING_FILE);
+            fs::copy(&src, &part)?;
+            keep(&part, &m)?;
+            fs::rename(&part, &dst)?;
+            continue;
         } else {
             continue; // devices, fifos and sockets are not copied
         }
@@ -2658,6 +2686,53 @@ mod tests {
         assert_eq!(mode(&vol.join("sub")), 0o700);
         assert_eq!(std::fs::read_link(vol.join("link")).unwrap(), std::path::Path::new("conf"));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The disk was full at the first start. The second one took the part
+    /// that was copied for a volume in use, and the program ran on it.
+    #[test]
+    fn a_volume_whose_fill_was_cut_short_is_filled_by_the_next_start() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root to mount a small disk");
+            eprintln!("skipped: needs root to mount a small disk");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ctrs-fill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (img, disk) = (base.join("img"), base.join("disk"));
+        std::fs::create_dir_all(img.join("sub")).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+        for n in 0..8 {
+            std::fs::write(img.join(format!("sub/{n}")), vec![b'0' + n; 100_000]).unwrap();
+        }
+        let at = super::sys::cstr(&disk).unwrap();
+        let sized = |flags, size: &std::ffi::CStr| super::sys::mount(c"tmpfs", &at, c"tmpfs", flags, Some(size)).unwrap();
+        sized(0, c"size=400k");
+        let data = disk.join("v/_data");
+        std::fs::create_dir_all(&data).unwrap();
+        for _ in 0..2 {
+            let full = super::fill_volume(&img, &data).unwrap_err();
+            assert_eq!(full.raw_os_error(), Some(libc::ENOSPC), "a disk still full fails each start");
+        }
+        sized(libc::MS_REMOUNT, c"size=4m");
+        std::fs::write(data.join("sub/mine"), "written since").unwrap();
+        let filled = super::fill_volume(&img, &data);
+        let files: Vec<(String, usize)> = std::fs::read_dir(data.join("sub")).unwrap().flatten().map(|e| (e.file_name().into_string().unwrap(), std::fs::read(e.path()).unwrap().len())).collect();
+        // One in use is left alone, whatever its program deleted.
+        std::fs::remove_file(data.join("sub/3")).unwrap();
+        let again = super::fill_volume(&img, &data);
+        let left = data.join("sub/3").exists();
+        super::sys::umount_lazy(&disk).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        filled.unwrap();
+        again.unwrap();
+        let mut files = files;
+        files.sort();
+        let mut want: Vec<(String, usize)> = (0..8).map(|n| (n.to_string(), 100_000)).collect();
+        want.push(("mine".into(), 13));
+        assert_eq!(files, want, "every file of the image, whole, and what was there");
+        assert!(!left, "a volume that was filled once is not filled again");
     }
 
     /// Docker's CLI takes its exit code from these words: 126 for

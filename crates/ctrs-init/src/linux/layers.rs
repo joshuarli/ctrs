@@ -212,13 +212,18 @@ fn move_aside(root: &Path, hex: &str) -> io::Result<()> {
 /// Holds the layer store for one install, or for [`set_aside`], until the
 /// file drops.
 fn lock_store(root: &Path) -> io::Result<fs::File> {
-    let store = fs::File::open(root)?;
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&store);
+    lock_dir(root)
+}
+
+/// Holds the directory `dir` for one process until the file drops.
+pub(super) fn lock_dir(dir: &Path) -> io::Result<fs::File> {
+    let held = fs::File::open(dir)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
     loop {
         // SAFETY: a valid descriptor that outlives the call.
         match sys::check(unsafe { libc::flock(fd, libc::LOCK_EX) } as _, "flock") {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            locked => return locked.map(|_| store),
+            locked => return locked.map(|_| held),
         }
     }
 }
