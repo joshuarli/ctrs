@@ -687,14 +687,7 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool, int
 impl Networks {
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
         let path = root.join("networks.json");
-        let saved: Vec<Network> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Vec<Network>>(&b).unwrap_or_else(|e| {
-                crate::diag::error!("ignoring unreadable network records", file = path.display(), error = e);
-                Vec::new()
-            }).into_iter().filter(|n| !n.builtin()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let saved: Vec<Network> = super::read_records::<Network>(&path)?.into_iter().filter(|n| !n.builtin()).collect();
         // 172.17.0.0/16 as Docker uses, unless the host already routes it
         // (ctrs on a Linux host inside another engine's container) or a
         // saved network has it.

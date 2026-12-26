@@ -482,8 +482,13 @@ fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
         if !entry.unpack_in(dest)? {
             return Err(escapes());
         }
-        for (key, value) in xattrs {
-            set_pax_xattr(&dest.join(&path), &key, &value);
+        if !xattrs.is_empty() {
+            // Where `unpack_in` put it: `dest.join` of a name from `/` would be
+            // that path on the engine host.
+            let unpacked = super::copy::checked_join(dest, &path)?;
+            for (key, value) in xattrs {
+                set_pax_xattr(&unpacked, &key, &value);
+            }
         }
     }
     Ok(total)
@@ -678,6 +683,40 @@ mod tests {
         if root {
             assert_eq!(xattr_of(&dest.join("plain"), c"security.capability"), Some(cap));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A member named from `/` is unpacked under the layer, and its xattrs go
+    /// to that file: not to the engine host's file of the same name, which on
+    /// a Linux host an image could otherwise give a capability.
+    #[test]
+    fn xattrs_of_a_member_named_from_the_root_stay_in_the_layer() {
+        let base = scratch("xattr-absolute");
+        let dest = base.join(".tmp-layer");
+        fs::create_dir_all(&dest).unwrap();
+        let victim = base.join("victim");
+        fs::write(&victim, b"host").unwrap();
+
+        let mut b = tar::Builder::new(Vec::new());
+        let pax = pax_record("SCHILY.xattr.user.note", b"image");
+        let mut h = header(pax.len() as u64, 0o644);
+        h.set_entry_type(tar::EntryType::XHeader);
+        b.append_data(&mut h, "PaxHeader.0/victim", &pax[..]).unwrap();
+        // The builder refuses an absolute name, so it goes into the header itself.
+        let mut h = header(5, 0o644);
+        let name = victim.as_os_str().as_bytes();
+        assert!(name.len() <= 100, "the scratch path is too long for a tar name: {}", victim.display());
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_cksum();
+        b.append(&h, &b"image"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        untar(Capped { inner: &bytes[..], left: u64::MAX }, &dest).unwrap();
+
+        let unpacked = dest.join(victim.strip_prefix("/").unwrap());
+        assert_eq!(fs::read(&unpacked).unwrap(), b"image");
+        assert_eq!(fs::read(&victim).unwrap(), b"host");
+        assert_eq!(xattr_of(&victim, c"user.note"), None, "the xattr was set outside the layer");
+        assert_eq!(xattr_of(&unpacked, c"user.note").as_deref(), Some(&b"image"[..]));
         let _ = fs::remove_dir_all(&base);
     }
 

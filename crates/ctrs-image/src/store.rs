@@ -1107,6 +1107,23 @@ impl Lease {
         }
     }
 
+    /// The image `find` gives, with every blob of it held, to record it
+    /// again. It is looked up once more when they are: one removed before
+    /// that may have lost them.
+    pub fn hold_image<E>(&self, mut find: impl FnMut() -> Result<Image, E>) -> Result<Image, E> {
+        let mut image = find()?;
+        loop {
+            for digest in self.store.blobs_of(&image) {
+                self.hold(&digest);
+            }
+            let now = find()?;
+            if now.same_image(&image) {
+                return Ok(now);
+            }
+            image = now;
+        }
+    }
+
     /// Notes that this lease writes a blob, so its end collects.
     fn writes(&self) {
         if let Some(held) = self.store.leases().held.get_mut(&self.id) {
@@ -1781,6 +1798,40 @@ mod tests {
         }
         assert_eq!(counts, [4; 10], "the base's layer and config, and the newest build's");
         assert_eq!(names(&store), ["app:v1", "base:1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `docker tag a b` as `docker rmi a` runs: one or the other, never a
+    /// `b` whose blobs are gone.
+    #[test]
+    fn an_image_removed_while_it_is_held_is_whole_or_not_found() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-hold-image-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        for removed_at in 0..3 {
+            let made = store.lease();
+            store.put_image(image_of(&made, "a:1", "a")).unwrap();
+            drop(made);
+            let lease = store.lease();
+            let mut looked = 0;
+            let held = lease.hold_image(|| {
+                let found = store.find("a:1").unwrap().ok_or("no such image");
+                // Removed right after the first look, the second, or later.
+                if looked == removed_at {
+                    store.remove_image("a:1").unwrap();
+                }
+                looked += 1;
+                found
+            });
+            assert_eq!(held.is_ok(), removed_at > 0, "removed after look {removed_at}");
+            if let Ok(image) = held {
+                store.remove_image("a:1").unwrap();
+                store.put_image(image.tagged("b:1".into())).unwrap();
+                drop(lease);
+                assert!(store.blobs_of(&image).iter().all(|d| present(&store, d)), "the new name lost its content");
+                store.remove_image("b:1").unwrap();
+            }
+        }
+        assert_eq!(fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0);
         fs::remove_dir_all(&root).unwrap();
     }
 
