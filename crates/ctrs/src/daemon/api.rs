@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -4334,8 +4334,9 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     // and only then start the container.
     http::begin_stream(w, 200, "application/json")?;
     let condition = req.query("condition").unwrap_or("not-running");
-    let body = match engine.wait(&id, condition) {
-        Ok(code) => json!({"StatusCode": code, "Error": null}),
+    let body = match engine.wait_while(&id, condition, &|| !super::ops::left(w)) {
+        Ok(None) => return Ok(Next::Close),
+        Ok(Some(code)) => json!({"StatusCode": code, "Error": null}),
         Err(_) => json!({"StatusCode": 0, "Error": null}),
     };
     http::chunk(w, format!("{body}\n").as_bytes())?;
@@ -4426,8 +4427,11 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 /// reports as an error, exiting non-zero; a terminal's raw stream has no
 /// way to say so. Each chunk goes out in pieces of at most `PUMP_PIECE`,
 /// and each piece written counts as progress, so a client that reads
-/// slowly is not taken for one that stopped.
-fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+/// slowly is not taken for one that stopped. While there is no output, it
+/// asks every second whether the client is still there: a process may say
+/// nothing for days, and each client that went would leave its thread and
+/// its sockets behind.
+fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
     // Linux keeps a writer blocked on a full Unix socket until all but a
     // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
     // so a client reading 64 KiB a second would show no progress for over
@@ -4439,7 +4443,13 @@ fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool
         // SAFETY: setsockopt with an int of the stated size on a socket we own.
         unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
     }
-    while let Some((stream, data)) = rx.next() {
+    loop {
+        let (stream, data) = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(chunk) => chunk,
+            Err(mpsc::RecvTimeoutError::Timeout) if super::ops::left(w) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
@@ -4802,7 +4812,7 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     http::chunk(w, &out)?;
     out.clear();
     if let (Some(mut live), false) = (logs.live, ended) {
-        'live: while let Some(r) = live.recv() {
+        'live: while let Some(r) = live.recv_while(|| !super::ops::left(w)) {
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -5073,6 +5083,28 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that left a process which says nothing kept its thread and
+    /// sockets for as long as the process ran. One that only ended its own
+    /// input still gets what comes.
+    #[test]
+    fn output_to_a_client_that_left_ends_though_there_is_none() {
+        use super::super::output::{Attached, Reader};
+        use super::super::vmlink::Carrier;
+        let mut attached = Attached::default();
+        let rx = attached.subscribe(Reader::Client);
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(pump(rx, true, true, true, &mut ours).is_ok()));
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(ended.recv_timeout(Duration::from_millis(1500)).is_err(), "it reads on");
+        attached.offer(Stream::Stdout, b"late", Carrier::Shared);
+        let mut got = [0; 4];
+        io::Read::read_exact(&mut theirs, &mut got).unwrap();
+        assert_eq!(&got, b"late");
+        drop(theirs);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
 
     /// #135: a client's stream cut short ends with a system-error frame,
     /// which the Docker CLI reports; a terminal's raw stream cannot say so.

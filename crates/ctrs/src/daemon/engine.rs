@@ -4189,6 +4189,12 @@ impl Engine {
     /// Blocks until the condition holds. Returns the exit code.
     /// `condition`: `not-running` (default), `next-exit` or `removed`.
     pub fn wait(&self, key: &str, condition: &str) -> Result<i32, Error> {
+        self.wait_while(key, condition, &|| true).map(|code| code.unwrap_or(0))
+    }
+
+    /// [`Engine::wait`] for as long as `wanted` says so, asked every
+    /// second; None once it does not.
+    pub fn wait_while(&self, key: &str, condition: &str, wanted: &dyn Fn() -> bool) -> Result<Option<i32>, Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let exits_before = st.containers.get(&id).map_or(0, |c| c.exits);
@@ -4196,19 +4202,23 @@ impl Engine {
             match st.containers.get(&id) {
                 None => {
                     let code = st.removed.iter().rev().find(|(r, _)| *r == id).map_or(0, |(_, c)| *c);
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 Some(c) => match condition {
                     "removed" => {}
-                    "next-exit" if c.exits > exits_before => return Ok(c.exit_code),
+                    "next-exit" if c.exits > exits_before => return Ok(Some(c.exit_code)),
                     "next-exit" => {}
                     // A restarting container is running to Docker, so its
                     // wait goes on until it stops or exits again.
-                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(c.exit_code),
+                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(Some(c.exit_code)),
                     _ => {}
                 },
             }
-            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            let waited;
+            (st, waited) = self.changed.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
+            if waited.timed_out() && !wanted() {
+                return Ok(None);
+            }
         }
     }
 
@@ -6214,6 +6224,23 @@ mod record_compat_tests {
         }
         assert!(engine.lock().containers.is_empty(), "a --rm container outlived the guest it ran in");
         assert_eq!(waiting.join().unwrap().unwrap(), 255);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wait_for_a_client_that_left_ends() {
+        let root = std::env::temp_dir().join(format!("ctrs-left-wait-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        let began = std::time::Instant::now();
+        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), None);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), Some(0), "an answer that is there is given");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

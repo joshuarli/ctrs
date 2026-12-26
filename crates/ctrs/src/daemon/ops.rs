@@ -792,6 +792,17 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
         && f.labels(attrs)
 }
 
+/// The client is not there any more: its end of the socket is closed, not
+/// only for sending, as a client may do that has nothing more to say and
+/// waits for its answer. Asked with POLLOUT because macOS says POLLHUP to a
+/// poll for input after the half-close too.
+pub(super) fn left(w: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    // SAFETY: one valid pollfd, no wait.
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
 /// The client hung up: a readable socket that reads nothing.
 pub(super) fn gone(w: &UnixStream) -> bool {
     let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -878,6 +889,22 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
+}
+
+#[cfg(test)]
+mod client_tests {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_client_that_only_ended_its_request_has_not_left() {
+        let (client, ours) = UnixStream::pair().unwrap();
+        assert!(!super::left(&ours));
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!super::left(&ours), "it reads on");
+        drop(client);
+        assert!(super::left(&ours));
+    }
 }
 
 #[cfg(test)]
