@@ -830,6 +830,8 @@ impl ExtraEndpoint {
 struct BeforeStart {
     started: Option<SystemTime>,
     finished: Option<SystemTime>,
+    /// Which run this start makes ([`Container::in_run`]).
+    run: u64,
 }
 
 /// The guest's settings for a container's port on network `n`'s bridge.
@@ -939,6 +941,12 @@ pub struct Container {
 }
 
 impl Container {
+    /// Whether it is in the run that began after `exits` exits, or starting
+    /// it: what a start learns or sets up may come after its program's end.
+    fn in_run(&self, exits: u64) -> bool {
+        self.status == Status::Running && self.exits == exits
+    }
+
     pub fn argv(&self) -> Vec<String> {
         self.spec.entrypoint.iter().chain(&self.spec.cmd).cloned().collect()
     }
@@ -3017,7 +3025,7 @@ impl Engine {
             if argv.is_empty() {
                 return Err(Error::BadRequest("no command specified".into()));
             }
-            let prior = BeforeStart { started: c.started, finished: c.finished };
+            let prior = BeforeStart { started: c.started, finished: c.finished, run: c.exits };
             c.status = Status::Running;
             c.started = Some(SystemTime::now());
             c.exit_code = 0;
@@ -3031,6 +3039,7 @@ impl Engine {
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
+        let run = prior.run;
         if let Err(e) = self.check_mac_space() {
             let e = Error::Io(e);
             self.fail_start(&id, &spec, &e, prior);
@@ -3296,7 +3305,7 @@ impl Engine {
         }
         match vm.run(&id, &layers, &argv, &daemon_environment(&spec.env, &hostname, spec.tty), &spec.cwd, &spec.user, &hostname, flags, net_args, &spec.mounts, &spec.limits.wire(), spec.caps, &host_opts) {
             Ok(pid) => {
-                if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
+                if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.in_run(run)) {
                     c.pid = pid;
                     c.ifaces = ifaces;
                 }
@@ -3320,11 +3329,7 @@ impl Engine {
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
             match super::ports::start(vm.clone(), &id, &self.published_on(&spec.network_mode, &spec.ports), target) {
-                Ok(fw) => {
-                    if let Some(c) = self.lock().containers.get_mut(&id) {
-                        c.forwards = Some(fw);
-                    }
-                }
+                Ok(fw) => self.hold_ports(&id, run, fw),
                 Err(e) => {
                     crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = e);
                     // Docker refuses to run a container whose ports clash.
@@ -3340,7 +3345,7 @@ impl Engine {
         loop {
             let (early, close) = {
                 let mut st = self.lock();
-                let Some(c) = st.containers.get_mut(&id) else { break };
+                let Some(c) = st.containers.get_mut(&id).filter(|c| c.in_run(run)) else { break };
                 let early = std::mem::take(&mut c.early_input);
                 if !early.is_empty() {
                     (early, false)
@@ -3519,6 +3524,17 @@ impl Engine {
             out.push(format!("{}\t{names}", super::network::ip_str(ip)));
         }
         Ok(out)
+    }
+
+    /// Keeps the ports published for a run until it exits. It may have
+    /// already: its exit found none to close, so they are closed here, or
+    /// they stayed taken for as long as the container was there.
+    fn hold_ports(&self, id: &str, run: u64, ports: super::ports::Forwards) {
+        // Closing listeners joins their threads: never under the lock.
+        let mut ports = Some(ports);
+        if let Some(c) = self.lock().containers.get_mut(id).filter(|c| c.in_run(run)) {
+            c.forwards = ports.take();
+        }
     }
 
     /// A start that failed leaves the container as Docker's does: created
@@ -4112,7 +4128,7 @@ impl Engine {
     /// If the new ones cannot be bound, the old ones are put back.
     pub fn set_ports(&self, key: &str, ports: Vec<super::ports::Binding>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let (old_ports, old_declared, old_fw, running, target) = {
+        let (old_ports, old_declared, old_fw, running, target, run) = {
             let mut st = self.lock();
             let c = st.containers.get_mut(&id).expect("resolved");
             if c.spec.network_mode == "none" && !ports.is_empty() {
@@ -4124,7 +4140,7 @@ impl Engine {
             let target = if c.spec.network_mode == "host" { Some([127, 0, 0, 1]) } else { c.ip };
             let old = std::mem::replace(&mut c.spec.ports, ports.clone());
             let old_declared = std::mem::replace(&mut c.spec.declared.port_bindings, Declared::port_bindings_of(&ports));
-            (old, old_declared, c.forwards.take(), c.status == Status::Running, target)
+            (old, old_declared, c.forwards.take(), c.status == Status::Running, target, c.exits)
         };
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
@@ -4133,18 +4149,16 @@ impl Engine {
             let target = target.unwrap_or([127, 0, 0, 1]);
             let network = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
             match super::ports::start(vm.clone(), &id, &self.published_on(&network, &ports), target) {
-                Ok(fw) => {
-                    if let Some(c) = self.lock().containers.get_mut(&id) {
-                        c.forwards = Some(fw);
-                    }
-                }
+                Ok(fw) => self.hold_ports(&id, run, fw),
                 Err(e) => {
                     crate::diag::warn!("new ports not published; the old ones are kept", id = &id[..12], error = e);
                     let back = super::ports::start(vm, &id, &self.published_on(&network, &old_ports), target).ok();
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.spec.ports = old_ports;
                         c.spec.declared.port_bindings = old_declared;
-                        c.forwards = back;
+                    }
+                    if let Some(back) = back {
+                        self.hold_ports(&id, run, back);
                     }
                     return Err(Error::Conflict(e.to_string()));
                 }
@@ -5461,6 +5475,31 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A program that ends before its start is over: its exit has no ports to
+    /// close yet, and nothing closed them later.
+    #[test]
+    fn ports_published_after_the_exit_are_closed() {
+        let root = std::env::temp_dir().join(format!("ctrs-late-ports-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        let held = |status: Status, exits: u64| {
+            {
+                let mut st = engine.lock();
+                let c = st.containers.get_mut(&id).unwrap();
+                (c.status, c.exits, c.forwards) = (status, exits, None);
+            }
+            engine.hold_ports(&id, 3, super::super::ports::Forwards::empty());
+            engine.lock().containers[&id].forwards.is_some()
+        };
+        assert!(held(Status::Running, 3));
+        assert!(!held(Status::Exited, 4), "an ended container holds its ports");
+        assert!(!held(Status::Running, 4), "the next run holds the last one's ports");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
