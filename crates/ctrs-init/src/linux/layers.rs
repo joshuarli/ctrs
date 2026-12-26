@@ -446,16 +446,22 @@ fn zstd_data_frame(mut stream: impl Read) -> io::Result<impl Read> {
 
 /// Unpacks a layer tarball, translating OCI whiteouts into the form overlayfs
 /// reads: `.wh.name` becomes a 0:0 character device `name`, and
-/// `.wh..wh..opq` marks its directory opaque.
+/// `.wh..wh..opq` marks its directory opaque. Everything else is made as
+/// containerd makes it. The layer's root keeps its own metadata.
 fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
-    archive.set_preserve_mtime(true);
+    archive.set_preserve_mtime(false);
     archive.set_overwrite(true);
     let mut total = 0u64;
+    let mut dirs = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
         let path = entry.path()?.into_owned();
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
@@ -480,41 +486,209 @@ fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
             continue;
         }
         total += entry.size();
-        let xattrs = pax_xattrs(&mut entry)?;
-        // Entries whose paths escape the root (`..` components) come back
-        // false and were skipped; a layer recorded as loaded with bytes
-        // missing is a silent corruption, so refuse it.
-        if !entry.unpack_in(dest)? {
-            return Err(escapes());
+        let (xattrs, times) = pax(&mut entry)?;
+        // A name from `/` is one in the layer, not the host's. One with `..`
+        // is refused: a layer recorded as loaded with files missing is a
+        // silent corruption.
+        let target = super::copy::checked_join(dest, &path)?;
+        if target == dest {
+            continue;
         }
-        if !xattrs.is_empty() {
-            // Where `unpack_in` put it: `dest.join` of a name from `/` would be
-            // that path on the engine host.
-            let unpacked = super::copy::checked_join(dest, &path)?;
-            for (key, value) in xattrs {
-                set_pax_xattr(&unpacked, &key, &value);
-            }
+        place(&mut entry, dest, &target)?;
+        if is_node(kind) || kind.is_hard_link() {
+            own(&target, entry.header())?;
+        }
+        for (key, value) in xattrs {
+            set_pax_xattr(&target, &key, &value);
+        }
+        if kind.is_dir() {
+            dirs.push((target, times));
+        } else {
+            times.set(&target)?;
         }
     }
+    set_dir_times(dest, &dirs)?;
     Ok(total)
 }
 
-/// The `SCHILY.xattr.*` pax keywords an entry carries, filtered to Linux
+fn is_node(kind: tar::EntryType) -> bool {
+    kind.is_fifo() || kind.is_character_special() || kind.is_block_special()
+}
+
+/// Makes an entry at `target`, its path under `dest`: a file, directory or
+/// link as tar-rs unpacks it, and a pipe or a device with its numbers. It
+/// replaces what is there, unless both are directories. Its parent is made if missing, and has to be inside `dest` once the links
+/// that earlier entries made are followed. A kind that is none of these is
+/// refused: tar-rs would make a regular file of it.
+pub(crate) fn place<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path, target: &Path) -> io::Result<()> {
+    use tar::EntryType as Kind;
+    let kind = entry.header().entry_type();
+    let unpacked = match kind {
+        _ if is_node(kind) => return make_node(dest, target, entry.header()).map_err(|e| io::Error::new(e.kind(), format!("failed to unpack `{}`: {e}", target.display()))),
+        // tar-rs keeps a link to a directory in a directory's place.
+        Kind::Directory => clear_other(dest, target, true).and_then(|_| entry.unpack_in(dest)),
+        // It replaces a file with a file, and stops at a directory before it
+        // reads the entry. Looking first would cost every file a lookup.
+        Kind::Regular | Kind::Continuous | Kind::GNUSparse | Kind::Symlink | Kind::Link => match entry.unpack_in(dest) {
+            Err(_) if clear_other(dest, target, false)? => entry.unpack_in(dest),
+            done => done,
+        },
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unhandled tar header type {} of {}", kind.as_byte(), target.strip_prefix(dest).unwrap_or(target).display()))),
+    };
+    if unpacked? { Ok(()) } else { Err(escapes()) }
+}
+
+/// Deletes what is at `target` if it is not a directory and the entry to come
+/// is one (`dir`), or the other way round. Whether it did.
+fn clear_other(dest: &Path, target: &Path, dir: bool) -> io::Result<bool> {
+    // `dest` itself can be a link to the directory.
+    if target == dest || !fs::symlink_metadata(target).is_ok_and(|m| m.is_dir() != dir) {
+        return Ok(false);
+    }
+    let path = resolve(&dest.canonicalize()?, dest, target, false)?;
+    if dir { fs::remove_file(&path)? } else { fs::remove_dir_all(&path)? }
+    Ok(true)
+}
+
+/// `target` with the links in its parent followed, which has to stay in
+/// `root`, a canonical path that `dest` names. `make` makes a missing parent.
+fn resolve(root: &Path, dest: &Path, target: &Path, make: bool) -> io::Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    let mut rest = target.strip_prefix(dest).map_err(io::Error::other)?.components().peekable();
+    while let Some(part) = rest.next() {
+        path.push(part);
+        if rest.peek().is_none() {
+            break;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                path = path.canonicalize()?;
+                if !path.starts_with(root) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "its parent is outside the layer"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if make && e.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(path)
+}
+
+/// A pipe or a device, in place of whatever was there. A container can only
+/// use a device that its cgroup allows (`devices.rs`), whoever made the node,
+/// so any numbers are taken, as containerd takes them: 0:0 is a whiteout.
+fn make_node(dest: &Path, target: &Path, header: &tar::Header) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = resolve(&dest.canonicalize()?, dest, target, true)?;
+    if !clear_other(dest, target, false)?
+        && let Err(e) = fs::remove_file(&path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let kind = match header.entry_type() {
+        tar::EntryType::Char => libc::S_IFCHR,
+        tar::EntryType::Block => libc::S_IFBLK,
+        _ => libc::S_IFIFO,
+    };
+    let number = |n: io::Result<Option<u32>>| n.map(Option::unwrap_or_default);
+    let (major, minor) = if kind == libc::S_IFIFO { (0, 0) } else { (number(header.device_major())?, number(header.device_minor())?) };
+    let mode = header.mode()? & 0o7777;
+    sys::mknod(&sys::cstr(&path)?, kind | mode, major, minor)?;
+    // mknod applied the umask.
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+}
+
+/// Gives a node, or the file a hard link names, its header's owner and mode.
+/// A change of owner drops the mode's set-ID bits and a capability, which an
+/// archive may not repeat for a hard link, so what is right already stays.
+fn own(target: &Path, header: &tar::Header) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let id = |v: u64| u32::try_from(v).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("owner id {v} is too large")));
+    let (uid, gid, mode) = (id(header.uid()?)?, id(header.gid()?)?, header.mode()? & 0o7777);
+    let was = fs::symlink_metadata(target)?;
+    let moved = (was.uid(), was.gid()) != (uid, gid);
+    if moved {
+        std::os::unix::fs::lchown(target, Some(uid), Some(gid))?;
+    }
+    if !was.file_type().is_symlink() && (moved || was.mode() & 0o7777 != mode) {
+        fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// An entry's times, as Docker sets them: the access time is no older than
+/// the modification time, which it is without one of its own, and a time
+/// before 1970 or after 2262 is 1970.
+#[derive(Clone, Copy)]
+pub(crate) struct Times([libc::timespec; 2]);
+
+impl Times {
+    /// Seconds and nanoseconds since 1970.
+    fn new(atime: Option<(i64, i64)>, mtime: (i64, i64)) -> Times {
+        const LAST: i64 = i64::MAX / 1_000_000_000;
+        let bound = |(sec, nsec): (i64, i64)| if (0..LAST).contains(&sec) { libc::timespec { tv_sec: sec as _, tv_nsec: nsec as _ } } else { libc::timespec { tv_sec: 0, tv_nsec: 0 } };
+        Times([bound(atime.unwrap_or(mtime).max(mtime)), bound(mtime)])
+    }
+
+    /// Sets them on `path`, on a link itself rather than its target.
+    pub(crate) fn set(self, path: &Path) -> io::Result<()> {
+        let c = sys::cstr(path)?;
+        // SAFETY: a valid NUL-terminated path and an array of two timespecs.
+        let set = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), self.0.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        sys::check(set as _, &format!("set times of {}", path.display())).map(drop)
+    }
+}
+
+/// Sets the directories' times once everything in them is made, which
+/// changes them. A later entry can have put something else in a directory's
+/// place, or a link in its parent's: one that is no longer there is left out.
+pub(crate) fn set_dir_times(dest: &Path, dirs: &[(PathBuf, Times)]) -> io::Result<()> {
+    let root = dest.canonicalize()?;
+    for (dir, times) in dirs {
+        let Ok(path) = resolve(&root, dest, dir, false) else { continue };
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            times.set(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// What an entry's pax keywords say: its times, which its header may only
+/// have in whole seconds, and the `SCHILY.xattr.*` ones filtered to Linux
 /// xattr namespaces. tar-rs applies these verbatim and fails the whole
 /// entry on the first setxattr error, which rejects archives made by
 /// macOS tooling (`com.apple.provenance` et al. have no Linux
 /// namespace); filtering here keeps real xattrs (`user.*`, `security.*`,
 /// `trusted.*`, `system.*`) working while foreign ones are skipped.
-pub(crate) fn pax_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(crate) fn pax<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<(Vec<(Vec<u8>, Vec<u8>)>, Times)> {
     let mut out = Vec::new();
-    let Some(exts) = entry.pax_extensions()? else { return Ok(out) };
+    let (mut atime, mut mtime) = (None, (entry.header().mtime().ok().and_then(|t| i64::try_from(t).ok()).unwrap_or(0), 0));
+    let Some(exts) = entry.pax_extensions()? else { return Ok((out, Times::new(atime, mtime))) };
     for e in exts.flatten() {
+        match e.key_bytes() {
+            b"mtime" => mtime = pax_time(e.value_bytes()).unwrap_or(mtime),
+            b"atime" => atime = pax_time(e.value_bytes()),
+            _ => {}
+        }
         let Some(key) = e.key_bytes().strip_prefix(b"SCHILY.xattr.") else { continue };
         if key.starts_with(b"user.") || key.starts_with(b"trusted.") || key.starts_with(b"security.") || key.starts_with(b"system.") {
             out.push((key.to_vec(), e.value_bytes().to_vec()));
         }
     }
-    Ok(out)
+    Ok((out, Times::new(atime, mtime)))
+}
+
+/// A pax time, `SECONDS[.FRACTION]`, as seconds and nanoseconds. The digits
+/// after the ninth are dropped, and the fraction of a time before 1970.
+fn pax_time(value: &[u8]) -> Option<(i64, i64)> {
+    let (sec, fraction) = std::str::from_utf8(value).ok()?.split_once('.').unwrap_or((std::str::from_utf8(value).ok()?, ""));
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nsec: String = fraction.chars().chain("000000000".chars()).take(9).collect();
+    Some((sec.parse().ok()?, nsec.parse().ok()?))
 }
 
 /// Best-effort `lsetxattr` for one pax keyword: a layer whose xattrs the
@@ -561,7 +735,7 @@ fn whiteout_dir(dest: &Path, parent: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A complete header: tar-rs refuses to unpack one with empty uid/gid.
@@ -742,6 +916,187 @@ mod tests {
         assert!(err.to_string().contains("outside"), "unexpected error: {err}");
         assert!(!Path::new("/x").is_file() || fs::read_to_string("/x").map_or(true, |c| c != "x"), "escaped to /x");
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// One archive entry, and what `ls` has to say of it once unpacked.
+    pub(in super::super) struct Row<'a> {
+        name: &'a str,
+        kind: tar::EntryType,
+        mode: u32,
+        owner: (u64, u64),
+        /// As a pax record writes it.
+        mtime: &'a str,
+        device: (u32, u32),
+        link: &'a str,
+    }
+
+    impl<'a> Row<'a> {
+        const fn new(kind: tar::EntryType, name: &'a str, mode: u32) -> Row<'a> {
+            Row { name, kind, mode, owner: (0, 0), mtime: "1000000000", device: (0, 0), link: "" }
+        }
+    }
+
+    /// Every kind of entry, with the owners, modes and times that go wrong.
+    pub(in super::super) const EVERY_KIND: [Row<'static>; 13] = {
+        use tar::EntryType as Kind;
+        [
+            Row { mtime: "1100000000", ..Row::new(Kind::Directory, "d", 0o2755) },
+            Row { mtime: "0", ..Row::new(Kind::Directory, "d/epoch", 0o1777) },
+            Row { mtime: "-86400", ..Row::new(Kind::Directory, "d/before", 0o755) },
+            Row { mtime: "1234567890.123456", ..Row::new(Kind::Regular, "d/file", 0o4755) },
+            Row { mtime: "0", ..Row::new(Kind::Regular, "d/old", 0o644) },
+            Row { mtime: "-86400.5", ..Row::new(Kind::Regular, "d/older", 0o644) },
+            Row { mtime: "5000000000", ..Row::new(Kind::Regular, "d/far", 0) },
+            Row { link: "file", mtime: "1200000000.5", ..Row::new(Kind::Symlink, "d/link", 0o777) },
+            Row { owner: (7, 8), ..Row::new(Kind::Fifo, "d/pipe", 0o666) },
+            Row { device: (1, 3), ..Row::new(Kind::Char, "d/null", 0o666) },
+            Row { device: (7, 300), owner: (0, 6), ..Row::new(Kind::Block, "d/disk", 0o660) },
+            Row { mtime: "1300000000", ..Row::new(Kind::Char, "d/whiteout", 0o600) },
+            Row { mtime: "1400000000", device: (4, 5), ..Row::new(Kind::Char, "d/made/on/the/way", 0o620) },
+        ]
+    };
+
+    pub(in super::super) fn archive_of(rows: &[Row]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for row in rows {
+            let mut h = header(0, row.mode);
+            h.set_entry_type(row.kind);
+            h.set_uid(row.owner.0);
+            h.set_gid(row.owner.1);
+            h.set_device_major(row.device.0).unwrap();
+            h.set_device_minor(row.device.1).unwrap();
+            // Whole seconds here too, as every writer has them, and none before 1970.
+            h.set_mtime(pax_time(row.mtime.as_bytes()).unwrap().0.try_into().unwrap_or(0));
+            b.append_pax_extensions([("mtime", row.mtime.as_bytes())]).unwrap();
+            if row.link.is_empty() { b.append_data(&mut h, row.name, io::empty()).unwrap() } else { b.append_link(&mut h, row.name, row.link).unwrap() }
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// Checks each of `rows` in `dest`, owners only if `owners`.
+    pub(in super::super) fn check_rows(dest: &Path, rows: &[Row], owners: bool) {
+        use std::os::unix::fs::MetadataExt;
+        let mut wrong = Vec::new();
+        for row in rows {
+            let m = match fs::symlink_metadata(dest.join(row.name)) {
+                Ok(m) => m,
+                Err(e) => {
+                    wrong.push(format!("{}: {e}", row.name));
+                    continue;
+                }
+            };
+            let kind = match row.kind {
+                tar::EntryType::Directory => libc::S_IFDIR,
+                tar::EntryType::Symlink => libc::S_IFLNK,
+                tar::EntryType::Fifo => libc::S_IFIFO,
+                tar::EntryType::Char => libc::S_IFCHR,
+                tar::EntryType::Block => libc::S_IFBLK,
+                _ => libc::S_IFREG,
+            };
+            let time = if row.mtime.starts_with('-') { (0, 0) } else { pax_time(row.mtime.as_bytes()).unwrap() };
+            // Looking into a directory or through a link can move its own.
+            let atime = if m.is_dir() || m.is_symlink() { time } else { (m.atime(), m.atime_nsec()) };
+            let owner = if owners { (u64::from(m.uid()), u64::from(m.gid())) } else { row.owner };
+            let is = format!("{:o}, owner {owner:?}, device {:?}, modified {:?}, read {atime:?}", m.mode(), (libc::major(m.rdev()), libc::minor(m.rdev())), (m.mtime(), m.mtime_nsec()));
+            let should = format!("{:o}, owner {:?}, device {:?}, modified {time:?}, read {time:?}", kind | row.mode, row.owner, row.device);
+            if is != should {
+                wrong.push(format!("{} is {is}\n    not {should}", row.name));
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} entries:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+    }
+
+    fn unpacked(bytes: &[u8], dest: &Path) -> io::Result<u64> {
+        untar(Capped { inner: bytes, left: u64::MAX }, dest)
+    }
+
+    pub(in super::super) fn can_make_devices() -> bool {
+        let d = scratch("mknod");
+        let made = sys::mknod(&sys::cstr(d.join("n")).unwrap(), libc::S_IFCHR | 0o600, 1, 3).is_ok();
+        fs::remove_dir_all(&d).unwrap();
+        if !made {
+            eprintln!("skipped: needs root for mknod");
+        }
+        made
+    }
+
+    /// CTRS-269: pipes and devices came out as empty regular files,
+    /// directories with the time of the unpack, and time 0 as 1.
+    #[test]
+    fn every_entry_becomes_what_its_header_says() {
+        if !can_make_devices() {
+            return;
+        }
+        let dest = scratch("kinds");
+        unpacked(&archive_of(&EVERY_KIND), &dest).unwrap();
+        check_rows(&dest, &EVERY_KIND, true);
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    #[test]
+    fn an_entry_of_an_unknown_kind_is_refused_by_name() {
+        let dest = scratch("odd-kind");
+        let err = unpacked(&archive_of(&[Row::new(tar::EntryType::new(b'V'), "label", 0o644)]), &dest).unwrap_err();
+        assert_eq!(err.to_string(), "unhandled tar header type 86 of label");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// The last entry of a name is the one that stays, whatever they are.
+    #[test]
+    fn an_entry_replaces_what_an_earlier_one_made() {
+        use tar::EntryType::{Directory, Fifo, Regular, Symlink};
+        let dest = scratch("replaced");
+        for (n, first) in [Directory, Fifo, Regular, Symlink].into_iter().enumerate() {
+            for (m, then) in [Directory, Fifo, Regular, Symlink].into_iter().enumerate() {
+                let d = dest.join(format!("{n}{m}"));
+                fs::create_dir(&d).unwrap();
+                let link = |k| if k == Symlink { "elsewhere" } else { "" };
+                let mode = |k| if k == Symlink { 0o777 } else { 0o640 };
+                let rows = [Row { link: link(first), ..Row::new(first, "x", mode(first)) }, Row { link: link(then), mtime: "2000", ..Row::new(then, "x", mode(then)) }];
+                unpacked(&archive_of(&rows), &d).unwrap_or_else(|e| panic!("{first:?} then {then:?}: {e}"));
+                check_rows(&d, &rows[1..], false);
+            }
+        }
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// Pipes, replacing and directory times go through no link that leads
+    /// out of the layer. A pipe stands for devices too, and needs no root.
+    #[test]
+    fn nothing_is_made_replaced_or_dated_outside_the_layer() {
+        use std::os::unix::fs::MetadataExt;
+        use tar::EntryType::{Directory, Fifo, Regular, Symlink};
+        let base = scratch("outside");
+        let outside = base.join("outside");
+        for link in [outside.to_str().unwrap(), "../outside", "in/../../outside"] {
+            for (kind, name) in [(Fifo, "out/new"), (Fifo, "out/dir"), (Fifo, "out/made/new"), (Regular, "out/dir"), (Directory, "out/file"), (Fifo, "out/dir/under")] {
+                let _ = fs::remove_dir_all(&outside);
+                fs::create_dir_all(outside.join("dir")).unwrap();
+                fs::write(outside.join("file"), "kept").unwrap();
+                let dest = base.join("dest");
+                fs::create_dir(&dest).unwrap();
+                let rows = [Row::new(Directory, "in", 0o755), Row { link, ..Row::new(Symlink, "out", 0o777) }, Row::new(kind, name, 0o644)];
+                unpacked(&archive_of(&rows), &dest).expect_err(name);
+                let mut left: Vec<_> = fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name()).collect();
+                left.sort();
+                assert_eq!(left, ["dir", "file"], "{kind:?} {name} through {link}");
+                assert_eq!(fs::read_dir(outside.join("dir")).unwrap().count(), 0);
+                assert_eq!(fs::read(outside.join("file")).unwrap(), b"kept");
+                fs::remove_dir_all(&dest).unwrap();
+            }
+            // Directories that a later entry replaced with a link outside.
+            let dest = base.join("dest");
+            fs::create_dir(&dest).unwrap();
+            let was = fs::metadata(outside.join("dir")).unwrap().mtime();
+            let rows = [Row::new(Directory, "in", 0o755), Row::new(Directory, "out", 0o755), Row::new(Directory, "out/dir", 0o755), Row { link, ..Row::new(Symlink, "out", 0o777) }];
+            unpacked(&archive_of(&rows), &dest).unwrap();
+            assert_eq!(fs::metadata(outside.join("dir")).unwrap().mtime(), was, "{link}");
+            assert_ne!(fs::metadata(&outside).unwrap().mtime(), 1_000_000_000, "{link}");
+            check_rows(&dest, &rows[3..], false);
+            fs::remove_dir_all(&dest).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn whiteout_layer(entries: &[(&str, Option<&str>)]) -> Vec<u8> {

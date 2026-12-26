@@ -220,7 +220,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     {
         let mut archive = tar::Archive::new(&mut reader);
         archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
+        archive.set_preserve_mtime(false);
         archive.set_preserve_ownerships(false);
         archive.set_unpack_xattrs(false);
         archive.set_overwrite(true);
@@ -229,10 +229,13 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         let mut dirs = Vec::new();
         for entry in archive.entries()? {
             let mut entry = entry?;
+            let kind = entry.header().entry_type();
+            if kind.is_pax_global_extensions() {
+                continue;
+            }
             let path = entry.path()?.into_owned();
-            let xattrs = super::layers::pax_xattrs(&mut entry)?;
+            let (xattrs, times) = super::layers::pax(&mut entry)?;
             let target = checked_join(dest, &path)?;
-            let (kind, mtime) = (entry.header().entry_type(), entry.header().mtime()?);
             if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0
                 && let Ok(m) = fs::symlink_metadata(&target)
                 && m.is_dir() != entry.header().entry_type().is_dir()
@@ -242,11 +245,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
                     format!("cannot overwrite {} {} with {}", if m.is_dir() { "directory" } else { "non-directory" }, target.display(), if m.is_dir() { "non-directory" } else { "directory" }),
                 ));
             }
-            // unpack_in refuses entries whose paths escape the destination;
-            // refuse them loudly too, rather than record a short copy.
-            if !entry.unpack_in(dest)? {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("archive member {} escapes the destination", path.display())));
-            }
+            super::layers::place(&mut entry, dest, &target)?;
             // Before the xattrs, as Docker's order is: a change of owner
             // drops a file's capabilities.
             if target != dest
@@ -261,15 +260,13 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
             // has its target's.
             if kind.is_dir() {
                 if target != dest {
-                    dirs.push((target, mtime));
+                    dirs.push((target, times));
                 }
             } else if !kind.is_hard_link() {
-                set_times(&target, mtime)?;
+                times.set(&target)?;
             }
         }
-        for (dir, mtime) in &dirs {
-            set_times(dir, *mtime)?;
-        }
+        super::layers::set_dir_times(dest, &dirs)?;
     }
     // The archive's trailing padding: read it so the host's writes complete.
     io::copy(&mut reader, &mut io::sink())?;
@@ -277,21 +274,6 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::CopyDone.encode(&mut out);
     conn.write_all(&out)
-}
-
-/// Sets `path`'s access and modification times to `mtime` seconds, a link's
-/// own rather than its target's, as Docker unpacks a member whose access
-/// time it does not have. tar-rs alone sets no directory's times and makes
-/// a zero time 1. Docker reads a time it cannot represent as zero.
-fn set_times(path: &std::path::Path, mtime: u64) -> io::Result<()> {
-    let at = libc::timespec { tv_sec: mtime.try_into().unwrap_or(0), tv_nsec: 0 };
-    let c = sys::cstr(path)?;
-    // SAFETY: a valid NUL-terminated path and an array of two timespecs.
-    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [at, at].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("set times of {}: {e}", path.display())));
-    }
-    Ok(())
 }
 
 /// A `copy_flags::CHUNKED` archive: chunks of `len: u32 LE | bytes`, read
@@ -1262,6 +1244,26 @@ mod tests {
         assert_eq!(times("t/l"), (1300, 1300));
         assert_eq!(fs::metadata(d.join("t/h")).unwrap().ino(), fs::metadata(d.join("t/f")).unwrap().ino());
         assert!(fs::metadata(&d).unwrap().mtime() >= before, "the destination keeps its own times");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// CTRS-269, for `docker cp`: the same kinds, unpacked as a layer's are.
+    #[test]
+    fn copied_members_become_what_their_headers_say() {
+        use super::super::layers::tests::{EVERY_KIND, archive_of, can_make_devices, check_rows};
+        if !can_make_devices() {
+            return;
+        }
+        let d = scratch("kinds");
+        copied_in_as(&archive_of(&EVERY_KIND), &d, copy_flags::KEEP_OWNERS, "").unwrap();
+        check_rows(&d, &EVERY_KIND, true);
+        // The destination's own entry does not replace a link to it.
+        let link = d.join("link");
+        std::os::unix::fs::symlink("d", &link).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_dir(".", d.join("d")).unwrap();
+        copied_in(&b.into_inner().unwrap(), &link);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         let _ = fs::remove_dir_all(&d);
     }
 
