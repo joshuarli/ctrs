@@ -65,6 +65,12 @@ impl Timestamp {
         Timestamp { secs: (ns / 1_000_000_000) as i64, nanos: (ns % 1_000_000_000) as u32 }
     }
 
+    /// How long after `earlier` this is, nothing when it is not after it.
+    pub fn saturating_since(self, earlier: Timestamp) -> std::time::Duration {
+        let nanos = (i128::from(self.secs) - i128::from(earlier.secs)) * 1_000_000_000 + i128::from(self.nanos) - i128::from(earlier.nanos);
+        std::time::Duration::from_nanos(u64::try_from(nanos.max(0)).unwrap_or(u64::MAX))
+    }
+
     /// Nanoseconds since the epoch; None before it.
     pub fn unix_nanos(self) -> Option<u64> {
         u64::try_from(self.secs).ok()?.checked_mul(1_000_000_000)?.checked_add(u64::from(self.nanos))

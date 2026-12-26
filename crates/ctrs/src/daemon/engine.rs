@@ -1429,8 +1429,9 @@ const UNPACKED_WAIT: Duration = Duration::from_secs(10);
 
 /// Events kept for `docker events --since`.
 const RECENT_EVENTS: usize = 512;
-/// Events queued for a slow listener before it starts missing some.
-const EVENT_QUEUE: usize = 256;
+/// Events queued for a slow listener before it starts missing some, as
+/// many as moby queues.
+const EVENT_QUEUE: usize = 1024;
 
 /// Events streams whose handler has not finished, which the engine's
 /// shutdown waits for.
