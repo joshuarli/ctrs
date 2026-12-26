@@ -2528,6 +2528,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ctrs-failed-start-{pid}"));
         let cgroup = std::path::Path::new(super::CGROUP_ROOT).join(format!("ctrs-failed-start-{pid}"));
         if std::fs::metadata("/sys/fs/cgroup/cgroup.controllers").is_err() || std::fs::create_dir(&cgroup).is_err() {
+            // The CI container has both, and shows no output of a test that passed.
+            assert!(std::env::var_os("CI").is_none(), "needs root and cgroup v2");
             eprintln!("skipped: needs root and cgroup v2");
             return;
         }
