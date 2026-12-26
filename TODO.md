@@ -28,12 +28,3 @@ Next: 265
 - **Fix with:** root-cause
 - **Effort:** S
 
-### CTRS-261 · P3 · Decide the cut of a waiting chunk under the output lock
-
-- **Area:** daemon
-- **Where:** crates/ctrs/src/daemon/output.rs Full::wait and clear(); api.rs pump end
-- **Problem:** After clear() wakes both a waiting writer and the reader, the reader can drain the queue, see it closed and check rx.cut() before the waiter thread runs; the waiter then sets cut and drops its chunk, so that output is lost without an error frame. Very unlikely (the reader must write up to 4 MiB first) and limited to rm -f, kill or a lost VM. Found in the review of ctrs#135.
-- **Recommendation:** In clear(), mark every reader that has a chunk waiting as cut while holding the lock, so the reader sees the cut before it can see the queue closed. Add a test that forces the reader to finish before the waiter thread runs.
-- **Fix with:** root-cause
-- **Effort:** S
-
