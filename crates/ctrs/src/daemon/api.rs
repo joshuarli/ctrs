@@ -4913,7 +4913,7 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
         return Ok(Next::KeepAlive);
     }
     http::begin_stream_with(w, 200, "application/x-tar", &header)?;
-    http::chunk_all(w, &mut super::copyread::CopyReader::new(f.into(), stream)?)?;
+    http::chunk_all(w, &mut super::copyread::CopyReader::archive(f.into(), stream)?)?;
     http::end(w)?;
     Ok(Next::KeepAlive)
 }
