@@ -719,9 +719,12 @@ impl Client {
         // An index lists one manifest per platform; pick ours and fetch it.
         let index_digest = manifest.manifests.is_some().then(|| sha256_digest(&bytes));
         let (manifest, digest, platform_bytes, attestation) = if let Some(entries) = manifest.manifests {
-            let wanted = entries.iter().find(|m| {
-                m.platform.as_ref().is_some_and(|p| p.os == platform.os && p.architecture == platform.architecture)
-            });
+            let wanted = entries
+                .iter()
+                .filter_map(|m| Some((m, m.platform.as_ref()?)))
+                .filter(|(_, p)| p.os == platform.os && p.architecture == platform.architecture)
+                .min_by_key(|(_, p)| !crate::store::is_baseline(&p.variant))
+                .map(|(m, _)| m);
             let Some(entry) = wanted else {
                 return Err(Error::NoPlatform {
                     wanted: platform.to_string(),
@@ -1588,6 +1591,8 @@ impl IndexEntry {
 struct PlatformJson {
     os: String,
     architecture: String,
+    #[serde(default)]
+    variant: String,
 }
 
 #[derive(Deserialize)]
@@ -2451,6 +2456,24 @@ mod tests {
         }
         quit(&registry);
         let _ = server.join();
+    }
+
+    /// An index may list `linux/amd64/v3` ahead of plain `linux/amd64`. The
+    /// first was taken, whose programs end on a CPU without those
+    /// instructions.
+    #[test]
+    fn a_pull_takes_the_variant_that_every_cpu_runs() {
+        for (arch, variants, taken) in [("amd64", ["v3", ""], ""), ("amd64", ["v2", "v1"], "v1"), ("arm64", ["v9", "v8"], "v8"), ("amd64", ["v3", "v2"], "v3")] {
+            let mut routes = image_routes("linux", Some(arch), Some(arch));
+            let (_, _, good) = routes[1].clone();
+            let entry = |v: &str| {
+                let digest = if v == taken { digest_of(&good) } else { digest_of(b"for newer CPUs") };
+                json!({"mediaType": OCI_MANIFEST, "digest": digest, "size": good.len(), "platform": {"os": "linux", "architecture": arch, "variant": v}})
+            };
+            let index = json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": variants.map(entry)});
+            routes[0].2 = serde_json::to_vec(&index).unwrap();
+            pull_case(&format!("linux/{arch}"), routes, None);
+        }
     }
 
     #[test]

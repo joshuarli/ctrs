@@ -1261,9 +1261,19 @@ pub(crate) fn image_entries(index: &Value) -> impl Iterator<Item = &Value> {
     index["manifests"].as_array().into_iter().flatten().filter(|m| m["annotations"][REFERENCE_TYPE].as_str() != Some(ATTESTATION))
 }
 
-/// The image entry of an index for `platform`, by OS and architecture.
+/// The image entry of an index for `platform`, by OS and architecture: the
+/// one every such CPU runs, wherever the index lists it, else the first.
 fn platform_entry<'a>(index: &'a Value, platform: &Platform) -> Option<&'a Value> {
-    image_entries(index).find(|m| m["platform"]["os"].as_str() == Some(platform.os.as_str()) && m["platform"]["architecture"].as_str() == Some(platform.architecture.as_str()))
+    image_entries(index)
+        .filter(|m| m["platform"]["os"].as_str() == Some(platform.os.as_str()) && m["platform"]["architecture"].as_str() == Some(platform.architecture.as_str()))
+        .min_by_key(|m| !is_baseline(m["platform"]["variant"].as_str().unwrap_or_default()))
+}
+
+/// Whether every CPU of an architecture runs what is built for `variant`:
+/// `linux/amd64/v3` or `linux/arm64/v9` ends on an older one at its first
+/// new instruction.
+pub(crate) fn is_baseline(variant: &str) -> bool {
+    matches!(variant, "" | "v1" | "v8" | "8" | "v8.0")
 }
 
 fn layer_of(l: &Value) -> Option<Layer> {
