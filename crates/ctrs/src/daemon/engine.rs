@@ -2356,19 +2356,24 @@ impl Engine {
                     }
                     // The VM dying is a daemon restart for its containers:
                     // the ones that were running come back under their
-                    // restart policy once a fresh VM boots.
-                    let restart: Vec<String> = {
+                    // restart policy once a fresh VM boots, and `--rm` ones
+                    // go, as after any exit: nothing else removes them, and
+                    // they can't start again but keep their names.
+                    let ended = |wanted: fn(&Container) -> bool| {
                         let st = self.lock();
-                        st.containers
-                            .values()
-                            .filter(|c| restarts_with_engine(c) && c.status == Status::Exited && c.vm_stopped && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst))
-                            .map(|c| c.id.clone())
-                            .collect()
+                        let ended = st.containers.values().filter(|c| c.status == Status::Exited && c.vm_stopped && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst));
+                        ended.filter(|c| wanted(c)).map(|c| c.id.clone()).collect::<Vec<_>>()
                     };
-                    if !restart.is_empty()
+                    let (restart, remove) = (ended(restarts_with_engine), ended(|c| c.spec.auto_remove));
+                    if !(restart.is_empty() && remove.is_empty())
                         && let Some(me) = self.me.get().and_then(Weak::upgrade) {
                             std::thread::spawn(move || {
-                                if me.vm().is_ok() {
+                                for id in remove {
+                                    if let Err(e) = me.remove(&id, true, true) {
+                                        crate::diag::warn!("container not wholly removed", id = &id[..12], error = format!("{e:?}"));
+                                    }
+                                }
+                                if !restart.is_empty() && me.vm().is_ok() {
                                     for id in restart {
                                         if let Err(e) = me.start_inner(&id, false) {
                                             crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
@@ -5526,6 +5531,39 @@ mod record_compat_tests {
         engine.input(&id, next, b"two").unwrap();
         engine.close_stdin(&id, next).unwrap();
         assert_eq!(held(), (b"two".to_vec(), true));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The VM or a Linux host's agent died: no `Exited` comes for its
+    /// containers, and `--rm` ones stayed listed, with their names taken.
+    #[test]
+    fn rm_containers_go_when_the_guest_dies() {
+        let root = std::env::temp_dir().join(format!("ctrs-lost-rm-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.spec.auto_remove = true;
+            (c.status, c.pid) = (Status::Running, 7);
+        }
+        let waiting = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || engine.wait(&id, "removed"))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        engine.on_event(Event::Lost);
+        for _ in 0..100 {
+            if engine.lock().containers.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(engine.lock().containers.is_empty(), "a --rm container outlived the guest it ran in");
+        assert_eq!(waiting.join().unwrap().unwrap(), 255);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
