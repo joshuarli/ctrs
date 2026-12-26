@@ -2804,6 +2804,7 @@ impl Engine {
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = Mutex::new(None);
+        let cut_short = Mutex::new(Vec::new());
         let send = || {
             while let Some((digest, media_type)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
                 // It may have come while this waited for the lock.
@@ -2816,6 +2817,7 @@ impl Engine {
                 });
                 match sent {
                     Ok(()) => on(digest, LayerUnpack::Done),
+                    Err(e) if super::vmlink::cut_short(&e) => cut_short.lock().unwrap_or_else(|e| e.into_inner()).push((*digest, *media_type)),
                     Err(e) => {
                         next.store(missing.len(), std::sync::atomic::Ordering::SeqCst);
                         failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
@@ -2830,8 +2832,22 @@ impl Engine {
             }
             send();
         });
+        let mut result = failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err);
+        // Several large ones together can be too much for the guest's memory,
+        // which ends one of them rather than a container. Each has it alone now.
+        for (digest, media_type) in cut_short.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if result.is_ok() {
+                crate::diag::info!("a layer's unpacking was cut short; doing it again by itself", digest = &digest[..digest.len().min(19)]);
+                result = self.push_layer(&vm, digest, media_type).map_err(|e| {
+                    if super::vmlink::cut_short(&e) { io::Error::other(format!("unpack {digest}: it was cut short twice; the guest may have too little free memory for it")) } else { e }
+                });
+                if result.is_ok() {
+                    on(digest, LayerUnpack::Done);
+                }
+            }
+        }
         self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
+        result
     }
 
     /// The bytes each layer the guest has unpacked takes, by blob digest,
@@ -2993,6 +3009,8 @@ impl Engine {
                         crate::diag::debug!("layer via share", digest = &digest[..digest.len().min(19)], mib = size >> 20);
                         return Ok(());
                     }
+                    // The share is not to blame.
+                    Err(e) if super::vmlink::cut_short(&e) => return Err(e),
                     Err(e) if attempt == 2 => {
                         crate::diag::info!("layer fetch over virtiofs failed; streaming instead", error = e);
                         self.layer_vfs.store(false, std::sync::atomic::Ordering::Relaxed);

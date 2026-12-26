@@ -195,9 +195,16 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
     let pid = unsafe { sys::fork() }?;
     if pid == 0 {
         end_with(agent);
+        first_to_go();
         install_child(root, job, result_fd);
     }
     Ok((read, pid))
+}
+
+/// When memory runs out, the kernel ends this forked child before any
+/// container: what it does can be done again.
+pub fn first_to_go() {
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
 }
 
 /// Ends this forked child when `agent`, its parent, ends however it ends. On

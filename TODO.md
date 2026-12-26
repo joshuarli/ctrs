@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 277
+Next: 278
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -55,20 +55,20 @@ Next: 277
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-274 · P3 · Four layers with large zstd windows can fill a small guest's memory
-
-- **Area:** images
-- **Where:** crates/ctrs/src/daemon/engine.rs (`LAYERS_AT_ONCE`), crates/ctrs-init/src/linux/layers.rs (the zstd decoder)
-- **Problem:** Up to four layers unpack at once, each in its own process, and a pull's streamed layers come beside them. A zstd layer needs memory for its window, which its encoder chose. Four with windows of 128 MB need 512 MB, which a guest with 1 GB may not have beside its containers. Worked out, not reproduced: with uncompressed layers all of them took 1 MB.
-- **Recommendation:** Make such a layer (`zstd --ultra --long=27`) and measure. Then have the guest read the window from the frame's header before it starts one, and let the windows that are open at once add up to a part of its memory. One alone always goes on.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-275 · P4 · Two images first used at once are unpacked one after the other
 
 - **Area:** images
 - **Where:** crates/ctrs/src/daemon/engine.rs (`ensure_layers_with`, the lock `layers`)
 - **Problem:** The lock that keeps two creates from sending the same layer twice is held for a whole image. The first container of another image waits until the first image is unpacked, seconds for a large one. Containers whose layers are all there don't wait.
 - **Recommendation:** Keep a set of the layers that are on their way instead, let a create wait only for its own, and count all of them towards `LAYERS_AT_ONCE`.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-277 · P3 · A volume made again can start with the files of the one removed
+
+- **Area:** storage
+- **Where:** crates/ctrs-init/src/linux/trash.rs (`reaped`), crates/ctrs/src/daemon/volumes.rs (`LeftBehind`)
+- **Problem:** The files of a volume that can't all be deleted go back to its name, unless a new volume by that name has its directory. A new one gets that when a container first uses it. So someone who ran `docker volume rm data && docker volume create data` finds old files in a volume that should be empty, and the image's own are not copied in. Only the daemon's log says why. Someone who makes the volume again after the failure gets the same, which `ctrs engine status` warned of. It takes a deletion that fails, such as on a damaged disk.
+- **Recommendation:** Put what is left back under a name of its own that no volume can take by accident, such as `data.removed-1`, tell the host that name, and show it in `ctrs engine status` with its size. The files stay, a volume made with that name has them, and `data` starts empty. The test `a_deletion_that_fails_is_reported` says today's behaviour and changes with it.
 - **Fix with:** none
 - **Effort:** S

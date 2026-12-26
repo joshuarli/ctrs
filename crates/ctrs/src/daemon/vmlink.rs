@@ -827,6 +827,12 @@ fn started(r: Reply) -> io::Result<u32> {
     }
 }
 
+/// Whether the process that served a copy port connection ended without an
+/// answer, as one that the kernel ends for want of memory does.
+pub fn cut_short(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+}
+
 /// A connection to the agent's copy port after its first frame: what the
 /// host sends next, and the one frame the agent answers with.
 pub struct CopyPortStream {

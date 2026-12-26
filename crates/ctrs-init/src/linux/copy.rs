@@ -37,6 +37,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
         // SAFETY: the child only uses what it inherited, then exits.
         match unsafe { sys::fork() } {
             Ok(0) => {
+                super::agent::first_to_go();
                 let code = match job(sock, running, paths, agent) {
                     Ok(()) => 0,
                     Err(e) => {
@@ -957,6 +958,33 @@ mod tests {
         let mut answer = Vec::new();
         let ended = host.read_to_end(&mut answer).map_err(|e| e.kind());
         assert!(matches!(ended, Ok(0) | Err(io::ErrorKind::ConnectionReset)), "it goes on without its agent: {ended:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Several layers with large zstd windows took so much memory that the
+    /// kernel ended a container.
+    #[test]
+    fn what_serves_a_copy_is_ended_before_a_container() {
+        let dir = std::env::temp_dir().join(format!("ctrs-copy-memory-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { layers: dir.join("layers"), containers: dir.join("containers"), cgroup: dir.join("cgroup"), handed_over: false };
+        sys::in_one_thread(std::time::Duration::from_secs(30), || {
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("copies")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            // It waits for what this asks, and ends with it.
+            let _host = std::os::unix::net::UnixStream::connect(dir.join("copies")).unwrap();
+            accept(&listener.into(), &[], &paths);
+            let of = |pid: &str, field: &str| fs::read_to_string(format!("/proc/{pid}/{field}")).unwrap_or_default();
+            let child = fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).find(|pid| {
+                let stat = of(pid, "stat");
+                stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(1)) == Some(&std::process::id().to_string())
+            });
+            let child = child.expect("a child serves the connection");
+            while of(&child, "oom_score_adj").trim() != "1000" {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
         fs::remove_dir_all(&dir).unwrap();
     }
 

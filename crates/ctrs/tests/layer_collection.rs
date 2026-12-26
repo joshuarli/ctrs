@@ -149,6 +149,9 @@ struct Guest {
     layers: Mutex<BTreeSet<String>>,
     /// Each layer the host sent and the guest installed.
     installed: Mutex<Vec<String>>,
+    /// How often the unpacking of each layer still ends halfway, as when the
+    /// kernel ends it for want of memory.
+    cut_short: Mutex<HashMap<String, usize>>,
     /// A layer the guest answers for only once this is another.
     unanswered: Mutex<String>,
     answer: Condvar,
@@ -261,6 +264,10 @@ impl Guest {
                     return;
                 }
                 assert_eq!(digest(&blob), l.digest);
+                if let Some(left) = self.cut_short.lock().unwrap().get_mut(l.digest).filter(|left| **left > 0) {
+                    *left -= 1;
+                    return;
+                }
                 self.install(l.digest)
             }
             Msg::CollectLayers(used) => {
@@ -390,6 +397,7 @@ impl Engine {
             protocol: AtomicU16::new(agent_protocol),
             layers: Mutex::default(),
             installed: Mutex::default(),
+            cut_short: Mutex::default(),
             unanswered: Mutex::default(),
             answer: Condvar::new(),
             collections: AtomicUsize::new(0),
@@ -463,9 +471,14 @@ impl Engine {
     /// `docker load` of `name:1`, with one layer of that name: into the
     /// store alone, not the guest.
     fn load(&self, name: &str) {
+        self.load_layers(name, &[name]);
+    }
+
+    fn load_layers(&self, name: &str, layers: &[&str]) {
         let mut archive = tar::Builder::new(Vec::new());
-        let manifest = json!([{"Config": "config.json", "RepoTags": [format!("{name}:1")], "Layers": ["layer.tar"]}]).to_string();
-        for (file, bytes) in [("config.json", config(&[name])), ("layer.tar", layer(name)), ("manifest.json", manifest.into_bytes())] {
+        let manifest = json!([{"Config": "config.json", "RepoTags": [format!("{name}:1")], "Layers": layers}]).to_string();
+        let files = [("config.json", config(layers)), ("manifest.json", manifest.into_bytes())];
+        for (file, bytes) in files.into_iter().chain(layers.iter().map(|l| (*l, layer(l)))) {
             let mut h = tar::Header::new_gnu();
             h.set_size(bytes.len() as u64);
             h.set_mode(0o644);
@@ -748,6 +761,25 @@ fn an_older_agents_removals_are_answered_at_once() {
     engine.ok("POST", "/containers/prune", b"");
     wait_until("the guest is told", || engine.guest.removed.lock().unwrap().len() == 1);
     assert!(engine.guest.waited.lock().unwrap().is_empty());
+}
+
+/// Several large layers at once can be too much for a small guest's memory.
+/// The kernel ends one's unpacking then, which is done again by itself.
+#[test]
+fn a_layer_cut_short_beside_others_is_unpacked_again_alone() {
+    let Some(engine) = Engine::start("memory", ctrs_proto::PROTOCOL) else { return };
+    engine.load_layers("big", &["one", "two", "three"]);
+    engine.guest.cut_short.lock().unwrap().extend([(layer_digest("two"), 1), (layer_digest("three"), 1)]);
+    engine.ok("POST", "/containers/create", json!({"Image": "big:1", "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes());
+    assert_eq!(["one", "two", "three"].map(|l| engine.guest.installs(l)), [1, 1, 1]);
+
+    // One that the guest has no memory for at all, and later has.
+    engine.load("huge");
+    let body = json!({"Image": "huge:1", "HostConfig": {"NetworkMode": "none"}}).to_string();
+    engine.guest.cut_short.lock().unwrap().insert(layer_digest("huge"), 2);
+    let (status, why) = engine.request("POST", "/containers/create", body.as_bytes());
+    assert!(status == 500 && why.contains("it was cut short twice; the guest may have too little free memory for it"), "{status} {why}");
+    engine.ok("POST", "/containers/create", body.as_bytes());
 }
 
 /// overlayfs stacks 500 directories, and a container's init layer is one.
