@@ -71,8 +71,9 @@ const ROOM: u64 = 256 << 10;
 /// what was answered as done is in it: a container that is not in its file is
 /// deleted with its data at the next start. `must` is for a change that has
 /// been made already, such as a removal: on a full disk it may use the room
-/// kept for it.
-pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<()> {
+/// kept for it. The answer is whether the new file is sure to outlast a power
+/// cut: it is in place and whole in any case.
+pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<bool> {
     let room = path.with_file_name("records.reserve");
     let tmp = path.with_extension("json.tmp");
     let write = || {
@@ -86,15 +87,14 @@ pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<
     if must && written.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) && std::fs::remove_file(&room).is_ok() {
         written = write();
     }
-    if written.is_ok() {
-        // The new file is in place and whole, whatever this says.
-        if let Err(e) = path.parent().map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all()) {
-            diag::warn!("a record file may be the one before after a power cut", file = path.display(), error = e);
-        }
-        // The file this one replaced has made room again.
-        let _ = keep_room(&room, ROOM.max(2 * json.len() as u64));
+    written?;
+    let lasting = path.parent().map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all());
+    if let Err(e) = &lasting {
+        diag::warn!("a record file may be the one before after a power cut", file = path.display(), error = e);
     }
-    written
+    // The file this one replaced has made room again.
+    let _ = keep_room(&room, ROOM.max(2 * json.len() as u64));
+    Ok(lasting.is_ok())
 }
 
 /// Has the disk keep what was written to `file` before anything written after
@@ -642,10 +642,10 @@ mod tests {
         // SAFETY: a valid NUL-terminated path.
         unsafe { libc::umount(at.as_ptr()) };
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(first, (Ok(()), b'1'));
+        assert_eq!(first, (Ok(true), b'1'));
         assert_eq!(refused, (Err(io::ErrorKind::StorageFull), b'1'));
         assert!(!left_behind, "the part that fitted takes up the disk");
-        assert_eq!(written, [(Ok(()), b'3'), (Ok(()), b'4'), (Ok(()), b'5')]);
+        assert_eq!(written, [(Ok(true), b'3'), (Ok(true), b'4'), (Ok(true), b'5')]);
         assert_eq!(refused_again, (Err(io::ErrorKind::StorageFull), b'5'));
     }
 }

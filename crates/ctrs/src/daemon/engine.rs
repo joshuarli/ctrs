@@ -1256,7 +1256,8 @@ enum Collecting {
 struct Saves {
     /// How many of the saves asked for it has.
     has: u64,
-    /// The file.
+    /// The file, or nothing when a power cut may still undo its last write:
+    /// the next save then writes it again, changed or not.
     json: Vec<u8>,
 }
 
@@ -2279,9 +2280,9 @@ impl Engine {
                 .collect();
             serde_json::to_vec(&containers)
         };
-        let json = json?;
-        if json != saved.json {
-            super::write_records(&self.records, &json, must)?;
+        let mut json = json?;
+        if json != saved.json && !super::write_records(&self.records, &json, must)? {
+            json.clear();
         }
         *saved = Saves { has: asked, json };
         Ok(())
@@ -4517,6 +4518,7 @@ impl Engine {
         while st.containers.get(id).is_some_and(|c| c.status == Status::Running) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
+                crate::diag::warn!("a container was still running 10 seconds after it was killed", id = &id[..12.min(id.len())]);
                 break;
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -5819,6 +5821,46 @@ mod record_compat_tests {
         std::fs::remove_file(root.join("containers.json")).unwrap();
         engine.try_save().unwrap();
         assert!(!root.join("containers.json").exists(), "the same file is written again");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder that can't be opened can't be flushed. The save is done all
+    /// the same, but the next one writes the file again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_a_power_cut_may_undo_is_written_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ctrs-save-again-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        engine.lock().containers.values_mut().next().unwrap().name = "renamed".into();
+        // SAFETY: a plain getter.
+        let uid = match unsafe { libc::geteuid() } {
+            0 => 65534,
+            own => own,
+        };
+        std::os::unix::fs::chown(&root, Some(uid), None).unwrap();
+        let mode = |mode| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        let saved = || {
+            let _ = std::fs::remove_file(root.join("containers.json"));
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                // SAFETY: changes how this thread alone is checked, and takes
+                // from root what lets it open every folder.
+                unsafe { libc::setfsuid(uid) };
+                engine.try_save()
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            root.join("containers.json").exists()
+        };
+        mode(0o300);
+        let unsure = [saved(), saved()];
+        mode(0o700);
+        assert_eq!((unsure, saved(), saved()), ([true, true], true, false));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

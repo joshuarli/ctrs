@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 273
+Next: 274
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -45,3 +45,12 @@ Next: 273
 - **Recommendation:** Hash the tar while it is unpacked, in the decoder's thread, and send the expected diff ID with the layer. Measure what the hash costs a pull first.
 - **Fix with:** none
 - **Effort:** M
+
+### CTRS-273 · P4 · Many volumes or networks changed at once each wait for the disk
+
+- **Area:** storage
+- **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
+- **Problem:** Each change writes its record file and waits twice for the disk, with the list locked, so a listing waits too. Containers changed at the same time share one write (`Saves` in engine.rs); volumes and networks don't. With 5 ms for each flush, `docker volume prune` of 100 volumes took 1.1 seconds, and 17 ms before the files were flushed.
+- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A prune can remove all it found and save once.
+- **Fix with:** none
+- **Effort:** S
