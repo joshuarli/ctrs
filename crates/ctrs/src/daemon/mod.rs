@@ -553,6 +553,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 
+    /// As below, where nothing can be mounted: the file that is written first
+    /// leads to /dev/full, until it is deleted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kept_room_is_given_up_only_for_what_is_done() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("ctrs-kept-room-{}", engine::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("containers.json");
+        let room = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(root.join("records.reserve")).unwrap());
+        write_records(&path, b"1", false).unwrap();
+        let kept = room();
+        std::os::unix::fs::symlink("/dev/full", root.join("containers.json.tmp")).unwrap();
+        let refused = write_records(&path, b"2", false).map_err(|e| e.kind());
+        assert_eq!((refused, std::fs::read(&path).unwrap(), room()), (Err(io::ErrorKind::StorageFull), b"1".to_vec(), kept));
+        // Held open, so that the new file can't get its number.
+        let _held = std::fs::File::open(root.join("records.reserve")).unwrap();
+        std::os::unix::fs::symlink("/dev/full", root.join("containers.json.tmp")).unwrap();
+        write_records(&path, b"3", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"3");
+        assert_ne!(room(), kept, "the room was not given up");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A removal has to be recorded on a full disk too: a container still on
     /// record came back empty at the next start, and started again. What is
     /// not made yet is refused there, and leaves that room alone.
@@ -570,7 +594,13 @@ mod tests {
         let at = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
         // SAFETY: valid NUL-terminated strings; no flags.
         let mounted = unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, c"size=2m".as_ptr().cast()) };
-        assert_eq!(mounted, 0, "{}", io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        if mounted != 0 && e.kind() == io::ErrorKind::PermissionDenied {
+            let _ = std::fs::remove_dir_all(&root);
+            eprintln!("skipped: this environment forbids mounts; the_kept_room_is_given_up_only_for_what_is_done ran");
+            return;
+        }
+        assert_eq!(mounted, 0, "{e}");
         let path = root.join("containers.json");
         let write = |text: u8, must| {
             let done = write_records(&path, &vec![text; 100 << 10], must).map_err(|e| e.kind());
