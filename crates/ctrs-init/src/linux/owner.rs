@@ -23,11 +23,19 @@ pub struct Records {
     id: String,
 }
 
-impl Records {
-    /// As the daemon that started this agent gave them; None from one that
-    /// predates this.
-    pub fn from_env() -> Option<Records> {
-        Some(Records { dir: std::env::var_os(ctrs_proto::RECORDS_DIR_ENV)?.into(), id: std::env::var(ctrs_proto::RECORDS_ID_ENV).ok()? })
+/// The engine that started this agent.
+#[derive(Debug, Clone)]
+pub struct Engine {
+    records: Records,
+    /// Why data without an owner looks like another engine's.
+    doubt: Option<String>,
+}
+
+impl Engine {
+    /// As its daemon gave it; None from one that predates this.
+    pub fn from_env() -> Option<Engine> {
+        let records = Records { dir: std::env::var_os(ctrs_proto::RECORDS_DIR_ENV)?.into(), id: std::env::var(ctrs_proto::RECORDS_ID_ENV).ok()? };
+        Some(Engine { records, doubt: std::env::var(ctrs_proto::RECORDS_DOUBT_ENV).ok() })
     }
 }
 
@@ -104,9 +112,12 @@ fn valid_id(id: &[u8]) -> bool {
 /// Refuses an engine whose records are not the ones the data under `root`
 /// belongs to. Changes nothing, so it can run before the data root's lock
 /// is waited for, and whoever holds it stopped.
-pub fn check(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
+pub fn check(root: &Path, engine: Option<&Engine>) -> io::Result<Hold> {
     let owner = read(root)?;
+    let doubt = engine.and_then(|e| e.doubt.as_deref());
+    let engine = engine.map(|e| &e.records);
     let dir = match (&owner, engine) {
+        (Owner::Nobody, Some(engine)) if holds_data(root)? => return unowned(root, engine, doubt),
         (Owner::Nobody, _) => return Ok(Hold::Own),
         // Its directory may have moved. Were it copied, both would have the
         // id, and the one the data was last used from has it.
@@ -114,7 +125,7 @@ pub fn check(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
         (Owner::Directory(dir), Some(e)) if same_dir(dir, &e.dir) => return Ok(Hold::HandedOver),
         (Owner::Engine(Records { dir, .. }) | Owner::Directory(dir), _) => dir,
     };
-    let (root_dir, file) = (root.display(), path(root));
+    let root_dir = root.display();
     let Some(engine) = engine else {
         return Err(io::Error::other(Refusal(format!(
             "{root_dir} holds the containers, layers and volumes of the engine with its records in {}, and this one did not say where its records are: it is older than its agent. Restart it",
@@ -134,22 +145,63 @@ pub fn check(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
             quoted(dir)
         )
     };
-    Err(io::Error::other(Refusal(format!(
-        "{who}. If they do belong to the records in {} (restored from a backup, say), hand them over with: echo {} > {}. That deletes nothing",
+    Err(refused(root, engine, &who, "restored from a backup, say"))
+}
+
+/// Data that no engine is recorded for, from before this was kept: the first
+/// engine's to take, unless its records say that it is another's.
+fn unowned(root: &Path, engine: &Records, doubt: Option<&str>) -> io::Result<Hold> {
+    let (root_dir, dir) = (root.display(), engine.dir.display());
+    let use_it = "To use them, start it with the CTRS_DATA_DIR of that engine: /root/.local/share/ctrs/data for one that ran as `sudo ctrs daemon`, /var/lib/ctrs/engine for the OpenRC service, unless it was set";
+    let (who, but) = match doubt {
+        None => return Ok(Hold::Own),
+        Some(ctrs_proto::DOUBT_UNMATCHED) => (
+            format!("{root_dir} holds containers that this engine's records in {dir} do not have, and none of those they do, so they look like another engine's. {use_it}"),
+            "another engine deleted this one's before, say",
+        ),
+        Some(_) => (
+            format!("{root_dir} holds containers, layers or volumes, and this engine never ran with its records in {dir}, so they look like another engine's. {use_it}"),
+            "what was there before was deleted, say",
+        ),
+    };
+    Err(refused(root, engine, &who, but))
+}
+
+/// The refusal of `engine`, with the way for it to have the data all the same.
+fn refused(root: &Path, engine: &Records, who: &str, but: &str) -> io::Error {
+    io::Error::other(Refusal(format!(
+        "{who}. If they do belong to the records in {} ({but}), hand them over with: echo {} > {}. That deletes nothing",
         engine.dir.display(),
         quoted(&engine.dir),
-        file.display()
-    ))))
+        path(root).display()
+    )))
+}
+
+/// Whether there is a container, a layer or a volume. Names with a dot are
+/// the agent's own: a lock, and what an unpack cut short left.
+fn holds_data(root: &Path) -> io::Result<bool> {
+    for of in ["containers", "layers", "volumes"] {
+        match std::fs::read_dir(root.join(of)) {
+            Ok(mut entries) => {
+                if entries.any(|e| e.is_ok_and(|e| !e.file_name().as_bytes().starts_with(b"."))) {
+                    return Ok(true);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 /// [`check`], under the data root's lock, and records this engine as the
 /// owner of data that has none, or whose records moved.
-pub fn take(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
+pub fn take(root: &Path, engine: Option<&Engine>) -> io::Result<Hold> {
     let hold = check(root, engine)?;
-    if let (Hold::Own, Some(engine)) = (hold, engine)
-        && read(root)? != Owner::Engine(engine.clone())
+    if let (Hold::Own, Some(Engine { records, .. })) = (hold, engine)
+        && read(root)? != Owner::Engine(records.clone())
     {
-        write(root, engine)?;
+        write(root, records)?;
     }
     Ok(hold)
 }
@@ -205,6 +257,18 @@ mod tests {
             std::fs::write(engine.dir.join(ctrs_proto::RECORDS_ID_FILE), format!("{}\n", engine.id)).unwrap();
             engine
         })
+    }
+
+    fn doubted(records: &Records, doubt: Option<&str>) -> Engine {
+        Engine { records: records.clone(), doubt: doubt.map(str::to_owned) }
+    }
+
+    fn check(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
+        super::check(root, engine.map(|r| doubted(r, None)).as_ref())
+    }
+
+    fn take(root: &Path, engine: Option<&Records>) -> io::Result<Hold> {
+        super::take(root, engine.map(|r| doubted(r, None)).as_ref())
     }
 
     fn refused(root: &Path, engine: Option<&Records>) -> String {
@@ -272,6 +336,35 @@ mod tests {
         std::fs::remove_file(root.join("owner")).unwrap();
         assert_eq!(take(&root, Some(&replaced)).unwrap(), Hold::Own);
         assert_eq!(read(&root).unwrap(), Owner::Engine(replaced));
+    }
+
+    /// Data from before owners were kept, and an engine whose records say
+    /// that it is another's: refused until handed over, and only while there
+    /// is data.
+    #[test]
+    fn a_doubt_refuses_data_without_an_owner() {
+        let (root, records) = scratch("doubt");
+        let a = records("a", 'a');
+        for (doubt, says) in [(ctrs_proto::DOUBT_NEW, "never ran with its records in"), (ctrs_proto::DOUBT_UNMATCHED, "do not have, and none of those they do")] {
+            let engine = doubted(&a, Some(doubt));
+            for data in ["containers/c", "layers/l", "volumes/v"] {
+                std::fs::create_dir_all(root.join(data)).unwrap();
+                let why = super::take(&root, Some(&engine)).unwrap_err().to_string();
+                assert!(why.contains(says) && why.contains(&format!("echo {} > {}. That deletes nothing", a.dir.display(), root.join("owner").display())), "{why}");
+                assert_eq!(read(&root).unwrap(), Owner::Nobody);
+                assert_eq!(take(&root, Some(&a)).unwrap(), Hold::Own, "without a doubt it is the engine's, as before");
+                assert_eq!(super::take(&root, Some(&engine)).unwrap(), Hold::Own, "and a doubt is no matter once it is");
+                std::fs::remove_file(root.join("owner")).unwrap();
+                std::fs::remove_dir(root.join(data)).unwrap();
+            }
+            std::fs::write(root.join("layers/.lock"), "").unwrap();
+            assert_eq!(super::check(&root, Some(&engine)).unwrap(), Hold::Own, "nothing there");
+            std::fs::create_dir(root.join("volumes/v")).unwrap();
+            std::fs::write(root.join("owner"), format!("{}\n", a.dir.display())).unwrap();
+            assert_eq!(super::take(&root, Some(&engine)).unwrap(), Hold::HandedOver);
+            std::fs::remove_file(root.join("owner")).unwrap();
+            std::fs::remove_dir(root.join("volumes/v")).unwrap();
+        }
     }
 
     #[test]

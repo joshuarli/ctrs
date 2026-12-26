@@ -15,7 +15,9 @@
 # 512 KiB chunk in the 2 s the daemon allows a client that takes nothing, get
 # all 8 MiB and 6 MiB.
 # Runs as root on a Linux host (a VM, or a privileged container) with a
-# private engine of its own, driven by `ctrs client`:
+# private engine of its own, driven by `ctrs client`. The engine's containers
+# go under /var/lib/ctrs, which has to hold none. Afterwards they are deleted,
+# if the engine is on record there as their owner:
 #
 #   BIN=<dir with ctrs and ctrs-init> sh tests/slow-reader.sh
 #
@@ -31,7 +33,15 @@ PAUSE=${PAUSE:-20}
 LIMIT_MIB=${LIMIT_MIB:-64}
 WAIT=${WAIT:-600}
 STALL_LIMIT=${STALL_LIMIT:-10}
+lib=/var/lib/ctrs
+for of in owner containers layers volumes; do
+  if [ -n "$(ls -A "$lib/$of" 2>/dev/null)" ]; then
+    echo "setup FAIL: $lib/$of is there; run this in a container or a VM without another engine's data"
+    exit 2
+  fi
+done
 work=$(mktemp -d "${TMPDIR:-/tmp}/slow-reader.XXXXXX") || exit 2
+work=$(cd "$work" && pwd -P) # as the engine is on record
 export CTRS_DATA_DIR="$work/data" CTRS_STATE_DIR="$work/state" CTRS_SOCKET="$work/ctrs.sock"
 unset DOCKER_HOST DOCKER_CONTEXT
 client() { "$BIN/ctrs" client "$@"; }
@@ -45,7 +55,14 @@ cleanup() {
   client rm -f sr-exec sr-attach sr-logs sr-stop sr-rm sr-restart sr-steady >/dev/null 2>&1 || true
   kill "$daemon" 2>/dev/null || true
   wait "$daemon" 2>/dev/null || true
-  if [ "${KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
+  if [ "${KEEP:-0}" = 1 ]; then echo "kept $work and $lib"; return; fi
+  # There was nothing before, and nobody but the owner puts anything there.
+  if [ "$(head -n 1 "$lib/owner" 2>/dev/null)" = "$work/data" ]; then
+    rm -rf --one-file-system /var/lib/ctrs/containers /var/lib/ctrs/layers /var/lib/ctrs/volumes /var/lib/ctrs/owner || echo "could not delete all of this run's data in $lib"
+  else
+    echo "left $lib as it is: this run's engine is not on record as its owner"
+  fi
+  rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'cleanup; trap - INT; kill -INT "$$"' INT

@@ -1626,6 +1626,8 @@ impl Engine {
             console_file: Some(console_file),
             #[cfg(target_os = "linux")]
             records: self.store.root().to_owned(),
+            #[cfg(target_os = "linux")]
+            found: self.has_recorded(std::path::Path::new("/var/lib/ctrs/containers")),
             kernel,
             ..Default::default()
         })
@@ -1691,6 +1693,20 @@ impl Engine {
         *link = Some(vm.clone());
         crate::diag::info!("VM booted", ms = t0.elapsed().as_millis(), cpus = cpus, memory_mib = ceiling >> 20);
         Ok(vm)
+    }
+
+    /// Whether a container in `dir` is in these records, which makes the data
+    /// this engine's. None without a sign either way: `dir` has none, or the
+    /// records have none that ran and so left a directory. One that is only
+    /// in `dir` is no sign, as `--rm` containers are never recorded.
+    #[cfg(target_os = "linux")]
+    fn has_recorded(&self, dir: &std::path::Path) -> Option<bool> {
+        let on_disk: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        let st = self.lock();
+        if on_disk.iter().any(|id| st.containers.contains_key(id)) {
+            return Some(true);
+        }
+        (!on_disk.is_empty() && st.containers.values().any(|c| c.started.is_some())).then_some(false)
     }
 
     /// Gives `f` the blob digest of every layer an image, a container, or a
