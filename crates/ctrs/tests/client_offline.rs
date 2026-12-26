@@ -790,7 +790,10 @@ fn help_names_plugins_and_hides_hidden_commands() {
     let dir = config.to_string_lossy().into_owned();
     let bin = config.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_ctrs"), bin.join("ctrs")).unwrap();
+    // By a process of its own: a program that another test starts meanwhile
+    // holds what this one has open for writing until it runs, and Linux runs
+    // no file that is open for writing ("Text file busy").
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_ctrs")).arg(bin.join("ctrs")).status().unwrap().success());
     std::os::unix::fs::symlink("ctrs", bin.join("ctrs-client")).unwrap();
     for (args, want) in [(&["help", "hello"][..], "hello plugin: help hello\n"), (&["--help", "hello"][..], "hello plugin: --help hello\n")] {
         let out = client_from(&bin.join("ctrs"), args, &[("DOCKER_CONFIG", &dir)]);
