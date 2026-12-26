@@ -1626,16 +1626,22 @@ impl Engine {
         if cfg!(target_os = "macos") {
             vm.listen(ctrs_proto::RELAY_DIAL_PORT, Box::new(super::ports::serve_relay_dial))?;
         }
-        // Everything else on the guest's disk belongs to containers that are gone.
-        let keep: Vec<String> = self.lock().containers.keys().cloned().collect();
-        vm.retain(&keep)?;
+        // Everything else on the guest's disk belongs to containers that are
+        // gone, or to those of a record file that can't be read, whose data
+        // must outlive the mistake.
+        if self.records_whole() {
+            let keep: Vec<String> = self.lock().containers.keys().cloned().collect();
+            vm.retain(&keep)?;
+        } else {
+            crate::diag::warn!("kept every container's data: some container records can't be read", records = self.records.display());
+        }
         // And every unpacked layer nothing uses. Skipped if what is used
         // can't be told, rather than deleting everything.
         match self.with_used_layers(|used| vm.retain_layers(used)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidInput => crate::diag::warn!("kept every unpacked layer", error = e),
             Ok(Err(e)) => return Err(e),
-            Err(e) => crate::diag::warn!("kept every unpacked layer: images unreadable", error = e),
+            Err(e) => crate::diag::warn!("kept every unpacked layer: what uses them can't be told", error = e),
         }
         self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling;
@@ -1647,13 +1653,16 @@ impl Engine {
 
     /// Gives `f` the blob digest of every layer an image, a container, or a
     /// pull, load, build or create under way uses (and those of the other
-    /// blobs they hold). An error, without running `f`, if the images can't
-    /// be read.
+    /// blobs they hold). An error, without running `f`, if the images or some
+    /// container records can't be read.
     ///
     /// Until `f` returns nobody can come to use another layer: a user holds
     /// it with a lease before it asks the guest for it, and a new container
     /// is recorded before its create's lease ends.
     fn with_used_layers<R>(&self, f: impl FnOnce(&[String]) -> R) -> io::Result<R> {
+        if !self.records_whole() {
+            return Err(io::Error::other("some container records can't be read"));
+        }
         self.store.with_kept(|mut used| {
             for c in self.lock().containers.values() {
                 used.extend(layers_of(c).map(str::to_owned));
@@ -1950,17 +1959,17 @@ impl Engine {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether every container has its record: not while a record file that
+    /// could not be read is kept, when a container's logs, writable layer or
+    /// image layers may look like nobody's.
+    fn records_whole(&self) -> bool {
+        !super::records_unread(&self.records)
+    }
+
     /// Restores saved containers. Ones that were running when the daemon
     /// stopped are recorded as exited, as Docker does without live restore.
     fn load(&self) -> io::Result<()> {
-        let mut saved: Vec<Saved> = match std::fs::read(&self.records) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                crate::diag::error!("ignoring unreadable container records", file = self.records.display(), error = e);
-                Vec::new()
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let mut saved: Vec<Saved> = super::read_records(&self.records)?;
         let now = SystemTime::now();
         if saved.iter().any(|s| s.spec.declared.image_target.is_none()) {
             match self.store.images() {
@@ -2027,7 +2036,7 @@ impl Engine {
                 st.containers.insert(s.id, c);
             }
             // Logs of containers that are gone (`--rm` ones are never saved).
-            if let Ok(dirs) = std::fs::read_dir(self.store.root().join("containers")) {
+            if self.records_whole() && let Ok(dirs) = std::fs::read_dir(self.store.root().join("containers")) {
                 for d in dirs.flatten() {
                     if !d.file_name().to_str().is_some_and(|n| st.containers.contains_key(n)) {
                         let _ = std::fs::remove_dir_all(d.path());
@@ -5344,7 +5353,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Declared, Saved};
+    use super::{Declared, Engine, Saved, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -5396,6 +5405,48 @@ mod record_compat_tests {
         for key in ["binds", "volumes_from", "image_manifest", "image_target"] {
             assert!(none.get(key).is_none(), "{key} is left out when there is none, so such a record is what an older engine wrote");
         }
+    }
+
+    /// An engine started without a VM on a store in `root`.
+    fn engine(root: &std::path::Path) -> std::sync::Arc<Engine> {
+        let engine = Engine::boot(ctrs_image::Store::open(root).unwrap()).unwrap();
+        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        engine
+    }
+
+    #[test]
+    fn records_that_cannot_be_read_delete_nothing_and_are_kept() {
+        let root = std::env::temp_dir().join(format!("ctrs-unread-records-{}", random_hex(8)));
+        let id = "a".repeat(64);
+        let logs = root.join("containers").join(&id);
+        std::fs::create_dir_all(&logs).unwrap();
+        let whole = records(json!({}));
+        for (n, cut) in [(1, whole.len() / 2), (2, 0)] {
+            std::fs::write(root.join("containers.json"), &whole[..cut]).unwrap();
+            for kind in ["volumes", "networks"] {
+                std::fs::write(root.join(format!("{kind}.json")), "[{").unwrap();
+            }
+            let engine = engine(&root);
+            assert!(logs.is_dir(), "the logs of a container whose record can't be read were deleted");
+            assert!(engine.lock().containers.is_empty());
+            assert!(!engine.records_whole(), "the guest would be told to delete every container's data");
+            assert!(engine.with_used_layers(|_| ()).is_err(), "the guest would be told to delete their layers");
+            engine.save();
+            let kept = root.join(if n == 1 { "containers.json.unreadable".to_owned() } else { format!("containers.json.unreadable.{n}") });
+            assert_eq!(std::fs::read(kept).unwrap(), &whole[..cut], "what could not be read is kept as it was");
+            assert_eq!(std::fs::read(root.join("containers.json")).unwrap(), b"[]");
+            assert!(root.join("volumes.json.unreadable").is_file() && root.join("networks.json.unreadable").is_file());
+        }
+        // Put back whole, with nothing left aside, it is as it was.
+        std::fs::write(root.join("containers.json"), &whole).unwrap();
+        for f in ["containers.json.unreadable", "containers.json.unreadable.2"] {
+            assert!(!engine(&root).records_whole());
+            std::fs::remove_file(root.join(f)).unwrap();
+        }
+        let engine = engine(&root);
+        assert!(engine.records_whole() && engine.lock().containers.contains_key(&id) && logs.is_dir());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

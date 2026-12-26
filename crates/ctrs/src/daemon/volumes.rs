@@ -47,14 +47,7 @@ pub struct Volumes {
 impl Volumes {
     pub fn load(root: &std::path::Path) -> io::Result<Volumes> {
         let path = root.join("volumes.json");
-        let list = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                crate::diag::error!("ignoring unreadable volume records", file = path.display(), error = e);
-                Vec::new()
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let list = super::read_records(&path)?;
         Ok(Volumes { list, path })
     }
 
