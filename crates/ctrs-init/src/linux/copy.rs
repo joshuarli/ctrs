@@ -1,7 +1,7 @@
 //! `docker cp`: files into and out of containers, one vsock connection per
 //! copy. Each copy runs in a forked child, so a large archive never stalls
 //! the event loop. The child chroots into the container (its live root, or a
-//! private mount of its layers when it is not running), so links resolve
+//! private mount of its layers and volumes when it is not running), so links resolve
 //! inside the container and nothing outside it is reachable.
 
 use std::fs;
@@ -109,7 +109,8 @@ fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) ->
             // SAFETY: unshare with a valid flag.
             sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
             sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)?;
-            container::mount_rootfs(paths, spec.id, spec.layers)?
+            container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
+            std::path::PathBuf::from(".")
         }
     };
     let c = sys::cstr(&root)?;
@@ -958,11 +959,91 @@ mod tests {
         fs::write(&wire, archive).unwrap();
         let mut conn = fs::OpenOptions::new().read(true).write(true).open(&wire).unwrap();
         let mut frame = Vec::new();
-        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), flags, &[] as &[&str], owner);
+        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), flags, &[] as &[&str], owner, &[] as &[&str]);
         let Ok(Msg::Copy(spec)) = ctrs_proto::decode(&frame) else { panic!() };
         let result = copy_in(&mut conn, &spec);
         let _ = fs::remove_file(&wire);
         result
+    }
+
+    /// One copy with the container `c1`, not running, as the agent's child
+    /// serves it: what it answered.
+    fn copy_with_stopped(paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
+        let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut frame = Vec::new();
+        ctrs_proto::encode_copy(&mut frame, op, "c1", path, 0, &[format!("sha256:{}", "a".repeat(64))], "", mounts);
+        // SAFETY: the child serves the copy and exits without returning.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // As the agent does, whose working directory is the layer store.
+            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths));
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(served.is_err().into()) };
+        }
+        drop(guest);
+        let mut answer = Vec::new();
+        (&host).write_all(&frame).unwrap();
+        let _ = (&host).write_all(archive);
+        host.shutdown(std::net::Shutdown::Write).unwrap();
+        // One that refused may not have read the archive, which resets it.
+        let _ = (&host).read_to_end(&mut answer);
+        // SAFETY: plain waitpid on the child just forked.
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        answer
+    }
+
+    /// `docker cp` to or from a volume of a container that is not running
+    /// used the root below the volume: the copy said it worked, and the
+    /// file was in no volume.
+    #[test]
+    fn a_stopped_containers_volumes_and_binds_take_part_in_a_copy() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root for overlayfs");
+            eprintln!("skipped: needs root for overlayfs");
+            return;
+        }
+        let d = scratch("stopped").canonicalize().unwrap();
+        let paths = Paths { layers: d.join("layers"), containers: d.join("containers"), cgroup: d.join("cgroup"), handed_over: false };
+        let layer = paths.layers.join("a".repeat(64));
+        fs::create_dir_all(layer.join("data")).unwrap();
+        fs::create_dir(layer.join("tmp")).unwrap();
+        fs::write(layer.join("data/seed"), "the image's").unwrap();
+        std::os::unix::fs::symlink("/data", layer.join("link")).unwrap();
+        fs::write(paths.layers.join(format!("{}.done", "a".repeat(64))), "").unwrap();
+        fs::create_dir(d.join("host")).unwrap();
+        let volume = d.join("volumes/v/_data");
+        let mounts = [
+            format!("{}\t/data\tcreate,copyup", volume.display()),
+            // Shared, with nothing to share it with here.
+            format!("{}\t/host\trshared", d.join("host").display()),
+            "\t/tmp\ttmpfs,size=64k".to_owned(),
+        ];
+        let archive = {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(8);
+            b.append_data(&mut h, "file", &b"precious"[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+        let mut done = Vec::new();
+        Msg::CopyDone.encode(&mut done);
+        for path in ["/data", "/host", "/tmp"] {
+            let answer = copy_with_stopped(&paths, copy_op::IN, if path == "/data" { "/link" } else { path }, &mounts, &archive);
+            assert_eq!(String::from_utf8_lossy(&answer), String::from_utf8_lossy(&done), "{path}");
+        }
+        assert_eq!(fs::read_to_string(volume.join("file")).unwrap(), "precious");
+        assert_eq!(fs::read_to_string(volume.join("seed")).unwrap(), "the image's", "a new volume is filled first, as at a start");
+        assert_eq!(fs::read_to_string(d.join("host/file")).unwrap(), "precious");
+        let upper = paths.containers.join("c1/upper");
+        assert!(!upper.join("data/file").exists() && !upper.join("host/file").exists(), "nothing went below the mounts");
+        assert!(upper.join("tmp/file").exists(), "a tmpfs is not there before the start");
+
+        fs::write(volume.join("backup"), "of the volume").unwrap();
+        let out = copy_with_stopped(&paths, copy_op::OUT, "/data/backup", &mounts, &[]);
+        assert!(out.windows(13).any(|w| w == b"of the volume"), "{}", String::from_utf8_lossy(&out));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// An archive whose members name owners: a set-user-ID file, a hard

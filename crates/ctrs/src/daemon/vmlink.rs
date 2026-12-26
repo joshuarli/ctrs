@@ -711,6 +711,11 @@ impl VmLink {
         Ok(CopyPortStream { file, _vsock: vsock })
     }
 
+    /// Whether the agent mounts a stopped container's volumes for a copy.
+    pub fn copies_into_volumes(&self) -> bool {
+        self.agent_protocol >= ctrs_proto::COPY_MOUNTS_SINCE
+    }
+
     /// Whether the agent frees unused layers while it runs. An older one
     /// does only when it starts (`retain_layers`).
     pub fn collects_layers(&self) -> bool {

@@ -456,7 +456,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             prepared.shm = Shm::Bind(sys::cstr(&shm).map_err(cleanup)?);
         }
     }
-    prepared.mounts = parse_mounts(&paths.layers, image_mounts, spec.id, spec.mounts).map_err(cleanup)?;
+    prepared.mounts = parse_mounts(&paths.layers, image_mounts, spec.id, spec.mounts.iter()).map_err(cleanup)?;
     // A network namespace of its own gets Docker's two defaults: any port
     // and ping without root. Host networking, and `--network container:`
     // (that container already has them), keep what they have.
@@ -756,6 +756,28 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
     let opts = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
     sys::mount(c"overlay", &sys::cstr(&rootfs)?, c"overlay", 0, Some(&CString::new(opts)?))?;
     Ok(rootfs)
+}
+
+/// Mounts the root of a container that is not running and, in it, what its
+/// program would see mounted there, and makes it the working directory: a
+/// `docker cp` reaches its volumes as in a running one. For a process in a
+/// mount namespace of its own, whose end undoes it all. A tmpfs is left out,
+/// as on Docker: what is copied into one would be gone with this process.
+pub fn mount_stopped(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: StrList<'_>) -> io::Result<()> {
+    let rootfs = mount_rootfs(paths, id, image_layers)?;
+    // Nothing here is anyone's peer, so a bind's propagation says nothing.
+    let lines: Vec<String> = mounts.iter().filter(|m| !Entry::parse(m).is_ok_and(|e| e.has("tmpfs"))).map(without_propagation).collect();
+    let mounts = parse_mounts(&paths.layers, &mut ImageMounts::new(super::volmount::IMAGES), id, lines.iter().map(String::as_str))?;
+    chdir(&sys::cstr(&rootfs)?)?;
+    let root = inroot::open_root(Path::new("."))?;
+    let image = if mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
+    for m in &mounts {
+        apply_mount(root.as_fd(), image.as_ref().map(|f| f.as_fd()), m).map_err(|e| match e {
+            MountFailure::Bind(why) => io::Error::other(why),
+            MountFailure::Step(e) => io::Error::new(e.kind(), format!("mount /{}: {e}", m.target.to_string_lossy())),
+        })?;
+    }
+    Ok(())
 }
 
 /// Why an exec did not start.
@@ -1357,9 +1379,9 @@ impl<'a> Entry<'a> {
 /// first; after those (empty without a driver) may come a subpath of the
 /// volume to mount instead of all of it, as an image may have after its
 /// layers.
-fn parse_mounts(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, list: StrList<'_>) -> io::Result<Vec<Mount>> {
-    let mut out = Vec::with_capacity(list.len());
-    for m in list.iter() {
+fn parse_mounts<'a>(layer_store: &Path, image_mounts: &mut ImageMounts, id: &str, list: impl Iterator<Item = &'a str>) -> io::Result<Vec<Mount>> {
+    let mut out = Vec::new();
+    for m in list {
         let e = Entry::parse(m)?;
         let (src, flags) = (e.source, &e.flags);
         let ro = e.has("ro");
@@ -1468,6 +1490,15 @@ fn refresh_mac_path(src: &str) {
 }
 
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
+
+/// A `mounts` line without its propagation flags.
+fn without_propagation(line: &str) -> String {
+    let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+    if let Some(flags) = fields.get_mut(2) {
+        *flags = flags.split(',').filter(|f| !PROPAGATIONS.contains(f)).collect::<Vec<_>>().join(",");
+    }
+    fields.join("\t")
+}
 
 /// Docker's check before a shared or slave bind: the source must be on a
 /// shared mount (or a slave one, for `slave`), or there is nothing to

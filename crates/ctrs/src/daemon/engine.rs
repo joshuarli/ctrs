@@ -3692,10 +3692,21 @@ impl Engine {
         self.lock_networks().allocate6(&n.name, super::network::parse_ip6(want), &avoid).map_err(Error::Conflict)
     }
 
-    /// Opens a `docker cp` session with the guest for a container, running
-    /// or not: the request frame is sent, the caller does the rest.
+    /// Opens a copy session with the guest for a container, running or not:
+    /// the request frame is sent, the caller does the rest. Of a container
+    /// that is not running it reaches the root alone, without its volumes.
     pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
-        let (id, layers, user) = {
+        self.open_copy(key, op, path, flags, owner, false)
+    }
+
+    /// [`Engine::copy`] for `docker cp`, which reaches the volumes and binds
+    /// of a container that is not running too.
+    pub fn copy_mounted(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
+        self.open_copy(key, op, path, flags, owner, true)
+    }
+
+    fn open_copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner, mounted: bool) -> Result<ctrs_vmm::VsockStream, Error> {
+        let (id, layers, user, mounts, running) = {
             let st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get(&id);
@@ -3704,12 +3715,18 @@ impl Engine {
                 CopyOwner::Archive => String::new(),
                 CopyOwner::ContainerUser => c.map(|c| c.spec.user.clone()).unwrap_or_default(),
             };
-            (id, layers, user)
+            // A running container's too: it may end before the guest looks.
+            let mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            let running = c.is_some_and(|c| c.status == Status::Running);
+            (id, layers, user, mounts, running)
         };
         let vm = self.vm()?;
+        if !running && !mounts.is_empty() && op == ctrs_proto::copy_op::IN && !vm.copies_into_volumes() {
+            return Err(Error::Conflict("the VM that is running is older than this ctrs, and would lose what is copied into a volume of a stopped container: start the container first, or restart ctrs".into()));
+        }
         let stream = vm.connect(ctrs_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user);
+        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user, &mounts);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(stream)
     }

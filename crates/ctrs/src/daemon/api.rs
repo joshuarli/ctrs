@@ -4888,7 +4888,7 @@ fn path_stat_header(e: &ctrs_proto::FsEntry<'_>, link: &str) -> String {
 fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
     let path = req.query("path").unwrap_or("/");
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
-    let stream = match engine.copy(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
+    let stream = match engine.copy_mounted(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
@@ -4933,7 +4933,7 @@ enum Unsent {
 
 /// Opens the guest's copy into `id` and sends it the tar `archive` is.
 fn upload(engine: &Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, archive: &mut dyn io::Read) -> Result<ctrs_vmm::VsockStream, Unsent> {
-    let stream = engine.copy(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
+    let stream = engine.copy_mounted(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
     let mut to_guest = std::fs::File::from(stream.fd.try_clone().map_err(Unsent::Send)?);
     send_chunks(archive, &mut to_guest).map_err(Unsent::Send)?;
     Ok(stream)
