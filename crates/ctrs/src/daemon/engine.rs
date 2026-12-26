@@ -4483,12 +4483,15 @@ impl Engine {
     }
 
     /// Forgets a volume and has the guest delete its data; false if there
-    /// was no such volume. Data that stays is logged and reported
+    /// was no such volume, or a container uses it: a removed container's
+    /// anonymous volume can be another's too (`--volumes-from`), and stays
+    /// then, as Docker's does. Data that stays is logged and reported
     /// ([`Engine::left_behind`]), now or when the guest answers.
     fn forget_volume(&self, name: &str) -> bool {
         {
             let mut left = self.lock_left_behind();
-            if !self.lock_volumes().forget(name) {
+            let mut volumes = self.lock_volumes();
+            if !self.volume_users(name).is_empty() || !volumes.forget(name) {
                 return false;
             }
             left.deleting(name);
@@ -5532,6 +5535,43 @@ mod record_compat_tests {
         engine.close_stdin(&id, next).unwrap();
         assert_eq!(held(), (b"two".to_vec(), true));
         drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker run --volumes-from first`, then `docker rm -v first`, or the
+    /// end of a `first` with `--rm`: the data went with it.
+    #[test]
+    fn a_volume_another_container_uses_outlives_its_first_container() {
+        let root = std::env::temp_dir().join(format!("ctrs-shared-volume-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let (first, second) = ("a".repeat(64), "b".repeat(64));
+        let mut both: Vec<Value> = [&first, &second].map(|id| {
+            let mut one: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+            (one[0]["id"], one[0]["name"]) = (json!(id), json!(id[..3]));
+            one[0].take()
+        }).into();
+        both[0]["spec"]["anon_volumes"] = json!(["data"]);
+        both[1]["spec"]["volumes"] = json!(["data"]);
+        for by_exit in [false, true] {
+            std::fs::write(root.join("containers.json"), json!(both).to_string()).unwrap();
+            let engine = engine(&root);
+            engine.volume_ensure("data", Value::Null, true).unwrap();
+            if by_exit {
+                let mut st = engine.lock();
+                let c = st.containers.get_mut(&first).unwrap();
+                (c.status, c.spec.auto_remove) = (Status::Running, true);
+                drop(st);
+                engine.on_event(Event::Exited { id: &first, code: 0, oom: false });
+            } else {
+                // Without a guest to delete the container's files.
+                assert!(engine.remove(&first, false, true).is_err());
+            }
+            assert!(!engine.lock().containers.contains_key(&first));
+            assert!(engine.volume_get("data").is_some(), "the second container lost its data");
+            let _ = engine.remove(&second, false, false);
+            engine.volume_remove("data", false).unwrap();
+            assert!(engine.volume_get("data").is_none(), "nothing uses it now");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
