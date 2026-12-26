@@ -539,6 +539,9 @@ fn info_fields(engine: &Engine) -> Value {
         "KernelVersion": kernel_version(),
         "NCPU": engine.cpus(),
         "MemTotal": mem_total,
+        // Compose asks for the events from this moment on, and `compose up`
+        // that stays attached fails without it.
+        "SystemTime": super::time::rfc3339(std::time::SystemTime::now()),
         "DockerRootDir": "/var/lib/ctrs",
         "CgroupDriver": "cgroupfs",
         "CgroupVersion": "2",

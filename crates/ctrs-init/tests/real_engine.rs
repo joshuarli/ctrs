@@ -1,7 +1,9 @@
-//! CTRS-265: an engine started with another data directory deletes nothing
-//! of the one whose containers, layers and volumes are on the machine. Real
-//! daemons and the real agent, in namespaces of their own with an empty
+//! Real daemons and the real agent, in namespaces of their own with an empty
 //! /var/lib/ctrs, so nothing of the machine's is touched. Needs root.
+//!
+//! CTRS-265: an engine started with another data directory deletes nothing
+//! of the one whose containers, layers and volumes are on the machine.
+//! The others test what Compose relies on.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -77,6 +79,27 @@ fn private_dirs() -> PathBuf {
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
     }
     scratch
+}
+
+/// Compose reads the engine's time and asks for the events since then.
+/// Without it a `compose up` that stays attached fails.
+#[test]
+fn info_has_the_engines_time() {
+    in_namespaces("info_has_the_engines_time", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        let said = |v: &str, key: &str| v.split(&format!("\"{key}\":\"")).nth(1).and_then(|rest| rest.split('"').next()).map(str::to_owned);
+        let of_event = || {
+            a.ok("POST", "/volumes/create", r#"{"Name":"v"}"#);
+            let made = said(&a.ok("GET", "/volumes/v", ""), "CreatedAt").unwrap();
+            a.ok("DELETE", "/volumes/v", "");
+            made[..19].to_owned()
+        };
+        let before = of_event();
+        let time = said(&a.ok("GET", "/info", ""), "SystemTime").expect("the engine reports its time");
+        let after = of_event();
+        assert!(time.ends_with('Z') && *before <= time[..19] && time[..19] <= *after, "{before} {time} {after}");
+        a.stop();
+    });
 }
 
 fn owned_data(daemon: &Path, scratch: &Path) {

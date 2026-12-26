@@ -115,7 +115,7 @@ Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *
 | Unit/integration | `cargo test --workspace` |
 | Engine round-trip | `conformance/smoke.sh` |
 | Layer collection | `cargo test -p ctrs --test layer_collection` (the daemon, a registry and a guest agent played by the test; Linux, root), `ctrs-init` `layers::tests` and `copy` tests |
-| Two data directories on a Linux host | `cargo test -p ctrs-init --test two_data_directories` (real daemons and agent in namespaces of their own; root), `ctrs-init` `owner::tests` |
+| Two data directories on a Linux host | `cargo test -p ctrs-init --test real_engine data` (real daemons and agent in namespaces of their own; root), `ctrs-init` `owner::tests` |
 | API conformance | `conformance/run.sh` + fixtures (D1) |
 | Docker-CLI e2e | `tests/e2e.sh` (adapted to scratch env in CTRS-08) |
 | Native client | `cargo test -p ctrs --test client_offline` (fake engine, Docker CLI 29.10.0 answers in `tests/client/expected/`); `tests/client/run.py` four cells — needs a reference and a ctrs engine |
