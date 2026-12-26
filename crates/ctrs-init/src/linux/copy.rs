@@ -125,28 +125,65 @@ fn own_mounts() -> io::Result<()> {
 
 /// Makes the container's root this process's `/`.
 fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
-    let root = match running.iter().find(|(id, _)| *id == spec.id) {
-        // An export is the container's own filesystem, without its mounts:
-        // the overlay the agent mounted for it.
-        Some(_) if spec.op == copy_op::EXPORT => paths.containers.join(spec.id).join("rootfs"),
-        // Through /proc the root shows the container's mounts (volumes) too.
-        Some((_, pid)) => std::path::PathBuf::from(format!("/proc/{pid}/root")),
-        None => {
-            if spec.layers.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "no such container"));
-            }
-            own_mounts()?;
-            container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
-            std::path::PathBuf::from(".")
+    // The host lets one copy at a time mount the root of a stopped container,
+    // but several into a running one, which may end meanwhile. Two overlays
+    // must not write to one layer: whoever writes holds its directory until
+    // this process ends, and whoever mounts it waits for that.
+    let writes = spec.op == copy_op::IN;
+    let upper = fs::File::open(paths.containers.join(spec.id).join("upper")).ok();
+    let pid = running.iter().find(|(id, _)| *id == spec.id).map(|(_, pid)| *pid);
+    if let (Some(upper), true, true) = (&upper, writes, pid.is_some()) {
+        upper.lock_shared()?;
+    }
+    if !pid.map_or(Ok(false), |pid| in_live_root(spec, pid, paths))? {
+        if spec.layers.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such container"));
         }
-    };
-    let c = sys::cstr(&root)?;
+        if let Some(upper) = &upper {
+            upper.lock()?;
+        }
+        own_mounts()?;
+        container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
+    }
+    if writes {
+        std::mem::forget(upper);
+    }
     // SAFETY: valid NUL-terminated paths.
     unsafe {
-        sys::check(libc::chroot(c.as_ptr()) as _, "chroot")?;
+        sys::check(libc::chroot(c".".as_ptr()) as _, "chroot")?;
         sys::check(libc::chdir(c"/".as_ptr()) as _, "chdir")?;
     }
     Ok(())
+}
+
+/// How long the agent may take to undo the mounts of a container that ended.
+const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// Makes the root of a container that ran when it was last looked at the
+/// working directory. False: it has ended since, and the agent has undone its
+/// mounts.
+fn in_live_root(spec: &CopySpec<'_>, pid: libc::pid_t, paths: &Paths) -> io::Result<bool> {
+    let base = paths.containers.join(spec.id);
+    let rootfs = base.join("rootfs");
+    let dev = |path: &std::path::Path| fs::metadata(path).map(|m| m.dev()).ok();
+    // The overlay the agent mounted for it is another filesystem.
+    let mounted = |at: &std::path::Path| dev(at).is_some_and(|at| dev(&base).is_some_and(|under| at != under));
+    // An export is the container's own filesystem, without its mounts.
+    // Through /proc the root shows those (volumes) too.
+    let entered = if spec.op == copy_op::EXPORT { std::env::set_current_dir(&rootfs).is_ok_and(|()| mounted(std::path::Path::new("."))) } else { std::env::set_current_dir(format!("/proc/{pid}/root")).is_ok() };
+    if entered {
+        return Ok(true);
+    }
+    // Where the agent works, and a mount of layers finds them.
+    std::env::set_current_dir(&paths.layers)?;
+    let deadline = std::time::Instant::now() + UNMOUNT_WAIT;
+    while mounted(&rootfs) {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "it has just ended, and its root is still mounted: try again"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(false)
 }
 
 /// The most an archive unpacked via `docker cp` may total. The host is the
@@ -1235,6 +1272,10 @@ mod tests {
     /// One copy with the container `c1`, not running, as the agent's child
     /// serves it: what it answered.
     fn copy_with_stopped(paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
+        copy_while(&[], paths, op, path, mounts, archive)
+    }
+
+    fn copy_while(running: &[(&str, libc::pid_t)], paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
         let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut frame = Vec::new();
         ctrs_proto::encode_copy(&mut frame, op, "c1", path, 0, &[format!("sha256:{}", "a".repeat(64))], "", mounts);
@@ -1242,7 +1283,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         if child == 0 {
             // As the agent does, whose working directory is the layer store.
-            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths, std::os::unix::process::parent_id()));
+            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), running, paths, std::os::unix::process::parent_id()));
             // SAFETY: ends the child at once.
             unsafe { libc::_exit(served.is_err().into()) };
         }
@@ -1256,6 +1297,57 @@ mod tests {
         // SAFETY: plain waitpid on the child just forked.
         unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
         answer
+    }
+
+    /// The agent forks for a copy before it hears that the container has
+    /// ended, or ends it before the copy looks: the copy was refused, and an
+    /// export could have been an empty archive.
+    #[test]
+    fn a_copy_as_the_container_ends_is_one_from_a_stopped_one() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root for overlayfs");
+            eprintln!("skipped: needs root for overlayfs");
+            return;
+        }
+        let d = scratch("ending").canonicalize().unwrap();
+        let paths = Paths { layers: d.join("layers"), containers: d.join("containers"), cgroup: d.join("cgroup"), handed_over: false };
+        let layer = paths.layers.join("a".repeat(64));
+        fs::create_dir_all(layer.join("data")).unwrap();
+        fs::write(layer.join("data/seed"), "the image's").unwrap();
+        fs::write(paths.layers.join(format!("{}.done", "a".repeat(64))), "").unwrap();
+        fs::create_dir_all(paths.containers.join("c1/rootfs")).unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let pid = ended.id() as libc::pid_t;
+        // SAFETY: waits for the child just started, without reaping it, and fills a siginfo_t here.
+        assert_eq!(unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut std::mem::zeroed(), libc::WEXITED | libc::WNOWAIT) }, 0);
+        for (op, path) in [(copy_op::OUT, "/data/seed"), (copy_op::EXPORT, "")] {
+            let out = copy_while(&[("c1", pid)], &paths, op, path, &[], b"");
+            assert!(out.windows(11).any(|w| w == b"the image's"), "op {op}: {}", String::from_utf8_lossy(&out));
+        }
+
+        // Its root is still mounted, or is again: a second mount would share
+        // its writable layer.
+        let rootfs = paths.containers.join("c1/rootfs");
+        let at = sys::cstr(&rootfs).unwrap();
+        // SAFETY: valid NUL-terminated strings; tmpfs takes no data here.
+        assert_eq!(unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) }, 0, "{}", io::Error::last_os_error());
+        let refused = copy_while(&[("c1", pid)], &paths, copy_op::OUT, "/data/seed", &[], b"");
+        assert!(refused.windows(16).any(|w| w == b"is still mounted"), "{}", String::from_utf8_lossy(&refused));
+        sys::umount(&rootfs).unwrap();
+
+        // Another copy still writes to it.
+        let upper = fs::File::open(paths.containers.join("c1/upper")).unwrap();
+        upper.lock_shared().unwrap();
+        std::thread::scope(|s| {
+            let copy = s.spawn(|| copy_while(&[("c1", pid)], &paths, copy_op::OUT, "/data/seed", &[], b""));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!copy.is_finished(), "two overlays over one writable layer");
+            drop(upper);
+            assert!(copy.join().unwrap().windows(11).any(|w| w == b"the image's"));
+        });
+        ended.wait().unwrap();
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// `docker cp` to or from a volume of a container that is not running
