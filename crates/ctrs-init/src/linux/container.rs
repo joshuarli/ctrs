@@ -18,6 +18,7 @@ use super::inroot::{self, Last};
 use super::layers;
 use super::net::{self, Bridges};
 use super::sys::{self, CLONE_INTO_CGROUP, CloneArgs, Received, child_fail};
+use super::trash::Trash;
 use super::volmount::ImageMounts;
 
 /// Capabilities a container keeps; Docker's default set. All others are
@@ -361,7 +362,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     let undo = Teardown { base: base.clone(), rootfs: rootfs.clone(), cgroup: cgroup.clone(), remove, kill_rest: shares_pid_ns };
     // A restart that fails must not take the stopped container's files with it.
     let cleanup = |e: io::Error| {
-        undo_now(&undo, remove);
+        undo_now(&undo);
+        if remove {
+            let _ = fs::remove_dir_all(&undo.base);
+        }
         e
     };
     // A previous run may have left sub-cgroups (Kubernetes, Docker in
@@ -952,8 +956,9 @@ pub fn oom_killed(p: &Process) -> bool {
 /// namespace (a container started with `--network container:`). Only then
 /// are its veths deleted here, or they would live on with that namespace
 /// and keep its address. Otherwise the next container to be plugged in
-/// deletes them (see `net::retire`).
-pub fn teardown(p: &Process, netns_shared: bool) {
+/// deletes them (see `net::retire`). `delete` gets the directory of a
+/// container that goes with its exit.
+pub fn teardown(p: &Process, netns_shared: bool, delete: impl FnOnce(&Path)) {
     if netns_shared {
         for v in &p.veths {
             let _ = net::detach(v);
@@ -962,7 +967,10 @@ pub fn teardown(p: &Process, netns_shared: bool) {
         net::retire(&p.veths);
     }
     if let Some(t) = &p.teardown {
-        undo_now(t, t.remove);
+        undo_now(t);
+        if t.remove {
+            delete(&t.base);
+        }
     }
 }
 
@@ -984,7 +992,7 @@ fn remove_cgroup(dir: &std::path::Path) {
     let _ = fs::remove_dir(dir);
 }
 
-fn undo_now(t: &Teardown, remove_files: bool) {
+fn undo_now(t: &Teardown) {
     let _ = sys::umount_lazy(&t.rootfs);
     if let Some(id) = t.base.file_name() {
         remove_run_dir(&PathBuf::from("/run/ctrs").join(id));
@@ -993,9 +1001,6 @@ fn undo_now(t: &Teardown, remove_files: bool) {
         kill_cgroup(&t.cgroup);
     }
     remove_cgroup(&t.cgroup);
-    if remove_files {
-        let _ = fs::remove_dir_all(&t.base);
-    }
 }
 
 /// Deletes a container's runtime files, unmounting a shareable /dev/shm
@@ -1009,9 +1014,9 @@ fn remove_run_dir(dir: &Path) {
 /// Where volumes live: `<name>/_data` under it.
 pub const VOLUMES: &str = "/var/lib/ctrs/volumes";
 
-/// Deletes the data of the volume `name` under `volumes`. An error leaves
-/// some or all of it.
-pub fn remove_volume(volumes: &str, name: &str) -> io::Result<()> {
+/// The directory of the volume `name` under `volumes`, with nothing mounted
+/// in the way of its deletion. An error leaves all of it.
+pub fn volume_to_remove(volumes: &str, name: &str) -> io::Result<PathBuf> {
     // Docker's rule for volume names: [a-zA-Z0-9][a-zA-Z0-9_.-]*
     let valid = name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
@@ -1024,18 +1029,14 @@ pub fn remove_volume(volumes: &str, name: &str) -> io::Result<()> {
     if !super::volmount::release(&data) {
         return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{data} is still mounted; nothing was deleted")));
     }
-    match fs::remove_dir_all(Path::new(volumes).join(name)) {
-        // No container ever used it.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        done => done,
-    }
+    Ok(Path::new(volumes).join(name))
 }
 
-pub fn remove(paths: &Paths, id: &str) {
+pub fn remove(paths: &Paths, id: &str, trash: &mut Trash) {
     if valid_id(id).is_ok() {
         let base = paths.containers.join(id);
         let _ = sys::umount_lazy(&base.join("rootfs"));
-        let _ = fs::remove_dir_all(base);
+        let _ = trash.remove(&base);
     }
 }
 
@@ -1099,13 +1100,13 @@ fn kill_cgroup(dir: &std::path::Path) {
 }
 
 /// Deletes every container directory not in `keep` and not in `running`.
-pub fn retain(paths: &Paths, keep: StrList<'_>, running: &[&str]) {
+pub fn retain(paths: &Paths, keep: StrList<'_>, running: &[&str], trash: &mut Trash) {
     let Ok(entries) = fs::read_dir(&paths.containers) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if !keep.iter().any(|k| k == name) && !running.contains(&name) {
-            remove(paths, name);
+            remove(paths, name, trash);
         }
     }
 }
@@ -2571,47 +2572,65 @@ mod tests {
         let volumes = root.join("volumes");
         std::fs::create_dir_all(&volumes).unwrap();
         let volumes = volumes.canonicalize().unwrap();
-        let remove = |name: &str| super::remove_volume(volumes.to_str().unwrap(), name);
-        let data = |name: &str| {
-            let data = volumes.join(name).join("_data");
-            std::fs::create_dir_all(data.join("sub")).unwrap();
-            std::fs::write(data.join("file"), "data").unwrap();
-            data
-        };
+        // It forks, as the agent does, which has one thread.
+        crate::linux::sys::in_one_thread(std::time::Duration::from_secs(30), || {
+            let mut trash = super::Trash::new(root.join("removed"));
+            let mut remove = |name: &str| {
+                let gone = super::volume_to_remove(volumes.to_str().unwrap(), name).and_then(|dir| trash.remove_volume(name, &dir)).map_err(|e| e.to_string())?;
+                let mut end = gone.then_some(Ok(()));
+                while end.is_none() {
+                    // SAFETY: plain waitpid on the child that deletes.
+                    let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+                    assert!(trash.reaped(pid, |of, why| {
+                        assert_eq!(of, name);
+                        end = Some(why.map_or(Ok(()), |why| Err(why.to_owned())));
+                    }));
+                }
+                end.unwrap()
+            };
+            let data = |name: &str| {
+                let data = volumes.join(name).join("_data");
+                std::fs::create_dir_all(data.join("sub")).unwrap();
+                std::fs::write(data.join("file"), "data").unwrap();
+                data
+            };
 
-        data("used");
-        remove("used").unwrap();
-        assert!(!volumes.join("used").exists());
-        remove("never-used").unwrap();
-        assert!(remove("../volumes").is_err() && volumes.exists());
+            data("used");
+            remove("used").unwrap();
+            assert!(!volumes.join("used").exists());
+            remove("never-used").unwrap();
+            assert!(remove("../volumes").is_err() && volumes.exists());
 
-        // SAFETY: a plain getter.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped the rest: needs root to mount");
-            return;
-        }
-        let mount = |at: &std::path::Path| {
-            let at = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
-            // SAFETY: valid NUL-terminated strings; tmpfs takes no data here.
-            let r = unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
-            assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
-        };
-        // One mount more than `release` takes off, as if it could not.
-        let mounted = data("mounted");
-        for _ in 0..17 {
-            mount(&mounted);
-        }
-        let error = remove("mounted").unwrap_err().to_string();
-        assert!(error.contains("is still mounted; nothing was deleted"), "{error}");
-        assert!(super::super::volmount::release(mounted.to_str().unwrap()));
-        assert_eq!(std::fs::read_to_string(mounted.join("file")).unwrap(), "data");
+            // SAFETY: a plain getter.
+            if unsafe { libc::geteuid() } != 0 {
+                eprintln!("skipped the rest: needs root to mount");
+                return;
+            }
+            let mount = |at: &std::path::Path| {
+                let at = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+                // SAFETY: valid NUL-terminated strings; tmpfs takes no data here.
+                let r = unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
+                assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+            };
+            // One mount more than `release` takes off, as if it could not.
+            let mounted = data("mounted");
+            for _ in 0..17 {
+                mount(&mounted);
+            }
+            let error = remove("mounted").unwrap_err();
+            assert!(error.contains("is still mounted; nothing was deleted"), "{error}");
+            assert!(super::super::volmount::release(mounted.to_str().unwrap()));
+            assert_eq!(std::fs::read_to_string(mounted.join("file")).unwrap(), "data");
 
-        let busy = data("busy");
-        mount(&busy.join("sub"));
-        assert_eq!(remove("busy").unwrap_err().raw_os_error(), Some(libc::EBUSY));
-        assert!(busy.join("sub").exists());
-        crate::linux::sys::umount_lazy(&busy.join("sub")).unwrap();
-        remove("busy").unwrap();
+            let busy = data("busy");
+            mount(&busy.join("sub"));
+            let error = remove("busy").unwrap_err();
+            assert!(error.contains("busy"), "{error}");
+            assert!(busy.join("sub").exists(), "it is not where it was");
+            crate::linux::sys::umount_lazy(&busy.join("sub")).unwrap();
+            remove("busy").unwrap();
+            assert!(!volumes.join("busy").exists());
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2664,7 +2683,7 @@ mod tests {
         // SAFETY: plain waitpid on the child just forked.
         unsafe { libc::waitpid(child, &mut status, 0) };
         assert!(paths.containers.join(&id).exists(), "only a removal deletes its writable layer");
-        super::remove(&paths, &id);
+        super::remove(&paths, &id, &mut super::Trash::new(root.join("removed")));
         let removed = !paths.containers.join(&id).exists();
         super::remove_cgroup(&cgroup);
         let _ = std::fs::remove_dir_all(&root);

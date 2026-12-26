@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 276
+Next: 277
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -70,5 +70,14 @@ Next: 276
 - **Where:** crates/ctrs/src/daemon/engine.rs (`ensure_layers_with`, the lock `layers`)
 - **Problem:** The lock that keeps two creates from sending the same layer twice is held for a whole image. The first container of another image waits until the first image is unpacked, seconds for a large one. Containers whose layers are all there don't wait.
 - **Recommendation:** Keep a set of the layers that are on their way instead, let a create wait only for its own, and count all of them towards `LAYERS_AT_ONCE`.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-276 · P4 · A removal is answered before its space is free
+
+- **Area:** storage
+- **Where:** crates/ctrs-init/src/linux/trash.rs, crates/ctrs/src/daemon/engine.rs (`remove`, the volume's removal)
+- **Problem:** The files of a removed container or volume are deleted beside the agent's other work, as those of unused layers are. On a full disk, what is made right after `docker rm`, `docker volume rm` or a prune can still find it full, for as long as the deletion takes: 0.2 seconds for 100,000 files in memory, longer on a disk. Docker answers once they are gone.
+- **Recommendation:** Have the API's removals wait for the guest to say that it is done, on their own thread. A volume's end is told already (`VolumeRemoved`); a container's needs a message. What the reader thread removes, such as an `--rm` container's volumes, must not wait.
 - **Fix with:** none
 - **Effort:** S
