@@ -190,12 +190,28 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
     // SAFETY: pipe2 just opened both; each side is owned immediately.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let result_fd = write.as_raw_fd();
+    let agent = std::process::id();
     // SAFETY: the child touches only the layer store, writes one record and exits.
     let pid = unsafe { sys::fork() }?;
     if pid == 0 {
+        end_with(agent);
         install_child(root, job, result_fd);
     }
     Ok((read, pid))
+}
+
+/// Ends this forked child when `agent`, its parent, ends however it ends. On
+/// a Linux host the next agent clears the layer store and may unpack the same
+/// layer; a child left from this one would write into that staging directory
+/// and could install it with files missing.
+fn end_with(agent: u32) {
+    // SAFETY: prctl takes no pointers here; it changes this child only.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    // The agent may have ended before the line above.
+    if std::os::unix::process::parent_id() != agent {
+        // SAFETY: leaving the child without running the parent's destructors.
+        unsafe { libc::_exit(1) }
+    }
 }
 
 /// Runs in the forked install child and never returns: every descriptor but
@@ -342,6 +358,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut outbox: VecDeque<OutItem> = VecDeque::new();
     let mut done_jobs: BTreeMap<u64, layers::InstallDone> = BTreeMap::new();
     let mut relays: Vec<super::relay::Relay> = Vec::new();
+    // By process number, until the process is reaped: see `reap`.
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     let fsnotify = super::fsnotify::start(super::transport::is_host_process());
@@ -668,7 +685,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
 
         if fds[1].revents != 0 {
             drain_signals(&sigfd);
-            reap(&mut procs, usage.as_mut());
+            for pid in reap(&mut procs, usage.as_mut()) {
+                dns.drop_container(pid);
+            }
         }
 
         if usage.as_ref().is_some_and(super::usage_worker::UsageWorker::complete) {
@@ -746,7 +765,6 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             for (bridge, ip) in &p.run.dns_entries {
                 dns.unregister(bridge, *ip);
             }
-            dns.drop_container(pid);
             // A container still running in its network namespace keeps that
             // alive (its execs went with its PID namespace and count as 0).
             let shared = p.run.netns != 0 && procs.values().any(|o| o.exited.is_none() && o.run.netns == p.run.netns);
@@ -1298,7 +1316,7 @@ fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        reap(procs, None);
+        let _ = reap(procs, None);
         if procs.values().all(|p| p.exited.is_some()) || std::time::Instant::now() >= deadline {
             break;
         }
@@ -1353,15 +1371,22 @@ fn drain_signals(fd: &OwnedFd) {
     while unsafe { libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), info.len()) } > 0 {}
 }
 
-pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mut super::usage_worker::UsageWorker>) {
+/// Notes the exit of every child that has ended, and returns their numbers.
+/// The kernel may give such a number to the next process, while the entry of
+/// the one that had it waits for its output to be read: it moves to a key that
+/// no process has, or the next one's exit would be told as its own, and the
+/// next container or exec would take its place in the map.
+pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mut super::usage_worker::UsageWorker>) -> Vec<libc::pid_t> {
+    let mut reaped = Vec::new();
     loop {
         let mut status = 0;
         // SAFETY: plain waitpid on any child.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid <= 0 {
-            return;
+            return reaped;
         }
         super::net::forget_container(pid);
+        reaped.push(pid);
         if let Some(worker) = usage.as_deref_mut().filter(|worker| worker.pid() == pid) {
             worker.reaped(status);
             continue;
@@ -1373,12 +1398,14 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
         } else {
             continue;
         };
-        if let Some(p) = procs.get_mut(&pid) {
+        if let Some(mut p) = procs.remove(&pid) {
             container::kill_others(&p.run);
             p.exited = Some((code, sys::boottime_ns()));
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;
+            let key = procs.keys().copied().fold(0, libc::pid_t::min) - 1;
+            procs.insert(key, p);
         }
     }
 }
@@ -1430,6 +1457,51 @@ mod signal_tests {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
 
+    /// An exec whose output nobody had read yet was reported with the exit
+    /// code of whichever process got its number next, and one that was still
+    /// to be reported when a new exec got the number never was.
+    #[test]
+    fn a_reused_process_number_leaves_the_exit_that_is_not_reported_yet() {
+        // In a process of its own, as `reap` takes every child there is.
+        // SAFETY: the child runs the checks and exits.
+        let test = unsafe { libc::fork() };
+        if test == 0 {
+            let checked = std::panic::catch_unwind(|| {
+                let exits = |code: i32| {
+                    // SAFETY: the child only exits; it stays for `reap`.
+                    unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        let pid = libc::fork();
+                        if pid == 0 {
+                            libc::_exit(code);
+                        }
+                        assert_eq!(libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT), 0);
+                        pid
+                    }
+                };
+                let first = exits(7);
+                let mut procs = HashMap::from([(first, new_proc(Process::bare("first", first), 0, 0))]);
+                assert_eq!(super::reap(&mut procs, None), [first]);
+                // The number is free, and so is its place.
+                assert!(procs.insert(first, new_proc(Process::bare("next", first), 0, 0)).is_none(), "the first one's entry was replaced");
+                let mut next = procs.remove(&first).unwrap();
+                let second = exits(3);
+                next.run.pid = second;
+                procs.insert(second, next);
+                super::reap(&mut procs, None);
+                let mut codes: Vec<_> = procs.values().map(|p| (p.run.id.as_str(), p.exited.map(|(code, _)| code))).collect();
+                codes.sort();
+                assert_eq!(codes, [("first", Some(7)), ("next", Some(3))]);
+            });
+            // SAFETY: ends the forked process with the checks' result.
+            unsafe { libc::_exit(i32::from(checked.is_err())) }
+        }
+        let mut status = 0;
+        // SAFETY: waits for this test's own child.
+        assert_eq!(unsafe { libc::waitpid(test, &mut status, 0) }, test);
+        assert_eq!(status, 0, "the checks failed");
+    }
+
     /// CTRS-260: a reaped process keeps its entry while a reader that does
     /// not read holds up its exit report, and the kernel may give its PID to
     /// another process meanwhile. A kill then signals nothing.
@@ -1450,6 +1522,93 @@ mod signal_tests {
         procs.get_mut(&pid).unwrap().exited = None;
         signal_process(&procs, "web", libc::SIGKILL);
         assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::{layers, start_install};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// An agent forked from the test, so that it has one thread as the real
+    /// one does: it starts the install of `job`, stops the child that unpacks
+    /// it, writes that child's pid to `child` in the store and waits.
+    fn agent_with_a_stopped_install(root: &Path, job: &layers::InstallJob) -> libc::pid_t {
+        // SAFETY: the child only starts the install, writes a file and waits.
+        let agent = unsafe { libc::fork() };
+        if agent == 0 {
+            let started = start_install(root, job).inspect(|(_, pid)| {
+                // SAFETY: signalling the child just started.
+                unsafe { libc::kill(*pid, libc::SIGSTOP) };
+            });
+            let said = started.as_ref().map_or_else(|e| e.to_string(), |(_, pid)| format!("{pid}\n"));
+            let _ = std::fs::write(root.join("child"), said);
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        assert!(agent > 0, "fork: {}", std::io::Error::last_os_error());
+        agent
+    }
+
+    fn ended(pid: libc::pid_t) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')))
+    }
+
+    /// An agent killed while a layer unpacks takes the unpack with it. The
+    /// child once went on in the store that the next agent had cleared, and
+    /// installed what it had left to unpack as the whole layer.
+    #[test]
+    fn an_install_ends_with_its_agent() {
+        let digest = format!("sha256:{}", "1".repeat(64));
+        let root = std::env::temp_dir().join(format!("ctrs-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let blob = root.join("blob");
+        let mut b = tar::Builder::new(std::fs::File::create(&blob).unwrap());
+        for i in 0..100 {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            // SAFETY: these getters have no preconditions.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            h.set_uid(u64::from(uid));
+            h.set_gid(u64::from(gid));
+            b.append_data(&mut h, format!("f{i}"), &b"x"[..]).unwrap();
+        }
+        drop(b.into_inner().unwrap());
+        let job = layers::InstallJob {
+            seq: 0,
+            digest: digest.clone(),
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            size: std::fs::metadata(&blob).unwrap().len(),
+            blob: layers::Blob::Shared(blob),
+            started: Instant::now(),
+        };
+        let agent = agent_with_a_stopped_install(&root, &job);
+        let start = Instant::now();
+        let child: libc::pid_t = loop {
+            let said = std::fs::read_to_string(root.join("child")).unwrap_or_default();
+            if said.ends_with('\n') {
+                break said.trim().parse().unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no install started: {said}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: signalling and reaping the agent forked above, then letting its child go on.
+        unsafe {
+            libc::kill(agent, libc::SIGKILL);
+            libc::waitpid(agent, std::ptr::null_mut(), 0);
+            libc::kill(child, libc::SIGCONT);
+        }
+        let start = Instant::now();
+        while !ended(child) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the install went on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!layers::present(&root, &digest), "an install went on after its agent and put its layer in the store");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

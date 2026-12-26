@@ -162,6 +162,11 @@ impl V6 {
 }
 
 impl Network {
+    /// Whether a container has an address here, IPv4 or IPv6.
+    fn in_use(&self) -> bool {
+        !self.used.is_empty() || self.v6.as_ref().is_some_and(|v| !v.used.is_empty())
+    }
+
     /// `com.docker.network.driver.mtu`, unless it is the default.
     pub fn mtu(&self) -> Option<u32> {
         self.options["com.docker.network.driver.mtu"].as_str().and_then(|m| m.parse().ok()).filter(|m| *m != 0)
@@ -687,14 +692,7 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool, int
 impl Networks {
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
         let path = root.join("networks.json");
-        let saved: Vec<Network> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Vec<Network>>(&b).unwrap_or_else(|e| {
-                crate::diag::error!("ignoring unreadable network records", file = path.display(), error = e);
-                Vec::new()
-            }).into_iter().filter(|n| !n.builtin()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let saved: Vec<Network> = super::read_records::<Network>(&path)?.into_iter().filter(|n| !n.builtin()).collect();
         // 172.17.0.0/16 as Docker uses, unless the host already routes it
         // (ctrs on a Linux host inside another engine's container) or a
         // saved network has it.
@@ -856,7 +854,7 @@ impl Networks {
         if n.builtin() {
             return Err(format!("{name} is a pre-defined network and cannot be removed"));
         }
-        if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
+        if n.in_use() {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
         self.list.retain(|n| n.name != name);
@@ -904,7 +902,7 @@ impl Networks {
     }
 
     pub fn in_use(&self, name: &str) -> bool {
-        self.list.iter().any(|n| n.name == name && !n.used.is_empty())
+        self.list.iter().any(|n| n.name == name && n.in_use())
     }
 }
 

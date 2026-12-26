@@ -1033,13 +1033,13 @@ pub(super) fn dial(engine: &Arc<Engine>) -> Result<BuildkitConn, Error> {
             match from_client.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if input.input(&input_exec, &buf[..n]).is_err() {
+                    if input.input(&input_exec, None, &buf[..n]).is_err() {
                         return;
                     }
                 }
             }
         }
-        let _ = input.close_stdin(&input_exec);
+        let _ = input.close_stdin(&input_exec, None);
     })?);
     let output = engine.clone();
     conn.pumps.push(std::thread::Builder::new().name("ctrs-buildkit-out".into()).spawn(move || {
@@ -1150,13 +1150,13 @@ fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn R
             match input.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if engine.input(&exec, &buf[..n]).is_err() {
+                    if engine.input(&exec, None, &buf[..n]).is_err() {
                         break;
                     }
                 }
             }
         }
-        let _ = engine.close_stdin(&exec);
+        let _ = engine.close_stdin(&exec, None);
         output.join().unwrap_or_default()
     });
     let code = engine.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);

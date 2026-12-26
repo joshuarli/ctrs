@@ -231,6 +231,14 @@ pub struct Forwards {
     pub bound: Vec<(Binding, String, u16)>,
 }
 
+#[cfg(test)]
+impl Forwards {
+    /// A forward that holds nothing, for tests without a guest.
+    pub fn empty() -> Forwards {
+        Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, gateway: None, bound: Vec::new() }
+    }
+}
+
 impl std::fmt::Debug for Forwards {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Forwards").field("bound", &self.bound).finish()

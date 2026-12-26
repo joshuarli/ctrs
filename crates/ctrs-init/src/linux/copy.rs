@@ -1,7 +1,7 @@
 //! `docker cp`: files into and out of containers, one vsock connection per
 //! copy. Each copy runs in a forked child, so a large archive never stalls
 //! the event loop. The child chroots into the container (its live root, or a
-//! private mount of its layers when it is not running), so links resolve
+//! private mount of its layers and volumes when it is not running), so links resolve
 //! inside the container and nothing outside it is reachable.
 
 use std::fs;
@@ -109,7 +109,8 @@ fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) ->
             // SAFETY: unshare with a valid flag.
             sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
             sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)?;
-            container::mount_rootfs(paths, spec.id, spec.layers)?
+            container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
+            std::path::PathBuf::from(".")
         }
     };
     let c = sys::cstr(&root)?;
@@ -130,7 +131,7 @@ const MAX_COPY: u64 = 64 << 30;
 /// and `.` components dropped (Compose sends `/run/secrets/x`), `..`
 /// refused. Used for the pre-check and the xattrs, so neither can reach a
 /// path outside the destination.
-fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<PathBuf> {
+pub(super) fn checked_join(dest: &std::path::Path, path: &std::path::Path) -> io::Result<PathBuf> {
     use std::path::Component;
     let mut out = dest.to_path_buf();
     for part in path.components() {
@@ -357,20 +358,68 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         return Ok(());
     }
     let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, spec.flags));
-    {
-        let mut b = tar::Builder::new(&mut w);
-        b.follow_symlinks(false);
+    archive(&mut w, |b| {
         // moby's TarResourceRebase: members are named under the path's
         // base, `/` for the root and `.` for `dir/.`, as given.
         let mut links = Links::default();
         if meta.is_dir() {
-            append_tree(&mut b, path, std::path::Path::new(&name), &mut links)?;
+            append_tree(b, path, std::path::Path::new(&name), &mut links)
         } else {
-            append_one(&mut b, path, std::path::Path::new(&name), &meta, &mut links)?;
+            append_one(b, path, std::path::Path::new(&name), &meta, &mut links)
         }
-        b.finish()?;
-    }
+    })?;
     w.flush()
+}
+
+/// Writes the archive `fill` makes. One it could not finish stays without
+/// the end-of-archive blocks, which the host looks for: a builder writes them
+/// when it is dropped too, and the part before the failure read as all there is.
+fn archive<W: Write>(w: W, fill: impl FnOnce(&mut tar::Builder<W>) -> io::Result<()>) -> io::Result<()> {
+    let mut b = tar::Builder::new(w);
+    b.follow_symlinks(false);
+    match fill(&mut b) {
+        Ok(()) => b.finish(),
+        Err(e) => {
+            std::mem::forget(b);
+            Err(e)
+        }
+    }
+}
+
+/// None for what a running container deleted while it was being archived:
+/// left out, as Docker leaves it out.
+fn still_there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Exactly the bytes a member's header announces, from a file its program
+/// may be writing: what it grew by is left out, and what it lost is zeros.
+/// The members after it would be read in the wrong place otherwise.
+struct Exactly<R> {
+    inner: R,
+    left: u64,
+    ended: bool,
+}
+
+impl<R: Read> Read for Exactly<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if want == 0 {
+            return Ok(0);
+        }
+        let mut n = if self.ended { 0 } else { self.inner.read(&mut buf[..want])? };
+        if n == 0 {
+            self.ended = true;
+            buf[..want].fill(0);
+            n = want;
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// Like `append_dir_all`, but sockets (which tar cannot hold) are skipped,
@@ -378,10 +427,11 @@ fn copy_out(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
 fn append_tree(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &std::path::Path, links: &mut Links) -> io::Result<()> {
     let mut stack = vec![(src.to_path_buf(), name.to_path_buf())];
     while let Some((src, name)) = stack.pop() {
-        let meta = fs::symlink_metadata(&src)?;
+        let Some(meta) = still_there(fs::symlink_metadata(&src))? else { continue };
         append_one(b, &src, &name, &meta, links)?;
         if meta.is_dir() && src != std::path::Path::new("/proc") && src != std::path::Path::new("/sys") {
-            let mut children: Vec<_> = fs::read_dir(&src)?.flatten().collect();
+            let Some(children) = still_there(fs::read_dir(&src))? else { continue };
+            let mut children = children.collect::<io::Result<Vec<_>>>()?;
             children.sort_by_key(|e| e.file_name());
             for e in children.into_iter().rev() {
                 stack.push((e.path(), name.join(e.file_name())));
@@ -410,6 +460,12 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
     if ft.is_socket() {
         return Ok(());
     }
+    // Opened first: a name that has gone must not be the one others link to.
+    let mut file = None;
+    if ft.is_file() {
+        let Some(f) = still_there(fs::File::open(src))? else { return Ok(()) };
+        file = Some(f);
+    }
     // Every entry, as moby reads it before it knows the kind.
     let cap = file_capability(src);
     let cap = cap.as_deref();
@@ -426,16 +482,16 @@ fn append_one(b: &mut tar::Builder<impl Write>, src: &std::path::Path, name: &st
             }
         }
     }
-    if ft.is_file() {
+    if let Some(f) = file {
         let mut h = header(meta);
-        let mut f = fs::File::open(src)?;
-        return append_raw(b, &mut h, name, None, cap, &mut f);
+        return append_raw(b, &mut h, name, None, cap, Exactly { inner: f, left: meta.len(), ended: false });
     }
     if ft.is_dir() || ft.is_symlink() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
         let mut h = header(meta);
         h.set_size(0);
         if ft.is_symlink() {
-            return append_raw(b, &mut h, name, Some(&fs::read_link(src)?), cap, io::empty());
+            let Some(link) = still_there(fs::read_link(src))? else { return Ok(()) };
+            return append_raw(b, &mut h, name, Some(&link), cap, io::empty());
         }
         if ft.is_dir() {
             return append_raw(b, &mut h, &dir_name(name), None, cap, io::empty());
@@ -630,17 +686,15 @@ impl Write for Sender<'_> {
 fn export(conn: &mut fs::File, flags: u32) -> io::Result<()> {
     done(conn)?;
     let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, flags));
-    {
-        let mut b = tar::Builder::new(&mut w);
-        b.follow_symlinks(false);
-        let mut children: Vec<_> = fs::read_dir("/")?.flatten().collect();
+    archive(&mut w, |b| {
+        let mut children = fs::read_dir("/")?.collect::<io::Result<Vec<_>>>()?;
         children.sort_by_key(|e| e.file_name());
         let mut links = Links::default();
         for e in children {
-            append_tree(&mut b, &e.path(), std::path::Path::new(&e.file_name()), &mut links)?;
+            append_tree(b, &e.path(), std::path::Path::new(&e.file_name()), &mut links)?;
         }
-        b.finish()?;
-    }
+        Ok(())
+    })?;
     w.flush()
 }
 
@@ -711,9 +765,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
     }
     // An OCI layer: whiteouts become `.wh.name`, opaque directories get `.wh..wh..opq`.
     let mut w = BufWriter::with_capacity(256 * 1024, Sender::new(conn, spec.flags));
-    {
-        let mut b = tar::Builder::new(&mut w);
-        b.follow_symlinks(false);
+    archive(&mut w, |b| {
         let empty = |b: &mut tar::Builder<_>, name: std::path::PathBuf| -> io::Result<()> {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(tar::EntryType::Regular);
@@ -725,16 +777,16 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         for (rel, m) in &entries {
             if is_whiteout(m) {
                 let name = format!(".wh.{}", rel.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
-                empty(&mut b, rel.with_file_name(name))?;
+                empty(b, rel.with_file_name(name))?;
                 continue;
             }
-            append_one(&mut b, &upper.join(rel), rel, m, &mut links)?;
+            append_one(b, &upper.join(rel), rel, m, &mut links)?;
             if m.is_dir() && is_opaque(&upper.join(rel)) {
-                empty(&mut b, rel.join(".wh..wh..opq"))?;
+                empty(b, rel.join(".wh..wh..opq"))?;
             }
         }
-        b.finish()?;
-    }
+        Ok(())
+    })?;
     w.flush()
 }
 
@@ -948,6 +1000,69 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A log that grew while `docker cp` read it pushed every later member out
+    /// of place, and one that was shortened took the next headers for its data.
+    #[test]
+    fn files_that_change_while_they_are_archived_leave_the_rest_in_place() {
+        let d = scratch("changing");
+        let mut b = tar::Builder::new(Vec::new());
+        let mut links = Links::default();
+        for (name, now) in [("grows", Some("0123456789 and more".repeat(100))), ("shrinks", Some("01".into())), ("goes", None), ("stays", Some("0123456789".into()))] {
+            let path = d.join(name);
+            fs::write(&path, "0123456789").unwrap();
+            if name == "goes" {
+                fs::hard_link(&path, d.join("other")).unwrap();
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            match now {
+                Some(now) => fs::write(&path, now).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            append_one(&mut b, &path, std::path::Path::new(name), &meta, &mut links).unwrap();
+        }
+        // Its other name was not archived, so this one is no link to it.
+        let meta = {
+            fs::hard_link(d.join("other"), d.join("third")).unwrap();
+            fs::symlink_metadata(d.join("other")).unwrap()
+        };
+        append_one(&mut b, &d.join("other"), std::path::Path::new("other"), &meta, &mut links).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let mut a = tar::Archive::new(&bytes[..]);
+        let got: Vec<(String, String)> = a
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let mut data = String::new();
+                e.read_to_string(&mut data).unwrap();
+                (e.path().unwrap().display().to_string(), data)
+            })
+            .collect();
+        let want = [("grows", "0123456789"), ("shrinks", "01\0\0\0\0\0\0\0\0"), ("stays", "0123456789"), ("other", "0123456789")];
+        assert_eq!(got, want.map(|(n, d)| (n.to_owned(), d.to_owned())));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The archive ended as a whole one does, so what came before a failure
+    /// passed for everything there was.
+    #[test]
+    fn an_archive_that_failed_has_no_end() {
+        let end = [0u8; 1024];
+        let mut whole = Vec::new();
+        archive(&mut whole, |b| b.append(&tar::Header::new_gnu(), io::empty())).unwrap();
+        assert!(whole.len() > end.len() && whole.ends_with(&end));
+        let mut failed = Vec::new();
+        let member = |b: &mut tar::Builder<&mut Vec<u8>>| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_cksum();
+            b.append(&h, &b"abc"[..])?;
+            Err(io::Error::other("the disk failed"))
+        };
+        assert_eq!(archive(&mut failed, member).unwrap_err().to_string(), "the disk failed");
+        assert!(failed.len() == 1024 && !failed.ends_with(&end), "{} bytes", failed.len());
+    }
+
     /// Unpacks `archive` into `dest` as a `docker cp` into a container does.
     fn copied_in(archive: &[u8], dest: &std::path::Path) {
         copied_in_as(archive, dest, 0, "").unwrap();
@@ -958,11 +1073,91 @@ mod tests {
         fs::write(&wire, archive).unwrap();
         let mut conn = fs::OpenOptions::new().read(true).write(true).open(&wire).unwrap();
         let mut frame = Vec::new();
-        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), flags, &[] as &[&str], owner);
+        ctrs_proto::encode_copy(&mut frame, copy_op::IN, "c1", dest.to_str().unwrap(), flags, &[] as &[&str], owner, &[] as &[&str]);
         let Ok(Msg::Copy(spec)) = ctrs_proto::decode(&frame) else { panic!() };
         let result = copy_in(&mut conn, &spec);
         let _ = fs::remove_file(&wire);
         result
+    }
+
+    /// One copy with the container `c1`, not running, as the agent's child
+    /// serves it: what it answered.
+    fn copy_with_stopped(paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
+        let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut frame = Vec::new();
+        ctrs_proto::encode_copy(&mut frame, op, "c1", path, 0, &[format!("sha256:{}", "a".repeat(64))], "", mounts);
+        // SAFETY: the child serves the copy and exits without returning.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // As the agent does, whose working directory is the layer store.
+            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths));
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(served.is_err().into()) };
+        }
+        drop(guest);
+        let mut answer = Vec::new();
+        (&host).write_all(&frame).unwrap();
+        let _ = (&host).write_all(archive);
+        host.shutdown(std::net::Shutdown::Write).unwrap();
+        // One that refused may not have read the archive, which resets it.
+        let _ = (&host).read_to_end(&mut answer);
+        // SAFETY: plain waitpid on the child just forked.
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        answer
+    }
+
+    /// `docker cp` to or from a volume of a container that is not running
+    /// used the root below the volume: the copy said it worked, and the
+    /// file was in no volume.
+    #[test]
+    fn a_stopped_containers_volumes_and_binds_take_part_in_a_copy() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root for overlayfs");
+            eprintln!("skipped: needs root for overlayfs");
+            return;
+        }
+        let d = scratch("stopped").canonicalize().unwrap();
+        let paths = Paths { layers: d.join("layers"), containers: d.join("containers"), cgroup: d.join("cgroup"), handed_over: false };
+        let layer = paths.layers.join("a".repeat(64));
+        fs::create_dir_all(layer.join("data")).unwrap();
+        fs::create_dir(layer.join("tmp")).unwrap();
+        fs::write(layer.join("data/seed"), "the image's").unwrap();
+        std::os::unix::fs::symlink("/data", layer.join("link")).unwrap();
+        fs::write(paths.layers.join(format!("{}.done", "a".repeat(64))), "").unwrap();
+        fs::create_dir(d.join("host")).unwrap();
+        let volume = d.join("volumes/v/_data");
+        let mounts = [
+            format!("{}\t/data\tcreate,copyup", volume.display()),
+            // Shared, with nothing to share it with here.
+            format!("{}\t/host\trshared", d.join("host").display()),
+            "\t/tmp\ttmpfs,size=64k".to_owned(),
+        ];
+        let archive = {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(8);
+            b.append_data(&mut h, "file", &b"precious"[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+        let mut done = Vec::new();
+        Msg::CopyDone.encode(&mut done);
+        for path in ["/data", "/host", "/tmp"] {
+            let answer = copy_with_stopped(&paths, copy_op::IN, if path == "/data" { "/link" } else { path }, &mounts, &archive);
+            assert_eq!(String::from_utf8_lossy(&answer), String::from_utf8_lossy(&done), "{path}");
+        }
+        assert_eq!(fs::read_to_string(volume.join("file")).unwrap(), "precious");
+        assert_eq!(fs::read_to_string(volume.join("seed")).unwrap(), "the image's", "a new volume is filled first, as at a start");
+        assert_eq!(fs::read_to_string(d.join("host/file")).unwrap(), "precious");
+        let upper = paths.containers.join("c1/upper");
+        assert!(!upper.join("data/file").exists() && !upper.join("host/file").exists(), "nothing went below the mounts");
+        assert!(upper.join("tmp/file").exists(), "a tmpfs is not there before the start");
+
+        fs::write(volume.join("backup"), "of the volume").unwrap();
+        let out = copy_with_stopped(&paths, copy_op::OUT, "/data/backup", &mounts, &[]);
+        assert!(out.windows(13).any(|w| w == b"of the volume"), "{}", String::from_utf8_lossy(&out));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// An archive whose members name owners: a set-user-ID file, a hard

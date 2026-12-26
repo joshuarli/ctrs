@@ -60,6 +60,41 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Where a record file that can't be read is kept: the first is
+/// `<name>.unreadable`, later ones `<name>.unreadable.2` and on.
+fn aside(records: &Path, n: u32) -> std::path::PathBuf {
+    let mut name = records.as_os_str().to_owned();
+    name.push(if n == 1 { ".unreadable".to_owned() } else { format!(".unreadable.{n}") });
+    name.into()
+}
+
+/// Reads a record file, a JSON list; none yet is an empty one. One that
+/// can't be parsed is moved out of the next save's way, so what it holds can
+/// still be recovered. An error if that fails: the engine must not write
+/// over the only copy.
+pub(super) fn read_records<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_slice(&bytes).or_else(|e| {
+        let kept = (1..).map(|n| aside(path, n)).find(|p| std::fs::symlink_metadata(p).is_err()).expect("a name is free");
+        std::fs::rename(path, &kept)?;
+        diag::error!("records can't be read: starting without them; the file is kept", file = path.display(), kept = kept.display(), error = e);
+        Ok(Vec::new())
+    })
+}
+
+/// Whether a file [`read_records`] could not read is still kept beside
+/// `path` (or nobody can tell): what exists without a record may then be
+/// what that file recorded.
+pub(super) fn records_unread(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), aside(path, 1).file_name().map(std::ffi::OsStr::to_owned)) else { return true };
+    let Ok(mut entries) = std::fs::read_dir(dir) else { return true };
+    entries.any(|e| e.map_or(true, |e| e.file_name().as_encoded_bytes().starts_with(name.as_encoded_bytes())))
+}
+
 /// The data root, created and validated before the lock is taken. A
 /// daemon meeting a data root it must not trust stops rather than writes
 /// into it: the root itself is 0700 and owner-only, a planted symlink or a
@@ -242,6 +277,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     prepare_root(&root)?;
     let _root_lock = root_lock(&root)?;
     let store = ctrs_image::Store::open(root)?;
+    match store.clear_unfinished() {
+        Ok(0) => {}
+        Ok(bytes) => diag::info!("freed what an unfinished pull or load had written", bytes = bytes),
+        Err(e) => diag::warn!("what an unfinished pull or load had written was not freed", error = e),
+    }
     match store.collect() {
         Ok(0) => {}
         Ok(bytes) => diag::info!("freed image blobs no image names", bytes = bytes),

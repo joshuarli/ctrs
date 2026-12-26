@@ -1079,10 +1079,18 @@ fn grpc_message(text: &str) -> String {
 fn grpc_error_block(message: &str) -> Vec<u8> {
     let mut h = vec![0x88]; // :status 200 (static index 8)
     hpack_lit(&mut h, "content-type", "application/grpc");
-    hpack_lit(&mut h, "grpc-status", "9");
-    hpack_lit(&mut h, "grpc-message", &grpc_message(message));
+    put_grpc_status(&mut h, "9", message);
     h
 }
+
+/// The status a trailer block ends with, as literals too.
+fn put_grpc_status(block: &mut Vec<u8>, code: &str, message: &str) {
+    hpack_lit(block, "grpc-status", code);
+    hpack_lit(block, "grpc-message", &grpc_message(message));
+}
+
+/// UNKNOWN, the status BuildKit gives a solve that failed.
+const GRPC_UNKNOWN: &str = "2";
 
 /// The SolveResponse (`ExporterResponse` = 1, a string map) as moby's
 /// exporter would answer: `image.name` lists the names asked for, not
@@ -1551,8 +1559,9 @@ fn record_builds(engine: &Engine, images: &[ctrs_image::Image], build_ref: &str)
 /// Tags what a successful rewritten solve pushed to the mirror and
 /// returns its response, with the stored image named in it, as the
 /// gRPC-framed bytes to relay. An image a tag held is forgotten, as
-/// dockerd's BuildKit exporter forgets it.
-fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
+/// dockerd's BuildKit exporter forgets it. An error when the store has not
+/// got what the solve built: buildx takes any response as success.
+fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Result<Vec<u8>, String> {
     let mut config = None;
     for load in loads {
         match super::builder::retag_pushed_names(engine, &load.tags, &load.repo, ctrs_image::store::Previous::Forgotten) {
@@ -1561,22 +1570,25 @@ fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
                 annotate_exported(engine, &images);
                 record_builds(engine, &images, &load.build_ref);
             }
-            Err(err) => crate::diag::warn!("builder retag failed", error = err),
+            Err(err) => {
+                crate::diag::warn!("builder retag failed", error = err.clone());
+                return Err(format!("failed to store the built image: {err}"));
+            }
         }
     }
     if buf.len() < 5 || buf[0] != 0 {
         crate::diag::warn!("solve response not rewritten", len = buf.len(), flag = buf.first().copied().unwrap_or(0));
-        return buf;
+        return Ok(buf);
     }
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    let Some(msg) = buf.get(5..5 + len) else { return buf };
+    let Some(msg) = buf.get(5..5 + len) else { return Ok(buf) };
     let Some(new) = rewrite_response(msg, loads, config.as_deref()) else {
         crate::diag::warn!("solve response not rewritten", len = len, config = format!("{config:?}"));
-        return buf;
+        return Ok(buf);
     };
     let mut out = grpc_frame(&new);
     out.extend_from_slice(&buf[5 + len..]);
-    out
+    Ok(out)
 }
 
 /// Reads builder-conn frames, forwards stream data to the client.
@@ -1606,6 +1618,8 @@ fn relay_b2c_run<R: Read>(
     _dead: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mut partial_responses: HashMap<u32, Vec<u8>> = HashMap::new();
+    // Solves that ended without their image in the store, and why.
+    let mut unstored: HashMap<u32, String> = HashMap::new();
     let r = (|| -> io::Result<()> {
     loop {
         let Some(f) = rd.frame()? else { break Ok(()) };
@@ -1659,8 +1673,14 @@ fn relay_b2c_run<R: Read>(
                         None => continue,
                     }
                 };
-                let (block, _) = strip_flags(&f.payload, f.flags);
+                let (mut block, _) = strip_flags(&f.payload, f.flags);
                 let end_headers = f.flags & FL_END_HEADERS != 0;
+                // BuildKit's own trailers say that all went well. They are
+                // relayed as they are, for the client's HPACK table, and
+                // grpc-go takes the last status they name.
+                if end_headers && let Some(why) = unstored.remove(&f.sid) {
+                    put_grpc_status(&mut block, GRPC_UNKNOWN, &why);
+                }
                 send_head(&cli_ep, &cli_send, c, f.ftype, &block, end_stream, end_headers)?;
                 if end_stream {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
@@ -1689,7 +1709,17 @@ fn relay_b2c_run<R: Read>(
                     }
                     let buf = partial_responses.remove(&f.sid).unwrap_or_default();
                     let loads = pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).unwrap_or_default();
-                    finish_loads(&engine, buf, &loads)
+                    match finish_loads(&engine, buf, &loads) {
+                        Ok(response) => response,
+                        // No response, and the trailers give the reason.
+                        Err(why) if !end => {
+                            unstored.insert(f.sid, why);
+                            continue;
+                        }
+                        // Nor any trailers to come: the client sees the
+                        // stream end without a status, which is an error.
+                        Err(_) => Vec::new(),
+                    }
                 } else {
                     data
                 };
@@ -2326,6 +2356,46 @@ mod tests {
             HashMap::from([(0, message.len() as u64 + 5), (b, message.len() as u64)]),
             "the connection gets padding back too; a stream that ended gets nothing"
         );
+    }
+
+    /// `docker build -t app` said that it had named the image when the store
+    /// had none: the failure was only in the engine's log.
+    #[test]
+    fn a_solve_whose_image_could_not_be_stored_fails() {
+        let root = std::env::temp_dir().join(format!("ctrs-buildgrpc-unstored-{}", super::super::engine::random_hex(8)));
+        let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let mut sids = Sids::new();
+        let b = sids.open_b(7);
+        let load = Load { repo: "bnothing".into(), tags: vec!["app:latest".into()], names: vec!["docker.io/library/app:latest".into()], build_ref: String::new() };
+        let mut trailers = Vec::new();
+        hpack_lit(&mut trailers, "grpc-status", "0");
+        let mut from_builder = h2_frame(F_HEADERS, FL_END_HEADERS, b, &[0x88]);
+        from_builder.extend_from_slice(&h2_frame(F_DATA, 0, b, &grpc_frame(&response(&[("image.name", "app")]))));
+        from_builder.extend_from_slice(&h2_frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, b, &trailers));
+        let (builder, _to_builder) = UnixStream::pair().unwrap();
+        let (client_side, mut relayed) = UnixStream::pair().unwrap();
+        relay_b2c_run(
+            FrameReader::new(std::io::Cursor::new(from_builder), Vec::new()),
+            Arc::new(Endpoint::new(client_side)),
+            Arc::new(Endpoint::new(builder)),
+            Arc::new(Win::new()),
+            Arc::new(Win::new()),
+            Arc::new(Mutex::new(sids)),
+            Arc::new(Mutex::new(HashMap::from([(b, vec![load])]))),
+            engine,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        relayed.read_to_end(&mut got).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let got: Vec<_> = frames(&got).into_iter().filter(|f| f.2 == 7).collect();
+        assert_eq!(got.iter().map(|f| f.0).collect::<Vec<_>>(), [F_HEADERS, F_HEADERS], "no response, which would be the build's success");
+        assert_eq!(got[1].1 & FL_END_STREAM, FL_END_STREAM);
+        let fields = Headers::new().block(&got[1].3).unwrap();
+        let last = |name: &str| fields.iter().rev().find(|(n, _)| n == name.as_bytes()).map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+        assert_eq!(last("grpc-status").as_deref(), Some("2"));
+        assert_eq!(last("grpc-message").as_deref(), Some("failed to store the built image: BuildKit pushed no image"));
     }
 
     /// buildkitd sends an export to the client on the session's stream 1,

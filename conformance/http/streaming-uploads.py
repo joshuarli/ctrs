@@ -4,7 +4,7 @@ than the buffered cap; the daemon survives and stays usable.
 
 Builds a real one-layer image archive (> 8 MiB) in memory; no network,
 no pre-staged files."""
-import io, json, sys, tarfile
+import hashlib, io, json, sys, tarfile
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from common import Conn, report
 
@@ -22,7 +22,7 @@ def image_tar():
         "os": "linux",
         "created": "2026-11-14T00:00:00Z",
         "config": {"Env": ["PATH=/usr/bin"], "Cmd": ["/bin/true"]},
-        "rootfs": {"type": "layers", "diff_ids": ["sha256:00"]},
+        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer_bytes).hexdigest()]},
     }).encode()
     manifest = json.dumps([{"Config": "ctrs14.json", "RepoTags": ["ctrs14-http:latest"], "Layers": ["ctrs14-layer.tar"]}]).encode()
 

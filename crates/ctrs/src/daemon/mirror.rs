@@ -720,8 +720,12 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
             media_type: l["mediaType"].as_str().unwrap_or_default().to_owned(),
         });
     }
-    // Attestation manifests hold in-toto statements, not filesystem layers.
-    if layers.is_empty() || layers.iter().all(|l| l.media_type == IN_TOTO) {
+    // Attestation manifests hold in-toto statements, not filesystem layers,
+    // and artifacts have no image's config. A `FROM scratch` build that adds
+    // no files is an image without a layer.
+    const IMAGE_CONFIGS: [&str; 2] = ["application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"];
+    let is_image = if layers.is_empty() { IMAGE_CONFIGS.iter().any(|t| v["config"]["mediaType"] == **t) } else { layers.iter().any(|l| l.media_type != IN_TOTO) };
+    if !is_image {
         crate::diag::debug!("mirror manifest skipped", repo = repo, reference = reference, reason = "not an image");
         return Ok(());
     }
@@ -1036,6 +1040,34 @@ mod tests {
         assert!(present(&shared) && present(&new_config), "the built image keeps them");
         assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "the temporary record is gone");
         assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `FROM scratch` with nothing but metadata: BuildKit's manifest lists no
+    /// layers, was taken for no image, and the build ended without one.
+    #[test]
+    fn a_build_without_a_layer_is_an_image_and_an_artifact_is_none() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-no-layer-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let config = br#"{"os":"linux","architecture":"arm64","config":{"Cmd":["/x"]},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+        let digest = ctrs_image::store::sha256_digest(config);
+        let push = |config_type: &str| {
+            let repo = format!("b{}", super::super::engine::random_hex(4));
+            lease_push(&engine.store, &repo);
+            let mut w = pushed_blob_writer(&repo, &digest).unwrap();
+            w.write_all(config).unwrap();
+            w.finish().unwrap();
+            let manifest = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": {"mediaType": config_type, "digest": digest, "size": config.len()}, "layers": []});
+            record_manifest(&engine, &repo, "latest", manifest.to_string().as_bytes()).unwrap();
+            super::super::builder::retag_pushed_names(&engine, &["empty:1".to_owned()], &repo, ctrs_image::store::Previous::Forgotten)
+        };
+        assert_eq!(push("application/vnd.oci.empty.v1+json").unwrap_err(), "BuildKit pushed no image");
+        for config_type in ["application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"] {
+            let built = push(config_type).unwrap();
+            assert_eq!((built[0].name.as_str(), built[0].layers.len()), ("empty:1", 0));
+        }
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

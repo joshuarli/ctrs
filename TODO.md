@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 267
+Next: 269
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -19,3 +19,19 @@ Next: 267
 - **Fix with:** root-cause
 - **Effort:** S
 
+### CTRS-267 · P2 · Decide whether record files are flushed to disk on every save
+
+- **Area:** storage
+- **Where:** crates/ctrs/src/daemon/mod.rs (`write_private`), crates/ctrs/src/daemon/engine.rs (`Engine::save`)
+- **Problem:** `containers.json`, `volumes.json` and `networks.json` are renamed into place without a flush, unlike `images.json`. On ext4 mounted with `noauto_da_alloc`, the disk as a power cut would leave it had a `containers.json` of 0 bytes; with ext4's defaults it was whole. Containers keep their data then, but their list has to be repaired by hand.
+- **Recommendation:** The owner decides, as every container start and exit saves. Measure a start with a full flush and, on macOS, with a barrier (`F_BARRIERFSYNC`), which keeps the order and costs less. Then flush the file before the rename and the directory after it.
+- **Fix with:** benchmark-checklist
+- **Effort:** S
+
+### CTRS-268 · P4 · Delete the files of a container whose create was refused
+
+- **Area:** storage
+- **Where:** crates/ctrs/src/daemon/engine.rs (`Engine::create`, after `check`)
+- **Problem:** A create refused because its working directory is a file in the image drops the container's record, but `containers/<id>` stays on the guest's disk until the agent's next start.
+- **Recommendation:** Send the agent `Remove` for the ID when `check` fails, and test it with the agent stand-in of `crates/ctrs/tests/layer_collection.rs`.
+- **Effort:** S

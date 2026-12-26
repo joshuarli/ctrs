@@ -65,7 +65,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// when it starts, from `RetainLayers`.
 /// 16 added `VolumeRemoved`, which a 15 host would take for the reply to
 /// the next request; a 15 host refuses a 16 agent.
-pub const PROTOCOL: u16 = 16;
+/// 17 added the mounts to [`CopySpec`], a trailing field a 16 agent ignores:
+/// it copies into a stopped container's root below its volumes.
+pub const PROTOCOL: u16 = 17;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -77,6 +79,10 @@ pub const COLLECT_LAYERS_SINCE: u16 = 15;
 /// The first protocol whose agent answers `RemoveVolume` with
 /// `VolumeRemoved`.
 pub const VOLUME_REMOVED_SINCE: u16 = 16;
+
+/// The first protocol whose agent mounts a stopped container's volumes for a
+/// copy ([`CopySpec::mounts`]).
+pub const COPY_MOUNTS_SINCE: u16 = 17;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -358,10 +364,14 @@ pub struct CopySpec<'a> {
     /// `docker cp -a` gives a container with a user. Empty: the archive's
     /// owners, as `KEEP_OWNERS` says.
     pub owner: &'a str,
+    /// What the container mounts, as [`RunSpec::mounts`] lists it, for the
+    /// guest to mount first when the container is not running. Empty for a
+    /// copy of its root alone.
+    pub mounts: StrList<'a>,
 }
 
 /// Encodes a `Copy` frame from the sender's side.
-pub fn encode_copy<S: AsRef<str>>(out: &mut Vec<u8>, op: u8, id: &str, path: &str, flags: u32, layers: &[S], owner: &str) {
+pub fn encode_copy<S: AsRef<str>, M: AsRef<str>>(out: &mut Vec<u8>, op: u8, id: &str, path: &str, flags: u32, layers: &[S], owner: &str, mounts: &[M]) {
     frame(out, kind::COPY, |o| {
         o.push(op);
         put_str(o, id);
@@ -369,6 +379,7 @@ pub fn encode_copy<S: AsRef<str>>(out: &mut Vec<u8>, op: u8, id: &str, path: &st
         put_u32(o, flags);
         StrList::put(o, layers);
         put_str(o, owner);
+        StrList::put(o, mounts);
     });
 }
 
@@ -1381,6 +1392,8 @@ impl Msg<'_> {
                 put_u32(o, c.layers.count);
                 o.extend_from_slice(c.layers.raw);
                 put_str(o, c.owner);
+                put_u32(o, c.mounts.count);
+                o.extend_from_slice(c.mounts.raw);
             }),
             Msg::CopyStat { entry, link } => frame(out, kind::COPY_STAT, |o| {
                 put_entry(o, &entry);
@@ -1669,7 +1682,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::MEMORY_PRESSURE => Msg::MemoryPressure,
         kind::REMOVE_VOLUME => Msg::RemoveVolume { name: r.str()? },
         kind::REMOVE_BRIDGE => Msg::RemoveBridge { bridge: r.str()? },
-        kind::COPY => Msg::Copy(CopySpec { op: r.u8()?, id: r.str()?, path: r.str()?, flags: r.u32()?, layers: r.list()?, owner: r.str()? }),
+        kind::COPY => Msg::Copy(CopySpec { op: r.u8()?, id: r.str()?, path: r.str()?, flags: r.u32()?, layers: r.list()?, owner: r.str()?, mounts: if r.remaining() >= 4 { r.list()? } else { StrList::default() } }),
         kind::COPY_STAT => Msg::CopyStat { entry: read_entry(&mut r)?, link: r.str()? },
         kind::COPY_DONE => Msg::CopyDone,
         kind::UPDATE => Msg::Update { id: r.str()?, limits: read_limits(&mut r)? },
@@ -1916,10 +1929,11 @@ mod tests {
         round(Msg::Uplink { ip: [192, 168, 64, 18], gateway: [192, 168, 64, 1] });
         round(Msg::Ack);
         let mut buf = Vec::new();
-        encode_copy(&mut buf, copy_op::IN, "c1", "/etc", copy_flags::KEEP_OWNERS, &["sha256:a", "sha256:b"], "nobody:wheel");
+        encode_copy(&mut buf, copy_op::IN, "c1", "/etc", copy_flags::KEEP_OWNERS, &["sha256:a", "sha256:b"], "nobody:wheel", &["/v\t/data\tcreate"]);
         let Msg::Copy(c) = decode(&buf).unwrap() else { panic!() };
         assert_eq!((c.op, c.id, c.path, c.flags, c.owner), (copy_op::IN, "c1", "/etc", copy_flags::KEEP_OWNERS, "nobody:wheel"));
         assert_eq!(c.layers.iter().collect::<Vec<_>>(), ["sha256:a", "sha256:b"]);
+        assert_eq!(c.mounts.iter().collect::<Vec<_>>(), ["/v\t/data\tcreate"]);
         let mut again = Vec::new();
         Msg::Copy(c).encode(&mut again);
         assert_eq!(buf, again);
