@@ -45,7 +45,7 @@ pub enum Event<'a> {
     /// The agent reaped the process; its `Exited` follows its output.
     Reaped { id: &'a str },
     /// `oom` when the kernel killed a process in it for memory.
-    Exited { id: &'a str, code: i32, oom: bool },
+    Exited { id: &'a str, code: i32, oom: bool, carrier: Carrier },
     /// The guest measured what is on its disk: the lines of `Msg::Usage`,
     /// None if it failed.
     Measured(Option<&'a [String]>),
@@ -263,7 +263,7 @@ impl VmLink {
                     }
                     Ok(Msg::Exited(e)) => {
                         wins.close(e.id);
-                        on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
+                        on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed, carrier: Carrier::Shared });
                         continue;
                     }
                     Ok(Msg::Reaped { id }) => {

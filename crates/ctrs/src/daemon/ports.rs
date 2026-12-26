@@ -1727,7 +1727,7 @@ fn exec_link(stream: ctrs_vmm::VsockStream, me: std::sync::Weak<super::engine::E
                 if let Ok(vm) = engine.vm() {
                     vm.close_window(e.id);
                 }
-                engine.on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed })
+                engine.on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed, carrier: Carrier::Own })
             }
             _ => {}
         }

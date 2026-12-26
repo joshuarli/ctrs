@@ -19,7 +19,7 @@ use ctrs_proto::run_flags;
 
 use super::network::Networks;
 use super::output::{self, Attached, Output, Reader};
-use super::vmlink::{Event, VmLink};
+use super::vmlink::{Carrier, Event, VmLink};
 
 const MEMORY_HEADROOM: u64 = 256 << 20;
 const MEMORY_FLOOR: u64 = 256 << 20;
@@ -1251,6 +1251,15 @@ enum Collecting {
     Again,
 }
 
+/// What the last writes put in `containers.json`.
+#[derive(Default)]
+struct Saves {
+    /// How many of the saves asked for it has.
+    has: u64,
+    /// The file.
+    json: Vec<u8>,
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// Locked before `volumes` where both are.
@@ -1290,9 +1299,8 @@ pub struct Engine {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     layer_vfs: std::sync::atomic::AtomicBool,
     records: PathBuf,
-    /// Serialises writes of `containers.json`, and says how many of the saves
-    /// asked for the file has.
-    saving: Mutex<u64>,
+    /// Serialises writes of `containers.json`.
+    saving: Mutex<Saves>,
     saves_asked: std::sync::atomic::AtomicU64,
     me: OnceLock<Weak<Engine>>,
     /// Containers whose restart policy would have started them when the
@@ -1640,7 +1648,7 @@ impl Engine {
             unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
-            saving: Mutex::new(0),
+            saving: Mutex::new(Saves::default()),
             saves_asked: std::sync::atomic::AtomicU64::new(0),
             me: OnceLock::new(),
             held_restarts: Mutex::new(Vec::new()),
@@ -2239,7 +2247,7 @@ impl Engine {
         let mut saved = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         // Each write waits for the disk, so those that waited here for one
         // share the next: it has every change made before its save was asked.
-        if *saved >= this {
+        if saved.has >= this {
             return Ok(());
         }
         let asked = self.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
@@ -2271,8 +2279,11 @@ impl Engine {
                 .collect();
             serde_json::to_vec(&containers)
         };
-        super::write_records(&self.records, &json?, must)?;
-        *saved = asked;
+        let json = json?;
+        if json != saved.json {
+            super::write_records(&self.records, &json, must)?;
+        }
+        *saved = Saves { has: asked, json };
         Ok(())
     }
 
@@ -2309,7 +2320,7 @@ impl Engine {
                     e.attached.reaped(at);
                 }
             }
-            Event::Exited { id, code, oom } => {
+            Event::Exited { id, code, oom, carrier } => {
                 let mut st = self.lock();
                 if let Some(e) = st.execs.get_mut(id) {
                     e.running = false;
@@ -2427,7 +2438,13 @@ impl Engine {
                 }
                 self.changed.notify_all();
                 if persist {
-                    self.save();
+                    // Not on the connection that all share: every container's
+                    // output and every answer would wait for the disk, once
+                    // for each of the containers that exit together.
+                    let apart = if carrier == Carrier::Shared { self.me.get().and_then(Weak::upgrade) } else { None };
+                    if apart.is_none_or(|me| std::thread::Builder::new().name("ctrs-exit-save".into()).spawn(move || me.save()).is_err()) {
+                        self.save();
+                    }
                 }
                 if let (Some((delay, exits)), Some(me)) = (restart_in, self.me.get().and_then(Weak::upgrade)) {
                     let id = id.to_owned();
@@ -2488,7 +2505,6 @@ impl Engine {
                 drop(closed);
                 self.changed.notify_all();
                 if !self.expected_vm_stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.save();
                     crate::diag::error!("the VM stopped unexpectedly; the next request boots a new one");
                     if let Some(tail) = vm_console_tail(self.store.root()) {
                         crate::diag::error!("the guest console tail", tail = tail);
@@ -2497,6 +2513,8 @@ impl Engine {
                     if let Ok(mut link) = self.link.try_lock() {
                         *link = None;
                     }
+                    // After that: requests meet the dead one until then.
+                    self.save();
                     // The VM dying is a daemon restart for its containers:
                     // the ones that were running come back under their
                     // restart policy once a fresh VM boots, and `--rm` ones
@@ -4469,22 +4487,42 @@ impl Engine {
         self.emit_container("kill", &id, &[("signal", sig.to_string())]);
         self.vm()?.kill(&id, sig)?;
         let deadline = std::time::Instant::now() + timeout;
+        let mut late = false;
         let mut st = self.lock();
         while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                drop(st);
-                self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-                self.vm()?.kill(&id, libc::SIGKILL as u32)?;
-                self.abandon_output(&id);
-                self.emit_container("stop", &id, &[]);
-                return Ok(());
+                late = true;
+                break;
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         drop(st);
+        if late {
+            self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
+            self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+            self.abandon_output(&id);
+        }
+        self.wait_recorded(&id);
         self.emit_container("stop", &id, &[]);
         Ok(())
+    }
+
+    /// Like Docker: a stop or a SIGKILL returns only once the exit is
+    /// recorded, so an immediate inspect, start or rm sees the container
+    /// stopped, and so does the engine after a power cut.
+    fn wait_recorded(&self, id: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut st = self.lock();
+        while st.containers.get(id).is_some_and(|c| c.status == Status::Running) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(st);
+        self.save();
     }
 
     /// The container, and with it its execs, was killed or removed, or the
@@ -4537,19 +4575,9 @@ impl Engine {
         }
         self.emit_container("kill", &id, &[("signal", signal.to_string())]);
         self.vm()?.kill(&id, signal)?;
-        // Like Docker: a SIGKILL returns only once the exit is recorded, so
-        // an immediate inspect, start or rm sees the container stopped.
         if signal == libc::SIGKILL as u32 {
             self.abandon_output(&id);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let mut st = self.lock();
-            while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
-            }
+            self.wait_recorded(&id);
         }
         Ok(())
     }
@@ -4913,12 +4941,12 @@ impl Engine {
             let mut st = self.lock();
             match st.containers.get_mut(id) {
                 Some(c) => {
-                    let new = !std::mem::replace(&mut c.stopped_by_user, true);
+                    c.stopped_by_user = true;
                     let called_off = c.status == Status::Restarting;
                     if called_off {
                         c.status = Status::Exited;
                     }
-                    (!c.spec.auto_remove && (new || called_off), called_off)
+                    (!c.spec.auto_remove, called_off)
                 }
                 None => (false, false),
             }
@@ -4972,6 +5000,8 @@ impl Engine {
             }
             vm.wait_removals(Duration::from_secs(1));
         }
+        // The exits above, which may still be on their way to the file.
+        self.save();
         self.end_event_streams();
     }
 
@@ -5633,7 +5663,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
+    use super::{Carrier, Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -5777,7 +5807,7 @@ mod record_compat_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // As if the other writer had read the state after all three asked.
-        *other_writer = asked();
+        other_writer.has = asked();
         std::fs::remove_file(root.join("containers.json")).unwrap();
         drop(other_writer);
         for save in waiting {
@@ -5786,6 +5816,38 @@ mod record_compat_tests {
         assert!(!root.join("containers.json").exists(), "written again");
         engine.try_save().unwrap();
         assert!(root.join("containers.json").exists(), "a later save is not written");
+        std::fs::remove_file(root.join("containers.json")).unwrap();
+        engine.try_save().unwrap();
+        assert!(!root.join("containers.json").exists(), "the same file is written again");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// On the connection that every container shares, an exit's save must not
+    /// hold up what comes after it.
+    #[test]
+    fn an_exit_on_the_shared_connection_does_not_wait_for_the_disk() {
+        let root = std::env::temp_dir().join(format!("ctrs-exit-save-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        engine.lock().containers.values_mut().next().unwrap().status = Status::Running;
+        let slow_disk = engine.saving.lock().unwrap();
+        let (done, handled) = std::sync::mpsc::channel();
+        let link = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                engine.on_event(Event::Exited { id: &"a".repeat(64), code: 7, oom: false, carrier: Carrier::Shared });
+                let _ = done.send(());
+            })
+        };
+        let handled = handled.recv_timeout(Duration::from_secs(5));
+        drop(slow_disk);
+        link.join().unwrap();
+        handled.expect("the exit waited for the disk");
+        engine.wait_recorded(&"a".repeat(64));
+        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
+        assert_eq!((saved[0].status, saved[0].exit_code), (Status::Exited, 7));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5809,7 +5871,7 @@ mod record_compat_tests {
         engine.close_stdin(&id, first).unwrap();
         assert_eq!(held(), (b"one".to_vec(), true));
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
-        engine.on_event(Event::Exited { id: &id, code: 0, oom: false });
+        engine.on_event(Event::Exited { id: &id, code: 0, oom: false, carrier: Carrier::Own });
         assert_eq!(held(), (Vec::new(), false), "the next run would read the last one's input");
         // The first run's client is still there, and closes only now.
         assert_eq!(engine.input(&id, first, b"late").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
@@ -5846,7 +5908,7 @@ mod record_compat_tests {
                 let c = st.containers.get_mut(&first).unwrap();
                 (c.status, c.spec.auto_remove) = (Status::Running, true);
                 drop(st);
-                engine.on_event(Event::Exited { id: &first, code: 0, oom: false });
+                engine.on_event(Event::Exited { id: &first, code: 0, oom: false, carrier: Carrier::Own });
             } else {
                 // Without a guest to delete the container's files.
                 assert!(engine.remove(&first, false, true).is_err());
@@ -6527,7 +6589,7 @@ mod stamp_and_exec_tests {
         waiting.join().unwrap();
         let waited = reaped.elapsed();
         assert!(waited >= output::GRACE - Duration::from_millis(50) && waited < output::GRACE + Duration::from_secs(2), "held for {waited:?}");
-        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false });
+        engine.on_event(Event::Exited { id: "slow", code: 3, oom: false, carrier: Carrier::Own });
         assert_eq!(engine.with_exec("slow", |e| e.exit_code).unwrap(), Some(3));
         let mut slow = slow;
         assert_eq!(slow.by_ref().map(|(_, d)| d[0]).collect::<Vec<u8>>(), (0..queued).collect::<Vec<u8>>(), "what was queued, then the end: no hole");
