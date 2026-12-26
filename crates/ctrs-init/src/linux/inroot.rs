@@ -113,6 +113,23 @@ pub fn open(root: BorrowedFd<'_>, path: &Path, last: Last) -> io::Result<Found> 
     Ok(Found { fd, created })
 }
 
+/// The directory at `path` in `root`, no component a link. What is there
+/// instead fails with `NotADirectory`.
+pub fn open_dir(root: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
+    let mut dir = root.try_clone_to_owned()?;
+    for name in components(path.as_os_str()) {
+        let c = name_c(&name)?;
+        // SAFETY: valid directory fd and NUL-terminated name; owned right away.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fresh descriptor nothing else owns.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
 /// The lexical form of what `open` reaches, for tests and messages.
 #[cfg(test)]
 fn components_of(path: &Path) -> Vec<OsString> {
