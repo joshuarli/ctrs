@@ -172,6 +172,8 @@ fn an_exec_ends_although_a_program_it_started_runs_on() {
         let health = r#""Healthcheck":{"Test":["CMD-SHELL","sleep 300 & exit 0"],"Interval":100000000},"#;
         a.ok("POST", "/containers/create?name=busy", &spec("exec sleep 300", health));
         a.ok("POST", "/containers/busy/start", "");
+        let state = a.ok("GET", "/containers/busy/json", "");
+        assert!(state.contains(r#""Running":true"#), "{state}\n{}", a.ok("GET", "/containers/busy/logs?stdout=1&stderr=1", ""));
 
         let exec = |script: &str| {
             let made = a.ok("POST", "/containers/busy/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{script}"],"AttachStdout":true,"AttachStderr":true}}"#));
@@ -432,7 +434,9 @@ fn spec(script: &str, more: &str) -> String {
 /// This machine's shell and `sleep` with the libraries they load, as a root
 /// filesystem.
 fn shell() -> Vec<u8> {
-    let libraries = Command::new("ldd").args(["/bin/sh", "/bin/sleep"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // One at a time: musl's `ldd` looks at the first program alone.
+    let ldd = |program: &str| Command::new("ldd").arg(program).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let libraries = ldd("/bin/sh") + &ldd("/bin/sleep");
     let mut files: Vec<&str> = libraries.split_whitespace().filter(|w| w.starts_with('/')).map(|w| w.trim_end_matches(':')).collect();
     files.extend(["/bin/sh", "/bin/sleep"]);
     files.sort_unstable();
