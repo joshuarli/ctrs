@@ -50,9 +50,10 @@ pub enum Event<'a> {
     /// None if it failed.
     Measured(Option<&'a [String]>),
     /// The end of a `RemoveVolume` that `VmLink::remove_volume` took: the
-    /// volume's data is gone, or why it may not be. `measuring` as
+    /// volume's data is gone, or why it may not be and the volume it is in
+    /// then. `measuring` as
     /// `VmLink::measuring` has it.
-    VolumeRemoved { name: &'a str, error: Option<&'a str>, measuring: bool },
+    VolumeRemoved { name: &'a str, error: Option<&'a str>, left: &'a str, measuring: bool },
     /// The guest is short of memory right now.
     Pressure,
     /// The connection is gone: the VM stopped.
@@ -270,9 +271,10 @@ impl VmLink {
                         on_event(Event::Reaped { id });
                         continue;
                     }
-                    Ok(Msg::VolumeRemoved { name, error }) => {
+                    Ok(Msg::VolumeRemoved { name, error, left }) => {
                         if lock_removals(&removing).answered(name) {
-                            on_event(Event::VolumeRemoved { name, error, measuring: slot.measuring() });
+                            let left = if left.is_empty() { name } else { left };
+                            on_event(Event::VolumeRemoved { name, error, left, measuring: slot.measuring() });
                         }
                         continue;
                     }
@@ -310,7 +312,7 @@ impl VmLink {
             on_event(Event::Lost);
             let cut_short = lock_removals(&removing).unanswered.take().unwrap_or_default();
             for name in &cut_short {
-                on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), measuring: false });
+                on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), left: name, measuring: false });
             }
             lock_removals(&removing).over = true;
         })?;

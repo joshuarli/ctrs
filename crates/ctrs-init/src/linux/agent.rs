@@ -696,7 +696,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             for pid in reap(&mut procs, usage.as_mut()) {
                 dns.drop_container(pid);
                 out.clear();
-                if trash.reaped(pid, |name, error| Msg::VolumeRemoved { name, error }.encode(&mut out)) {
+                if trash.reaped(pid, |name, error, left| Msg::VolumeRemoved { name, error, left }.encode(&mut out)) {
                     conn.write_all(&out)?;
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                 }
@@ -821,7 +821,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     }
                     // The next agent deletes what is left.
                     for name in trash.end() {
-                        Msg::VolumeRemoved { name: &name, error: None }.encode(&mut out);
+                        Msg::VolumeRemoved { name: &name, error: None, left: "" }.encode(&mut out);
                     }
                     let _ = conn.write_all(&out);
                     return Ok(());
@@ -1029,12 +1029,12 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::RemoveVolume { name }) => {
-                    let error = match container::volume_to_remove(container::VOLUMES, name).and_then(|dir| trash.remove_volume(name, &dir)) {
+                    match container::remove_volume(container::VOLUMES, name, &mut trash) {
                         // The host hears of it when it is.
                         Ok(false) => continue,
-                        gone => gone.err().map(|e| e.to_string()),
-                    };
-                    Msg::VolumeRemoved { name, error: error.as_deref() }.encode(&mut out);
+                        Ok(true) => Msg::VolumeRemoved { name, error: None, left: "" }.encode(&mut out),
+                        Err((why, left)) => Msg::VolumeRemoved { name, error: Some(&why.to_string()), left: &left }.encode(&mut out),
+                    }
                 }
                 Ok(Msg::RemoveBridge { bridge }) => {
                     // Only ctrs's own bridges, never another interface.

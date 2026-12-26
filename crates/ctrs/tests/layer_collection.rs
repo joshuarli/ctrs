@@ -245,7 +245,7 @@ impl Guest {
                     self.removed.lock().unwrap().push(id.to_owned());
                     continue;
                 }
-                Msg::RemoveVolume { name } => encoded(Msg::VolumeRemoved { name, error: None }),
+                Msg::RemoveVolume { name } => encoded(Msg::VolumeRemoved { name, error: None, left: "" }),
                 Msg::SetTime(_) | Msg::Retain(_) | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
                 other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
             };
@@ -778,7 +778,7 @@ fn a_layer_cut_short_beside_others_is_unpacked_again_alone() {
     let body = json!({"Image": "huge:1", "HostConfig": {"NetworkMode": "none"}}).to_string();
     engine.guest.cut_short.lock().unwrap().insert(layer_digest("huge"), 2);
     let (status, why) = engine.request("POST", "/containers/create", body.as_bytes());
-    assert!(status == 500 && why.contains("it was cut short twice; the guest may have too little free memory for it"), "{status} {why}");
+    assert!(status == 500 && why.contains("it was cut short twice; the guest stopped, or has too little free memory for it"), "{status} {why}");
     engine.ok("POST", "/containers/create", body.as_bytes());
 }
 

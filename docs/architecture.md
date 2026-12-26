@@ -75,7 +75,7 @@ The guest unpacks each layer once, into `layers/<blob hex>`, and stacks it for e
 
 ## Volume data left behind
 
-A removal drops the volume's record, then has the guest delete the data (`Engine::forget_volume`). The guest says how each deletion ended (`Msg::VolumeRemoved`; an agent older than protocol 16 does not), and `VmLink` answers for those the guest did not live to answer. Data that stays is logged, and `volumes::LeftBehind` keeps what the engine knows of volume directories without a record: from failed removals, and from every `Msg::Usage` the guest sends. `ctrs engine status` (`GET /ctrs/left-behind-volumes`) and `/system/df` (`LeftBehindVolumes`) report it. Nothing deletes it. Decisions, 2026-12-26.
+A removal drops the volume's record, then has the guest delete the data (`Engine::forget_volume`). The guest says how each deletion ended (`Msg::VolumeRemoved`; an agent older than protocol 16 does not), and `VmLink` answers for those the guest did not live to answer. Data that stays is logged, and `volumes::LeftBehind` keeps what the engine knows of volume directories without a record: from failed removals, and from every `Msg::Usage` the guest sends. `ctrs engine status` (`GET /ctrs/left-behind-volumes`) and `/system/df` (`LeftBehindVolumes`) report it. Nothing deletes it. What is left of a volume `data` whose deletion failed is in the volume directory `data.removed-1` from then on, so a new `data` starts empty; `docker volume create data.removed-1` has the files back, and a `docker volume rm` of that tries again. Decisions, 2026-12-26.
 
 ## On-disk state
 

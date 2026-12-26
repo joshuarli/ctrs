@@ -35,7 +35,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 #[derive(Clone, Copy, PartialEq)]
 enum Deletes {
     All,
-    /// Nothing, and says why.
+    /// Nothing, and says why. The data gets a name of its own.
     Fails(&'static str),
     /// Nothing: the agent dies on being asked.
     Dies,
@@ -82,17 +82,26 @@ impl Guest {
                 Msg::Shutdown => break,
                 Msg::RemoveVolume { name } => {
                     self.asked.fetch_add(1, Ordering::SeqCst);
+                    let mut left = String::new();
                     let error = match *self.deletes.lock().unwrap() {
                         Deletes::All => {
                             self.volumes.lock().unwrap().remove(name);
                             None
                         }
-                        Deletes::Fails(why) => Some(why),
+                        Deletes::Fails(why) => {
+                            if self.protocol == ctrs_proto::PROTOCOL {
+                                left = format!("{name}.removed-1");
+                                let mut volumes = self.volumes.lock().unwrap();
+                                let data = volumes.remove(name).unwrap();
+                                volumes.insert(left.clone(), data);
+                            }
+                            Some(why)
+                        }
                         Deletes::Dies => break,
                         Deletes::Hangs => continue,
                     };
                     if self.protocol >= ctrs_proto::VOLUME_REMOVED_SINCE {
-                        self.send(&encoded(Msg::VolumeRemoved { name, error }));
+                        self.send(&encoded(Msg::VolumeRemoved { name, error, left: &left }));
                     }
                 }
                 Msg::UsageQuery => {
@@ -341,7 +350,7 @@ fn a_deletion_that_fails_is_reported() {
     engine.volume("other", 100);
     engine.deletes(Deletes::Fails("it is still mounted"));
     engine.remove("orphan");
-    engine.leaves("orphan", "it is still mounted", 512);
+    engine.leaves("orphan.removed-1", "it is still mounted", 512);
 
     // Docker's own figures stay those of the volumes there are.
     let df: Value = serde_json::from_str(&engine.ok("GET", "/v1.52/system/df", "")).unwrap();
@@ -350,11 +359,15 @@ fn a_deletion_that_fails_is_reported() {
     let images = engine.ok("GET", "/v1.52/system/df?type=image", "");
     assert!(!images.contains("LeftBehindVolumes"), "{images}");
 
-    // A volume of that name has the data back, and takes it along.
+    // A new one by the old name is another.
     engine.ok("POST", "/volumes/create", &json!({"Name": "orphan"}).to_string());
-    assert!(engine.df_shows().is_empty());
+    assert_eq!(engine.df_shows(), [("orphan.removed-1".to_owned(), 512)]);
     engine.remove("orphan");
-    wait_until("its data is deleted", || !engine.guest.volumes.lock().unwrap().contains_key("orphan"));
+    // A volume of the name it has now has the data back, and takes it along.
+    engine.ok("POST", "/volumes/create", &json!({"Name": "orphan.removed-1"}).to_string());
+    assert!(engine.df_shows().is_empty());
+    engine.remove("orphan.removed-1");
+    wait_until("its data is deleted", || !engine.guest.volumes.lock().unwrap().contains_key("orphan.removed-1"));
     assert!(engine.df_shows().is_empty() && !engine.status().contains("left behind"));
 }
 
@@ -383,7 +396,7 @@ fn a_volume_being_removed_is_not_reported() {
     assert!(engine.df_shows().is_empty(), "its deletion is under way");
     assert!(!engine.status().contains("leaving"));
     engine.guest.volumes.lock().unwrap().remove("leaving");
-    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "leaving", error: None }));
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "leaving", error: None, left: "" }));
 
     engine.deletes(Deletes::All);
     engine.volume("quick", 512);
@@ -411,19 +424,20 @@ fn a_late_failure_is_not_taken_for_the_new_volume() {
     engine.deletes(Deletes::Hangs);
     engine.remove("again");
     engine.volume("again", 1024);
-    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late") }));
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late"), left: "again.removed-1" }));
     wait_until("the log says so", || !engine.logged().is_empty());
     assert!(engine.ok("GET", "/volumes", "").contains("again"));
-    assert!(engine.df_shows().is_empty() && !engine.status().contains("again"), "{}", engine.status());
+    assert!(engine.status().contains("warning: volume data may be left behind: again.removed-1 (unknown"), "{}", engine.status());
 
     // Nor is the old one's success taken for the new one's, which fails.
     engine.remove("again");
     engine.volume("again", 2048);
     engine.remove("again");
-    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: None }));
-    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late") }));
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: None, left: "" }));
+    engine.guest.send(&encoded(Msg::VolumeRemoved { name: "again", error: Some("too late"), left: "again.removed-1" }));
     wait_until("the log says so", || engine.logged().len() == 2);
-    assert!(engine.status().contains("warning: volume data may be left behind: again"), "{}", engine.status());
+    let status = engine.status();
+    assert!(status.contains("may be left behind: again.removed-1 (unknown") && !status.contains("behind: again ("), "{status}");
 }
 
 /// `engine status` neither starts the agent nor waits for a measurement, and

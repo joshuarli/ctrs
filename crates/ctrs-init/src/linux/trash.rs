@@ -108,8 +108,9 @@ impl Trash {
     }
 
     /// Whether the child is `pid`, which was reaped. The volumes it is done
-    /// with, each with why some of it is still there, go to `told`.
-    pub fn reaped(&mut self, pid: libc::pid_t, mut told: impl FnMut(&str, Option<&str>)) -> bool {
+    /// with, each with why some of it is still there and the name of the
+    /// volume it is now, go to `told`.
+    pub fn reaped(&mut self, pid: libc::pid_t, mut told: impl FnMut(&str, Option<&str>, &str)) -> bool {
         let Some(child) = self.child.take_if(|c| c.pid == pid) else { return false };
         let mut said = Vec::new();
         let _ = fs::File::from(child.said).read_to_end(&mut said);
@@ -117,22 +118,17 @@ impl Trash {
         self.volumes.retain_mut(|v| {
             let at = self.dir.join(&v.at);
             if fs::symlink_metadata(&at).is_err() {
-                told(&v.name, None);
+                told(&v.name, None, "");
                 return false;
             }
             let why = said.lines().filter_map(|l| l.split_once('\t')).find(|(at, _)| v.at == **at).map(|(_, why)| why);
             if why.is_none() && std::mem::take(&mut v.late) {
                 return true;
             }
-            // Where it was, unless there is a new one by that name, or
-            // someone still deletes it.
+            // Unless someone still deletes it.
             let held = fs::File::open(&at).ok().filter(|dir| dir.try_lock().is_ok());
-            if held.is_some() {
-                let c = |p: &Path| sys::cstr(p).unwrap_or_default();
-                // SAFETY: valid NUL-terminated paths.
-                unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c(&at).as_ptr(), libc::AT_FDCWD, c(&v.from).as_ptr(), libc::RENAME_NOREPLACE) };
-            }
-            told(&v.name, Some(why.unwrap_or("its deletion was cut short")));
+            let left = held.and_then(|_held| set_aside(&at, &v.from)).unwrap_or_default();
+            told(&v.name, Some(why.unwrap_or("its deletion was cut short")), &left);
             false
         });
         if child.missed {
@@ -146,6 +142,25 @@ impl Trash {
     pub fn end(self) -> impl Iterator<Item = String> {
         self.volumes.into_iter().map(|v| v.name)
     }
+}
+
+/// Makes `path`, what is left of the volume whose directory was `volume`, a
+/// volume with a name of its own, which this returns: a new one by the old
+/// name starts empty, and nobody's files are lost.
+pub fn set_aside(path: &Path, volume: &Path) -> Option<String> {
+    let name = volume.file_name()?.to_str()?;
+    for n in 1.. {
+        let left = format!("{}.removed-{n}", short(name));
+        let c = |p: &Path| sys::cstr(p).unwrap_or_default();
+        // SAFETY: valid NUL-terminated paths.
+        if unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c(path).as_ptr(), libc::AT_FDCWD, c(&volume.with_file_name(&left)).as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            return Some(left);
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return None;
+        }
+    }
+    None
 }
 
 fn names(dir: &Path) -> impl Iterator<Item = OsString> {
@@ -214,7 +229,7 @@ pub fn wait(dir: &Path, removed: ctrs_proto::StrList<'_>) -> io::Result<()> {
     result
 }
 
-/// As much of a name as fits behind a number. More than the one it is for may
+/// As much of a name as fits with a number. More than the one it is for may
 /// wait for it then.
 fn short(name: &str) -> &str {
     name.get(..200).unwrap_or(name)
@@ -240,14 +255,14 @@ mod tests {
     use super::*;
 
     /// Reaps the child until it is done; the volumes it tells of.
-    fn reap(trash: &mut Trash) -> Vec<(String, Option<String>)> {
+    fn reap(trash: &mut Trash) -> Vec<(String, Option<String>, String)> {
         let mut told = Vec::new();
         while let Some(child) = &trash.child {
             let pid = child.pid;
             // SAFETY: plain waitpid on the child just forked.
             assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
-            assert!(!trash.reaped(pid + 1, |_, _| panic!("another process")));
-            assert!(trash.reaped(pid, |name, why| told.push((name.to_owned(), why.map(str::to_owned)))));
+            assert!(!trash.reaped(pid + 1, |_, _, _| panic!("another process")));
+            assert!(trash.reaped(pid, |name, why, left| told.push((name.to_owned(), why.map(str::to_owned), left.to_owned()))));
         }
         told
     }
@@ -287,21 +302,24 @@ mod tests {
             assert!(!root.join("container").exists());
             make("v");
             signal(&trash, libc::SIGCONT);
-            assert_eq!(reap(&mut trash), [("v".into(), None), ("v".into(), None)]);
+            assert_eq!(reap(&mut trash), [("v".into(), None, "".into()), ("v".into(), None, "".into())]);
             assert_eq!((left("removed"), left("v/_data/sub")), (0, 1));
 
             assert!(trash.remove_volume("none", &root.join("none")).unwrap());
             trash.remove(&root.join("none")).unwrap();
             assert!(trash.child.is_none());
 
-            // Killed before it was through.
+            // Killed before it was through, with one left by that name before.
+            make("v.removed-1");
             assert!(!trash.remove_volume("v", &root.join("v")).unwrap());
             stop(&trash);
-            let whole = left("removed") == 1;
+            let whole = names(&root.join("removed")).count() == 1;
             signal(&trash, libc::SIGKILL);
             let told = reap(&mut trash);
-            assert_eq!(told, [("v".into(), whole.then(|| "its deletion was cut short".into()))]);
-            assert_eq!(root.join("v").exists(), whole);
+            let now = if whole { "v.removed-2" } else { "" };
+            assert_eq!(told, [("v".into(), whole.then(|| "its deletion was cut short".into()), now.into())]);
+            assert_eq!(root.join("v.removed-2").exists(), whole);
+            assert!(!root.join("v").exists(), "a new one has its files");
 
             // Whoever waits for one deletes it itself, or waits for the child
             // that is at it, and for no other.

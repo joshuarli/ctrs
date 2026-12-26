@@ -1021,22 +1021,35 @@ fn remove_run_dir(dir: &Path) {
 /// Where volumes live: `<name>/_data` under it.
 pub const VOLUMES: &str = "/var/lib/ctrs/volumes";
 
-/// The directory of the volume `name` under `volumes`, with nothing mounted
-/// in the way of its deletion. An error leaves all of it.
-pub fn volume_to_remove(volumes: &str, name: &str) -> io::Result<PathBuf> {
+/// Deletes the volume `name` under `volumes`: [`Trash::remove_volume`]. An
+/// error comes with the name of the volume that what is left is now, empty
+/// if that is where it was.
+pub fn remove_volume(volumes: &str, name: &str, trash: &mut Trash) -> Result<bool, (io::Error, String)> {
+    valid_volume(name).map_err(|e| (e, String::new()))?;
+    let dir = Path::new(volumes).join(name);
+    volume_unmounted(&dir).and_then(|()| trash.remove_volume(name, &dir)).map_err(|e| (e, super::trash::set_aside(&dir, &dir).unwrap_or_default()))
+}
+
+fn valid_volume(name: &str) -> io::Result<()> {
     // Docker's rule for volume names: [a-zA-Z0-9][a-zA-Z0-9_.-]*
     let valid = name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
     if !valid {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a volume name"));
     }
+    Ok(())
+}
+
+/// Leaves nothing mounted in the way of the deletion of the volume whose
+/// directory is `dir`. An error leaves all of it.
+fn volume_unmounted(dir: &Path) -> io::Result<()> {
     // An NFS export or a host folder mounted there is not the volume's
     // to delete: unmount it first, and keep everything if that fails.
-    let data = format!("{volumes}/{name}/_data");
+    let data = dir.join("_data").display().to_string();
     if !super::volmount::release(&data) {
         return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{data} is still mounted; nothing was deleted")));
     }
-    Ok(Path::new(volumes).join(name))
+    Ok(())
 }
 
 pub fn remove(paths: &Paths, id: &str, trash: &mut Trash) {
@@ -2583,14 +2596,14 @@ mod tests {
         crate::linux::sys::in_one_thread(std::time::Duration::from_secs(30), || {
             let mut trash = super::Trash::new(root.join("removed"));
             let mut remove = |name: &str| {
-                let gone = super::volume_to_remove(volumes.to_str().unwrap(), name).and_then(|dir| trash.remove_volume(name, &dir)).map_err(|e| e.to_string())?;
+                let gone = super::remove_volume(volumes.to_str().unwrap(), name, &mut trash).map_err(|(why, left)| (why.to_string(), left))?;
                 let mut end = gone.then_some(Ok(()));
                 while end.is_none() {
                     // SAFETY: plain waitpid on the child that deletes.
                     let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
-                    assert!(trash.reaped(pid, |of, why| {
+                    assert!(trash.reaped(pid, |of, why, left| {
                         assert_eq!(of, name);
-                        end = Some(why.map_or(Ok(()), |why| Err(why.to_owned())));
+                        end = Some(why.map_or(Ok(()), |why| Err((why.to_owned(), left.to_owned()))));
                     }));
                 }
                 end.unwrap()
@@ -2624,19 +2637,26 @@ mod tests {
             for _ in 0..17 {
                 mount(&mounted);
             }
-            let error = remove("mounted").unwrap_err();
+            let (error, left) = remove("mounted").unwrap_err();
             assert!(error.contains("is still mounted; nothing was deleted"), "{error}");
+            // A new one by the name starts empty, and the files are in one of
+            // their own.
+            assert_eq!(left, "mounted.removed-1");
+            assert!(!volumes.join("mounted").exists());
+            let mounted = volumes.join(&left).join("_data");
             assert!(super::super::volmount::release(mounted.to_str().unwrap()));
             assert_eq!(std::fs::read_to_string(mounted.join("file")).unwrap(), "data");
 
             let busy = data("busy");
             mount(&busy.join("sub"));
-            let error = remove("busy").unwrap_err();
+            let (error, left) = remove("busy").unwrap_err();
             assert!(error.contains("busy"), "{error}");
-            assert!(busy.join("sub").exists(), "it is not where it was");
-            crate::linux::sys::umount_lazy(&busy.join("sub")).unwrap();
-            remove("busy").unwrap();
+            assert_eq!(left, "busy.removed-1");
             assert!(!volumes.join("busy").exists());
+            let sub = volumes.join(&left).join("_data/sub");
+            crate::linux::sys::umount_lazy(&sub).unwrap();
+            remove(&left).unwrap();
+            assert!(!volumes.join(&left).exists());
         });
         let _ = std::fs::remove_dir_all(&root);
     }

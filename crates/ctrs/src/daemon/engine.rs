@@ -2476,9 +2476,9 @@ impl Engine {
                 }
             }
             Event::Measured(lines) => self.lock_left_behind().measured(lines, &self.lock_volumes()),
-            Event::VolumeRemoved { name, error, measuring } => match error {
-                None => self.lock_left_behind().deleted(name, true, measuring),
-                Some(e) => self.volume_data_kept(name, e),
+            Event::VolumeRemoved { name, error, left, measuring } => match error {
+                None => self.lock_left_behind().deleted(name, None, measuring),
+                Some(e) => self.volume_data_kept(name, left, e, measuring),
             },
             Event::Pressure => self.grow_memory(),
             Event::Lost => {
@@ -2839,7 +2839,7 @@ impl Engine {
             if result.is_ok() {
                 crate::diag::info!("a layer's unpacking was cut short; doing it again by itself", digest = &digest[..digest.len().min(19)]);
                 result = self.push_layer(&vm, digest, media_type).map_err(|e| {
-                    if super::vmlink::cut_short(&e) { io::Error::other(format!("unpack {digest}: it was cut short twice; the guest may have too little free memory for it")) } else { e }
+                    if super::vmlink::cut_short(&e) { io::Error::other(format!("unpack {digest}: it was cut short twice; the guest stopped, or has too little free memory for it")) } else { e }
                 });
                 if result.is_ok() {
                     on(digest, LayerUnpack::Done);
@@ -4763,16 +4763,17 @@ impl Engine {
             // An `Event::VolumeRemoved` says how it ended.
             Ok((true, _)) => {}
             // An older agent never does; the next measurement shows what it left.
-            Ok((false, measuring)) => self.lock_left_behind().deleted(name, true, measuring),
-            Err(e) => self.volume_data_kept(name, &e.to_string()),
+            Ok((false, measuring)) => self.lock_left_behind().deleted(name, None, measuring),
+            Err(e) => self.volume_data_kept(name, name, &e.to_string(), false),
         }
         true
     }
 
-    /// The deletion of a removed volume failed, or nobody can say it didn't.
-    fn volume_data_kept(&self, name: &str, error: &str) {
-        crate::diag::warn!("a removed volume's data may be left behind", volume = name, error = error);
-        self.lock_left_behind().deleted(name, false, false);
+    /// The deletion of a removed volume failed, or nobody can say it didn't:
+    /// what is left is the volume `left`.
+    fn volume_data_kept(&self, name: &str, left: &str, error: &str, measuring: bool) {
+        crate::diag::warn!("a removed volume's data may be left behind", volume = name, left = left, error = error);
+        self.lock_left_behind().deleted(name, Some(left), measuring);
     }
 
     fn lock_left_behind(&self) -> MutexGuard<'_, super::volumes::LeftBehind> {
