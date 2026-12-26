@@ -1085,6 +1085,16 @@ struct State {
     /// Copies by container id that the guest may still mount or write to the
     /// container's root for ([`CopyHold`]).
     copies: HashMap<String, usize>,
+    /// The old names of containers whose new one is not on disk yet, and
+    /// their ids: a rename that can't be recorded gives them back.
+    renaming: HashMap<String, String>,
+}
+
+impl State {
+    /// The id of the container that has `name`, or may get it back.
+    fn holder(&self, name: &str) -> Option<&str> {
+        self.containers.values().find(|c| c.name == name).map(|c| &c.id).or_else(|| self.renaming.get(name)).map(String::as_str)
+    }
 }
 
 /// Set while the daemon shuts down: exits then are not restarts.
@@ -1565,6 +1575,8 @@ fn from_ns(n: u64) -> SystemTime {
 pub struct VolumeClaims<'a> {
     engine: &'a Engine,
     names: Vec<String>,
+    /// The anonymous ones among them made for this container.
+    made: Vec<String>,
 }
 
 impl VolumeClaims<'_> {
@@ -1573,13 +1585,25 @@ impl VolumeClaims<'_> {
         self.engine.lock_volumes().claim(name);
         self.names.push(name.to_owned());
     }
+
+    /// Notes a claimed anonymous volume as made for this container: if no
+    /// container is made, it goes too, as Docker's does.
+    pub fn made(&mut self, name: &str) {
+        self.made.push(name.to_owned());
+    }
 }
 
 impl Drop for VolumeClaims<'_> {
     fn drop(&mut self) {
-        let mut volumes = self.engine.lock_volumes();
-        for name in &self.names {
-            volumes.release(name);
+        {
+            let mut volumes = self.engine.lock_volumes();
+            for name in &self.names {
+                volumes.release(name);
+            }
+        }
+        // Not one that a container uses.
+        for name in &self.made {
+            self.engine.delete_volume_data(name);
         }
     }
 }
@@ -2188,9 +2212,22 @@ impl Engine {
         Ok(())
     }
 
+    /// [`Engine::try_save`], for a change that stands whether or not it is
+    /// recorded: it uses the last of the disk if it has to. A removed
+    /// container that is still on record comes back empty at the next start.
+    fn save(&self) {
+        if let Err(e) = self.write_records(true) {
+            crate::diag::error!("saving containers failed", error = e);
+        }
+    }
+
     /// Writes `containers.json`. `--rm` containers are left out. Not to be
     /// called with the state locked.
-    fn save(&self) {
+    fn try_save(&self) -> io::Result<()> {
+        self.write_records(false)
+    }
+
+    fn write_records(&self, must: bool) -> io::Result<()> {
         // Held from before the records are read, so the last writer has the
         // newest: one that read first and wrote last put back what had
         // changed meanwhile, and a container missing from the file is
@@ -2224,11 +2261,7 @@ impl Engine {
                 .collect();
             serde_json::to_vec(&saved)
         };
-        let Ok(json) = json else { return };
-        let tmp = self.records.with_extension("json.tmp");
-        if let Err(e) = super::write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &self.records)) {
-            crate::diag::error!("saving containers failed", error = e);
-        }
+        super::write_records(&self.records, &json?, must)
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
@@ -3002,7 +3035,9 @@ impl Engine {
     /// `start` has nothing left to do but run it.
     ///
     /// `check` runs once its record is there, before it is announced: an
-    /// error from it removes the record, from disk too.
+    /// error from it removes the record, from disk too. So does a record that
+    /// can't be written, as on a full disk: the next start of the engine
+    /// deletes a container that isn't in the file, with its data.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
         // Until the container's record names them.
         let lease = self.store.lease();
@@ -3020,14 +3055,14 @@ impl Engine {
                 if !valid_container_name(&n) {
                     return Err(Error::BadRequest(format!("Invalid container name ({n}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
                 }
-                if let Some(holder) = st.containers.values().find(|c| c.name == n) {
-                    return Err(name_conflict(&n, &holder.id));
+                if let Some(holder) = st.holder(&n) {
+                    return Err(name_conflict(&n, holder));
                 }
                 n
             }
             None => loop {
                 let n = super::names::random();
-                if !st.containers.values().any(|c| c.name == n) {
+                if st.holder(&n).is_none() {
                     break n;
                 }
             },
@@ -3071,7 +3106,8 @@ impl Engine {
         );
         drop(st);
         drop(lease);
-        if let Err(e) = check(&id) {
+        let saved = || if persist { self.try_save().map_err(|e| Error::from(e).wrapped("saving the container failed")) } else { Ok(()) };
+        if let Err(e) = check(&id).and_then(|()| saved()) {
             let removed = self.lock().containers.remove(&id);
             // The check had the guest mount its root, which made its files.
             if let Some(vm) = self.awake() {
@@ -3082,9 +3118,6 @@ impl Engine {
                 self.save();
             }
             return Err(e);
-        }
-        if persist {
-            self.save();
         }
         self.emit_container("create", &id, &[]);
         Ok(id)
@@ -4370,14 +4403,23 @@ impl Engine {
             if !valid_container_name(new) {
                 return Err(Error::BadRequest(format!("Invalid container name (/{new}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")).wrapped("Error when allocating new name"));
             }
-            if let Some(holder) = st.containers.values().find(|c| c.name == new && c.id != id) {
-                return Err(name_conflict(new, &holder.id).wrapped("Error when allocating new name"));
+            if let Some(holder) = st.holder(new).filter(|holder| *holder != id) {
+                return Err(name_conflict(new, holder).wrapped("Error when allocating new name"));
             }
             let c = st.containers.get_mut(&id).expect("resolved");
             let old = std::mem::replace(&mut c.name, new.to_owned());
+            st.renaming.insert(old.clone(), id.clone());
             (id, old)
         };
-        self.save();
+        let saved = self.try_save();
+        {
+            let mut st = self.lock();
+            st.renaming.remove(&old);
+            if saved.is_err() && let Some(c) = st.containers.get_mut(&id).filter(|c| c.name == new) {
+                c.name.clone_from(&old);
+            }
+        }
+        saved.map_err(|e| Error::from(e).wrapped("saving the new name failed"))?;
         self.emit_container("rename", &id, &[("oldName", format!("/{old}"))]);
         Ok(())
     }
@@ -4573,7 +4615,7 @@ impl Engine {
     /// the guest on first use.
     pub fn volume_ensure(&self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure(name, labels, anonymous).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure(name, labels, anonymous)?;
         if new {
             self.emit_volume("create", name);
         }
@@ -4584,7 +4626,7 @@ impl Engine {
     /// new volume keeps (an existing one keeps its own).
     pub fn volume_ensure_with(&self, name: &str, labels: serde_json::Value, options: Option<std::collections::BTreeMap<String, String>>) -> Result<super::volumes::Volume, Error> {
         let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure_with(name, labels, false, options).map_err(Error::BadRequest)?;
+        let v = self.lock_volumes().ensure_with(name, labels, false, options)?;
         if new {
             self.emit_volume("create", name);
         }
@@ -4626,7 +4668,7 @@ impl Engine {
 
     /// Volumes to keep for a container until its record names them.
     pub fn claim_volumes(&self) -> VolumeClaims<'_> {
-        VolumeClaims { engine: self, names: Vec::new() }
+        VolumeClaims { engine: self, names: Vec::new(), made: Vec::new() }
     }
 
     /// Forgets a volume and deletes its data in the guest, with its
@@ -5638,6 +5680,47 @@ mod record_compat_tests {
         let engine = Engine::boot(ctrs_image::Store::open(root).unwrap()).unwrap();
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         engine
+    }
+
+    /// A rename that can't be recorded gives the old name back, so nobody else
+    /// may take it until then.
+    #[test]
+    fn a_name_is_not_free_until_its_rename_is_recorded() {
+        let root = std::env::temp_dir().join(format!("ctrs-rename-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut both: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+        let mut other = both[0].clone();
+        (other["id"], other["name"]) = (json!("b".repeat(64)), json!("other"));
+        both.as_array_mut().unwrap().push(other);
+        std::fs::write(root.join("containers.json"), both.to_string()).unwrap();
+        let engine = engine(&root);
+        let names = || {
+            let mut names = engine.each(|c| Some(c.name.clone()));
+            names.sort();
+            names
+        };
+        std::fs::create_dir(root.join("containers.json.tmp")).unwrap();
+        let writer = engine.saving.lock().unwrap();
+        let rename = |from: &'static str, to: &'static str| {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.rename(from, to))
+        };
+        let first = rename("web", "new");
+        while names() != ["new", "other"] {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = rename("other", "web");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(writer);
+        assert!(matches!(first.join().unwrap(), Err(Error::Io(_))));
+        assert!(matches!(second.join().unwrap(), Err(Error::Conflict(_))));
+        assert_eq!(names(), ["other", "web"]);
+        std::fs::remove_dir(root.join("containers.json.tmp")).unwrap();
+        engine.rename("web", "new").unwrap();
+        engine.rename("other", "web").unwrap();
+        assert_eq!(names(), ["new", "web"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

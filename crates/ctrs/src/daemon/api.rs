@@ -2321,6 +2321,9 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 let labels = if anonymous { json!({super::volumes::ANONYMOUS_LABEL: ""}) } else { Value::Null };
                 out.claims.claim(&name);
                 let v = engine.volume_ensure(&name, labels, anonymous)?;
+                if anonymous {
+                    out.claims.made(&name);
+                }
                 let path = super::volumes::guest_path(&name);
                 let copy = if extra.split(',').any(|f| f == "nocopy") || subpath.is_some() { "create" } else { "create,copyup" };
                 // A volume with driver options (`type=nfs`, `o=bind` …) is
@@ -4116,6 +4119,8 @@ fn net_error(m: String) -> Error {
         Error::Forbidden(m)
     } else if m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
         Error::Conflict(m)
+    } else if m.starts_with("saving the network failed") {
+        Error::Internal(m)
     } else {
         Error::BadRequest(m)
     }
@@ -4853,6 +4858,8 @@ pub(super) fn copy_error(m: &str) -> Error {
         Error::BadRequest(m.to_owned())
     } else if m.contains("no such container") {
         Error::NotFound(m.to_owned())
+    } else if m.contains("No space left on device") {
+        Error::Internal(m.to_owned())
     } else {
         Error::BadRequest(m.to_owned())
     }

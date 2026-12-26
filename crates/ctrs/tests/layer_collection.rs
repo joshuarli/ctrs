@@ -725,3 +725,50 @@ fn a_refused_create_leaves_no_files_in_the_guest() {
     assert!(!refused.is_empty());
     wait_until("the guest deletes the container's files", || *engine.guest.removed.lock().unwrap() == [refused.as_str()]);
 }
+
+/// A container that isn't in `containers.json` is deleted with its data when
+/// the engine next starts, so one that can't be written there is not made,
+/// nor a volume or network that would be forgotten. A directory in the way of
+/// the new file stands for a full disk.
+#[test]
+fn what_cannot_be_recorded_is_not_made() {
+    let Some(engine) = Engine::start("unrecorded", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("kept", "web");
+    let volumes = engine.ok("GET", "/volumes", b"");
+    // Refused for its name, once its anonymous volume is made.
+    let taken = json!({"Image": format!("{}:1", engine.image("web")), "Volumes": {"/data": {}}, "HostConfig": {"NetworkMode": "none"}}).to_string();
+    assert_eq!(engine.request("POST", "/containers/create?name=kept", taken.as_bytes()).0, 409);
+    assert!(volumes.contains(r#""Volumes":[]"#) && engine.ok("GET", "/volumes", b"").contains(r#""Volumes":[]"#), "{volumes}");
+    let blocked = ["containers", "volumes", "networks"].map(|records| engine.dir.join(format!("data/{records}.json.tmp")));
+    for tmp in &blocked {
+        std::fs::create_dir(tmp).unwrap();
+    }
+    let container = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none"}}).to_string();
+    let asks = [
+        ("/containers/create?name=new", container.as_str(), "saving the container failed"),
+        ("/containers/kept/rename?name=new", "", "saving the new name failed"),
+        ("/volumes/create", r#"{"Name": "new"}"#, "saving the volume failed"),
+        ("/networks/create", r#"{"Name": "new"}"#, "saving the network failed"),
+    ];
+    for (path, body, why) in asks {
+        let (status, answer) = engine.request("POST", path, body.as_bytes());
+        assert!(status == 500 && answer.contains(why), "{path}: {answer}");
+    }
+    for list in ["/containers/json?all=1", "/volumes", "/networks"] {
+        let listed = engine.ok("GET", list, b"");
+        assert!(!listed.contains(r#""new""#) && !listed.contains(r#""/new""#), "{listed}");
+    }
+    assert!(engine.ok("GET", "/containers/json?all=1", b"").contains(r#""/kept""#));
+    for tmp in &blocked {
+        std::fs::remove_dir(tmp).unwrap();
+    }
+    // The names are free, and each is recorded now.
+    for (path, body, _) in [&asks[0], &asks[2], &asks[3]] {
+        engine.ok("POST", path, body.as_bytes());
+    }
+    for tmp in blocked {
+        assert!(std::fs::read_to_string(tmp.with_extension("")).unwrap().contains(r#""new""#), "{}", tmp.display());
+    }
+}

@@ -95,11 +95,15 @@ pub fn stage_blob(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path, s
     let blob = blob_tmp(root, begin.digest, seq)?;
     let _ = fs::remove_file(&blob);
     let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&blob)?;
         let mut limited = stream.take(begin.size);
-        io::copy(&mut limited, &mut file)?;
+        let written = fs::File::create(&blob).and_then(|mut file| {
+            io::copy(&mut limited, &mut file)?;
+            Ok(file.metadata()?.len())
+        });
+        // On a full disk too: the agent would read the rest of the blob as
+        // the host's next request, and end, with every container.
         io::copy(&mut limited, &mut io::sink())?;
-        if file.metadata()?.len() != begin.size {
+        if written? != begin.size {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "layer blob shrank in transit"));
         }
         Ok(())
@@ -116,6 +120,7 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
     let tmp = root.join(format!(".tmp-{}", hex(digest)?));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
+    let disk = fs::File::open(&tmp)?;
     let result = (|| -> io::Result<Unpacked> {
         let file = fs::File::open(blob)?;
         let len = file.metadata()?.len();
@@ -124,7 +129,7 @@ pub fn install_blob(root: &Path, digest: &str, media_type: &str, size: u64, blob
         }
         unpack(&mut file.take(size), media_type, &tmp, size)
     })();
-    match result.and_then(|unpacked| install(root, digest, &tmp, &dir(root, digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
+    match result.and_then(|unpacked| install(root, digest, &tmp, &disk, &dir(root, digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
         Ok(unpacked) => Ok(unpacked),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -157,6 +162,7 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
     let tmp = root.join(format!(".tmp-{}-{}", hex(begin.digest)?, std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
+    let disk = fs::File::open(&tmp)?;
     let result = (|| -> io::Result<Unpacked> {
         let mut blob = (&mut *stream).take(begin.size);
         let unpacked = unpack(&mut blob, begin.media_type, &tmp, begin.size)?;
@@ -171,7 +177,7 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
         }
         Ok(unpacked)
     })();
-    match result.and_then(|unpacked| install(root, begin.digest, &tmp, &dir(root, begin.digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
+    match result.and_then(|unpacked| install(root, begin.digest, &tmp, &disk, &dir(root, begin.digest)?, &unpacked.unnamed).map(|()| unpacked.bytes)) {
         Ok(unpacked) => Ok(unpacked),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -187,7 +193,12 @@ pub fn receive_stream(stream: &mut (impl Read + Send), begin: &LayerBegin<'_>, r
 /// The marker keeps the layer's `unnamed` directories, each ended by a NUL.
 /// It is written beside `tmp` and renamed in too: [`present`] takes any
 /// marker for a whole one, and a layer that is present isn't unpacked again.
-fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path, unnamed: &BTreeSet<PathBuf>) -> io::Result<()> {
+///
+/// `disk` is `tmp`, opened before anything was unpacked into it. The kernel
+/// writes files out when it likes, and one that fails is told once to each
+/// file open by then: opened only now, it would miss a failure that another
+/// install's flush has been told of, and pass a layer whose files are lost.
+fn install(root: &Path, digest: &str, tmp: &Path, disk: &fs::File, final_dir: &Path, unnamed: &BTreeSet<PathBuf>) -> io::Result<()> {
     if present(root, digest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
@@ -198,7 +209,7 @@ fn install(root: &Path, digest: &str, tmp: &Path, final_dir: &Path, unnamed: &BT
         let mut file = fs::File::create(&list)?;
         file.write_all(&unnamed.iter().flat_map(|dir| dir.as_os_str().as_bytes().iter().chain(&[0])).copied().collect::<Vec<u8>>())?;
         file.sync_all()?;
-        sync_fs(tmp)?;
+        sync_fs(disk)?;
         let _installing = lock_store(root)?;
         if present(root, digest) {
             let _ = fs::remove_dir_all(tmp);
@@ -283,11 +294,11 @@ pub(super) fn lock_dir(dir: &Path) -> io::Result<fs::File> {
     }
 }
 
-/// Flushes the filesystem holding `path` to disk.
-fn sync_fs(path: &Path) -> io::Result<()> {
-    let f = fs::File::open(path)?;
+/// Flushes the filesystem holding `file` to disk. Fails if anything on it
+/// could not be written since `file` was opened.
+fn sync_fs(file: &fs::File) -> io::Result<()> {
     // SAFETY: a valid descriptor that outlives the call.
-    sys::check(unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&f)) } as _, "syncfs")?;
+    sys::check(unsafe { libc::syncfs(file.as_raw_fd()) } as _, "syncfs")?;
     Ok(())
 }
 
@@ -1488,7 +1499,7 @@ mod tests {
         let tmp = root.join(".tmp-layer");
         let place = |digest: &str| {
             fs::create_dir_all(&tmp).unwrap();
-            install(&root, digest, &tmp, &dir(&root, digest).unwrap(), &unnamed)
+            install(&root, digest, &tmp, &fs::File::open(&tmp).unwrap(), &dir(&root, digest).unwrap(), &unnamed)
         };
         fs::write(root.join("filler"), vec![1; 512 << 10]).unwrap_err();
         let full = place(D1);
@@ -1659,5 +1670,36 @@ mod tests {
         make_again(&dest, &mut deleted, Path::new("dir/keep"), false).unwrap();
         assert!(base.join("keep").is_file());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The host's next request follows a blob it sends on the control
+    /// connection, whether or not the blob could be kept: an agent that read
+    /// the rest of one as a request ended, and every container with it.
+    #[test]
+    fn a_blob_that_does_not_fit_is_read_to_its_end() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for a tmpfs");
+            return;
+        }
+        let root = scratch("full-blob");
+        sys::mount(c"tmpfs", &sys::cstr(&root).unwrap(), c"tmpfs", 0, Some(c"size=64k")).unwrap();
+        let blob = vec![7; 300 << 10];
+        let sent = [&blob[..], b"next"].concat();
+        let begin = LayerBegin { digest: D1, media_type: "application/vnd.oci.image.layer.v1.tar", size: blob.len() as u64 };
+        let mut full = &sent[..];
+        let no_space = stage_blob(&mut full, &begin, &root, 0);
+        let left = fs::read_dir(&root).unwrap().count();
+        // A file that can't even be made.
+        fs::create_dir_all(blob_tmp(&root, D1, 1).unwrap().join("in the way")).unwrap();
+        let mut blocked = &sent[..];
+        let not_made = stage_blob(&mut blocked, &begin, &root, 1);
+        sys::umount(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(no_space.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(full, b"next");
+        assert_eq!(left, 0, "the part that fitted is deleted");
+        assert!(not_made.is_err());
+        assert_eq!(blocked, b"next");
     }
 }

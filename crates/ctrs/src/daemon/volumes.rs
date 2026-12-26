@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::engine::Error;
+
 /// Where a volume's data lives inside the VM.
 pub fn guest_path(name: &str) -> String {
     format!("/var/lib/ctrs/volumes/{name}/_data")
@@ -54,13 +56,9 @@ impl Volumes {
         Ok(Volumes { list, path, claimed: Vec::new() })
     }
 
-    fn save(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.list) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = super::write_private(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
-                crate::diag::error!("saving volumes failed", error = e);
-            }
-        }
+    /// See [`super::write_records`] for `must`.
+    fn save(&self, must: bool) -> io::Result<()> {
+        super::write_records(&self.path, &serde_json::to_vec(&self.list)?, must)
     }
 
     pub fn all(&self) -> &[Volume] {
@@ -72,15 +70,15 @@ impl Volumes {
     }
 
     /// Creates the volume if it does not exist yet; returns it either way.
-    pub fn ensure(&mut self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<Volume, String> {
+    pub fn ensure(&mut self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<Volume, Error> {
         self.ensure_with(name, labels, anonymous, None)
     }
 
     /// [`Volumes::ensure`] with the local driver's options for a new volume.
     /// An existing volume keeps its own, as Docker's local driver does.
-    pub fn ensure_with(&mut self, name: &str, labels: serde_json::Value, anonymous: bool, options: Option<BTreeMap<String, String>>) -> Result<Volume, String> {
+    pub fn ensure_with(&mut self, name: &str, labels: serde_json::Value, anonymous: bool, options: Option<BTreeMap<String, String>>) -> Result<Volume, Error> {
         if !valid_name(name) {
-            return Err(format!("invalid volume name {name:?}: only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"));
+            return Err(Error::BadRequest(format!("invalid volume name {name:?}: only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
         }
         if let Some(v) = self.get(name) {
             return Ok(v.clone());
@@ -93,7 +91,10 @@ impl Volumes {
             options,
         };
         self.list.push(v.clone());
-        self.save();
+        if let Err(e) = self.save(false) {
+            self.list.pop();
+            return Err(Error::from(e).wrapped("saving the volume failed"));
+        }
         Ok(v)
     }
 
@@ -116,8 +117,8 @@ impl Volumes {
         let before = self.list.len();
         self.list.retain(|v| v.name != name);
         let removed = self.list.len() != before;
-        if removed {
-            self.save();
+        if removed && let Err(e) = self.save(true) {
+            crate::diag::error!("saving volumes failed", error = e);
         }
         removed
     }

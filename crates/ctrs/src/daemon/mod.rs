@@ -60,6 +60,54 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// What [`keep_room`] holds back at least: room for the records of some
+/// dozens of containers.
+const ROOM: u64 = 256 << 10;
+
+/// Writes a record file whole: beside it, then renamed in. `must` is for a
+/// change that has been made already, such as a removal: on a full disk it
+/// may use the room kept for it.
+pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<()> {
+    let room = path.with_file_name("records.reserve");
+    let tmp = path.with_extension("json.tmp");
+    let write = || {
+        let written = write_private(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    };
+    let mut written = write();
+    if must && written.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) && std::fs::remove_file(&room).is_ok() {
+        written = write();
+    }
+    if written.is_ok() {
+        // The file this one replaced has made room again.
+        let _ = keep_room(&room, ROOM.max(2 * json.len() as u64));
+    }
+    written
+}
+
+/// Has the file `room` take up `size` bytes of the disk, so that it can be
+/// deleted for records that must be written when the disk is full.
+fn keep_room(room: &Path, size: u64) -> io::Result<()> {
+    use std::io::Write;
+    let has = std::fs::metadata(room).map_or(0, |m| m.len());
+    if has >= size {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(room)?;
+    // Not zeros, which some filesystems don't store.
+    let part = [0x55; 16 << 10];
+    let mut left = size - has;
+    while left > 0 {
+        let n = left.min(part.len() as u64);
+        file.write_all(&part[..n as usize])?;
+        left -= n;
+    }
+    Ok(())
+}
+
 /// Where a record file that can't be read is kept: the first is
 /// `<name>.unreadable`, later ones `<name>.unreadable.2` and on.
 fn aside(records: &Path, n: u32) -> std::path::PathBuf {
@@ -503,5 +551,77 @@ mod tests {
         let mode = std::fs::metadata(root.join(".lock")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// As below, where nothing can be mounted: the file that is written first
+    /// leads to /dev/full, until it is deleted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kept_room_is_given_up_only_for_what_is_done() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("ctrs-kept-room-{}", engine::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("containers.json");
+        let room = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(root.join("records.reserve")).unwrap());
+        write_records(&path, b"1", false).unwrap();
+        let kept = room();
+        std::os::unix::fs::symlink("/dev/full", root.join("containers.json.tmp")).unwrap();
+        let refused = write_records(&path, b"2", false).map_err(|e| e.kind());
+        assert_eq!((refused, std::fs::read(&path).unwrap(), room()), (Err(io::ErrorKind::StorageFull), b"1".to_vec(), kept));
+        // Held open, so that the new file can't get its number.
+        let _held = std::fs::File::open(root.join("records.reserve")).unwrap();
+        std::os::unix::fs::symlink("/dev/full", root.join("containers.json.tmp")).unwrap();
+        write_records(&path, b"3", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"3");
+        assert_ne!(room(), kept, "the room was not given up");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A removal has to be recorded on a full disk too: a container still on
+    /// record came back empty at the next start, and started again. What is
+    /// not made yet is refused there, and leaves that room alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn records_of_what_is_done_fit_on_a_full_disk() {
+        use super::*;
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for a tmpfs");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ctrs-full-records-{}", engine::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let at = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated strings; no flags.
+        let mounted = unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, c"size=2m".as_ptr().cast()) };
+        let e = io::Error::last_os_error();
+        if mounted != 0 && e.kind() == io::ErrorKind::PermissionDenied {
+            let _ = std::fs::remove_dir_all(&root);
+            eprintln!("skipped: this environment forbids mounts; the_kept_room_is_given_up_only_for_what_is_done ran");
+            return;
+        }
+        assert_eq!(mounted, 0, "{e}");
+        let path = root.join("containers.json");
+        let write = |text: u8, must| {
+            let done = write_records(&path, &vec![text; 100 << 10], must).map_err(|e| e.kind());
+            (done, std::fs::read(&path).unwrap()[0])
+        };
+        let first = write(b'1', false);
+        // Every byte that is left.
+        let mut filler = std::fs::File::create(root.join("filler")).unwrap();
+        while io::Write::write(&mut filler, &[1; 4096]).is_ok_and(|n| n > 0) {}
+        let refused = write(b'2', false);
+        let left_behind = root.join("containers.json.tmp").exists();
+        let written = [b'3', b'4', b'5'].map(|text| write(text, true));
+        let refused_again = write(b'6', false);
+        drop(filler);
+        // SAFETY: a valid NUL-terminated path.
+        unsafe { libc::umount(at.as_ptr()) };
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(first, (Ok(()), b'1'));
+        assert_eq!(refused, (Err(io::ErrorKind::StorageFull), b'1'));
+        assert!(!left_behind, "the part that fitted takes up the disk");
+        assert_eq!(written, [(Ok(()), b'3'), (Ok(()), b'4'), (Ok(()), b'5')]);
+        assert_eq!(refused_again, (Err(io::ErrorKind::StorageFull), b'5'));
     }
 }

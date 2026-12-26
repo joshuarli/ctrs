@@ -74,6 +74,9 @@ fn run(init_start_ns: u64) -> io::Result<()> {
             }
         })?
     } else {
+        if let Err(e) = raise_open_files(OPEN_FILES) {
+            eprintln!("ctrs-init: {e}");
+        }
         leave_initramfs()?;
         mount_kernel_filesystems()?;
         // Shared, as Docker Desktop's VM is: a bind with `rshared` or
@@ -95,6 +98,18 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         net::remove_host_network();
     }
     served
+}
+
+/// The most files the kernel lets one process have open (`fs.nr_open`).
+const OPEN_FILES: u64 = 1_048_576;
+
+/// Lets PID 1 have `most` files open. The kernel starts it with 1024, and
+/// each connection to a published port takes at least two and each
+/// container three: about 500 clients of one port used them up, and no
+/// container started and no exec ran until some had gone. On a Linux host
+/// the daemon has raised its own limit, which the agent inherits.
+fn raise_open_files(most: u64) -> io::Result<()> {
+    hostopts::set_rlimits(&[(libc::RLIMIT_NOFILE as u32, most, most)])
 }
 
 fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
@@ -455,5 +470,29 @@ fn power_off() -> ! {
     loop {
         // SAFETY: pause takes no arguments.
         unsafe { libc::pause() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_1_may_open_more_files_than_the_kernel_starts_it_with() {
+        sys::in_one_thread(std::time::Duration::from_secs(10), || {
+            // SAFETY: plain data, filled and read by the two calls, in this child.
+            let limit = || unsafe {
+                let mut l: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut l);
+                l
+            };
+            // Raising the hard limit needs a capability a test may lack.
+            let most = limit().rlim_max;
+            let low = libc::rlimit { rlim_cur: 1024, rlim_max: most };
+            // SAFETY: a valid limit, in this child only.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+            raise_open_files(most.min(OPEN_FILES)).unwrap();
+            assert_eq!(limit().rlim_cur, most.min(OPEN_FILES));
+        });
     }
 }
