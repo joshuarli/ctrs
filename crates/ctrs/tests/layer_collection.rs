@@ -5,6 +5,9 @@
 //! store. What the real agent does with a collection is tested in
 //! `ctrs-init` (`layers::tests`).
 //!
+//! Copies into containers and starts are tried here too, for the order in
+//! which the guest is asked for them.
+//!
 //! The daemon keeps its agent's sockets in /run, so this needs root.
 #![cfg(target_os = "linux")]
 
@@ -150,6 +153,14 @@ struct Guest {
     unanswered: Mutex<String>,
     answer: Condvar,
     collections: AtomicUsize,
+    /// The copies into containers and the starts, as they came.
+    log: Mutex<Vec<&'static str>>,
+    /// The container whose `/file` the host asked for last.
+    asked: Mutex<String>,
+    /// The containers whose files the host had deleted.
+    removed: Mutex<Vec<String>>,
+    /// While set, a start is not answered.
+    starting: AtomicBool,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -204,7 +215,12 @@ impl Guest {
                     self.layers.lock().unwrap().retain(|d| used.contains(d.as_str()));
                     continue;
                 }
-                Msg::Run(r) => encoded(Msg::Started { id: r.id, pid: 4242 }),
+                Msg::Run(r) => {
+                    self.log("start");
+                    wait_until("the start may end", || !self.starting.load(Ordering::SeqCst));
+                    self.log("started");
+                    encoded(Msg::Started { id: r.id, pid: 4242 })
+                }
                 Msg::Ping(v) => encoded(Msg::Pong(v)),
                 Msg::StatsRequest => encoded(Msg::Error("no stats here")),
                 Msg::UsageQuery => {
@@ -212,7 +228,11 @@ impl Guest {
                     ctrs_proto::encode_usage::<&str>(&mut out, &[]);
                     out
                 }
-                Msg::SetTime(_) | Msg::Retain(_) | Msg::Remove { .. } | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
+                Msg::Remove { id } => {
+                    self.removed.lock().unwrap().push(id.to_owned());
+                    continue;
+                }
+                Msg::SetTime(_) | Msg::Retain(_) | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
                 other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
             };
             if conn.write_all(&reply).is_err() {
@@ -243,9 +263,42 @@ impl Guest {
                 self.collections.fetch_add(1, Ordering::SeqCst);
                 reply
             }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::IN => {
+                self.log("copy");
+                let whole = read_chunks(&mut conn).is_ok();
+                // Unpacking what has come takes a while.
+                std::thread::sleep(Duration::from_millis(100));
+                self.log(if whole { "copied" } else { "cut short" });
+                encoded(Msg::CopyDone)
+            }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
+                *self.asked.lock().unwrap() = c.id.to_owned();
+                encoded(Msg::CopyStat { entry: ctrs_proto::FsEntry { name: "file", mode: 0o100_644, size: 1, mtime: 0, mtime_nsec: 0, ino: 1 }, link: "" })
+            }
             other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
         };
         let _ = conn.write_all(&reply);
+    }
+
+    fn log(&self, what: &'static str) {
+        self.log.lock().unwrap().push(what);
+    }
+
+    fn logged(&self) -> Vec<&'static str> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// Reads an archive as `copy_flags::CHUNKED` sends it, up to the empty chunk.
+fn read_chunks(conn: &mut UnixStream) -> io::Result<()> {
+    loop {
+        let mut len = [0; 4];
+        conn.read_exact(&mut len)?;
+        let mut chunk = vec![0; u32::from_le_bytes(len) as usize];
+        conn.read_exact(&mut chunk)?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
     }
 }
 
@@ -312,6 +365,10 @@ impl Engine {
             unanswered: Mutex::default(),
             answer: Condvar::new(),
             collections: AtomicUsize::new(0),
+            log: Mutex::default(),
+            asked: Mutex::default(),
+            removed: Mutex::default(),
+            starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -393,6 +450,14 @@ impl Engine {
     fn create(&self, container: &str, image: &str) {
         let body = json!({"Image": format!("{}:1", self.image(image)), "HostConfig": {"NetworkMode": "none"}}).to_string();
         self.ok("POST", &format!("/containers/create?name={container}"), body.as_bytes());
+    }
+
+    /// The start of a copy into `container`, whose archive has yet to come.
+    fn start_copy(&self, container: &str, archive: &[u8]) -> UnixStream {
+        let mut conn = UnixStream::connect(self.dir.join("docker.sock")).unwrap();
+        conn.set_read_timeout(Some(WAIT)).unwrap();
+        write!(conn, "PUT /containers/{container}/archive?path=/ HTTP/1.1\r\nHost: ctrs\r\nContent-Length: {}\r\n\r\n", archive.len()).unwrap();
+        conn
     }
 
     /// Runs `f`, and returns once a collection it led to has run.
@@ -572,4 +637,91 @@ fn a_delete_does_not_wake_the_guest() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(engine.guest.boots.load(Ordering::SeqCst), 0);
     assert!(!engine.dir.join("agent.pid").exists(), "the daemon started an agent");
+}
+
+/// A copy into a stopped container has the container's root mounted on its
+/// own: a program started meanwhile would never see the rest of it. The
+/// start waits for the copy, as Docker's does, also for one the client left.
+#[test]
+fn a_start_waits_for_a_copy_into_the_container() {
+    let Some(engine) = Engine::start("copy-start", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let archive = layer("file");
+    for (container, whole) in [("copied", true), ("left", false)] {
+        engine.create(container, "web");
+        engine.guest.log.lock().unwrap().clear();
+        let mut copy = engine.start_copy(container, &archive);
+        copy.write_all(&archive[..600]).unwrap();
+        wait_until("the copy has begun", || engine.guest.logged() == ["copy"]);
+        std::thread::scope(|s| {
+            let start = s.spawn(|| engine.ok("POST", &format!("/containers/{container}/start"), b""));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(engine.guest.logged(), ["copy"], "the start did not wait");
+            if whole {
+                copy.write_all(&archive[600..]).unwrap();
+                let mut status = [0; 12];
+                copy.read_exact(&mut status).unwrap();
+                assert_eq!(&status, b"HTTP/1.1 200");
+            } else {
+                copy.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            start.join().unwrap();
+        });
+        assert_eq!(engine.guest.logged(), ["copy", if whole { "copied" } else { "cut short" }, "start", "started"]);
+    }
+}
+
+/// And a copy waits for a start under way: the guest would not know the
+/// container for a running one yet.
+#[test]
+fn a_copy_waits_for_the_start_of_the_container() {
+    let Some(engine) = Engine::start("start-copy", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("c", "web");
+    engine.guest.starting.store(true, Ordering::SeqCst);
+    let archive = layer("file");
+    std::thread::scope(|s| {
+        let start = s.spawn(|| engine.ok("POST", "/containers/c/start", b""));
+        wait_until("the start has begun", || engine.guest.logged() == ["start"]);
+        let copy = s.spawn(|| engine.ok("PUT", "/containers/c/archive?path=/", &archive));
+        std::thread::sleep(Duration::from_millis(300));
+        let meanwhile = engine.guest.logged();
+        engine.guest.starting.store(false, Ordering::SeqCst);
+        start.join().unwrap();
+        copy.join().unwrap();
+        assert_eq!(meanwhile, ["start"], "the copy did not wait");
+    });
+    assert_eq!(engine.guest.logged(), ["start", "started", "copy", "copied"]);
+}
+
+/// Two mounts of one stopped container's root undo each other's work.
+#[test]
+fn copies_into_a_stopped_container_take_turns() {
+    let Some(engine) = Engine::start("copies", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("c", "web");
+    let archive = layer("file");
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| engine.ok("PUT", "/containers/c/archive?path=/", &archive));
+        }
+    });
+    assert_eq!(engine.guest.logged(), ["copy", "copied"].repeat(3));
+}
+
+/// CTRS-268: the look at its files that refuses a container made them.
+#[test]
+fn a_refused_create_leaves_no_files_in_the_guest() {
+    let Some(engine) = Engine::start("refused", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "WorkingDir": "/file", "HostConfig": {"NetworkMode": "none"}}).to_string();
+    let (status, answer) = engine.request("POST", "/containers/create?name=c", body.as_bytes());
+    assert!(status == 500 && answer.contains("Cannot mkdir: /file is not a directory"), "{answer}");
+    let refused = engine.guest.asked.lock().unwrap().clone();
+    assert!(!refused.is_empty());
+    wait_until("the guest deletes the container's files", || *engine.guest.removed.lock().unwrap() == [refused.as_str()]);
 }

@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 269
+Next: 273
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -10,13 +10,13 @@ Next: 269
 - **Fix with:** benchmark-checklist
 - **Effort:** M
 
-### CTRS-263 · P2 · Trim blocks that ext4 already marked as trimmed
+### CTRS-263 · P2 · Confirm on a Mac that the disk image shrinks to the used space
 
 - **Area:** storage
-- **Where:** crates/ctrs-init/src/linux/trim.rs:152-167
-- **Problem:** ext4 skips a block group it has flagged as trimmed, so FITRIM can leave `data.img` far larger than the used space with nothing left to discard. Writing large files into the free space, deleting them and running `fstrim` again returned the space to the Mac.
-- **Recommendation:** Find how a flagged group still holds blocks in the sparse image, starting with discards that the virtio disk drops or that fail after the flag is set. Then clear the flags or retry those ranges. Test that the image shrinks to near the used space after a large delete.
-- **Fix with:** root-cause
+- **Where:** crates/ctrs-init/src/linux/trim.rs (`EVERY_GROUP`)
+- **Problem:** ext4 marks a block group as trimmed once it is through it, so blocks freed in the group meanwhile were skipped by every later trim. The agent now trims every group again at most once an hour. That was shown on ext4 on a Linux loop device, not on `data.img` under Virtualization.framework, whose failed or dropped discards could also leave blocks in a marked group.
+- **Recommendation:** Delete images and build caches on a Mac while a trim runs, wait for the log line `trim went over all`, and compare the image's size with the used space. Measure how long that trim takes on a large disk. Moving ext4's mark to before the group's discards, in a kernel patch, would close the gap at its source.
+- **Fix with:** none
 - **Effort:** S
 
 ### CTRS-267 · P2 · Decide whether record files are flushed to disk on every save
@@ -28,10 +28,29 @@ Next: 269
 - **Fix with:** benchmark-checklist
 - **Effort:** S
 
-### CTRS-268 · P4 · Delete the files of a container whose create was refused
+### CTRS-270 · P3 · An image from a killed build stays under a made-up name
 
-- **Area:** storage
-- **Where:** crates/ctrs/src/daemon/engine.rs (`Engine::create`, after `check`)
-- **Problem:** A create refused because its working directory is a file in the image drops the container's record, but `containers/<id>` stays on the guest's disk until the agent's next start.
-- **Recommendation:** Send the agent `Remove` for the ID when `check` fails, and test it with the agent stand-in of `crates/ctrs/tests/layer_collection.rs`.
+- **Area:** builds
+- **Where:** crates/ctrs/src/daemon/mirror.rs (`push_repo`, `record_manifest`), crates/ctrs/src/daemon/builder.rs (`retag_pushed_names`, `discard_pushed`)
+- **Problem:** What BuildKit pushes is recorded as an image named `b` and eight hex digits until the build ends. Only that build renames or drops it, so a daemon killed in between leaves the image, its layers and its name in `docker images`. Found by reading; not reproduced.
+- **Recommendation:** Mark such records as temporary in the store and drop them when the daemon starts. Don't go by the name alone: a user's image may have one like it.
+- **Fix with:** none
 - **Effort:** S
+
+### CTRS-271 · P4 · SIGTERM never reaches the agent
+
+- **Area:** agent
+- **Where:** crates/ctrs-init/src/linux/agent.rs (the signal set-up and its comment)
+- **Problem:** The agent's comment says that SIGTERM or SIGINT stops it as `Shutdown` does. An agent that the Linux daemon started ignores both, so a daemon taking over from another waits its full five seconds before it kills the old agent.
+- **Recommendation:** Decide which is meant. An agent that obeys would also end every container when a service manager or Ctrl-C signals the whole group. Then correct the comment or give the take-over a signal of its own.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-272 · P3 · Compressed layers of a loaded archive are not checked against their diff IDs
+
+- **Area:** images
+- **Where:** crates/ctrs-init/src/linux/layers.rs (unpacking), `docker load` in the daemon
+- **Problem:** `docker load` checks an uncompressed layer against the image's config. A compressed one in a classic archive is stored as it is, so an archive whose config names other content loads and runs.
+- **Recommendation:** Hash what the guest unpacks and refuse a layer whose diff ID differs, which covers pulls too.
+- **Fix with:** none
+- **Effort:** M

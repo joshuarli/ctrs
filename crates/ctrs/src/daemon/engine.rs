@@ -1082,6 +1082,9 @@ struct State {
     removed: VecDeque<(String, i32)>,
     /// `State.Health` of containers with a healthcheck, by id.
     health: HashMap<String, HealthRun>,
+    /// Copies by container id that the guest may still mount or write to the
+    /// container's root for ([`CopyHold`]).
+    copies: HashMap<String, usize>,
 }
 
 /// Set while the daemon shuts down: exits then are not restarts.
@@ -1099,6 +1102,50 @@ pub fn stop_wait(secs: i64) -> Duration {
 /// mounts (`--mount type=image`).
 fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
     c.layers.iter().map(String::as_str).chain(c.spec.mounts.iter().filter_map(|m| super::api::image_mount_layers(m)).flatten())
+}
+
+/// A copy session with the guest.
+pub struct CopyStream<'a> {
+    pub stream: ctrs_vmm::VsockStream,
+    _hold: CopyHold<'a>,
+}
+
+impl CopyStream<'_> {
+    /// The stream alone, once the guest has answered a copy that only reads:
+    /// it has its mount by then, and the container may start.
+    pub fn answered(self) -> ctrs_vmm::VsockStream {
+        self.stream
+    }
+}
+
+/// Keeps a container from starting, and if it is not running from being
+/// copied to or from again, while the guest works on its root. The guest
+/// mounts the root of a stopped container anew for each copy: files that
+/// come through one mount don't show in another that is there already, and
+/// each mount clears the work directory they share.
+struct CopyHold<'a> {
+    engine: &'a Engine,
+    id: String,
+    /// The connection a copy into the container goes over.
+    writes: Option<std::os::fd::OwnedFd>,
+}
+
+impl Drop for CopyHold<'_> {
+    fn drop(&mut self) {
+        // One its client left goes on until the guest has seen the end.
+        if let Some(fd) = self.writes.take() {
+            super::copyread::wait_closed(fd, Duration::from_secs(10));
+        }
+        let mut st = self.engine.lock();
+        if let Some(n) = st.copies.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                st.copies.remove(&self.id);
+            }
+        }
+        drop(st);
+        self.engine.changed.notify_all();
+    }
 }
 
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
@@ -3025,6 +3072,10 @@ impl Engine {
         drop(lease);
         if let Err(e) = check(&id) {
             let removed = self.lock().containers.remove(&id);
+            // The check had the guest mount its root, which made its files.
+            if let Some(vm) = self.awake() {
+                let _ = vm.remove(&id);
+            }
             self.layers_let_go(&removed.iter().flat_map(layers_of).map(str::to_owned).collect::<Vec<_>>());
             if persist {
                 self.save();
@@ -3074,16 +3125,27 @@ impl Engine {
         }
         let (id, layers, argv, spec, size, actor, prior) = {
             let mut st = self.lock();
-            let id = resolve(&st, key)?;
+            let mut waited = None;
+            let id = loop {
+                let id = resolve(&st, key)?;
+                let c = st.containers.get(&id).expect("resolved");
+                match c.status {
+                    Status::Running => return Ok(()),
+                    // Docker's start of a restarting container changes nothing;
+                    // its restart policy starts it.
+                    Status::Restarting if by_user => return Ok(()),
+                    Status::Exited if c.spec.auto_remove => return Err(Error::Conflict("container is being removed".into())),
+                    // Stopped while its restart waited here.
+                    status if !by_user && waited.is_some_and(|before| before != status) => return Ok(()),
+                    _ => {}
+                }
+                if !st.copies.contains_key(&id) {
+                    break id;
+                }
+                waited = Some(c.status);
+                st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            };
             let c = st.containers.get_mut(&id).expect("resolved");
-            match c.status {
-                Status::Running => return Ok(()),
-                // Docker's start of a restarting container changes nothing;
-                // its restart policy starts it.
-                Status::Restarting if by_user => return Ok(()),
-                Status::Exited if c.spec.auto_remove => return Err(Error::Conflict("container is being removed".into())),
-                _ => {}
-            }
             let argv = c.argv();
             if argv.is_empty() {
                 return Err(Error::BadRequest("no command specified".into()));
@@ -3720,21 +3782,35 @@ impl Engine {
     /// Opens a copy session with the guest for a container, running or not:
     /// the request frame is sent, the caller does the rest. Of a container
     /// that is not running it reaches the root alone, without its volumes.
-    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
+    pub fn copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<CopyStream<'_>, Error> {
         self.open_copy(key, op, path, flags, owner, false)
     }
 
     /// [`Engine::copy`] for `docker cp`, which reaches the volumes and binds
     /// of a container that is not running too.
-    pub fn copy_mounted(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<ctrs_vmm::VsockStream, Error> {
+    pub fn copy_mounted(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner) -> Result<CopyStream<'_>, Error> {
         self.open_copy(key, op, path, flags, owner, true)
     }
 
-    fn open_copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner, mounted: bool) -> Result<ctrs_vmm::VsockStream, Error> {
-        let (id, layers, user, mounts, running) = {
-            let st = self.lock();
-            let id = resolve(&st, key)?;
-            let c = st.containers.get(&id);
+    fn open_copy(&self, key: &str, op: u8, path: &str, flags: u32, owner: CopyOwner, mounted: bool) -> Result<CopyStream<'_>, Error> {
+        let (mut hold, layers, user, mounts, running) = {
+            let mut st = self.lock();
+            let id = loop {
+                let id = resolve(&st, key)?;
+                // The guest knows a container for a running one once it has
+                // its process, not while it starts.
+                let wait = match st.containers.get(&id) {
+                    Some(c) if c.status == Status::Running => c.pid == 0,
+                    _ => st.copies.contains_key(&id),
+                };
+                if !wait {
+                    break id;
+                }
+                st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            };
+            *st.copies.entry(id.clone()).or_default() += 1;
+            let hold = CopyHold { engine: self, id, writes: None };
+            let c = st.containers.get(&hold.id);
             let layers = c.map(|c| c.layers.clone()).unwrap_or_default();
             let user = match owner {
                 CopyOwner::Archive => String::new(),
@@ -3743,7 +3819,7 @@ impl Engine {
             // A running container's too: it may end before the guest looks.
             let mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
             let running = c.is_some_and(|c| c.status == Status::Running);
-            (id, layers, user, mounts, running)
+            (hold, layers, user, mounts, running)
         };
         let vm = self.vm()?;
         if !running && !mounts.is_empty() && op == ctrs_proto::copy_op::IN && !vm.copies_into_volumes() {
@@ -3751,9 +3827,12 @@ impl Engine {
         }
         let stream = vm.connect(ctrs_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        ctrs_proto::encode_copy(&mut out, op, &id, path, flags, &layers, &user, &mounts);
+        ctrs_proto::encode_copy(&mut out, op, &hold.id, path, flags, &layers, &user, &mounts);
+        if op == ctrs_proto::copy_op::IN {
+            hold.writes = Some(stream.fd.try_clone()?);
+        }
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
-        Ok(stream)
+        Ok(CopyStream { stream, _hold: hold })
     }
 
     /// Containers attached to a network.

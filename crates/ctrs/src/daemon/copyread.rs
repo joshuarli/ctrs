@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ctrs_proto::COPY_WINDOW;
 
@@ -32,6 +33,22 @@ fn wait_ready(fd: BorrowedFd<'_>, events: libc::c_short, timeout_ms: libc::c_int
         _ => {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) }
+        }
+    }
+}
+
+/// Ends what goes to the guest on `fd` and waits up to `limit` until the
+/// guest has closed its side.
+pub fn wait_closed(fd: OwnedFd, limit: Duration) {
+    let mut conn = File::from(fd);
+    // SAFETY: a valid descriptor; a peer that is gone already is no matter.
+    unsafe { libc::shutdown(conn.as_raw_fd(), libc::SHUT_WR) };
+    let (until, mut rest) = (Instant::now() + limit, [0; 4096]);
+    while Instant::now() < until {
+        match wait_ready(conn.as_fd(), libc::POLLIN, RECHECK_MS) {
+            Ok(true) if matches!(conn.read(&mut rest), Ok(1..)) => {}
+            Ok(false) => {}
+            _ => return,
         }
     }
 }

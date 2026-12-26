@@ -4601,9 +4601,10 @@ fn check_exec_user(engine: &Engine, id: &str, user: &str) -> Result<(), Error> {
 /// guest cannot be asked, which leaves the lookup to the exec's start.
 fn container_file(engine: &Engine, id: &str, path: &str) -> Option<String> {
     use std::io::Read;
-    let stream = engine.copy(id, ctrs_proto::copy_op::OUT, path, 0, CopyOwner::Archive).ok()?;
-    let mut f = std::fs::File::from(stream.fd.try_clone().ok()?);
+    let copy = engine.copy(id, ctrs_proto::copy_op::OUT, path, 0, CopyOwner::Archive).ok()?;
+    let mut f = std::fs::File::from(copy.stream.fd.try_clone().ok()?);
     let frame = guest_frame(&mut f).ok()?;
+    let _stream = copy.answered();
     match ctrs_proto::decode(&frame).ok()? {
         ctrs_proto::Msg::CopyStat { .. } => {}
         ctrs_proto::Msg::Error(m) if m.starts_with("notfound: ") => return Some(String::new()),
@@ -4669,8 +4670,8 @@ enum PathMode {
 /// What the guest finds at `path` in container `id`; None when the guest
 /// cannot be asked, which leaves the check to the start.
 fn path_mode(engine: &Engine, id: &str, path: &str) -> Option<PathMode> {
-    let stream = engine.copy(id, ctrs_proto::copy_op::STAT, path, 0, CopyOwner::Archive).ok()?;
-    let mut f = std::fs::File::from(stream.fd.try_clone().ok()?);
+    let copy = engine.copy(id, ctrs_proto::copy_op::STAT, path, 0, CopyOwner::Archive).ok()?;
+    let mut f = std::fs::File::from(copy.stream.fd.try_clone().ok()?);
     match ctrs_proto::decode(&guest_frame(&mut f).ok()?).ok()? {
         ctrs_proto::Msg::CopyStat { entry, .. } => Some(PathMode::Mode(entry.mode)),
         ctrs_proto::Msg::Error(m) if m.starts_with("notfound: ") => Some(PathMode::Missing),
@@ -4891,12 +4892,13 @@ fn path_stat_header(e: &ctrs_proto::FsEntry<'_>, link: &str) -> String {
 fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
     let path = req.query("path").unwrap_or("/");
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
-    let stream = match engine.copy_mounted(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
+    let copy = match engine.copy_mounted(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
         Ok(s) => s,
         Err(e) => return reply(w, Err(e), 200),
     };
-    let mut f = std::fs::File::from(stream.fd.try_clone()?);
+    let mut f = std::fs::File::from(copy.stream.fd.try_clone()?);
     let frame = guest_frame(&mut f)?;
+    let stream = copy.answered();
     let header = match ctrs_proto::decode(&frame) {
         Ok(ctrs_proto::Msg::CopyStat { entry, link }) => path_stat_header(&entry, link),
         Ok(ctrs_proto::Msg::Error(m)) => {
@@ -4935,11 +4937,11 @@ enum Unsent {
 }
 
 /// Opens the guest's copy into `id` and sends it the tar `archive` is.
-fn upload(engine: &Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, archive: &mut dyn io::Read) -> Result<ctrs_vmm::VsockStream, Unsent> {
-    let stream = engine.copy_mounted(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone().map_err(Unsent::Send)?);
+fn upload<'a>(engine: &'a Engine, id: &str, path: &str, flags: u32, owner: CopyOwner, archive: &mut dyn io::Read) -> Result<super::engine::CopyStream<'a>, Unsent> {
+    let copy = engine.copy_mounted(id, ctrs_proto::copy_op::IN, path, flags, owner).map_err(Unsent::Open)?;
+    let mut to_guest = std::fs::File::from(copy.stream.fd.try_clone().map_err(Unsent::Send)?);
     send_chunks(archive, &mut to_guest).map_err(Unsent::Send)?;
-    Ok(stream)
+    Ok(copy)
 }
 
 fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
@@ -4962,8 +4964,8 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
     let sent = decompressed(Box::new(io::Cursor::new(head).chain(body)), |archive| upload(engine, id, path, flags, owner, archive));
     // The body broke off, its decoder failed or it isn't valid gzip:
     // the stream is dropped by now, which ends the guest's copy.
-    let stream = match sent {
-        Ok(Ok(stream)) => stream,
+    let copy = match sent {
+        Ok(Ok(copy)) => copy,
         Ok(Err(Undecoded::Read(Unsent::Open(e)))) => {
             reply(w, Err(e), 200)?;
             return Ok(Next::Close);
@@ -4981,7 +4983,7 @@ fn archive_put(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream, r: 
             return Ok(Next::Close);
         }
     };
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(copy.stream.fd.try_clone()?);
     let result = match guest_frame(&mut from_guest) {
         Ok(frame) => match ctrs_proto::decode(&frame) {
             Ok(ctrs_proto::Msg::CopyDone) => Ok(()),
