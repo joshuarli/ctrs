@@ -240,9 +240,10 @@ fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
 
 /// Starts a copy-service job and checks it accepted: `CopyDone` first.
 fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<CopyReader<ctrs_vmm::VsockStream>, Error> {
-    let stream = engine.copy(key, op, "/", ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive)?;
-    let mut f = std::fs::File::from(stream.fd.try_clone()?);
+    let copy = engine.copy(key, op, "/", ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive)?;
+    let mut f = std::fs::File::from(copy.stream.fd.try_clone()?);
     let frame = guest_frame(&mut f)?;
+    let stream = copy.answered();
     match ctrs_proto::decode(&frame) {
         Ok(ctrs_proto::Msg::CopyDone) if op == ctrs_proto::copy_op::DIFF => Ok(CopyReader::new(f.into(), stream)?),
         Ok(ctrs_proto::Msg::CopyDone) => Ok(CopyReader::archive(f.into(), stream)?),

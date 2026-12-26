@@ -1118,10 +1118,10 @@ fn tar(entries: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
 
 /// Unpacks a tar archive into a directory of the container, as `docker cp` does.
 fn copy_in(engine: &Engine, id: &str, path: &str, archive: &mut dyn Read) -> Result<(), Error> {
-    let stream = engine.copy(id, ctrs_proto::copy_op::IN, path, ctrs_proto::copy_flags::CHUNKED, super::engine::CopyOwner::Archive)?;
-    let mut to_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let copy = engine.copy(id, ctrs_proto::copy_op::IN, path, ctrs_proto::copy_flags::CHUNKED, super::engine::CopyOwner::Archive)?;
+    let mut to_guest = std::fs::File::from(copy.stream.fd.try_clone()?);
     api::send_chunks(archive, &mut to_guest)?;
-    let mut from_guest = std::fs::File::from(stream.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(copy.stream.fd.try_clone()?);
     let frame = api::guest_frame(&mut from_guest)?;
     match ctrs_proto::decode(&frame) {
         Ok(ctrs_proto::Msg::CopyDone) => Ok(()),
