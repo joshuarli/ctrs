@@ -22,6 +22,7 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Accepts every pending copy and forks a child for each. `running` maps
 /// container ids to their init pids.
 pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+    let agent = std::process::id();
     loop {
         // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
         let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
@@ -36,7 +37,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
         // SAFETY: the child only uses what it inherited, then exits.
         match unsafe { sys::fork() } {
             Ok(0) => {
-                let code = match job(sock, running, paths) {
+                let code = match job(sock, running, paths, agent) {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("ctrs-init: copy: {e}");
@@ -53,7 +54,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
     }
 }
 
-fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
+fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     // Only the connection (and the console) stays open: the child must not
     // hold the agent's pipes, which would keep containers' stdin from closing.
@@ -67,8 +68,14 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     read_frame(&mut conn, &mut frame)?;
     let spec = match ctrs_proto::decode(&frame) {
         Ok(Msg::Copy(c)) => c,
-        Ok(Msg::LayerBegin(begin)) => return stream_layer(&mut conn, &begin, paths),
-        Ok(Msg::LayerFetch(fetch)) => return fetch_layer(&mut conn, &fetch, paths),
+        Ok(Msg::LayerBegin(begin)) => {
+            super::agent::end_with(agent);
+            return stream_layer(&mut conn, &begin, paths);
+        }
+        Ok(Msg::LayerFetch(fetch)) => {
+            super::agent::end_with(agent);
+            return fetch_layer(&mut conn, &fetch, paths);
+        }
         Ok(Msg::CollectLayers(keep)) => return collect_layers(&mut conn, keep, paths),
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
@@ -899,6 +906,38 @@ fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The next agent clears the store first, and one that still unpacked
+    /// into it could install its layer with files missing.
+    #[test]
+    fn a_layers_unpacking_ends_with_its_agent() {
+        let dir = std::env::temp_dir().join(format!("ctrs-orphan-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        let paths = Paths { layers: dir.join("layers"), containers: dir.join("containers"), cgroup: dir.join("cgroup"), handed_over: false };
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("copies")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut host = std::os::unix::net::UnixStream::connect(dir.join("copies")).unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut begin = Vec::new();
+        Msg::LayerBegin(ctrs_proto::LayerBegin { digest: &format!("sha256:{}", "ab".repeat(32)), media_type: "application/vnd.oci.image.layer.v1.tar", size: 1 << 20 }).encode(&mut begin);
+        host.write_all(&begin).unwrap();
+        host.write_all(&[0; 512]).unwrap();
+        // SAFETY: the child is the agent: it forks one for the layer and ends.
+        let agent = unsafe { libc::fork() };
+        if agent == 0 {
+            accept(&listener.into(), &[], &paths);
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: plain waitpid on the child just forked.
+        unsafe { libc::waitpid(agent, std::ptr::null_mut(), 0) };
+        // Closed, or reset for what the child had not read.
+        let mut answer = Vec::new();
+        let ended = host.read_to_end(&mut answer).map_err(|e| e.kind());
+        assert!(matches!(ended, Ok(0) | Err(io::ErrorKind::ConnectionReset)), "it goes on without its agent: {ended:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// On a connection of its own, as a layer streamed from the host is.
     #[test]
     fn a_layer_is_unpacked_from_the_macs_share() {
@@ -1153,7 +1192,7 @@ mod tests {
         let child = unsafe { libc::fork() };
         if child == 0 {
             // As the agent does, whose working directory is the layer store.
-            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths));
+            let served = std::env::set_current_dir(&paths.layers).and_then(|()| job(guest.into(), &[], paths, std::os::unix::process::parent_id()));
             // SAFETY: ends the child at once.
             unsafe { libc::_exit(served.is_err().into()) };
         }

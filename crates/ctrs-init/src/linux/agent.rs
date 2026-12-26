@@ -204,7 +204,7 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
 /// a Linux host the next agent clears the layer store and may unpack the same
 /// layer; a child left from this one would write into that staging directory
 /// and could install it with files missing.
-fn end_with(agent: u32) {
+pub fn end_with(agent: u32) {
     // SAFETY: prctl takes no pointers here; it changes this child only.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     // The agent may have ended before the line above.
