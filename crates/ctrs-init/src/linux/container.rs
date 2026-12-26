@@ -803,6 +803,9 @@ pub fn volumes_to_fill(mounts: StrList<'_>) -> bool {
 /// Fills the new volumes among `mounts` from the image of a container that is
 /// not running, as its start would. For a process as [`mount_stopped`] is for.
 pub fn fill_volumes(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: StrList<'_>) -> io::Result<()> {
+    if !volumes_to_fill(mounts) {
+        return Ok(());
+    }
     let rootfs = mount_rootfs(paths, id, image_layers)?;
     let filled = (|| {
         let lines: Vec<String> = mounts.iter().filter(|m| Entry::parse(m).is_ok_and(|e| e.has("copyup"))).map(without_propagation).collect();

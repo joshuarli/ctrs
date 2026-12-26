@@ -1144,6 +1144,25 @@ pub(super) fn few_enough_layers(image: &Image) -> Result<(), Error> {
     Ok(())
 }
 
+/// A volume that had the image's files once: the container may delete them.
+fn fill_no_more(mount: &mut String) {
+    let mut fields: Vec<&str> = mount.split('\t').collect();
+    if let Some(flags) = fields.get_mut(2)
+        && let Some(at) = flags.find(",copyup")
+    {
+        let without = [&flags[..at], &flags[at + ",copyup".len()..]].concat();
+        *flags = &without;
+        *mount = fields.join("\t");
+    }
+}
+
+/// Whether a container's mount, as the guest is told of it, is a volume in
+/// the guest that is filled from the image while it is empty.
+fn fills_from_image(mount: &str) -> bool {
+    let mut fields = mount.split('\t').skip(2);
+    fields.next().is_some_and(|flags| flags.split(',').any(|f| f == "copyup")) && fields.next().is_none_or(str::is_empty)
+}
+
 /// Every layer a container uses: its image's, and those of the images it
 /// mounts (`--mount type=image`).
 fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
@@ -3229,7 +3248,8 @@ impl Engine {
         drop(st);
         drop(lease);
         let saved = || if persist { self.try_save().map_err(|e| Error::from(e).wrapped("saving the container failed")) } else { Ok(()) };
-        if let Err(e) = check(&id).and_then(|()| saved()) {
+        let checked = check(&id).map(|()| self.fill_new_volumes(&id));
+        if let Err(e) = checked.and_then(|()| saved()) {
             let removed = self.lock().containers.remove(&id);
             // The check had the guest mount its root, which made its files.
             if let Some(vm) = self.awake() {
@@ -3243,6 +3263,29 @@ impl Engine {
         }
         self.emit_container("create", &id, &[]);
         Ok(id)
+    }
+
+    /// Fills a new container's empty volumes from its image, as Docker does
+    /// at a create: another container may use them before this one starts,
+    /// or this one empty them, and then nothing is copied any more. One that
+    /// can't be filled now is left to the start, which says why. So is one
+    /// that a driver mounts, as its server may not answer.
+    fn fill_new_volumes(&self, id: &str) {
+        let waits = |st: &State| st.containers.get(id).is_some_and(|c| c.spec.mounts.iter().any(|m| fills_from_image(m)));
+        if !waits(&self.lock()) {
+            return;
+        }
+        let filled = self.open_copy(id, ctrs_proto::copy_op::FILL, "", 0, CopyOwner::Archive, true).and_then(|s| {
+            let CopyStream { stream, _hold } = s;
+            Ok(super::vmlink::CopyPortStream::over(stream)?.reply()?)
+        });
+        if let Err(e) = filled {
+            crate::diag::info!("volumes not filled at the create", id = &id[..12], error = error_text(&e));
+            return;
+        }
+        if let Some(c) = self.lock().containers.get_mut(id) {
+            c.spec.mounts.iter_mut().filter(|m| fills_from_image(m)).for_each(fill_no_more);
+        }
     }
 
     /// Resolves an id, an id prefix or a name to the full id.
@@ -3587,6 +3630,7 @@ impl Engine {
                 if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.in_run(run)) {
                     c.pid = pid;
                     c.ifaces = ifaces;
+                    c.spec.mounts.iter_mut().for_each(fill_no_more);
                 }
                 // Whoever waits to signal it (`runs_once_started`) can now.
                 self.changed.notify_all();
@@ -3975,7 +4019,10 @@ impl Engine {
                 CopyOwner::ContainerUser => c.map(|c| c.spec.user.clone()).unwrap_or_default(),
             };
             // A running container's too: it may end before the guest looks.
-            let mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            let mut mounts = c.filter(|_| mounted).map(|c| c.spec.mounts.clone()).unwrap_or_default();
+            if op == ctrs_proto::copy_op::FILL {
+                mounts.retain(|m| fills_from_image(m));
+            }
             let running = c.is_some_and(|c| c.status == Status::Running);
             (hold, layers, user, mounts, running)
         };

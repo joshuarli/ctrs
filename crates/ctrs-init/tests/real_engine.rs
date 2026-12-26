@@ -130,6 +130,37 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
     });
 }
 
+/// A created container's new volume has the image's files, for whoever uses
+/// it first, and those that were deleted since don't come back.
+#[test]
+fn a_new_volume_has_the_images_files_from_the_create_on() {
+    in_namespaces("a_new_volume_has_the_images_files_from_the_create_on", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(Path::new(DATA).join("volumes/v/_data")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let at_bin = |script: &str| spec(script, "").replace("v:/v", "v:/bin");
+        a.ok("POST", "/containers/create?name=data", &at_bin("exit"));
+        assert_eq!(files(), ["sh", "sleep"]);
+        a.ok("POST", "/containers/create?name=user", &spec("echo mine > /v/mine", ""));
+        a.ok("POST", "/containers/user/start", "");
+        a.ok("POST", "/containers/user/wait", "");
+        a.ok("POST", "/containers/data/start", "");
+        a.ok("POST", "/containers/data/wait", "");
+        assert_eq!(files(), ["mine", "sh", "sleep"]);
+        for file in files() {
+            std::fs::remove_file(Path::new(DATA).join("volumes/v/_data").join(file)).unwrap();
+        }
+        // It has no shell now, and says so.
+        let _ = a.request("POST", "/containers/data/start", b"");
+        assert_eq!(files(), [""; 0]);
+        a.stop();
+    });
+}
+
 /// A program that an exec leaves running holds its output open. The exec
 /// ends all the same, as on Docker, and the program can go on writing. A
 /// health check that leaves one is still a success.

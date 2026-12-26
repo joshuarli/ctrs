@@ -729,12 +729,11 @@ impl VmLink {
     }
 
     fn open_copy_port(&self, first: impl FnOnce(&mut Vec<u8>)) -> io::Result<CopyPortStream> {
-        let vsock = self.connect(ctrs_proto::COPY_PORT)?;
-        let mut file = File::from(vsock.fd.try_clone()?);
+        let mut stream = CopyPortStream::over(self.connect(ctrs_proto::COPY_PORT)?)?;
         let mut out = Vec::new();
         first(&mut out);
-        file.write_all(&out)?;
-        Ok(CopyPortStream { file, _vsock: vsock })
+        stream.file.write_all(&out)?;
+        Ok(stream)
     }
 
     /// Whether the agent mounts a stopped container's volumes for a copy.
@@ -854,6 +853,10 @@ pub struct CopyPortStream {
 }
 
 impl CopyPortStream {
+    pub fn over(vsock: ctrs_vmm::VsockStream) -> io::Result<CopyPortStream> {
+        Ok(CopyPortStream { file: File::from(vsock.fd.try_clone()?), _vsock: vsock })
+    }
+
     /// The agent's answer: `LayerStored` and `Ack` are Ok, `Error` its text.
     pub fn reply(&mut self) -> io::Result<()> {
         let mut frame = Vec::new();

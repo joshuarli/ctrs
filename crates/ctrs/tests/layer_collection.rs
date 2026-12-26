@@ -169,6 +169,8 @@ struct Guest {
     starting: AtomicBool,
     /// While set, new volumes are not filled.
     filling: AtomicBool,
+    /// While set, filling one fails.
+    full: AtomicBool,
     /// While set, the files of what the host had removed are still there.
     deleting: AtomicBool,
     /// What the host waited for the deletion of, one entry for each time.
@@ -307,6 +309,10 @@ impl Guest {
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::FILL => {
                 assert!(c.mounts.iter().any(|m| m.contains("copyup")) && !c.layers.is_empty());
                 self.log("fill");
+                if self.full.load(Ordering::SeqCst) {
+                    let _ = conn.write_all(&encoded(Msg::Error("No space left on device")));
+                    return;
+                }
                 wait_until("the fill may end", || !self.filling.load(Ordering::SeqCst));
                 self.log("filled");
                 encoded(Msg::Ack)
@@ -422,6 +428,7 @@ impl Engine {
             asked: Mutex::default(),
             removed: Mutex::default(),
             filling: AtomicBool::new(false),
+            full: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             waited: Mutex::default(),
             names: Mutex::default(),
@@ -654,26 +661,38 @@ fn a_collection_during_a_create_spares_its_layers() {
     }
 }
 
-/// The guest fills a new volume from the image apart from the start, which
-/// waits for it, while other containers start.
+/// A create has the guest fill a new volume from the image, while other
+/// containers start, and the start leaves the volume as it is by then.
 #[test]
-fn a_volume_being_filled_holds_up_no_other_container() {
+fn a_volume_is_filled_at_the_create_and_holds_up_no_other_container() {
     let Some(engine) = Engine::start("fill", ctrs_proto::PROTOCOL) else { return };
     engine.registry.push("web", &["web"]);
     engine.pull("web");
-    let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Binds": ["new:/data"]}}).to_string();
-    engine.ok("POST", "/containers/create?name=filling", body.as_bytes());
+    let create = |name: &str, volume: &str| {
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Binds": [format!("{volume}:/data")]}}).to_string();
+        engine.ok("POST", &format!("/containers/create?name={name}"), body.as_bytes());
+    };
     engine.create("beside", "web");
     engine.guest.filling.store(true, Ordering::SeqCst);
     std::thread::scope(|s| {
-        let start = s.spawn(|| engine.ok("POST", "/containers/filling/start", b""));
-        wait_until("the volume is being filled", || engine.guest.logged() == ["to fill", "fill"]);
+        let create = s.spawn(|| create("filling", "new"));
+        wait_until("the volume is being filled", || engine.guest.logged() == ["fill"]);
         engine.ok("POST", "/containers/beside/start", b"");
-        assert!(!start.is_finished());
+        assert!(!create.is_finished());
         engine.guest.filling.store(false, Ordering::SeqCst);
-        start.join().unwrap();
+        create.join().unwrap();
     });
-    assert_eq!(engine.guest.logged(), ["to fill", "fill", "start", "started", "filled", "start", "started"]);
+    engine.ok("POST", "/containers/filling/start", b"");
+    assert_eq!(engine.guest.logged(), ["fill", "start", "started", "filled", "start", "started"]);
+
+    // What couldn't be filled then is filled at the first start, and only
+    // then: the container may have deleted the files since.
+    engine.guest.log.lock().unwrap().clear();
+    engine.guest.full.store(true, Ordering::SeqCst);
+    create("later", "other");
+    engine.guest.full.store(false, Ordering::SeqCst);
+    engine.ok("POST", "/containers/later/start", b"");
+    assert_eq!(engine.guest.logged(), ["fill", "to fill", "fill", "filled", "start", "started"]);
 }
 
 /// `docker rm`, `docker volume rm` and the prunes answer once the guest has
