@@ -149,6 +149,12 @@ struct Guest {
     layers: Mutex<BTreeSet<String>>,
     /// Each layer the host sent and the guest installed.
     installed: Mutex<Vec<String>>,
+    /// How often the unpacking of each layer still ends halfway, as when the
+    /// kernel ends it for want of memory.
+    cut_short: Mutex<HashMap<String, usize>>,
+    /// The layers the guest unpacks now, which those in `held` stay among.
+    unpacking: Mutex<BTreeSet<String>>,
+    held: Mutex<BTreeSet<String>>,
     /// A layer the guest answers for only once this is another.
     unanswered: Mutex<String>,
     answer: Condvar,
@@ -163,6 +169,10 @@ struct Guest {
     starting: AtomicBool,
     /// While set, new volumes are not filled.
     filling: AtomicBool,
+    /// While set, the files of what the host had removed are still there.
+    deleting: AtomicBool,
+    /// What the host waited for the deletion of, one entry for each time.
+    waited: Mutex<Vec<Vec<String>>>,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -180,6 +190,11 @@ impl Guest {
     }
 
     fn install(&self, digest: &str) -> Vec<u8> {
+        assert!(self.unpacking.lock().unwrap().insert(digest.to_owned()), "two unpackings of one layer race");
+        while self.held.lock().unwrap().contains(digest) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.unpacking.lock().unwrap().remove(digest);
         self.layers.lock().unwrap().insert(digest.to_owned());
         self.installed.lock().unwrap().push(digest.to_owned());
         drop(self.answer.wait_while(self.unanswered.lock().unwrap(), |d| *d == digest).unwrap());
@@ -238,6 +253,7 @@ impl Guest {
                     self.removed.lock().unwrap().push(id.to_owned());
                     continue;
                 }
+                Msg::RemoveVolume { name } => encoded(Msg::VolumeRemoved { name, error: None, left: "" }),
                 Msg::SetTime(_) | Msg::Retain(_) | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
                 other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
             };
@@ -256,6 +272,10 @@ impl Guest {
                     return;
                 }
                 assert_eq!(digest(&blob), l.digest);
+                if let Some(left) = self.cut_short.lock().unwrap().get_mut(l.digest).filter(|left| **left > 0) {
+                    *left -= 1;
+                    return;
+                }
                 self.install(l.digest)
             }
             Msg::CollectLayers(used) => {
@@ -283,6 +303,16 @@ impl Guest {
                 wait_until("the fill may end", || !self.filling.load(Ordering::SeqCst));
                 self.log("filled");
                 encoded(Msg::Ack)
+            }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::REMOVED => {
+                self.waited.lock().unwrap().push(c.layers.iter().map(str::to_owned).collect());
+                while self.deleting.load(Ordering::SeqCst) {
+                    if self.control.lock().unwrap().is_none() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                encoded(if c.layers.iter().any(|n| n == "stuck") { Msg::Error("it is still mounted") } else { Msg::Ack })
             }
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
                 *self.asked.lock().unwrap() = c.id.to_owned();
@@ -375,6 +405,9 @@ impl Engine {
             protocol: AtomicU16::new(agent_protocol),
             layers: Mutex::default(),
             installed: Mutex::default(),
+            cut_short: Mutex::default(),
+            unpacking: Mutex::default(),
+            held: Mutex::default(),
             unanswered: Mutex::default(),
             answer: Condvar::new(),
             collections: AtomicUsize::new(0),
@@ -382,6 +415,8 @@ impl Engine {
             asked: Mutex::default(),
             removed: Mutex::default(),
             filling: AtomicBool::new(false),
+            deleting: AtomicBool::new(false),
+            waited: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -446,9 +481,14 @@ impl Engine {
     /// `docker load` of `name:1`, with one layer of that name: into the
     /// store alone, not the guest.
     fn load(&self, name: &str) {
+        self.load_layers(name, &[name]);
+    }
+
+    fn load_layers(&self, name: &str, layers: &[&str]) {
         let mut archive = tar::Builder::new(Vec::new());
-        let manifest = json!([{"Config": "config.json", "RepoTags": [format!("{name}:1")], "Layers": ["layer.tar"]}]).to_string();
-        for (file, bytes) in [("config.json", config(&[name])), ("layer.tar", layer(name)), ("manifest.json", manifest.into_bytes())] {
+        let manifest = json!([{"Config": "config.json", "RepoTags": [format!("{name}:1")], "Layers": layers}]).to_string();
+        let files = [("config.json", config(layers)), ("manifest.json", manifest.into_bytes())];
+        for (file, bytes) in files.into_iter().chain(layers.iter().map(|l| (*l, layer(l)))) {
             let mut h = tar::Header::new_gnu();
             h.set_size(bytes.len() as u64);
             h.set_mode(0o644);
@@ -626,6 +666,160 @@ fn a_volume_being_filled_holds_up_no_other_container() {
         start.join().unwrap();
     });
     assert_eq!(engine.guest.logged(), ["to fill", "fill", "start", "started", "filled", "start", "started"]);
+}
+
+/// `docker rm`, `docker volume rm` and the prunes answer once the guest has
+/// deleted the files, as whoever removes something on a full disk needs the
+/// room. Nothing else waits, and the names are free at once.
+#[test]
+fn a_removal_is_answered_once_its_space_is_free() {
+    let Some(mut engine) = Engine::start("removal", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let id = |name: &str| {
+        let answer = engine.ok("GET", &format!("/containers/{name}/json"), b"");
+        serde_json::from_str::<Value>(answer.split_once("\r\n\r\n").unwrap().1).unwrap()["Id"].as_str().unwrap().to_owned()
+    };
+    let volume = |name: &str| drop(engine.ok("POST", "/volumes/create", json!({"Name": name}).to_string().as_bytes()));
+    engine.create("one", "web");
+    engine.create("two", "web");
+    let (one, two) = (id("one"), id("two"));
+    for name in ["data", "more", "less"] {
+        volume(name);
+    }
+    let removals = [
+        ("DELETE", "/containers/one", vec![one]),
+        ("DELETE", "/volumes/data", vec!["data".to_owned()]),
+        ("POST", "/containers/prune", vec![two]),
+        ("POST", "/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D", vec!["less".to_owned(), "more".to_owned()]),
+    ];
+    for (method, path, names) in removals {
+        engine.guest.deleting.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| engine.ok(method, path, b""));
+            wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+            let mut waited = engine.guest.waited.lock().unwrap().pop().unwrap();
+            waited.sort();
+            assert_eq!(waited, names, "{method} {path}");
+            // Beside it, by the same name too.
+            if path == "/volumes/data" {
+                volume("data");
+                engine.ok("GET", "/volumes/data", b"");
+            } else if path == "/containers/one" {
+                engine.create("one", "web");
+                engine.ok("POST", "/containers/one/start", b"");
+            }
+            engine.ok("GET", "/containers/json", b"");
+            assert!(!removal.is_finished(), "{method} {path}");
+            engine.guest.deleting.store(false, Ordering::SeqCst);
+            removal.join().unwrap();
+        });
+        // Taken by the prune otherwise.
+        if path == "/volumes/data" {
+            engine.ok("DELETE", "/volumes/data", b"");
+            engine.guest.waited.lock().unwrap().clear();
+        }
+    }
+
+    // Files that stay are said to, and the removal is one all the same.
+    volume("stuck");
+    engine.ok("DELETE", "/volumes/stuck", b"");
+    assert!(engine.log().lines().any(|l| l.contains("not all files of a removed container or volume may be deleted") && l.contains("it is still mounted")), "{}", engine.log());
+    engine.guest.waited.lock().unwrap().clear();
+
+    // An `--rm` container's end waits for nothing.
+    engine.guest.deleting.store(true, Ordering::SeqCst);
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "Volumes": {"/anonymous": {}}, "HostConfig": {"NetworkMode": "none", "AutoRemove": true}}).to_string();
+    engine.ok("POST", "/containers/create?name=once", body.as_bytes());
+    engine.ok("POST", "/containers/once/start", b"");
+    let once = id("once");
+    let exited = encoded(Msg::Exited(ctrs_proto::Exited { id: &once, code: 0, setup_ns: 1, run_ns: 1, oom_killed: false }));
+    engine.guest.control.lock().unwrap().as_mut().unwrap().write_all(&exited).unwrap();
+    wait_until("it is gone", || engine.request("GET", "/containers/once/json", b"").0 == 404);
+    assert!(engine.guest.waited.lock().unwrap().is_empty());
+
+    // The guest's end is the removal's too: its next start deletes the rest.
+    volume("cut-short");
+    std::thread::scope(|s| {
+        let removal = s.spawn(|| engine.ok("DELETE", "/volumes/cut-short", b""));
+        wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+        engine.stop_agent();
+        removal.join().unwrap();
+    });
+
+    // And the daemon stops as ever.
+    engine.guest.waited.lock().unwrap().clear();
+    volume("last");
+    let last = engine.connect("DELETE", "/volumes/last", b"").unwrap();
+    wait_until("the host waits for the guest", || !engine.guest.waited.lock().unwrap().is_empty());
+    engine.ok("POST", "/ctrs/shutdown", b"");
+    engine.stop_agent();
+    wait_until("the daemon exits", || engine.daemon.try_wait().unwrap().is_some());
+    drop(last);
+}
+
+/// An agent from before protocol 19 is asked for nothing that it does not
+/// know, and deletes what it is told to as it did.
+#[test]
+fn an_older_agents_removals_are_answered_at_once() {
+    let Some(engine) = Engine::start("removal-older", ctrs_proto::REMOVED_SINCE - 1) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("one", "web");
+    engine.guest.deleting.store(true, Ordering::SeqCst);
+    engine.ok("DELETE", "/containers/one", b"");
+    engine.ok("POST", "/containers/prune", b"");
+    wait_until("the guest is told", || engine.guest.removed.lock().unwrap().len() == 1);
+    assert!(engine.guest.waited.lock().unwrap().is_empty());
+}
+
+/// The first container of an image waits for its own layers alone, which come
+/// in once for whoever needs them, and never too many at a time.
+#[test]
+fn an_image_does_not_wait_for_another_ones_layers() {
+    let Some(engine) = Engine::start("two-images", ctrs_proto::PROTOCOL) else { return };
+    let names: Vec<String> = (0..6).map(|n| format!("large{n}")).collect();
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    engine.load_layers("large", &names);
+    // It shares one with the large image.
+    names.push("own");
+    engine.load_layers("shares", &["large0", "own"]);
+    engine.load("small");
+    engine.guest.held.lock().unwrap().extend(digests(&names));
+    let create = |image: &str| drop(engine.ok("POST", "/containers/create", json!({"Image": format!("{image}:1"), "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes()));
+    let unpacking = || engine.guest.unpacking.lock().unwrap().len();
+    std::thread::scope(|s| {
+        let large = s.spawn(|| create("large"));
+        wait_until("four of its layers are being unpacked", || unpacking() == 4);
+        let shares = s.spawn(|| create("shares"));
+        wait_until("the other image's own layer is too", || engine.guest.unpacking.lock().unwrap().contains(&layer_digest("own")));
+        create("small");
+        assert_eq!(unpacking(), 5, "more of one image, or one layer twice");
+        assert!(!large.is_finished() && !shares.is_finished());
+        engine.guest.held.lock().unwrap().clear();
+        large.join().unwrap();
+        shares.join().unwrap();
+    });
+    assert!(names.iter().all(|l| engine.guest.installs(l) == 1));
+}
+
+/// Several large layers at once can be too much for a small guest's memory.
+/// The kernel ends one's unpacking then, which is done again by itself.
+#[test]
+fn a_layer_cut_short_beside_others_is_unpacked_again_alone() {
+    let Some(engine) = Engine::start("memory", ctrs_proto::PROTOCOL) else { return };
+    engine.load_layers("big", &["one", "two", "three"]);
+    engine.guest.cut_short.lock().unwrap().extend([(layer_digest("two"), 1), (layer_digest("three"), 1)]);
+    engine.ok("POST", "/containers/create", json!({"Image": "big:1", "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes());
+    assert_eq!(["one", "two", "three"].map(|l| engine.guest.installs(l)), [1, 1, 1]);
+
+    // One that the guest has no memory for at all, and later has.
+    engine.load("huge");
+    let body = json!({"Image": "huge:1", "HostConfig": {"NetworkMode": "none"}}).to_string();
+    engine.guest.cut_short.lock().unwrap().insert(layer_digest("huge"), 2);
+    let (status, why) = engine.request("POST", "/containers/create", body.as_bytes());
+    assert!(status == 500 && why.contains("it was cut short twice; the guest stopped, or has too little free memory for it"), "{status} {why}");
+    engine.ok("POST", "/containers/create", body.as_bytes());
 }
 
 /// overlayfs stacks 500 directories, and a container's init layer is one.

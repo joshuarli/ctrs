@@ -69,7 +69,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// it copies into a stopped container's root below its volumes.
 /// 18 added `LayerFetch` as the first frame on a [`COPY_PORT`] connection. A
 /// 17 agent answers it with `Error` there, and the host does not send it one.
-pub const PROTOCOL: u16 = 18;
+/// 19 added `copy_op::REMOVED`, which the host does not ask of an 18 agent.
+pub const PROTOCOL: u16 = 19;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -89,6 +90,9 @@ pub const COPY_MOUNTS_SINCE: u16 = 17;
 /// The first protocol whose agent takes `LayerFetch` as the first frame on a
 /// [`COPY_PORT`] connection.
 pub const COPY_PORT_FETCHES_SINCE: u16 = 18;
+
+/// The first protocol whose agent takes [`copy_op::REMOVED`].
+pub const REMOVED_SINCE: u16 = 19;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -235,7 +239,10 @@ pub enum Msg<'a> {
     RemoveVolume { name: &'a str },
     /// Guest → host, for each `RemoveVolume`: the volume's data is gone, or
     /// was never there. With `error`, why some or all of it still is.
-    VolumeRemoved { name: &'a str, error: Option<&'a str> },
+    /// What stays after an `error` is now the data of a volume by the name
+    /// `left`, so that a new one by the old name starts empty; it is where it
+    /// was if that is empty, as from an agent that does not say.
+    VolumeRemoved { name: &'a str, error: Option<&'a str>, left: &'a str },
     /// Host → guest, first frame on a connection to [`COPY_PORT`]: copy
     /// files into or out of a container (`docker cp`). `layers` lets the
     /// guest mount a container that is not running. For `copy_op::IN` raw
@@ -340,6 +347,10 @@ pub mod copy_op {
     /// is about to start, with `layers`, and answers `Ack`. Asked for only
     /// after [`super::VOLUMES_TO_FILL`].
     pub const FILL: u8 = 7;
+    /// Answers `Ack` once nothing is left on the disk of what the guest was
+    /// told to remove by one of the names in `layers`, container IDs and
+    /// volume names, or `Error` if some of it stays (protocol 19).
+    pub const REMOVED: u8 = 8;
 }
 
 pub mod copy_flags {
@@ -1491,10 +1502,11 @@ impl Msg<'_> {
             }),
             Msg::Unpublish { id } => frame(out, kind::UNPUBLISH, |o| put_str(o, id)),
             Msg::Reaped { id } => frame(out, kind::REAPED, |o| put_str(o, id)),
-            Msg::VolumeRemoved { name, error } => frame(out, kind::VOLUME_REMOVED, |o| {
+            Msg::VolumeRemoved { name, error, left } => frame(out, kind::VOLUME_REMOVED, |o| {
                 put_str(o, name);
                 o.push(error.is_some() as u8);
                 put_str(o, error.unwrap_or_default());
+                put_str(o, left);
             }),
             Msg::Exited(e) => frame(out, kind::EXITED, |o| {
                 put_str(o, e.id);
@@ -1752,7 +1764,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::REAPED => Msg::Reaped { id: r.str()? },
         kind::VOLUME_REMOVED => {
             let (name, failed, error) = (r.str()?, r.u8()? != 0, r.str()?);
-            Msg::VolumeRemoved { name, error: failed.then_some(error) }
+            Msg::VolumeRemoved { name, error: failed.then_some(error), left: if r.remaining() >= 4 { r.str()? } else { "" } }
         }
         other => return Err(DecodeError::UnknownKind(other)),
     })
@@ -1895,8 +1907,8 @@ mod tests {
     fn fs_messages_survive_encoding() {
         round(Msg::MemoryPressure);
         round(Msg::RemoveVolume { name: "pgdata" });
-        round(Msg::VolumeRemoved { name: "pgdata", error: None });
-        round(Msg::VolumeRemoved { name: "pgdata", error: Some("still mounted") });
+        round(Msg::VolumeRemoved { name: "pgdata", error: None, left: "" });
+        round(Msg::VolumeRemoved { name: "pgdata", error: Some("still mounted"), left: "pgdata.removed-1" });
         round(Msg::RemoveBridge { bridge: "ctrs3" });
         round(Msg::CopyStat { entry: FsEntry { name: "hosts", mode: 0o100644, size: 9, mtime: 3, mtime_nsec: 4, ino: 5 }, link: "" });
         round(Msg::CopyDone);

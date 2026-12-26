@@ -365,14 +365,14 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("POST", "exec") => return reply(w, exec_create(req, engine, id), 201),
             ("HEAD" | "GET", "archive") => return archive_get(req, engine, id, w),
             ("PUT", "archive") => return archive_put(req, engine, id, w, r),
-            ("DELETE", "") => return reply(w, engine.remove(id, req.flag("force"), req.flag("v")).map(|()| Value::Null), 204),
+            ("DELETE", "") => return reply(w, engine.remove(id, req.flag("force"), req.flag("v")).map(|gone| engine.wait_deleted(&gone)).map(|()| Value::Null), 204),
             _ => {}
         }
     }
     if let Some(name) = p.strip_prefix("/volumes/") {
         match m {
             "GET" => return reply(w, engine.volume_get(name).map(|v| volume_json(&v)).ok_or_else(|| Error::NotFound(format!("get {name}: no such volume"))), 200),
-            "DELETE" => return reply(w, engine.volume_remove(name, req.flag("force")).map(|()| Value::Null), 204),
+            "DELETE" => return reply(w, engine.volume_remove(name, req.flag("force")).map(|()| engine.wait_deleted(&[name.to_owned()])).map(|()| Value::Null), 204),
             _ => {}
         }
     }
@@ -2650,6 +2650,7 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
         .map(|v| v.name)
         .filter(|n| engine.volume_remove(n, false).is_ok())
         .collect();
+    engine.wait_deleted(&deleted);
     Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
 }
 

@@ -28,6 +28,7 @@ mod sys;
 mod syscalls;
 mod take_over;
 mod transport;
+mod trash;
 mod trim;
 mod usage;
 mod usage_worker;

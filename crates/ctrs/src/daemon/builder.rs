@@ -817,7 +817,7 @@ pub fn create_for_buildx(engine: &Engine, name: Option<&str>) -> Option<Result<V
             if let Err(e) = verified_pin(engine) {
                 return Some(Err(e));
             }
-            engine.remove(&rec.id, true, false).and_then(|()| create_locked(engine, &mut |_| {})).map(|id| json!({"Id": id, "Warnings": []}))
+            engine.remove(&rec.id, true, false).and_then(|_| create_locked(engine, &mut |_| {})).map(|id| json!({"Id": id, "Warnings": []}))
         }
         Assessment::Matching => return None,
         Assessment::StaleRunning | Assessment::StalePaused => {

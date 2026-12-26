@@ -50,9 +50,10 @@ pub enum Event<'a> {
     /// None if it failed.
     Measured(Option<&'a [String]>),
     /// The end of a `RemoveVolume` that `VmLink::remove_volume` took: the
-    /// volume's data is gone, or why it may not be. `measuring` as
+    /// volume's data is gone, or why it may not be and the volume it is in
+    /// then. `measuring` as
     /// `VmLink::measuring` has it.
-    VolumeRemoved { name: &'a str, error: Option<&'a str>, measuring: bool },
+    VolumeRemoved { name: &'a str, error: Option<&'a str>, left: &'a str, measuring: bool },
     /// The guest is short of memory right now.
     Pressure,
     /// The connection is gone: the VM stopped.
@@ -270,9 +271,10 @@ impl VmLink {
                         on_event(Event::Reaped { id });
                         continue;
                     }
-                    Ok(Msg::VolumeRemoved { name, error }) => {
+                    Ok(Msg::VolumeRemoved { name, error, left }) => {
                         if lock_removals(&removing).answered(name) {
-                            on_event(Event::VolumeRemoved { name, error, measuring: slot.measuring() });
+                            let left = if left.is_empty() { name } else { left };
+                            on_event(Event::VolumeRemoved { name, error, left, measuring: slot.measuring() });
                         }
                         continue;
                     }
@@ -310,7 +312,7 @@ impl VmLink {
             on_event(Event::Lost);
             let cut_short = lock_removals(&removing).unanswered.take().unwrap_or_default();
             for name in &cut_short {
-                on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), measuring: false });
+                on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), left: name, measuring: false });
             }
             lock_removals(&removing).over = true;
         })?;
@@ -746,6 +748,19 @@ impl VmLink {
         Ok(stream)
     }
 
+    /// Asks when nothing is left on the disk of the removed containers and
+    /// volumes `names`, which the guest was told to delete before: the
+    /// answer is the connection's [`CopyPortStream::reply`]. None if the
+    /// agent predates the question.
+    pub fn deleted(&self, names: &[String]) -> io::Result<Option<CopyPortStream>> {
+        if self.agent_protocol < ctrs_proto::REMOVED_SINCE {
+            return Ok(None);
+        }
+        // It has read what it was told by then, on this connection.
+        self.ping()?;
+        self.open_copy_port(|o| ctrs_proto::encode_copy(o, ctrs_proto::copy_op::REMOVED, "", "", 0, names, "", &[""; 0])).map(Some)
+    }
+
     pub fn stats(&self) -> io::Result<Stats> {
         match self.call(|o| Msg::StatsRequest.encode(o), None)? {
             Reply::Stats(s) => Ok(s),
@@ -812,6 +827,12 @@ fn started(r: Reply) -> io::Result<u32> {
         Reply::Started(pid) => Ok(pid),
         other => Err(io::Error::other(format!("expected Started, got {other:?}"))),
     }
+}
+
+/// Whether the process that served a copy port connection ended without an
+/// answer, as one that the kernel ends for want of memory does.
+pub fn cut_short(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
 }
 
 /// A connection to the agent's copy port after its first frame: what the

@@ -195,9 +195,16 @@ fn start_install(root: &Path, job: &layers::InstallJob) -> io::Result<(OwnedFd, 
     let pid = unsafe { sys::fork() }?;
     if pid == 0 {
         end_with(agent);
+        first_to_go();
         install_child(root, job, result_fd);
     }
     Ok((read, pid))
+}
+
+/// When memory runs out, the kernel ends this forked child before any
+/// container: what it does can be done again.
+pub fn first_to_go() {
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
 }
 
 /// Ends this forked child when `agent`, its parent, ends however it ends. On
@@ -346,6 +353,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut usage: Option<super::usage_worker::UsageWorker> = None;
     // A Linux host's filesystem is the host's to trim.
     let mut trim = (!host_process).then(|| super::trim::Trim::new(std::time::Instant::now()));
+    let mut trash = super::trash::Trash::new(paths.removed());
     // Bulk layer installs run in forked children so decompression,
     // extraction and the filesystem flush never stall the event loop. A
     // child, not a thread: clone3 copies this process for container setup
@@ -687,6 +695,11 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             drain_signals(&sigfd);
             for pid in reap(&mut procs, usage.as_mut()) {
                 dns.drop_container(pid);
+                out.clear();
+                if trash.reaped(pid, |name, error, left| Msg::VolumeRemoved { name, error, left }.encode(&mut out)) {
+                    conn.write_all(&out)?;
+                    if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
+                }
             }
         }
 
@@ -768,10 +781,11 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             // A container still running in its network namespace keeps that
             // alive (its execs went with its PID namespace and count as 0).
             let shared = p.run.netns != 0 && procs.values().any(|o| o.exited.is_none() && o.run.netns == p.run.netns);
-            container::teardown(&p.run, shared);
+            container::teardown(&p.run, shared, |base| {
+                let _ = trash.remove(base);
+            });
             if container::removed_on_exit(&p.run) {
                 image_mounts.removed(&p.run.id);
-                if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
             }
         }
 
@@ -805,6 +819,11 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                             unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
                         }
                     }
+                    // The next agent deletes what is left.
+                    for name in trash.end() {
+                        Msg::VolumeRemoved { name: &name, error: None, left: "" }.encode(&mut out);
+                    }
+                    let _ = conn.write_all(&out);
                     return Ok(());
                 }
                 Ok(Msg::StatsRequest) => {
@@ -958,7 +977,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 }
                 Ok(Msg::Remove { id }) => {
                     if !procs.values().any(|p| p.run.id == id) {
-                        container::remove(paths, id);
+                        container::remove(paths, id, &mut trash);
                         image_mounts.removed(id);
                         if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     }
@@ -1010,9 +1029,12 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     continue;
                 }
                 Ok(Msg::RemoveVolume { name }) => {
-                    let error = container::remove_volume(container::VOLUMES, name).err().map(|e| e.to_string());
-                    if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
-                    Msg::VolumeRemoved { name, error: error.as_deref() }.encode(&mut out);
+                    match container::remove_volume(container::VOLUMES, name, &mut trash) {
+                        // The host hears of it when it is.
+                        Ok(false) => continue,
+                        Ok(true) => Msg::VolumeRemoved { name, error: None, left: "" }.encode(&mut out),
+                        Err((why, left)) => Msg::VolumeRemoved { name, error: Some(&why.to_string()), left: &left }.encode(&mut out),
+                    }
                 }
                 Ok(Msg::RemoveBridge { bridge }) => {
                     // Only ctrs's own bridges, never another interface.
@@ -1025,7 +1047,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 Ok(Msg::Retain(keep)) => {
                     let running: Vec<&str> = procs.values().map(|p| p.run.id.as_str()).collect();
                     if !paths.handed_over {
-                        container::retain(paths, keep, &running);
+                        container::retain(paths, keep, &running, &mut trash);
                     }
                     image_mounts.retain(|id| keep.iter().any(|k| k == id) || running.contains(&id));
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
@@ -1326,7 +1348,9 @@ fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     for p in procs.values() {
-        container::teardown(&p.run, false);
+        container::teardown(&p.run, false, |base| {
+            let _ = std::fs::remove_dir_all(base);
+        });
     }
     procs.clear();
 }

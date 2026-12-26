@@ -1171,7 +1171,37 @@ impl Drop for CopyHold<'_> {
 
 /// How many layers the guest unpacks at once for the containers and images
 /// that wait for them, which bounds the memory and the disk's queue they take.
+/// Up to twice as many if each beyond is the only one its image has on the
+/// way: a small image does not wait for a large one.
 const LAYERS_AT_ONCE: usize = 4;
+
+/// The layers on their way into the guest, for the calls of
+/// [`Engine::ensure_layers_with`] that sent them.
+#[derive(Default)]
+struct Unpacking {
+    layers: Vec<(String, u64)>,
+    /// The number of the last call.
+    calls: u64,
+    /// One goes by itself, or waits to: no other starts.
+    alone: bool,
+}
+
+/// One layer's place among those on their way.
+struct OnTheWay<'a> {
+    engine: &'a Engine,
+    digest: &'a str,
+    alone: bool,
+}
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        let mut st = self.engine.lock_unpacking();
+        st.layers.retain(|(digest, _)| digest != self.digest);
+        st.alone &= !self.alone;
+        drop(st);
+        self.engine.unpacked_one.notify_all();
+    }
+}
 
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
 /// manifest is read, or unpack a layer now in the store. `streamed` is the
@@ -1297,9 +1327,10 @@ pub struct Engine {
     pub networks: Mutex<Networks>,
     state: Mutex<State>,
     changed: Condvar,
-    /// Serialises sending layers, so two creates of a new image don't send
-    /// the same layers twice.
-    layers: Mutex<()>,
+    /// The layers on their way into the guest.
+    unpacking: Mutex<Unpacking>,
+    /// Notified whenever one has arrived or failed.
+    unpacked_one: Condvar,
     collecting: Mutex<Collecting>,
     /// Counts the changes to the guest's unpacked layers: each send of
     /// layers it did not have, each collection of unused ones, and each
@@ -1657,7 +1688,8 @@ impl Engine {
             store,
             state: Mutex::default(),
             changed: Condvar::new(),
-            layers: Mutex::new(()),
+            unpacking: Mutex::default(),
+            unpacked_one: Condvar::new(),
             collecting: Mutex::default(),
             layers_changed: std::sync::atomic::AtomicU64::new(0),
             unpacked: Unpacked::default(),
@@ -2476,9 +2508,9 @@ impl Engine {
                 }
             }
             Event::Measured(lines) => self.lock_left_behind().measured(lines, &self.lock_volumes()),
-            Event::VolumeRemoved { name, error, measuring } => match error {
-                None => self.lock_left_behind().deleted(name, true, measuring),
-                Some(e) => self.volume_data_kept(name, e),
+            Event::VolumeRemoved { name, error, left, measuring } => match error {
+                None => self.lock_left_behind().deleted(name, None, measuring),
+                Some(e) => self.volume_data_kept(name, left, e, measuring),
             },
             Event::Pressure => self.grow_memory(),
             Event::Lost => {
@@ -2776,6 +2808,37 @@ impl Engine {
         Ok(image_named(self.store.images()?, name))
     }
 
+    fn lock_unpacking(&self) -> MutexGuard<'_, Unpacking> {
+        self.unpacking.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until `call` may send `digest`: until it isn't on the way for
+    /// another call, whose unpacking of the same layer this would race, and
+    /// there is room. With `alone`, until no other layer is.
+    fn layer_may_go<'a>(&'a self, digest: &'a str, call: u64, alone: bool) -> OnTheWay<'a> {
+        let wait = |st| self.unpacked_one.wait(st).unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock_unpacking();
+        if alone {
+            while st.alone {
+                st = wait(st);
+            }
+            st.alone = true;
+            while !st.layers.is_empty() {
+                st = wait(st);
+            }
+        } else {
+            loop {
+                let room = if st.layers.iter().any(|(_, c)| *c == call) { LAYERS_AT_ONCE } else { 2 * LAYERS_AT_ONCE };
+                if !st.alone && st.layers.len() < room && !st.layers.iter().any(|(d, _)| d == digest) {
+                    break;
+                }
+                st = wait(st);
+            }
+        }
+        st.layers.push((digest.to_owned(), call));
+        OnTheWay { engine: self, digest, alone }
+    }
+
     /// Sends the guest every layer of these (digest, media type) it doesn't
     /// have unpacked, from the blob store.
     fn ensure_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
@@ -2796,17 +2859,21 @@ impl Engine {
                 missing.push((digest, media_type));
             }
         }
-        // Only now, so that a container whose layers are all there does not
-        // wait for the image that another one unpacks.
         if missing.is_empty() {
             return Ok(());
         }
-        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let call = {
+            let mut st = self.lock_unpacking();
+            st.calls += 1;
+            st.calls
+        };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = Mutex::new(None);
+        let cut_short = Mutex::new(Vec::new());
         let send = || {
             while let Some((digest, media_type)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
-                // It may have come while this waited for the lock.
+                let _on_the_way = self.layer_may_go(digest, call, false);
+                // It may have come while this waited.
                 let sent = vm.has_layer(digest).and_then(|there| {
                     if there {
                         return Ok(());
@@ -2816,6 +2883,7 @@ impl Engine {
                 });
                 match sent {
                     Ok(()) => on(digest, LayerUnpack::Done),
+                    Err(e) if super::vmlink::cut_short(&e) => cut_short.lock().unwrap_or_else(|e| e.into_inner()).push((*digest, *media_type)),
                     Err(e) => {
                         next.store(missing.len(), std::sync::atomic::Ordering::SeqCst);
                         failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
@@ -2830,8 +2898,24 @@ impl Engine {
             }
             send();
         });
+        let mut result = failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err);
+        // Several large ones together can be too much for the guest's memory,
+        // which ends one of them rather than a container. Each has it alone now.
+        for (digest, media_type) in cut_short.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if result.is_ok() {
+                crate::diag::info!("a layer's unpacking was cut short; doing it again by itself", digest = &digest[..digest.len().min(19)]);
+                let _alone = self.layer_may_go(digest, call, true);
+                let sent = vm.has_layer(digest).and_then(|there| if there { Ok(()) } else { self.push_layer(&vm, digest, media_type) });
+                result = sent.map_err(|e| {
+                    if super::vmlink::cut_short(&e) { io::Error::other(format!("unpack {digest}: it was cut short twice; the guest stopped, or has too little free memory for it")) } else { e }
+                });
+                if result.is_ok() {
+                    on(digest, LayerUnpack::Done);
+                }
+            }
+        }
         self.layers_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
+        result
     }
 
     /// The bytes each layer the guest has unpacked takes, by blob digest,
@@ -2993,6 +3077,8 @@ impl Engine {
                         crate::diag::debug!("layer via share", digest = &digest[..digest.len().min(19)], mib = size >> 20);
                         return Ok(());
                     }
+                    // The share is not to blame.
+                    Err(e) if super::vmlink::cut_short(&e) => return Err(e),
                     Err(e) if attempt == 2 => {
                         crate::diag::info!("layer fetch over virtiofs failed; streaming instead", error = e);
                         self.layer_vfs.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4569,8 +4655,10 @@ impl Engine {
         Ok(())
     }
 
-    /// `docker rm`; a refusal names the container as the client did.
-    pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<(), Error> {
+    /// `docker rm`; a refusal names the container as the client did. The
+    /// container and the volumes the guest was told to delete, for
+    /// [`Engine::wait_deleted`].
+    pub fn remove(&self, key: &str, force: bool, with_volumes: bool) -> Result<Vec<String>, Error> {
         let id = self.resolve(key)?;
         // Again if it was started since it was last seen stopped: what runs
         // is removed only by force, and never left without its record.
@@ -4614,11 +4702,13 @@ impl Engine {
         st.execs.retain(|_, e| e.container_id != id);
         drop(st);
         self.changed.notify_all();
+        let mut gone = vec![id.clone()];
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
             // Before the container's own destroy, as Docker's order is.
             for v in c.spec.anon_volumes.iter().filter(|_| with_volumes) {
                 self.delete_volume_data(v);
+                gone.push(v.clone());
             }
         }
         if let Some((image, attrs)) = actor {
@@ -4631,7 +4721,23 @@ impl Engine {
         // Its writable layer is still on the guest's disk.
         self.vm()?.remove(&id)?;
         self.layers_let_go(&let_go);
-        Ok(())
+        Ok(gone)
+    }
+
+    /// Returns once the files of the removed containers and volumes `names`
+    /// are deleted and their space is free, or can't be. For a request's own
+    /// thread, with nothing held. The guest's end is one too: the next one
+    /// deletes what is left.
+    pub fn wait_deleted(&self, names: &[String]) {
+        // As many names as fit a frame, whatever they are.
+        for names in names.chunks(1000) {
+            let Some(asked) = self.awake().map(|vm| vm.deleted(names)) else { return };
+            // The VM is not held here: one that goes to sleep ends the wait.
+            match asked.and_then(|answer| answer.map_or(Ok(()), |mut a| a.reply())) {
+                Err(e) if e.kind() == io::ErrorKind::Other => crate::diag::warn!("not all files of a removed container or volume may be deleted", error = e),
+                _ => {}
+            }
+        }
     }
 
     fn lock_volumes(&self) -> MutexGuard<'_, super::volumes::Volumes> {
@@ -4725,16 +4831,17 @@ impl Engine {
             // An `Event::VolumeRemoved` says how it ended.
             Ok((true, _)) => {}
             // An older agent never does; the next measurement shows what it left.
-            Ok((false, measuring)) => self.lock_left_behind().deleted(name, true, measuring),
-            Err(e) => self.volume_data_kept(name, &e.to_string()),
+            Ok((false, measuring)) => self.lock_left_behind().deleted(name, None, measuring),
+            Err(e) => self.volume_data_kept(name, name, &e.to_string(), false),
         }
         true
     }
 
-    /// The deletion of a removed volume failed, or nobody can say it didn't.
-    fn volume_data_kept(&self, name: &str, error: &str) {
-        crate::diag::warn!("a removed volume's data may be left behind", volume = name, error = error);
-        self.lock_left_behind().deleted(name, false, false);
+    /// The deletion of a removed volume failed, or nobody can say it didn't:
+    /// what is left is the volume `left`.
+    fn volume_data_kept(&self, name: &str, left: &str, error: &str, measuring: bool) {
+        crate::diag::warn!("a removed volume's data may be left behind", volume = name, left = left, error = error);
+        self.lock_left_behind().deleted(name, Some(left), measuring);
     }
 
     fn lock_left_behind(&self) -> MutexGuard<'_, super::volumes::LeftBehind> {
@@ -6080,7 +6187,7 @@ mod record_compat_tests {
         let ways: [(&str, fn(&Engine, &str) -> Result<(), Error>); 3] = [
             ("kill", |e, id| e.kill(id, libc::SIGKILL as u32)),
             ("stop", |e, id| e.stop(id, Duration::ZERO, None)),
-            ("rm -f", |e, id| e.remove(id, true, false)),
+            ("rm -f", |e, id| e.remove(id, true, false).map(drop)),
         ];
         for (what, signal) in ways {
             phase(Status::Running, 0);

@@ -145,16 +145,18 @@ impl LeftBehind {
         self.deleting.push(name.to_owned());
     }
 
-    /// A deletion ended, with the data gone or some of it still there.
-    /// `measuring`: the guest may be measuring its disk.
-    pub fn deleted(&mut self, name: &str, gone: bool, measuring: bool) {
+    /// A deletion ended, with the data gone or what is left of it in the
+    /// volume `left`. `measuring`: the guest may be measuring its disk.
+    pub fn deleted(&mut self, name: &str, left: Option<&str>, measuring: bool) {
         if let Some(at) = self.deleting.iter().position(|n| n == name) {
             self.deleting.remove(at);
         }
-        if !gone {
-            self.deleted.remove(name);
-            self.found.insert(name.to_owned(), None);
-            return;
+        if let Some(left) = left {
+            self.deleted.remove(left);
+            self.found.insert(left.to_owned(), None);
+            if left == name {
+                return;
+            }
         }
         self.found.remove(name);
         if measuring {

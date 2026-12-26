@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 276
+Next: 278
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -52,23 +52,5 @@ Next: 276
 - **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
 - **Problem:** Each change writes its record file and waits twice for the disk, with the list locked, so a listing waits too. Containers changed at the same time share one write (`Saves` in engine.rs); volumes and networks don't. With 5 ms for each flush, `docker volume prune` of 100 volumes took 1.1 seconds, and 17 ms before the files were flushed.
 - **Recommendation:** Give both the same shared writes, with the list unlocked during one. A prune can remove all it found and save once.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-274 · P3 · Four layers with large zstd windows can fill a small guest's memory
-
-- **Area:** images
-- **Where:** crates/ctrs/src/daemon/engine.rs (`LAYERS_AT_ONCE`), crates/ctrs-init/src/linux/layers.rs (the zstd decoder)
-- **Problem:** Up to four layers unpack at once, each in its own process, and a pull's streamed layers come beside them. A zstd layer needs memory for its window, which its encoder chose. Four with windows of 128 MB need 512 MB, which a guest with 1 GB may not have beside its containers. Worked out, not reproduced: with uncompressed layers all of them took 1 MB.
-- **Recommendation:** Make such a layer (`zstd --ultra --long=27`) and measure. Then have the guest read the window from the frame's header before it starts one, and let the windows that are open at once add up to a part of its memory. One alone always goes on.
-- **Fix with:** none
-- **Effort:** S
-
-### CTRS-275 · P4 · Two images first used at once are unpacked one after the other
-
-- **Area:** images
-- **Where:** crates/ctrs/src/daemon/engine.rs (`ensure_layers_with`, the lock `layers`)
-- **Problem:** The lock that keeps two creates from sending the same layer twice is held for a whole image. The first container of another image waits until the first image is unpacked, seconds for a large one. Containers whose layers are all there don't wait.
-- **Recommendation:** Keep a set of the layers that are on their way instead, let a create wait only for its own, and count all of them towards `LAYERS_AT_ONCE`.
 - **Fix with:** none
 - **Effort:** S
