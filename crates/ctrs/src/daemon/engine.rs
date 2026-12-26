@@ -4353,8 +4353,10 @@ impl Engine {
         self.emit_container("destroy", &id, &[]);
         let mut st = self.lock();
         let removed = st.containers.remove(&id);
-        let code = removed.as_ref().map_or(0, |c| c.exit_code);
-        note_removed(&mut st, &id, code);
+        // A `--rm` container went with its exit, which has noted its code.
+        if let Some(c) = &removed {
+            note_removed(&mut st, &id, c.exit_code);
+        }
         st.execs.retain(|_, e| e.container_id != id);
         drop(st);
         self.changed.notify_all();
@@ -5451,6 +5453,34 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker rm -f` of a `--rm` container: its exit removes it first, and
+    /// a client waiting for it was told 0 instead of 137.
+    #[test]
+    fn a_removal_keeps_the_exit_code_of_a_container_already_gone() {
+        let root = std::env::temp_dir().join(format!("ctrs-rm-code-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        let removal = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || engine.remove(&id, true, false))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        {
+            // As its exit does, while the removal waits for it.
+            let mut st = engine.lock();
+            assert!(st.containers.remove(&id).is_some());
+            super::note_removed(&mut st, &id, 137);
+        }
+        engine.changed.notify_all();
+        let _ = removal.join().unwrap();
+        assert_eq!(engine.lock().removed.iter().rev().find(|(r, _)| *r == id), Some(&(id.clone(), 137)));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
