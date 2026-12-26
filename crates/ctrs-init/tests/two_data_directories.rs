@@ -85,6 +85,12 @@ fn in_namespaces(daemon: &Path) {
     assert_eq!(a.runs(2), "runs 2 2");
     a.ok("POST", "/containers/create?name=busy", &spec("read _", r#""OpenStdin":true,"#));
     a.ok("POST", "/containers/busy/start", "");
+    // While it runs, too: said at once, before the wait for its agent, which
+    // ends in another answer.
+    let b = start("b");
+    b.is_refused(&scratch.join("a"));
+    b.stop();
+    assert!(a.ok("GET", "/containers/busy/json", "").contains(r#""Running":true"#));
     a.crash();
     let b = start("b");
     b.is_refused(&scratch.join("a"));
