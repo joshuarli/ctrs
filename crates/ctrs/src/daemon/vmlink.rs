@@ -498,7 +498,18 @@ impl VmLink {
         opts: &[String],
     ) -> io::Result<u32> {
         self.windows.open(id);
-        let r = self.call(|o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts), None).and_then(started);
+        let run = |flags| self.call(|o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, ctrs_proto::Net { ..net }, mounts, limits, caps, opts), None).and_then(started);
+        let mut r = run(flags | ctrs_proto::run_flags::FILL_APART);
+        if r.as_ref().is_err_and(|e| e.to_string() == ctrs_proto::VOLUMES_TO_FILL) {
+            // On a connection of its own, as everything asked of the guest
+            // meanwhile would wait for it. What fails there fails the start
+            // too, which says so in its own words.
+            let filled = self.open_copy_port(|o| ctrs_proto::encode_copy(o, ctrs_proto::copy_op::FILL, id, "", 0, layers, "", mounts)).and_then(|mut s| s.reply());
+            if let Err(e) = filled {
+                crate::diag::info!("volumes not filled before the start", id = id, error = e);
+            }
+            r = run(flags);
+        }
         if r.is_err() {
             self.windows.close(id);
         }

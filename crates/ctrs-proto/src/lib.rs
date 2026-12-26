@@ -336,6 +336,10 @@ pub mod copy_op {
     /// `docker commit`: the writable layer as an OCI layer tar (whiteouts as
     /// `.wh.` files).
     pub const COMMIT: u8 = 6;
+    /// Fills the new volumes in `mounts` from the image of a container that
+    /// is about to start, with `layers`, and answers `Ack`. Asked for only
+    /// after [`super::VOLUMES_TO_FILL`].
+    pub const FILL: u8 = 7;
 }
 
 pub mod copy_flags {
@@ -522,7 +526,15 @@ pub mod run_flags {
     /// program as its child, forwards signals to it, reaps orphans and exits
     /// with the program's status, as tini does for Docker.
     pub const INIT: u32 = 1 << 16;
+    /// Start nothing and answer `Error` with [`super::VOLUMES_TO_FILL`] if a
+    /// new volume has yet to be filled from the image, which can take long
+    /// and would hold up every other answer. An agent from before
+    /// `copy_op::FILL` ignores this and fills it during the start.
+    pub const FILL_APART: u32 = 1 << 17;
 }
+
+/// What a `Run` with [`run_flags::FILL_APART`] fails with.
+pub const VOLUMES_TO_FILL: &str = "new volumes are to be filled first";
 
 /// Docker's default `MaskedPaths`: what leaks host memory or kernel
 /// addresses, hidden in every unprivileged container.

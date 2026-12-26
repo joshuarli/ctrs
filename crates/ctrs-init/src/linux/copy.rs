@@ -81,6 +81,13 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
     let result = match spec.op {
+        copy_op::FILL => {
+            super::agent::end_with(agent);
+            return match own_mounts().and_then(|()| container::fill_volumes(paths, spec.id, spec.layers, spec.mounts)) {
+                Ok(()) => ack(&mut conn),
+                Err(e) => reply_error(&mut conn, &super::data_disk::explain(&e)),
+            };
+        }
         // These read the writable layer itself, next to the image's layers.
         copy_op::DIFF | copy_op::COMMIT => layer_job(&mut conn, &spec, paths),
         _ => {
@@ -101,6 +108,13 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32
     }
 }
 
+/// Gives this process mounts of its own, which disappear with it.
+fn own_mounts() -> io::Result<()> {
+    // SAFETY: unshare with a valid flag.
+    sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
+    sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)
+}
+
 /// Makes the container's root this process's `/`.
 fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
     let root = match running.iter().find(|(id, _)| *id == spec.id) {
@@ -113,10 +127,7 @@ fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) ->
             if spec.layers.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "no such container"));
             }
-            // A private namespace: the mount disappears with this process.
-            // SAFETY: unshare with a valid flag.
-            sys::check(unsafe { libc::unshare(libc::CLONE_NEWNS) } as _, "unshare")?;
-            sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE)?;
+            own_mounts()?;
             container::mount_stopped(paths, spec.id, spec.layers, spec.mounts)?;
             std::path::PathBuf::from(".")
         }
@@ -882,10 +893,14 @@ fn collect_layers(conn: &mut fs::File, keep: ctrs_proto::StrList<'_>, paths: &Pa
     if !paths.handed_over && let Err(e) = super::layers::set_aside(&paths.layers, keep.iter()) {
         return reply_error(conn, &format!("collect layers: {}", super::data_disk::explain(&e)));
     }
+    ack(conn)?;
+    super::layers::delete_stale(&paths.layers)
+}
+
+fn ack(conn: &mut fs::File) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::Ack.encode(&mut out);
-    conn.write_all(&out)?;
-    super::layers::delete_stale(&paths.layers)
+    conn.write_all(&out)
 }
 
 fn reply_error(conn: &mut fs::File, msg: &str) -> io::Result<()> {
@@ -1259,6 +1274,62 @@ mod tests {
         fs::write(volume.join("backup"), "of the volume").unwrap();
         let out = copy_with_stopped(&paths, copy_op::OUT, "/data/backup", &mounts, &[]);
         assert!(out.windows(13).any(|w| w == b"of the volume"), "{}", String::from_utf8_lossy(&out));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Before its container starts, which then finds nothing left to do, and
+    /// as it would have done it.
+    #[test]
+    fn new_volumes_are_filled_apart_from_the_start() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root for overlayfs");
+            eprintln!("skipped: needs root for overlayfs");
+            return;
+        }
+        let d = scratch("fill-apart").canonicalize().unwrap();
+        let paths = Paths { layers: d.join("layers"), containers: d.join("containers"), cgroup: d.join("cgroup"), handed_over: false };
+        let layer = paths.layers.join("a".repeat(64));
+        fs::create_dir_all(layer.join("data/sub")).unwrap();
+        fs::write(layer.join("data/seed"), "the image's").unwrap();
+        fs::write(layer.join("data/sub/deep"), "too").unwrap();
+        fs::set_permissions(layer.join("data"), std::os::unix::fs::PermissionsExt::from_mode(0o1770)).unwrap();
+        std::os::unix::fs::chown(layer.join("data"), Some(7), Some(8)).unwrap();
+        std::os::unix::fs::symlink("/data", layer.join("link")).unwrap();
+        fs::write(paths.layers.join(format!("{}.done", "a".repeat(64))), "").unwrap();
+        let volume = |name: &str| d.join("volumes").join(name).join("_data");
+        let lines: Vec<String> = [("top", "/link"), ("inner", "/data/sub"), ("nothing", "/absent/here"), ("used", "/data")].map(|(v, at)| format!("{}\t{at}\tcreate,copyup", volume(v).display())).into();
+        let to_fill = |lines: &[String]| {
+            let mut frame = Vec::new();
+            ctrs_proto::encode_copy(&mut frame, copy_op::FILL, "c1", "", 0, &[""; 0], "", lines);
+            let Ok(Msg::Copy(c)) = ctrs_proto::decode(&frame) else { panic!("{frame:?}") };
+            container::volumes_to_fill(c.mounts)
+        };
+        fs::create_dir_all(volume("used")).unwrap();
+        fs::write(volume("used").join("mine"), "").unwrap();
+        assert!(to_fill(&lines[..1]) && !to_fill(&lines[3..]) && !to_fill(&["/etc\t/data\t".into(), "\t/tmp\ttmpfs".into()]));
+
+        let mut done = Vec::new();
+        Msg::Ack.encode(&mut done);
+        assert_eq!(copy_with_stopped(&paths, copy_op::FILL, "", &lines, &[]), done);
+        let of = |name: &str| {
+            let mut names: Vec<String> = fs::read_dir(volume(name)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            let m = fs::metadata(volume(name)).unwrap();
+            (names.join(" "), m.mode() & 0o7777, m.uid(), m.gid())
+        };
+        assert_eq!(of("top"), ("seed sub".into(), 0o1770, 7, 8));
+        assert_eq!(of("inner"), ("deep".into(), 0o755, 0, 0));
+        assert_eq!((of("nothing").0, of("used").0), (String::new(), "mine".into()));
+        assert!(!to_fill(&lines[..2]), "the start would ask for it again");
+        assert!(!paths.containers.join("c1/upper/absent/here").exists(), "the start makes the mount points");
+
+        // One that was cut short goes on.
+        fs::write(volume("top").with_file_name(".filling"), "").unwrap();
+        fs::remove_file(volume("top").join("seed")).unwrap();
+        assert!(to_fill(&lines[..1]));
+        assert_eq!(copy_with_stopped(&paths, copy_op::FILL, "", &lines[..1], &[]), done);
+        assert_eq!((of("top").0.as_str(), to_fill(&lines[..1])), ("seed sub", false));
         fs::remove_dir_all(&d).unwrap();
     }
 

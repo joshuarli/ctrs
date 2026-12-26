@@ -778,6 +778,37 @@ pub fn mount_stopped(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts:
     Ok(())
 }
 
+/// Whether a new volume among `mounts` has yet to be filled from the image,
+/// or seems so: the image may have nothing for it.
+pub fn volumes_to_fill(mounts: StrList<'_>) -> bool {
+    mounts.iter().filter_map(|m| Entry::parse(m).ok()).filter(|e| e.has("copyup")).any(|e| match e.driver() {
+        // Filled apart, it would be gone with the mount made for that.
+        Some(("tmpfs", ..)) => false,
+        Some(_) if !super::volmount::mounted(e.source) => true,
+        _ => unfilled(Path::new(e.source)),
+    })
+}
+
+/// Fills the new volumes among `mounts` from the image of a container that is
+/// not running, as its start would. For a process as [`mount_stopped`] is for.
+pub fn fill_volumes(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: StrList<'_>) -> io::Result<()> {
+    let rootfs = mount_rootfs(paths, id, image_layers)?;
+    let filled = (|| {
+        let lines: Vec<String> = mounts.iter().filter(|m| Entry::parse(m).is_ok_and(|e| e.has("copyup"))).map(without_propagation).collect();
+        let root = inroot::open_root(&rootfs)?;
+        for m in parse_mounts(&paths.layers, &mut ImageMounts::new(super::volmount::IMAGES), id, lines.iter().map(String::as_str))? {
+            let at = Path::new(std::ffi::OsStr::from_bytes(m.target.to_bytes()));
+            if m.dir && let (Some(volume), Ok(from)) = (&m.source, inroot::open(root.as_fd(), at, Last::Exists)) {
+                fill_volume(Path::new(std::ffi::OsStr::from_bytes(from.proc_path().to_bytes())), Path::new(std::ffi::OsStr::from_bytes(volume.to_bytes())))?;
+            }
+        }
+        Ok(())
+    })();
+    // The start mounts it again, and may come before this process is gone.
+    sys::umount(&rootfs)?;
+    filled
+}
+
 /// Why an exec did not start.
 #[derive(Debug)]
 pub enum ExecFailure {
@@ -1732,14 +1763,22 @@ const FILLING_FILE: &str = ".ctrs-filling";
 fn fill_volume(from: &Path, to: &Path) -> io::Result<()> {
     let volume = to.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a volume's data"))?;
     let _one_at_a_time = super::layers::lock_dir(volume)?;
-    let mark = volume.join(FILLING);
-    let empty = fs::read_dir(to).is_ok_and(|mut d| d.next().is_none());
-    if !from.is_dir() || !(empty || mark.exists()) {
+    if !from.is_dir() || !unfilled(to) {
         return Ok(());
     }
+    let mark = volume.join(FILLING);
     fs::File::create(&mark)?;
     copy_tree(from, to)?;
     fs::remove_file(&mark)
+}
+
+/// Whether the volume whose data is the directory `to` is new, or its fill
+/// was cut short.
+fn unfilled(to: &Path) -> bool {
+    match fs::read_dir(to) {
+        Ok(mut files) => files.next().is_none() || to.with_file_name(FILLING).exists(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Copies a directory tree keeping modes, owners and symlinks: what Docker

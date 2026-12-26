@@ -863,6 +863,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     drain_outbox(&mut conn, &mut out, &mut outbox, &mut done_jobs)?;
                     continue;
                 }
+                Ok(Msg::Run(spec)) if spec.flags & ctrs_proto::run_flags::FILL_APART != 0 && container::volumes_to_fill(spec.mounts) => {
+                    Msg::Error(ctrs_proto::VOLUMES_TO_FILL).encode(&mut out);
+                }
                 Ok(Msg::Run(spec)) => {
                     // A container that wants the network must not start before the
                     // VM has it: right after boot the DHCP lease can be a few
