@@ -358,6 +358,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut outbox: VecDeque<OutItem> = VecDeque::new();
     let mut done_jobs: BTreeMap<u64, layers::InstallDone> = BTreeMap::new();
     let mut relays: Vec<super::relay::Relay> = Vec::new();
+    // By process number, until the process is reaped: see `reap`.
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     let fsnotify = super::fsnotify::start(super::transport::is_host_process());
@@ -684,7 +685,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
 
         if fds[1].revents != 0 {
             drain_signals(&sigfd);
-            reap(&mut procs, usage.as_mut());
+            for pid in reap(&mut procs, usage.as_mut()) {
+                dns.drop_container(pid);
+            }
         }
 
         if usage.as_ref().is_some_and(super::usage_worker::UsageWorker::complete) {
@@ -762,7 +765,6 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             for (bridge, ip) in &p.run.dns_entries {
                 dns.unregister(bridge, *ip);
             }
-            dns.drop_container(pid);
             // A container still running in its network namespace keeps that
             // alive (its execs went with its PID namespace and count as 0).
             let shared = p.run.netns != 0 && procs.values().any(|o| o.exited.is_none() && o.run.netns == p.run.netns);
@@ -1314,7 +1316,7 @@ fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        reap(procs, None);
+        let _ = reap(procs, None);
         if procs.values().all(|p| p.exited.is_some()) || std::time::Instant::now() >= deadline {
             break;
         }
@@ -1369,15 +1371,22 @@ fn drain_signals(fd: &OwnedFd) {
     while unsafe { libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), info.len()) } > 0 {}
 }
 
-pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mut super::usage_worker::UsageWorker>) {
+/// Notes the exit of every child that has ended, and returns their numbers.
+/// The kernel may give such a number to the next process, while the entry of
+/// the one that had it waits for its output to be read: it moves to a key that
+/// no process has, or the next one's exit would be told as its own, and the
+/// next container or exec would take its place in the map.
+pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mut super::usage_worker::UsageWorker>) -> Vec<libc::pid_t> {
+    let mut reaped = Vec::new();
     loop {
         let mut status = 0;
         // SAFETY: plain waitpid on any child.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid <= 0 {
-            return;
+            return reaped;
         }
         super::net::forget_container(pid);
+        reaped.push(pid);
         if let Some(worker) = usage.as_deref_mut().filter(|worker| worker.pid() == pid) {
             worker.reaped(status);
             continue;
@@ -1389,12 +1398,14 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
         } else {
             continue;
         };
-        if let Some(p) = procs.get_mut(&pid) {
+        if let Some(mut p) = procs.remove(&pid) {
             container::kill_others(&p.run);
             p.exited = Some((code, sys::boottime_ns()));
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;
+            let key = procs.keys().copied().fold(0, libc::pid_t::min) - 1;
+            procs.insert(key, p);
         }
     }
 }
@@ -1445,6 +1456,51 @@ mod signal_tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
+
+    /// An exec whose output nobody had read yet was reported with the exit
+    /// code of whichever process got its number next, and one that was still
+    /// to be reported when a new exec got the number never was.
+    #[test]
+    fn a_reused_process_number_leaves_the_exit_that_is_not_reported_yet() {
+        // In a process of its own, as `reap` takes every child there is.
+        // SAFETY: the child runs the checks and exits.
+        let test = unsafe { libc::fork() };
+        if test == 0 {
+            let checked = std::panic::catch_unwind(|| {
+                let exits = |code: i32| {
+                    // SAFETY: the child only exits; it stays for `reap`.
+                    unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        let pid = libc::fork();
+                        if pid == 0 {
+                            libc::_exit(code);
+                        }
+                        assert_eq!(libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT), 0);
+                        pid
+                    }
+                };
+                let first = exits(7);
+                let mut procs = HashMap::from([(first, new_proc(Process::bare("first", first), 0, 0))]);
+                assert_eq!(super::reap(&mut procs, None), [first]);
+                // The number is free, and so is its place.
+                assert!(procs.insert(first, new_proc(Process::bare("next", first), 0, 0)).is_none(), "the first one's entry was replaced");
+                let mut next = procs.remove(&first).unwrap();
+                let second = exits(3);
+                next.run.pid = second;
+                procs.insert(second, next);
+                super::reap(&mut procs, None);
+                let mut codes: Vec<_> = procs.values().map(|p| (p.run.id.as_str(), p.exited.map(|(code, _)| code))).collect();
+                codes.sort();
+                assert_eq!(codes, [("first", Some(7)), ("next", Some(3))]);
+            });
+            // SAFETY: ends the forked process with the checks' result.
+            unsafe { libc::_exit(i32::from(checked.is_err())) }
+        }
+        let mut status = 0;
+        // SAFETY: waits for this test's own child.
+        assert_eq!(unsafe { libc::waitpid(test, &mut status, 0) }, test);
+        assert_eq!(status, 0, "the checks failed");
+    }
 
     /// CTRS-260: a reaped process keeps its entry while a reader that does
     /// not read holds up its exit report, and the kernel may give its PID to
