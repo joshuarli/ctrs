@@ -1171,7 +1171,37 @@ impl Drop for CopyHold<'_> {
 
 /// How many layers the guest unpacks at once for the containers and images
 /// that wait for them, which bounds the memory and the disk's queue they take.
+/// Up to twice as many if each beyond is the only one its image has on the
+/// way: a small image does not wait for a large one.
 const LAYERS_AT_ONCE: usize = 4;
+
+/// The layers on their way into the guest, for the calls of
+/// [`Engine::ensure_layers_with`] that sent them.
+#[derive(Default)]
+struct Unpacking {
+    layers: Vec<(String, u64)>,
+    /// The number of the last call.
+    calls: u64,
+    /// One goes by itself, or waits to: no other starts.
+    alone: bool,
+}
+
+/// One layer's place among those on their way.
+struct OnTheWay<'a> {
+    engine: &'a Engine,
+    digest: &'a str,
+    alone: bool,
+}
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        let mut st = self.engine.lock_unpacking();
+        st.layers.retain(|(digest, _)| digest != self.digest);
+        st.alone &= !self.alone;
+        drop(st);
+        self.engine.unpacked_one.notify_all();
+    }
+}
 
 /// What a pull hands [`Engine::unpack_downloads`]: wake the VM, as the
 /// manifest is read, or unpack a layer now in the store. `streamed` is the
@@ -1297,9 +1327,10 @@ pub struct Engine {
     pub networks: Mutex<Networks>,
     state: Mutex<State>,
     changed: Condvar,
-    /// Serialises sending layers, so two creates of a new image don't send
-    /// the same layers twice.
-    layers: Mutex<()>,
+    /// The layers on their way into the guest.
+    unpacking: Mutex<Unpacking>,
+    /// Notified whenever one has arrived or failed.
+    unpacked_one: Condvar,
     collecting: Mutex<Collecting>,
     /// Counts the changes to the guest's unpacked layers: each send of
     /// layers it did not have, each collection of unused ones, and each
@@ -1657,7 +1688,8 @@ impl Engine {
             store,
             state: Mutex::default(),
             changed: Condvar::new(),
-            layers: Mutex::new(()),
+            unpacking: Mutex::default(),
+            unpacked_one: Condvar::new(),
             collecting: Mutex::default(),
             layers_changed: std::sync::atomic::AtomicU64::new(0),
             unpacked: Unpacked::default(),
@@ -2776,6 +2808,37 @@ impl Engine {
         Ok(image_named(self.store.images()?, name))
     }
 
+    fn lock_unpacking(&self) -> MutexGuard<'_, Unpacking> {
+        self.unpacking.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until `call` may send `digest`: until it isn't on the way for
+    /// another call, whose unpacking of the same layer this would race, and
+    /// there is room. With `alone`, until no other layer is.
+    fn layer_may_go<'a>(&'a self, digest: &'a str, call: u64, alone: bool) -> OnTheWay<'a> {
+        let wait = |st| self.unpacked_one.wait(st).unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock_unpacking();
+        if alone {
+            while st.alone {
+                st = wait(st);
+            }
+            st.alone = true;
+            while !st.layers.is_empty() {
+                st = wait(st);
+            }
+        } else {
+            loop {
+                let room = if st.layers.iter().any(|(_, c)| *c == call) { LAYERS_AT_ONCE } else { 2 * LAYERS_AT_ONCE };
+                if !st.alone && st.layers.len() < room && !st.layers.iter().any(|(d, _)| d == digest) {
+                    break;
+                }
+                st = wait(st);
+            }
+        }
+        st.layers.push((digest.to_owned(), call));
+        OnTheWay { engine: self, digest, alone }
+    }
+
     /// Sends the guest every layer of these (digest, media type) it doesn't
     /// have unpacked, from the blob store.
     fn ensure_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<()> {
@@ -2796,18 +2859,21 @@ impl Engine {
                 missing.push((digest, media_type));
             }
         }
-        // Only now, so that a container whose layers are all there does not
-        // wait for the image that another one unpacks.
         if missing.is_empty() {
             return Ok(());
         }
-        let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        let call = {
+            let mut st = self.lock_unpacking();
+            st.calls += 1;
+            st.calls
+        };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = Mutex::new(None);
         let cut_short = Mutex::new(Vec::new());
         let send = || {
             while let Some((digest, media_type)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
-                // It may have come while this waited for the lock.
+                let _on_the_way = self.layer_may_go(digest, call, false);
+                // It may have come while this waited.
                 let sent = vm.has_layer(digest).and_then(|there| {
                     if there {
                         return Ok(());
@@ -2838,7 +2904,9 @@ impl Engine {
         for (digest, media_type) in cut_short.into_inner().unwrap_or_else(|e| e.into_inner()) {
             if result.is_ok() {
                 crate::diag::info!("a layer's unpacking was cut short; doing it again by itself", digest = &digest[..digest.len().min(19)]);
-                result = self.push_layer(&vm, digest, media_type).map_err(|e| {
+                let _alone = self.layer_may_go(digest, call, true);
+                let sent = vm.has_layer(digest).and_then(|there| if there { Ok(()) } else { self.push_layer(&vm, digest, media_type) });
+                result = sent.map_err(|e| {
                     if super::vmlink::cut_short(&e) { io::Error::other(format!("unpack {digest}: it was cut short twice; the guest stopped, or has too little free memory for it")) } else { e }
                 });
                 if result.is_ok() {

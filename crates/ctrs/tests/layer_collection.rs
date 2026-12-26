@@ -152,6 +152,9 @@ struct Guest {
     /// How often the unpacking of each layer still ends halfway, as when the
     /// kernel ends it for want of memory.
     cut_short: Mutex<HashMap<String, usize>>,
+    /// The layers the guest unpacks now, which those in `held` stay among.
+    unpacking: Mutex<BTreeSet<String>>,
+    held: Mutex<BTreeSet<String>>,
     /// A layer the guest answers for only once this is another.
     unanswered: Mutex<String>,
     answer: Condvar,
@@ -187,6 +190,11 @@ impl Guest {
     }
 
     fn install(&self, digest: &str) -> Vec<u8> {
+        assert!(self.unpacking.lock().unwrap().insert(digest.to_owned()), "two unpackings of one layer race");
+        while self.held.lock().unwrap().contains(digest) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.unpacking.lock().unwrap().remove(digest);
         self.layers.lock().unwrap().insert(digest.to_owned());
         self.installed.lock().unwrap().push(digest.to_owned());
         drop(self.answer.wait_while(self.unanswered.lock().unwrap(), |d| *d == digest).unwrap());
@@ -398,6 +406,8 @@ impl Engine {
             layers: Mutex::default(),
             installed: Mutex::default(),
             cut_short: Mutex::default(),
+            unpacking: Mutex::default(),
+            held: Mutex::default(),
             unanswered: Mutex::default(),
             answer: Condvar::new(),
             collections: AtomicUsize::new(0),
@@ -761,6 +771,36 @@ fn an_older_agents_removals_are_answered_at_once() {
     engine.ok("POST", "/containers/prune", b"");
     wait_until("the guest is told", || engine.guest.removed.lock().unwrap().len() == 1);
     assert!(engine.guest.waited.lock().unwrap().is_empty());
+}
+
+/// The first container of an image waits for its own layers alone, which come
+/// in once for whoever needs them, and never too many at a time.
+#[test]
+fn an_image_does_not_wait_for_another_ones_layers() {
+    let Some(engine) = Engine::start("two-images", ctrs_proto::PROTOCOL) else { return };
+    let names: Vec<String> = (0..6).map(|n| format!("large{n}")).collect();
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    engine.load_layers("large", &names);
+    // It shares one with the large image.
+    names.push("own");
+    engine.load_layers("shares", &["large0", "own"]);
+    engine.load("small");
+    engine.guest.held.lock().unwrap().extend(digests(&names));
+    let create = |image: &str| drop(engine.ok("POST", "/containers/create", json!({"Image": format!("{image}:1"), "HostConfig": {"NetworkMode": "none"}}).to_string().as_bytes()));
+    let unpacking = || engine.guest.unpacking.lock().unwrap().len();
+    std::thread::scope(|s| {
+        let large = s.spawn(|| create("large"));
+        wait_until("four of its layers are being unpacked", || unpacking() == 4);
+        let shares = s.spawn(|| create("shares"));
+        wait_until("the other image's own layer is too", || engine.guest.unpacking.lock().unwrap().contains(&layer_digest("own")));
+        create("small");
+        assert_eq!(unpacking(), 5, "more of one image, or one layer twice");
+        assert!(!large.is_finished() && !shares.is_finished());
+        engine.guest.held.lock().unwrap().clear();
+        large.join().unwrap();
+        shares.join().unwrap();
+    });
+    assert!(names.iter().all(|l| engine.guest.installs(l) == 1));
 }
 
 /// Several large layers at once can be too much for a small guest's memory.
