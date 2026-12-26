@@ -1175,8 +1175,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::Names { bridge, ip, names }) => {
-                    dns.rename(bridge, &names.iter().collect::<Vec<_>>(), ip);
+                Ok(Msg::Names { bridge, ip, names, id }) => {
+                    if id.is_empty() || has_address(&procs, id, bridge, ip) {
+                        dns.rename(bridge, &names.iter().collect::<Vec<_>>(), ip);
+                    }
                     Msg::Ack.encode(&mut out)
                 }
                 Ok(Msg::UplinkQuery) => match super::netlink::default_v4_route().and_then(|(index, gateway)| super::netlink::primary_v4_addr(index).map(|ip| (ip, gateway))) {
@@ -1253,6 +1255,12 @@ fn memory_pressure_trigger() -> Option<std::fs::File> {
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open("/proc/pressure/memory").ok()?;
     f.write_all(b"some 50000 500000\0").ok()?;
     Some(f)
+}
+
+/// Whether the container `id` runs and has `ip` on `bridge`. One that ended
+/// may have left the address to another before a message about it came.
+fn has_address(procs: &HashMap<libc::pid_t, Proc>, id: &str, bridge: &str, ip: [u8; 4]) -> bool {
+    running_pid(procs, id).and_then(|pid| procs.get(&pid)).is_some_and(|p| p.run.dns_entries.iter().any(|(b, a)| b == bridge && *a == ip))
 }
 
 /// A running container's init (not an exec).
@@ -1586,6 +1594,24 @@ mod signal_tests {
         // SAFETY: waits for this test's own child.
         assert_eq!(unsafe { libc::waitpid(test, &mut status, 0) }, test);
         assert_eq!(status, 0, "the checks failed");
+    }
+
+    /// A container that ended before its new names came may have left its
+    /// address to another, which would answer to them.
+    #[test]
+    fn new_names_are_for_the_container_that_still_has_the_address() {
+        let ip = [10, 5, 0, 2];
+        let with = |id: &str, pid| {
+            let mut p = new_proc(Process::bare(id, pid), 0, 0);
+            p.run.dns_entries.push(("ctrs1".into(), ip));
+            p
+        };
+        let mut procs = HashMap::from([(7, with("first", 7))]);
+        assert!(super::has_address(&procs, "first", "ctrs1", ip));
+        assert!(!super::has_address(&procs, "first", "ctrs2", ip) && !super::has_address(&procs, "first", "ctrs1", [10, 5, 0, 3]));
+        procs.get_mut(&7).unwrap().exited = Some((0, 1));
+        procs.insert(8, with("second", 8));
+        assert!(!super::has_address(&procs, "first", "ctrs1", ip) && super::has_address(&procs, "second", "ctrs1", ip));
     }
 
     /// CTRS-260: a reaped process keeps its entry while a reader that does
