@@ -521,7 +521,6 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 /// `/v2/<token>/push/…` requests: the OCI distribution push protocol,
 /// writing blobs into the store under their digest and recording
 /// manifests as images the build's caller retags.
-#[allow(clippy::too_many_arguments)] // each argument is a distinct parsed request field
 fn push_answer(r: &mut BufReader<&TcpStream>, engine: &Engine, method: &str, push: Push, query: &str, len: Option<u64>, chunked: bool, w: &mut &TcpStream) -> io::Result<()> {
     let head = |w: &mut &TcpStream, status: &str, extra: &str, len: u64| write!(w, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n");
     match push {

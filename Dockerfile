@@ -1,4 +1,4 @@
-# The canonical musl toolchain image carries the pinned nightly with clippy, rust-src and
+# The canonical musl toolchain image carries the pinned nightly with rust-src and
 # the x86_64-unknown-linux-musl and aarch64-unknown-linux-musl targets, the owned clang as
 # the C compiler and linker for both, musl-dev, binutils, xz, the busybox bzip2 and the CA
 # bundle. zstd is the remaining archive tool the tests drive.

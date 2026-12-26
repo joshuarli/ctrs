@@ -402,7 +402,6 @@ impl VmLink {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         id: &str,
@@ -464,7 +463,6 @@ impl VmLink {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn net_attach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns_names: &[String], opts: &[String]) -> io::Result<()> {
         let ifname = format!("eth{n}");
         self.ack(|o| ctrs_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
@@ -475,7 +473,6 @@ impl VmLink {
         self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn exec(&self, container_id: &str, exec_id: &str, argv: &[String], env: &[String], cwd: &str, user: &str, flags: u32, caps: u64, opts: &[String]) -> io::Result<u32> {
         self.windows.open(exec_id);
         let r = self.call(|o| ctrs_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None).and_then(started);

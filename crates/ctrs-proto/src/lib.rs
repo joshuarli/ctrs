@@ -85,7 +85,6 @@ pub const LAYER_COMMIT: u8 = 0xC0;
 
 // A view decoded from one frame and used in place, never stored: boxing
 // the big variants would cost an allocation per frame.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     /// Guest → host, sent once on connect.
@@ -1063,7 +1062,6 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 /// Encodes an `Exec` frame straight from the sender's slices.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_exec<S: AsRef<str>>(
     out: &mut Vec<u8>,
     container_id: &str,
@@ -1090,7 +1088,6 @@ pub fn encode_exec<S: AsRef<str>>(
 }
 
 /// Encodes a `NetAttach` frame from the sender's side.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_net_attach<S: AsRef<str>>(out: &mut Vec<u8>, id: &str, ifname: &str, bridge: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns_names: &[S], opts: &[S]) {
     frame(out, kind::NET_ATTACH, |o| {
         put_str(o, id);
@@ -1157,7 +1154,6 @@ fn put_net_tail(out: &mut Vec<u8>, ip: [u8; 4], prefix: u8, gateway: [u8; 4]) {
 
 /// Encodes a `Run` frame straight from the sender's slices, without first
 /// building a `RunSpec` (whose lists borrow from an encoded frame).
-#[allow(clippy::too_many_arguments)]
 pub fn encode_run<S: AsRef<str>>(
     out: &mut Vec<u8>,
     id: &str,

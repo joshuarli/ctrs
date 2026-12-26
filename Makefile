@@ -28,7 +28,7 @@ test-ci:
 
 lint:
 	! git grep -nIE '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$$)'
-	cargo clippy --workspace --all-targets -- -D warnings
+	CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets
 
 .PHONY: clean
 clean:

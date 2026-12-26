@@ -528,7 +528,6 @@ fn mac_of(name: &str) -> io::Result<[u8; 6]> {
 }
 
 // c_char is unsigned on aarch64 and signed on x86_64; the cast is load-bearing on one of them.
-#[allow(clippy::unnecessary_cast)]
 fn c_char_as_u8(c: libc::c_char) -> u8 {
     c as u8
 }
@@ -785,7 +784,6 @@ static GATEWAYS: std::sync::Mutex<Vec<(String, Registered)>> = std::sync::Mutex:
 /// Notes the endpoint on `host_ifname` and gives the container the default
 /// routes its endpoints' priorities ask for. `mac` is the interface's, and
 /// `index` its index in the container's namespace.
-#[expect(clippy::too_many_arguments, reason = "an endpoint's namespace, interface, addresses and priority are set up together")]
 fn register_endpoint(netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, endpoint: GatewayEndpoint, index: i32, mac: [u8; 6], ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>) -> io::Result<()> {
     {
         let mut gateways = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -939,7 +937,6 @@ fn announce(netns: &std::fs::File, index: i32, mac: [u8; 6], ip: Option<[u8; 4]>
 /// Gives a freshly cloned container its network: a veth pair whose peer
 /// appears inside the container's namespace as eth0 with `ip`, the default
 /// route the container's priorities choose, and loopback up.
-#[allow(clippy::too_many_arguments)]
 pub fn attach_container(
     bridges: &mut Bridges,
     bridge: &str,
@@ -972,7 +969,6 @@ fn subnet_of(addr: [u8; 4], prefix: u8) -> [u8; 4] {
 /// interface has IPv6 off (no link-local address), as Docker does. On an
 /// IPv6-only network `ip` is only the name the container is kept by: neither
 /// the interface nor the bridge gets it.
-#[allow(clippy::too_many_arguments)]
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
     let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| (subnet_of(ip, prefix), prefix));
     let bridge_index = bridges.ensure(bridge, (plug.bridge_has_ipv4() && gateway != [0; 4]).then_some(gateway), prefix, v6, unmasked)?;
@@ -980,7 +976,6 @@ pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc:
     plug_in(bridge_index, &netns, pid, host_ifname, ip, prefix, gateway, mac, v6, plug, opts, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plug_in(bridge_index: i32, netns: &std::fs::File, pid: libc::pid_t, host_ifname: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
     let Plug { internal, no_ipv4, mtu, isolated, .. } = plug;
     let mac = mac.unwrap_or_else(|| mac_for(ip));

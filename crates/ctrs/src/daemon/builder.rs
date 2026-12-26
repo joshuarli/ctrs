@@ -1574,7 +1574,6 @@ fn send_context(engine: &Engine, id: &str, dir: &str, req: &Request, r: &mut dyn
 
 /// Runs the build: its progress (stderr) to the client as it comes, the
 /// image archive (stdout) into ctrs's store as it comes.
-#[allow(clippy::too_many_arguments)] // each argument is a distinct per-build input shared by callers
 fn buildctl(engine: &Engine, id: &str, dir: &str, o: &Options, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push: Option<&super::mirror::PushTarget>) -> Result<Vec<ctrs_image::Image>, String> {
     let argv = o.argv(dir, push.map(|t| t.push_ref.as_str()));
     if !o.build_id.is_empty() {
@@ -1595,7 +1594,6 @@ pub fn cancel(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(Value::Null)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<String>, env: Vec<String>, out: &mut Out<'_>, probe: &UnixStream, push_repo: Option<&str>) -> Result<Vec<ctrs_image::Image>, String> {
     let exec = engine.exec_create(id, internal_exec(&argv, false, env)).map_err(|e| format!("{e:?}"))?;
     let (_, rx) = engine.exec_start(&exec, Reader::Engine).map_err(|e| format!("{e:?}"))?;

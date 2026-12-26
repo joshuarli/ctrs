@@ -249,7 +249,6 @@ fn random_bytes() -> [u8; 6] {
 /// peer is created straight inside `netns` as `peer`. The kernel picks the
 /// peer's interface index: a new namespace is not always only lo (with ipip
 /// or gre loaded it has tunl0, gre0 … too), so it is looked up by name.
-#[expect(clippy::too_many_arguments, reason = "one veth's whole description, each part from a different source")]
 pub fn create_veth(nl: &mut Netlink, host: &str, bridge_index: i32, netns: &std::fs::File, mtu: u32, peer: &str, peer_mac: Option<[u8; 6]>, port: Port) -> io::Result<()> {
     let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
     m.raw(&ifinfo(0, libc::IFF_UP as u32, libc::IFF_UP as u32)).attr_str(IFLA_IFNAME, host).attr_u32(IFLA_MASTER, bridge_index as u32);
@@ -1095,7 +1094,6 @@ pub fn remove_nat() -> io::Result<()> {
 /// addresses: they match only packets from the bridges, and the container
 /// serving one sees them come from its gateway. UDP port 53 at a bridge's
 /// own gateway stays the embedded DNS.
-#[allow(clippy::too_many_arguments)]
 pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], subnets: &[([u8; 4], u8)], unmasked: &[([u8; 4], u8)], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
     // The table is replaced, not appended to (on a Linux host it outlives

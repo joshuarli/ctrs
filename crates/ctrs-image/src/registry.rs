@@ -985,7 +985,6 @@ impl Client {
     /// it wrote) once `cancel` is. `sink` gets the bytes too, until a
     /// write to it fails or the download starts over; it hears the blob was
     /// verified only if it had all of it.
-    #[allow(clippy::too_many_arguments)]
     fn download_with(
         &self,
         lease: &crate::store::Lease,

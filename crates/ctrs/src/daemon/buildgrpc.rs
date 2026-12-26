@@ -1305,7 +1305,6 @@ fn grpc(engine: &Arc<Engine>, early: Vec<u8>, sock: UnixStream, backend: UnixStr
 /// `cli_send` is fed by the client's SETTINGS/WINDOW_UPDATE (my send
 /// window toward the client); `be_send` is consumed for writes toward
 /// buildkitd and fed by the other thread.
-#[allow(clippy::too_many_arguments)]
 fn relay_c2b<R: Read>(
     rd: FrameReader<R>,
     be_ep: Arc<Endpoint>,
@@ -1320,7 +1319,6 @@ fn relay_c2b<R: Read>(
     relay_c2b_run(rd, be_ep.clone(), cli_ep, be_send, cli_send, sids, pending, engine, dead)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn relay_c2b_run<R: Read>(
     mut rd: FrameReader<R>,
     be_ep: Arc<Endpoint>,
@@ -1582,7 +1580,6 @@ fn finish_loads(engine: &Engine, buf: Vec<u8>, loads: &[Load]) -> Vec<u8> {
 }
 
 /// Reads builder-conn frames, forwards stream data to the client.
-#[allow(clippy::too_many_arguments)]
 fn relay_b2c<R: Read>(
     rd: FrameReader<R>,
     cli_ep: Arc<Endpoint>,
@@ -1597,7 +1594,6 @@ fn relay_b2c<R: Read>(
     relay_b2c_run(rd, cli_ep.clone(), be_ep, cli_send, be_send, sids, pending, engine, _dead)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn relay_b2c_run<R: Read>(
     mut rd: FrameReader<R>,
     cli_ep: Arc<Endpoint>,
