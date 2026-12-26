@@ -44,10 +44,10 @@ pub struct BootOptions {
     /// that belongs to another's records.
     #[cfg(target_os = "linux")]
     pub records: PathBuf,
-    /// None of the containers on the host is in the records, which have some
-    /// that ran.
+    /// Whether a container on the host is in the records; None if that says
+    /// nothing (`Engine::has_recorded`).
     #[cfg(target_os = "linux")]
-    pub unmatched: bool,
+    pub found: Option<bool>,
     /// Opt-in guest kernel features; the default boots the 4 KiB kernel with
     /// no huge pages reserved and one NUMA node.
     pub kernel: KernelOptions,
@@ -200,7 +200,7 @@ impl Guest {
         }
         // Before the console file is made, which tells a used directory.
         #[cfg(target_os = "linux")]
-        let records = Records::open(&opts.records, opts.unmatched)?;
+        let records = Records::open(&opts.records, opts.found)?;
         #[cfg(target_os = "linux")]
         let cfg = Config {
             cpus: 0,
@@ -406,8 +406,9 @@ impl Records {
     /// it is told whether a data root without an owner can be theirs. A doubt
     /// stays in a file of its own until an agent takes the engine: a refused
     /// start leaves the traces of a used directory too, and the containers
-    /// that did not match can be removed from the records.
-    fn open(dir: &std::path::Path, unmatched: bool) -> io::Result<Records> {
+    /// that did not match can be removed from the records. Records of a
+    /// container that is on the host are never in doubt.
+    fn open(dir: &std::path::Path, found: Option<bool>) -> io::Result<Records> {
         let (id_file, doubt_file) = (dir.join(ctrs_proto::RECORDS_ID_FILE), Self::doubt_file(dir));
         let named = |path: &std::path::Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let read = |path: &std::path::Path| match std::fs::read_to_string(path) {
@@ -415,21 +416,21 @@ impl Records {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(named(path, e)),
         };
-        let mut doubt = read(&doubt_file)?;
+        let mut doubt = if found == Some(true) { None } else { read(&doubt_file)? };
         let id = match read(&id_file)? {
             Some(id) => id,
             None => {
-                let found = if !dir.join("vm-console.log").exists() {
-                    Some(ctrs_proto::DOUBT_NEW)
-                } else if unmatched {
-                    Some(ctrs_proto::DOUBT_UNMATCHED)
-                } else {
-                    None
+                let new = match found {
+                    Some(true) => None,
+                    Some(false) => Some(ctrs_proto::DOUBT_UNMATCHED),
+                    // An engine that ran left its console log, or the one
+                    // before if it died as it made the next.
+                    None => (!["vm-console.log", "vm-console.log.prev"].iter().any(|log| dir.join(log).exists())).then_some(ctrs_proto::DOUBT_NEW),
                 };
-                if let (None, Some(found)) = (&doubt, found) {
+                if let (None, Some(new)) = (&doubt, new) {
                     // Before the id, which says that this was looked at.
-                    keep(&doubt_file, found).map_err(|e| named(&doubt_file, e))?;
-                    doubt = Some(found.to_owned());
+                    keep(&doubt_file, new).map_err(|e| named(&doubt_file, e))?;
+                    doubt = Some(new.to_owned());
                 }
                 let mut b = [0u8; 16];
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;

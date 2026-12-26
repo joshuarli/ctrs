@@ -1627,7 +1627,7 @@ impl Engine {
             #[cfg(target_os = "linux")]
             records: self.store.root().to_owned(),
             #[cfg(target_os = "linux")]
-            unmatched: self.is_unmatched(std::path::Path::new("/var/lib/ctrs/containers")),
+            found: self.has_recorded(std::path::Path::new("/var/lib/ctrs/containers")),
             kernel,
             ..Default::default()
         })
@@ -1695,15 +1695,18 @@ impl Engine {
         Ok(vm)
     }
 
-    /// Whether the containers in `dir` look like another engine's: none is in
-    /// these records, which have some that ran and so left a directory. One
-    /// that is only here is no sign: `--rm` containers are never recorded.
+    /// Whether a container in `dir` is in these records, which makes the data
+    /// this engine's. None without a sign either way: `dir` has none, or the
+    /// records have none that ran and so left a directory. One that is only
+    /// in `dir` is no sign, as `--rm` containers are never recorded.
     #[cfg(target_os = "linux")]
-    fn is_unmatched(&self, dir: &std::path::Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else { return false };
-        let on_disk: Vec<_> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    fn has_recorded(&self, dir: &std::path::Path) -> Option<bool> {
+        let on_disk: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         let st = self.lock();
-        !on_disk.is_empty() && st.containers.values().any(|c| c.started.is_some()) && !on_disk.iter().any(|id| st.containers.contains_key(id))
+        if on_disk.iter().any(|id| st.containers.contains_key(id)) {
+            return Some(true);
+        }
+        (!on_disk.is_empty() && st.containers.values().any(|c| c.started.is_some())).then_some(false)
     }
 
     /// Gives `f` the blob digest of every layer an image, a container, or a

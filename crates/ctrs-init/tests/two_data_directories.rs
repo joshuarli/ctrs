@@ -196,6 +196,27 @@ fn unowned_data(daemon: &Path, scratch: &Path) {
     assert_eq!(a.runs(2), "runs 2 2");
     a.stop();
 
+    // The same without its console log, which somebody deleted, or which the
+    // engine had only just set aside when it died; and one that was refused
+    // before its records were restored. Its container says that it is its own.
+    let (console, before) = (scratch.join("a/vm-console.log"), scratch.join("a/vm-console.log.prev"));
+    let lost: [&dyn Fn(); 3] = [
+        &|| {
+            std::fs::remove_file(&console).unwrap();
+            std::fs::remove_file(&before).unwrap();
+        },
+        &|| std::fs::rename(&console, &before).unwrap(),
+        &|| std::fs::write(scratch.join("a/engine.doubt"), "new").unwrap(),
+    ];
+    for (n, lose) in lost.iter().enumerate() {
+        without_owner(&["a"]);
+        lose();
+        let a = start("a");
+        assert_eq!(a.runs(n + 3), format!("runs {0} {0}", n + 3));
+        a.stop();
+        assert!(!scratch.join("a/engine.doubt").exists());
+    }
+
     // One that was used, and had its containers deleted by the other: the
     // data is b's now, and a must not take it back. Not even once a has
     // forgotten the containers that did not match.
@@ -234,7 +255,8 @@ fn unowned_data(daemon: &Path, scratch: &Path) {
     a.stop();
     assert!(!everything().contains_key(&theirs));
 
-    // Power lost with a `--rm` container running, which is in no records.
+    // Power lost with a `--rm` container running, which is in no records, and
+    // then again just as the engine made its console log.
     empty();
     let c = start("c");
     c.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
@@ -242,6 +264,7 @@ fn unowned_data(daemon: &Path, scratch: &Path) {
     c.ok("POST", "/containers/busy/start", "");
     c.lose_power();
     without_owner(&["c"]);
+    std::fs::rename(scratch.join("c/vm-console.log"), scratch.join("c/vm-console.log.prev")).unwrap();
     let left = std::fs::read_dir(Path::new(DATA).join("containers")).unwrap().count();
     assert_eq!(left, 1);
     let c = start("c");

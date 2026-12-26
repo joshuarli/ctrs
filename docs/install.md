@@ -368,11 +368,12 @@ Data from a release before this check has no owner. The first engine that
 starts after the upgrade becomes the owner and deletes the containers and
 layers it has no record of, as every start did, unless the data looks like
 another engine's. Then it is refused too, every time, until you hand the data
-over as above:
+over as above. An engine that has a record of one of the containers there is
+taken as their owner.
 
 - The engine never ran with its data directory. This is the usual move from
-  `sudo ctrs daemon` to the service. It also happens when a data directory, or
-  the `vm-console.log` in it, was deleted: hand the data over to keep it, or,
+  `sudo ctrs daemon` to the service. It also happens when a data directory was
+  deleted: hand the data over to keep it, or,
   if you want none of it, stop the engine and delete `/var/lib/ctrs/containers`,
   `/var/lib/ctrs/layers` and `/var/lib/ctrs/volumes`.
 - Its records have containers that ran, but none of the containers there. This
