@@ -187,8 +187,9 @@ fn status(args: &[String]) -> io::Result<()> {
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
             let uptime = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)).saturating_sub(started);
             let warnings = engine_warnings();
+            let left = super::client::request("GET", "/ctrs/left-behind-volumes", None).ok().filter(|r| r.ok()).map(|r| r.json());
             if json {
-                let mut v = serde_json::json!({"running": true, "pid": pid, "rss_kb": rss_kb.unwrap_or(0), "socket": super::config::socket()?.display().to_string(), "warnings": warnings});
+                let mut v = serde_json::json!({"running": true, "pid": pid, "rss_kb": rss_kb.unwrap_or(0), "socket": super::config::socket()?.display().to_string(), "warnings": warnings, "left_behind_volumes": left});
                 if started != 0 {
                     v["uptime_secs"] = serde_json::json!(uptime);
                 }
@@ -199,6 +200,9 @@ fn status(args: &[String]) -> io::Result<()> {
                 println!("ctrs: running (pid {pid}{up}, rss {rss}, socket {})", super::config::socket()?.display());
                 for warning in &warnings {
                     println!("ctrs: warning: {warning}");
+                }
+                for line in left.iter().flat_map(left_behind_lines) {
+                    println!("ctrs: {line}");
                 }
             }
             Ok(())
@@ -212,6 +216,30 @@ fn status(args: &[String]) -> io::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// `GET /ctrs/left-behind-volumes` in words, the largest first.
+fn left_behind_lines(left: &serde_json::Value) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let mut volumes: Vec<(&str, Option<u64>)> = left["volumes"].as_array().into_iter().flatten().map(|v| (v["name"].as_str().unwrap_or_default(), v["size"].as_u64())).collect();
+    volumes.sort_by_key(|(_, size)| std::cmp::Reverse(size.unwrap_or(u64::MAX)));
+    let mut lines: Vec<String> = volumes
+        .iter()
+        .take(SHOWN)
+        .map(|(name, size)| {
+            match size {
+                Some(b) => format!("warning: volume data left behind: {name} ({})", super::docker_client::format::human_size_precision(*b as f64, 3)),
+                None => format!("warning: volume data may be left behind: {name} (unknown until `docker system df` measures it)"),
+            }
+        })
+        .collect();
+    if volumes.len() > SHOWN {
+        lines.push(format!("warning: volume data left behind: {} more (all with --json)", volumes.len() - SHOWN));
+    }
+    if left["measured"] == false {
+        lines.push("volume data left behind by earlier runs: unknown until `docker system df` measures it".to_owned());
+    }
+    lines
 }
 
 /// The engine's `/info` warnings, such as a data disk that needs repair;

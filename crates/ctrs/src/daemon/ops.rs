@@ -499,6 +499,8 @@ impl DiskUsage {
 /// unmeasured, as before. At the request's API version as moby's handler
 /// writes it: `type` picks the kinds from 1.42; 1.52 adds each kind's
 /// usage, and with `verbose` gives only that, without the older fields.
+/// Volume data no volume has comes apart from them, in a field of ctrs's
+/// own (`LeftBehindVolumes`) that is there only when some was found.
 fn system_df(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     const KINDS: [&str; 4] = ["container", "image", "volume", "build-cache"];
     let typed = req.api_at_least("1.42") && req.query("type").is_some();
@@ -565,6 +567,11 @@ fn system_df(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
         if req.api_at_least("1.52") {
             v[usage_field] = omit_zero(summary);
         }
+    }
+    let (left, _) = engine.left_behind();
+    if want("volume") && !left.is_empty() {
+        let row = |(name, bytes): &(String, Option<u64>)| json!({"Name": name, "Mountpoint": super::volumes::guest_path(name), "Size": bytes.map_or(-1, |b| b as i64)});
+        v["LeftBehindVolumes"] = left.iter().map(row).collect();
     }
     Ok(Shaped { value: v, shape: &super::api::shape::DISK_USAGE })
 }

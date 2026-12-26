@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(target_os = "macos")]
@@ -45,6 +46,13 @@ pub enum Event<'a> {
     Reaped { id: &'a str },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
+    /// The guest measured what is on its disk: the lines of `Msg::Usage`,
+    /// None if it failed.
+    Measured(Option<&'a [String]>),
+    /// The end of a `RemoveVolume` that `VmLink::remove_volume` took: the
+    /// volume's data is gone, or why it may not be. `measuring` as
+    /// `VmLink::measuring` has it.
+    VolumeRemoved { name: &'a str, error: Option<&'a str>, measuring: bool },
     /// The guest is short of memory right now.
     Pressure,
     /// The connection is gone: the VM stopped.
@@ -69,6 +77,7 @@ pub struct VmLink {
     /// The guest's latest `Usage` lines, for `usage`.
     usage: Arc<UsageSlot>,
     pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
+    removals: Arc<Mutex<Removals>>,
     /// Kept so the VM lives as long as the link. Behind a mutex only so the
     /// link can be shared between threads; nothing touches it after boot.
     _vm: Mutex<Vm>,
@@ -154,6 +163,21 @@ impl Windows {
 struct UsageSlot {
     lines: Mutex<(u64, Option<Vec<String>>)>,
     arrived: Condvar,
+    /// Requests that may still start or be running a measurement.
+    asked: AtomicU32,
+}
+
+impl UsageSlot {
+    fn measuring(&self) -> bool {
+        self.asked.load(Ordering::SeqCst) > 0
+    }
+
+    /// An answer came. The guest drops a request that finds a measurement
+    /// running, so of those sent before the answer at most one has started
+    /// another.
+    fn answered(&self) {
+        self.asked.update(Ordering::SeqCst, Ordering::SeqCst, |n| n.saturating_sub(1).min(1));
+    }
 }
 
 fn usage_lines(lines: ctrs_proto::StrList<'_>) -> Option<Vec<String>> {
@@ -162,6 +186,34 @@ fn usage_lines(lines: ctrs_proto::StrList<'_>) -> Option<Vec<String>> {
     } else {
         Some(lines.iter().map(str::to_owned).collect())
     }
+}
+
+/// The volume deletions the guest was asked for.
+struct Removals {
+    /// Those it has yet to answer, by volume; None once the connection is
+    /// gone.
+    unanswered: Option<Vec<String>>,
+    /// The connection is gone, and the engine knows which it cut short.
+    over: bool,
+}
+
+impl Default for Removals {
+    fn default() -> Removals {
+        Removals { unanswered: Some(Vec::new()), over: false }
+    }
+}
+
+impl Removals {
+    /// One deletion of `name` ended; false if none was unanswered.
+    fn answered(&mut self, name: &str) -> bool {
+        let Some(names) = &mut self.unanswered else { return false };
+        let at = names.iter().position(|n| n == name);
+        at.map(|at| names.remove(at)).is_some()
+    }
+}
+
+fn lock_removals(removals: &Mutex<Removals>) -> std::sync::MutexGuard<'_, Removals> {
+    removals.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl VmLink {
@@ -185,6 +237,8 @@ impl VmLink {
         let wins = windows.clone();
         let usage = Arc::new(UsageSlot::default());
         let slot = usage.clone();
+        let removals = Arc::new(Mutex::new(Removals::default()));
+        let removing = removals.clone();
         std::thread::Builder::new().name("ctrs-vm-reader".into()).spawn(move || {
             let mut frame = Vec::with_capacity(64 * 1024);
             while read_frame(&mut reader, &mut frame).is_ok() {
@@ -197,9 +251,12 @@ impl VmLink {
                     // Not a reply: the guest measures asynchronously and sends
                     // this when done, between other replies.
                     Ok(Msg::Usage(lines)) => {
+                        let lines = usage_lines(lines);
+                        slot.answered();
+                        on_event(Event::Measured(lines.as_deref()));
                         let mut g = slot.lines.lock().unwrap_or_else(|e| e.into_inner());
                         g.0 += 1;
-                        g.1 = usage_lines(lines);
+                        g.1 = lines;
                         drop(g);
                         slot.arrived.notify_all();
                         continue;
@@ -211,6 +268,12 @@ impl VmLink {
                     }
                     Ok(Msg::Reaped { id }) => {
                         on_event(Event::Reaped { id });
+                        continue;
+                    }
+                    Ok(Msg::VolumeRemoved { name, error }) => {
+                        if lock_removals(&removing).answered(name) {
+                            on_event(Event::VolumeRemoved { name, error, measuring: slot.measuring() });
+                        }
                         continue;
                     }
                     Ok(Msg::InputConsumed { id, bytes }) => {
@@ -245,10 +308,16 @@ impl VmLink {
             }
             wins.lose();
             on_event(Event::Lost);
+            let cut_short = lock_removals(&removing).unanswered.take().unwrap_or_default();
+            for name in &cut_short {
+                on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), measuring: false });
+            }
+            lock_removals(&removing).over = true;
         })?;
         Ok(VmLink {
             writer: Mutex::new(Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024] }),
             pending,
+            removals,
             windows,
             usage,
             connector: vm.connector(),
@@ -341,10 +410,17 @@ impl VmLink {
     /// within `wait` or the VM stops.
     pub fn usage(&self, wait: std::time::Duration) -> Option<Vec<String>> {
         let asked = self.usage.lines.lock().unwrap_or_else(|e| e.into_inner()).0;
+        self.usage.asked.fetch_add(1, Ordering::SeqCst);
         self.send(|o| Msg::UsageQuery.encode(o)).ok()?;
         let g = self.usage.lines.lock().unwrap_or_else(|e| e.into_inner());
         let (g, _) = self.usage.arrived.wait_timeout_while(g, wait, |g| g.0 == asked).unwrap_or_else(|e| e.into_inner());
         if g.0 == asked { None } else { g.1.clone() }
+    }
+
+    /// Whether the guest may be measuring its disk, and so answer with what
+    /// was there before now.
+    pub fn measuring(&self) -> bool {
+        self.usage.measuring()
     }
 
     /// A round trip on the control connection: what the agent wrote on it
@@ -535,8 +611,33 @@ impl VmLink {
         // thread, which could not wait for one.
         self.send(|o| Msg::Unpublish { id }.encode(o))
     }
-    pub fn remove_volume(&self, name: &str) -> io::Result<()> {
-        self.send(|o| Msg::RemoveVolume { name }.encode(o))
+
+    /// Has the guest delete a volume's data, without waiting for it, as this
+    /// too runs on the reader thread. True if an `Event::VolumeRemoved` says
+    /// how it ended; an agent older than protocol 16 never says.
+    pub fn remove_volume(&self, name: &str) -> io::Result<bool> {
+        let send = || self.send(|o| Msg::RemoveVolume { name }.encode(o));
+        if self.agent_protocol < ctrs_proto::VOLUME_REMOVED_SINCE {
+            return send().map(|()| false);
+        }
+        match &mut lock_removals(&self.removals).unanswered {
+            Some(names) => names.push(name.to_owned()),
+            None => return Err(io::Error::other("the guest agent stopped")),
+        }
+        match send() {
+            // Else the reader has found the connection gone and said so.
+            Err(e) if lock_removals(&self.removals).answered(name) => Err(e),
+            _ => Ok(true),
+        }
+    }
+
+    /// Once the guest has stopped: waits until the reader thread has said
+    /// how each deletion of a volume ended.
+    pub fn wait_removals(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !lock_removals(&self.removals).over && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// A removed network's bridge goes, with its addresses, routes and DNS

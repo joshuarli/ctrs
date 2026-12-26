@@ -1178,6 +1178,8 @@ enum Collecting {
 
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
+    /// Locked before `volumes` where both are.
+    left_behind: Mutex<super::volumes::LeftBehind>,
     pub registry_mirrors: ctrs_image::registry::RegistryMirrors,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
     /// memory) when idle, and boots again on the next request.
@@ -1504,6 +1506,7 @@ impl Engine {
         let volumes = Mutex::new(super::volumes::Volumes::load(store.root())?);
         let engine = Arc::new(Engine {
             volumes,
+            left_behind: Mutex::default(),
             registry_mirrors,
             link: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -2265,6 +2268,11 @@ impl Engine {
                     });
                 }
             }
+            Event::Measured(lines) => self.lock_left_behind().measured(lines, &self.lock_volumes()),
+            Event::VolumeRemoved { name, error, measuring } => match error {
+                None => self.lock_left_behind().deleted(name, true, measuring),
+                Some(e) => self.volume_data_kept(name, e),
+            },
             Event::Pressure => self.grow_memory(),
             Event::Lost => {
                 let mut st = self.lock();
@@ -4407,14 +4415,41 @@ impl Engine {
         }
     }
 
-    /// Forgets a volume and deletes its data in the guest; false if there
-    /// was no such volume.
+    /// Forgets a volume and has the guest delete its data; false if there
+    /// was no such volume. Data that stays is logged and reported
+    /// ([`Engine::left_behind`]), now or when the guest answers.
     fn forget_volume(&self, name: &str) -> bool {
-        let known = self.lock_volumes().forget(name);
-        if known && let Ok(vm) = self.vm() {
-            let _ = vm.remove_volume(name);
+        {
+            let mut left = self.lock_left_behind();
+            if !self.lock_volumes().forget(name) {
+                return false;
+            }
+            left.deleting(name);
         }
-        known
+        match self.vm().and_then(|vm| Ok((vm.remove_volume(name)?, vm.measuring()))) {
+            // An `Event::VolumeRemoved` says how it ended.
+            Ok((true, _)) => {}
+            // An older agent never does; the next measurement shows what it left.
+            Ok((false, measuring)) => self.lock_left_behind().deleted(name, true, measuring),
+            Err(e) => self.volume_data_kept(name, &e.to_string()),
+        }
+        true
+    }
+
+    /// The deletion of a removed volume failed, or nobody can say it didn't.
+    fn volume_data_kept(&self, name: &str, error: &str) {
+        crate::diag::warn!("a removed volume's data may be left behind", volume = name, error = error);
+        self.lock_left_behind().deleted(name, false, false);
+    }
+
+    fn lock_left_behind(&self) -> MutexGuard<'_, super::volumes::LeftBehind> {
+        self.left_behind.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The volume data in the guest that no volume has, as far as the engine
+    /// knows ([`super::volumes::LeftBehind::report`]). Asks the guest nothing.
+    pub fn left_behind(&self) -> (Vec<(String, Option<u64>)>, bool) {
+        self.lock_left_behind().report(&self.lock_volumes())
     }
 
     /// Refuses work that makes the VM write while the Mac's disk is short of
@@ -4644,6 +4679,7 @@ impl Engine {
             if !vm.wait_stopped(Duration::from_secs(10)) {
                 crate::diag::warn!("the VM did not power off in 10 s; stopped it");
             }
+            vm.wait_removals(Duration::from_secs(1));
         }
         self.end_event_streams();
     }

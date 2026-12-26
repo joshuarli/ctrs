@@ -72,6 +72,10 @@ describes the current implementation, not a requirement to retain it.
 
 The guest unpacks each layer once, into `layers/<blob hex>`, and stacks it for every container that uses it. A layer stays while an image record or a lease keeps its blob (`Store::with_kept`) or a container uses it (`Engine::with_used_layers`); whoever is about to use one holds it with a lease before asking the guest for it. When blobs are freed the engine has the guest free the other layers (`Engine::collect_layers_soon`, `Msg::CollectLayers`); an agent older than protocol 15 does it at its next start (`Msg::RetainLayers`). Decisions, 2026-12-26.
 
+## Volume data left behind
+
+A removal drops the volume's record, then has the guest delete the data (`Engine::forget_volume`). The guest says how each deletion ended (`Msg::VolumeRemoved`; an agent older than protocol 16 does not), and `VmLink` answers for those the guest did not live to answer. Data that stays is logged, and `volumes::LeftBehind` keeps what the engine knows of volume directories without a record: from failed removals, and from every `Msg::Usage` the guest sends. `ctrs engine status` (`GET /ctrs/left-behind-volumes`) and `/system/df` (`LeftBehindVolumes`) report it. Nothing deletes it. Decisions, 2026-12-26.
+
 ## On-disk state
 
 `vm.json` (CPUs/memory) lives in the diag state dir; the image/VM data root is `CTRS_DATA_DIR` or `~/.local/share/ctrs/data` (0700, enforced on open). No migration planned; `CTRS_*` env vars stay compatible (D2). `CTRS_STATE_DIR` redirects the diag state dir for tests and `CTRS_DATA_DIR` for all image/VM state (`docs/decisions.md`).

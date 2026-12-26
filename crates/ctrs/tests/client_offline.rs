@@ -453,6 +453,31 @@ fn version_renders_fragmented_chunked_answers() {
     assert!(stdout.contains("\n API version:       1.54 (downgraded from 1.57)\n"));
 }
 
+/// ctrs's own field of `/system/df` (CTRS-264) changes nothing of Docker's
+/// output: the volumes in it are named on stderr, beside the default table
+/// only.
+#[test]
+fn system_df_warns_of_volume_data_left_behind() {
+    let df = |left: &'static str| {
+        FakeEngine::start(move |r| match r.target.as_str() {
+            "/_ping" => ping("1.47"),
+            _ => Answer::json("200 OK", &format!(r#"{{"LayersSize":0,"Images":[],"Containers":[],"Volumes":[],"BuildCache":[]{left}}}"#)),
+        })
+    };
+    let run = |engine: &FakeEngine, args: &[&str]| {
+        let out = client(&[&["-H", &engine.host(), "system", "df"], args].concat(), &[]);
+        assert_exit(&out, 0);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (none, some) = (df(""), df(r#","LeftBehindVolumes":[{"Name":"pgdata","Mountpoint":"/x","Size":68800000000},{"Name":"new","Mountpoint":"/y","Size":-1}]"#));
+    let warning = "WARNING: volume data left behind: pgdata (68.8GB)\nWARNING: volume data may be left behind: new (not measured)\n";
+    for (args, stderr) in [(&[][..], warning), (&["-v"], warning), (&["--format", "json"], "")] {
+        let (plain, silent) = run(&none, args);
+        assert_eq!(silent, "");
+        assert_eq!(run(&some, args), (plain, stderr.to_owned()), "{args:?}");
+    }
+}
+
 #[test]
 fn malformed_truncated_and_error_answers_fail_like_docker() {
     let garbage = version_engine("1.47", || Answer::raw(b"garbage\r\n\r\n"));

@@ -947,23 +947,28 @@ fn remove_run_dir(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// Deletes a named volume's data.
 /// Where volumes live: `<name>/_data` under it.
 pub const VOLUMES: &str = "/var/lib/ctrs/volumes";
 
-pub fn remove_volume(name: &str) {
+/// Deletes the data of the volume `name` under `volumes`. An error leaves
+/// some or all of it.
+pub fn remove_volume(volumes: &str, name: &str) -> io::Result<()> {
     // Docker's rule for volume names: [a-zA-Z0-9][a-zA-Z0-9_.-]*
     let valid = name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
-    if valid {
-        // An NFS export or a host folder mounted there is not the volume's
-        // to delete: unmount it first, and keep everything if that fails.
-        let data = format!("/var/lib/ctrs/volumes/{name}/_data");
-        if !super::volmount::release(&data) {
-            eprintln!("ctrs-init: volume {name}: {data} is still mounted, not deleting it");
-            return;
-        }
-        let _ = fs::remove_dir_all(PathBuf::from(VOLUMES).join(name));
+    if !valid {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a volume name"));
+    }
+    // An NFS export or a host folder mounted there is not the volume's
+    // to delete: unmount it first, and keep everything if that fails.
+    let data = format!("{volumes}/{name}/_data");
+    if !super::volmount::release(&data) {
+        return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{data} is still mounted; nothing was deleted")));
+    }
+    match fs::remove_dir_all(Path::new(volumes).join(name)) {
+        // No container ever used it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
@@ -2454,6 +2459,57 @@ fn cwd_failed(report: RawFd, cwd: &CStr, e: &io::Error) -> ! {
 #[cfg(test)]
 mod tests {
     use ctrs_proto::{Limits, Msg, Net, decode, encode_run, run_flags};
+
+    #[test]
+    fn a_volume_that_is_not_all_deleted_says_so() {
+        let root = std::env::temp_dir().join(format!("ctrs-remove-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let volumes = root.join("volumes");
+        std::fs::create_dir_all(&volumes).unwrap();
+        let volumes = volumes.canonicalize().unwrap();
+        let remove = |name: &str| super::remove_volume(volumes.to_str().unwrap(), name);
+        let data = |name: &str| {
+            let data = volumes.join(name).join("_data");
+            std::fs::create_dir_all(data.join("sub")).unwrap();
+            std::fs::write(data.join("file"), "data").unwrap();
+            data
+        };
+
+        data("used");
+        remove("used").unwrap();
+        assert!(!volumes.join("used").exists());
+        remove("never-used").unwrap();
+        assert!(remove("../volumes").is_err() && volumes.exists());
+
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped the rest: needs root to mount");
+            return;
+        }
+        let mount = |at: &std::path::Path| {
+            let at = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated strings; tmpfs takes no data here.
+            let r = unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
+            assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        };
+        // One mount more than `release` takes off, as if it could not.
+        let mounted = data("mounted");
+        for _ in 0..17 {
+            mount(&mounted);
+        }
+        let error = remove("mounted").unwrap_err().to_string();
+        assert!(error.contains("is still mounted; nothing was deleted"), "{error}");
+        assert!(super::super::volmount::release(mounted.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(mounted.join("file")).unwrap(), "data");
+
+        let busy = data("busy");
+        mount(&busy.join("sub"));
+        assert_eq!(remove("busy").unwrap_err().raw_os_error(), Some(libc::EBUSY));
+        assert!(busy.join("sub").exists());
+        crate::linux::sys::umount_lazy(&busy.join("sub")).unwrap();
+        remove("busy").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Only a pipe or a terminal the user doesn't own yet changes hands:
     /// never /dev/null, a file or a socket, which a stream could otherwise be.

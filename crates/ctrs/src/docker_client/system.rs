@@ -82,6 +82,9 @@ pub fn df(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     if fmt.is_empty() {
         fmt = "table".to_owned();
     }
+    if fmt == "table" {
+        warn_left_behind(cli, &du)?;
+    }
     if verbose {
         return verbose_write(cli, &fmt, &sections);
     }
@@ -93,6 +96,19 @@ pub fn df(cli: &mut Cli, args: &[String]) -> Result<(), Failure> {
     let rows: Vec<Value> = sections.iter().map(summary_context).collect();
     let header = format::header(&[("Type", "TYPE"), ("TotalCount", "TOTAL"), ("Active", "ACTIVE"), ("Size", "SIZE"), ("Reclaimable", "RECLAIMABLE")]);
     format::write(cli, &fmt, &header, &rows)
+}
+
+/// Volume data ctrs's engine has no volume for, which the table, Docker's
+/// own, has no row for.
+fn warn_left_behind(cli: &mut Cli, du: &Value) -> Result<(), Failure> {
+    for v in du.get("LeftBehindVolumes").map(Value::as_list).unwrap_or_default() {
+        let name = v.get("Name").map(Value::text).unwrap_or_default();
+        cli.err(&match int(v, "Size") {
+            n if n < 0 => format!("WARNING: volume data may be left behind: {name} (not measured)\n"),
+            n => format!("WARNING: volume data left behind: {name} ({})\n", format::human_size_precision(n as f64, 3)),
+        })?;
+    }
+    Ok(())
 }
 
 fn int(v: &Value, key: &str) -> i64 {
