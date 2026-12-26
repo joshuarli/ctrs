@@ -8,8 +8,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,6 +18,7 @@ use ctrs_proto::LayerBegin;
 #[cfg(test)]
 use ctrs_proto::LayerStored;
 
+use super::inroot::{self, Last};
 use super::sys;
 
 pub fn hex(digest: &str) -> io::Result<&str> {
@@ -232,12 +234,12 @@ pub fn unnamed_dirs(root: &Path, layers: &[&str]) -> io::Result<Vec<(PathBuf, fs
     if dirs.is_empty() {
         return Ok(Vec::new());
     }
-    let trees = layers.iter().map(|digest| super::inroot::open_root(&dir(root, digest)?)).collect::<io::Result<Vec<_>>>()?;
+    let trees = layers.iter().map(|digest| inroot::open_root(&dir(root, digest)?)).collect::<io::Result<Vec<_>>>()?;
     let mut found = Vec::new();
     for path in dirs {
         let mut shown = false;
         for (tree, unnamed) in trees.iter().zip(&unnamed) {
-            match super::inroot::open_dir(tree.as_fd(), path) {
+            match inroot::open_dir(tree.as_fd(), path) {
                 Ok(_) if unnamed.contains(path) => shown = true,
                 Ok(named) => {
                     if shown {
@@ -447,8 +449,7 @@ struct Dirs {
 
 impl Dirs {
     fn entry(&mut self, path: &Path, kind: tar::EntryType) {
-        // As it is unpacked: from the layer's root, whatever it starts with.
-        let path: PathBuf = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+        let path = in_layer(path);
         let parent = path.parent().unwrap_or(Path::new(""));
         if parent != self.last {
             for dir in parent.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
@@ -532,6 +533,8 @@ fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u
     archive.set_preserve_mtime(true);
     archive.set_overwrite(true);
     let mut total = 0u64;
+    // What this layer has deleted from those below and not made again.
+    let mut deleted = HashSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -542,19 +545,24 @@ fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u
             if matches!(hidden, b"" | b"." | b"..") {
                 return Err(escapes());
             }
+            let opaque = hidden == b".wh..opq";
+            let gone = in_layer(&path).with_file_name(std::ffi::OsStr::from_bytes(hidden));
+            if opaque {
+                make_again(dest, &mut deleted, &gone, false)?;
+            } else if gone.ancestors().any(|dir| deleted.contains(dir)) {
+                // Its directory is deleted already.
+                continue;
+            }
             let parent = whiteout_dir(dest, path.parent().unwrap_or(Path::new("")))?;
-            if hidden == b".wh..opq" {
-                let p = sys::cstr(&parent)?;
-                // SAFETY: valid NUL-terminated path, name and a 1-byte value.
-                let ret = unsafe {
-                    libc::setxattr(p.as_ptr(), c"trusted.overlay.opaque".as_ptr(), b"y".as_ptr().cast(), 1, 0)
-                };
-                sys::check(ret as _, "mark opaque")?;
+            if opaque {
+                mark_opaque(&parent)?;
             } else {
                 let target = parent.join(std::ffi::OsStr::from_bytes(hidden));
                 let _ = fs::remove_file(&target);
                 let _ = fs::remove_dir_all(&target);
                 sys::mknod(&sys::cstr(&target)?, libc::S_IFCHR, 0, 0)?;
+                deleted.retain(|dir: &PathBuf| !dir.starts_with(&gone));
+                deleted.insert(gone);
             }
             continue;
         }
@@ -563,13 +571,20 @@ fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u
         // Entries whose paths escape the root (`..` components) come back
         // false and were skipped; a layer recorded as loaded with bytes
         // missing is a silent corruption, so refuse it.
-        if !entry.unpack_in(dest)? {
+        make_again(dest, &mut deleted, &in_layer(&path), entry.header().entry_type().is_dir())?;
+        let (_dir, unpacked) = if entry.header().entry_type().is_hard_link() {
+            let link = entry.link_name()?.unwrap_or_default().into_owned();
+            let (dir, made) = hard_link(dest, &path, &link).map_err(|e| io::Error::new(e.kind(), format!("failed to link `{}` to `{}`: {e}", path.display(), link.display())))?;
+            (Some(dir), made)
+        } else if entry.unpack_in(dest)? {
+            // Where `unpack_in` put it, after a check that the links on the
+            // way there stay in the layer: `dest.join` of a name from `/`
+            // would be that path on the engine host.
+            (None, super::copy::checked_join(dest, &path)?)
+        } else {
             return Err(escapes());
-        }
+        };
         if !xattrs.is_empty() {
-            // Where `unpack_in` put it: `dest.join` of a name from `/` would be
-            // that path on the engine host.
-            let unpacked = super::copy::checked_join(dest, &path)?;
             for (key, value) in xattrs {
                 set_pax_xattr(&unpacked, &key, &value);
             }
@@ -611,6 +626,78 @@ pub(crate) fn set_pax_xattr(path: &Path, key: &[u8], value: &[u8]) {
     unsafe {
         libc::lsetxattr(p.as_ptr(), k.as_ptr(), value.as_ptr().cast(), value.len(), 0);
     }
+}
+
+/// An entry's path as it is unpacked: from the layer's root, whatever it
+/// starts with.
+fn in_layer(path: &Path) -> PathBuf {
+    path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect()
+}
+
+/// Lets a layer that deletes something make it again, as a layer's whiteouts
+/// only hide what is in the layers below. If `path`, or a directory it is in,
+/// is in `deleted`, its whiteout makes way: for an opaque directory if one is
+/// to be there, as what was in it stays deleted.
+fn make_again(dest: &Path, deleted: &mut HashSet<PathBuf>, path: &Path, is_dir: bool) -> io::Result<()> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let Some(gone) = path.ancestors().filter(|dir| deleted.contains(*dir)).last() else { return Ok(()) };
+    deleted.remove(gone);
+    // An entry since can have put a link in a parent's place.
+    let root = inroot::open_root(dest)?;
+    let Ok(parent) = inroot::open_dir(root.as_fd(), gone.parent().unwrap_or(Path::new(""))) else { return Ok(()) };
+    let whiteout = fd_path(&parent).join(gone.file_name().unwrap_or_default());
+    fs::remove_file(&whiteout)?;
+    if is_dir || gone != path {
+        fs::create_dir(&whiteout)?;
+        mark_opaque(&whiteout)?;
+    }
+    Ok(())
+}
+
+fn mark_opaque(dir: &Path) -> io::Result<()> {
+    let p = sys::cstr(dir)?;
+    // SAFETY: valid NUL-terminated path, name and a 1-byte value.
+    let ret = unsafe { libc::setxattr(p.as_ptr(), c"trusted.overlay.opaque".as_ptr(), b"y".as_ptr().cast(), 1, 0) };
+    sys::check(ret as _, "mark opaque").map(drop)
+}
+
+/// A path the kernel resolves to exactly the directory `fd`.
+fn fd_path(fd: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// Makes the layer's `path` a hard link to its `link`, in place of what is
+/// there. tar-rs takes a `link` from `/` for one on the engine host, and
+/// follows one that is itself a symlink, which may point anywhere: both are
+/// refused as outside the layer. Here `/` is the layer, and the symlink is
+/// what gets linked. Returns where the link is, a path good as long as the
+/// directory returned with it is open: `path` itself can lead through a
+/// symlink of the layer to the engine host.
+fn hard_link(dest: &Path, path: &Path, link: &Path) -> io::Result<(OwnedFd, PathBuf)> {
+    // Refuses `..`, as for every entry.
+    super::copy::checked_join(dest, path)?;
+    let root = inroot::open_root(dest)?;
+    let find = |path: &Path, parent: Last| {
+        let name = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let dir = inroot::open(root.as_fd(), path.parent().unwrap_or(Path::new("")), parent)?.fd;
+        let at = fd_path(&dir).join(name);
+        Ok::<_, io::Error>((dir, at))
+    };
+    let (_from_dir, from) = find(link, Last::Exists)?;
+    let (to_dir, to) = find(path, Last::Dir)?;
+    match fs::hard_link(&from, &to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        done => return done.map(|()| (to_dir, to)),
+    }
+    let (source, there) = (fs::symlink_metadata(&from)?, fs::symlink_metadata(&to)?);
+    if (source.dev(), source.ino()) == (there.dev(), there.ino()) {
+        return Ok((to_dir, to));
+    }
+    if there.is_dir() { fs::remove_dir_all(&to)? } else { fs::remove_file(&to)? }
+    fs::hard_link(&from, &to)?;
+    Ok((to_dir, to))
 }
 
 fn escapes() -> io::Error {
@@ -1423,5 +1510,154 @@ mod tests {
         assert!(present_again);
         assert_eq!(list.unwrap(), b"home/user\0tmp\0");
         assert_eq!(staged, 0);
+    }
+
+    /// An archive of empty entries: a name, its kind, and what it links to.
+    fn entries(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for &(name, kind, link) in entries {
+            let mut h = header(0, 0o755);
+            h.set_entry_type(kind);
+            if link.is_empty() { b.append_data(&mut h, name, &[][..]).unwrap() } else { b.append_link(&mut h, name, link).unwrap() }
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// A hard link names a path in the layer, whatever it starts with, and
+    /// that may be a symlink to nothing or to outside it. One replaces what
+    /// an earlier entry made.
+    #[test]
+    fn a_hard_link_names_what_is_in_its_layer() {
+        use tar::EntryType::{Link, Regular, Symlink};
+        let base = scratch("hard-links");
+        let dest = base.join("layer");
+        fs::create_dir(&dest).unwrap();
+        fs::write(base.join("host"), "x").unwrap();
+        let host = base.join("host").display().to_string();
+        let bytes = entries(&[
+            ("bin/a", Regular, ""),
+            ("bin/b", Link, "/bin/a"),
+            ("new/dir/c", Link, "./bin/a"),
+            ("bin/c", Regular, ""),
+            ("bin/c", Link, "bin/a"),
+            ("bin/c", Link, "bin/a"),
+            ("bin/d", Symlink, &host),
+            ("bin/e", Link, "bin/d"),
+            ("sbin", Symlink, "/bin"),
+            ("bin/f", Link, "sbin/a"),
+        ]);
+        untar(&bytes[..], &dest).unwrap();
+        let inode = |name: &str| fs::symlink_metadata(dest.join(name)).unwrap().ino();
+        for link in ["bin/b", "new/dir/c", "bin/c", "bin/f"] {
+            assert_eq!(inode(link), inode("bin/a"), "{link}");
+        }
+        assert_eq!(inode("bin/e"), inode("bin/d"));
+        assert_eq!(fs::read_link(dest.join("bin/e")).unwrap(), Path::new(&host));
+
+        // Not a file of the host's, nor one that is only in a layer below.
+        let err = untar(&entries(&[("stolen", Link, &host)])[..], &dest).unwrap_err();
+        assert!(err.kind() == io::ErrorKind::NotFound && err.to_string().contains(&format!("failed to link `stolen` to `{host}`")), "{err}");
+        assert!(!dest.join("stolen").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The attributes of a hard link go where the link went: a symlink of the
+    /// layer on the way there is one within the layer, not the host's.
+    #[test]
+    fn a_hard_links_xattrs_stay_in_the_layer() {
+        use tar::EntryType::{Link, Regular, Symlink};
+        let base = scratch("hard-link-xattrs");
+        let (dest, host) = (base.join("layer"), base.join("host"));
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("x"), "host").unwrap();
+        // So that the name resolves on the host too, whichever way it goes.
+        let in_layer = dest.join(host.strip_prefix("/").unwrap());
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, kind, link) in [("a", Regular, ""), ("d", Symlink, host.to_str().unwrap()), ("d/x", Link, "a")] {
+            let mut h = header(0, 0o644);
+            h.set_entry_type(kind);
+            if kind == Link {
+                b.append_pax_extensions([("SCHILY.xattr.user.note", &b"image"[..])]).unwrap();
+            }
+            if link.is_empty() { b.append_data(&mut h, name, &[][..]).unwrap() } else { b.append_link(&mut h, name, link).unwrap() }
+        }
+        untar(&b.into_inner().unwrap()[..], &dest).unwrap();
+        assert_eq!(xattr_of(&host.join("x"), c"user.note"), None, "the xattr was set outside the layer");
+        assert_eq!(fs::read(host.join("x")).unwrap(), b"host");
+        assert_eq!(xattr_of(&in_layer.join("x"), c"user.note").as_deref(), Some(&b"image"[..]));
+        assert_eq!(fs::metadata(in_layer.join("x")).unwrap().ino(), fs::metadata(dest.join("a")).unwrap().ino());
+
+        // A file is not written through such a link, as before.
+        let err = untar(&entries(&[("d/y", Regular, "")])[..], &dest).unwrap_err();
+        assert!(err.to_string().contains("outside") && !host.join("y").exists() && !in_layer.join("y").exists(), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A layer's whiteout hides only what is in the layers below: what the
+    /// layer has there itself stays, and what was in a directory is still
+    /// deleted. Needs root for whiteouts.
+    #[test]
+    fn a_layer_makes_again_what_it_deletes() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for mknod");
+            return;
+        }
+        use tar::EntryType::{Directory, Link, Regular, Symlink};
+        let dest = scratch("made-again");
+        let bytes = entries(&[
+            (".wh.dir", Regular, ""),
+            ("dir", Directory, ""),
+            ("dir/new", Regular, ""),
+            ("a/.wh.b", Regular, ""),
+            ("a/b/c/new", Regular, ""),
+            ("outer/.wh.inner", Regular, ""),
+            (".wh.outer", Regular, ""),
+            ("outer/inner/new", Regular, ""),
+            (".wh.empty", Regular, ""),
+            ("empty/.wh..wh..opq", Regular, ""),
+            (".wh.file", Regular, ""),
+            ("file", Regular, ""),
+            (".wh.link", Regular, ""),
+            ("link", Symlink, "dir"),
+            (".wh.hard", Regular, ""),
+            ("hard", Link, "file"),
+            (".wh.gone", Regular, ""),
+            ("gone/.wh.more", Regular, ""),
+        ]);
+        untar(&bytes[..], &dest).unwrap();
+        let kind = |name: &str| {
+            let m = fs::symlink_metadata(dest.join(name)).unwrap();
+            let opaque = xattr_of(&dest.join(name), c"trusted.overlay.opaque").is_some();
+            (m.is_dir(), m.is_file(), m.is_symlink(), opaque)
+        };
+        for name in ["dir", "a/b", "outer", "empty"] {
+            assert_eq!(kind(name), (true, false, false, true), "{name}");
+        }
+        for name in ["a", "outer/inner"] {
+            assert_eq!(kind(name), (true, false, false, false), "{name}");
+        }
+        for name in ["dir/new", "a/b/c/new", "outer/inner/new", "file", "hard"] {
+            assert_eq!(kind(name), (false, true, false, false), "{name}");
+        }
+        assert_eq!(kind("link"), (false, false, true, false));
+        assert_eq!(fs::symlink_metadata(dest.join("gone")).unwrap().rdev(), 0);
+        assert_eq!(kind("gone"), (false, false, false, false));
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// A whiteout whose parent has become a link is not looked for through it.
+    #[test]
+    fn making_something_again_stays_in_the_layer() {
+        let base = scratch("made-again-outside");
+        let dest = base.join("layer");
+        fs::create_dir(&dest).unwrap();
+        fs::write(base.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&base, dest.join("dir")).unwrap();
+        let mut deleted = HashSet::from([PathBuf::from("dir/keep")]);
+        make_again(&dest, &mut deleted, Path::new("dir/keep"), false).unwrap();
+        assert!(base.join("keep").is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 }
