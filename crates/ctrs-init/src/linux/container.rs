@@ -97,6 +97,14 @@ pub struct Process {
     teardown: Option<Teardown>,
 }
 
+#[cfg(test)]
+impl Process {
+    /// A process with its PID and nothing else: no output, input or teardown.
+    pub fn bare(id: &str, pid: libc::pid_t) -> Process {
+        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
+    }
+}
+
 #[derive(Debug)]
 struct Teardown {
     base: PathBuf,
