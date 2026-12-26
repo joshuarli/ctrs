@@ -3300,6 +3300,8 @@ impl Engine {
                     c.pid = pid;
                     c.ifaces = ifaces;
                 }
+                // Whoever waits to signal it (`runs_once_started`) can now.
+                self.changed.notify_all();
             }
             Err(e) => {
                 #[cfg(target_os = "macos")]
@@ -4222,7 +4224,7 @@ impl Engine {
             self.emit_container("stop", &id, &[]);
             return Ok(());
         }
-        if !self.is_running(&id) {
+        if !self.runs_once_started(&id) {
             return Ok(());
         }
         let sig = signal.or_else(|| self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
@@ -4289,7 +4291,7 @@ impl Engine {
             }
             return Ok(());
         }
-        if !self.is_running(&id) {
+        if !self.runs_once_started(&id) {
             return Err(not_running(&id));
         }
         if calls_off {
@@ -4332,9 +4334,11 @@ impl Engine {
                 return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
             }
             self.mark_stopped(&id);
-            self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-            self.vm()?.kill(&id, libc::SIGKILL as u32)?;
-            self.abandon_output(&id);
+            if self.runs_once_started(&id) {
+                self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
+                self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+                self.abandon_output(&id);
+            }
             let mut st = self.lock();
             while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
                 st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
@@ -4629,6 +4633,17 @@ impl Engine {
 
     fn is_running(&self, id: &str) -> bool {
         self.lock().containers.get(id).is_some_and(|c| c.status == Status::Running)
+    }
+
+    /// Whether the container runs, once a start under way has ended. The
+    /// agent drops a signal for a process it does not have yet, so whoever
+    /// is to signal the container waits for its process first.
+    fn runs_once_started(&self, id: &str) -> bool {
+        let mut st = self.lock();
+        while st.containers.get(id).is_some_and(|c| c.status == Status::Running && c.pid == 0) {
+            st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        st.containers.get(id).is_some_and(|c| c.status == Status::Running)
     }
 
     /// No automatic restart until it is started again; a restart its
@@ -5358,7 +5373,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Declared, Engine, Saved, random_hex};
+    use super::{Declared, Duration, Engine, Error, STOPPED, Saved, Status, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -5436,6 +5451,54 @@ mod record_compat_tests {
         waiting.join().unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!(saved[0].name, "renamed", "the file holds an older state than the engine");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The agent has no process to signal until the start is over, and says
+    /// nothing of a signal it drops: `docker kill` answered as if done and
+    /// `docker rm -f` waited for the program to end by itself.
+    #[test]
+    fn a_signal_during_a_start_waits_for_the_process() {
+        let root = std::env::temp_dir().join(format!("ctrs-kill-in-start-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        let phase = |status: Status, pid: u32| {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            (c.status, c.pid) = (status, pid);
+            drop(st);
+            engine.changed.notify_all();
+        };
+        let ways: [(&str, fn(&Engine, &str) -> Result<(), Error>); 3] = [
+            ("kill", |e, id| e.kill(id, libc::SIGKILL as u32)),
+            ("stop", |e, id| e.stop(id, Duration::ZERO, None)),
+            ("rm -f", |e, id| e.remove(id, true, false)),
+        ];
+        for (what, signal) in ways {
+            phase(Status::Running, 0);
+            let asked = {
+                let (engine, id) = (engine.clone(), id.clone());
+                std::thread::spawn(move || signal(&engine, &id))
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!asked.is_finished(), "{what} did not wait for the start");
+            // The start is over: the signal goes to the agent, which this
+            // engine, stopped, does not have.
+            phase(Status::Running, 7);
+            assert!(asked.join().unwrap().is_err_and(|e| format!("{e:?}").contains(STOPPED)), "{what} sent nothing");
+        }
+        // A start that fails leaves nothing to signal.
+        phase(Status::Running, 0);
+        let asked = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || engine.kill(&id, libc::SIGKILL as u32))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        phase(Status::Created, 0);
+        assert!(matches!(asked.join().unwrap(), Err(Error::Conflict(_))));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
