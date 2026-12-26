@@ -4199,6 +4199,7 @@ impl Engine {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let exits_before = st.containers.get(&id).map_or(0, |c| c.exits);
+        let mut asked = std::time::Instant::now();
         loop {
             match st.containers.get(&id) {
                 None => {
@@ -4215,10 +4216,13 @@ impl Engine {
                     _ => {}
                 },
             }
-            let waited;
-            (st, waited) = self.changed.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
-            if waited.timed_out() && !wanted() {
-                return Ok(None);
+            st = self.changed.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            // By the clock: what other containers do ends the wait above too.
+            if asked.elapsed() >= Duration::from_secs(1) {
+                if !wanted() {
+                    return Ok(None);
+                }
+                asked = std::time::Instant::now();
             }
         }
     }
@@ -6237,9 +6241,22 @@ mod record_compat_tests {
         let engine = engine(&root);
         let id = "a".repeat(64);
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
-        let began = std::time::Instant::now();
+        // Another container that changes all the time is no sign of the client.
+        let (busy, over) = (engine.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let ended = over.clone();
+        let other = std::thread::spawn(move || {
+            for _ in 0..50 {
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    return true;
+                }
+                busy.changed.notify_all();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        });
         assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), None);
-        assert!(began.elapsed() < Duration::from_secs(5));
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(other.join().unwrap(), "waited until nothing changed any more");
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), Some(0), "an answer that is there is given");
         drop(engine);

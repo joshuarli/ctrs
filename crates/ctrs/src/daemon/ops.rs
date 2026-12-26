@@ -771,8 +771,6 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
     Ok(Value::Null)
 }
 
-/// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`).
 /// The bounds `since` and `until` give, as moby's `getEvents` reads them:
 /// Unix seconds, refused when they are not, or when they leave no time.
 fn event_bounds(since: Option<&str>, until: Option<&str>) -> Result<[Option<time::Timestamp>; 2], Error> {

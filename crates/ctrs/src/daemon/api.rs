@@ -4455,6 +4455,10 @@ fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w:
             Stream::Stderr => want_err,
         };
         if !wanted {
+            // Nothing is written that would tell.
+            if super::ops::left(w) {
+                return Ok(());
+            }
             continue;
         }
         for piece in data.chunks(PUMP_PIECE) {
@@ -4823,6 +4827,10 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
                 put(&r, &mut out)?;
                 next = if out.len() < 32 << 10 { live.try_recv() } else { None };
             }
+            // With nothing in it for the client, no write would tell.
+            if out.is_empty() && super::ops::left(w) {
+                return Ok(Next::Close);
+            }
             http::chunk(w, &out)?;
             out.clear();
         }
@@ -5104,6 +5112,25 @@ mod tests {
         assert_eq!(&got, b"late");
         drop(theirs);
         assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    /// The same with output that the client didn't ask for: nothing of it
+    /// is written, so no write fails.
+    #[test]
+    fn output_to_a_client_that_left_ends_though_there_is_none_for_it() {
+        use super::super::output::{Attached, Reader};
+        use super::super::vmlink::Carrier;
+        let mut attached = Attached::default();
+        let rx = attached.subscribe(Reader::Client);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(pump(rx, false, true, false, &mut ours).is_ok()));
+        drop(theirs);
+        let left = (0..50).any(|_| {
+            attached.offer(Stream::Stderr, b"unasked", Carrier::Shared);
+            ended.recv_timeout(Duration::from_millis(100)).is_ok()
+        });
+        assert!(left, "the client's thread stays");
     }
 
     /// #135: a client's stream cut short ends with a system-error frame,
