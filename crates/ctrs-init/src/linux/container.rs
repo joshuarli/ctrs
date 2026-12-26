@@ -528,14 +528,21 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     // directory", "failed to set up container networking: Out of memory"): that is only where it was
     // noticed, so the child's own message is the error.
     let report = report.as_raw_fd();
-    let kill_child = |e: io::Error| {
-        let own = child_report(report);
-        // SAFETY: killing the child we just cloned.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        match own {
-            Some(refusal) => io::Error::new(e.kind(), refusal.start_error()),
-            None => e,
+    // Killed, reaped, and all that was made for it undone: nobody else knows
+    // it was here, and a later start would mount over what is left. Reaped
+    // here because its cgroup can't go before it has.
+    let end_child = |e: io::Error| {
+        // SAFETY: killing and reaping the child we just cloned, which only
+        // this thread, the agent's own, waits for.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
         }
+        cleanup(e)
+    };
+    let kill_child = |e: io::Error| match child_report(report) {
+        Some(refusal) => end_child(io::Error::new(e.kind(), refusal.start_error())),
+        None => end_child(e),
     };
     let mut veths = Vec::new();
     let mut names = super::dns::StartingNames::new(&mut *net.dns, pid);
@@ -614,9 +621,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     }
     let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(kill_child)?;
     if let Err(refusal) = started(report) {
-        // SAFETY: killing the child we just cloned, which has said it failed.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        return Err(io::Error::other(refusal.start_error()));
+        return Err(end_child(io::Error::other(refusal.start_error())));
     }
     Ok(Process {
         id: spec.id.to_owned(),
@@ -2512,6 +2517,61 @@ mod tests {
         crate::linux::sys::umount_lazy(&busy.join("sub")).unwrap();
         remove("busy").unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A mistyped command is the usual one: the start mounted the root and
+    /// made the cgroup and /run files, and `docker rm` found the mount of a
+    /// second try over the first one's and could not delete the files.
+    #[test]
+    fn a_start_that_fails_in_the_child_leaves_nothing() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("ctrs-failed-start-{pid}"));
+        let cgroup = std::path::Path::new(super::CGROUP_ROOT).join(format!("ctrs-failed-start-{pid}"));
+        if std::fs::metadata("/sys/fs/cgroup/cgroup.controllers").is_err() || std::fs::create_dir(&cgroup).is_err() {
+            eprintln!("skipped: needs root and cgroup v2");
+            return;
+        }
+        let paths = super::Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: cgroup.clone(), handed_over: false };
+        for d in [&paths.layers, &paths.containers] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let id = format!("{pid:064x}");
+        let mut frame = Vec::new();
+        let none: [&str; 0] = [];
+        let net = Net { bridge: "", ip: [0; 4], prefix: 0, gateway: [0; 4], extra_hosts: &none, dns_names: &none, opts: &none };
+        encode_run(&mut frame, &id, &none, &["/no-such-program"], &none, "", "", "host", run_flags::NET_NONE, net, &none, &Limits::default(), 0, &none);
+        let Ok(Msg::Run(spec)) = decode(&frame) else { panic!("not a Run frame") };
+        let mounts = || std::fs::read_to_string("/proc/self/mounts").unwrap().lines().filter(|l| l.contains(&id)).count();
+        let starts = || {
+            for _ in 0..2 {
+                let (mut bridges, mut dns) = Default::default();
+                let ctx = super::NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: &[], join_pid: None, running: &|_| None };
+                let mut image_mounts = super::ImageMounts::new("/nowhere/");
+                let error = super::spawn(&spec, &paths, &mut image_mounts, ctx).unwrap_err().to_string();
+                assert!(error.contains("no such file or directory"), "{error}");
+                assert_eq!(mounts(), 0, "its root is still mounted");
+                assert!(!cgroup.join(&id).exists(), "its cgroup is still there");
+                assert!(!std::path::Path::new("/run/ctrs").join(&id).exists(), "its files in /run are still there");
+            }
+        };
+        // Only a process with one thread starts containers.
+        // SAFETY: the child runs the starts and exits without returning.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(starts));
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(done.is_err().into()) };
+        }
+        let mut status = 0;
+        // SAFETY: plain waitpid on the child just forked.
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        assert!(paths.containers.join(&id).exists(), "only a removal deletes its writable layer");
+        super::remove(&paths, &id);
+        let removed = !paths.containers.join(&id).exists();
+        super::remove_cgroup(&cgroup);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(status, 0, "see the child's message above");
+        assert!(removed);
     }
 
     /// Only a pipe or a terminal the user doesn't own yet changes hands:
