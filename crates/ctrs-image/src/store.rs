@@ -700,27 +700,41 @@ impl Store {
     }
 
     /// The record for root `root`, under `name`: the root itself if it is
-    /// a manifest, or the manifest an index lists for this machine's
-    /// platform, else its first platform. Err if that manifest's config or
-    /// layers are not in the store.
+    /// a manifest, or the manifest here that an index lists for this
+    /// machine's platform; its first platform if it lists none for it. Err
+    /// if that manifest's config or layers are not in the store.
     pub(crate) fn root_image(&self, name: String, root: &str) -> io::Result<Image> {
         let m = self.read_manifest(root)?;
         if m["manifests"].is_null() {
             return self.manifest_image(name, root, root)?.ok_or_else(|| missing_content(root));
         }
-        let host = Platform::host_linux();
-        let entry = platform_entry(&m, &host).or_else(|| image_entries(&m).next()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root} lists no image")))?;
-        let manifest = entry["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root}: an entry without a digest")))?;
-        self.manifest_image(name, root, manifest)?.ok_or_else(|| missing_content(manifest))
+        let mut entries = platform_entries(&m, &Platform::host_linux());
+        if entries.is_empty() {
+            entries.extend(image_entries(&m).next());
+        }
+        let wanted = entries.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root} lists no image")))?;
+        let manifest = wanted["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("index {root}: an entry without a digest")))?;
+        self.first_here(&name, root, &entries)?.ok_or_else(|| missing_content(manifest))
     }
 
     /// `image` for another platform its root lists: the record for that
-    /// platform's manifest, if its config and layers are in the store.
+    /// platform's manifest whose config and layers are in the store.
     pub fn platform_image(&self, image: &Image, platform: &Platform) -> io::Result<Option<Image>> {
         let Some(root) = image.root.as_deref() else { return Ok(None) };
         let index = self.read_manifest(root)?;
-        let Some(manifest) = platform_entry(&index, platform).and_then(|e| e["digest"].as_str()) else { return Ok(None) };
-        self.manifest_image(image.name.clone(), root, manifest)
+        self.first_here(&image.name, root, &platform_entries(&index, platform))
+    }
+
+    /// The record for the first of `entries` that is in the store: what an
+    /// older engine pulled, or an archive holds, may be another variant than
+    /// a pull takes now.
+    fn first_here(&self, name: &str, root: &str, entries: &[&Value]) -> io::Result<Option<Image>> {
+        for manifest in entries.iter().filter_map(|e| e["digest"].as_str()) {
+            if let Some(image) = self.manifest_image(name.to_owned(), root, manifest)? {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
     }
 
     /// The image whose config is `config_digest`: a record, or the record
@@ -1261,12 +1275,14 @@ pub(crate) fn image_entries(index: &Value) -> impl Iterator<Item = &Value> {
     index["manifests"].as_array().into_iter().flatten().filter(|m| m["annotations"][REFERENCE_TYPE].as_str() != Some(ATTESTATION))
 }
 
-/// The image entry of an index for `platform`, by OS and architecture: the
-/// one every such CPU runs, wherever the index lists it, else the first.
-fn platform_entry<'a>(index: &'a Value, platform: &Platform) -> Option<&'a Value> {
-    image_entries(index)
+/// The image entries of an index for `platform`, by OS and architecture:
+/// those every such CPU runs first, else as the index lists them.
+fn platform_entries<'a>(index: &'a Value, platform: &Platform) -> Vec<&'a Value> {
+    let mut entries: Vec<&Value> = image_entries(index)
         .filter(|m| m["platform"]["os"].as_str() == Some(platform.os.as_str()) && m["platform"]["architecture"].as_str() == Some(platform.architecture.as_str()))
-        .min_by_key(|m| !is_baseline(m["platform"]["variant"].as_str().unwrap_or_default()))
+        .collect();
+    entries.sort_by_key(|m| !is_baseline(m["platform"]["variant"].as_str().unwrap_or_default()));
+    entries
 }
 
 /// Whether every CPU of an architecture runs what is built for `variant`:
@@ -1681,6 +1697,59 @@ mod tests {
 
     /// A record whose config and one layer are blobs in `store`, made from
     /// `content`: an image of its own, as a commit makes one.
+    /// An engine that took the first entry of an index for its platform
+    /// pulled `amd64/v3` where a pull takes plain `amd64` now, and an
+    /// archive may hold no more than the one either: what is here is the
+    /// image, until the other is too.
+    #[test]
+    fn the_variant_that_is_here_is_the_image_until_the_baseline_is() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-variants-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = fixture.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let mut entries = Vec::new();
+        let mut baselines = Vec::new();
+        for (arch, newer, baseline) in [("amd64", "v3", ""), ("arm64", "v9", "v8")] {
+            for variant in [newer, baseline] {
+                let (config, _) = put(&serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": arch, "variant": variant, "config": {}})).unwrap());
+                let layer = format!("layer-{arch}-{variant}").into_bytes();
+                let m = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "config": {"digest": config}, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": sha256_digest(&layer), "size": layer.len()}]})).unwrap();
+                entries.push(serde_json::json!({"digest": sha256_digest(&m), "size": m.len(), "platform": {"os": "linux", "architecture": arch, "variant": variant}}));
+                if variant == newer {
+                    (put(&layer), put(&m));
+                } else {
+                    baselines.push((layer, m));
+                }
+            }
+        }
+        let (index, _) = put(&serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "manifests": entries})).unwrap());
+        let digest_of = |i: usize| entries[i]["digest"].as_str().unwrap().to_owned();
+        let check = |at: usize, why: &str| {
+            let image = store.root_image("app:latest".into(), &index).expect(why);
+            let host = if Platform::host_linux().architecture == "amd64" { 0 } else { 2 };
+            assert_eq!(image.digest, digest_of(host + at), "{why}");
+            for (i, arch) in [(0, "amd64"), (2, "arm64")] {
+                let theirs = store.platform_image(&image, &Platform { os: "linux".into(), architecture: arch.into() }).unwrap().expect(why);
+                assert_eq!(theirs.digest, digest_of(i + at), "{arch}: {why}");
+            }
+        };
+        check(0, "only the newer CPUs' variant is here");
+        for (_, m) in &baselines {
+            put(m);
+        }
+        check(0, "a baseline without its layer is not here");
+        for (layer, _) in &baselines {
+            put(layer);
+        }
+        check(1, "both are here");
+        drop(fixture);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     fn image_of(lease: &Lease, name: &str, content: &str) -> Image {
         let put = |bytes: &[u8]| {
             let mut w = lease.ingest().unwrap();
