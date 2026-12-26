@@ -95,11 +95,15 @@ pub fn stage_blob(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path, s
     let blob = blob_tmp(root, begin.digest, seq)?;
     let _ = fs::remove_file(&blob);
     let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&blob)?;
         let mut limited = stream.take(begin.size);
-        io::copy(&mut limited, &mut file)?;
+        let written = fs::File::create(&blob).and_then(|mut file| {
+            io::copy(&mut limited, &mut file)?;
+            Ok(file.metadata()?.len())
+        });
+        // On a full disk too: the agent would read the rest of the blob as
+        // the host's next request, and end, with every container.
         io::copy(&mut limited, &mut io::sink())?;
-        if file.metadata()?.len() != begin.size {
+        if written? != begin.size {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "layer blob shrank in transit"));
         }
         Ok(())
@@ -1659,5 +1663,36 @@ mod tests {
         make_again(&dest, &mut deleted, Path::new("dir/keep"), false).unwrap();
         assert!(base.join("keep").is_file());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The host's next request follows a blob it sends on the control
+    /// connection, whether or not the blob could be kept: an agent that read
+    /// the rest of one as a request ended, and every container with it.
+    #[test]
+    fn a_blob_that_does_not_fit_is_read_to_its_end() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for a tmpfs");
+            return;
+        }
+        let root = scratch("full-blob");
+        sys::mount(c"tmpfs", &sys::cstr(&root).unwrap(), c"tmpfs", 0, Some(c"size=64k")).unwrap();
+        let blob = vec![7; 300 << 10];
+        let sent = [&blob[..], b"next"].concat();
+        let begin = LayerBegin { digest: D1, media_type: "application/vnd.oci.image.layer.v1.tar", size: blob.len() as u64 };
+        let mut full = &sent[..];
+        let no_space = stage_blob(&mut full, &begin, &root, 0);
+        let left = fs::read_dir(&root).unwrap().count();
+        // A file that can't even be made.
+        fs::create_dir_all(blob_tmp(&root, D1, 1).unwrap().join("in the way")).unwrap();
+        let mut blocked = &sent[..];
+        let not_made = stage_blob(&mut blocked, &begin, &root, 1);
+        sys::umount(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(no_space.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(full, b"next");
+        assert_eq!(left, 0, "the part that fitted is deleted");
+        assert!(not_made.is_err());
+        assert_eq!(blocked, b"next");
     }
 }
