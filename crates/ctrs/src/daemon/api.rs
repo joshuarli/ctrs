@@ -4855,6 +4855,8 @@ pub(super) fn copy_error(m: &str) -> Error {
         Error::BadRequest(m.to_owned())
     } else if m.contains("no such container") {
         Error::NotFound(m.to_owned())
+    } else if m.contains("No space left on device") {
+        Error::Internal(m.to_owned())
     } else {
         Error::BadRequest(m.to_owned())
     }

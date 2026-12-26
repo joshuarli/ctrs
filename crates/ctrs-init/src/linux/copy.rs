@@ -89,7 +89,7 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Res
     };
     match result {
         Ok(()) => Ok(()),
-        Err(e) => reply_error(&mut conn, &e.to_string()),
+        Err(e) => reply_error(&mut conn, &super::data_disk::explain(&e)),
     }
 }
 

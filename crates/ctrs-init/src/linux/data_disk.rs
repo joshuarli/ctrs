@@ -51,6 +51,22 @@ pub(super) fn degraded() -> bool {
     read_only || read_number(ERRORS_COUNT).is_ok_and(|n| n > 0)
 }
 
+/// The error's text with those of its causes: tar-rs's says which file, and
+/// only its cause why.
+fn with_causes(error: &io::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.get_ref().and_then(std::error::Error::source);
+    while let Some(e) = cause {
+        let why = e.to_string();
+        if !text.ends_with(&why) {
+            text.push_str(": ");
+            text.push_str(&why);
+        }
+        cause = e.source();
+    }
+    text
+}
+
 /// The error's text, and what the data disk's state says about it.
 pub(super) fn explain(error: &io::Error) -> String {
     let observed = if super::transport::is_host_process() {
@@ -59,8 +75,8 @@ pub(super) fn explain(error: &io::Error) -> String {
         Observed::Vm { degraded: degraded(), host_available: host_dir().and_then(|dir| available(&dir).ok()) }
     };
     match advice(Failure::of(error), &observed) {
-        Some(advice) => format!("{error}: {advice}"),
-        None => error.to_string(),
+        Some(advice) => format!("{}: {advice}", with_causes(error)),
+        None => with_causes(error),
     }
 }
 
@@ -366,5 +382,23 @@ mod tests {
     #[test]
     fn the_host_directory_is_reached_through_the_share() {
         assert_eq!(guest_path(OsStr::new("/Users/me/.local/share/ctrs/data/vm")), Path::new("/mnt/mac/Users/me/.local/share/ctrs/data/vm"));
+    }
+
+    /// tar-rs keeps why an entry can't be unpacked out of its error's text.
+    #[test]
+    fn an_unpack_that_fails_says_why() {
+        let dest = std::env::temp_dir().join(format!("ctrs-causes-{}", std::process::id()));
+        std::fs::create_dir_all(dest.join("f/in the way")).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        (h.set_size(0), h.set_mode(0o644), h.set_uid(0), h.set_gid(0), h.set_mtime(0));
+        b.append_data(&mut h, "f", &[][..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let error = tar::Archive::new(&bytes[..]).entries().unwrap().next().unwrap().unwrap().unpack_in(&dest).unwrap_err();
+        std::fs::remove_dir_all(&dest).unwrap();
+        assert!(!error.to_string().contains("Is a directory"));
+        let said = explain(&error);
+        assert!(said.contains(&error.to_string()) && said.ends_with("Is a directory (os error 21)"), "{said}");
+        assert_eq!(with_causes(&io::Error::from_raw_os_error(libc::ENOENT)), "No such file or directory (os error 2)");
     }
 }
