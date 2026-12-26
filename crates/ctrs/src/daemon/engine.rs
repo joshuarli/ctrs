@@ -3072,6 +3072,10 @@ impl Engine {
         drop(lease);
         if let Err(e) = check(&id) {
             let removed = self.lock().containers.remove(&id);
+            // The check had the guest mount its root, which made its files.
+            if let Some(vm) = self.awake() {
+                let _ = vm.remove(&id);
+            }
             self.layers_let_go(&removed.iter().flat_map(layers_of).map(str::to_owned).collect::<Vec<_>>());
             if persist {
                 self.save();

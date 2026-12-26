@@ -155,6 +155,10 @@ struct Guest {
     collections: AtomicUsize,
     /// The copies into containers and the starts, as they came.
     log: Mutex<Vec<&'static str>>,
+    /// The container whose `/file` the host asked for last.
+    asked: Mutex<String>,
+    /// The containers whose files the host had deleted.
+    removed: Mutex<Vec<String>>,
     /// While set, a start is not answered.
     starting: AtomicBool,
     /// The connection to the daemon of the life it lives now.
@@ -224,7 +228,11 @@ impl Guest {
                     ctrs_proto::encode_usage::<&str>(&mut out, &[]);
                     out
                 }
-                Msg::SetTime(_) | Msg::Retain(_) | Msg::Remove { .. } | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
+                Msg::Remove { id } => {
+                    self.removed.lock().unwrap().push(id.to_owned());
+                    continue;
+                }
+                Msg::SetTime(_) | Msg::Retain(_) | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
                 other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
             };
             if conn.write_all(&reply).is_err() {
@@ -262,6 +270,10 @@ impl Guest {
                 std::thread::sleep(Duration::from_millis(100));
                 self.log(if whole { "copied" } else { "cut short" });
                 encoded(Msg::CopyDone)
+            }
+            Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
+                *self.asked.lock().unwrap() = c.id.to_owned();
+                encoded(Msg::CopyStat { entry: ctrs_proto::FsEntry { name: "file", mode: 0o100_644, size: 1, mtime: 0, mtime_nsec: 0, ino: 1 }, link: "" })
             }
             other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
         };
@@ -354,6 +366,8 @@ impl Engine {
             answer: Condvar::new(),
             collections: AtomicUsize::new(0),
             log: Mutex::default(),
+            asked: Mutex::default(),
+            removed: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -696,4 +710,18 @@ fn copies_into_a_stopped_container_take_turns() {
         }
     });
     assert_eq!(engine.guest.logged(), ["copy", "copied"].repeat(3));
+}
+
+/// CTRS-268: the look at its files that refuses a container made them.
+#[test]
+fn a_refused_create_leaves_no_files_in_the_guest() {
+    let Some(engine) = Engine::start("refused", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "WorkingDir": "/file", "HostConfig": {"NetworkMode": "none"}}).to_string();
+    let (status, answer) = engine.request("POST", "/containers/create?name=c", body.as_bytes());
+    assert!(status == 500 && answer.contains("Cannot mkdir: /file is not a directory"), "{answer}");
+    let refused = engine.guest.asked.lock().unwrap().clone();
+    assert!(!refused.is_empty());
+    wait_until("the guest deletes the container's files", || *engine.guest.removed.lock().unwrap() == [refused.as_str()]);
 }
