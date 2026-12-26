@@ -106,6 +106,31 @@ cargo xtask all       # guest + host
 cargo xtask linux     # ctrs and ctrs-init as static musl binaries (Linux host build; see N-1 in docs/roadmap.md)
 ```
 
+An experimental XSH guest task runs the same Cargo build and writes the same
+uncompressed initramfs. On Linux, invoke it from the checkout root with the
+pinned runtime:
+
+```sh
+CARGO_ENCODED_RUSTFLAGS="" sh bootstrap/buildlib-tasks scripts/guest.xsh build "$PWD"
+```
+
+The existing `cargo xtask guest` remains the default. The `pack INIT OUTPUT`
+subcommand builds an archive from an existing init executable without running
+Cargo. To compare the XSH and Rust writers offline, set `CTRS_XSH` to the
+pinned runtime's executable, then run:
+
+```sh
+mkdir -p .work/tmp
+TMPDIR="$PWD/.work/tmp" cargo test --offline -p xtask \
+    tests::guest_xsh_matches_cpio_and_build_failure_behavior -- --ignored --exact
+```
+
+The comparison covers binary payloads and failure paths on Linux; it does not
+qualify a guest boot or replace macOS guest-build qualification. The pilot
+resolves Cargo from `PATH` and rejects init files too large for newc's 32-bit
+size field; the Rust task embeds its invoking Cargo path and truncates that
+field for oversized inputs.
+
 `CARGO_ENCODED_RUSTFLAGS=""` is required on hosts whose global cargo config
 injects `-B` flags for musl targets; see docs/decisions.md.
 

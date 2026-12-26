@@ -564,6 +564,76 @@ impl Cpio {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the pinned XSH runtime; see docs/development.md"]
+    fn guest_xsh_matches_cpio_and_build_failure_behavior() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let xsh = PathBuf::from(std::env::var_os("CTRS_XSH").expect("set CTRS_XSH to the pinned XSH runtime"));
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts/guest.xsh");
+        let work_path = std::env::temp_dir().join(format!("ctrs xsh guest {}", std::process::id()));
+        fs::create_dir(&work_path).unwrap();
+        let work = Scratch(work_path);
+        let input = work.0.join("init");
+        let output = work.0.join("initramfs.cpio");
+        for size in 0..=9 {
+            let init: Vec<u8> = (0..size).map(|n| (n * 29) as u8).collect();
+            fs::write(&input, &init).unwrap();
+            let status = Command::new(&xsh).arg(&script).args(["--", "pack"]).arg(&input).arg(&output).status().unwrap();
+            assert!(status.success());
+            let mut expected = Cpio::default();
+            for dir in ["dev", "proc", "sys", "run", "tmp", "etc"] {
+                expected.dir(dir);
+            }
+            expected.char_dev("dev/console", 0o600, 5, 1);
+            expected.file("init", 0o755, &init);
+            assert_eq!(fs::read(&output).unwrap(), expected.finish(), "payload length {size}");
+        }
+        fs::write(&output, b"previous archive").unwrap();
+        let missing = work.0.join("missing");
+        let status = Command::new(&xsh).arg(&script).args(["--", "pack"]).arg(&missing).arg(&output).status().unwrap();
+        assert!(!status.success());
+        assert_eq!(fs::read(&output).unwrap(), b"previous archive");
+        let status = Command::new(&xsh).arg(&script).args(["--", "pack"]).arg(&input).arg(&work.0).status().unwrap();
+        assert!(!status.success());
+
+        let bin = work.0.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let cargo = bin.join("cargo");
+        fs::write(&cargo, format!("#!{}\nfp\"{{e\"CTRS_TEST_ARGS\"?}}\".write(args.join(\"\\n\"))\nexit 17 if e\"CTRS_TEST_FAIL\"? == \"1\"\n", xsh.display())).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let root = work.0.join("repo");
+        let init = root.join("target/aarch64-unknown-linux-musl/release/ctrs-init");
+        fs::create_dir_all(init.parent().unwrap()).unwrap();
+        fs::write(&init, b"guest init\0\xff").unwrap();
+        let capture = work.0.join("args");
+        let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let run = |fail: &str| Command::new(&xsh).arg(&script).args(["--", "build"]).arg(&root)
+            .env("PATH", &path).env("CTRS_TEST_ARGS", &capture).env("CTRS_TEST_FAIL", fail).status().unwrap();
+        assert!(run("0").success());
+        assert_eq!(fs::read_to_string(&capture).unwrap(), "build\n--release\n-p\nctrs-init\n--target\naarch64-unknown-linux-musl");
+        let built = root.join("guest/out/initramfs.cpio");
+        let mut expected = Cpio::default();
+        for dir in ["dev", "proc", "sys", "run", "tmp", "etc"] { expected.dir(dir); }
+        expected.char_dev("dev/console", 0o600, 5, 1);
+        expected.file("init", 0o755, b"guest init\0\xff");
+        assert_eq!(fs::read(&built).unwrap(), expected.finish());
+        fs::write(&built, b"previous archive").unwrap();
+        assert!(!run("1").success());
+        assert_eq!(fs::read(&built).unwrap(), b"previous archive");
+        fs::remove_file(&init).unwrap();
+        assert!(!run("0").success());
+        assert_eq!(fs::read(&built).unwrap(), b"previous archive");
+    }
+
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
