@@ -1122,7 +1122,8 @@ impl CopyStream<'_> {
 /// copied to or from again, while the guest works on its root. The guest
 /// mounts the root of a stopped container anew for each copy: files that
 /// come through one mount don't show in another that is there already, and
-/// each mount clears the work directory they share.
+/// each mount clears the work directory they share. A start waits for as
+/// long as the copy takes, as Docker's does on the container's lock.
 struct CopyHold<'a> {
     engine: &'a Engine,
     id: String,
