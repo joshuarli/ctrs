@@ -3666,21 +3666,13 @@ fn ps_status(c: &Container, health: Option<&super::health::Health>) -> String {
     }
 }
 
-/// moby's `buildEndpointDNSNames`: on a user-defined network, once the
-/// container has started, its name, the endpoint's aliases, its short ID
-/// and its hostname, each once; null otherwise.
+/// An endpoint's `DNSNames`: on a user-defined network, once the container
+/// has started; null otherwise.
 fn dns_names(c: &Container, network: &str, aliases: &[String]) -> Value {
     if matches!(network, "bridge" | "host" | "none") || c.started.is_none() {
         return Value::Null;
     }
-    let mut names: Vec<&str> = Vec::new();
-    let hostname = if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() };
-    for n in std::iter::once(c.name.as_str()).chain(aliases.iter().map(String::as_str)).chain([c.short_id(), hostname]) {
-        if !n.is_empty() && !names.contains(&n) {
-            names.push(n);
-        }
-    }
-    json!(names)
+    json!(c.dns_names(aliases))
 }
 
 /// Docker's `NetworkSettings.Networks`, the same in inspect and in list

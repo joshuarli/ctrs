@@ -173,6 +173,8 @@ struct Guest {
     deleting: AtomicBool,
     /// What the host waited for the deletion of, one entry for each time.
     waited: Mutex<Vec<Vec<String>>>,
+    /// What a network's DNS calls the container with an address there.
+    names: Mutex<HashMap<[u8; 4], Vec<String>>>,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -240,7 +242,12 @@ impl Guest {
                     self.log("start");
                     wait_until("the start may end", || !self.starting.load(Ordering::SeqCst));
                     self.log("started");
+                    self.names.lock().unwrap().insert(r.net.ip, r.net.dns_names.iter().map(str::to_owned).collect());
                     encoded(Msg::Started { id: r.id, pid: 4242 })
+                }
+                Msg::Names { ip, names, .. } => {
+                    self.names.lock().unwrap().insert(ip, names.iter().map(str::to_owned).collect());
+                    encoded(Msg::Ack)
                 }
                 Msg::Ping(v) => encoded(Msg::Pong(v)),
                 Msg::StatsRequest => encoded(Msg::Error("no stats here")),
@@ -417,6 +424,7 @@ impl Engine {
             filling: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             waited: Mutex::default(),
+            names: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -990,6 +998,42 @@ fn copies_into_a_stopped_container_take_turns() {
         }
     });
     assert_eq!(engine.guest.logged(), ["copy", "copied"].repeat(3));
+}
+
+/// A renamed container is found by its new name at once, and by the old one
+/// no more: another may have taken that. Also one renamed as it starts.
+#[test]
+fn a_renamed_container_has_its_new_name_on_its_network() {
+    let Some(engine) = Engine::start("renamed", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.ok("POST", "/networks/create", br#"{"Name":"n","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"}]}}"#);
+    let make = |name: &str, last: u8| {
+        let endpoint = json!({"n": {"Aliases": ["service"], "IPAMConfig": {"IPv4Address": format!("10.77.0.{last}")}}});
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "n"}, "NetworkingConfig": {"EndpointsConfig": endpoint}});
+        let made: Value = serde_json::from_str(engine.ok("POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes()).split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        made["Id"].as_str().unwrap()[..12].to_owned()
+    };
+    let names = |last: u8| engine.guest.names.lock().unwrap()[&[10, 77, 0, last]].clone();
+
+    let id = make("app", 10);
+    engine.ok("POST", "/containers/app/start", b"");
+    assert_eq!(names(10), ["app", "service", &id]);
+    engine.ok("POST", "/containers/app/rename?name=app-old", b"");
+    assert_eq!(names(10), ["app-old", "service", &id]);
+
+    let id = make("app", 11);
+    engine.guest.starting.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        let start = s.spawn(|| engine.ok("POST", "/containers/app/start", b""));
+        wait_until("the start has begun", || engine.guest.logged().last() == Some(&"start"));
+        let rename = s.spawn(|| engine.ok("POST", "/containers/app/rename?name=app-new", b""));
+        wait_until("it has its new name", || engine.request("GET", "/containers/app-new/json", b"").0 == 200);
+        engine.guest.starting.store(false, Ordering::SeqCst);
+        start.join().unwrap();
+        rename.join().unwrap();
+    });
+    assert_eq!(names(11), ["app-new", "service", &id]);
 }
 
 /// CTRS-268: the look at its files that refuses a container made them.

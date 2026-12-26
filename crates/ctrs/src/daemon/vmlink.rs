@@ -560,6 +560,16 @@ impl VmLink {
         self.ack(|o| ctrs_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
     }
 
+    /// Has the DNS of the network on `bridge` answer for the container at
+    /// `ip` by these names alone. An agent that predates the message goes on
+    /// with those from its start.
+    pub fn names(&self, bridge: &str, ip: [u8; 4], names: &[String]) -> io::Result<()> {
+        if self.agent_protocol < ctrs_proto::NAMES_SINCE {
+            return Ok(());
+        }
+        self.ack(|o| ctrs_proto::encode_names(o, bridge, ip, names))
+    }
+
     pub fn net_detach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
         let ifname = format!("eth{n}");
         self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))

@@ -236,8 +236,26 @@ impl Dns {
         }
     }
 
+    /// The container that has `ip` on `bridge` has these names from now on.
+    /// One that is gone gets none.
+    pub fn rename(&mut self, bridge: &str, names: &[&str], ip: [u8; 4]) {
+        if !self.names.get(bridge).is_some_and(|table| table.values().any(|list| list.contains(&ip))) {
+            return;
+        }
+        let ip6 = self.names6.get(bridge).and_then(|table| table.values().flatten().find(|(owner, _)| *owner == ip)).map(|(_, a)| *a);
+        self.forget_names(bridge, ip);
+        self.register(bridge, names.iter(), ip);
+        if let Some(a) = ip6 {
+            self.register6(bridge, names.iter(), ip, a);
+        }
+    }
+
     pub fn unregister(&mut self, bridge: &str, ip: [u8; 4]) {
         self.clients.remove(&ip);
+        self.forget_names(bridge, ip);
+    }
+
+    fn forget_names(&mut self, bridge: &str, ip: [u8; 4]) {
         if let Some(table) = self.names.get_mut(bridge) {
             for list in table.values_mut() {
                 list.retain(|a| *a != ip);
@@ -648,6 +666,32 @@ mod tests {
         assert_eq!(names.started(), [("ctrs1".to_owned(), [10, 5, 0, 3])]);
         let q = query("db", 1);
         assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
+    }
+
+    #[test]
+    fn a_renamed_container_answers_to_its_new_names_alone() {
+        let mut dns = Dns::default();
+        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        let (old, new, v6) = ([10, 5, 0, 2], [10, 5, 0, 3], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        dns.register("ctrs1", ["app", "service"].iter(), old);
+        dns.register6("ctrs1", ["app", "service"].iter(), old, v6);
+        dns.set_upstream(old, vec![[9, 9, 9, 9]]);
+        dns.rename("ctrs1", &["App-Old", "service"], old);
+        dns.register("ctrs1", ["app", "service"].iter(), new);
+        let ask = |dns: &mut Dns, name: &str, kind: u16| {
+            let q = query(name, kind);
+            answers(&dns.answer(0, &q).unwrap(), q.len())
+        };
+        assert_eq!(ask(&mut dns, "app", 1), [(1, new.to_vec())]);
+        assert_eq!(ask(&mut dns, "app-old", 1), [(1, old.to_vec())]);
+        assert_eq!(ask(&mut dns, "app-old", 28), [(28, v6.to_vec())]);
+        assert_eq!(ask(&mut dns, "service", 1).len(), 2);
+        assert_eq!(dns.clients.len(), 1, "it keeps its --dns servers");
+
+        // One that ended just before leaves no name behind.
+        dns.unregister("ctrs1", old);
+        dns.rename("ctrs1", &["ghost"], old);
+        assert!(dns.answer(0, &query("ghost", 1)).is_none());
     }
 
     #[test]

@@ -977,6 +977,19 @@ impl Container {
         &self.id[..12]
     }
 
+    /// moby's `buildEndpointDNSNames`: what a user-defined network's DNS
+    /// calls it, given its aliases there: its name, those, its short ID and
+    /// its hostname, each once.
+    pub fn dns_names(&self, aliases: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for n in std::iter::once(self.name.as_str()).chain(aliases.iter().map(String::as_str)).chain([self.short_id(), &self.spec.hostname]) {
+            if !n.is_empty() && !names.iter().any(|have| have == n) {
+                names.push(n.to_owned());
+            }
+        }
+        names
+    }
+
     /// What its log driver knows of it.
     pub fn log_context(&self) -> super::logfile::LogContext {
         super::logfile::LogContext {
@@ -3266,7 +3279,7 @@ impl Engine {
                 return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {given}")));
             }
         }
-        let (id, layers, argv, spec, size, actor, prior) = {
+        let (id, name, layers, argv, spec, size, actor, prior) = {
             let mut st = self.lock();
             let mut waited = None;
             let id = loop {
@@ -3306,7 +3319,7 @@ impl Engine {
                 c.fail_streak = 0;
             }
             let actor = (c.spec.image.clone(), container_attrs(c));
-            (id, c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
+            (id, c.name.clone(), c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
         let run = prior.run;
         if let Err(e) = self.check_mac_space() {
@@ -3398,10 +3411,7 @@ impl Engine {
                 // the default bridge does not.
                 if !n.builtin() {
                     flags |= run_flags::DNS_GATEWAY;
-                    let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
-                    dns_names.push(name);
-                    dns_names.extend(spec.aliases.iter().cloned());
-                    dns_names.push(hostname.clone());
+                    dns_names = self.lock().containers.get(&id).map(|c| c.dns_names(&spec.aliases)).unwrap_or_default();
                 }
                 (n.bridge.clone(), ip, n.prefix, n.gateway)
             }
@@ -3594,6 +3604,10 @@ impl Engine {
         }
         if let (true, Some((rows, cols))) = (spec.tty, size) {
             let _ = vm.resize(&id, rows, cols);
+        }
+        // Renamed since: the guest may have its old name.
+        if self.lock().containers.get(&id).is_some_and(|c| c.name != name) {
+            self.tell_names(&id);
         }
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
@@ -4181,9 +4195,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        let (name, hostname) = self.lock().containers.get(id).map(|c| (c.name.clone(), c.short_id().to_owned())).unwrap_or_default();
-        let mut names = vec![name, hostname];
-        names.extend(extra.aliases.iter().cloned());
+        let names = self.lock().containers.get(id).map(|c| c.dns_names(&extra.aliases)).unwrap_or_default();
         let endpoint = Endpoint::new(interface_mac(&extra.mac_address));
         let mut opts = vec![
             format!("{}={}", ctrs_proto::net_opts::MAC, endpoint.mac),
@@ -4224,6 +4236,10 @@ impl Engine {
             c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
             c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
             c.endpoints.insert(extra.name.clone(), ep.endpoint);
+        }
+        // Renamed since: as at a start.
+        if self.lock().containers.get(id).is_some_and(|c| Some(&c.name) != ep.names.first()) {
+            self.tell_names(id);
         }
         Ok(())
     }
@@ -4530,8 +4546,33 @@ impl Engine {
             }
         }
         saved.map_err(|e| Error::from(e).wrapped("saving the new name failed"))?;
+        self.tell_names(&id);
         self.emit_container("rename", &id, &[("oldName", format!("/{old}"))]);
         Ok(())
+    }
+
+    /// Has the DNS of its networks answer by a running container's names as
+    /// they are now.
+    fn tell_names(&self, id: &str) {
+        let Some(vm) = self.awake() else { return };
+        let endpoints: Vec<(String, [u8; 4], Vec<String>)> = {
+            let st = self.lock();
+            let Some(c) = st.containers.get(id).filter(|c| c.status == Status::Running) else { return };
+            let main = c.ip.map(|ip| (c.spec.network_mode.clone(), ip, c.dns_names(&c.spec.aliases)));
+            let extra = c.extra_ips.iter().map(|(net, ip)| {
+                let aliases = c.spec.extra_networks.iter().find(|x| x.name == *net).map_or(&[][..], |x| &x.aliases);
+                (net.clone(), *ip, c.dns_names(aliases))
+            });
+            main.into_iter().chain(extra).collect()
+        };
+        for (net, ip, names) in endpoints {
+            let bridge = self.lock_networks().find(&net).filter(|n| !n.builtin()).map(|n| n.bridge.clone());
+            if let Some(bridge) = bridge
+                && let Err(e) = vm.names(&bridge, ip, &names)
+            {
+                crate::diag::warn!("a container's new name is not in its network's DNS", id = &id[..12], network = net, error = e);
+            }
+        }
     }
 
     /// Pauses an idle BuildKit container, and resumes it at once if an exec

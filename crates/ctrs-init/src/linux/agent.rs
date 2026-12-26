@@ -1175,6 +1175,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
+                Ok(Msg::Names { bridge, ip, names }) => {
+                    dns.rename(bridge, &names.iter().collect::<Vec<_>>(), ip);
+                    Msg::Ack.encode(&mut out)
+                }
                 Ok(Msg::UplinkQuery) => match super::netlink::default_v4_route().and_then(|(index, gateway)| super::netlink::primary_v4_addr(index).map(|ip| (ip, gateway))) {
                     // The live answer: survives a vmnet re-lease without a
                     // VM restart. The boot-time lease is the fallback for a
