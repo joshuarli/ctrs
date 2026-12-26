@@ -10,15 +10,6 @@ Next: 265
 - **Fix with:** benchmark-checklist
 - **Effort:** M
 
-### CTRS-262 · P1 · Free unpacked layers when an image is deleted
-
-- **Area:** storage
-- **Where:** crates/ctrs/src/daemon/engine.rs:1599-1609 (the only `retain_layers` call); crates/ctrs-init/src/linux/layers.rs `retain`
-- **Problem:** Unpacked layers are collected only when the engine boots its VM or agent. An engine with a running container never sleeps, so `docker rmi` and `docker image prune` free no disk until a restart. On 2026-12-24, after deleting 83 images from a Mac engine with 8 left, `layers/` still held 89 GB of 93 GB used; a Linux host with 36 images left held 189 GB. `system df` shows the space as 0% reclaimable.
-- **Recommendation:** Collect layers after an image delete or prune too. A pull unpacks layers before its image record exists, and `retain` deletes every `.tmp-` unpack, so the live collector must spare layers and unpacks held by a pull, load, build or container create, for example through the leases that protect blobs (CTRS-54). Test that deleting an image frees its unshared layers while another container runs, and that a concurrent pull of the same layers still succeeds.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### CTRS-263 · P2 · Trim blocks that ext4 already marked as trimmed
 
 - **Area:** storage

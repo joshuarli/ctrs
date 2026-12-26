@@ -1,0 +1,569 @@
+//! CTRS-262: deleting an image frees the unpacked layers nothing uses, while
+//! the engine runs. The real daemon, driven through its API, pulls from a
+//! registry in this process and has a guest agent in this process too: one
+//! that speaks the wire protocol and keeps a set of layer digests for its
+//! store. What the real agent does with a collection is tested in
+//! `ctrs-init` (`layers::tests`).
+//!
+//! The daemon keeps its agent's sockets in /run, so this needs root.
+#![cfg(target_os = "linux")]
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use ctrs_proto::{Hello, LayerStored, Msg};
+use serde_json::{Value, json};
+use sha2::Digest as _;
+
+const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const WAIT: Duration = Duration::from_secs(20);
+
+fn digest(bytes: &[u8]) -> String {
+    let hash = sha2::Sha256::digest(bytes);
+    format!("sha256:{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A layer of one file, whose name makes it its own.
+fn layer(name: &str) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(name.len() as u64);
+    h.set_mode(0o644);
+    b.append_data(&mut h, name, name.as_bytes()).unwrap();
+    b.into_inner().unwrap()
+}
+
+fn layer_digest(name: &str) -> String {
+    digest(&layer(name))
+}
+
+fn digests(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| layer_digest(n)).collect()
+}
+
+fn config(layers: &[&str]) -> Vec<u8> {
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+    let diff_ids: Vec<String> = layers.iter().map(|l| layer_digest(l)).collect();
+    json!({"architecture": arch, "os": "linux", "config": {"Cmd": ["/app"]}, "rootfs": {"type": "layers", "diff_ids": diff_ids}}).to_string().into_bytes()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A registry on this machine. The body of a blob in `held` is sent only
+/// once it is let go.
+#[derive(Default)]
+struct Registry {
+    files: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
+    held: Mutex<HashSet<String>>,
+    let_go: Condvar,
+}
+
+impl Registry {
+    fn start() -> (Arc<Registry>, u16) {
+        let registry = Arc::new(Registry::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = registry.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let registry = serving.clone();
+                std::thread::spawn(move || registry.answer(conn));
+            }
+        });
+        (registry, port)
+    }
+
+    /// Publishes `name:1`, made of `layers`; returns its config's digest.
+    fn push(&self, name: &str, layers: &[&str]) -> String {
+        let mut files = self.files.lock().unwrap();
+        let mut add = |kind, media_type: &'static str, bytes: Vec<u8>| {
+            let (digest, size) = (digest(&bytes), bytes.len());
+            files.insert(format!("/v2/{name}/{kind}/{digest}"), (media_type, bytes));
+            json!({"mediaType": media_type, "digest": digest, "size": size})
+        };
+        let config = add("blobs", CONFIG, config(layers));
+        let layers: Vec<Value> = layers.iter().map(|l| add("blobs", LAYER, layer(l))).collect();
+        let manifest = json!({"schemaVersion": 2, "mediaType": MANIFEST, "config": config, "layers": layers}).to_string().into_bytes();
+        files.insert(format!("/v2/{name}/manifests/{}", digest(&manifest)), (MANIFEST, manifest.clone()));
+        files.insert(format!("/v2/{name}/manifests/1"), (MANIFEST, manifest));
+        config["digest"].as_str().unwrap().to_owned()
+    }
+
+    fn hold(&self, blob: &str) {
+        self.held.lock().unwrap().insert(blob.to_owned());
+    }
+
+    fn release(&self, blob: &str) {
+        self.held.lock().unwrap().remove(blob);
+        self.let_go.notify_all();
+    }
+
+    fn answer(&self, mut conn: std::net::TcpStream) {
+        let mut head = BufReader::new(conn.try_clone().unwrap());
+        let mut request = String::new();
+        let _ = head.read_line(&mut request);
+        let mut line = String::new();
+        while head.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+            line.clear();
+        }
+        let mut words = request.split(' ');
+        let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        let found = self.files.lock().unwrap().get(path).cloned();
+        let (status, media_type, body) = match found {
+            Some((media_type, body)) => ("200 OK", media_type, body),
+            None if path == "/v2/" => ("200 OK", "application/json", b"{}".to_vec()),
+            None => ("404 Not Found", "application/json", b"{}".to_vec()),
+        };
+        let _ = write!(conn, "HTTP/1.1 {status}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nDocker-Content-Digest: {}\r\nConnection: close\r\n\r\n", body.len(), digest(&body));
+        if method != "HEAD" {
+            let held = self.held.lock().unwrap();
+            drop(self.let_go.wait_while(held, |held| held.iter().any(|blob| path.ends_with(blob))).unwrap());
+            let _ = conn.write_all(&body);
+        }
+    }
+}
+
+/// The agent's half of the wire protocol over a set of layer digests, which
+/// outlives its restarts as the data disk does.
+struct Guest {
+    protocol: AtomicU16,
+    layers: Mutex<BTreeSet<String>>,
+    /// Each layer the host sent and the guest installed.
+    installed: Mutex<Vec<String>>,
+    /// A layer the guest answers for only once this is another.
+    unanswered: Mutex<String>,
+    answer: Condvar,
+    collections: AtomicUsize,
+    /// The connection to the daemon of the life it lives now.
+    control: Mutex<Option<UnixStream>>,
+    boots: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl Guest {
+    fn has(&self, names: &[&str]) -> bool {
+        let layers = self.layers.lock().unwrap();
+        digests(names).iter().all(|d| layers.contains(d))
+    }
+
+    fn installs(&self, name: &str) -> usize {
+        self.installed.lock().unwrap().iter().filter(|d| **d == layer_digest(name)).count()
+    }
+
+    fn install(&self, digest: &str) -> Vec<u8> {
+        self.layers.lock().unwrap().insert(digest.to_owned());
+        self.installed.lock().unwrap().push(digest.to_owned());
+        drop(self.answer.wait_while(self.unanswered.lock().unwrap(), |d| *d == digest).unwrap());
+        encoded(Msg::LayerStored(LayerStored { unpacked_bytes: 1, elapsed_ns: 1 }))
+    }
+
+    /// One life of the agent: from its dial to the daemon to the end of the
+    /// connection.
+    fn serve(self: &Arc<Self>, dir: &Path) {
+        let Ok(mut conn) = UnixStream::connect(dir.join(format!("h{}.sock", ctrs_proto::HOST_PORT))) else { return };
+        let copies = UnixListener::bind(dir.join(format!("g{}.sock", ctrs_proto::COPY_PORT))).unwrap();
+        let guest = self.clone();
+        std::thread::spawn(move || {
+            for conn in copies.incoming().flatten() {
+                let guest = guest.clone();
+                std::thread::spawn(move || guest.copy_job(conn));
+            }
+        });
+        *self.control.lock().unwrap() = Some(conn.try_clone().unwrap());
+        self.boots.fetch_add(1, Ordering::SeqCst);
+        let hello = Hello { protocol: self.protocol.load(Ordering::SeqCst), init_start_ns: 1, ready_ns: 2, mem_total_kib: 1 << 20, mem_available_kib: 1 << 20 };
+        let _ = conn.write_all(&encoded(Msg::Hello(hello)));
+        while let Ok(frame) = read_frame(&mut conn) {
+            let reply = match ctrs_proto::decode(&frame).unwrap() {
+                Msg::Shutdown => return,
+                Msg::LayerQuery(d) => encoded(Msg::LayerStatus(self.layers.lock().unwrap().contains(d))),
+                Msg::LayerBegin(l) => {
+                    let mut blob = vec![0; l.size as usize];
+                    conn.read_exact(&mut blob).unwrap();
+                    assert_eq!(digest(&blob), l.digest);
+                    self.install(l.digest)
+                }
+                Msg::RetainLayers(used) => {
+                    let used: HashSet<&str> = used.iter().collect();
+                    self.layers.lock().unwrap().retain(|d| used.contains(d.as_str()));
+                    continue;
+                }
+                Msg::Run(r) => encoded(Msg::Started { id: r.id, pid: 4242 }),
+                Msg::Ping(v) => encoded(Msg::Pong(v)),
+                Msg::StatsRequest => encoded(Msg::Error("no stats here")),
+                Msg::UsageQuery => {
+                    let mut out = Vec::new();
+                    ctrs_proto::encode_usage::<&str>(&mut out, &[]);
+                    out
+                }
+                Msg::SetTime(_) | Msg::Retain(_) | Msg::Remove { .. } | Msg::Kill { .. } | Msg::Unpublish { .. } | Msg::RemoveBridge { .. } | Msg::Resize { .. } => continue,
+                other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
+            };
+            if conn.write_all(&reply).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn copy_job(&self, mut conn: UnixStream) {
+        let Ok(frame) = read_frame(&mut conn) else { return };
+        let reply = match ctrs_proto::decode(&frame).unwrap() {
+            Msg::LayerBegin(l) => {
+                let mut blob = vec![0; l.size as usize + 1];
+                if conn.read_exact(&mut blob).is_err() || blob.pop() != Some(ctrs_proto::LAYER_COMMIT) {
+                    return;
+                }
+                assert_eq!(digest(&blob), l.digest);
+                self.install(l.digest)
+            }
+            Msg::CollectLayers(used) => {
+                let reply = if self.protocol.load(Ordering::SeqCst) < ctrs_proto::COLLECT_LAYERS_SINCE {
+                    encoded(Msg::Error("expected a copy request"))
+                } else {
+                    let used: HashSet<&str> = used.iter().collect();
+                    self.layers.lock().unwrap().retain(|d| used.contains(d.as_str()));
+                    encoded(Msg::Ack)
+                };
+                self.collections.fetch_add(1, Ordering::SeqCst);
+                reply
+            }
+            other => encoded(Msg::Error(&format!("not in this guest: {other:?}"))),
+        };
+        let _ = conn.write_all(&reply);
+    }
+}
+
+fn encoded(msg: Msg<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    msg.encode(&mut out);
+    out
+}
+
+fn read_frame(conn: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut frame = vec![0; 4];
+    conn.read_exact(&mut frame)?;
+    frame.resize(ctrs_proto::frame_len(frame[..4].try_into().unwrap()).unwrap(), 0);
+    conn.read_exact(&mut frame[4..])?;
+    Ok(frame)
+}
+
+/// The daemon with its registry and guest.
+struct Engine {
+    dir: PathBuf,
+    daemon: Child,
+    guest: Arc<Guest>,
+    registry: Arc<Registry>,
+    port: u16,
+}
+
+impl Engine {
+    /// None, after saying so, without root.
+    fn start(name: &str, agent_protocol: u16) -> Option<Engine> {
+        if !ctrs_vmm::Vm::is_supported() {
+            eprintln!("skipped: the daemon needs root to keep its agent's sockets");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("ctrs-layers-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The process the daemon starts as its agent only has to live; the
+        // guest here answers for it.
+        let agent = dir.join("agent");
+        std::fs::write(&agent, format!("#!/bin/sh\necho $$ > {}/agent.pid\nexec sleep 300\n", dir.display())).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+            .arg("daemon")
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("HOME", &dir)
+            .env("CTRS_STATE_DIR", dir.join("state"))
+            .env("CTRS_DATA_DIR", dir.join("data"))
+            .env("CTRS_SOCKET", dir.join("docker.sock"))
+            .env("CTRS_AGENT", &agent)
+            .env("CTRS_IDLE_SECS", "0")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("daemon.log")).unwrap())
+            .spawn()
+            .unwrap();
+        let guest = Arc::new(Guest {
+            protocol: AtomicU16::new(agent_protocol),
+            layers: Mutex::default(),
+            installed: Mutex::default(),
+            unanswered: Mutex::default(),
+            answer: Condvar::new(),
+            collections: AtomicUsize::new(0),
+            control: Mutex::default(),
+            boots: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let (agent_dir, serving) = (PathBuf::from(format!("/run/ctrs-agent-{}", daemon.id())), guest.clone());
+        std::thread::spawn(move || {
+            while !serving.stop.load(Ordering::SeqCst) {
+                serving.serve(&agent_dir);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (registry, port) = Registry::start();
+        let engine = Engine { dir, daemon, guest, registry, port };
+        wait_until("the daemon answers", || engine.connect("GET", "/_ping", b"").is_ok());
+        Some(engine)
+    }
+
+    fn image(&self, name: &str) -> String {
+        format!("localhost:{}/{name}", self.port)
+    }
+
+    /// Sends a request and returns the connection its answer comes on.
+    fn connect(&self, method: &str, path: &str, body: &[u8]) -> io::Result<UnixStream> {
+        let mut conn = UnixStream::connect(self.dir.join("docker.sock"))?;
+        conn.set_read_timeout(Some(WAIT))?;
+        write!(conn, "{method} {path} HTTP/1.1\r\nHost: ctrs\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        conn.write_all(body)?;
+        Ok(conn)
+    }
+
+    /// The status and the rest of the answer.
+    fn request(&self, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+        let mut answer = Vec::new();
+        let read = self.connect(method, path, body).unwrap().read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        read.unwrap_or_else(|e| panic!("{method} {path}: {e}: {answer}"));
+        let status = answer.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (status, answer)
+    }
+
+    fn ok(&self, method: &str, path: &str, body: &[u8]) -> String {
+        let (status, answer) = self.request(method, path, body);
+        assert!((200..300).contains(&status) && !answer.contains("\"error\""), "{method} {path}: {answer}\n{}", self.log());
+        answer
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default()
+    }
+
+    fn start_pull(&self, name: &str) -> UnixStream {
+        self.connect("POST", &format!("/images/create?fromImage={}&tag=1", self.image(name)), b"").unwrap()
+    }
+
+    fn pull(&self, name: &str) {
+        self.ok("POST", &format!("/images/create?fromImage={}&tag=1", self.image(name)), b"");
+    }
+
+    /// `docker load` of `name:1`, with one layer of that name: into the
+    /// store alone, not the guest.
+    fn load(&self, name: &str) {
+        let mut archive = tar::Builder::new(Vec::new());
+        let manifest = json!([{"Config": "config.json", "RepoTags": [format!("{name}:1")], "Layers": ["layer.tar"]}]).to_string();
+        for (file, bytes) in [("config.json", config(&[name])), ("layer.tar", layer(name)), ("manifest.json", manifest.into_bytes())] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            archive.append_data(&mut h, file, &bytes[..]).unwrap();
+        }
+        self.ok("POST", "/images/load", &archive.into_inner().unwrap());
+    }
+
+    fn delete(&self, name: &str) {
+        self.ok("DELETE", &format!("/images/{}:1", self.image(name)), b"");
+    }
+
+    fn create(&self, container: &str, image: &str) {
+        let body = json!({"Image": format!("{}:1", self.image(image)), "HostConfig": {"NetworkMode": "none"}}).to_string();
+        self.ok("POST", &format!("/containers/create?name={container}"), body.as_bytes());
+    }
+
+    /// Runs `f`, and returns once a collection it led to has run.
+    fn collects(&self, f: impl FnOnce()) {
+        let before = self.guest.collections.load(Ordering::SeqCst);
+        f();
+        wait_until("a collection has run", || self.guest.collections.load(Ordering::SeqCst) > before);
+    }
+
+    /// A collection, for an image the guest never had.
+    fn collect(&self) {
+        self.load("elsewhere");
+        self.collects(|| {
+            self.ok("DELETE", "/images/elsewhere:1", b"");
+        });
+    }
+
+    fn layers_become(&self, names: &[&str]) {
+        let want = digests(names);
+        let deadline = Instant::now() + WAIT;
+        while *self.guest.layers.lock().unwrap() != want {
+            assert!(Instant::now() < deadline, "the guest has {:?}, not {names:?} ({want:?})\n{}", self.guest.layers.lock().unwrap(), self.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.guest.stop.store(true, Ordering::SeqCst);
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        self.stop_agent();
+        let _ = std::fs::remove_dir_all(format!("/run/ctrs-agent-{}", self.daemon.id()));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Engine {
+    /// Ends the agent as if it died: its process and its connection.
+    fn stop_agent(&self) {
+        if let Some(conn) = self.guest.control.lock().unwrap().take() {
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(pid) = std::fs::read_to_string(self.dir.join("agent.pid")).ok().and_then(|p| p.trim().parse::<libc::pid_t>().ok()) {
+            // SAFETY: signalling the placeholder this test's daemon started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// `docker rmi` and `docker image prune` free the layers only the deleted
+/// image had, with a container running all along; layers another image or a
+/// container uses stay.
+#[test]
+fn deleting_an_image_frees_its_unshared_layers_while_a_container_runs() {
+    let Some(engine) = Engine::start("delete", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["base", "web"]);
+    engine.registry.push("old", &["base", "old-1", "old-2"]);
+    engine.registry.push("unused", &["base", "unused"]);
+    for name in ["web", "old", "unused"] {
+        engine.pull(name);
+    }
+    engine.layers_become(&["base", "web", "old-1", "old-2", "unused"]);
+    engine.create("server", "web");
+    engine.ok("POST", "/containers/server/start", b"");
+
+    engine.delete("old");
+    engine.layers_become(&["base", "web", "unused"]);
+    engine.ok("POST", "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D", b"");
+    engine.layers_become(&["base", "web"]);
+
+    assert!(engine.ok("GET", "/containers/server/json", b"").contains("\"Running\":true"));
+    assert_eq!(engine.guest.boots.load(Ordering::SeqCst), 1, "without a restart of the agent");
+}
+
+/// A pull's layers are in the guest before its image has a record. Another
+/// image deleted right then takes none of them, so the pull ends with an
+/// image that is all there: a create sends the guest nothing again.
+#[test]
+fn a_collection_during_a_pull_spares_its_layers() {
+    let Some(engine) = Engine::start("pull", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("old", &["base", "old"]);
+    let config = engine.registry.push("new", &["base", "new"]);
+    engine.pull("old");
+    engine.registry.hold(&config);
+    let mut pull = engine.start_pull("new");
+    wait_until("the pull's layers are unpacked", || engine.guest.has(&["base", "new"]));
+    assert!(!engine.ok("GET", "/images/json", b"").contains("/new:1"), "the pull has no record yet");
+
+    engine.delete("old");
+    engine.layers_become(&["base", "new"]);
+    assert!(engine.guest.collections.load(Ordering::SeqCst) > 0);
+
+    engine.registry.release(&config);
+    let mut lines = String::new();
+    pull.read_to_string(&mut lines).unwrap();
+    assert!(lines.contains("Downloaded newer image"), "{lines}\n{}", engine.log());
+    engine.create("server", "new");
+    engine.layers_become(&["base", "new"]);
+    assert_eq!((engine.guest.installs("base"), engine.guest.installs("new")), (1, 1), "each layer was unpacked once");
+}
+
+/// A create's layers are in the guest before the container has a record. Its
+/// image, or one it mounts, deleted right then takes none of them; the
+/// container removed, nothing uses them.
+#[test]
+fn a_collection_during_a_create_spares_its_layers() {
+    let Some(engine) = Engine::start("create", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let mounting = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Mounts": [{"Type": "image", "Source": "mounted:1", "Target": "/mnt"}]}});
+    for (image, body) in [("run", json!({"Image": "run:1", "HostConfig": {"NetworkMode": "none"}})), ("mounted", mounting)] {
+        engine.load(image);
+        *engine.guest.unanswered.lock().unwrap() = layer_digest(image);
+        std::thread::scope(|s| {
+            let create = s.spawn(|| engine.ok("POST", &format!("/containers/create?name={image}"), body.to_string().as_bytes()));
+            wait_until("the create's layer is unpacked", || engine.guest.has(&[image]));
+            engine.collects(|| {
+                engine.ok("DELETE", &format!("/images/{image}:1"), b"");
+            });
+            *engine.guest.unanswered.lock().unwrap() = String::new();
+            engine.guest.answer.notify_all();
+            create.join().unwrap();
+        });
+        // The first may have begun before the create ended.
+        engine.collect();
+        engine.collect();
+        engine.layers_become(&["web", image]);
+        engine.ok("DELETE", &format!("/containers/{image}"), b"");
+        engine.layers_become(&["web"]);
+    }
+}
+
+/// A pull its client leaves holds nothing after it: what it had unpacked
+/// goes, without waiting for an image to be deleted.
+#[test]
+fn a_cancelled_pull_lets_go_of_its_layers() {
+    let Some(engine) = Engine::start("cancel", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("kept", &["base", "kept"]);
+    let config = engine.registry.push("left", &["base", "left"]);
+    engine.pull("kept");
+    engine.registry.hold(&config);
+    let pull = engine.start_pull("left");
+    wait_until("the pull's layers are unpacked", || engine.guest.has(&["left"]));
+    drop(pull);
+    engine.layers_become(&["base", "kept"]);
+}
+
+/// An agent from before protocol 15 is never asked to collect while it
+/// runs, and frees the layers at its next start, as it always did.
+#[test]
+fn an_older_agent_frees_the_layers_at_its_next_start() {
+    let Some(engine) = Engine::start("older", ctrs_proto::COLLECT_LAYERS_SINCE - 1) else { return };
+    engine.registry.push("web", &["base", "web"]);
+    engine.registry.push("old", &["base", "old"]);
+    engine.pull("web");
+    engine.pull("old");
+    engine.delete("old");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(engine.guest.collections.load(Ordering::SeqCst), 0, "asked an agent that does not know the message");
+    assert!(engine.guest.has(&["base", "web", "old"]));
+
+    engine.stop_agent();
+    let before = engine.guest.boots.load(Ordering::SeqCst);
+    engine.create("server", "web");
+    assert_eq!(engine.guest.boots.load(Ordering::SeqCst), before + 1);
+    engine.layers_become(&["base", "web"]);
+}
+
+/// With no guest awake, a delete starts none: its next boot collects.
+#[test]
+fn a_delete_does_not_wake_the_guest() {
+    let Some(engine) = Engine::start("asleep", ctrs_proto::PROTOCOL) else { return };
+    engine.load("loaded");
+    engine.ok("DELETE", "/images/loaded:1", b"");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(engine.guest.boots.load(Ordering::SeqCst), 0);
+    assert!(!engine.dir.join("agent.pid").exists(), "the daemon started an agent");
+}

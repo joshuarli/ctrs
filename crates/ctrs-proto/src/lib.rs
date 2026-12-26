@@ -59,11 +59,18 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// send it to one.
 /// 14 added `Reaped`, which a 13 host would take for the reply to the next
 /// request; a 13 host refuses a 14 agent.
-pub const PROTOCOL: u16 = 14;
+/// 15 added `CollectLayers` as the first frame on a [`COPY_PORT`]
+/// connection. A 14 agent answers it with `Error` on that connection alone,
+/// and the host does not send it to one: such an agent frees unused layers
+/// when it starts, from `RetainLayers`.
+pub const PROTOCOL: u16 = 15;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
 pub const COPY_PORT_STREAMS_SINCE: u16 = 13;
+
+/// The first protocol whose agent takes `CollectLayers`.
+pub const COLLECT_LAYERS_SINCE: u16 = 15;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -163,6 +170,13 @@ pub enum Msg<'a> {
     /// digest), and any left half-written. Sent once after connecting,
     /// before anything runs. No reply.
     RetainLayers(StrList<'a>),
+    /// Host → guest, first frame on a connection to [`COPY_PORT`] (protocol
+    /// 15), at any time: delete every unpacked layer except these (by blob
+    /// digest). Unlike `RetainLayers` it leaves unpacks under way alone. The
+    /// guest answers `Ack` on that connection once no other layer is in its
+    /// store any more, or `Error`, then deletes their files and closes the
+    /// connection when that is done.
+    CollectLayers(StrList<'a>),
     /// Asks how much disk the guest's layers, containers and volumes use.
     UsageQuery,
     /// The reply: one `KIND NAME BYTES` line per entry, KIND `l` (an
@@ -1033,6 +1047,7 @@ mod kind {
     pub const HOST_RELAY: u16 = 78;
     pub const RELAY_DIAL: u16 = 79;
     pub const REAPED: u16 = 80;
+    pub const COLLECT_LAYERS: u16 = 81;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1131,6 +1146,11 @@ pub fn encode_retain<S: AsRef<str>>(out: &mut Vec<u8>, ids: &[S]) {
 /// Encodes a `RetainLayers` frame from the sender's layer digests.
 pub fn encode_retain_layers<S: AsRef<str>>(out: &mut Vec<u8>, digests: &[S]) {
     frame(out, kind::RETAIN_LAYERS, |out| StrList::put(out, digests));
+}
+
+/// Encodes a `CollectLayers` frame from the sender's layer digests.
+pub fn encode_collect_layers<S: AsRef<str>>(out: &mut Vec<u8>, digests: &[S]) {
+    frame(out, kind::COLLECT_LAYERS, |out| StrList::put(out, digests));
 }
 
 /// A container's network, from the sender's side.
@@ -1313,6 +1333,10 @@ impl Msg<'_> {
                 o.extend_from_slice(lines.raw);
             }),
             Msg::RetainLayers(ids) => frame(out, kind::RETAIN_LAYERS, |o| {
+                put_u32(o, ids.count);
+                o.extend_from_slice(ids.raw);
+            }),
+            Msg::CollectLayers(ids) => frame(out, kind::COLLECT_LAYERS, |o| {
                 put_u32(o, ids.count);
                 o.extend_from_slice(ids.raw);
             }),
@@ -1604,6 +1628,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         }),
         kind::RETAIN => Msg::Retain(r.list()?),
         kind::RETAIN_LAYERS => Msg::RetainLayers(r.list()?),
+        kind::COLLECT_LAYERS => Msg::CollectLayers(r.list()?),
         kind::USAGE_QUERY => Msg::UsageQuery,
         kind::USAGE => Msg::Usage(r.list()?),
         kind::MEMORY_PRESSURE => Msg::MemoryPressure,
@@ -1780,6 +1805,14 @@ mod tests {
         assert_eq!(ids.iter().collect::<Vec<_>>(), ["sha256:aa"]);
         let mut again = Vec::new();
         Msg::RetainLayers(ids).encode(&mut again);
+        assert_eq!(buf, again);
+
+        buf.clear();
+        encode_collect_layers(&mut buf, &["sha256:aa", "sha256:bb"]);
+        let Msg::CollectLayers(ids) = decode(&buf).unwrap() else { panic!() };
+        assert_eq!(ids.iter().collect::<Vec<_>>(), ["sha256:aa", "sha256:bb"]);
+        again.clear();
+        Msg::CollectLayers(ids).encode(&mut again);
         assert_eq!(buf, again);
     }
 

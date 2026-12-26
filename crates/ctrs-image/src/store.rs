@@ -13,7 +13,9 @@
 //! ```
 //!
 //! A blob stays while an image record reaches it or a [`Lease`] holds it;
-//! [`Store::collect`] frees the rest.
+//! [`Store::collect`] frees the rest. The layers unpacked from the blobs live
+//! elsewhere and go by the same rule: [`Store::with_kept`], after each
+//! [`Store::on_freed`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -21,7 +23,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most an image config may be: real ones are a few KB.
@@ -244,13 +246,43 @@ pub struct Store {
 struct Inner {
     root: PathBuf,
     leases: Mutex<Leases>,
+    on_freed: OnceLock<OnFreed>,
 }
 
-/// The digests each live [`Lease`] holds, by lease.
+struct OnFreed(Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for OnFreed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnFreed")
+    }
+}
+
+/// What each live [`Lease`] holds, by lease.
 #[derive(Debug, Default)]
 struct Leases {
     next: u64,
-    held: HashMap<u64, BTreeSet<String>>,
+    held: HashMap<u64, Held>,
+    /// How often something was freed around the leases: blobs
+    /// ([`Store::collect`]) or unpacked layers ([`Store::with_kept`]).
+    sweeps: u64,
+}
+
+#[derive(Debug)]
+struct Held {
+    digests: BTreeSet<String>,
+    /// `sweeps` when the lease began: a later one may have spared something
+    /// for this lease alone.
+    since: u64,
+    /// Whether the lease wrote a blob, which no record may name.
+    wrote: bool,
+}
+
+impl Leases {
+    /// Every digest a live lease holds, for a sweep that spares them.
+    fn spared(&mut self) -> BTreeSet<String> {
+        self.sweeps += 1;
+        self.held.values().flat_map(|h| h.digests.iter().cloned()).collect()
+    }
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -317,7 +349,7 @@ impl Store {
         fs::create_dir_all(root.join("tmp"))?;
         #[cfg(unix)]
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Store { inner: Arc::new(Inner { root, leases: Mutex::default() }) })
+        Ok(Store { inner: Arc::new(Inner { root, leases: Mutex::default(), on_freed: OnceLock::new() }) })
     }
 
     pub fn root(&self) -> &Path {
@@ -334,8 +366,42 @@ impl Store {
         let mut leases = self.leases();
         let id = leases.next;
         leases.next += 1;
-        leases.held.insert(id, BTreeSet::new());
+        let since = leases.sweeps;
+        leases.held.insert(id, Held { digests: BTreeSet::new(), since, wrote: false });
         Lease { store: Store { inner: self.inner.clone() }, id }
+    }
+
+    /// Calls `f` each time blobs were freed, from the thread that freed them
+    /// and with no lock of the store held: whatever was made from those blobs
+    /// may be unused now. Set once.
+    pub fn on_freed(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.on_freed.set(OnFreed(Box::new(f)));
+    }
+
+    fn freed(&self) {
+        if let Some(OnFreed(f)) = self.inner.on_freed.get() {
+            f();
+        }
+    }
+
+    /// Gives `f` every digest an image record reaches or a live lease holds,
+    /// to free what was made from any other blob. No lease can hold anything
+    /// new until `f` returns, so whoever holds a digest and then finds what
+    /// was made from it keeps it. An image record or a manifest here that
+    /// cannot be read is an error, and `f` does not run. `f` must not take
+    /// or drop a lease.
+    pub fn with_kept<R>(&self, f: impl FnOnce(BTreeSet<String>) -> R) -> io::Result<R> {
+        let one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut leases = self.leases();
+        let mut keep = leases.spared();
+        let referrers: Referrers = self.read_doc(REFERRERS)?;
+        for image in self.images()? {
+            keep.extend(self.reachable(&image, &referrers)?);
+        }
+        // A new record names blobs a lease holds or another record reaches,
+        // so the records may change while `f` runs.
+        drop(one_writer);
+        Ok(f(keep))
     }
 
     /// Frees every blob no image record reaches and no live lease holds,
@@ -344,9 +410,18 @@ impl Store {
     /// reaches that is here but unreadable stops it before it frees
     /// anything; files whose names are not blob digests stay.
     pub fn collect(&self) -> io::Result<u64> {
+        let (bytes, any) = self.collect_locked()?;
+        if any {
+            self.freed();
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes [`Store::collect`] freed, and whether any blob went.
+    fn collect_locked(&self) -> io::Result<(u64, bool)> {
         let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let leases = self.leases();
-        let mut keep: BTreeSet<String> = leases.held.values().flatten().cloned().collect();
+        let mut leases = self.leases();
+        let mut keep = leases.spared();
         let mut referrers: Referrers = self.read_doc(REFERRERS)?;
         for image in self.images()? {
             keep.extend(self.reachable(&image, &referrers)?);
@@ -396,7 +471,7 @@ impl Store {
                 self.write_doc(REFERRERS, &referrers)?;
             }
         }
-        Ok(freed)
+        Ok((freed, freed_any))
     }
 
     /// Keeps `referrers`, manifests here, as referrers of `subject`, as
@@ -812,8 +887,8 @@ impl Store {
         let freed = {
             let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let content = self.platform_content(image, manifest);
-            let leases = self.leases();
-            let mut keep: BTreeSet<String> = leases.held.values().flatten().cloned().collect();
+            let mut leases = self.leases();
+            let mut keep = leases.spared();
             let referrers: Referrers = self.read_doc(REFERRERS)?;
             for other in self.images()?.iter().filter(|i| i.identity() != image.identity()) {
                 keep.extend(self.reachable(other, &referrers)?);
@@ -833,6 +908,7 @@ impl Store {
         };
         if freed {
             let _ = self.collect();
+            self.freed();
         }
         Ok(freed)
     }
@@ -1012,7 +1088,10 @@ impl Store {
 /// it found present and will name in a record. The collector keeps every
 /// blob a live lease holds. A digest is held before it is looked for or
 /// written, so nothing found present can be freed before the record that
-/// names it is written. Dropping the lease lets its blobs go and collects.
+/// names it is written. Dropping the lease lets its blobs go, and collects
+/// if that can free anything. The unpacked layers of those blobs are held
+/// with them ([`Store::with_kept`]). Leases live in memory only, so none
+/// outlives the engine that took it.
 #[derive(Debug)]
 pub struct Lease {
     store: Store,
@@ -1024,7 +1103,14 @@ impl Lease {
     /// caller has been shown stays until the lease ends.
     pub fn hold(&self, digest: &str) {
         if let Some(held) = self.store.leases().held.get_mut(&self.id) {
-            held.insert(digest.to_owned());
+            held.digests.insert(digest.to_owned());
+        }
+    }
+
+    /// Notes that this lease writes a blob, so its end collects.
+    fn writes(&self) {
+        if let Some(held) = self.store.leases().held.get_mut(&self.id) {
+            held.wrote = true;
         }
     }
 
@@ -1045,12 +1131,14 @@ impl Lease {
         let root = self.store.root();
         let tmp = root.join("tmp").join(format!("{}.{}.{}", digest_hex(digest)?, std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
         self.hold(digest);
+        self.writes();
         Ok(BlobWriter { file: File::create(&tmp)?, hasher: Sha256::new(), tmp, dest: self.store.blob_path(digest)?, expected: digest.to_owned(), written: 0 })
     }
 
     /// A writer for a blob whose digest is not known yet (`docker load`):
     /// it is named after what was written, and held, once `finish` is called.
     pub fn ingest(&self) -> io::Result<Ingest<'_>> {
+        self.writes();
         let tmp = self.store.root().join("tmp").join(format!("ingest.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
         Ok(Ingest { file: File::create(&tmp)?, hasher: Sha256::new(), tmp, lease: self, written: 0 })
     }
@@ -1062,8 +1150,18 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.store.leases().held.remove(&self.id);
-        let _ = self.store.collect();
+        let (wrote, spared) = {
+            let mut leases = self.store.leases();
+            let sweeps = leases.sweeps;
+            leases.held.remove(&self.id).map_or((false, false), |h| (h.wrote, h.since != sweeps))
+        };
+        if wrote || spared {
+            let _ = self.store.collect();
+        }
+        // A layer sweep may have spared a layer whose blob is gone already.
+        if spared {
+            self.store.freed();
+        }
     }
 }
 
@@ -1695,6 +1793,84 @@ mod tests {
         assert!(store.blobs_of(&partial).iter().all(|d| present(&store, d)));
         drop(lease);
         assert!(store.blobs_of(&partial).iter().all(|d| !present(&store, d)), "a failed pull or build leaves nothing");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// CTRS-262: what is made from the blobs outside the store, the layers
+    /// unpacked in the guest, goes by the same holds. While a sweep decides,
+    /// nobody can come to rely on a digest it was not told of.
+    #[test]
+    fn a_sweep_is_told_every_held_digest_and_no_hold_starts_during_it() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-kept-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let named = image_of(&fixture, "app:v1", "named");
+        store.put_image(named.clone()).unwrap();
+        drop(fixture);
+        let pull = store.lease();
+        let pulled = image_of(&pull, "app:v2", "pulled");
+        let late = format!("sha256:{}", "9".repeat(64));
+
+        let (starting, started) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let holder = store.with_kept(|kept| {
+                assert!(kept.contains(&named.layers[0].digest), "an image's layer");
+                assert!(kept.contains(&pulled.layers[0].digest), "the layer of a pull with no record yet");
+                assert!(!kept.contains(&late));
+                let holder = s.spawn(|| {
+                    starting.send(()).unwrap();
+                    pull.hold(&late);
+                });
+                started.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert!(!holder.is_finished(), "a hold began while the sweep ran, which was not told of it");
+                holder
+            });
+            holder.unwrap().join().unwrap();
+        });
+        assert!(store.with_kept(|kept| kept.contains(&late)).unwrap());
+        drop(pull);
+        assert!(!store.with_kept(|kept| kept.contains(&late) || kept.contains(&pulled.layers[0].digest)).unwrap(), "a pull that ends without a record holds nothing");
+
+        fs::write(root.join("images.json"), b"not json").unwrap();
+        assert!(store.with_kept(|_| panic!("a sweep ran without the images")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Whoever frees layers hears of each change that may leave one unused:
+    /// blobs that went, and the end of a lease a sweep had to spare them for.
+    #[test]
+    fn freed_blobs_and_a_lease_a_sweep_spared_are_announced() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-freed-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let heard = Arc::new(AtomicU64::new(0));
+        let hearing = heard.clone();
+        store.on_freed(move || {
+            hearing.fetch_add(1, Ordering::SeqCst);
+        });
+        let heard = || heard.swap(0, Ordering::SeqCst);
+        let fixture = store.lease();
+        let (one, other) = (image_of(&fixture, "app:v1", "one"), image_of(&fixture, "app:v2", "other"));
+        store.put_image(one.clone()).unwrap();
+        store.put_image(one.tagged("app:again".into())).unwrap();
+        store.put_image(other).unwrap();
+        drop(fixture);
+        assert_eq!(heard(), 0, "every blob has its record");
+
+        store.remove_image("app:again").unwrap();
+        assert_eq!(heard(), 0, "another name still has the image");
+        store.remove_image("app:v1").unwrap();
+        assert_eq!(heard(), 1);
+
+        let create = store.lease();
+        create.hold(&one.layers[0].digest);
+        drop(create);
+        assert_eq!(heard(), 0, "a create no sweep ran beside costs none");
+        let create = store.lease();
+        create.hold(&one.layers[0].digest);
+        store.with_kept(|_| ()).unwrap();
+        drop(create);
+        assert_eq!(heard(), 1, "the sweep spared a layer for this create, which may have failed");
         fs::remove_dir_all(&root).unwrap();
     }
 

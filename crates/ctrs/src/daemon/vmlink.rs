@@ -559,6 +559,7 @@ impl VmLink {
 
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
     pub fn retain_layers(&self, digests: &[String]) -> io::Result<()> {
+        fits_a_frame(digests)?;
         self.send(|o| ctrs_proto::encode_retain_layers(o, digests))
     }
 
@@ -597,12 +598,32 @@ impl VmLink {
         if !self.copy_port_streams() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the agent predates copy-port streams"));
         }
+        self.open_copy_port(|o| first.encode(o))
+    }
+
+    fn open_copy_port(&self, first: impl FnOnce(&mut Vec<u8>)) -> io::Result<CopyPortStream> {
         let vsock = self.connect(ctrs_proto::COPY_PORT)?;
         let mut file = File::from(vsock.fd.try_clone()?);
         let mut out = Vec::new();
-        first.encode(&mut out);
+        first(&mut out);
         file.write_all(&out)?;
         Ok(CopyPortStream { file, _vsock: vsock })
+    }
+
+    /// Whether the agent frees unused layers while it runs. An older one
+    /// does only when it starts (`retain_layers`).
+    pub fn collects_layers(&self) -> bool {
+        self.agent_protocol >= ctrs_proto::COLLECT_LAYERS_SINCE
+    }
+
+    /// Has the guest take every unpacked layer but `used` out of its store,
+    /// which is done when this returns. The guest closes the connection
+    /// returned once it has deleted their files too.
+    pub fn collect_layers(&self, used: &[String]) -> io::Result<CopyPortStream> {
+        fits_a_frame(used)?;
+        let mut stream = self.open_copy_port(|o| ctrs_proto::encode_collect_layers(o, used))?;
+        stream.reply()?;
+        Ok(stream)
     }
 
     pub fn stats(&self) -> io::Result<Stats> {
@@ -656,6 +677,15 @@ impl VmLink {
     }
 }
 
+/// A list of digests longer than a frame would end the agent's connection.
+fn fits_a_frame(digests: &[String]) -> io::Result<()> {
+    let bytes = HEADER + 4 + digests.iter().map(|d| 4 + d.len()).sum::<usize>();
+    if bytes > ctrs_proto::MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} used digests do not fit one message to the guest", digests.len())));
+    }
+    Ok(())
+}
+
 /// The PID a `Run` or `Exec` was answered with.
 fn started(r: Reply) -> io::Result<u32> {
     match r {
@@ -673,16 +703,21 @@ pub struct CopyPortStream {
 }
 
 impl CopyPortStream {
-    /// The agent's answer: `LayerStored` is Ok, `Error` its text.
+    /// The agent's answer: `LayerStored` and `Ack` are Ok, `Error` its text.
     pub fn reply(&mut self) -> io::Result<()> {
         let mut frame = Vec::new();
         read_frame(&mut self.file, &mut frame)?;
         match ctrs_proto::decode(&frame) {
-            Ok(Msg::LayerStored(_)) => Ok(()),
+            Ok(Msg::LayerStored(_) | Msg::Ack) => Ok(()),
             Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
             Ok(other) => Err(io::Error::other(format!("unexpected message from guest: {other:?}"))),
             Err(e) => Err(io::Error::other(format!("bad frame from guest: {e:?}"))),
         }
+    }
+
+    /// Waits until the agent closes the connection.
+    pub fn wait_closed(mut self) {
+        let _ = io::copy(&mut self.file, &mut io::sink());
     }
 }
 
