@@ -187,11 +187,11 @@ fn host_dirs() -> io::Result<container::Paths> {
     };
     mkdir(&root, 0o710)?;
     mkdir(&root.join("volumes"), 0o700)?;
-    let records = owner::Records::from_env();
+    let engine = owner::Engine::from_env();
     // Before an agent that holds the lock is stopped or waited for, too.
-    owner::check(&root, records.as_ref())?;
+    owner::check(&root, engine.as_ref())?;
     take_over::take_over(&root)?;
-    let handed_over = owner::take(&root, records.as_ref())? == owner::Hold::HandedOver;
+    let handed_over = owner::take(&root, engine.as_ref())? == owner::Hold::HandedOver;
     let paths = container::Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: host_cgroup()?, handed_over };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;

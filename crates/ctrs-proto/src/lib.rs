@@ -92,6 +92,15 @@ pub const RECORDS_DIR_ENV: &str = "CTRS_RECORDS_DIR";
 pub const RECORDS_ID_ENV: &str = "CTRS_RECORDS_ID";
 pub const RECORDS_ID_FILE: &str = "engine.id";
 
+/// Why data without an owner looks like another engine's, set only then: one
+/// of the two below. The agent refuses such data until it is handed over.
+pub const RECORDS_DOUBT_ENV: &str = "CTRS_RECORDS_DOUBT";
+/// No agent ever started with these records.
+pub const DOUBT_NEW: &str = "new";
+/// None of the containers in the data is in these records, which have some
+/// that ran.
+pub const DOUBT_UNMATCHED: &str = "unmatched";
+
 /// Whether a host speaking [`PROTOCOL`] works with an agent that speaks
 /// `agent`: never a newer one, whose additions it cannot know.
 pub fn agent_supported(agent: u16) -> bool {

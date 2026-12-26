@@ -44,6 +44,10 @@ pub struct BootOptions {
     /// that belongs to another's records.
     #[cfg(target_os = "linux")]
     pub records: PathBuf,
+    /// None of the containers on the host is in the records, which have some
+    /// that ran.
+    #[cfg(target_os = "linux")]
+    pub unmatched: bool,
     /// Opt-in guest kernel features; the default boots the 4 KiB kernel with
     /// no huge pages reserved and one NUMA node.
     pub kernel: KernelOptions,
@@ -194,6 +198,9 @@ impl Guest {
                 "this Mac does not support virtualization"
             }));
         }
+        // Before the console file is made, which tells a used directory.
+        #[cfg(target_os = "linux")]
+        let records = Records::open(&opts.records, opts.unmatched)?;
         #[cfg(target_os = "linux")]
         let cfg = Config {
             cpus: 0,
@@ -207,11 +214,14 @@ impl Guest {
             share: None,
             rosetta_tag: None,
             nat_mac: None,
-            env: vec![(ctrs_proto::RECORDS_ID_ENV, records_id(&opts.records)?.into()), (ctrs_proto::RECORDS_DIR_ENV, opts.records.canonicalize()?.into())],
+            env: records.env(),
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
-        Self::start(cfg, connect_wait)
+        let guest = Self::start(cfg, connect_wait)?;
+        #[cfg(target_os = "linux")]
+        records.accepted()?;
+        Ok(guest)
     }
 
     /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
@@ -382,32 +392,88 @@ fn agent_binary() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ctrs-init"))).unwrap_or_else(|| PathBuf::from("ctrs-init"))
 }
 
-/// The id of the records in an engine's data directory, made the first time.
+/// Who the agent of a Linux host is told its engine is.
 #[cfg(target_os = "linux")]
-fn records_id(dir: &std::path::Path) -> io::Result<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join(ctrs_proto::RECORDS_ID_FILE);
-    let read = || std::fs::read_to_string(&path).map(|id| id.trim().to_owned());
-    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-    let id = match read() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut b = [0u8; 16];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-            let tmp = path.with_extension("id.tmp");
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(named)?;
-            file.write_all(format!("{}\n", b.iter().map(|b| format!("{b:02x}")).collect::<String>()).as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            std::fs::File::open(dir)?.sync_all()?;
-            read()
+struct Records {
+    dir: PathBuf,
+    id: String,
+    doubt: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Records {
+    /// The records in `dir`, which get their id the first time. That is when
+    /// it is told whether a data root without an owner can be theirs. A doubt
+    /// stays in a file of its own until an agent takes the engine: a refused
+    /// start leaves the traces of a used directory too, and the containers
+    /// that did not match can be removed from the records.
+    fn open(dir: &std::path::Path, unmatched: bool) -> io::Result<Records> {
+        let (id_file, doubt_file) = (dir.join(ctrs_proto::RECORDS_ID_FILE), Self::doubt_file(dir));
+        let named = |path: &std::path::Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let read = |path: &std::path::Path| match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text.trim().to_owned())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(named(path, e)),
+        };
+        let mut doubt = read(&doubt_file)?;
+        let id = match read(&id_file)? {
+            Some(id) => id,
+            None => {
+                let found = if !dir.join("vm-console.log").exists() {
+                    Some(ctrs_proto::DOUBT_NEW)
+                } else if unmatched {
+                    Some(ctrs_proto::DOUBT_UNMATCHED)
+                } else {
+                    None
+                };
+                if let (None, Some(found)) = (&doubt, found) {
+                    // Before the id, which says that this was looked at.
+                    keep(&doubt_file, found).map_err(|e| named(&doubt_file, e))?;
+                    doubt = Some(found.to_owned());
+                }
+                let mut b = [0u8; 16];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+                let id: String = b.iter().map(|b| format!("{b:02x}")).collect();
+                keep(&id_file, &id).map_err(|e| named(&id_file, e))?;
+                id
+            }
+        };
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other(format!("{} holds no engine id: restore it, or delete it for a new one", id_file.display())));
         }
-        id => id,
+        Ok(Records { dir: dir.canonicalize()?, id, doubt })
     }
-    .map_err(named)?;
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::other(format!("{} holds no engine id: restore it, or delete it for a new one", path.display())));
+
+    fn doubt_file(dir: &std::path::Path) -> PathBuf {
+        dir.join("engine.doubt")
     }
-    Ok(id)
+
+    fn env(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let mut env = vec![(ctrs_proto::RECORDS_DIR_ENV, self.dir.clone().into()), (ctrs_proto::RECORDS_ID_ENV, self.id.clone().into())];
+        env.extend(self.doubt.iter().map(|doubt| (ctrs_proto::RECORDS_DOUBT_ENV, doubt.into())));
+        env
+    }
+
+    /// An agent took the engine, so the data root is its own from here on.
+    fn accepted(&self) -> io::Result<()> {
+        match std::fs::remove_file(Self::doubt_file(&self.dir)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Writes `text` to a private file, whole or not at all, also through a
+/// power cut.
+#[cfg(target_os = "linux")]
+fn keep(path: &std::path::Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_added_extension("tmp");
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    file.write_all(format!("{text}\n").as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(path))?.sync_all()
 }
 
 /// The VM's data disk image in a data root.

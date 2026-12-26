@@ -21,9 +21,24 @@ const DAEMON: &str = "CTRS_TEST_DAEMON";
 
 #[test]
 fn an_engine_deletes_nothing_of_another_data_directory() {
+    in_namespaces("an_engine_deletes_nothing_of_another_data_directory", owned_data);
+}
+
+/// Data from a release that kept no owner, on the first start after it.
+#[test]
+fn data_without_an_owner_is_refused_when_it_looks_like_anothers() {
+    in_namespaces("data_without_an_owner_is_refused_when_it_looks_like_anothers", unowned_data);
+}
+
+/// Runs `case` of the test `name` in namespaces of its own, with the daemon
+/// and a directory for the engines' data directories. One at a time: the
+/// cgroups are the machine's.
+fn in_namespaces(name: &str, case: fn(&Path, &Path)) {
     if let Some(daemon) = std::env::var_os(DAEMON) {
-        return in_namespaces(&PathBuf::from(daemon));
+        return case(&PathBuf::from(daemon), &private_dirs());
     }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain getter.
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("skipped: needs root for namespaces");
@@ -41,14 +56,14 @@ fn an_engine_deletes_nothing_of_another_data_directory() {
     let status = Command::new("unshare")
         .args(["-m", "-n", "-p", "-f", "--mount-proc"])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "an_engine_deletes_nothing_of_another_data_directory", "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env(DAEMON, daemon)
         .status()
         .unwrap();
     assert!(status.success(), "in the namespaces: {status}");
 }
 
-fn in_namespaces(daemon: &Path) {
+fn private_dirs() -> PathBuf {
     let scratch = std::env::temp_dir().join("ctrs-two-data-directories");
     std::fs::create_dir_all(DATA).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
@@ -61,7 +76,11 @@ fn in_namespaces(daemon: &Path) {
         unsafe { libc::umount2(c"/sys/fs/cgroup".as_ptr(), libc::MNT_DETACH) };
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
     }
-    let start = |name: &str| Engine::start(daemon, &scratch, name);
+    scratch
+}
+
+fn owned_data(daemon: &Path, scratch: &Path) {
+    let start = |name: &str| Engine::start(daemon, scratch, name);
 
     // The first engine to start owns data that has no owner.
     let a = start("a");
@@ -119,8 +138,7 @@ fn in_namespaces(daemon: &Path) {
     std::fs::write(unrecorded[1].with_extension("done"), "").unwrap();
     let restored = start("restored");
     let why = restored.is_refused(&scratch.join("moved"));
-    let hand_over = why.split("hand them over with: ").nth(1).and_then(|rest| rest.split(". That").next()).unwrap();
-    assert!(Command::new("sh").args(["-c", hand_over]).status().unwrap().success(), "{hand_over}");
+    hand_over(&why);
     assert_eq!(restored.runs(5), "runs 5 5");
     restored.stop();
     let restored = start("restored");
@@ -128,16 +146,115 @@ fn in_namespaces(daemon: &Path) {
     restored.stop();
     assert!(unrecorded.iter().all(|dir| dir.join("upper/newer").exists()));
 
-    // With no owner again, whoever starts first has it, and deletes what it
-    // has no record of, as before.
+    // Without the file the data is its own again, and what it has no record
+    // of goes.
     std::fs::remove_file(OWNER).unwrap();
+    let restored = start("restored");
+    assert_eq!(restored.runs(7), "runs 7 7");
+    restored.stop();
+    assert!(!unrecorded.iter().any(|dir| dir.exists()));
+    let b = start("b");
+    b.is_refused(&scratch.join("restored"));
+    b.stop();
+}
+
+fn unowned_data(daemon: &Path, scratch: &Path) {
+    let start = |name: &str| Engine::start(daemon, scratch, name);
+    // As a release from before owners leaves things.
+    let without_owner = |names: &[&str]| {
+        let _ = std::fs::remove_file(OWNER);
+        for name in names {
+            let _ = std::fs::remove_file(scratch.join(name).join("engine.id"));
+        }
+    };
+    let empty = || {
+        std::fs::remove_file(OWNER).unwrap();
+        for of in ["containers", "layers", "volumes"] {
+            std::fs::remove_dir_all(Path::new(DATA).join(of)).unwrap();
+        }
+    };
+    let a = start("a");
+    a.make_container();
+    assert_eq!(a.runs(1), "runs 1 1");
+    a.stop();
+    without_owner(&["a"]);
+    let data = everything();
+
+    // A data directory that was never used, however often it is tried.
+    for _ in 0..2 {
+        let b = start("b");
+        let why = b.is_refused(&scratch.join("b"));
+        assert!(why.contains("this engine never ran with its records in"), "{why}");
+        b.ok("POST", "/volumes/create", r#"{"Name":"v"}"#);
+        b.ok("DELETE", "/volumes/v", "");
+        b.stop();
+        assert_eq!(everything(), data);
+    }
+
+    // The upgrade of the engine that made it.
+    let a = start("a");
+    assert_eq!(a.runs(2), "runs 2 2");
+    a.stop();
+
+    // One that was used, and had its containers deleted by the other: the
+    // data is b's now, and a must not take it back. Not even once a has
+    // forgotten the containers that did not match.
+    empty();
     let b = start("b");
     b.make_container();
-    assert!(!unrecorded.iter().any(|dir| dir.exists()));
+    assert_eq!(b.runs(1), "runs 1 1");
     b.stop();
-    let restored = start("restored");
-    restored.is_refused(&scratch.join("b"));
-    restored.stop();
+    without_owner(&["a", "b"]);
+    let data = everything();
+    let mut why = String::new();
+    for _ in 0..2 {
+        let a = start("a");
+        why = a.is_refused(&scratch.join("a"));
+        assert!(why.contains("and none of those they do"), "{why}");
+        let _ = a.request("DELETE", "/containers/keep", b"");
+        a.stop();
+        assert_eq!(everything(), data);
+    }
+    let b = start("b");
+    assert_eq!(b.runs(2), "runs 2 2");
+    b.stop();
+
+    // Handed over as the refusal says, it deletes nothing. Without the file
+    // the data is a's own, and what a has no record of goes.
+    without_owner(&["b"]);
+    let theirs = everything().into_keys().find(|p| p.starts_with("containers/")).unwrap();
+    hand_over(&why);
+    let a = start("a");
+    a.ok("POST", "/ctrs/wake", "");
+    a.stop();
+    assert!(everything().contains_key(&theirs));
+    std::fs::remove_file(OWNER).unwrap();
+    let a = start("a");
+    a.ok("POST", "/ctrs/wake", "");
+    a.stop();
+    assert!(!everything().contains_key(&theirs));
+
+    // Power lost with a `--rm` container running, which is in no records.
+    empty();
+    let c = start("c");
+    c.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+    c.ok("POST", "/containers/create?name=busy", &spec("read _", r#""OpenStdin":true,"#).replace(r#""HostConfig":{"#, r#""HostConfig":{"AutoRemove":true,"#));
+    c.ok("POST", "/containers/busy/start", "");
+    c.lose_power();
+    without_owner(&["c"]);
+    let left = std::fs::read_dir(Path::new(DATA).join("containers")).unwrap().count();
+    assert_eq!(left, 1);
+    let c = start("c");
+    c.make_container();
+    assert_eq!(c.runs(1), "runs 1 1");
+    c.stop();
+    assert_eq!(std::fs::read_dir(Path::new(DATA).join("containers")).unwrap().count(), 1);
+}
+
+/// Does what a refusal says hands the data over.
+fn hand_over(why: &str) {
+    let command = why.split("hand them over with: ").nth(1).and_then(|rest| rest.split(". That").next()).unwrap();
+    assert!(Command::new("sh").args(["-c", command]).status().unwrap().success(), "{command}");
 }
 
 /// Every file under the data root with its contents, by its path there.
@@ -243,15 +360,18 @@ impl Engine {
     }
 
     fn ok(&self, method: &str, path: &str, body: &str) -> String {
-        let (status, answer) = self.request(method, path, body.as_bytes()).unwrap();
+        self.ok_with(method, path, body.as_bytes())
+    }
+
+    fn ok_with(&self, method: &str, path: &str, body: &[u8]) -> String {
+        let (status, answer) = self.request(method, path, body).unwrap();
         assert!((200..300).contains(&status) && !answer.contains("\"error\""), "{method} {path}: {answer}\n{}", self.log());
         answer
     }
 
     /// `keep` counts its runs in a file of its own and one in the volume `v`.
     fn make_container(&self) {
-        let (status, answer) = self.request("POST", "/images/create?fromSrc=-&repo=shell", &shell()).unwrap();
-        assert!(status == 200 && !answer.contains("\"error\""), "{answer}\n{}", self.log());
+        self.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
         let count = |file: &str| format!("echo x >> {file}; n=0; while read _; do n=$((n+1)); done < {file}; set -- $* $n; ");
         let script = format!("{}{}echo runs $*", count("/data.txt"), count("/v/db"));
         self.ok("POST", "/containers/create?name=keep", &spec(&script, ""));
@@ -286,6 +406,19 @@ impl Engine {
         // SAFETY: signalling the daemon this test started and has not reaped.
         unsafe { libc::kill(self.daemon.id() as libc::pid_t, libc::SIGTERM) };
         self.daemon.wait().unwrap();
+    }
+
+    /// The agent too, before it can clean up: stopped until its daemon is
+    /// gone, then killed.
+    fn lose_power(mut self) {
+        let agent: libc::pid_t = std::fs::read_to_string(Path::new(DATA).join("agent.lock")).unwrap().trim().parse().unwrap();
+        // SAFETY: signalling the agent of the daemon this test started, in a
+        // pid namespace of its own.
+        unsafe { libc::kill(agent, libc::SIGSTOP) };
+        self.daemon.kill().unwrap();
+        self.daemon.wait().unwrap();
+        // SAFETY: as above.
+        unsafe { libc::kill(agent, libc::SIGKILL) };
     }
 
     fn crash(mut self) {

@@ -364,11 +364,30 @@ records in `/root/.local/share/ctrs/data` or in your own home, is started as
 - To run a second engine, for a test say, run it in a privileged container
   or a VM with a `/var/lib/ctrs` of its own.
 
-Data from before this check has no owner: the first engine that starts after an
-upgrade becomes the owner, and deletes the containers and layers it has no
-record of, as every start did. On a host with two data directories, start
-the one whose containers you keep first. A release from before the check
-does not look at the file, so after a rollback the old behavior is back.
+Data from a release before this check has no owner. The first engine that
+starts after the upgrade becomes the owner and deletes the containers and
+layers it has no record of, as every start did, unless the data looks like
+another engine's. Then it is refused too, every time, until you hand the data
+over as above:
+
+- The engine never ran with its data directory. This is the usual move from
+  `sudo ctrs daemon` to the service. It also happens when a data directory, or
+  the `vm-console.log` in it, was deleted: hand the data over to keep it, or,
+  if you want none of it, stop the engine and delete `/var/lib/ctrs/containers`,
+  `/var/lib/ctrs/layers` and `/var/lib/ctrs/volumes`.
+- Its records have containers that ran, but none of the containers there. This
+  is a data directory you used before the current one. An engine whose
+  containers another one deleted before can also be refused, if a crash since
+  then left only `--rm` containers there: hand the data over.
+
+One case is not noticed: a data directory that was used before, and has no
+record of a container that ran. An engine that only ran `--rm` containers when
+the machine lost power looks the same, so it is not refused. On a host that
+had engines with two data directories, start the one whose containers you keep
+first.
+
+A release from before the check does not look at the owner, so after a
+rollback the old behavior is back.
 
 ## Upgrade and rollback
 
