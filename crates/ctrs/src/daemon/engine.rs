@@ -1582,6 +1582,8 @@ impl Engine {
             memory_mib: Some(ceiling >> 20),
             cpus: Some(cpus),
             console_file: Some(console_file),
+            #[cfg(target_os = "linux")]
+            records: self.store.root().to_owned(),
             kernel,
             ..Default::default()
         })

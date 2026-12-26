@@ -84,6 +84,14 @@ pub const VOLUME_REMOVED_SINCE: u16 = 16;
 /// for `Reaped` and `VolumeRemoved`, does without.
 pub const MIN_AGENT_PROTOCOL: u16 = 12;
 
+/// On a Linux host the daemon tells the agent whose records it keeps, in its
+/// environment: their directory, and the id in that directory's
+/// [`RECORDS_ID_FILE`]. An agent refuses data that belongs to others, with
+/// `Error` in place of its `Hello`.
+pub const RECORDS_DIR_ENV: &str = "CTRS_RECORDS_DIR";
+pub const RECORDS_ID_ENV: &str = "CTRS_RECORDS_ID";
+pub const RECORDS_ID_FILE: &str = "engine.id";
+
 /// Whether a host speaking [`PROTOCOL`] works with an agent that speaks
 /// `agent`: never a newer one, whose additions it cannot know.
 pub fn agent_supported(agent: u16) -> bool {
@@ -107,7 +115,8 @@ pub enum Msg<'a> {
     Pong(u64),
     /// Host → guest: flush and power off.
     Shutdown,
-    /// Guest → host: a human-readable failure.
+    /// Guest → host: a human-readable failure. In place of `Hello`, why the
+    /// agent does not start.
     Error(&'a str),
     /// Host → guest: report current resource use.
     StatsRequest,

@@ -279,9 +279,10 @@ that runs `ctrs client`.
 
 When the engine runs as root its data root resolves against root's home
 (`/root/.local/share/ctrs`); set `CTRS_DATA_DIR`/`CTRS_SOCKET` explicitly
-to keep the state where you want it.
+to keep the state where you want it, and the same every time.
 
-To run it as an OpenRC service instead, see [openrc.md](openrc.md).
+To run it as an OpenRC service instead, see [openrc.md](openrc.md), and
+first [One data directory on a Linux host](#one-data-directory-on-a-linux-host).
 
 A Linux host is runtime-qualified (N-1 closed; the run is recorded in
 [decisions.md](decisions.md) and summarized below). One x86-64 Alpine host
@@ -329,6 +330,45 @@ What differs from macOS, and what that means:
   minutes, instead of exiting, and the daemon boots the agent once more past
   its 10 s connect wait, so the first request after a restart does not fail.
   A data root held by a live engine is still refused.
+
+### One data directory on a Linux host
+
+On Linux the containers, unpacked layers and volumes are always under
+`/var/lib/ctrs`. `CTRS_DATA_DIR` moves only the engine's records and images.
+What is under `/var/lib/ctrs` belongs to the first engine that starts there,
+which `/var/lib/ctrs/owner` names, and an engine with other records is
+refused before it changes anything. Its error names both directories. It
+comes up most when an engine that ran as `sudo ctrs daemon`, with its
+records in `/root/.local/share/ctrs/data` or in your own home, is started as
+[the OpenRC service](openrc.md), whose records are in
+`/var/lib/ctrs/engine`.
+
+- To go on with the first engine's data, start with its data directory:
+  `CTRS_DATA_DIR=/root/.local/share/ctrs/data`, in `/etc/conf.d/ctrs` for the
+  service.
+- A data directory you moved keeps its data: it is known by the id in its
+  `engine.id`. A copy of one that is still there is refused.
+- A data directory restored from a backup older than its `engine.id`, or
+  made again in the same place, is not known. If the data does belong to it,
+  hand it over, with the engine stopped and the path of the data directory
+  alone:
+
+  ```sh
+  echo /root/.local/share/ctrs/data | sudo tee /var/lib/ctrs/owner
+  ```
+
+  Nothing is deleted then, not even containers and layers that the records
+  do not have. The engine frees no unpacked layers for as long as the file
+  stays so. Remove the file and restart the engine to give it the data as
+  its own, which deletes the containers and layers it has no record of.
+- To run a second engine, for a test say, run it in a privileged container
+  or a VM with a `/var/lib/ctrs` of its own.
+
+Data from before this check has no owner: the first engine that starts after an
+upgrade becomes the owner, and deletes the containers and layers it has no
+record of, as every start did. On a host with two data directories, start
+the one whose containers you keep first. A release from before the check
+does not look at the file, so after a rollback the old behavior is back.
 
 ## Upgrade and rollback
 
@@ -561,6 +601,9 @@ docker contexts, and no shell configuration. To remove it:
      when they are in `~/.local/share/ctrs/guest`)
    - with `CTRS_DATA_DIR` set: also `rm -rf "$CTRS_DATA_DIR"` (image store,
       VM data, data-root `.lock`)
+   - on a Linux host: also `rm -rf /var/lib/ctrs` as root (containers,
+     layers and volumes); while it stays, an engine with a new data
+     directory is refused
    - with `CTRS_STATE_DIR` set: also remove that directory (vm.json, logs)
    - the daemon's own state directory is always `$HOME/.local/share/ctrs`
      (e.g. `builder.json`) even when the other two are redirected — remove

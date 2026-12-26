@@ -309,7 +309,8 @@ has. When both run heavy work, lower one of them: `CTRS_CPUS`,
 A second ctrs engine needs its own `CTRS_DATA_DIR`, `CTRS_SOCKET` and
 `CTRS_STATE_DIR`. A data root serves one engine at a time, and a second
 engine on the same root exits with `the data root … is in use by another
-engine`.
+engine`. On a Linux host it also needs a `/var/lib/ctrs` of its own; see
+[One data directory on a Linux host](install.md#one-data-directory-on-a-linux-host).
 
 ## Devbox: a long-lived arm64 Linux environment
 

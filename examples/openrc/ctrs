@@ -2,6 +2,11 @@
 
 description="ctrs container engine (Docker Engine API on a local Unix socket)"
 
+# The containers, layers and volumes are under /var/lib/ctrs whatever
+# CTRS_DATA_DIR is, and belong to the records in one data directory: an
+# engine with another is refused. On a host that ran `sudo ctrs daemon`
+# before, set its data directory in /etc/conf.d/ctrs, usually
+# /root/.local/share/ctrs/data.
 : "${CTRS_BIN:=/usr/local/libexec/ctrs/ctrs}"
 : "${CTRS_DATA_DIR:=/var/lib/ctrs/engine}"
 : "${CTRS_SOCKET:=/run/ctrs/docker.sock}"
@@ -39,7 +44,7 @@ start_pre() {
 stop_post() {
 	local cg="/sys/fs/cgroup/openrc.${RC_SVCNAME}"
 	rmdir "$cg/ctrs-host" "$cg/ctrs" 2>/dev/null || true
-	local lock="${CTRS_DATA_DIR%/*}/agent.lock" i=0
+	local lock=/var/lib/ctrs/agent.lock i=0
 	command -v flock >/dev/null 2>&1 || return 0
 	while [ "$i" -lt 60 ]; do
 		flock -n "$lock" true 2>/dev/null && return 0

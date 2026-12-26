@@ -14,6 +14,7 @@ mod layers;
 mod memory;
 mod net;
 mod netlink;
+mod owner;
 mod pid1;
 mod ps;
 mod relay;
@@ -63,7 +64,11 @@ pub fn main() {
 fn run(init_start_ns: u64) -> io::Result<()> {
     let paths = if transport::is_host_process() {
         // On a Linux host: the host's kernel filesystems, network and clock.
-        host_dirs()?
+        host_dirs().inspect_err(|e| {
+            if let Some(why) = owner::refusal(e) {
+                refuse_host(&why.to_string());
+            }
+        })?
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
@@ -101,6 +106,15 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
         .encode(&mut out);
     conn.write_all(&out)?;
     agent::serve(conn, paths, copies)
+}
+
+/// Tells the daemon why this agent does not start.
+fn refuse_host(why: &str) {
+    let mut out = Vec::new();
+    Msg::Error(why).encode(&mut out);
+    if let Err(e) = dial_host().and_then(|mut conn| conn.write_all(&out)) {
+        eprintln!("ctrs-init: telling the daemon why: {e}");
+    }
 }
 
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the
@@ -173,8 +187,12 @@ fn host_dirs() -> io::Result<container::Paths> {
     };
     mkdir(&root, 0o710)?;
     mkdir(&root.join("volumes"), 0o700)?;
+    let records = owner::Records::from_env();
+    // Before an agent that holds the lock is stopped or waited for, too.
+    owner::check(&root, records.as_ref())?;
     take_over::take_over(&root)?;
-    let paths = container::Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: host_cgroup()? };
+    let handed_over = owner::take(&root, records.as_ref())? == owner::Hold::HandedOver;
+    let paths = container::Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: host_cgroup()?, handed_over };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
     // What an agent that died uncleanly left running: under the cgroup it
@@ -331,6 +349,8 @@ fn data_dirs() -> io::Result<container::Paths> {
         layers: root.join("layers"),
         containers: root.join("containers"),
         cgroup: PathBuf::from("/sys/fs/cgroup/ctrs"),
+        // The data disk is one engine's.
+        handed_over: false,
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;

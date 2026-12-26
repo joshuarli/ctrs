@@ -1003,13 +1003,17 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 }
                 Ok(Msg::Retain(keep)) => {
                     let running: Vec<&str> = procs.values().map(|p| p.run.id.as_str()).collect();
-                    container::retain(paths, keep, &running);
+                    if !paths.handed_over {
+                        container::retain(paths, keep, &running);
+                    }
                     image_mounts.retain(|id| keep.iter().any(|k| k == id) || running.contains(&id));
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }
                 Ok(Msg::RetainLayers(keep)) => {
-                    layers::retain(&paths.layers, keep.iter());
+                    if !paths.handed_over {
+                        layers::retain(&paths.layers, keep.iter());
+                    }
                     if let Some(t) = trim.as_mut() { t.freed(std::time::Instant::now()); }
                     continue;
                 }

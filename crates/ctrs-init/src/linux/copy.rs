@@ -798,7 +798,7 @@ fn stream_layer(conn: &mut fs::File, begin: &ctrs_proto::LayerBegin<'_>, paths: 
 /// start to use a layer until it has the answer, so that goes out once the
 /// others are out of the store, before their files are deleted.
 fn collect_layers(conn: &mut fs::File, keep: ctrs_proto::StrList<'_>, paths: &Paths) -> io::Result<()> {
-    if let Err(e) = super::layers::set_aside(&paths.layers, keep.iter()) {
+    if !paths.handed_over && let Err(e) = super::layers::set_aside(&paths.layers, keep.iter()) {
         return reply_error(conn, &format!("collect layers: {}", super::data_disk::explain(&e)));
     }
     let mut out = Vec::new();
@@ -1146,7 +1146,7 @@ mod tests {
     fn a_layer_collection_answers_then_closes_when_the_files_are_gone() {
         let root = std::env::temp_dir().join(format!("ctrs-collect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let paths = Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: root.join("cgroup") };
+        let mut paths = Paths { layers: root.join("layers"), containers: root.join("containers"), cgroup: root.join("cgroup"), handed_over: true };
         let (kept, unused) = ("a".repeat(64), "b".repeat(64));
         for layer in [&kept, &unused] {
             fs::create_dir_all(paths.layers.join(layer).join("bin")).unwrap();
@@ -1163,6 +1163,10 @@ mod tests {
             host.read_to_end(&mut answer).unwrap();
             answer
         };
+        // Data handed over by hand keeps them all (CTRS-265).
+        assert!(matches!(ctrs_proto::decode(&ask(&paths)), Ok(Msg::Ack)));
+        assert_eq!(fs::read_dir(&paths.layers).unwrap().count(), 4);
+        paths.handed_over = false;
         assert!(matches!(ctrs_proto::decode(&ask(&paths)), Ok(Msg::Ack)));
         let mut left: Vec<_> = fs::read_dir(&paths.layers).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();

@@ -3,6 +3,7 @@
 //! directory: the agent listens on `g<port>.sock`, the daemon on
 //! `h<port>.sock`. Everything above this module is unchanged.
 
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -28,6 +29,8 @@ pub struct Config {
     pub share: Option<(PathBuf, String)>,
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,
+    /// Variables for the agent's environment.
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 #[derive(Debug)]
@@ -89,7 +92,7 @@ impl Vm {
             }
         })?;
         let mut cmd = Command::new(&cfg.initrd);
-        cmd.env("CTRS_AGENT_DIR", &dir).env_remove("CTRS_SOCKET");
+        cmd.env("CTRS_AGENT_DIR", &dir).env_remove("CTRS_SOCKET").envs(cfg.env);
         match cfg.console {
             Some(fd) => {
                 cmd.stdout(std::process::Stdio::from(fd));

@@ -16,6 +16,13 @@ containers and volumes under `/var/lib/ctrs` whatever `CTRS_DATA_DIR` is,
 and sets that directory's mode itself; the default keeps the daemon's tree
 in its own subdirectory so the two do not share one.
 
+What is under `/var/lib/ctrs` belongs to the records in one
+`CTRS_DATA_DIR`, and an engine with another is refused. If this host ran
+`sudo ctrs daemon` before, its records are elsewhere, usually in
+`/root/.local/share/ctrs/data`: set `CTRS_DATA_DIR` to that directory in
+`/etc/conf.d/ctrs` to go on with them. See
+[One data directory on a Linux host](install.md#one-data-directory-on-a-linux-host).
+
 ```sh
 cargo build --release -p ctrs -p ctrs-init       # on a musl host; elsewhere cargo xtask linux
 doas install -d -m 755 /usr/local/libexec/ctrs
