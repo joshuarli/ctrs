@@ -961,6 +961,12 @@ fn a_container_is_kept_from_what_it_may_not_do() {
         const SYS_ADMIN: u64 = 1 << 21;
         assert_ne!(runs(r#""CapAdd":["ALL"],"#).1 & SYS_ADMIN, 0);
         assert_eq!(runs(r#""CapAdd":["ALL"],"CapDrop":["SYS_ADMIN"],"#).1 & SYS_ADMIN, 0);
+        // Its working directory is made before its root is closed.
+        let body = spec("pwd > /v/done", r#""WorkingDir":"/new/deep","#).replace(r#""HostConfig":{"#, r#""HostConfig":{"ReadonlyRootfs":true,"#);
+        a.ok("POST", "/containers/create?name=web", &body);
+        a.ok("POST", "/containers/web/start", "");
+        assert!(a.ok("POST", "/containers/web/wait", "").contains(r#""StatusCode":0"#));
+        assert_eq!(std::fs::read_to_string(v.join("done")).unwrap(), "/new/deep\n");
         a.stop();
     });
 }
