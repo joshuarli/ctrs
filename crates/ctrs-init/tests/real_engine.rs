@@ -274,6 +274,42 @@ fn a_restart_keeps_a_container_that_goes_with_its_exit() {
     });
 }
 
+/// A request that changes nothing, or that the engine can't follow, was
+/// answered as if it had been done.
+#[test]
+fn a_request_that_does_nothing_is_not_answered_as_done() {
+    in_namespaces("a_request_that_does_nothing_is_not_answered_as_done", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("trap exit TERM; while :; do sleep 0.1; done", ""));
+        let says = |path: &str, status: u16, why: &str| {
+            let (got, said) = a.request("POST", path, b"{}").unwrap();
+            assert!(got == status && said.contains(why), "{path}: {got} {said}");
+        };
+        says("/containers/web/stop", 304, "");
+        a.ok("POST", "/containers/web/start", "");
+        for act in ["stop", "restart"] {
+            says(&format!("/containers/web/{act}?t=1s"), 500, r#"strconv.Atoi: parsing \"1s\": invalid syntax"#);
+        }
+        says("/containers/web/wait?condition=stopped", 400, r#"invalid condition: \"stopped\""#);
+        says("/containers/web/resize?h=x&w=80", 400, r#"invalid resize height \"x\": invalid syntax"#);
+        assert!(a.ok("GET", "/containers/web/json", "").contains(r#""RestartCount":0"#));
+        // An exec made in time for a container that has since been paused
+        // hung, and so did its client.
+        let exec = || a.ok("POST", "/containers/web/exec", r#"{"Cmd":["true"],"AttachStdout":true}"#).split('"').nth(3).unwrap().to_owned();
+        let (first, second) = (exec(), exec());
+        a.ok("POST", "/containers/web/pause", "");
+        says(&format!("/exec/{first}/start"), 409, "is paused, unpause the container before exec");
+        a.ok("POST", "/containers/web/unpause", "");
+        a.ok("POST", &format!("/exec/{first}/start"), "{}");
+        says(&format!("/exec/{first}/start"), 409, &format!("exec command {first} has already run"));
+        a.ok("POST", "/containers/web/stop", "");
+        says(&format!("/exec/{second}/start"), 409, "is not running");
+        says("/containers/web/stop", 304, "");
+        a.stop();
+    });
+}
+
 /// The program ran until it was found that its port is taken, and was killed
 /// then, in the middle of what a database does first.
 #[test]

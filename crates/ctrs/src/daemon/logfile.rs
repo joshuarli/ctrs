@@ -460,7 +460,8 @@ fn go_units_size(s: &str, base: u64) -> Result<i64, String> {
     }
 }
 
-fn go_atoi(s: &str) -> Result<i64, String> {
+/// Go's `strconv.Atoi`, with its words for what it can't read.
+pub(super) fn go_atoi(s: &str) -> Result<i64, String> {
     s.parse::<i64>().map_err(|e| {
         let why = match e.kind() {
             std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => "value out of range",

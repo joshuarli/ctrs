@@ -209,6 +209,17 @@ fn restarting(id: &str) -> Error {
     Error::Conflict(format!("Container {id} is restarting, wait until the container is running"))
 }
 
+/// Docker's refusals of an exec in `c`. A paused builder is only idle: an
+/// exec resumes it.
+fn execs_allowed(c: &Container) -> Result<(), Error> {
+    match c.status {
+        Status::Restarting => Err(restarting(&c.id)),
+        Status::Running if c.paused && !is_builder(c) => Err(Error::Conflict(format!("Container {} is paused, unpause the container before exec", c.id))),
+        Status::Running => Ok(()),
+        _ => Err(not_running(&c.id)),
+    }
+}
+
 /// Who owns the members a `docker cp` into a container unpacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOwner {
@@ -5120,12 +5131,7 @@ impl Engine {
     pub fn exec_create(&self, key: &str, config: ExecConfig) -> Result<String, Error> {
         let mut st = self.lock();
         let container_id = resolve(&st, key)?;
-        if st.containers.get(&container_id).is_some_and(|c| c.status == Status::Restarting) {
-            return Err(restarting(&container_id));
-        }
-        if st.containers.get(&container_id).is_none_or(|c| c.status != Status::Running) {
-            return Err(not_running(&container_id));
-        }
+        execs_allowed(st.containers.get(&container_id).expect("resolved"))?;
         // A paused BuildKit container is only idle: the exec resumes it. If the
         // idle pause comes back before the exec starts, exec_start resumes it.
         let builder = st.containers.get(&container_id).is_some_and(|c| c.paused && is_builder(c));
@@ -5133,9 +5139,6 @@ impl Engine {
             drop(st);
             self.resume(&container_id)?;
             st = self.lock();
-        }
-        if !builder && st.containers.get(&container_id).is_some_and(|c| c.paused) {
-            return Err(Error::Conflict(format!("Container {container_id} is paused, unpause the container before exec")));
         }
         if config.argv.is_empty() {
             return Err(Error::BadRequest("no exec command specified".into()));
@@ -5164,9 +5167,18 @@ impl Engine {
         let exec_security;
         let (container_id, config, env) = {
             let mut st = self.lock();
+            let st = &mut *st;
             let e = st.execs.get_mut(exec_id).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))?;
-            if e.running || e.exit_code.is_some() {
-                return Err(Error::Conflict("exec has already run".into()));
+            // The container may have been stopped or paused since the exec
+            // was made; frozen, the program would hang.
+            if let Some(c) = st.containers.get(&e.container_id) {
+                execs_allowed(c)?;
+            }
+            if e.exit_code.is_some() {
+                return Err(Error::Conflict(format!("exec command {exec_id} has already run")));
+            }
+            if e.running {
+                return Err(Error::Conflict(format!("exec command {exec_id} is already running")));
             }
             e.running = true;
             // Subscribe before the process exists, so no output is missed.
