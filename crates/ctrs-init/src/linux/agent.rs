@@ -1281,10 +1281,18 @@ fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid
 /// Signals the container or exec `id`, unless it was reaped: its entry stays
 /// until its exit is reported, which slow output holds up, while its PID may
 /// already be another process's (on a Linux host, one that is not ctrs's).
+/// An exec is killed with what it started, unless that has left its session:
+/// `sh -c 'curl … | grep …'` of a health check that timed out left the rest
+/// running in the container, and the next one more of them.
 fn signal_process(procs: &HashMap<libc::pid_t, Proc>, id: &str, signal: libc::c_int) {
     if let Some(p) = procs.values().find(|p| p.run.id == id && p.exited.is_none()) {
-        // SAFETY: signalling a child we started and have not reaped.
-        unsafe { libc::kill(p.run.pid, signal) };
+        // SAFETY: signalling a child we started and have not reaped, or the
+        // group it leads since its setsid.
+        unsafe {
+            if signal != libc::SIGKILL || p.run.container.is_none() || libc::kill(-p.run.pid, signal) != 0 {
+                libc::kill(p.run.pid, signal);
+            }
+        }
     }
 }
 

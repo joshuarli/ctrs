@@ -5917,6 +5917,9 @@ mod image_lookup_tests {
 }
 
 
+/// How often a running probe asks whether its monitor is still wanted.
+const PROBE_ASKS: Duration = Duration::from_millis(250);
+
 /// Docker's `CloseMonitorChannel`: the monitor stops, and a container whose
 /// monitor has stopped reads as unhealthy.
 fn close_monitor(h: &mut HealthRun) {
@@ -6082,22 +6085,31 @@ impl Engine {
                 }
             }
             let start = SystemTime::now();
-            let (exit_code, output) = self.probe(id, argv, cwd, user, check.timeout());
+            let (exit_code, output) = self.probe(id, argv, cwd, user, check.timeout(), &current);
             let end = SystemTime::now();
             let changed = {
                 let mut st = self.lock();
-                let auto_remove = st.containers.get(id).is_some_and(|c| c.spec.auto_remove);
+                // Killed together with its container, whose own exit comes
+                // right after: that says nothing of its health.
+                if exit_code == 128 + i64::from(libc::SIGKILL) {
+                    st = self.changed.wait_timeout_while(st, Duration::from_secs(1), |st| current(st)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                let Some((image, attrs, auto_remove)) = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c), c.spec.auto_remove)) else { return };
                 let Some(run) = st.health.get_mut(id).filter(|h| h.epoch == epoch) else { return };
                 // Stopped meanwhile: Docker drops the result.
                 let before = run.health.status.clone();
                 let since = start.duration_since(started).unwrap_or_default();
                 let probe = super::health::Probe { start: super::time::rfc3339(start), end: super::time::rfc3339(end), exit_code, output };
                 run.health.record(probe, since, &check);
-                (run.health.status != before).then(|| (run.health.status.clone(), auto_remove))
+                let changed = run.health.status != before;
+                if changed {
+                    // Ahead of an exit's, which this lock holds up.
+                    self.emit_container_with(&format!("health_status: {}", run.health.status), id, &image, attrs, &[]);
+                }
+                changed.then_some(auto_remove)
             };
-            if let Some((status, auto_remove)) = changed {
+            if let Some(auto_remove) = changed {
                 self.changed.notify_all();
-                self.emit_container(&format!("health_status: {status}"), id, &[]);
                 if !auto_remove {
                     self.save();
                 }
@@ -6107,8 +6119,10 @@ impl Engine {
 
     /// One healthcheck probe: an exec in the container, as Docker runs it
     /// (the container's user and working directory, no terminal). Returns
-    /// the exit code (-1 when it could not run or timed out) and output.
-    fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration) -> (i64, String) {
+    /// the exit code (-1 when it could not run or timed out) and output. It
+    /// is killed once its monitor is not `current` any more, as Docker's is:
+    /// each pause left another one running.
+    fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration, current: &dyn Fn(&State) -> bool) -> (i64, String) {
         use super::health::{OUTPUT_LIMIT, cap_output, go_duration};
         let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false, detach_keys: Vec::new() };
         let exec_id = match self.exec_create(id, config) {
@@ -6124,28 +6138,37 @@ impl Engine {
         };
         let deadline = std::time::Instant::now() + timeout;
         let mut out = Vec::new();
-        let mut timed_out = false;
+        let mut timed_out;
+        let mut stopped = false;
+        let mut asked = std::time::Instant::now();
         loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            // Also while there is output, which may never end.
+            let now = std::time::Instant::now();
+            timed_out = now >= deadline;
+            if now.duration_since(asked) >= PROBE_ASKS {
+                asked = now;
+                stopped = !current(&self.lock());
+            }
+            if timed_out || stopped {
+                break;
+            }
+            match rx.recv_timeout(deadline.duration_since(now).min(PROBE_ASKS)) {
                 Ok((_, data)) => {
                     // One byte past the limit is enough to know it was cut.
                     let room = (OUTPUT_LIMIT + 1).saturating_sub(out.len());
                     out.extend_from_slice(&data[..data.len().min(room)]);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    timed_out = true;
-                    break;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
-        if timed_out {
+        if timed_out || stopped {
             // Not left running: probes would pile up in a stuck container.
             if let Some(vm) = self.awake() {
                 let _ = vm.kill(&exec_id, libc::SIGKILL as u32);
             }
             let until = std::time::Instant::now() + Duration::from_secs(5);
-            while rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok() {}
+            while std::time::Instant::now() < until && rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok() {}
         }
         let code = self.with_exec(&exec_id, |e| e.exit_code).ok().flatten();
         self.lock().execs.remove(&exec_id);

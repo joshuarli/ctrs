@@ -200,6 +200,45 @@ fn a_container_that_ends_as_it_is_committed_is_committed() {
     });
 }
 
+/// A health check that timed out left what its shell had started, and one
+/// whose container was paused ran on beside the next: each time one more. A
+/// container's end that killed its check counted as a failed one.
+#[test]
+fn health_checks_leave_nothing_running() {
+    in_namespaces("health_checks_leave_nothing_running", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let checked = |timeout_ms: u32| format!(r#""Healthcheck":{{"Test":["CMD-SHELL","sleep 777; echo"],"Interval":100000000,"Timeout":{timeout_ms}000000}},"#);
+        let checks = |name: &str| a.ok("GET", &format!("/containers/{name}/top"), "").matches(r#""sleep 777""#).count();
+        a.ok("POST", "/containers/create?name=slow", &spec("sleep 60", &checked(200)));
+        a.ok("POST", "/containers/create?name=paused", &spec("sleep 60", &checked(50_000)));
+        for name in ["slow", "paused"] {
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        }
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(400));
+            a.ok("POST", "/containers/paused/pause", "");
+            a.ok("POST", "/containers/paused/unpause", "");
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(checks("slow") <= 1 && checks("paused") <= 1, "{} and {}", checks("slow"), checks("paused"));
+        // What was left held the check's output open, and the next one up.
+        let slow = a.ok("GET", "/containers/slow/json", "");
+        let streak: u32 = slow.split(r#""FailingStreak":"#).nth(1).and_then(|r| r.split(',').next()).unwrap().parse().unwrap();
+        assert!(streak >= 3, "{slow}");
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(300));
+            a.ok("POST", "/containers/paused/restart?t=0", "");
+        }
+        let health = a.ok("GET", "/containers/paused/json", "");
+        assert!(health.contains(r#""FailingStreak":0"#) && health.contains(r#""Log":[]"#), "{health}");
+        for name in ["slow", "paused"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+    });
+}
+
 /// `docker rm -f` of several containers sent some `destroy` ahead of its
 /// container's `die`, as a restart could send `start`.
 #[test]
