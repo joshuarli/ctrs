@@ -1905,6 +1905,12 @@ fn a_create_is_read_as_docker_reads_it() {
             (host(r#""Binds":["v:/v","w:/v/"]"#), "Duplicate mount point: /v"),
             (host(r#""Binds":["v:/v"],"Tmpfs":{"/v":""}"#), "Duplicate mount point: /v"),
             (host(r#""Binds":["v:/v"],"Mounts":[{"Type":"volume","Source":"w","Target":"/v"}]"#), "Duplicate mount point: /v"),
+            // Another folder was mounted, at another place, and writable.
+            (host(r#""Binds":["/tmp\t/etc:/v:ro"]"#), r#"invalid mount \"/tmp\\t/etc\": ctrs can't mount a path that has a tab in it"#),
+            (host(r#""Mounts":[{"Type":"bind","Source":"/tmp","Target":"/v\tw"}]"#), "that has a tab in it"),
+            (host(r#""Mounts":[{"Type":"image","Source":"shell","Target":"/v\tw"}]"#), "that has a tab in it"),
+            (host(r#""Tmpfs":{"/v":"size=1m\t"}"#), "that has a tab in it"),
+            (spec("exit 0", r#""Volumes":{"/v\tw":{}},"#), "that has a tab in it"),
             (spec("exit 0", r#""WorkingDir":"src","#), "the working directory 'src' is invalid, it needs to be an absolute path"),
             (spec("exit 0", r#""Env":["=x"],"#), "invalid environment variable: =x"),
         ] {

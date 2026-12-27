@@ -2442,6 +2442,16 @@ fn merged_env(given: Vec<String>, proxy: Vec<String>, image: &[String]) -> Vec<S
 /// Bind propagation modes, as `-v` and `--mount` name them.
 const PROPAGATIONS: [&str; 6] = ["rprivate", "private", "rshared", "shared", "rslave", "slave"];
 
+/// A tab parts the fields of a mount as the guest is told of it. With one in
+/// a path the container got another folder, at another place, and not
+/// read-only when that was asked for.
+fn no_tab(word: &str) -> Result<(), Error> {
+    if word.contains('\t') {
+        return Err(Error::BadRequest(format!("invalid mount {word:?}: ctrs can't mount a path that has a tab in it")));
+    }
+    Ok(())
+}
+
 /// `-v`, `--mount`, `--tmpfs`, `-v /path` and the image's VOLUME lines.
 fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Result<Mounts<'a>, Error> {
     let host = &body["HostConfig"];
@@ -2459,6 +2469,7 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
     // directory of it.
     let add = |kind: &str, src: &str, dst: &str, ro: bool, extra: &str, create_missing: bool, subpath: Option<&str>, out: &mut Mounts<'_>| -> Result<(), Error> {
         check_target(dst)?;
+        [src, dst, extra].iter().try_for_each(|w| no_tab(w))?;
         let flag = |more: &str| {
             let mut f: Vec<&str> = more.split(',').filter(|x| !x.is_empty()).collect();
             if ro {
@@ -2808,6 +2819,7 @@ fn image_mount(engine: &Engine, m: &Value, out: &mut Mounts<'_>) -> Result<(), E
     if !target.starts_with('/') {
         return Err(invalid(&format!("invalid mount path: '{target}' mount path must be absolute")));
     }
+    no_tab(target)?;
     if source.is_empty() {
         return Err(invalid("field Source must not be empty"));
     }
