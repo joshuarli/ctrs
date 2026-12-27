@@ -46,7 +46,7 @@ fn ping(method: &str, w: &mut UnixStream) -> io::Result<()> {
 /// it, docker says of what it asks next that the engine is too old.
 pub fn refuse(mut stream: UnixStream, limit: u64) -> io::Result<()> {
     let mut w = stream.try_clone()?;
-    let request = http::read_request(&mut BufReader::new(stream.try_clone()?), &mut w, |_, _| true);
+    let request = http::read_request(&mut BufReader::new(stream.try_clone()?), &mut w, |_| true);
     let refused = request.and_then(|req| {
         let Some(req) = req else { return Ok(()) };
         http::close_after_answer();
@@ -119,10 +119,15 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
 }
 
 /// Requests whose bodies can be any size: archives, image tarballs and
-/// `docker import` rootfs streams.
-fn streams_body(method: &str, path: &str) -> bool {
-    matches!((method, path), ("PUT", p) if p.starts_with("/containers/") && p.ends_with("/archive"))
-        || (method == "POST" && (path == "/images/load" || path == "/build" || path == "/images/create"))
+/// `docker import` rootfs streams. A pull has no body, though dockerode
+/// sends one, which is not to be taken for the next request.
+fn streams_body(req: &Request) -> bool {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("PUT", p) => p.starts_with("/containers/") && p.ends_with("/archive"),
+        ("POST", "/images/create") => req.query("fromSrc").is_some(),
+        ("POST", p) => p == "/images/load" || p == "/build",
+        _ => false,
+    }
 }
 
 pub(super) enum Next {
@@ -6508,6 +6513,27 @@ mod network_option_tests {
         // Keys `term.ToBytes` reads are taken, so only the name fails then.
         let missing = answer(engine, "POST /v1.54/containers/nope/attach?detachKeys=ctrl-p,ctrl-q&stream=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"), "MISSING={missing} REFUSED={refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// dockerode sends the pull's options as a body too, which was then
+    /// read as the connection's next request and refused with it.
+    #[test]
+    fn a_pulls_body_is_not_the_next_request() {
+        let root = std::env::temp_dir().join(format!("ctrs-pull-body-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let serving = std::thread::spawn(move || serve(server, engine));
+        let body = r#"{"fromImage":"web","platform":"none"}"#;
+        io::Write::write_all(&mut client, format!("POST /v1.54/images/create?fromImage=web&platform=none HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let refused = read_answer(&mut client);
+        assert!(refused.starts_with("HTTP/1.1 400 ") && refused.contains("invalid platform"), "{refused}");
+        io::Write::write_all(&mut client, b"GET /v1.54/_ping HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let ping = read_answer(&mut client);
+        assert!(ping.starts_with("HTTP/1.1 200 OK\r\n") && ping.ends_with("\r\n\r\nOK"), "{ping}");
+        drop(client);
+        serving.join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
