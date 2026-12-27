@@ -3925,7 +3925,8 @@ impl Engine {
         // Every published port is the container's before its program runs: one
         // that is taken fails the start, as with Docker, and the program never
         // gets to touch its volumes.
-        let ports = if publishes(&spec.network_mode) { self.published_on(&spec.network_mode, &spec.ports) } else { Vec::new() };
+        let network = self.publishing_network(&spec);
+        let ports = network.as_ref().map(|n| self.published_on(n, &spec.ports)).unwrap_or_default();
         let bound = match super::ports::bind(&ports, &gateways) {
             Ok(bound) => bound,
             Err(e) => {
@@ -3972,7 +3973,7 @@ impl Engine {
             self.tell_links(&id);
         }
         if !ports.is_empty() {
-            let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
+            let target = network.and_then(|n| self.published_address(&id, &n)).unwrap_or(ip);
             match super::ports::serve(vm.clone(), &id, bound, target) {
                 Ok(fw) => self.hold_ports(&id, run, fw),
                 Err(e) => {
@@ -4658,6 +4659,22 @@ impl Engine {
         }
     }
 
+    /// The network that the container `spec` publishes its ports on: its
+    /// first that is not internal. An internal one is cut off, so Docker
+    /// publishes nothing there. None on internal ones alone, and where a
+    /// container has no ports to publish ([`publishes`]).
+    fn publishing_network(&self, spec: &Spec) -> Option<String> {
+        if !publishes(&spec.network_mode) {
+            return None;
+        }
+        let nets = self.lock_networks();
+        spec.network_names().find_map(|name| match nets.find(name) {
+            Some(n) if n.internal => None,
+            Some(n) => Some(n.name.clone()),
+            None => Some(name.clone()),
+        })
+    }
+
     /// `ports` as a container on `network` publishes them: a binding
     /// without an address takes the network's `host_binding_ipv4`.
     fn published_on(&self, network: &str, ports: &[super::ports::Binding]) -> Vec<super::ports::Binding> {
@@ -4792,6 +4809,11 @@ impl Engine {
             net.check_static6(ip).map_err(Error::BadRequest)?;
         }
         let extra = ExtraNetwork { name: net.name.clone(), ..endpoint };
+        let publishing = || {
+            let spec = self.lock().containers.get(id).map(|c| c.spec.clone());
+            self.publishing_network(&spec?)
+        };
+        let published = publishing();
         let (iface, run) = {
             let mut st = self.lock();
             let c = st.containers.get_mut(id).ok_or_else(|| no_such_container(id))?;
@@ -4816,14 +4838,12 @@ impl Engine {
         {
             c.spec.extra_networks.retain(|x| x.name != net.name);
         }
-        let first = self.lock().containers.get_mut(id).is_some_and(|c| {
-            let off = c.spec.off_networks();
+        if let Some(c) = self.lock().containers.get_mut(id) {
             c.fill_first_network();
-            off && !c.spec.off_networks()
-        });
+        }
         self.save();
         if attached? {
-            if first {
+            if publishing() != published {
                 self.republish(id);
             }
             if net.name == "bridge" {
@@ -4834,23 +4854,32 @@ impl Engine {
         Ok(())
     }
 
-    /// Publishes a running container's ports at the address it has now on
-    /// its first network, or none when it is on no network.
+    /// Where the ports of the running container `id` are, published on
+    /// `network`.
+    fn published_address(&self, id: &str, network: &str) -> Option<[u8; 4]> {
+        let st = self.lock();
+        let c = st.containers.get(id)?;
+        if c.spec.network_mode == "host" { Some([127, 0, 0, 1]) } else { c.address_on(network) }
+    }
+
+    /// Publishes a running container's ports at the address that it has now
+    /// on the network they are published on, or none when it has none.
     fn republish(&self, id: &str) {
-        let (old, ports, network, ip, run) = {
+        let (old, spec, run) = {
             let mut st = self.lock();
             let Some(c) = st.containers.get_mut(id) else { return };
-            (c.forwards.take(), c.spec.ports.clone(), c.spec.network_mode.clone(), c.ip, c.exits)
+            (c.forwards.take(), c.spec.clone(), c.exits)
         };
         // A port that the engine picked stays the one it was.
         let had = old.as_ref().map(|fw| fw.bound.clone()).unwrap_or_default();
         // Closing listeners joins their threads: never under the lock.
         drop(old);
-        let Some(ip) = ip.filter(|_| !ports.is_empty() && publishes(&network)) else { return };
-        let ports: Vec<_> = ports.into_iter().map(|b| match had.iter().find(|(was, ..)| (was.container_port, &was.proto, was.host_port) == (b.container_port, &b.proto, b.host_port)) {
+        let ports: Vec<_> = spec.ports.iter().cloned().map(|b| match had.iter().find(|(was, ..)| (was.container_port, &was.proto, was.host_port) == (b.container_port, &b.proto, b.host_port)) {
             Some((_, _, port)) => super::ports::Binding { host_port: *port, host_port_end: *port, ..b },
             None => b,
         }).collect();
+        let Some(network) = self.publishing_network(&spec).filter(|_| !ports.is_empty()) else { return };
+        let Some(ip) = self.published_address(id, &network) else { return };
         let published = self.vm().and_then(|vm| super::ports::bind(&self.published_on(&network, &ports), &[]).and_then(|bound| super::ports::serve(vm, id, bound, ip)));
         match published {
             Ok(fw) => self.hold_ports(id, run, fw),
@@ -4863,6 +4892,11 @@ impl Engine {
         let held = self.hold_networks(key)?;
         let id = &held.id;
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
+        let publishing = || {
+            let spec = self.lock().containers.get(id).map(|c| c.spec.clone());
+            self.publishing_network(&spec?)
+        };
+        let published = publishing();
         let (first, plugged) = {
             let st = self.lock();
             let c = st.containers.get(id).ok_or_else(|| no_such_container(id))?;
@@ -4904,7 +4938,7 @@ impl Engine {
         }
         self.save();
         if unplugged {
-            if first {
+            if publishing() != published {
                 self.republish(id);
             }
             self.emit_network("disconnect", &net, Some(id));
@@ -5077,10 +5111,12 @@ impl Engine {
     pub fn listening(&self, key: &str) -> Result<(Vec<u16>, Vec<u16>), Error> {
         let id = self.resolve(key)?;
         let lines = self.ask_running(&id, |vm| vm.listening(&id))?.ok_or_else(|| Error::Conflict(format!("Container {} is not running", &id[..12])))?;
-        let mode = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
+        let Some(spec) = self.lock().containers.get(&id).map(|c| c.spec.clone()) else { return Err(no_such_container(&id)) };
+        let mode = spec.network_mode.as_str();
         let (reach, local) = super::ports::listening(&lines, mode == "host");
-        // With no network at all (or another container's), nothing can be published.
-        if mode == "none" || mode.starts_with("container:") {
+        // With no network at all (or another container's, or internal ones
+        // alone), nothing can be published.
+        if mode == "none" || mode.starts_with("container:") || (publishes(mode) && self.publishing_network(&spec).is_none()) {
             return Ok((Vec::new(), [reach, local].concat()));
         }
         Ok((reach, local))
@@ -5091,28 +5127,25 @@ impl Engine {
     /// running: its ports are relays on the Mac, so only they are replaced.
     /// If the new ones cannot be bound, the old ones are put back.
     pub fn set_ports(&self, key: &str, ports: Vec<super::ports::Binding>) -> Result<(), Error> {
-        let (id, old_ports, old_declared, old_fw, running, target, run) = {
+        let (id, old_ports, old_declared, old_fw, spec, run) = {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
-            if !publishes(&c.spec.network_mode) && !ports.is_empty() {
+            if self.publishing_network(&c.spec).is_none() && !ports.is_empty() {
                 return Err(Error::BadRequest(format!("a container with --network {} cannot publish ports", c.spec.network_mode)));
             }
             if c.spec.network_mode.starts_with("container:") && !ports.is_empty() {
                 return Err(Error::BadRequest("conflicting options: port publishing and the container type network mode".into()));
             }
-            let target = if c.spec.network_mode == "host" { Some([127, 0, 0, 1]) } else { c.ip };
             let old = std::mem::replace(&mut c.spec.ports, ports.clone());
             let old_declared = std::mem::replace(&mut c.spec.declared.port_bindings, Declared::port_bindings_of(&ports));
-            let (forwards, running, run) = (c.forwards.take(), c.status == Status::Running, c.exits);
-            (id, old, old_declared, forwards, running, target, run)
+            (id, old, old_declared, c.forwards.take(), (c.status == Status::Running).then(|| c.spec.clone()), c.exits)
         };
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
-        if running && !ports.is_empty() {
+        if let Some(network) = spec.and_then(|spec| self.publishing_network(&spec)).filter(|_| !ports.is_empty()) {
             let vm = self.vm()?;
-            let target = target.unwrap_or([127, 0, 0, 1]);
-            let network = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
+            let target = self.published_address(&id, &network).unwrap_or([127, 0, 0, 1]);
             let publish = |ports: &[super::ports::Binding]| super::ports::bind(&self.published_on(&network, ports), &[]).and_then(|bound| super::ports::serve(vm.clone(), &id, bound, target));
             match publish(&ports) {
                 Ok(fw) => self.hold_ports(&id, run, fw),

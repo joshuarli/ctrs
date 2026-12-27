@@ -1008,6 +1008,45 @@ fn a_container_leaves_its_first_network() {
     });
 }
 
+/// An internal network is cut off, yet a published port of a container on it
+/// was open to everyone who reaches the host. Docker publishes none there,
+/// until the container is on another network too.
+#[test]
+fn a_port_is_not_published_from_an_internal_network() {
+    in_namespaces("a_port_is_not_published_from_an_internal_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (net, more) in [("closed", r#","Internal":true"#), ("shut", r#","Internal":true"#), ("open", "")] {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}"{more}}}"#));
+        }
+        let on = |net: &str| spec("sleep 60", "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{net}","PortBindings":{{"80/tcp":[{{"HostPort":"8097"}}]}}"#));
+        let change = |act: &str, net: &str| a.ok("POST", &format!("/networks/{net}/{act}"), r#"{"Container":"web"}"#);
+        let is_open = |expected: bool, when: &str| {
+            let (listed, told) = (a.ok("GET", "/containers/json", ""), a.ok("GET", "/containers/web/json", ""));
+            let ports = told.split_once(r#""NetworkSettings":"#).unwrap().1;
+            assert_eq!((listed.contains(r#""PublicPort":8097"#), ports.contains(r#""80/tcp":null"#)), (expected, !expected), "{when}: {listed} {ports}");
+            assert!(told.contains(r#""PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8097"}]}"#), "as asked for, {when}: {told}");
+        };
+        a.ok("POST", "/containers/create?name=web", &on("closed"));
+        a.ok("POST", "/containers/web/start", "");
+        is_open(false, "on an internal network");
+        change("connect", "shut");
+        is_open(false, "on two internal networks");
+        change("connect", "open");
+        is_open(true, "on another network too");
+        a.ok("POST", "/containers/web/restart?t=0", "");
+        is_open(true, "after a restart");
+        change("disconnect", "closed");
+        is_open(true, "off the first network");
+        change("disconnect", "open");
+        is_open(false, "on an internal network alone again");
+        // Nor does it hold the port that it doesn't have.
+        a.ok("POST", "/containers/create?name=other", &on("open"));
+        a.ok("POST", "/containers/other/start", "");
+        a.stop();
+    });
+}
+
 /// A container that ended while its commit began was refused, as one that is
 /// not running can't be paused. Docker commits it.
 #[test]
