@@ -397,9 +397,17 @@ fn a_link_on_the_default_bridge_follows_the_container_it_names() {
         start("other", &bridged);
         assert_eq!(told("other", "IPAddress"), first);
         a.ok("POST", "/containers/db/start", "");
-        assert_ne!(told("db", "IPAddress"), first);
+        let second = told("db", "IPAddress");
+        assert_ne!(second, first);
+        assert_eq!(linked(), second);
+        // It leaves the network and comes back while it runs.
+        a.ok("POST", "/networks/bridge/disconnect", r#"{"Container":"db"}"#);
+        start("late", &bridged);
+        assert_eq!(told("late", "IPAddress"), second);
+        a.ok("POST", "/networks/bridge/connect", r#"{"Container":"db"}"#);
+        assert_ne!(told("db", "IPAddress"), second);
         assert_eq!(linked(), told("db", "IPAddress"));
-        for name in ["web", "db", "other"] {
+        for name in ["web", "db", "other", "late"] {
             a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
         }
         a.stop();

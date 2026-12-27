@@ -4140,16 +4140,16 @@ impl Engine {
         Ok(out)
     }
 
-    /// A container on the default bridge is up: those that link to it have
+    /// A container is on the default bridge: those that link to it have
     /// its address, which another can have had meanwhile, in their
     /// /etc/hosts; and it has that of those it links to, which may have
-    /// changed as it started.
+    /// changed as it came.
     fn tell_links(&self, id: &str) {
         let Some(vm) = self.awake() else { return };
         let _naming = self.naming.lock().unwrap_or_else(|e| e.into_inner());
         let told: Vec<(String, String, [u8; 4])> = {
             let st = self.lock();
-            let up = |c: &&Container| c.status == Status::Running && c.pid != 0 && c.spec.network_mode == "bridge";
+            let up = |c: &&Container| c.status == Status::Running && c.pid != 0 && c.address_on("bridge").is_some();
             st.containers
                 .values()
                 .filter(up)
@@ -4764,6 +4764,9 @@ impl Engine {
         if attached? {
             if first {
                 self.republish(id);
+            }
+            if net.name == "bridge" {
+                self.tell_links(id);
             }
             self.emit_network("connect", &net, Some(id));
         }
