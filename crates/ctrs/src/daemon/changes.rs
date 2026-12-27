@@ -335,7 +335,7 @@ fn healthcheck(rest: &str) -> Result<Value, Error> {
 
 /// A path with `.`, `..` and repeated slashes resolved, as Go's
 /// `filepath.Clean` gives it for an absolute path.
-fn clean_path(p: &str) -> String {
+pub(super) fn clean_path(p: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in p.split('/') {
         match part {

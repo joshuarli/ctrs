@@ -2488,11 +2488,12 @@ impl UnknownId {
 /// `""`, `root`, `1000`, `1000:1000`, `redis`, `redis:redis` as a uid and
 /// gid, looked up in the container's /etc/passwd and /etc/group when not
 /// numeric. A uid /etc/passwd does not name is in group 0, as with runc.
+/// `:1000` is root in that group, and `redis:` is `redis`.
 pub(super) fn user_ids(user: &str) -> Result<(libc::uid_t, libc::gid_t), UnknownId> {
     if user.is_empty() {
         return Ok((0, 0));
     }
-    let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
+    let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g).filter(|g| !g.is_empty())));
     let lookup = |kind: IdKind, name: &str| -> Result<(u32, u32), UnknownId> {
         let unknown = |unreadable| UnknownId { kind, name: name.to_owned(), unreadable };
         let text = fs::read_to_string(kind.file()).map_err(|e| unknown(Some(e)))?;
@@ -2510,6 +2511,7 @@ pub(super) fn user_ids(user: &str) -> Result<(libc::uid_t, libc::gid_t), Unknown
     };
     let (uid, primary_gid) = match u.parse::<u32>() {
         Ok(id) => (id, lookup_gid_for_uid(id).unwrap_or(0)),
+        Err(_) if u.is_empty() => (0, 0),
         Err(_) => lookup(IdKind::User, u)?,
     };
     let gid = match g {

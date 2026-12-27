@@ -2388,9 +2388,33 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
         }
         Ok(())
     };
+    // Where a mount asked for goes, once: never at the root, and nothing
+    // may be there already. `add` refuses one that is no absolute path.
+    const AT_ROOT: &str = "invalid specification: destination can't be '/'";
+    let tmpfs: Vec<String> = host["Tmpfs"].as_object().map(|m| m.keys().map(|t| super::changes::clean_path(t)).collect()).unwrap_or_default();
+    if tmpfs.iter().any(|t| t == "/") {
+        return Err(Error::BadRequest(AT_ROOT.into()));
+    }
+    let mut taken: Vec<String> = Vec::new();
+    let mut place = |dst: &str, root: &dyn Fn(&str) -> String, beside: &[String]| -> Result<String, Error> {
+        if !dst.starts_with('/') {
+            return Ok(dst.to_owned());
+        }
+        let dst = super::changes::clean_path(dst);
+        if dst == "/" {
+            return Err(Error::BadRequest(root(AT_ROOT)));
+        }
+        if taken.contains(&dst) || beside.contains(&dst) {
+            return Err(Error::BadRequest(format!("Duplicate mount point: {dst}")));
+        }
+        taken.push(dst.clone());
+        Ok(dst)
+    };
     let volume_driver = host["VolumeDriver"].as_str().unwrap_or("");
     for b in strings(&host["Binds"]).unwrap_or_default() {
         let (src, dst, opts) = super::binds::split(&b)?;
+        let kind = if src.starts_with('/') { "bind" } else { "volume" };
+        let dst = place(&dst, &|why| format!("invalid volume specification: '{b}': invalid mount config for type {kind:?}: {why}"), &tmpfs)?;
         let (src, dst, opts) = (src.as_str(), dst.as_str(), opts.as_str());
         let modes: Vec<&str> = opts.split(',').filter(|o| !o.is_empty()).collect();
         let valid = modes.iter().all(|o| matches!(*o, "rw" | "ro" | "z" | "Z" | "nocopy" | "consistent" | "cached" | "delegated") || PROPAGATIONS.contains(o))
@@ -2400,7 +2424,6 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
             return Err(Error::BadRequest(format!("invalid mode: {opts}")));
         }
         let ro = modes.contains(&"ro");
-        let kind = if src.starts_with('/') { "bind" } else { "volume" };
         if kind == "volume" && !matches!(volume_driver, "" | "local") && engine.volume_get(src).is_none() {
             return Err(Error::NotFound(format!("create {src}: error looking up volume plugin {volume_driver}: plugin \"{volume_driver}\" not found")));
         }
@@ -2416,7 +2439,8 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
         let src = m["Source"].as_str().unwrap_or("");
         let src = src.to_owned();
         let src = src.as_str();
-        let dst = m["Target"].as_str().unwrap_or("");
+        let dst = place(m["Target"].as_str().unwrap_or(""), &|why| format!("invalid mount config for type {kind:?}: {why}"), &[])?;
+        let dst = dst.as_str();
         let ro = m["ReadOnly"].as_bool().unwrap_or(false);
         for (options, owner) in [("BindOptions", "bind"), ("VolumeOptions", "volume"), ("ImageOptions", "image"), ("TmpfsOptions", "tmpfs")] {
             if !m[options].is_null() && kind != owner && matches!(kind, "bind" | "volume" | "image" | "tmpfs") {
@@ -2510,7 +2534,8 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
         for (dst, opts) in map {
             // `--tmpfs /x:noexec,size=64m`: flags and options alike.
             let opts = opts.as_str().unwrap_or("").split(',').filter(|o| !o.is_empty() && *o != "tmpfs").collect::<Vec<_>>().join(",");
-            add("tmpfs", "", dst, false, &opts, false, None, &mut out)?;
+            let dst = if dst.starts_with('/') { super::changes::clean_path(dst) } else { dst.clone() };
+            add("tmpfs", "", &dst, false, &opts, false, None, &mut out)?;
         }
     }
     // `--volumes-from`: the other container's binds and volumes where this
@@ -2776,13 +2801,15 @@ fn strings(v: &Value) -> Option<Vec<String>> {
 /// takes the image's; a missing or empty Cmd takes the image's too, unless
 /// an Entrypoint was given — an explicit Entrypoint drops the image's Cmd
 /// (an explicit empty Entrypoint resets the image's Entrypoint instead).
+/// `--entrypoint ''` is `[""]`, which is none in the end.
 fn merge_entry_cmd(entry: Option<Vec<String>>, cmd: Option<Vec<String>>, image_entry: &[String], image_cmd: &[String]) -> (Vec<String>, Vec<String>) {
     let cmd = if cmd.as_ref().is_none_or(Vec::is_empty) && entry.as_ref().is_none_or(Vec::is_empty) {
         Some(image_cmd.to_vec())
     } else {
         cmd
     };
-    (entry.unwrap_or_else(|| image_entry.to_vec()), cmd.unwrap_or_default())
+    let entry = entry.unwrap_or_else(|| image_entry.to_vec());
+    (if entry == [""] { Vec::new() } else { entry }, cmd.unwrap_or_default())
 }
 
 /// Capability names as Docker writes them (`NET_ADMIN`, `CAP_NET_ADMIN`, `ALL`).
@@ -3231,6 +3258,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let device_io = device_io_from(host)?;
     // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
     // refused now with Docker's error rather than at start.
+    if let Some(dir) = body["WorkingDir"].as_str().filter(|d| !d.is_empty() && !d.starts_with('/')) {
+        return Err(Error::BadRequest(format!("the working directory '{dir}' is invalid, it needs to be an absolute path")));
+    }
+    if let Some(e) = strings(&body["Env"]).unwrap_or_default().iter().find(|e| e.is_empty() || e.starts_with('=')) {
+        return Err(Error::BadRequest(format!("invalid environment variable: {e}")));
+    }
     let host_opts = super::hostopts::from_host(host);
     super::hostopts::guest_lines(&host_opts).map_err(Error::BadRequest)?;
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
@@ -3275,7 +3308,10 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         entrypoint,
         cmd,
         env,
-        cwd: pick("WorkingDir", &image.config.working_dir),
+        cwd: match body["WorkingDir"].as_str() {
+            Some(dir) if !dir.is_empty() => super::changes::clean_path(dir),
+            _ => image.config.working_dir.clone(),
+        },
         user: pick("User", &image.config.user),
         auto_remove: host["AutoRemove"].as_bool().unwrap_or(false),
         privileged,
@@ -5587,6 +5623,18 @@ mod tests {
 
 
     #[test]
+    fn a_dropped_capability_stays_dropped_beside_all() {
+        let kept = |add: &[&str], drop: &[&str]| cap_names(caps_from(&json!({"CapAdd": add, "CapDrop": drop})).unwrap());
+        let without = kept(&["ALL"], &["SYS_ADMIN", "cap_net_admin"]);
+        assert_eq!(without.len(), CAPS.len() - 2);
+        assert!(!without.iter().any(|c| c == "CAP_SYS_ADMIN" || c == "CAP_NET_ADMIN"), "{without:?}");
+        assert_eq!(kept(&["ALL"], &["ALL"]).len(), CAPS.len());
+        assert_eq!(kept(&["CHOWN"], &["ALL"]), ["CAP_CHOWN"]);
+        assert_eq!(kept(&["SYS_ADMIN"], &["CHOWN"]).len(), DEFAULT_CAPS.len());
+        assert!(kept(&["NET_RAW"], &["NET_RAW"]).contains(&"CAP_NET_RAW".to_owned()));
+    }
+
+    #[test]
     fn entry_cmd_merge_matches_docker() {
         let image_entry: Vec<String> = vec!["/bin/echo".into()];
         let image_cmd: Vec<String> = vec!["hello-from-image".into()];
@@ -5601,6 +5649,9 @@ mod tests {
             (Some(&["a"]), None, &["a"], &[]),
             (Some(&["a"]), Some(&[]), &["a"], &[]),
             (Some(&["a"]), Some(&["x"]), &["a"], &["x"]),
+            // `--entrypoint ''`
+            (Some(&[""]), Some(&["x"]), &[], &["x"]),
+            (Some(&[""]), None, &[], &[]),
         ];
         for (i, (entry, cmd, want_entry, want_cmd)) in cases.iter().enumerate() {
             let entry = entry.map(|v| v.iter().map(|s| s.to_string()).collect());
@@ -5628,18 +5679,6 @@ mod tests {
     #[test]
     fn vm_platforms_report_the_guest_kernel() {
         assert_eq!(version()["KernelVersion"], GUEST_KERNEL);
-    }
-
-    #[test]
-    fn a_dropped_capability_stays_dropped_beside_all() {
-        let kept = |add: &[&str], drop: &[&str]| cap_names(caps_from(&json!({"CapAdd": add, "CapDrop": drop})).unwrap());
-        let without = kept(&["ALL"], &["SYS_ADMIN", "cap_net_admin"]);
-        assert_eq!(without.len(), CAPS.len() - 2);
-        assert!(!without.iter().any(|c| c == "CAP_SYS_ADMIN" || c == "CAP_NET_ADMIN"), "{without:?}");
-        assert_eq!(kept(&["ALL"], &["ALL"]).len(), CAPS.len());
-        assert_eq!(kept(&["CHOWN"], &["ALL"]), ["CAP_CHOWN"]);
-        assert_eq!(kept(&["SYS_ADMIN"], &["CHOWN"]).len(), DEFAULT_CAPS.len());
-        assert!(kept(&["NET_RAW"], &["NET_RAW"]).contains(&"CAP_NET_RAW".to_owned()));
     }
 
     #[test]

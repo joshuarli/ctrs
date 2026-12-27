@@ -401,6 +401,42 @@ fn a_container_is_kept_from_what_it_may_not_do() {
     });
 }
 
+/// What Docker refuses in a create, or takes in another way.
+#[test]
+fn a_create_is_read_as_docker_reads_it() {
+    in_namespaces("a_create_is_read_as_docker_reads_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let create = |body: &str| a.request("POST", "/containers/create?name=web", body.as_bytes()).unwrap();
+        let host = |more: &str| spec("exit 0", "").replace(r#""Binds":["v:/v"]"#, more);
+        for (body, why) in [
+            // Mounted over the root before it was entered: it was not seen.
+            (host(r#""Binds":["/tmp:/"]"#), "invalid specification: destination can't be '/'"),
+            (host(r#""Binds":["v:/.."]"#), "invalid specification: destination can't be '/'"),
+            (host(r#""Mounts":[{"Type":"bind","Source":"/tmp","Target":"/"}]"#), r#"invalid mount config for type \"bind\": invalid specification: destination can't be '/'"#),
+            (host(r#""Tmpfs":{"/":""}"#), "destination can't be '/'"),
+            // The second hid the first.
+            (host(r#""Binds":["v:/v","w:/v/"]"#), "Duplicate mount point: /v"),
+            (host(r#""Binds":["v:/v"],"Tmpfs":{"/v":""}"#), "Duplicate mount point: /v"),
+            (host(r#""Binds":["v:/v"],"Mounts":[{"Type":"volume","Source":"w","Target":"/v"}]"#), "Duplicate mount point: /v"),
+            (spec("exit 0", r#""WorkingDir":"src","#), "the working directory 'src' is invalid, it needs to be an absolute path"),
+            (spec("exit 0", r#""Env":["=x"],"#), "invalid environment variable: =x"),
+        ] {
+            let (status, said) = create(&body);
+            assert!(status == 400 && said.contains(why), "{body}: {status} {said}");
+        }
+        // An empty entrypoint is none, a user may be left out before the
+        // group, and paths may go up and down.
+        let program = r#""Entrypoint":[""],"User":":0","WorkingDir":"/v/../v/./","#;
+        a.ok("POST", "/containers/create?name=web", &spec("echo $PWD > in", program).replace("v:/v", "v:/w/../v/"));
+        a.ok("POST", "/containers/web/start", "");
+        assert!(a.ok("POST", "/containers/web/wait", "").contains(r#""StatusCode":0"#));
+        assert_eq!(std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/in")).unwrap(), "/v\n");
+        a.ok("DELETE", "/containers/web", "");
+        a.stop();
+    });
+}
+
 /// Of restarts of one container at the same time, some never returned: they
 /// waited for the end of the run that another had started.
 #[test]
