@@ -154,6 +154,15 @@ pub(super) fn reply(w: &mut UnixStream, result: Result<Value, Error>, ok: u16) -
     Ok(Next::KeepAlive)
 }
 
+/// 200 with no body, moby's answer where a handler has nothing to say.
+pub(super) fn reply_empty(w: &mut UnixStream, result: Result<(), Error>) -> io::Result<Next> {
+    match result {
+        Ok(()) => http::empty(w)?,
+        Err(e) => error(w, e)?,
+    }
+    Ok(Next::KeepAlive)
+}
+
 /// A response body and the layout moby writes it in.
 pub(super) struct Shaped {
     pub value: Value,
@@ -404,7 +413,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("POST", "wait") => return wait(req, engine, id, w),
             ("POST", "attach") => return attach(req, engine, id, w, r),
             ("GET", "logs") => return logs(req, engine, id, w),
-            ("POST", "resize") => return reply(w, resize(req, engine, id).map(|()| json!({})), 200),
+            ("POST", "resize") => return reply_empty(w, resize(req, engine, id)),
             ("POST", "exec") => return reply(w, exec_create(req, engine, id), 201),
             ("HEAD" | "GET", "archive") => return archive_get(req, engine, id, w),
             ("PUT", "archive") => return archive_put(req, engine, id, w, r),
@@ -431,7 +440,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
             ("POST", "start") => return exec_start(req, engine, id, w, r),
-            ("POST", "resize") => return reply(w, resize(req, engine, id).map(|()| json!({})), 200),
+            ("POST", "resize") => return reply_empty(w, resize(req, engine, id)),
             ("GET", "json") => return reply_shaped(w, engine.with_exec(id, exec_inspect), 200),
             _ => {}
         }
@@ -4899,7 +4908,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     if detach {
         // Nobody will read the output; let it drain on its own thread.
         std::thread::spawn(move || for _ in rx {});
-        http::no_content(w)?;
+        http::empty(w)?;
         return Ok(Next::KeepAlive);
     }
     http::hijack(w, req.header("Upgrade").is_some())?;

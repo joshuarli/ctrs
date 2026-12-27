@@ -755,6 +755,12 @@ pub fn no_content(w: &mut impl Write) -> io::Result<()> {
     respond(w, 204, "", b"")
 }
 
+/// Go's answer for a handler that writes nothing.
+pub fn empty(w: &mut impl Write) -> io::Result<()> {
+    head(w, 200, "Content-Length: 0\r\n")?;
+    w.flush()
+}
+
 pub fn not_modified(w: &mut impl Write) -> io::Result<()> {
     respond(w, 304, "", b"")
 }

@@ -145,7 +145,7 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
         a.ok("POST", "/containers/web/start", "");
         let change = |act: &str, net: &str, of: &str| {
             let (status, answer) = a.request("POST", &format!("/networks/{net}/{act}"), format!(r#"{{"Container":"{of}"}}"#).as_bytes()).expect("the engine is there");
-            assert!([204, 403, 404, 409, 500].contains(&status), "{answer}");
+            assert!([200, 403, 404, 409, 500].contains(&status), "{answer}");
         };
         let until = Instant::now() + Duration::from_secs(3);
         std::thread::scope(|s| {
@@ -1293,6 +1293,33 @@ fn an_exec_ends_although_a_program_it_started_runs_on() {
             std::thread::sleep(Duration::from_millis(100));
         }
         a.ok("DELETE", "/containers/busy?force=1", "");
+        a.stop();
+    });
+}
+
+/// dockerode takes another code than Docker's 200 for a failure, so its
+/// `network.connect` and `disconnect` failed though they had been done.
+#[test]
+fn what_has_nothing_to_say_answers_with_dockers_code() {
+    in_namespaces("what_has_nothing_to_say_answers_with_dockers_code", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/networks/create", r#"{"Name":"one"}"#);
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 60", "").replace("\"NetworkMode\":\"none\"", "\"NetworkMode\":\"bridge\""));
+        a.ok("POST", "/containers/web/start", "");
+        let exec = a.ok("POST", "/containers/web/exec", r#"{"Cmd":["/bin/sh","-c","sleep 5"],"Tty":true}"#);
+        let exec = exec.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap();
+        for (path, body) in [
+            ("/networks/one/connect", r#"{"Container":"web"}"#),
+            ("/networks/one/disconnect", r#"{"Container":"web"}"#),
+            ("/containers/web/resize?h=24&w=80", ""),
+            (&format!("/exec/{exec}/start"), r#"{"Detach":true,"Tty":true}"#),
+            (&format!("/exec/{exec}/resize?h=24&w=80"), ""),
+        ] {
+            let (status, answer) = a.request("POST", path, body.as_bytes()).unwrap();
+            assert!(status == 200 && answer.contains("Content-Length: 0\r\n") && answer.ends_with("\r\n\r\n"), "{path}: {answer}");
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
         a.stop();
     });
 }
