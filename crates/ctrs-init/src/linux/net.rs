@@ -572,6 +572,16 @@ impl Bridges {
         r
     }
 
+    /// Brings up the default network's bridge with its address, unless it is
+    /// there: nothing is on it yet. No container fails for want of it.
+    fn ensure_there(&mut self, name: &str, gateway: [u8; 4], prefix: u8) {
+        if !self.made.contains_key(name)
+            && let Err(e) = self.ensure(name, Some(gateway), prefix, None, None)
+        {
+            eprintln!("ctrs-init: the default network's bridge {name}: {e}");
+        }
+    }
+
     fn bring_up(&mut self, name: &str, gateway: Option<[u8; 4]>, prefix: u8, v6: Option<Ip6>, unmasked: Unmasked) -> io::Result<i32> {
         let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
         netlink::create_bridge(&mut nl, name)?;
@@ -736,6 +746,14 @@ pub fn remove_host_network() {
 pub const GW_PRIORITY: &str = "gwpriority";
 /// `netname=<network>`: the network's name, the last key of that choice.
 pub const NETWORK: &str = "netname";
+
+/// The default network's bridge, its address and prefix, when the host says
+/// them.
+fn default_bridge(opts: ctrs_proto::StrList<'_>) -> Option<(&str, [u8; 4], u8)> {
+    let (name, at) = ctrs_proto::net_opts::values(opts, ctrs_proto::net_opts::DEFAULT_BRIDGE).next()?.split_once(',')?;
+    let (gateway, prefix) = at.split_once('/')?;
+    Some((name, gateway.parse::<std::net::Ipv4Addr>().ok()?.octets(), prefix.parse().ok().filter(|p| *p <= 32)?))
+}
 
 /// The network's name, when the host says it.
 pub fn network_name(opts: ctrs_proto::StrList<'_>) -> Option<&str> {
@@ -980,6 +998,9 @@ fn subnet_of(addr: [u8; 4], prefix: u8) -> [u8; 4] {
 /// the interface nor the bridge gets it.
 pub fn attach(bridges: &mut Bridges, bridge: &str, host_ifname: &str, pid: libc::pid_t, ip: [u8; 4], prefix: u8, gateway: [u8; 4], mac: Option<[u8; 6]>, v6: Option<Ip6>, plug: Plug, opts: ctrs_proto::StrList<'_>, iface: &Iface<'_>) -> io::Result<()> {
     let unmasked = (plug.no_masquerade && !plug.no_ipv4).then(|| (subnet_of(ip, prefix), prefix));
+    if let Some((name, gateway, prefix)) = default_bridge(opts) {
+        bridges.ensure_there(name, gateway, prefix);
+    }
     let bridge_index = bridges.ensure(bridge, (plug.bridge_has_ipv4() && gateway != [0; 4]).then_some(gateway), prefix, v6, unmasked)?;
     let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
     plug_in(bridge_index, &netns, pid, host_ifname, ip, prefix, gateway, mac, v6, plug, opts, iface).map_err(|e| io::Error::new(e.kind(), format!("failed to add interface {host_ifname} to sandbox: {}", super::hostopts::errno_text(&e))))

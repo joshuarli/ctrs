@@ -3816,6 +3816,13 @@ impl Engine {
             // moby's Endpoint.Less orders them; see net::gateway_endpoints.
             opts.push(format!("{}={}", GW_PRIORITY, spec.gw_priority));
             opts.push(format!("{}={}", NETWORK_NAME, n.name));
+            // 172.17.0.1 is the engine host to many a container that is not
+            // on that network. Its own start brings it up as it is set.
+            if n.name != "bridge" && !spec.extra_networks.iter().any(|x| x.name == "bridge")
+                && let Some(b) = self.lock_networks().find("bridge").filter(|b| !b.no_ipv4 && !b.bridge_without_ipv4())
+            {
+                opts.push(format!("{}={},{}/{}", ctrs_proto::net_opts::DEFAULT_BRIDGE, b.bridge, super::network::ip_str(b.gateway), b.prefix));
+            }
         }
         if joined.is_none()
             && !spec.off_networks()

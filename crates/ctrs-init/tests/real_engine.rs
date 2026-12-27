@@ -1008,6 +1008,35 @@ fn a_container_leaves_its_first_network() {
     });
 }
 
+/// Many a Compose file names the host by the default bridge's gateway,
+/// 172.17.0.1. That address was there only while a container ran on the
+/// default bridge, so a connection to it from another network timed out.
+#[test]
+fn the_default_bridge_is_there_beside_another_network() {
+    in_namespaces("the_default_bridge_is_there_beside_another_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/networks/create", r#"{"Name":"shop"}"#);
+        let told = a.ok("GET", "/networks/bridge", "");
+        let gateway = told.split_once(r#""Gateway":""#).unwrap().1.split('"').next().unwrap();
+        let is_there = || std::fs::read_to_string("/proc/net/fib_trie").unwrap().contains(&format!("|-- {gateway}\n"));
+        let start = |name: &str, net: &str| {
+            a.ok("POST", &format!("/containers/create?name={name}"), &spec("sleep 60", "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{net}""#)));
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        };
+        start("alone", "none");
+        assert!(!is_there(), "nothing asked for a network yet");
+        start("web", "shop");
+        assert!(is_there(), "{gateway}");
+        // A container on it takes the bridge as it is, and so does the next.
+        start("old", "bridge");
+        a.ok("DELETE", "/containers/old?force=1", "");
+        a.ok("POST", "/containers/web/restart?t=0", "");
+        assert!(is_there(), "{gateway} after the last container left it");
+        a.stop();
+    });
+}
+
 /// An internal network is cut off, yet a published port of a container on it
 /// was open to everyone who reaches the host. Docker publishes none there,
 /// until the container is on another network too.

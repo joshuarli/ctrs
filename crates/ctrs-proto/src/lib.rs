@@ -706,6 +706,10 @@ pub mod net_opts {
     /// IPv4 gateway): the bridge gets no IPv4 address; a gateway, if there
     /// is one, is only the containers' default route.
     pub const BRIDGE_NO_IPV4: &str = "bridgenoipv4";
+    /// `defaultbridge=ctrs0,172.17.0.1/16`: the default network's bridge
+    /// with its address, given to a container on other networks alone: the
+    /// guest makes it if it isn't there, as in Docker it always is.
+    pub const DEFAULT_BRIDGE: &str = "defaultbridge";
     /// `hostloopback=init`: TCP connections that processes in the named
     /// child of the container's cgroup make to 127.0.0.0/8 reach the engine
     /// host's loopback instead of the container's: the Mac's 127.0.0.1, or
