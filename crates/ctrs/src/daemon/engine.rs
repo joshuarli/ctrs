@@ -3006,6 +3006,12 @@ impl Engine {
         Ok(image_named(self.store.images()?, name))
     }
 
+    /// Whether `name` is the start of more than one image's ID.
+    pub fn is_ambiguous(&self, name: &str) -> io::Result<bool> {
+        let images = self.store.images()?;
+        Ok(image_named(images.clone(), name).is_none() && !images_with_id(&images, name).is_empty())
+    }
+
     fn lock_unpacking(&self) -> MutexGuard<'_, Unpacking> {
         self.unpacking.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -3218,6 +3224,14 @@ impl Engine {
             .into_iter()
             .collect(),
         )
+    }
+
+    /// What each volume takes on disk, by name. Wakes the VM; None if it
+    /// does not answer in time.
+    pub fn volume_sizes(&self) -> Option<HashMap<String, u64>> {
+        let vm = self.vm().ok()?;
+        let lines = self.measure_usage(&vm, Duration::from_secs(120))?;
+        Some(lines.iter().filter_map(|l| l.strip_prefix("v ")?.split_once(' ')).filter_map(|(name, bytes)| Some((name.to_owned(), bytes.parse().ok()?))).collect())
     }
 
     /// What the guest's layers, containers and volumes take on disk, as the
@@ -3935,7 +3949,7 @@ impl Engine {
         self.emit("image", action, id, attrs, None);
     }
 
-    /// The event after a prune of `typ` (`container`, `network`), which
+    /// The event after a prune of `typ` (`container`, `network`, `volume`), which
     /// names nothing but the bytes it freed.
     pub fn emit_prune(&self, typ: &'static str, reclaimed: u64) {
         let mut attrs = serde_json::Map::new();
@@ -4258,10 +4272,20 @@ impl Engine {
         Ok(n)
     }
 
+    /// The name of the network a client means by `key`, which it is itself
+    /// if there is none.
+    pub fn network_name(&self, key: &str) -> Result<String, Error> {
+        match self.lock_networks().asked(key) {
+            Ok(n) => Ok(n.name.clone()),
+            Err(e) if e.contains(" is ambiguous ") => Err(Error::BadRequest(e)),
+            Err(_) => Ok(key.to_owned()),
+        }
+    }
+
     /// `DELETE /networks/{id}`: the network goes, and with it its bridge in
     /// the guest (addresses, routes, DNS, the IPv6 NAT rule), if the VM is up.
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
-        let n = self.lock_networks().find(key).cloned();
+        let n = self.lock_networks().asked(key).ok().cloned();
         let removed = {
             let mut file = self.network_records.hold();
             let mut nets = self.lock_networks();
@@ -5938,24 +5962,31 @@ fn valid_container_name(n: &str) -> bool {
 
 /// The image `name` means: a name, an ID, or `name@digest` and
 /// `name:tag@digest` by the platform manifest's digest or the index's it was
-/// pulled by.
-/// The image a name, a tag or an id names. An id is the config's digest,
-/// or the manifest's or index's, which buildx's default driver reports as
-/// the image id (`docker run $(docker build -q .)`); its hex may be cut
-/// to 12 characters or more, as Docker allows.
+/// pulled by. A name comes before an ID that looks like it.
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     let reference = ctrs_image::Reference::parse(name).ok();
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
-    let is_id = |digest: &str| digest == name || digest.strip_prefix("sha256:").is_some_and(|h| name.len() >= 12 && h.starts_with(name.strip_prefix("sha256:").unwrap_or(name)));
-    images.into_iter().find(|i| {
-        i.name == short
-            || i.name == name
-            || reference.as_ref().is_some_and(|r| i.matches(r))
-            || is_id(&i.config_digest)
-            || is_id(&i.digest)
-            || i.index_digest.as_deref().is_some_and(is_id)
-            || i.root.as_deref().is_some_and(is_id)
-    })
+    let named = images.iter().position(|i| i.name == short || i.name == name || reference.as_ref().is_some_and(|r| i.matches(r)));
+    let found = named.or_else(|| match images_with_id(&images, name)[..] {
+        [] => None,
+        [first, ref rest @ ..] => rest.iter().all(|other| other.0 == first.0 || images[other.1].same_image(&images[first.1])).then_some(first.1),
+    })?;
+    images.into_iter().nth(found)
+}
+
+/// The digests that begin with the ID `id`, each with the place of its
+/// image. An ID is the config's digest, or the manifest's or index's, which
+/// buildx's default driver reports as the image id (`docker run $(docker
+/// build -q .)`); its hex may be cut to 4 characters or more, as Docker
+/// allows.
+fn images_with_id<'a>(images: &'a [Image], id: &str) -> Vec<(&'a str, usize)> {
+    let hex = id.strip_prefix("sha256:").unwrap_or(id);
+    if hex.len() < 4 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Vec::new();
+    }
+    let digests = |i: &'a Image| [Some(&i.config_digest), Some(&i.digest), i.index_digest.as_ref(), i.root.as_ref()].into_iter().flatten();
+    let with = |(at, i): (usize, &'a Image)| digests(i).filter(|d| d.strip_prefix("sha256:").is_some_and(|h| h.starts_with(hex))).map(move |d| (d.as_str(), at)).collect::<Vec<_>>();
+    images.iter().enumerate().flat_map(with).collect()
 }
 
 #[cfg(test)]
@@ -7141,6 +7172,28 @@ mod record_compat_tests {
         image
     }
 
+    /// `docker volume prune -a` forgot where an NFS share is, and without
+    /// `-a` it left what `docker volume create` had made without a name.
+    #[test]
+    fn a_prune_keeps_a_volume_with_options_and_takes_one_without_a_name() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-options-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = engine(&root);
+        let create = |body: Value| {
+            let r = super::super::http::Request::internal("POST", "/volumes/create", &[], body.to_string().into_bytes());
+            super::super::api::volume_create(&r, &engine).unwrap()["Name"].as_str().unwrap().to_owned()
+        };
+        create(json!({"Name": "named"}));
+        create(json!({"Name": "nfs", "DriverOpts": {"type": "nfs", "o": "addr=192.0.2.1", "device": ":/share"}}));
+        let unnamed = create(json!({"Labels": {"a": "b"}}));
+        assert_eq!(engine.volume_get(&unnamed).unwrap().labels, json!({"a": "b", "com.docker.volume.anonymous": ""}));
+        assert_eq!(prune(&engine, "volumes", "{}").unwrap()["VolumesDeleted"], json!([unnamed]));
+        assert_eq!(prune(&engine, "volumes", r#"{"all":["true"]}"#).unwrap()["VolumesDeleted"], json!(["named"]));
+        assert!(engine.volume_get("nfs").is_some());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Ports that are exposed and not published were nowhere to be seen, so
     /// a proxy that looks for a service's port, as Traefik does, found none.
     #[test]
@@ -7728,8 +7781,28 @@ mod image_named_tests {
             assert_eq!(found(n).as_deref(), Some("web:latest"), "{n}");
         }
         assert!(found(&format!("sha256:{}", "e".repeat(64))).is_some_and(|n| n.starts_with("sha256:d")));
-        assert_eq!(found("aaaa"), None, "shorter than 12 is no id");
+        assert_eq!(found("aaa"), None, "shorter than 4 is no id");
         assert_eq!(found("ffffffffffff"), None);
+    }
+
+    /// `docker rmi 4bcf` found no image: an ID had to have 12 characters.
+    #[test]
+    fn a_short_id_names_one_image_and_a_name_comes_first() {
+        let digest = |start: &str| format!("sha256:{start}{}", "0".repeat(64 - start.len()));
+        let images = vec![
+            image("web:latest", &digest("cafe1"), &digest("beef1"), None),
+            image("web:old", &digest("cafe1"), &digest("beef2"), None),
+            image("db:latest", &digest("face1"), &digest("beef3"), None),
+            image("cafe:latest", &digest("12345"), &digest("67890"), None),
+        ];
+        let found = |n: &str| super::image_named(images.clone(), n).map(|i| i.name);
+        assert_eq!(found("face").as_deref(), Some("db:latest"));
+        assert_eq!(found("sha256:face").as_deref(), Some("db:latest"));
+        assert_eq!(found("cafe").as_deref(), Some("cafe:latest"));
+        assert_eq!(found("cafe1").as_deref(), Some("web:latest"), "two names of one ID");
+        assert_eq!(found("beef"), None, "the start of several images' IDs");
+        assert_eq!(found("beef3").as_deref(), Some("db:latest"));
+        assert_eq!((found("FACE"), found("face2")), (None, None));
     }
 }
 

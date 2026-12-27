@@ -870,6 +870,8 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
         let exec = || a.ok("POST", "/containers/web/exec", r#"{"Cmd":["true"],"AttachStdout":true}"#).split('"').nth(3).unwrap().to_owned();
         let (first, second) = (exec(), exec());
         a.ok("POST", "/containers/web/pause", "");
+        let info = a.ok("GET", "/info", "");
+        assert!(info.contains(r#""ContainersPaused":1,"ContainersRunning":0,"#), "{info}");
         says(&format!("/exec/{first}/start"), 409, "is paused, unpause the container before exec");
         a.ok("POST", "/containers/web/unpause", "");
         a.ok("POST", &format!("/exec/{first}/start"), "{}");
@@ -1007,6 +1009,14 @@ fn a_disk_is_listed_as_docker_lists_it() {
         }
         assert!(disk.contains(r#""Name":"unused""#) && !disk.contains("elsewhere") && !disk.contains(r#""Size":-1"#), "{disk}");
         assert!(disk.contains(r#""RefCount":0,"Size":0"#) || disk.contains(r#""Size":0,"RefCount":0"#), "{disk}");
+        // A prune said that it freed nothing, whatever it took.
+        a.ok("POST", "/containers/create?name=writer", &spec("i=0; while [ $i -lt 99999 ]; do i=$((i + 1)); echo 0123456789; done > /v/a", ""));
+        a.ok("POST", "/containers/writer/start", "");
+        a.ok("POST", "/containers/writer/wait", "");
+        a.ok("POST", "/containers/prune", "");
+        let pruned = a.ok("POST", "/volumes/prune?filters=%7B%22all%22:%5B%22true%22%5D%7D", "");
+        let freed: u64 = pruned.split(r#""SpaceReclaimed":"#).nth(1).and_then(|n| n.split(['}', ',']).next()).unwrap().parse().unwrap();
+        assert!((1_099_989..1_300_000).contains(&freed), "{pruned}");
         a.stop();
     });
 }

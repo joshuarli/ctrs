@@ -791,13 +791,13 @@ fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error
     if let Some(e) = super::engine::endpoint_settings_error(endpoint.driver_opts.as_ref()) {
         return Err(Error::BadRequest(e));
     }
-    engine.connect(network, container, endpoint)?;
+    engine.connect(&engine.network_name(network)?, container, endpoint)?;
     Ok(Value::Null)
 }
 
 fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
     let b = request::read(req, &request::NETWORK_DISCONNECT)?;
-    engine.disconnect(network, b["Container"].as_str().unwrap_or_default())?;
+    engine.disconnect(&engine.network_name(network)?, b["Container"].as_str().unwrap_or_default())?;
     Ok(Value::Null)
 }
 

@@ -731,6 +731,20 @@ impl Networks {
             .or_else(|| self.list.iter().find(|n| key.len() >= 6 && n.id.starts_with(key)))
     }
 
+    /// The network a client means by `key`: a name, an ID, or the start of
+    /// one network's ID.
+    pub fn asked(&self, key: &str) -> Result<&Network, String> {
+        let key = if key == "default" || key.is_empty() { "bridge" } else { key };
+        if let Some(n) = self.list.iter().find(|n| n.name == key || n.id == key) {
+            return Ok(n);
+        }
+        match self.list.iter().filter(|n| n.id.starts_with(key)).collect::<Vec<_>>()[..] {
+            [n] => Ok(n),
+            [] => Err(format!("network {key} not found")),
+            ref several => Err(format!("network {key} is ambiguous ({} matches found based on ID prefix)", several.len())),
+        }
+    }
+
     fn find_mut(&mut self, name: &str) -> Option<&mut Network> {
         self.list.iter_mut().find(|n| n.name == name)
     }
@@ -843,12 +857,12 @@ impl Networks {
     /// Removes those of `names` that are still there and unused, and returns
     /// them.
     pub fn remove_unused(&mut self, names: &[String]) -> Vec<Network> {
-        names.iter().filter_map(|n| self.remove(n).ok()).collect()
+        names.iter().filter_map(|name| self.list.iter().any(|n| n.name == *name).then(|| self.remove(name).ok())?).collect()
     }
 
     /// Takes an unused network of the user's off the list.
     pub fn remove(&mut self, key: &str) -> Result<Network, String> {
-        let name = self.find(key).map(|n| n.name.clone()).ok_or_else(|| format!("network {key} not found"))?;
+        let name = self.asked(key)?.name.clone();
         let n = self.find_mut(&name).expect("found");
         if n.builtin() {
             return Err(format!("{name} is a pre-defined network and cannot be removed"));
@@ -1202,6 +1216,27 @@ mod tests {
         assert_eq!(got, ["fd00:7::40", "fd00:7::41", "fd00:7::42", "fd00:7::43"]);
         assert!(n.allocate6("ranged", None, &[]).unwrap_err().contains("no free IPv6 address"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `docker network rm 3b7` found none: it took six characters, and then
+    /// the first network that had them.
+    #[test]
+    fn the_start_of_an_id_names_a_network_when_it_is_the_only_one() {
+        let (mut n, root) = nets();
+        for (name, id) in [("one", "abc1"), ("two", "abc2"), ("abc3", "ffff")] {
+            n.create(name, Settings::default()).unwrap();
+            n.find_mut(name).unwrap().id = format!("{id}{}", "0".repeat(60));
+        }
+        let name = |n: &Networks, key: &str| n.asked(key).map(|n| n.name.clone());
+        assert_eq!(name(&n, "abc2").as_deref(), Ok("two"));
+        assert_eq!(name(&n, "abc3").as_deref(), Ok("abc3"));
+        assert_eq!(name(&n, "abc"), Err("network abc is ambiguous (2 matches found based on ID prefix)".into()));
+        assert!(n.remove("abc").is_err());
+        assert_eq!(name(&n, "abc4"), Err("network abc4 not found".into()));
+        assert_eq!(n.remove("ff").unwrap().name, "abc3");
+        assert!(n.remove_unused(&["abc1".to_owned()]).is_empty(), "a prune goes by names alone");
+        assert_eq!(name(&n, "default").as_deref(), Ok("bridge"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

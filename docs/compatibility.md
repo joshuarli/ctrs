@@ -198,7 +198,7 @@ these results do not establish native-client support.
 | Fixed published port beside another program's listener in the other address form | verified | e2e `port-shared-with-wildcard`, `port-shared-with-address` | refused with the holder named, as Docker refuses it |
 | Volume create, inspect, list filters, remove, in-use refusal, prune | verified | e2e `vol-*`, `filter-volume-*` | `Mountpoint` stays under `/var/lib/ctrs/volumes`, the real path on a Linux host; a new volume takes over a directory already there under its name, with its data |
 | Volume drivers other than local | refused | `api.rs` `volume_create` | |
-| `/_ping`, `/version`, `/info`, `/auth` | verified | e2e engine section, `login*`; compat-semantics `ping-*`, `info-swarm-inactive` | `/info` `ContainersPaused` always 0; `Swarm.LocalNodeState` is `inactive` |
+| `/_ping`, `/version`, `/info`, `/auth` | verified | e2e engine section, `login*`; compat-semantics `ping-*`, `info-swarm-inactive` | `Swarm.LocalNodeState` is `inactive` |
 | API ready when the socket accepts | verified | compose `*-api-ready-contract` | |
 | A request for an API version outside 1.40–1.54 | verified | `http::version_tests`; compat-semantics `api-version-*` | refused in moby's words (JSON 400; plain text below 1.24) |
 | Each API version's request and response, 1.40–1.54 | verified | compat-semantics `api` section (99 checks against the reference at 1.47 to 1.54) | responses are written in moby's field order; older behaviour is kept behind each version, as moby keeps it |

@@ -568,8 +568,9 @@ fn info(req: &Request, engine: &Engine) -> Value {
 }
 
 fn info_fields(engine: &Engine) -> Value {
-    let states = engine.each(|c| Some(c.status));
-    let running = states.iter().filter(|s| **s == Status::Running).count();
+    let states = engine.each(|c| Some((c.status, c.paused)));
+    let count = |paused: bool| states.iter().filter(|s| **s == (Status::Running, paused)).count();
+    let (running, paused) = (count(false), count(true));
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
     let guest = engine.guest_stats();
     let mem_total = guest.as_ref().map_or_else(|| engine.memory().0, |s| s.mem_total_kib * 1024);
@@ -580,8 +581,8 @@ fn info_fields(engine: &Engine) -> Value {
         "Name": "ctrs",
         "Containers": states.len(),
         "ContainersRunning": running,
-        "ContainersPaused": 0,
-        "ContainersStopped": states.len() - running,
+        "ContainersPaused": paused,
+        "ContainersStopped": states.len() - running - paused,
         "Images": images,
         "Driver": "overlayfs",
         "ServerVersion": env!("CARGO_PKG_VERSION"),
@@ -831,7 +832,11 @@ pub(super) fn no_such_image(name: &str) -> Error {
 /// and one that names nothing here is [`no_such_image`].
 pub(super) fn find_image(engine: &Engine, name: &str) -> Result<ctrs_image::Image, Error> {
     Reference::check_any(name).map_err(|e| Error::BadRequest(e.to_string()))?;
-    engine.image(name)?.ok_or_else(|| no_such_image(name))
+    match engine.image(name)? {
+        Some(i) => Ok(i),
+        None if engine.is_ambiguous(name)? => Err(Error::NotFound("ambiguous reference".into())),
+        None => Err(no_such_image(name)),
+    }
 }
 
 /// What a pull of `from` with `tag` fetches, as moby's image create
@@ -2775,13 +2780,21 @@ fn no_volume_plugin(name: &str, driver: &str) -> Error {
 
 const NOT_A_SWARM_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
 
-fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
+pub(super) fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let body: Value = request::read(req, &request::VOLUME_CREATE)?;
     if !body["ClusterVolumeSpec"].is_null() && req.api_at_least("1.42") {
         return Err(Error::Unavailable(NOT_A_SWARM_MANAGER.into()));
     }
+    let mut labels = body["Labels"].clone();
     let name = match body["Name"].as_str().unwrap_or("") {
-        "" => super::engine::random_hex(32),
+        "" => {
+            // An anonymous one, which a prune takes.
+            if !labels.is_object() {
+                labels = json!({});
+            }
+            labels[super::volumes::ANONYMOUS_LABEL] = "".into();
+            super::engine::random_hex(32)
+        }
         n => n.to_owned(),
     };
     match body["Driver"].as_str().unwrap_or("local") {
@@ -2789,12 +2802,13 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         d => return Err(no_volume_plugin(&name, d)),
     }
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(|e| Error::BadRequest(format!("create {name}: {e}")))?;
-    let v = engine.volume_ensure_with(&name, body["Labels"].clone(), options)?;
+    let v = engine.volume_ensure_with(&name, labels, options)?;
     Ok(volume_json(&v))
 }
 
 /// Docker's default prune: anonymous volumes no container uses.
-/// `all=true` takes named ones too.
+/// `all=true` takes named ones too. One with driver options stays in either
+/// case: its data is elsewhere, and only this says where.
 pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["label", "label!", "all"])?;
     // Go's ParseBool, for this filter alone.
@@ -2809,13 +2823,18 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
     let unused: Vec<String> = engine
         .volume_list()
         .into_iter()
-        .filter(|v| (all || v.anonymous) && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
+        .filter(|v| all || v.anonymous || !v.labels[super::volumes::ANONYMOUS_LABEL].is_null())
+        .filter(|v| v.options.as_ref().is_none_or(|o| o.is_empty()))
+        .filter(|v| f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
+    let sizes = if unused.is_empty() { None } else { engine.volume_sizes() };
     // A container may have come to one meanwhile: it stays, and is not named.
     let deleted = engine.volumes_delete(&unused);
     engine.wait_deleted(&deleted);
-    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
+    let reclaimed: u64 = deleted.iter().filter_map(|name| sizes.as_ref()?.get(name)).sum();
+    engine.emit_prune("volume", reclaimed);
+    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": reclaimed}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
@@ -4502,7 +4521,7 @@ fn networks(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
 
 /// `GET /networks/{id}`, with the IPAM `Status` from API 1.52.
 fn network_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, Error> {
-    let n = engine.lock_net().find(key).cloned().ok_or_else(|| Error::NotFound(format!("network {key} not found")))?;
+    let n = engine.lock_net().asked(key).cloned().map_err(net_error)?;
     let mut v = network_json(engine, &n, true);
     if req.api_at_least("1.52") {
         v["Status"] = ipam_status(&n, &engine.network_members(&n.name));
