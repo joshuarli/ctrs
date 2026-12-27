@@ -1324,6 +1324,74 @@ fn what_has_nothing_to_say_answers_with_dockers_code() {
     });
 }
 
+/// The `docker` command looks for the detach keys itself, and libraries leave
+/// it to the engine, where they went to the shell. And a client that starts a
+/// terminal's exec without saying `Tty` reads frames, as Docker sends it.
+#[test]
+fn a_library_detaches_from_a_terminal_and_reads_frames_where_docker_sends_them() {
+    in_namespaces("a_library_detaches_from_a_terminal_and_reads_frames_where_docker_sends_them", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let script = "while read x; do echo got $x; done; sleep 60";
+        a.ok("POST", "/containers/create?name=web", &spec(script, r#""Tty":true,"OpenStdin":true,"StdinOnce":true,"#));
+        a.ok("POST", "/containers/web/start", "");
+        let open = |path: &str, body: &str| {
+            let mut client = UnixStream::connect(&a.socket).unwrap();
+            client.set_read_timeout(Some(WAIT)).unwrap();
+            write!(client, "POST {path} HTTP/1.1\r\nHost: ctrs\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                client.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            (client, String::from_utf8(head).unwrap())
+        };
+        let exec = |tty: bool, more: &str, script: &str| {
+            let made = a.ok("POST", "/containers/web/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{script}"],"AttachStdin":true,"AttachStdout":true,"AttachStderr":true,"Tty":{tty}{more}}}"#));
+            made.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned()
+        };
+        let rest = |mut client: UnixStream| {
+            let mut said = Vec::new();
+            client.read_to_end(&mut said).unwrap();
+            String::from_utf8(said).unwrap()
+        };
+
+        for (path, keys) in [("/containers/web/attach?stream=1&stdin=1&stdout=1", "\x10\x11"), ("/containers/web/attach?stream=1&stdin=1&stdout=1&detachKeys=ctrl-a,x", "\x01x")] {
+            let (mut client, head) = open(path, "");
+            assert!(head.contains("application/vnd.docker.raw-stream"), "{head}");
+            client.write_all(b"\x10one\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            client.write_all(keys.as_bytes()).unwrap();
+            let said = rest(client);
+            assert!(said.contains("got \u{10}one\r\n"), "{said:?}");
+            assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Running":true"#));
+        }
+        for more in ["", r#","DetachKeys":"ctrl-a,x""#] {
+            let id = exec(true, more, "read x; echo got $x; sleep 60");
+            let (mut client, _) = open(&format!("/exec/{id}/start"), r#"{"Tty":true}"#);
+            client.write_all(if more.is_empty() { b"\x10\x11" } else { b"\x01x" }).unwrap();
+            assert!(!rest(client).contains("got"));
+            assert!(a.ok("GET", &format!("/exec/{id}/json"), "").contains(r#""Running":true"#));
+        }
+        let events = a.ok("GET", &format!("/events?since=1&until={}", now_secs() + 1), "");
+        assert_eq!((events.matches(r#""Action":"detach""#).count(), events.matches(r#""Action":"exec_detach""#).count()), (2, 2), "{events}");
+
+        for (made, asked, kind, says) in [
+            (true, false, "multiplexed", "\u{1}\0\0\0\0\0\0\u{5}out\r\n"),
+            (true, true, "raw", "out\r\n"),
+            (false, false, "multiplexed", "\u{1}\0\0\0\0\0\0\u{4}out\n"),
+            (false, true, "raw", "out\n"),
+        ] {
+            let (client, head) = open(&format!("/exec/{}/start", exec(made, "", "echo out")), &format!(r#"{{"Tty":{asked}}}"#));
+            assert!(head.contains(&format!("application/vnd.docker.{kind}-stream")), "{head}");
+            assert_eq!(rest(client), says, "made with {made}, asked with {asked}");
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// Libraries attach with `logs` for what a program said before, and without
 /// `stream` when that is all they want: docker-py's `attach(logs=True)` never
 /// came back, and nobody was ever sent what was said before.

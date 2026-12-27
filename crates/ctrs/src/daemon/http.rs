@@ -817,10 +817,13 @@ pub fn end(w: &mut impl Write) -> io::Result<()> {
 /// Hijacks the connection for Docker's raw stream (`attach`, `exec start`).
 /// Like moby, it answers `101 UPGRADED` only when the client sent an
 /// `Upgrade` header and `200 OK` otherwise, without a persistence header
-/// either way. The output frames follow until the connection closes.
-pub fn hijack(w: &mut impl Write, upgrade_requested: bool) -> io::Result<()> {
+/// either way. The output follows until the connection closes. An answer to
+/// an upgrade says whether it is framed (`mux`), which Go's client asks for;
+/// moby says so from API 1.42.
+pub fn hijack(w: &mut impl Write, upgrade_requested: bool, mux: bool) -> io::Result<()> {
     if upgrade_requested {
-        head_with(w, 101, "Content-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n", "")?;
+        let kind = if mux { "multiplexed" } else { "raw" };
+        head_with(w, 101, &format!("Content-Type: application/vnd.docker.{kind}-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n"), "")?;
     } else {
         head_with(w, 200, "Content-Type: application/vnd.docker.raw-stream\r\n", "")?;
     }
@@ -844,14 +847,20 @@ mod tests {
     #[test]
     fn hijack_answers_101_only_when_the_client_asked_to_upgrade() {
         let mut upgraded = Vec::new();
-        hijack(&mut upgraded, true).unwrap();
+        hijack(&mut upgraded, true, false).unwrap();
         let upgraded = String::from_utf8(upgraded).unwrap();
         assert!(upgraded.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{upgraded}");
         assert!(upgraded.contains("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n"), "{upgraded}");
+        assert!(upgraded.contains("\r\nContent-Type: application/vnd.docker.raw-stream\r\n"), "{upgraded}");
         assert!(upgraded.ends_with("\r\n\r\n"), "{upgraded}");
 
+        let mut framed = Vec::new();
+        hijack(&mut framed, true, true).unwrap();
+        let framed = String::from_utf8(framed).unwrap();
+        assert!(framed.contains("\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n"), "{framed}");
+
         let mut plain = Vec::new();
-        hijack(&mut plain, false).unwrap();
+        hijack(&mut plain, false, true).unwrap();
         let plain = String::from_utf8(plain).unwrap();
         assert!(plain.starts_with("HTTP/1.1 200 OK\r\n"), "{plain}");
         assert!(plain.contains("\r\nContent-Type: application/vnd.docker.raw-stream\r\n"), "{plain}");
