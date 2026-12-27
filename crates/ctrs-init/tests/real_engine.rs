@@ -470,6 +470,23 @@ fn a_command_works_beside_hundreds_of_followed_logs() {
     });
 }
 
+/// A host may give the engine no memory controller, as a container or a
+/// session of its own often does. What asks for no limit works there.
+#[test]
+fn what_sets_no_limit_needs_no_controller() {
+    in_namespaces("what_sets_no_limit_needs_no_controller", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "ctrs-real-limits");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=c", &spec("exec sleep 60", "").replace("\"NetworkMode\"", "\"ShmSize\":33554432,\"NetworkMode\""));
+        a.ok("POST", "/containers/c/start", "");
+        a.ok("POST", "/containers/c/update", r#"{"RestartPolicy": {"Name": "unless-stopped"}}"#);
+        let now = a.ok("GET", "/containers/c/json", "");
+        assert!(now.contains(r#""ShmSize":33554432"#) && now.contains("unless-stopped"), "{now}");
+        a.ok("DELETE", "/containers/c?force=1", "");
+        a.stop();
+    });
+}
+
 /// The agent was killed while an exec began in a container that a commit had
 /// paused: the program stood still with the agent's connection open, so the
 /// engine waited for the agent's answers for good, with every request.

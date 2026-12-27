@@ -28,7 +28,10 @@ pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
     if !l.cpuset_mems.is_empty() {
         write("cpuset.mems", l.cpuset_mems.list())?;
     }
-    write("memory.max", if l.memory_max == 0 { "max".into() } else { l.memory_max.to_string() })?;
+    // The kernel's own value for what is not limited. Without its controller,
+    // as on a host that gives none to the engine, there is nothing to undo.
+    let limit = |file: &str, set: bool, value: String| if set || dir.join(file).exists() { write(file, value) } else { Ok(()) };
+    limit("memory.max", l.memory_max > 0, if l.memory_max == 0 { "max".into() } else { l.memory_max.to_string() })?;
     let swap = match l.swap {
         Swap::Unset => None,
         Swap::Unlimited => Some("max".to_owned()),
@@ -41,11 +44,11 @@ pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
     {
         write("memory.swap.max", v)?;
     }
-    write("memory.low", l.memory_low.to_string())?;
+    limit("memory.low", l.memory_low > 0, l.memory_low.to_string())?;
     let period = if l.cpu_period == 0 { 100_000 } else { l.cpu_period };
-    write("cpu.max", if l.cpu_quota == 0 { format!("max {period}") } else { format!("{} {period}", l.cpu_quota) })?;
-    write("cpu.weight", if l.cpu_weight == 0 { "100".into() } else { l.cpu_weight.clamp(1, 10_000).to_string() })?;
-    write("pids.max", if l.pids_max == 0 { "max".into() } else { l.pids_max.to_string() })?;
+    limit("cpu.max", l.cpu_quota > 0 || l.cpu_period > 0, if l.cpu_quota == 0 { format!("max {period}") } else { format!("{} {period}", l.cpu_quota) })?;
+    limit("cpu.weight", l.cpu_weight > 0, if l.cpu_weight == 0 { "100".into() } else { l.cpu_weight.clamp(1, 10_000).to_string() })?;
+    limit("pids.max", l.pids_max > 0, if l.pids_max == 0 { "max".into() } else { l.pids_max.to_string() })?;
     Ok(())
 }
 
