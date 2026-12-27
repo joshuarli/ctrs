@@ -61,8 +61,8 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
             if let Some(rest) = p.strip_prefix("/networks/") {
                 let (id, action) = rest.split_once('/')?;
                 return Some(match (m, action) {
-                    ("POST", "connect") => reply(w, connect(req, engine, id), 200),
-                    ("POST", "disconnect") => reply(w, disconnect(req, engine, id), 200),
+                    ("POST", "connect") => super::api::reply_empty(w, connect(req, engine, id)),
+                    ("POST", "disconnect") => super::api::reply_empty(w, disconnect(req, engine, id)),
                     _ => return None,
                 });
             }
@@ -776,7 +776,7 @@ fn search(req: &Request) -> Result<Value, Error> {
 
 /// `POST /networks/{id}/connect`. Before API 1.54 moby drops the
 /// endpoint's `MacAddress`, which it took but never applied.
-fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
+fn connect(req: &Request, engine: &Engine, network: &str) -> Result<(), Error> {
     let b = request::read(req, &request::NETWORK_CONNECT)?;
     let container = b["Container"].as_str().unwrap_or_default();
     let mut endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
@@ -791,14 +791,12 @@ fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error
     if let Some(e) = super::engine::endpoint_settings_error(endpoint.driver_opts.as_ref()) {
         return Err(Error::BadRequest(e));
     }
-    engine.connect(&engine.network_name(network)?, container, endpoint)?;
-    Ok(Value::Null)
+    engine.connect(&engine.network_name(network)?, container, endpoint)
 }
 
-fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
+fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<(), Error> {
     let b = request::read(req, &request::NETWORK_DISCONNECT)?;
-    engine.disconnect(&engine.network_name(network)?, b["Container"].as_str().unwrap_or_default())?;
-    Ok(Value::Null)
+    engine.disconnect(&engine.network_name(network)?, b["Container"].as_str().unwrap_or_default())
 }
 
 /// The bounds `since` and `until` give, as moby's `getEvents` reads them:

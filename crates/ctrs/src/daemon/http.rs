@@ -419,8 +419,8 @@ fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Re
 
 /// Reads the next request on a connection. `Ok(None)` is a clean close,
 /// and the answer once a response has said `Connection: close`. When
-/// `stream(method, path)` is true the body stays unread: the handler reads
-/// it through [`Body`].
+/// `stream` is true of the request, whose body is empty yet, the body stays
+/// unread: the handler reads it through [`Body`].
 ///
 /// A request for an API version above [`API_VERSION`] is answered here
 /// with Docker's 400, and the next request is read. Its body is read and
@@ -431,7 +431,7 @@ fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Re
 /// and sends nothing must not hold the thread forever. The body and any
 /// upgraded stream keep no deadline, so legitimate long-running or idle
 /// streams (exec, attach) are never cut.
-pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: impl Fn(&str, &str) -> bool) -> io::Result<Option<Request>> {
+pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: impl Fn(&Request) -> bool) -> io::Result<Option<Request>> {
     loop {
         if PERSISTENCE.get() == Persistence::Closing {
             return Ok(None);
@@ -461,8 +461,8 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
                 (percent_decode(k), percent_decode(v))
             })
             .collect();
-        let streamed = stream(&method, path);
         let mut req = Request { method, path: path.to_owned(), api_version: api_version.map(str::to_owned), query, headers, body: Vec::new(), framing };
+        let streamed = stream(&req);
         if let Some(refusal) = api_version.and_then(unsupported_version) {
             serving(&req.method, &req.path, &req.query_string());
             if streamed || expects_continue(&req.headers) {
@@ -755,6 +755,12 @@ pub fn no_content(w: &mut impl Write) -> io::Result<()> {
     respond(w, 204, "", b"")
 }
 
+/// Go's answer for a handler that writes nothing.
+pub fn empty(w: &mut impl Write) -> io::Result<()> {
+    head(w, 200, "Content-Length: 0\r\n")?;
+    w.flush()
+}
+
 pub fn not_modified(w: &mut impl Write) -> io::Result<()> {
     respond(w, 304, "", b"")
 }
@@ -1010,7 +1016,7 @@ mod persistence_tests {
     }
 
     fn next(r: &mut BufReader<UnixStream>, w: &mut UnixStream) -> io::Result<Option<Request>> {
-        read_request(r, w, |_, _| false)
+        read_request(r, w, |_| false)
     }
 
     fn ping(w: &mut UnixStream) {
@@ -1094,7 +1100,7 @@ mod version_tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut r = BufReader::new(server.try_clone().unwrap());
         let mut w = server;
-        let got = read_request(&mut r, &mut w, |_, _| stream);
+        let got = read_request(&mut r, &mut w, |_| stream);
         drop(w);
         drop(r);
         let mut answered = String::new();
@@ -1108,7 +1114,7 @@ mod version_tests {
         drop(client);
         let mut r = BufReader::new(server.try_clone().unwrap());
         let mut w = server;
-        assert!(read_request(&mut r, &mut w, |_, _| false).expect("a clean close").is_none());
+        assert!(read_request(&mut r, &mut w, |_| false).expect("a clean close").is_none());
     }
 
     #[test]

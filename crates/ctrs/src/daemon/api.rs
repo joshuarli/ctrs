@@ -46,7 +46,7 @@ fn ping(method: &str, w: &mut UnixStream) -> io::Result<()> {
 /// it, docker says of what it asks next that the engine is too old.
 pub fn refuse(mut stream: UnixStream, limit: u64) -> io::Result<()> {
     let mut w = stream.try_clone()?;
-    let request = http::read_request(&mut BufReader::new(stream.try_clone()?), &mut w, |_, _| true);
+    let request = http::read_request(&mut BufReader::new(stream.try_clone()?), &mut w, |_| true);
     let refused = request.and_then(|req| {
         let Some(req) = req else { return Ok(()) };
         http::close_after_answer();
@@ -119,10 +119,15 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
 }
 
 /// Requests whose bodies can be any size: archives, image tarballs and
-/// `docker import` rootfs streams.
-fn streams_body(method: &str, path: &str) -> bool {
-    matches!((method, path), ("PUT", p) if p.starts_with("/containers/") && p.ends_with("/archive"))
-        || (method == "POST" && (path == "/images/load" || path == "/build" || path == "/images/create"))
+/// `docker import` rootfs streams. A pull has no body, though dockerode
+/// sends one, which is not to be taken for the next request.
+fn streams_body(req: &Request) -> bool {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("PUT", p) => p.starts_with("/containers/") && p.ends_with("/archive"),
+        ("POST", "/images/create") => req.query("fromSrc").is_some(),
+        ("POST", p) => p == "/images/load" || p == "/build",
+        _ => false,
+    }
 }
 
 pub(super) enum Next {
@@ -144,6 +149,15 @@ pub(super) fn reply(w: &mut UnixStream, result: Result<Value, Error>, ok: u16) -
     match result {
         Ok(Value::Null) => http::no_content(w)?,
         Ok(v) => http::json(w, ok, &v.to_string())?,
+        Err(e) => error(w, e)?,
+    }
+    Ok(Next::KeepAlive)
+}
+
+/// 200 with no body, moby's answer where a handler has nothing to say.
+pub(super) fn reply_empty(w: &mut UnixStream, result: Result<(), Error>) -> io::Result<Next> {
+    match result {
+        Ok(()) => http::empty(w)?,
         Err(e) => error(w, e)?,
     }
     Ok(Next::KeepAlive)
@@ -399,7 +413,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
             ("POST", "wait") => return wait(req, engine, id, w),
             ("POST", "attach") => return attach(req, engine, id, w, r),
             ("GET", "logs") => return logs(req, engine, id, w),
-            ("POST", "resize") => return reply(w, resize(req, engine, id).map(|()| json!({})), 200),
+            ("POST", "resize") => return reply_empty(w, resize(req, engine, id)),
             ("POST", "exec") => return reply(w, exec_create(req, engine, id), 201),
             ("HEAD" | "GET", "archive") => return archive_get(req, engine, id, w),
             ("PUT", "archive") => return archive_put(req, engine, id, w, r),
@@ -426,7 +440,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
             ("POST", "start") => return exec_start(req, engine, id, w, r),
-            ("POST", "resize") => return reply(w, resize(req, engine, id).map(|()| json!({})), 200),
+            ("POST", "resize") => return reply_empty(w, resize(req, engine, id)),
             ("GET", "json") => return reply_shaped(w, engine.with_exec(id, exec_inspect), 200),
             _ => {}
         }
@@ -539,19 +553,30 @@ fn version() -> Value {
 /// published ports are its NAT, not a userland proxy.
 fn info(req: &Request, engine: &Engine) -> Value {
     let mut v = info_fields(engine);
-    let (mirrors, insecure) = (engine.registry_mirrors.as_slice(), &engine.insecure_registries);
-    if !mirrors.is_empty() || !insecure.is_empty() {
-        let mut config = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
-        if !insecure.is_empty() {
-            let mut networks = insecure.networks();
-            networks.extend(["::1/128", "127.0.0.0/8"].map(str::to_owned));
-            config["InsecureRegistryCIDRs"] = networks.into();
-            for name in insecure.named() {
-                config["IndexConfigs"][name] = json!({"Name": name, "Mirrors": [], "Secure": false, "Official": false});
-            }
-        }
-        v["RegistryConfig"] = config;
+    // What a container gets that names no driver.
+    v["LoggingDriver"] = "json-file".into();
+    // The guest's kernel has the cgroup v2 controllers these stand for. Out
+    // of memory killing stays without a switch, as v2 has none.
+    for limit in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "CPUShares", "CPUSet", "PidsLimit", "IPv4Forwarding"] {
+        v[limit] = true.into();
     }
+    for off in ["OomKillDisable", "Debug", "ExperimentalBuild", "LiveRestoreEnabled"] {
+        v[off] = false.into();
+    }
+    v["Labels"] = json!([]);
+    v["IndexServerAddress"] = "https://index.docker.io/v1/".into();
+    let (mirrors, insecure) = (engine.registry_mirrors.as_slice(), &engine.insecure_registries);
+    let mut networks = insecure.networks();
+    networks.extend(["::1/128", "127.0.0.0/8"].map(str::to_owned));
+    let mut config = json!({
+        "InsecureRegistryCIDRs": networks,
+        "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}},
+        "Mirrors": mirrors,
+    });
+    for name in insecure.named() {
+        config["IndexConfigs"][name] = json!({"Name": name, "Mirrors": [], "Secure": false, "Official": false});
+    }
+    v["RegistryConfig"] = config;
     let proxies = super::proxy::effective();
     let shown = |url: Option<String>| url.map(super::proxy::masked).unwrap_or_default();
     v["HttpProxy"] = shown(proxies.http).into();
@@ -4611,6 +4636,25 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         }
     };
     http::hijack(w, req.header("Upgrade").is_some())?;
+    // As moby's `containerAttach`: the log first, if asked for, read once
+    // the client is attached so that nothing is missing between the two,
+    // and then the output from here on, if that is asked for.
+    let mut stream = req.flag("stream");
+    if req.flag("logs") {
+        one_piece_buffer(w);
+        match engine.logs(&id, false).ok().flatten() {
+            Some(logs) => attached_log(logs, want_out, want_err, &rx, w)?,
+            None => {
+                let line = "Error attaching: configured logging driver does not support reading\n";
+                if tty { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
+                stream = false;
+            }
+        }
+    }
+    if !stream {
+        let _ = w.shutdown(std::net::Shutdown::Write);
+        return Ok(Next::Close);
+    }
     if want_in {
         // `StdinOnce`: else the input stays open for the next client, and
         // the program goes on. `docker run -i` sets it, `docker run -di` not.
@@ -4620,6 +4664,30 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
+}
+
+/// Sends an attached client what the container's log holds, framed as its
+/// output is. Each write counts as progress on that output, which waits.
+fn attached_log(logs: super::engine::Logs, want_out: bool, want_err: bool, rx: &super::output::Output, w: &mut UnixStream) -> io::Result<()> {
+    let mut out = Vec::with_capacity(PUMP_PIECE);
+    for r in logs.past.tail(None) {
+        let wanted = match r.stream {
+            Stream::Stdout => want_out,
+            Stream::Stderr => want_err,
+        };
+        if !wanted {
+            continue;
+        }
+        if logs.tty { out.extend_from_slice(&r.data) } else { http::mux_frame(&mut out, r.stream as u8, &r.data)? }
+        if out.len() >= PUMP_PIECE / 2 {
+            io::Write::write_all(w, &out)?;
+            rx.progress();
+            out.clear();
+        }
+    }
+    io::Write::write_all(w, &out)?;
+    rx.progress();
+    Ok(())
 }
 
 /// moby's `daemon.ContainerAttach` reads `detachKeys` through
@@ -4690,17 +4758,7 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 /// nothing for days, and each client that went would leave its thread and
 /// its sockets behind.
 fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
-    // Linux keeps a writer blocked on a full Unix socket until all but a
-    // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
-    // so a client reading 64 KiB a second would show no progress for over
-    // `output::GRACE`. Linux doubles the size it is given: this makes the
-    // buffer one piece.
-    #[cfg(target_os = "linux")]
-    {
-        let size = (PUMP_PIECE / 2) as libc::c_int;
-        // SAFETY: setsockopt with an int of the stated size on a socket we own.
-        unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
-    }
+    one_piece_buffer(w);
     loop {
         let (stream, data) = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(chunk) => chunk,
@@ -4732,6 +4790,24 @@ fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w:
         http::mux_frame(w, 3, OUTPUT_CUT.as_bytes())?;
     }
     Ok(())
+}
+
+/// Makes the socket's buffer one piece, so that a client that reads slowly
+/// shows progress.
+fn one_piece_buffer(w: &UnixStream) {
+    // Linux keeps a writer blocked on a full Unix socket until all but a
+    // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
+    // so a client reading 64 KiB a second would show no progress for over
+    // `output::GRACE`. Linux doubles the size it is given: this makes the
+    // buffer one piece.
+    #[cfg(target_os = "linux")]
+    {
+        let size = (PUMP_PIECE / 2) as libc::c_int;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = w;
 }
 
 /// The most of a chunk `pump` writes before it counts progress.
@@ -4832,7 +4908,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     if detach {
         // Nobody will read the output; let it drain on its own thread.
         std::thread::spawn(move || for _ in rx {});
-        http::no_content(w)?;
+        http::empty(w)?;
         return Ok(Next::KeepAlive);
     }
     http::hijack(w, req.header("Upgrade").is_some())?;
@@ -5552,6 +5628,29 @@ mod tests {
         };
         assert!(expected > 0);
         assert_eq!(info["MemTotal"], json!(expected));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker info --format '{{.LoggingDriver}}'` printed nothing, and tools
+    /// that look before they set a limit were told that there are none.
+    #[test]
+    fn info_tells_the_logging_driver_and_the_limits() {
+        let root = std::env::temp_dir().join(format!("ctrs-info-limits-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+let req = Request::internal("GET", "/info", &[], Vec::new());
+        let info = info(&req, &engine);
+        assert_eq!(info["LoggingDriver"], json!("json-file"));
+        for limit in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "CPUShares", "CPUSet", "PidsLimit", "IPv4Forwarding"] {
+            assert_eq!(info[limit], json!(true), "{limit}");
+        }
+        assert_eq!(info["OomKillDisable"], json!(false));
+        assert_eq!(info["IndexServerAddress"], json!("https://index.docker.io/v1/"));
+        assert_eq!(info["RegistryConfig"], json!({
+            "InsecureRegistryCIDRs": ["::1/128", "127.0.0.0/8"],
+            "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": [], "Secure": true, "Official": true}},
+            "Mirrors": [],
+        }));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6423,6 +6522,27 @@ mod network_option_tests {
         // Keys `term.ToBytes` reads are taken, so only the name fails then.
         let missing = answer(engine, "POST /v1.54/containers/nope/attach?detachKeys=ctrl-p,ctrl-q&stream=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"), "MISSING={missing} REFUSED={refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// dockerode sends the pull's options as a body too, which was then
+    /// read as the connection's next request and refused with it.
+    #[test]
+    fn a_pulls_body_is_not_the_next_request() {
+        let root = std::env::temp_dir().join(format!("ctrs-pull-body-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let serving = std::thread::spawn(move || serve(server, engine));
+        let body = r#"{"fromImage":"web","platform":"none"}"#;
+        io::Write::write_all(&mut client, format!("POST /v1.54/images/create?fromImage=web&platform=none HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let refused = read_answer(&mut client);
+        assert!(refused.starts_with("HTTP/1.1 400 ") && refused.contains("invalid platform"), "{refused}");
+        io::Write::write_all(&mut client, b"GET /v1.54/_ping HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let ping = read_answer(&mut client);
+        assert!(ping.starts_with("HTTP/1.1 200 OK\r\n") && ping.ends_with("\r\n\r\nOK"), "{ping}");
+        drop(client);
+        serving.join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

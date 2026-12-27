@@ -2422,7 +2422,7 @@ mod tests {
     fn the_session_gives_back_every_byte_it_delivers() {
         let (head_in, head_out) = UnixStream::pair().unwrap();
         (&head_in).write_all(b"POST /session HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nX-Docker-Expose-Session-Uuid: s1\r\n\r\n").unwrap();
-        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_, _| false).unwrap().unwrap();
+        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_| false).unwrap().unwrap();
         let (builder, be) = UnixStream::pair().unwrap();
         let (client, sock) = UnixStream::pair().unwrap();
         builder.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2597,7 +2597,7 @@ mod tests {
     fn the_session_ends_with_its_builder() {
         let (head_in, head_out) = UnixStream::pair().unwrap();
         (&head_in).write_all(b"POST /session HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n").unwrap();
-        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_, _| false).unwrap().unwrap();
+        let req = http::read_request(&mut BufReader::new(head_out.try_clone().unwrap()), &mut head_out.try_clone().unwrap(), |_| false).unwrap().unwrap();
         let (mut builder, be) = UnixStream::pair().unwrap();
         let (mut client, sock) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
