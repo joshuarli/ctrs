@@ -75,9 +75,6 @@ fn body(req: &Request) -> Result<Value, Error> {
     serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))
 }
 
-/// One sample as Docker's stats JSON; `pre` is the previous one.
-/// `pids_limit` is the container's `pids.max`, `max` being u64::MAX as
-/// moby reads it.
 /// A sample of a running container, and when it was taken.
 #[derive(Clone, Copy)]
 struct Sample {
@@ -92,7 +89,8 @@ impl Sample {
 }
 
 /// What a sample does not say of its container: the memory there is, its
-/// PIDs limit, and whether its network is one of its own.
+/// `pids.max`, `max` being u64::MAX as moby reads it, and whether its
+/// network is one of its own.
 #[derive(Clone, Copy)]
 struct StatsOf {
     ceiling: u64,
@@ -100,6 +98,7 @@ struct StatsOf {
     networked: bool,
 }
 
+/// One sample as Docker's stats JSON; `pre` is the previous one.
 fn stats_json(id: &str, name: &str, sample: &Sample, pre: Option<&Sample>, of: StatsOf) -> Value {
     let s = &sample.stats;
     let cpu = |s: &ctrs_proto::ContainerStats| {

@@ -2053,10 +2053,6 @@ mod tests {
         assert!(!agent_supported(PROTOCOL + 1));
     }
 
-    /// The guest's stamp on an `Output` is a trailing field (CTRS-175): an older agent's
-    /// frame, which has none, reads as unstamped, and a stamped frame is the older
-    /// layout with eight bytes more, which an older host (reading the layout it knows, and
-    /// no `Output` decoder checks for bytes after it) takes whole.
     #[test]
     fn throttling_is_an_additive_trailing_part_of_the_stats() {
         let stats = ContainerStats { read_ns: 1, io_write_bytes: 11, cpu_periods: 12, cpu_throttled_periods: 13, cpu_throttled_usec: 14, ..Default::default() };
@@ -2066,6 +2062,10 @@ mod tests {
         assert_eq!(decode(older).unwrap(), Msg::ContainerStats(ContainerStats { read_ns: 1, io_write_bytes: 11, ..Default::default() }));
     }
 
+    /// The guest's stamp on an `Output` is a trailing field (CTRS-175): an older agent's
+    /// frame, which has none, reads as unstamped, and a stamped frame is the older
+    /// layout with eight bytes more, which an older host (reading the layout it knows, and
+    /// no `Output` decoder checks for bytes after it) takes whole.
     #[test]
     fn output_time_is_an_additive_trailing_field() {
         let mut buf = Vec::new();

@@ -1114,6 +1114,9 @@ struct State {
     /// The old names of containers whose new one is not on disk yet, and
     /// their ids: a rename that can't be recorded gives them back.
     renaming: HashMap<String, String>,
+    /// Containers in a `docker update`, which changes some limits and keeps
+    /// the others as it read them: the next one waits.
+    updating: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -1375,9 +1378,6 @@ pub struct Engine {
     /// Held while the guest is told a container's names: the last to tell
     /// them has read the newest.
     naming: Mutex<()>,
-    /// Held through a `docker update`, which changes some limits and keeps
-    /// the others as it read them.
-    updating: Mutex<()>,
     /// The layers on their way into the guest.
     unpacking: Mutex<Unpacking>,
     /// Notified whenever one has arrived or failed.
@@ -1741,7 +1741,6 @@ impl Engine {
             state: Mutex::default(),
             changed: Condvar::new(),
             naming: Mutex::default(),
-            updating: Mutex::default(),
             unpacking: Mutex::default(),
             unpacked_one: Condvar::new(),
             collecting: Mutex::default(),
@@ -4467,32 +4466,45 @@ impl Engine {
     /// changes nothing, as with Docker.
     pub fn update(&self, key: &str, change: impl FnOnce(&Container) -> Result<(Limits, Option<RestartPolicy>), Error>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        let _updating = self.updating.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.changed.wait_while(self.lock(), |st| st.updating.contains(&id)).unwrap_or_else(|e| e.into_inner());
+        st.updating.insert(id.clone());
+        drop(st);
+        let updated = self.update_alone(&id, change);
+        self.lock().updating.remove(&id);
+        self.changed.notify_all();
+        updated?;
+        self.emit_container("update", &id, &[]);
+        Ok(())
+    }
+
+    fn update_alone(&self, id: &str, change: impl FnOnce(&Container) -> Result<(Limits, Option<RestartPolicy>), Error>) -> Result<(), Error> {
         // The container's own first: a start from here on takes them.
         let (limits, before) = {
             let mut st = self.lock();
-            let c = st.containers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("No such container: {key}")))?;
+            let c = st.containers.get_mut(id).ok_or_else(|| Error::NotFound(format!("No such container: {id}")))?;
             let (limits, restart) = change(c)?;
             let before = (std::mem::replace(&mut c.spec.limits, limits.clone()), restart.map(|r| std::mem::replace(&mut c.spec.restart, r)));
             (limits, before)
         };
-        if let Err(e) = self.ask_running(&id, |vm| vm.update(&id, limits.wire())) {
-            // The guest sets one limit after the other: those it had set
-            // before the one it refused go back too.
-            let _ = self.ask_running(&id, |vm| vm.update(&id, before.0.wire()));
-            if let Some(c) = self.lock().containers.get_mut(&id) {
-                c.spec.limits = before.0;
-                if let Some(r) = before.1 {
+        if let Err(e) = self.ask_running(id, |vm| vm.update(id, limits.wire())) {
+            let (old, restart) = before;
+            if let Some(c) = self.lock().containers.get_mut(id) {
+                c.spec.limits = old.clone();
+                if let Some(r) = restart {
                     c.spec.restart = r;
                 }
             }
+            // Whatever else was saved meanwhile took the refused ones along.
+            self.save();
+            // The guest sets one limit after the other: those it had set
+            // before the one it refused go back too.
+            let _ = self.ask_running(id, |vm| vm.update(id, old.wire()));
             return Err(match e {
                 Error::Io(e) => Error::Internal(format!("Cannot update container {id}: {e}")),
                 e => e,
             });
         }
         self.save();
-        self.emit_container("update", &id, &[]);
         Ok(())
     }
 
@@ -6323,6 +6335,46 @@ mod record_compat_tests {
         });
         assert!(engine.update(&id, |_| Err(Error::Conflict("no".into()))).is_err());
         assert_eq!(engine.lock().containers[&id].spec.limits.pids_max, 8);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What is saved while the guest is asked has the limits it then
+    /// refuses. And an update that waits for its container's start holds up
+    /// no other's.
+    #[test]
+    fn a_refused_update_is_gone_from_the_disk_and_holds_up_no_other() {
+        let root = std::env::temp_dir().join(format!("ctrs-refused-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let (id, other) = ("a".repeat(64), "b".repeat(64));
+        let mut both: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+        let mut second = both[0].clone();
+        (second["id"], second["name"]) = (json!(other), json!("other"));
+        both.as_array_mut().unwrap().push(second);
+        std::fs::write(root.join("containers.json"), both.to_string()).unwrap();
+        let pids = |n: u32| move |c: &super::Container| Ok((super::Limits { pids_max: n, ..c.spec.limits.clone() }, None));
+        let on_disk = || std::fs::read_to_string(root.join("containers.json")).unwrap().contains("77777");
+        let engine = engine(&root);
+        // On its way up, and without a guest to ask once it is.
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        std::thread::scope(|s| {
+            let refused = s.spawn(|| engine.update(&id, pids(77_777)));
+            while engine.lock().containers[&id].spec.limits.pids_max != 77_777 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            engine.update(&other, pids(5)).unwrap();
+            assert!(on_disk(), "the other's save took it along");
+            assert!(!refused.is_finished());
+            engine.lock().containers.get_mut(&id).unwrap().pid = 7;
+            engine.changed.notify_all();
+            assert!(refused.join().unwrap().is_err());
+        });
+        assert!(!on_disk());
+        drop(engine);
+        let engine = self::engine(&root);
+        let now = |id: &str| engine.lock().containers[id].spec.limits.pids_max;
+        let now = (now(&id), now(&other));
+        assert_eq!(now, (0, 5));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
