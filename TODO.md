@@ -19,15 +19,6 @@ Next: 280
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-270 · P3 · An image from a killed build stays under a made-up name
-
-- **Area:** builds
-- **Where:** crates/ctrs/src/daemon/mirror.rs (`push_repo`, `record_manifest`), crates/ctrs/src/daemon/builder.rs (`retag_pushed_names`, `discard_pushed`)
-- **Problem:** What BuildKit pushes is recorded as an image named `b` and eight hex digits until the build ends. Only that build renames or drops it, so a daemon killed in between leaves the image, its layers and its name in `docker images`. Found by reading; not reproduced.
-- **Recommendation:** Mark such records as temporary in the store and drop them when the daemon starts. Don't go by the name alone: a user's image may have one like it.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-271 · P4 · SIGTERM never reaches the agent
 
 - **Area:** agent

@@ -1536,7 +1536,7 @@ fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut dyn http::DynBuf
         let push = super::mirror::push_target(engine);
         let built = buildctl(engine, &id, &dir, o, env, out, probe, push.as_ref());
         if let (Err(_), Some(target)) = (&built, &push) {
-            discard_pushed(engine, &target.repo);
+            discard_pushed(&target.repo);
         }
         built
     })();
@@ -1677,11 +1677,9 @@ fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<Str
     }
 }
 
-/// A push build's images sit in the store under the mirror's temp repo
-/// names; give them the user's tags (or the config id, untagged) and
-/// drop the temp records and unselected platform/attestation images. This
-/// is the classic builder API, whose tags leave the images they held
-/// dangling, as Docker's classic builder does.
+/// Records the images a build pushed to the mirror under the user's tags
+/// (or the config id, untagged). This is the classic builder API, whose
+/// tags leave the images they held dangling, as Docker's classic builder does.
 fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_image::Image>, String> {
     retag_pushed_names(engine, &o.tags, repo, Previous::Dangles)
 }
@@ -1690,15 +1688,14 @@ fn retag_pushed(engine: &Engine, o: &Options, repo: &str) -> Result<Vec<ctrs_ima
 /// the tags from the SolveRequest's exporter attrs, not build Options.
 /// Each image keeps the manifest and root digests BuildKit pushed it as,
 /// which is how buildx names a docker-driver build's image, and the root
-/// itself with every platform and attestation in it. The temporary records
-/// go only once the kept ones name the root, which keeps their blobs.
+/// itself with every platform and attestation in it. The push's lease goes
+/// only once the store's records name the root, which keeps the blobs.
 /// `previous` says what becomes of an image a tag held.
 pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, previous: Previous) -> Result<Vec<ctrs_image::Image>, String> {
-    let super::mirror::Pushed { keep, root: pushed_root, drop: mut temporary, lease: _held } = super::mirror::take_pushed(repo);
+    let super::mirror::Pushed { keep, root: pushed_root, lease: _held } = super::mirror::take_pushed(repo);
     let root = pushed_root.clone().filter(|r| engine.store.blob_path(r).is_ok_and(|p| p.is_file()));
     let mut out = Vec::new();
-    for super::mirror::PushedImage { name, manifest } in keep {
-        let Some(image) = engine.store.find(&name).map_err(|e| e.to_string())? else { continue };
+    for super::mirror::PushedImage { image, manifest } in keep {
         let tags: Vec<String> = if tags.is_empty() { vec![image.config_digest.clone()] } else { tags.to_vec() };
         for tag in tags {
             let mut tagged = image.tagged(tag);
@@ -1710,12 +1707,6 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, p
             engine.store.name_image(tagged.clone(), previous).map_err(|e| e.to_string())?;
             out.push(tagged);
         }
-        temporary.push(name);
-    }
-    for name in &temporary {
-        if out.iter().all(|i| i.name != *name) {
-            engine.store.remove_image(name).map_err(|e| e.to_string())?;
-        }
     }
     if out.is_empty() {
         Err("BuildKit pushed no image".into())
@@ -1725,13 +1716,9 @@ pub(crate) fn retag_pushed_names(engine: &Engine, tags: &[String], repo: &str, p
 }
 
 /// A solve that never reached its trailers pushed nothing usable:
-/// drop the mirror's records and any partial images so the repo can
-/// be reused cleanly, then the lease that held their blobs.
-pub(crate) fn discard_pushed(engine: &Engine, repo: &str) {
-    let super::mirror::Pushed { keep, drop, lease: _held, .. } = super::mirror::take_pushed(repo);
-    for name in keep.into_iter().map(|k| k.name).chain(drop) {
-        let _ = engine.store.remove_image(&name);
-    }
+/// drop what the mirror remembers of it, and the lease that held its blobs.
+pub(crate) fn discard_pushed(repo: &str) {
+    drop(super::mirror::take_pushed(repo));
 }
 
 /// A failed `RUN` in the classic builder's words, and its exit code, which

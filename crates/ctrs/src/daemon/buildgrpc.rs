@@ -1324,7 +1324,7 @@ fn grpc(engine: &Arc<Engine>, early: Vec<u8>, sock: UnixStream, backend: UnixStr
     // records so a retry starts clean.
     let leftovers: Vec<_> = pending.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
     for load in leftovers.into_iter().flat_map(|(_, loads)| loads) {
-        super::builder::discard_pushed(engine, &load.repo);
+        super::builder::discard_pushed(&load.repo);
     }
     r
 }
@@ -1485,7 +1485,7 @@ fn relay_c2b_run<R: Read>(
                             }
                             SolvePlan::Refuse(why) => {
                                 for repo in &targets {
-                                    super::builder::discard_pushed(&engine, repo);
+                                    super::builder::discard_pushed(repo);
                                 }
                                 crate::diag::warn!("build refused", error = why.clone());
                                 cli_ep.frame(F_HEADERS, FL_END_HEADERS | FL_END_STREAM, f.sid, &grpc_error_block(&why))?;
@@ -1513,7 +1513,7 @@ fn relay_c2b_run<R: Read>(
                 cbuf.remove(&c);
                 solves.remove(&c);
                 for load in pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&b).into_iter().flatten() {
-                    super::builder::discard_pushed(&engine, &load.repo);
+                    super::builder::discard_pushed(&load.repo);
                 }
                 {
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
@@ -1676,7 +1676,7 @@ fn relay_b2c_run<R: Read>(
                 if end_stream {
                     partial_responses.remove(&f.sid);
                     for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&f.sid).into_iter().flatten() {
-                        super::builder::discard_pushed(&engine, &load.repo);
+                        super::builder::discard_pushed(&load.repo);
                     }
                 }
                 // One for a call the client gave up goes on too: its HPACK
@@ -1755,7 +1755,7 @@ fn relay_b2c_run<R: Read>(
                 };
                 if let Some(c) = c {
                     for load in pending.lock().unwrap_or_else(|x| x.into_inner()).remove(&b).into_iter().flatten() {
-                        super::builder::discard_pushed(&engine, &load.repo);
+                        super::builder::discard_pushed(&load.repo);
                     }
                     let mut s = sids.lock().unwrap_or_else(|e| e.into_inner());
                     s.close(c, b);

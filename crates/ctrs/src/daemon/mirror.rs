@@ -37,11 +37,12 @@ fn uploads() -> &'static Mutex<HashMap<String, PathBuf>> {
 }
 
 /// What one build's pushes to its mirror repo left, from the moment it
-/// starts pushing until it has named its result or dropped its records:
+/// starts pushing until it has named its result or failed:
 /// the lease that holds the blobs its BuildKit finds here or uploads, each
 /// manifest PUT under the repo by its digest, the digest each tag was last
 /// PUT as, the platform manifest an index PUT under a ref selects, and the
-/// image records its manifests made. A `sha256:` GET answers only for the
+/// images its manifests made, which reach the store only under the names the
+/// build gives them. A `sha256:` GET answers only for the
 /// repo that received the PUT, so an identical rebuild's manifest does not
 /// look already pushed and BuildKit sends the PUT that names its result.
 struct BuildPush {
@@ -245,22 +246,21 @@ pub fn push_ref(engine: &Engine, repo: &str) -> Option<String> {
     Some(format!("{}:{}/{}/push/{}", host_addr(engine), port()?, token(), repo))
 }
 
-/// What a build's pushes to one mirror repo left: the image records to
-/// keep, the digest of the root the tag named (an index, or the kept
-/// image's manifest), the records of platforms or attestations not
-/// selected, to remove, and the lease that holds their blobs meanwhile.
+/// What a build's pushes to one mirror repo left: the images to keep, the
+/// digest of the root the tag named (an index, or the kept image's
+/// manifest), and the lease that holds their blobs meanwhile.
 #[derive(Debug)]
 pub struct Pushed {
     pub keep: Vec<PushedImage>,
     pub root: Option<String>,
-    pub drop: Vec<String>,
     pub lease: Option<ctrs_image::Lease>,
 }
 
-/// An image record a push made, and the manifest it was pushed as.
+/// An image a push made, named after the push repo and ref, and the
+/// manifest it was pushed as.
 #[derive(Debug)]
 pub struct PushedImage {
-    pub name: String,
+    pub image: Image,
     pub manifest: String,
 }
 
@@ -282,14 +282,14 @@ pub fn push_target(engine: &Engine) -> Option<PushTarget> {
 }
 
 /// Forgets everything pushes to `repo` recorded, and hands over the lease
-/// that holds their blobs, to drop once the records are settled.
+/// that holds their blobs, to drop once the images to keep have names.
 pub fn take_pushed(repo: &str) -> Pushed {
-    let Some(push) = pushes().remove(repo) else { return Pushed { keep: Vec::new(), root: None, drop: Vec::new(), lease: None } };
+    let Some(push) = pushes().remove(repo) else { return Pushed { keep: Vec::new(), root: None, lease: None } };
     let pick = push.picks.get("latest");
     let root = push.tags.get("latest").cloned();
-    crate::diag::debug!("take_pushed", repo = repo, names = format!("{:?}", push.images), pick = format!("{pick:?}"), root = format!("{root:?}"));
-    let (keep, drop): (Vec<PushedImage>, Vec<PushedImage>) = push.images.into_iter().partition(|i| pick.is_none_or(|p| *p == i.manifest));
-    Pushed { keep, root, drop: drop.into_iter().map(|i| i.name).collect(), lease: Some(push.lease) }
+    crate::diag::debug!("take_pushed", repo = repo, names = format!("{:?}", push.images.iter().map(|i| &i.image.name).collect::<Vec<_>>()), pick = format!("{pick:?}"), root = format!("{root:?}"));
+    let keep = push.images.into_iter().filter(|i| pick.is_none_or(|p| *p == i.manifest)).collect();
+    Pushed { keep, root, lease: Some(push.lease) }
 }
 
 /// Where a build reaches this computer: the address `--add-host
@@ -681,8 +681,8 @@ fn no_push(repo: &str) -> io::Error {
 /// A pushed manifest, kept in the store as a blob so the image keeps the
 /// root it came in, every platform and attestation: an image index resolves
 /// to its selected platform manifest; an image manifest becomes an image
-/// record named after the push repo and ref (the build retags it when it
-/// ends), unless it holds attestations.
+/// of this push, which the build names when it ends, unless it holds
+/// attestations.
 fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -> io::Result<()> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {e}")))?;
     let digest = ctrs_image::store::sha256_digest(bytes);
@@ -762,16 +762,11 @@ fn record_manifest(engine: &Engine, repo: &str, reference: &str, bytes: &[u8]) -
         format!("{repo}:{reference}")
     };
     let image = ctrs_image::archive::from_config(name.clone(), &config_digest, &config, layers)?;
-    engine.store.put_record(image)?;
-    let tracked = with_push(repo, |p| {
-        p.images.retain(|i| i.name != name);
-        p.images.push(PushedImage { name: name.clone(), manifest: digest });
-    });
-    if tracked.is_none() {
-        engine.store.remove_image(&name)?;
-        return Err(no_push(repo));
-    }
-    Ok(())
+    with_push(repo, |p| {
+        p.images.retain(|i| i.image.name != name);
+        p.images.push(PushedImage { image, manifest: digest });
+    })
+    .ok_or_else(|| no_push(repo))
 }
 
 #[derive(Debug)]
@@ -1038,8 +1033,8 @@ mod tests {
         let built = super::super::builder::retag_pushed_names(&engine, &["app:v2".to_owned()], &repo, ctrs_image::store::Previous::Forgotten).unwrap();
         assert_eq!(built[0].layers, vec![base]);
         assert!(present(&shared) && present(&new_config), "the built image keeps them");
-        assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "the temporary record is gone");
-        assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease with it");
+        assert!(store.find(&format!("{repo}:latest")).unwrap().is_none(), "under the names it was given and no other");
+        assert!(pushed_blob_writer(&repo, &new_config).is_err(), "and the build's lease is gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1149,6 +1144,56 @@ mod tests {
         let built = super::super::builder::retag_pushed_names(&engine, &["app:built".to_owned()], &repo, ctrs_image::store::Previous::Forgotten).unwrap();
         assert_eq!(built[0].root.as_deref(), Some(index_digest.as_str()));
         assert!(!remembers(&repo), "nothing of the push stays once the build has named its result");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CTRS-270: what a build pushed stood in the store as an image under the
+    /// name of its push until the build ended. `docker images` listed it, a
+    /// prune took it from the build, and a daemon killed meanwhile left it.
+    #[test]
+    fn what_a_build_pushes_is_no_image_until_the_build_names_it() {
+        let dir = std::env::temp_dir().join(format!("ctrs-mirror-unnamed-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let repo = format!("b{}", super::super::engine::random_hex(4));
+        let push = || {
+            lease_push(&engine.store, &repo);
+            let blob = |bytes: &[u8]| {
+                let digest = ctrs_image::store::sha256_digest(bytes);
+                let mut w = pushed_blob_writer(&repo, &digest).unwrap();
+                w.write_all(bytes).unwrap();
+                w.finish().unwrap();
+                json!({"mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest, "size": bytes.len()})
+            };
+            let config = blob(br#"{"os":"linux","architecture":"arm64","config":{},"rootfs":{"type":"layers","diff_ids":[]}}"#);
+            let mut layer = blob(b"a pushed layer");
+            layer["mediaType"] = json!("application/vnd.oci.image.layer.v1.tar+gzip");
+            let manifest = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "config": config, "layers": [layer]});
+            put_manifest(&engine, &repo, "latest", manifest.to_string().into_bytes()).unwrap();
+        };
+        let names = |store: &ctrs_image::Store| store.images().unwrap().into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let blobs = || std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count();
+
+        push();
+        assert_eq!(names(&engine.store), [""; 0], "the build has named nothing yet");
+        // The store as the next daemon finds it, had this one been killed.
+        let after = ctrs_image::Store::open(&dir).unwrap();
+        assert_eq!(names(&after), [""; 0]);
+
+        let all = super::super::http::Request::internal("POST", "/images/prune", &[("filters", r#"{"dangling":["false"]}"#)], Vec::new());
+        assert_eq!(super::super::ops::image_prune(&all, &engine).unwrap()["ImagesDeleted"], Value::Null, "a prune finds nothing of it");
+        let built = super::super::builder::retag_pushed_names(&engine, &["app:1".to_owned(), "app:2".to_owned()], &repo, ctrs_image::store::Previous::Forgotten).unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(names(&engine.store), ["app:1", "app:2"]);
+        assert_eq!(blobs(), 3, "the manifest, the config and the layer");
+
+        for name in ["app:1", "app:2"] {
+            engine.store.remove_image(name).unwrap();
+        }
+        assert_eq!(blobs(), 0);
+        push();
+        assert_eq!(blobs(), 3);
+        super::super::builder::discard_pushed(&repo);
+        assert_eq!((names(&engine.store), blobs()), (Vec::new(), 0), "a build that failed leaves nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
