@@ -636,7 +636,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
                 names.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
             }
             // `--dns`: names the network does not know go to these instead.
-            names.dns.set_upstream(spec.net.ip, own_servers);
+            names.dns.set_upstream(spec.net.ip, pid, own_servers);
         }
         for n in &extras {
             hosts.join(n);
@@ -1309,14 +1309,14 @@ fn own_hosts(names: &str, n: &ctrs_proto::NetSpec<'_>) -> String {
 pub struct Hosts {
     file: PathBuf,
     names: String,
-    /// The lines written for each extra network, by its bridge.
+    /// The lines written for each of its networks, by its bridge.
     lines: Vec<(String, String)>,
 }
 
 impl Hosts {
     fn new(spec: &RunSpec<'_>, dir: &Path) -> Hosts {
         let names = own_names(spec);
-        Hosts { file: dir.join("hosts"), names, lines: Vec::new() }
+        Hosts { file: dir.join("hosts"), lines: vec![(spec.net.bridge.to_owned(), own_hosts(&names, &spec.net))], names }
     }
 
     /// Names the container by its addresses on one more network.
@@ -1329,7 +1329,7 @@ impl Hosts {
         self.lines.push((n.bridge.to_owned(), lines));
     }
 
-    /// Takes back what `join` wrote for the network at `bridge`.
+    /// Takes back what was written for the network at `bridge`.
     pub fn leave(&mut self, bridge: &str) {
         let Some(i) = self.lines.iter().position(|(b, _)| b == bridge) else { return };
         let (_, gone) = self.lines.remove(i);
@@ -1364,11 +1364,16 @@ impl LateDns {
         if let Some((bridge, ip, external)) = &self.first {
             dns.serve_in(&fs::File::open(format!("/proc/{pid}/ns/net"))?, pid, *ip, bridge, *external)?;
         }
-        dns.set_upstream(ip, self.servers);
+        dns.set_upstream(ip, pid, self.servers);
         if fs::read_to_string(&self.file)? == self.given {
             fs::write(&self.file, self.resolv)?;
         }
         Ok(())
+    }
+
+    /// The container left the network at `bridge`.
+    pub fn left(&mut self, bridge: &str) {
+        self.first.take_if(|(b, ..)| b == bridge);
     }
 }
 
@@ -2719,7 +2724,7 @@ mod tests {
     fn a_networks_lines_of_etc_hosts_come_and_go_with_it() {
         let file = std::env::temp_dir().join(format!("ctrs-hosts-{}", std::process::id()));
         std::fs::write(&file, "10.1.0.2\tweb.test web\n").unwrap();
-        let mut hosts = super::Hosts { file: file.clone(), names: "web.test web".into(), lines: Vec::new() };
+        let mut hosts = super::Hosts { file: file.clone(), names: "web.test web".into(), lines: vec![("one".into(), "10.1.0.2\tweb.test web\n".into())] };
         let mut join = |bridge: &str, ip: [u8; 4], opts: &[&str]| {
             let mut frame = Vec::new();
             ctrs_proto::encode_net_attach::<&str>(&mut frame, "c1", "eth1", bridge, ip, 24, [10, 5, 0, 1], &[], opts);
@@ -2735,6 +2740,8 @@ mod tests {
         hosts.leave("both");
         hosts.leave("both");
         assert_eq!(now(), "10.1.0.2\tweb.test web\n10.2.0.2\tweb.test web db\nfd00:3::2\tweb.test web\n10.9.9.9\tmine");
+        hosts.leave("one");
+        assert_eq!(now(), "10.2.0.2\tweb.test web db\nfd00:3::2\tweb.test web\n10.9.9.9\tmine");
         std::fs::remove_file(&file).unwrap();
     }
 

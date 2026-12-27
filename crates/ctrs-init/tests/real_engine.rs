@@ -149,7 +149,7 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
         };
         let until = Instant::now() + Duration::from_secs(3);
         std::thread::scope(|s| {
-            for (act, net) in [("connect", "one"), ("disconnect", "one"), ("connect", "two"), ("disconnect", "two"), ("connect", "two")] {
+            for (act, net) in [("connect", "home"), ("disconnect", "home"), ("connect", "one"), ("disconnect", "one"), ("connect", "two"), ("disconnect", "two"), ("connect", "two")] {
                 s.spawn(move || {
                     while Instant::now() < until {
                         change(act, net, "web");
@@ -281,6 +281,71 @@ fn asks_for(pid: u32, name: &str) -> [u8; 4] {
         let n = socket.recv(&mut answer).expect("an answer");
         *answer[..n].last_chunk().unwrap()
     }).join().unwrap()
+}
+
+/// `docker network disconnect` refused a container's first network. Compose
+/// takes the services off a network whose settings changed, to make it anew,
+/// so its `up` failed there, with the services stopped.
+#[test]
+fn a_container_leaves_its_first_network() {
+    in_namespaces("a_container_leaves_its_first_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let make = |net: &str, subnet: u8| a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}","IPAM":{{"Config":[{{"Subnet":"10.77.{subnet}.0/24"}}]}}}}"#));
+        let change = |act: &str, net: &str| a.ok("POST", &format!("/networks/{net}/{act}"), r#"{"Container":"web"}"#);
+        let told = || {
+            let told = a.ok("GET", "/containers/web/json", "");
+            assert!(told.contains(r#""NetworkMode":"one""#), "as it was made: {told}");
+            told
+        };
+        let port = |told: &str| told.split_once(r#""HostIp":"0.0.0.0","HostPort":""#).map(|(_, p)| p.split('"').next().unwrap().to_owned());
+        make("one", 1);
+        make("two", 2);
+        let script = "while :; do while read l; do echo $l; done < /etc/hosts > /v/now; while read d; do case $d in *eth*) echo ${d%%:*};; esac; done < /proc/net/dev >> /v/now; sleep 0.05; done";
+        a.ok("POST", "/containers/create?name=web", &spec(script, r#""Hostname":"web","#).replace(r#""NetworkMode":"none""#, r#""NetworkMode":"one","PortBindings":{"80/tcp":[{}]}"#));
+        let has = |expected: &str| {
+            let read = || {
+                let text = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/now")).unwrap_or_default();
+                text.lines().filter_map(|l| l.strip_suffix(" web").or(Some(l).filter(|l| l.starts_with("eth")))).collect::<Vec<_>>().join(" ")
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            while read() != expected && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(), expected);
+        };
+        // As Compose does with one that is stopped.
+        change("disconnect", "one");
+        assert!(told().contains(r#""Networks":{}"#), "{}", told());
+        a.ok("DELETE", "/networks/one", "");
+        make("one", 3);
+        change("connect", "one");
+        a.ok("POST", "/containers/web/start", "");
+        has("10.77.3.2 eth0");
+        let published = port(&told()).expect("its port is published");
+
+        change("connect", "two");
+        has("10.77.3.2 10.77.2.2 eth0 eth1");
+        change("disconnect", "one");
+        has("10.77.2.2 eth1");
+        a.ok("DELETE", "/networks/one", "");
+        assert_eq!(port(&told()), Some(published), "on the other network");
+        assert!(told().contains(r#""IPAddress":"10.77.2.2""#) && !told().contains(r#""one":{"#), "{}", told());
+
+        change("disconnect", "two");
+        has("");
+        assert_eq!(port(&told()), None);
+        a.ok("DELETE", "/networks/two", "");
+        a.ok("POST", "/containers/web/restart?t=0", "");
+        assert!(told().contains(r#""Networks":{}"#) && told().contains(r#""Running":true"#), "{}", told());
+        make("four", 4);
+        change("connect", "four");
+        has("10.77.4.2 eth0");
+        assert!(port(&told()).is_some(), "{}", told());
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.ok("DELETE", "/networks/four", "");
+        a.stop();
+    });
 }
 
 /// A container that ended while its commit began was refused, as one that is

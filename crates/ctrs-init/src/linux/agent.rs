@@ -1222,11 +1222,18 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
                         dns.unregister(bridge, ip);
                         dns.leave(pid, bridge);
-                        let host_if = ctrs_proto::extra_veth(id, num);
+                        let mut host_if = ctrs_proto::extra_veth(id, num);
                         if let Some(p) = procs.get_mut(&pid) {
+                            // The first network's is numbered by the start.
+                            if num == 0 && let Some(first) = p.run.veths.iter().find(|v| v.starts_with("kv")) {
+                                host_if.clone_from(first);
+                            }
                             p.run.dns_entries.retain(|(b, a)| !(b == bridge && *a == ip));
                             p.run.veths.retain(|v| *v != host_if);
                             p.run.hosts.leave(bridge);
+                            if let Some(late) = &mut p.run.late_dns {
+                                late.left(bridge);
+                            }
                         }
                         match net::detach(&host_if) {
                             Ok(()) => Msg::Ack.encode(&mut out),
