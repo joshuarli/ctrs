@@ -200,6 +200,37 @@ fn a_container_that_ends_as_it_is_committed_is_committed() {
     });
 }
 
+/// After Ctrl-C a commit went on to the end, with the container paused.
+#[test]
+fn a_commit_ends_with_its_client() {
+    in_namespaces("a_commit_ends_with_its_client", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let fill = "x=0123456789abcdef; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do x=$x$x; done; for i in $(echo 1 2 3 4 5 6 7 8) $(echo a b c d e f g h); do echo $x$x$x$x$x$x$x$x >> /big; done; echo > /v/full; sleep 60";
+        a.ok("POST", "/containers/create?name=web", &spec(fill, ""));
+        a.ok("POST", "/containers/web/start", "");
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !is() {
+                assert!(started.elapsed() < WAIT, "never {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed()
+        };
+        until("full", &|| a.request("GET", "/containers/web/archive?path=/v/full", b"").unwrap().0 == 200);
+        let paused = || a.ok("GET", "/containers/web/json", "").contains(r#""Paused":true"#);
+        let mut client = UnixStream::connect(&a.socket).unwrap();
+        client.write_all(b"POST /commit?container=web&repo=half HTTP/1.1\r\nHost: ctrs\r\nContent-Length: 0\r\n\r\n").unwrap();
+        until("paused", &paused);
+        drop(client);
+        let took = until("running again", &|| !paused());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.request("GET", "/images/half/json", b"").unwrap().0, 404, "made for no one, in {took:?}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// `docker rmi` and `docker image prune` said "No space left on device":
 /// what makes room needed some.
 #[test]
