@@ -6563,10 +6563,12 @@ mod record_compat_tests {
             (c.status, c.pid, c.guest_keeps) = (Status::Running, 7, true);
         }
         let restarts = [engine.outlast_stops(&id).unwrap(), engine.outlast_stops(&id).unwrap()];
+        let (waits, once_waiting) = std::sync::mpsc::channel();
         let waiting = {
             let (engine, id) = (engine.clone(), id.clone());
-            std::thread::spawn(move || engine.wait(&id, "removed"))
+            std::thread::spawn(move || engine.wait_while(&id, "removed", &|| waits.send(()).is_ok()))
         };
+        once_waiting.recv().unwrap();
         let (_, events) = engine.subscribe();
         engine.on_event(Event::Exited { id: &id, code: 9, oom: false, carrier: Carrier::Own });
         for restart in restarts {
@@ -6574,7 +6576,7 @@ mod record_compat_tests {
             drop(restart);
         }
         assert!(engine.lock().containers.is_empty() && engine.volume_get("data").is_none(), "it stays for good");
-        assert_eq!(waiting.join().unwrap().unwrap(), 9);
+        assert_eq!(waiting.join().unwrap().unwrap(), Some(9));
         let said: Vec<String> = std::iter::from_fn(|| events.events.try_recv().ok()).map(|e| format!("{} {}", e["Type"], e["Action"]).replace('"', "")).collect();
         assert_eq!(said[said.len() - 3..], ["container die", "volume destroy", "container destroy"], "{said:?}");
         drop(engine);
