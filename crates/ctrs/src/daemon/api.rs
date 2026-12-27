@@ -2945,13 +2945,14 @@ fn limits_from(h: &Value) -> super::engine::Limits {
 }
 
 /// `--cpus` or `--cpu-quota`/`--cpu-period`, as given; nothing given
-/// leaves them. Docker refuses both kinds together.
+/// leaves them, and a negative quota is none, which is how an update takes
+/// one away. Docker refuses both kinds together.
 fn set_cpu(l: &mut super::engine::Limits, nano: i64, quota: i64, period: i64) {
     if nano > 0 {
         l.nano_cpus = nano as u64;
     }
-    if quota > 0 {
-        l.cpu_quota = quota as u64;
+    if quota != 0 {
+        l.cpu_quota = quota.max(0) as u64;
     }
     if period > 0 {
         l.cpu_period = period as u32;
@@ -2983,10 +2984,10 @@ pub(super) fn update_limits(b: &Value, base: &super::engine::Limits, cpus: usize
     let base_quota = base.cpu_quota > 0;
     let base_period = base.cpu_period > 0;
     if nano > 0 && base_period {
-        return conflict("Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set");
+        return conflict("Conflicting options: Nano CPUs cannot be updated as CPU Period has already been set");
     }
     if nano > 0 && base_quota {
-        return conflict("Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+        return conflict("Conflicting options: Nano CPUs cannot be updated as CPU Quota has already been set");
     }
     if period > 0 && base.nano_cpus > 0 {
         return conflict("Conflicting options: CPU Period cannot be updated as NanoCPUs has already been set");
@@ -6216,9 +6217,12 @@ mod resource_tests {
         assert_eq!(conflict(json!({"Memory": mb(256)}), &base), "Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time");
         assert_eq!(conflict(json!({"CpuQuota": 50_000}), &base), "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
         let quota = limits_from(&json!({"CpuQuota": 50_000}));
-        assert_eq!(conflict(json!({"NanoCpus": 500_000_000}), &quota), "Conflicting options: CPU Quota cannot be updated as NanoCPUs has already been set");
+        assert_eq!(conflict(json!({"NanoCpus": 500_000_000}), &quota), "Conflicting options: Nano CPUs cannot be updated as CPU Quota has already been set");
         let (l, _) = update_limits(&json!({"CpuPeriod": 200_000}), &quota, 6).unwrap();
         assert_eq!((l.wire().cpu_quota, l.wire().cpu_period), (50_000, 200_000));
+        let (l, _) = update_limits(&json!({"CpuQuota": -1}), &quota, 6).unwrap();
+        assert_eq!(l.wire().cpu_quota, 0, "the quota is gone");
+        assert!(update_limits(&json!({"NanoCpus": 500_000_000}), &l, 6).is_ok(), "and in nothing's way");
         assert_eq!((base.wire().cpu_quota, base.wire().cpu_period), (100_000, 100_000), "--cpus 1: 100 ms every 100 ms");
     }
 

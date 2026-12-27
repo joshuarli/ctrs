@@ -130,6 +130,34 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
     });
 }
 
+/// `docker stats` and `docker top` of a container that starts and ends all
+/// the while: the guest was asked for one it did not have yet, or no
+/// longer, and the answer was an error, which ended a stats stream.
+#[test]
+fn a_container_that_comes_and_goes_is_no_error_to_stats_and_top() {
+    in_namespaces("a_container_that_comes_and_goes_is_no_error_to_stats_and_top", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=busy", &spec("sleep 100", ""));
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..60 {
+                    a.ok("POST", "/containers/busy/start", "");
+                    a.ok("POST", "/containers/busy/stop?t=0", "");
+                }
+                over.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                a.ok("GET", "/containers/busy/stats?stream=0&one-shot=1", "");
+                let (status, body) = a.request("GET", "/containers/busy/top", b"").expect("an answer");
+                assert!(status == 200 || status == 409, "top: {status} {body}");
+            }
+        });
+        a.stop();
+    });
+}
+
 /// A created container's new volume has the image's files, for whoever uses
 /// it first, and those that were deleted since don't come back.
 #[test]

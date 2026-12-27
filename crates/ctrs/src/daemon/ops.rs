@@ -75,31 +75,52 @@ fn body(req: &Request) -> Result<Value, Error> {
     serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))
 }
 
+/// A sample of a running container, and when it was taken.
+#[derive(Clone, Copy)]
+struct Sample {
+    at: std::time::SystemTime,
+    stats: ctrs_proto::ContainerStats,
+}
+
+impl Sample {
+    fn now(stats: ctrs_proto::ContainerStats) -> Sample {
+        Sample { at: std::time::SystemTime::now(), stats }
+    }
+}
+
+/// What a sample does not say of its container: the memory there is, its
+/// `pids.max`, `max` being u64::MAX as moby reads it, and whether its
+/// network is one of its own.
+#[derive(Clone, Copy)]
+struct StatsOf {
+    ceiling: u64,
+    pids_limit: u64,
+    networked: bool,
+}
+
 /// One sample as Docker's stats JSON; `pre` is the previous one.
-/// `pids_limit` is the container's `pids.max`, `max` being u64::MAX as
-/// moby reads it.
-fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<&ctrs_proto::ContainerStats>, ceiling: u64, pids_limit: u64) -> Value {
+fn stats_json(id: &str, name: &str, sample: &Sample, pre: Option<&Sample>, of: StatsOf) -> Value {
+    let s = &sample.stats;
     let cpu = |s: &ctrs_proto::ContainerStats| {
         json!({
             "cpu_usage": {"total_usage": s.cpu_usage_usec * 1000, "usage_in_kernelmode": s.cpu_system_usec * 1000, "usage_in_usermode": s.cpu_user_usec * 1000},
             "system_cpu_usage": s.system_ticks * TICK_NS,
             "online_cpus": s.online_cpus,
-            "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0},
+            "throttling_data": {"periods": s.cpu_periods, "throttled_periods": s.cpu_throttled_periods, "throttled_time": s.cpu_throttled_usec * 1000},
         })
     };
-    let read = time::rfc3339(std::time::SystemTime::now());
-    json!({
+    let mut v = json!({
         "id": id,
         "name": format!("/{name}"),
         "os_type": "linux",
-        "read": read,
-        "preread": if pre.is_some() { read.clone() } else { time::ZERO.to_owned() },
-        "pids_stats": {"current": s.pids, "limit": pids_limit},
+        "read": time::rfc3339(sample.at),
+        "preread": pre.map_or_else(|| time::ZERO.to_owned(), |p| time::rfc3339(p.at)),
+        "pids_stats": {"current": s.pids, "limit": of.pids_limit},
         "cpu_stats": cpu(s),
-        "precpu_stats": pre.map_or_else(|| json!({"cpu_usage": {"total_usage": 0}, "throttling_data": {}}), cpu),
+        "precpu_stats": pre.map_or_else(|| json!({"cpu_usage": {"total_usage": 0}, "throttling_data": {}}), |p| cpu(&p.stats)),
         "memory_stats": {
             "usage": s.mem_current,
-            "limit": if s.mem_max == 0 { ceiling } else { s.mem_max },
+            "limit": if s.mem_max == 0 { of.ceiling } else { s.mem_max.min(of.ceiling) },
             "stats": {"inactive_file": s.mem_inactive_file},
         },
         "networks": {"eth0": {"rx_bytes": s.rx_bytes, "rx_packets": s.rx_packets, "rx_errors": 0, "rx_dropped": 0, "tx_bytes": s.tx_bytes, "tx_packets": s.tx_packets, "tx_errors": 0, "tx_dropped": 0}},
@@ -109,7 +130,12 @@ fn stats_json(id: &str, name: &str, s: &ctrs_proto::ContainerStats, pre: Option<
         ]},
         "num_procs": 0,
         "storage_stats": {},
-    })
+    });
+    // The host's network is no container's: Docker names none for it.
+    if !of.networked {
+        v.as_object_mut().expect("an object").remove("networks");
+    }
+    v
 }
 
 fn idle_stats_json(id: &str, name: &str) -> Value {
@@ -137,20 +163,25 @@ fn idle_stats_json(id: &str, name: &str) -> Value {
 fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
     let stream = req.query("stream").is_none_or(|v| v == "1" || v == "true");
     let one_shot = req.flag("one-shot");
-    let ceiling = engine.memory().0;
     let (id, name, first) = match engine.stats(key) {
         Ok(v) => v,
         Err(e) => return reply(w, Err(e), 200),
     };
-    let pids_limit = || engine.with(&id, |c| c.spec.limits.pids_max).ok().filter(|p| *p > 0).map_or(u64::MAX, u64::from);
+    let first = first.map(Sample::now);
+    let networked = engine.own_network(&id);
+    let of = || StatsOf {
+        ceiling: engine.memory().0,
+        pids_limit: engine.with(&id, |c| c.spec.limits.pids_max).ok().filter(|p| *p > 0).map_or(u64::MAX, u64::from),
+        networked,
+    };
     if !stream {
         let sample = match first {
             None => idle_stats_json(&id, &name),
-            Some(a) if one_shot => stats_json(&id, &name, &a, None, ceiling, pids_limit()),
+            Some(a) if one_shot => stats_json(&id, &name, &a, None, of()),
             Some(a) => {
                 std::thread::sleep(Duration::from_millis(500));
-                let b = engine.stats(&id).ok().and_then(|(_, _, s)| s).unwrap_or(a);
-                stats_json(&id, &name, &b, Some(&a), ceiling, pids_limit())
+                let b = engine.stats(&id).ok().and_then(|(_, _, s)| s).map_or(a, Sample::now);
+                stats_json(&id, &name, &b, Some(&a), of())
             }
         };
         return reply(w, Ok(sample), 200);
@@ -160,7 +191,7 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     let mut now = first;
     loop {
         let sample = match &now {
-            Some(s) => stats_json(&id, &name, s, prev.as_ref(), ceiling, pids_limit()),
+            Some(s) => stats_json(&id, &name, s, prev.as_ref(), of()),
             None => idle_stats_json(&id, &name),
         };
         http::chunk(w, format!("{sample}\n").as_bytes())?;
@@ -168,7 +199,7 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
         std::thread::sleep(Duration::from_secs(1));
         // A removed container ends the stream; a gone client ends the write.
         let Ok((_, _, next)) = engine.stats(&id) else { break };
-        now = next;
+        now = next.map(Sample::now);
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
@@ -220,21 +251,25 @@ fn check_ps_args(args: &str) -> Result<(), Error> {
 /// already has, whose conflicts moby names the container in.
 fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
     let b = body(req)?;
-    let (id, base, auto_remove) = engine.with(key, |c| (c.id.clone(), c.spec.limits.clone(), c.spec.auto_remove))?;
+    engine.with(key, |_| ())?;
     super::api::check_restart_policy(&b["RestartPolicy"])?;
-    let cannot_update = |e: Error| match e {
-        Error::Conflict(_) => e.wrapped(&format!("Cannot update container {id}")),
-        e => e,
-    };
-    let (limits, warnings) = super::api::update_limits(&b, &base, engine.cpus()).map_err(cannot_update)?;
     let restart = b["RestartPolicy"]["Name"].as_str().filter(|n| !n.is_empty()).map(|n| super::engine::RestartPolicy {
         name: n.to_owned(),
         max_retries: b["RestartPolicy"]["MaximumRetryCount"].as_u64().unwrap_or(0) as u32,
     });
-    if auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
-        return Err(cannot_update(Error::Conflict("Restart policy cannot be updated because AutoRemove is enabled for the container".into())));
-    }
-    engine.update(key, limits, restart)?;
+    let mut warnings = Vec::new();
+    engine.update(key, |c| {
+        let cannot_update = |e: Error| match e {
+            Error::Conflict(_) => e.wrapped(&format!("Cannot update container {}", c.id)),
+            e => e,
+        };
+        let limits;
+        (limits, warnings) = super::api::update_limits(&b, &c.spec.limits, engine.cpus()).map_err(cannot_update)?;
+        if c.spec.auto_remove && restart.as_ref().is_some_and(|r| r.name != "no") {
+            return Err(cannot_update(Error::Conflict("Restart policy cannot be updated because AutoRemove is enabled for the container".into())));
+        }
+        Ok((limits, restart))
+    })?;
     Ok(json!({"Warnings": if warnings.is_empty() { Value::Null } else { json!(warnings) }}))
 }
 
@@ -955,6 +990,29 @@ mod event_tests {
         }
         assert_eq!(event_bounds(None, Some("")).unwrap(), [None, None]);
         assert_eq!(event_bounds(Some("10.5"), Some("10.5")).unwrap(), [Some(Timestamp { secs: 10, nanos: 500_000_000 }); 2]);
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::{Sample, StatsOf, stats_json};
+    use ctrs_proto::ContainerStats;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_sample_has_its_own_times_and_what_the_cgroup_says() {
+        let at = |secs: u64, stats: ContainerStats| Sample { at: UNIX_EPOCH + Duration::from_secs(secs), stats };
+        let before = at(10, ContainerStats { cpu_periods: 4, ..Default::default() });
+        let now = at(12, ContainerStats { mem_max: 1 << 40, cpu_periods: 9, cpu_throttled_periods: 3, cpu_throttled_usec: 5, rx_bytes: 7, ..Default::default() });
+        let of = StatsOf { ceiling: 1 << 30, pids_limit: 5, networked: true };
+        let v = stats_json("c1", "web", &now, Some(&before), of);
+        assert_eq!((v["read"].as_str(), v["preread"].as_str()), (Some("1970-01-01T00:00:12.000000000Z"), Some("1970-01-01T00:00:10.000000000Z")));
+        assert_eq!(v["cpu_stats"]["throttling_data"], serde_json::json!({"periods": 9, "throttled_periods": 3, "throttled_time": 5000}));
+        assert_eq!(v["precpu_stats"]["throttling_data"]["periods"], 4);
+        assert_eq!(v["memory_stats"]["limit"], 1 << 30, "no more than there is");
+        assert_eq!(v["networks"]["eth0"]["rx_bytes"], 7);
+        let v = stats_json("c1", "web", &now, None, StatsOf { networked: false, ..of });
+        assert!(v.get("networks").is_none(), "the host's traffic is not the container's");
     }
 }
 

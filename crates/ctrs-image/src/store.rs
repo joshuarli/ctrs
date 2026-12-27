@@ -1695,8 +1695,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A record whose config and one layer are blobs in `store`, made from
-    /// `content`: an image of its own, as a commit makes one.
     /// An engine that took the first entry of an index for its platform
     /// pulled `amd64/v3` where a pull takes plain `amd64` now, and an
     /// archive may hold no more than the one either: what is here is the
@@ -1750,6 +1748,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A record whose config and one layer are blobs in `store`, made from
+    /// `content`: an image of its own, as a commit makes one.
     fn image_of(lease: &Lease, name: &str, content: &str) -> Image {
         let put = |bytes: &[u8]| {
             let mut w = lease.ingest().unwrap();
