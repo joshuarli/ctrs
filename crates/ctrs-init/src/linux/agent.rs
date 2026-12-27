@@ -616,8 +616,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 continue;
             }
             if pfd.fd == copies.as_raw_fd() {
-                let running: Vec<(&str, libc::pid_t)> =
-                    procs.iter().filter(|(_, p)| p.runs()).map(|(pid, p)| (p.run.id.as_str(), *pid)).collect();
+                let running: Vec<super::copy::Running<'_>> =
+                    procs.iter().filter(|(_, p)| p.runs()).map(|(pid, p)| (p.run.id.as_str(), *pid, container::cgroup(&p.run))).collect();
                 super::copy::accept(&copies, &running, paths);
                 continue;
             }
@@ -1175,16 +1175,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::TopQuery { id, ps_args }) => match running_cgroup(&procs, id) {
-                    Some(cg) => {
-                        let args: Vec<&str> = ps_args.map_or_else(|| vec!["-ef"], |a| a.iter().collect());
-                        match super::ps::docker_top(&super::cgroup::processes(&cg), &args) {
-                            Ok(lines) => ctrs_proto::encode_top(&mut out, &lines[usize::from(ps_args.is_none())..]),
-                            Err(e) => Msg::Error(&e).encode(&mut out),
-                        }
-                    }
-                    None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
-                },
+                Ok(Msg::TopQuery { id, ps_args }) => super::ps::answer(&mut out, id, running_cgroup(&procs, id).as_deref(), ps_args),
                 Ok(Msg::ListenQuery { id }) => match running_pid(&procs, id) {
                     Some(pid) => ctrs_proto::encode_listening(&mut out, &net::listening(pid)),
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
@@ -1260,13 +1251,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 Ok(other) => Msg::Error(&format!("unexpected {other:?}")).encode(&mut out),
                 Err(e) => Msg::Error(&format!("bad frame: {e:?}")).encode(&mut out),
             }
-            // The command lines of `docker top` have no limit of their own,
-            // and a reply the host does not accept ends the connection.
-            if out.len() > ctrs_proto::MAX_FRAME {
-                let why = format!("the answer is too long: {} bytes", out.len());
-                out.clear();
-                Msg::Error(&why).encode(&mut out);
-            }
+            no_longer_than_a_frame(&mut out);
             // `out` holds this frame's reply. With installs outstanding it
             // queues behind them so the host's FIFO reply matching holds;
             // the drain then writes whatever the front allows.
@@ -1343,6 +1328,17 @@ fn signal_process(procs: &HashMap<libc::pid_t, Proc>, id: &str, signal: libc::c_
 }
 
 /// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
+/// Makes an error of an answer that the host would not accept: it ends the
+/// connection at one. The command lines of `docker top` have no limit of
+/// their own.
+pub fn no_longer_than_a_frame(out: &mut Vec<u8>) {
+    if out.len() > ctrs_proto::MAX_FRAME {
+        let why = format!("the answer is too long: {} bytes", out.len());
+        out.clear();
+        Msg::Error(&why).encode(out);
+    }
+}
+
 fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::path::PathBuf> {
     procs.values().find(|p| p.run.id == id && p.runs()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
 }

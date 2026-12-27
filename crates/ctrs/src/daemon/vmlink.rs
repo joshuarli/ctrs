@@ -610,6 +610,17 @@ impl VmLink {
 
     /// `ps_args` run by the guest's `ps`: the titles, then a process each.
     pub fn top(&self, id: &str, ps_args: &[String]) -> io::Result<Vec<String>> {
+        if self.agent_protocol >= ctrs_proto::TOP_APART_SINCE {
+            let mut stream = self.open_copy_port(|o| ctrs_proto::encode_top_query(o, id, ps_args))?;
+            let mut frame = Vec::new();
+            // The agent gives up after a while.
+            read_frame(&mut stream.file, &mut frame).map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { io::Error::new(io::ErrorKind::TimedOut, "ps: no answer: a process of the container may wait for a network folder that does not answer") } else { e })?;
+            return match ctrs_proto::decode(&frame) {
+                Ok(Msg::Top(lines)) => Ok(lines.iter().map(str::to_owned).collect()),
+                Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+                other => Err(io::Error::other(format!("expected Top, got {other:?}"))),
+            };
+        }
         match self.call(|o| ctrs_proto::encode_top_query(o, id, ps_args), None)? {
             Reply::Top(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected Top, got {other:?}"))),

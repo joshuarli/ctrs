@@ -40,6 +40,17 @@ pub fn docker_top(pids: &[i32], ps_args: &[&str]) -> Result<Vec<String>, String>
     moby_rows(&output, pids)
 }
 
+/// The answer to a `TopQuery` for the container `id`, whose cgroup it has if
+/// it runs.
+pub fn answer(out: &mut Vec<u8>, id: &str, cgroup: Option<&std::path::Path>, ps_args: Option<ctrs_proto::StrList<'_>>) {
+    let Some(cgroup) = cgroup else { return ctrs_proto::Msg::Error(&format!("container {id} is not running")).encode(out) };
+    let args: Vec<&str> = ps_args.map_or_else(|| vec!["-ef"], |a| a.iter().collect());
+    match docker_top(&super::cgroup::processes(cgroup), &args) {
+        Ok(lines) => ctrs_proto::encode_top(out, &lines[usize::from(ps_args.is_none())..]),
+        Err(e) => ctrs_proto::Msg::Error(&e).encode(out),
+    }
+}
+
 /// moby's `parsePSOutput`: the first line's fields are the titles, a row is
 /// kept when its PID is the container's, a thread row (`-` for its PID)
 /// when the row before it was kept, and fields past the titles join the

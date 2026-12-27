@@ -20,9 +20,14 @@ pub fn listen() -> io::Result<OwnedFd> {
     super::relay::listen_vsock(COPY_PORT)
 }
 
-/// Accepts every pending copy and forks a child for each. `running` maps
-/// container ids to their init pids.
-pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+/// How long `docker top` may take to read the processes.
+const TOP_SECS: libc::c_uint = 10;
+
+/// The id, init pid and cgroup of a container that runs.
+pub type Running<'a> = (&'a str, libc::pid_t, Option<&'a std::path::Path>);
+
+/// Accepts every pending copy and forks a child for each.
+pub fn accept(listener: &OwnedFd, running: &[Running<'_>], paths: &Paths) {
     let agent = std::process::id();
     loop {
         // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
@@ -56,7 +61,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
     }
 }
 
-fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32) -> io::Result<()> {
+fn job(sock: OwnedFd, running: &[Running<'_>], paths: &Paths, agent: u32) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     // Only the connection (and the console) stays open: the child must not
     // hold the agent's pipes, which would keep containers' stdin from closing.
@@ -79,6 +84,17 @@ fn job(sock: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths, agent: u32
             return fetch_layer(&mut conn, &fetch, paths);
         }
         Ok(Msg::CollectLayers(keep)) => return collect_layers(&mut conn, keep, paths),
+        Ok(Msg::TopQuery { id, ps_args }) => {
+            super::agent::end_with(agent);
+            // Reading of a process waits for its memory map, which it keeps
+            // while it maps a file of a network folder that does not answer.
+            // SAFETY: ends this process with SIGALRM, whose action it has not set.
+            unsafe { libc::alarm(TOP_SECS) };
+            let mut out = Vec::new();
+            super::ps::answer(&mut out, id, running.iter().find(|r| r.0 == id).and_then(|r| r.2), ps_args);
+            super::agent::no_longer_than_a_frame(&mut out);
+            return conn.write_all(&out);
+        }
         Ok(other) => return reply_error(&mut conn, &format!("expected a copy request, got {other:?}")),
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
@@ -125,14 +141,14 @@ fn own_mounts() -> io::Result<()> {
 }
 
 /// Makes the container's root this process's `/`.
-fn enter(spec: &CopySpec<'_>, running: &[(&str, libc::pid_t)], paths: &Paths) -> io::Result<()> {
+fn enter(spec: &CopySpec<'_>, running: &[Running<'_>], paths: &Paths) -> io::Result<()> {
     // The host lets one copy at a time mount the root of a stopped container,
     // but several into a running one, which may end meanwhile. Two overlays
     // must not write to one layer: whoever writes holds its directory until
     // this process ends, and whoever mounts it waits for that.
     let writes = spec.op == copy_op::IN;
     let upper = fs::File::open(paths.containers.join(spec.id).join("upper")).ok();
-    let pid = running.iter().find(|(id, _)| *id == spec.id).map(|(_, pid)| *pid);
+    let pid = running.iter().find(|(id, ..)| *id == spec.id).map(|(_, pid, _)| *pid);
     if let (Some(upper), true, true) = (&upper, writes, pid.is_some()) {
         upper.lock_shared()?;
     }
@@ -1317,7 +1333,7 @@ mod tests {
         copy_while(&[], paths, op, path, mounts, archive)
     }
 
-    fn copy_while(running: &[(&str, libc::pid_t)], paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
+    fn copy_while(running: &[Running<'_>], paths: &Paths, op: u8, path: &str, mounts: &[String], archive: &[u8]) -> Vec<u8> {
         let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut frame = Vec::new();
         ctrs_proto::encode_copy(&mut frame, op, "c1", path, 0, &[format!("sha256:{}", "a".repeat(64))], "", mounts);
@@ -1364,7 +1380,7 @@ mod tests {
         // SAFETY: waits for the child just started, without reaping it, and fills a siginfo_t here.
         assert_eq!(unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut std::mem::zeroed(), libc::WEXITED | libc::WNOWAIT) }, 0);
         for (op, path) in [(copy_op::OUT, "/data/seed"), (copy_op::EXPORT, "")] {
-            let out = copy_while(&[("c1", pid)], &paths, op, path, &[], b"");
+            let out = copy_while(&[("c1", pid, None)], &paths, op, path, &[], b"");
             assert!(out.windows(11).any(|w| w == b"the image's"), "op {op}: {}", String::from_utf8_lossy(&out));
         }
 
@@ -1374,7 +1390,7 @@ mod tests {
         let at = sys::cstr(&rootfs).unwrap();
         // SAFETY: valid NUL-terminated strings; tmpfs takes no data here.
         assert_eq!(unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) }, 0, "{}", io::Error::last_os_error());
-        let refused = copy_while(&[("c1", pid)], &paths, copy_op::OUT, "/data/seed", &[], b"");
+        let refused = copy_while(&[("c1", pid, None)], &paths, copy_op::OUT, "/data/seed", &[], b"");
         assert!(refused.windows(16).any(|w| w == b"is still mounted"), "{}", String::from_utf8_lossy(&refused));
         sys::umount(&rootfs).unwrap();
 
@@ -1382,7 +1398,7 @@ mod tests {
         let upper = fs::File::open(paths.containers.join("c1/upper")).unwrap();
         upper.lock_shared().unwrap();
         std::thread::scope(|s| {
-            let copy = s.spawn(|| copy_while(&[("c1", pid)], &paths, copy_op::OUT, "/data/seed", &[], b""));
+            let copy = s.spawn(|| copy_while(&[("c1", pid, None)], &paths, copy_op::OUT, "/data/seed", &[], b""));
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(!copy.is_finished(), "two overlays over one writable layer");
             drop(upper);

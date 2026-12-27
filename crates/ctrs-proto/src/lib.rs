@@ -93,7 +93,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// started, with `Started` or the added `NotStarted`. A 22 host would take
 /// those for the reply to the next request; it refuses a 23 agent.
 /// 24 takes and sends frames of up to [`MAX_FRAME`]; they had 1 MiB before.
-pub const PROTOCOL: u16 = 24;
+/// 25 takes `TopQuery` as the first frame on a [`COPY_PORT`] connection.
+pub const PROTOCOL: u16 = 25;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -133,6 +134,10 @@ pub const STARTS_APART_SINCE: u16 = 23;
 
 /// The first protocol whose agent takes frames longer than [`OLD_MAX_FRAME`].
 pub const LONG_FRAMES_SINCE: u16 = 24;
+
+/// The first protocol whose agent answers `TopQuery` on a [`COPY_PORT`]
+/// connection, apart from its other requests.
+pub const TOP_APART_SINCE: u16 = 25;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -322,6 +327,8 @@ pub enum Msg<'a> {
     /// Host → guest: the container's processes. Answered by `Top` or `Error`.
     /// `ps_args` is the `ps` command line `docker top` runs, already split;
     /// a query without it is answered as `-ef` was, with no titles line.
+    /// From protocol 25 on it is also the first frame on a [`COPY_PORT`]
+    /// connection, whose only reply is the answer.
     TopQuery { id: &'a str, ps_args: Option<StrList<'a>> },
     /// With `ps_args`: the titles, then one process each, tab-separated.
     /// Without: tab-separated `uid pid ppid c stime tty time cmd`.

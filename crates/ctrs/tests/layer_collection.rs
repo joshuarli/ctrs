@@ -335,6 +335,16 @@ impl Guest {
                 }
                 encoded(if c.layers.iter().any(|n| n == "stuck") { Msg::Error("it is still mounted") } else { Msg::Ack })
             }
+            // `docker top C never`: a process whose memory map can't be read.
+            Msg::TopQuery { ps_args: Some(args), .. } if args.iter().any(|a| a == "never") => {
+                self.log("top");
+                return wait_until("the agent gives up", || !self.filling.load(Ordering::SeqCst));
+            }
+            Msg::TopQuery { .. } => {
+                let mut out = Vec::new();
+                ctrs_proto::encode_top(&mut out, &["PID\tCMD", "7\tserver"]);
+                out
+            }
             Msg::Copy(c) if c.op == ctrs_proto::copy_op::STAT && c.path == "/file" => {
                 *self.asked.lock().unwrap() = c.id.to_owned();
                 encoded(Msg::CopyStat { entry: ctrs_proto::FsEntry { name: "file", mode: 0o100_644, size: 1, mtime: 0, mtime_nsec: 0, ino: 1 }, link: "" })
@@ -1186,6 +1196,38 @@ fn what_is_too_long_for_an_older_agent_is_refused() {
     assert!(status == 500 && why.contains("argument list too long") && why.contains("1.5 MiB") && why.contains("older than this ctrs"), "{status} {why}");
     engine.ok("POST", "/containers/fits/start", b"");
     assert_eq!(engine.guest.boots.load(Ordering::SeqCst), boots, "the agent's connection ended");
+}
+
+/// The guest reads a container's processes apart from what else it does: one
+/// that maps a file of a dead network folder kept the reader, and with it
+/// every container, waiting for good.
+#[test]
+fn a_top_without_an_answer_holds_up_no_other_request() {
+    for (dir, protocol) in [("top", ctrs_proto::PROTOCOL), ("top-older", ctrs_proto::TOP_APART_SINCE - 1)] {
+        let Some(engine) = Engine::start(dir, protocol) else { return };
+        engine.registry.push("web", &["web"]);
+        engine.pull("web");
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none"}}).to_string();
+        engine.ok("POST", "/containers/create?name=c", body.as_bytes());
+        engine.ok("POST", "/containers/c/start", b"");
+        if protocol < ctrs_proto::TOP_APART_SINCE {
+            // It is asked as before, among the other requests.
+            let (status, why) = engine.request("GET", "/containers/c/top", b"");
+            assert!(status == 500 && why.contains("not in this guest: TopQuery"), "{status} {why}");
+            continue;
+        }
+        engine.guest.filling.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let stuck = s.spawn(|| engine.request("GET", "/containers/c/top?ps_args=never", b""));
+            wait_until("the guest is asked", || engine.guest.logged().contains(&"top"));
+            let others = (engine.request("GET", "/containers/c/top", b""), engine.request("GET", "/system/df", b""));
+            let waits = !stuck.is_finished();
+            engine.guest.filling.store(false, Ordering::SeqCst);
+            let (status, why) = stuck.join().unwrap();
+            assert!(waits && others.0.0 == 200 && others.0.1.contains(r#""Processes":[["7","server"]]"#) && others.1.0 == 200, "{waits} {others:?}");
+            assert!(status == 500 && why.contains("ps: no answer"), "{status} {why}");
+        });
+    }
 }
 
 /// CTRS-268: the look at its files that refuses a container made them.
