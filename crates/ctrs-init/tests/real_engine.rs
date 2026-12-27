@@ -1145,6 +1145,12 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
         a.ok("POST", "/containers/web/stop", "");
         says(&format!("/exec/{second}/start"), 409, "is not running");
         says("/containers/web/stop", 304, "");
+        // These were made as if nothing had been asked for.
+        for asked in [r#""ConfigOnly":true"#, r#""ConfigFrom":{"Network":"other"}"#, r#""Ingress":true"#, r#""Scope":"swarm""#] {
+            let (got, said) = a.request("POST", "/networks/create", format!(r#"{{"Name":"net",{asked}}}"#).as_bytes()).unwrap();
+            assert!(got == 400 && said.contains("Ctrs has no "), "{got} {said}");
+        }
+        a.ok("POST", "/networks/create", r#"{"Name":"net","ConfigOnly":false,"ConfigFrom":{"Network":""},"Ingress":false,"Scope":"local"}"#);
         // Docker's own networks, `--network default` among their names: a new
         // `default` was made, and no container could be put on it.
         for name in ["default", "bridge", "host", "none"] {

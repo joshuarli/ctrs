@@ -4663,6 +4663,13 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         d @ ("host" | "null" | "overlay" | "macvlan" | "ipvlan") => return Err(Error::BadRequest(format!("Ctrs supports only bridge networks, not {d}"))),
         d => return Err(Error::NotFound(format!("plugin \"{d}\" not found"))),
     }
+    let from = body["ConfigFrom"]["Network"].as_str().is_some_and(|n| !n.is_empty());
+    if from || body["ConfigOnly"].as_bool() == Some(true) {
+        return Err(Error::BadRequest("Ctrs has no networks that only hold a configuration (--config-only, --config-from)".into()));
+    }
+    if body["Ingress"].as_bool() == Some(true) || matches!(body["Scope"].as_str(), Some("swarm" | "global")) {
+        return Err(Error::BadRequest("Ctrs has no swarm networks (--ingress, --scope)".into()));
+    }
     let ipv6 = body["EnableIPv6"].as_bool() == Some(true);
     let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"], ipv6).map_err(Error::BadRequest)?;
     let settings = super::network::Settings {
