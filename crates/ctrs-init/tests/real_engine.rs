@@ -450,6 +450,26 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
+/// `docker compose up`, `docker compose logs -f` and `docker stats` each hold
+/// a connection for every container: with 256 of them, no command worked.
+#[test]
+fn a_command_works_beside_hundreds_of_followed_logs() {
+    in_namespaces("a_command_works_beside_hundreds_of_followed_logs", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "ctrs-real-many");
+        let mut following = Vec::new();
+        for _ in 0..400 {
+            let mut conn = UnixStream::connect(&a.socket).unwrap();
+            conn.write_all(b"GET /events HTTP/1.1\r\nHost: ctrs\r\n\r\n").unwrap();
+            following.push(conn);
+        }
+        for conn in &mut following {
+            conn.read_exact(&mut [0; 12]).expect("each is served");
+        }
+        a.ok("GET", "/containers/json", "");
+        a.stop();
+    });
+}
+
 /// The agent was killed while an exec began in a container that a commit had
 /// paused: the program stood still with the agent's connection open, so the
 /// engine waited for the agent's answers for good, with every request.
