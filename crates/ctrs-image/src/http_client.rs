@@ -194,16 +194,19 @@ impl ClientIdentity {
                 _ => KeyPairError::NoKeyBlock(skipped),
             });
         };
-        let leaf = rustls::server::ParsedCertificate::try_from(&chain[0]).map_err(|_| KeyPairError::MalformedCertificate)?.subject_public_key_info();
+        // Not through rustls, which reads no X.509 version 1.
+        let leaf = public_key(&chain[0]).ok_or(KeyPairError::MalformedCertificate)?.to_vec();
         let provider = default_provider();
         let candidates = [PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key.clone())), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone())), PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key))];
         let signing = candidates.into_iter().find_map(|k| provider.key_provider.load_private_key(k).ok()).ok_or(KeyPairError::UnparsableKey)?;
         let certified = CertifiedKey::new(chain, signing);
-        match certified.keys_match() {
-            Ok(()) => Ok(ClientIdentity(Arc::new(certified))),
-            Err(_) if certified.key.public_key().as_deref().and_then(spki_algorithm) != spki_algorithm(&leaf) => Err(KeyPairError::KeyTypeMismatch),
-            Err(_) => Err(KeyPairError::KeyMismatch),
+        let key = certified.key.public_key();
+        match key.as_deref() {
+            Some(key) if *key == leaf => {}
+            key if key.and_then(spki_algorithm) != spki_algorithm(&leaf) => return Err(KeyPairError::KeyTypeMismatch),
+            _ => return Err(KeyPairError::KeyMismatch),
         }
+        Ok(ClientIdentity(Arc::new(certified)))
     }
 }
 
@@ -1916,6 +1919,22 @@ impl ServerCertVerifier for OwnRoots {
 
 /// The time from which a DER certificate holds, and the last at which it does.
 fn validity(cert: &[u8]) -> Option<(UnixTime, UnixTime)> {
+    let (_, times) = der_element(from_validity(cert)?, 0x30)?;
+    let (first, _) = der_element(times, *times.first()?)?;
+    Some((der_time(times)?, der_time(&times[first.len()..])?))
+}
+
+/// The `SubjectPublicKeyInfo` of a DER certificate.
+fn public_key(cert: &[u8]) -> Option<&[u8]> {
+    let mut rest = from_validity(cert)?;
+    for _ in ["validity", "subject"] {
+        rest = &rest[der_element(rest, 0x30)?.0.len()..];
+    }
+    Some(der_element(rest, 0x30)?.0)
+}
+
+/// What a DER certificate, of X.509 version 1 as well, says from its validity on.
+fn from_validity(cert: &[u8]) -> Option<&[u8]> {
     let (_, certificate) = der_element(cert, 0x30)?;
     let (_, mut tbs) = der_element(certificate, 0x30)?;
     if let Some((version, _)) = der_element(tbs, 0xa0) {
@@ -1925,9 +1944,7 @@ fn validity(cert: &[u8]) -> Option<(UnixTime, UnixTime)> {
         let (skipped, _) = der_element(tbs, tag)?;
         tbs = &tbs[skipped.len()..];
     }
-    let (_, times) = der_element(tbs, 0x30)?;
-    let (first, _) = der_element(times, *times.first()?)?;
-    Some((der_time(times)?, der_time(&times[first.len()..])?))
+    Some(tbs)
 }
 
 /// The `UTCTime` or `GeneralizedTime` that `data` begins with, as RFC 5280
@@ -1964,17 +1981,33 @@ fn der_time(data: &[u8]) -> Option<UnixTime> {
 #[derive(Debug)]
 struct AnyCertificate(Arc<CryptoProvider>);
 
+impl AnyCertificate {
+    /// Whether the holder of the certificate's key signed `message`. Read
+    /// here, as rustls refuses a certificate of X.509 version 1, which is
+    /// what `openssl x509 -req` makes.
+    fn signed(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Option<HandshakeSignatureValid> {
+        let (_, key) = der_element(public_key(cert)?, 0x30)?;
+        let (whole, algorithm) = der_element(key, 0x30)?;
+        let (_, bits) = der_element(&key[whole.len()..], 0x03)?;
+        let known = self.0.signature_verification_algorithms.mapping.iter().filter(|(scheme, _)| *scheme == dss.scheme).flat_map(|(_, algorithms)| *algorithms);
+        let by = known.into_iter().find(|a| a.public_key_alg_id().as_ref() == algorithm)?;
+        by.verify_signature(bits.strip_prefix(&[0])?, message, dss.signature()).ok()?;
+        Some(HandshakeSignatureValid::assertion())
+    }
+}
+
 impl ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        self.signed(message, cert, dss).ok_or(rustls::CertificateError::BadSignature.into())
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        let key = public_key(cert).ok_or(rustls::CertificateError::BadEncoding)?;
+        rustls::crypto::verify_tls13_signature_with_raw_key(message, &key.into(), dss, &self.0.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

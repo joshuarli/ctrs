@@ -445,7 +445,23 @@ fn not_sent(method: &str, url: &str, e: &SendError) -> Error {
 fn handshake_words(e: &SendError) -> String {
     let refused = match e {
         SendError::NotTls => return "http: server gave HTTP response to HTTPS client".to_owned(),
-        SendError::RemoteAlert(116) => return "remote error: tls: certificate required".to_owned(),
+        SendError::RemoteAlert(code) => {
+            let alert = match code {
+                40 => "handshake failure",
+                42 => "bad certificate",
+                43 => "unsupported certificate",
+                44 => "revoked certificate",
+                45 => "expired certificate",
+                46 => "unknown certificate",
+                48 => "unknown certificate authority",
+                49 => "access denied",
+                70 => "protocol version not supported",
+                112 => "unrecognized name",
+                116 => "certificate required",
+                _ => return e.to_string(),
+            };
+            return format!("remote error: tls: {alert}");
+        }
         SendError::UnknownAuthority => "certificate signed by unknown authority".to_owned(),
         SendError::PlatformChainFailure(message) => message.clone(),
         SendError::NameMismatch { host, dns, ips } => format!("certificate is valid for {}, not {host}", [dns.as_slice(), ips].concat().join(", ")),

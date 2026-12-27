@@ -2931,15 +2931,19 @@ bGGjvEWuBa+/CReT7wQoHlAcqI4IAq8XgkwMi1Iw14E9fTw50Lwe/9DB
         serve_tls_to(pem, None)
     }
 
+    fn serve_tls_to(pem: &str, clients: Option<&str>) -> String {
+        serve_tls_with(pem, clients, rustls::DEFAULT_VERSIONS)
+    }
+
     /// Answers every request on this machine's `localhost` with `hi`, as the
     /// server that `pem` holds the certificate and the key of. With `clients`
     /// only to one that shows a certificate from that authority.
-    fn serve_tls_to(pem: &str, clients: Option<&str>) -> String {
+    fn serve_tls_with(pem: &str, clients: Option<&str>, versions: &[&'static rustls::SupportedProtocolVersion]) -> String {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let chain = vec![CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
-        let key = PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap();
         let provider = TlsSettings::default().client_config().unwrap().crypto_provider().clone();
-        let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap();
+        let key = provider.key_provider.load_private_key(PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap()).unwrap();
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
         let builder = match clients {
             None => builder.with_no_client_auth(),
             Some(authority) => {
@@ -2948,7 +2952,7 @@ bGGjvEWuBa+/CReT7wQoHlAcqI4IAq8XgkwMi1Iw14E9fTw50Lwe/9DB
                 builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider).build().unwrap())
             }
         };
-        let server = std::sync::Arc::new(builder.with_single_cert(chain, key).unwrap());
+        let server = std::sync::Arc::new(builder.with_cert_resolver(std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(rustls::sign::CertifiedKey::new(chain, key)))));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://localhost:{}/token", listener.local_addr().unwrap().port());
         std::thread::spawn(move || {
@@ -3007,6 +3011,37 @@ bGGjvEWuBa+/CReT7wQoHlAcqI4IAq8XgkwMi1Iw14E9fTw50Lwe/9DB
         }
         let Err(e) = get("broken.example") else { panic!("its certificates were left out") };
         assert_eq!(e.to_string(), "missing key client.key");
+    }
+
+    /// A certificate of X.509 version 1, as `openssl x509 -req` makes it, and
+    /// its key. Go reads one, as a client's and as a server's that is not
+    /// checked; both were refused.
+    #[test]
+    fn a_certificate_of_the_first_version_is_read() {
+        const FIRST: &str = "-----BEGIN CERTIFICATE-----
+MIIBHzCBxgIUH5nmcJdKLlNGkjOL5g3YNSzZZWUwCgYIKoZIzj0EAwIwDTELMAkG
+A1UEAwwCY2EwIBcNMjYxMjI3MDgyNDUxWhgPMjEyNjEyMDMwODI0NTFaMBYxFDAS
+BgNVBAMMC25hcy5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESq1V
+2Sd6w8UAYKEHHj9qKRb6wZ+YLmXrxu6T1Wbwz72AgU9RLgc4B6pb5iUP9hx14f4y
+rmHys+gxLKgE7jmw4DAKBggqhkjOPQQDAgNIADBFAiEAit5kUN/v0ySD4U4bAacY
+qHpGtrJBLISQNXMCQqxuN4UCIEkwKa1Tz5dRnknlyILfK2uC2eoP+tc4w1U2X79l
+yi+a
+-----END CERTIFICATE-----
+";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFFxA/DBLQ55EwgH2
+sxJvnwrqunoT4tdEXkIiaua8u6qhRANCAARKrVXZJ3rDxQBgoQceP2opFvrBn5gu
+ZevG7pPVZvDPvYCBT1EuBzgHqlvmJQ/2HHXh/jKuYfKz6DEsqATuObDg
+-----END PRIVATE KEY-----
+";
+        use crate::http_client::{ClientIdentity, KeyPairError};
+        assert!(ClientIdentity::from_pem(FIRST.as_bytes(), KEY.as_bytes()).is_ok());
+        assert!(matches!(ClientIdentity::from_pem(FIRST.as_bytes(), LEAF_KEY.as_bytes()), Err(KeyPairError::KeyMismatch)));
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let ask = |pem: String| Transport::with_tls(&TlsSettings::default().unchecked()).unwrap().send(Request::get(serve_tls_with(&pem, None, &[version])));
+            assert_eq!(ask(format!("{FIRST}{KEY}")).unwrap().text(10).unwrap(), "hi");
+            assert!(ask(format!("{FIRST}{LEAF_KEY}")).is_err(), "it has not the certificate's key");
+        }
     }
 
     /// A registry that was set as insecure and asks for a client certificate,
