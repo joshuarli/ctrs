@@ -717,6 +717,30 @@ fn a_prune_removes_nothing_when_it_cannot_read_its_filter() {
     });
 }
 
+/// A port published on the host's network was taken by the engine before the
+/// program could open it. Docker drops it there, and says so.
+#[test]
+fn a_program_on_the_hosts_network_has_its_published_port() {
+    in_namespaces("a_program_on_the_hosts_network_has_its_published_port", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let publishes = |net: &str| spec("sleep 60", "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{net}","PortBindings":{{"8099/tcp":[{{"HostPort":"8099"}}]}}"#));
+        let said = a.ok("POST", "/containers/create?name=web", &publishes("host"));
+        assert!(said.contains("Published ports are discarded when using host network mode"), "{said}");
+        a.ok("POST", "/containers/web/start", "");
+        std::net::TcpListener::bind("0.0.0.0:8099").expect("its port is free for it");
+        let told = a.ok("GET", "/containers/web/json", "");
+        assert!(told.contains(r#""Ports":{}"#) && told.contains(r#""PortBindings":{"8099/tcp""#), "{told}");
+        // Without a network there is nothing to publish, which is no error.
+        a.ok("POST", "/containers/create?name=alone", &publishes("none"));
+        a.ok("POST", "/containers/alone/start", "");
+        for name in ["web", "alone"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+    });
+}
+
 /// Of restarts of one container at the same time, some never returned: they
 /// waited for the end of the run that another had started.
 #[test]
@@ -775,7 +799,7 @@ fn a_program_whose_port_is_taken_never_runs() {
         a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
         let other = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = other.local_addr().unwrap().port();
-        let publishes = spec("echo ran > /v/ran; sleep 60", "").replace("\"NetworkMode\":\"none\"", &format!(r#""NetworkMode":"host","PortBindings":{{"80/tcp":[{{"HostPort":"{port}"}}]}}"#));
+        let publishes = spec("echo ran > /v/ran; sleep 60", "").replace("\"NetworkMode\":\"none\"", &format!(r#""NetworkMode":"bridge","PortBindings":{{"80/tcp":[{{"HostPort":"{port}"}}]}}"#));
         a.ok("POST", "/containers/create?name=web", &publishes);
         let ran = Path::new(DATA).join("volumes/v/_data/ran");
         for _ in 0..20 {

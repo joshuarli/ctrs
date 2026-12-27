@@ -3360,9 +3360,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // Checked before mounts, which may create volumes.
     let healthcheck = healthcheck_from(&body, &image_cfg)?;
     let mounts = mounts(&body, engine, &image)?;
-    let ports = port_bindings(&body, engine, &image)?;
-    if !ports.is_empty() && network_mode == "none" {
-        return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
+    let mut ports = port_bindings(&body, engine, &image)?;
+    if !super::engine::publishes(&network_mode) {
+        ports.clear();
+        if network_mode == "host" && body["HostConfig"]["PortBindings"].as_object().is_some_and(|b| !b.is_empty()) {
+            warnings.push("Published ports are discarded when using host network mode".to_owned());
+        }
     }
     let (entrypoint, cmd) = merge_entry_cmd(strings(&body["Entrypoint"]), strings(&body["Cmd"]), &image.config.entrypoint, &image.config.cmd);
     let env = merged_env(strings(&body["Env"]).unwrap_or_default(), super::proxy::container_env(), &image.config.env);
