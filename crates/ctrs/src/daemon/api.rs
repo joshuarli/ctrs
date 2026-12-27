@@ -4628,7 +4628,9 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         return Ok(Next::KeepAlive);
     }
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx, run) = match engine.attach(key) {
+    let with_log = req.flag("logs");
+    let joined = if with_log { engine.attach_after_log(key) } else { engine.attach(key).map(|joined| (joined, None)) };
+    let ((id, tty, rx, run), log) = match joined {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -4636,13 +4638,12 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         }
     };
     http::hijack(w, req.header("Upgrade").is_some())?;
-    // As moby's `containerAttach`: the log first, if asked for, read once
-    // the client is attached so that nothing is missing between the two,
-    // and then the output from here on, if that is asked for.
+    // As moby's `containerAttach`: the log first, if asked for, and then the
+    // output from there on, if that is asked for.
     let mut stream = req.flag("stream");
-    if req.flag("logs") {
+    if with_log {
         one_piece_buffer(w);
-        match engine.logs(&id, false).ok().flatten() {
+        match log {
             Some(logs) => attached_log(logs, want_out, want_err, &rx, w)?,
             None => {
                 let line = "Error attaching: configured logging driver does not support reading\n";
@@ -4666,19 +4667,19 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     Ok(Next::Close)
 }
 
-/// Sends an attached client what the container's log holds, framed as its
+/// Sends an attached client what the container said before, framed as its
 /// output is. Each write counts as progress on that output, which waits.
 fn attached_log(logs: super::engine::Logs, want_out: bool, want_err: bool, rx: &super::output::Output, w: &mut UnixStream) -> io::Result<()> {
     let mut out = Vec::with_capacity(PUMP_PIECE);
-    for r in logs.past.tail(None) {
-        let wanted = match r.stream {
+    for (stream, data) in logs.past.tail(None).map(|r| (r.stream, r.data)).chain(logs.unfinished) {
+        let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
         };
         if !wanted {
             continue;
         }
-        if logs.tty { out.extend_from_slice(&r.data) } else { http::mux_frame(&mut out, r.stream as u8, &r.data)? }
+        if logs.tty { out.extend_from_slice(&data) } else { http::mux_frame(&mut out, stream as u8, &data)? }
         if out.len() >= PUMP_PIECE / 2 {
             io::Write::write_all(w, &out)?;
             rx.progress();

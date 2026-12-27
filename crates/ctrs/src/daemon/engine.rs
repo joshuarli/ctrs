@@ -994,6 +994,10 @@ pub struct Container {
     /// `docker logs`: its output on disk, and who follows it.
     log: Arc<Mutex<super::logfile::Log>>,
     attached: Attached,
+    /// Held while a chunk of output goes to the log and to the clients
+    /// attached, so that [`Engine::attach_after_log`] finds it in both or
+    /// in neither. Taken before the engine's lock, never under it.
+    turn: Arc<Mutex<()>>,
 }
 
 impl Container {
@@ -1148,10 +1152,16 @@ impl Exec {
     }
 }
 
+/// What [`Engine::attach`] gives a client.
+pub type Joined = (String, bool, Output, u64);
+
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
+    /// What came after `past` and has no end of line yet. It is no record
+    /// of the log, so `docker logs` does not show it.
+    pub unfinished: Vec<output::Chunk>,
     pub live: Option<super::logfile::Follow>,
     /// What `--details` puts before each line (`labels`, `env`, `tag`).
     pub details: String,
@@ -2431,6 +2441,7 @@ impl Engine {
                 endpoint_networks: s.endpoint_networks,
                     log: Arc::new(Mutex::new(super::logfile::Log::new(super::logfile::dir(self.store.root(), &s.id), &s.spec.log_config))),
                     attached: Attached::default(),
+                    turn: Arc::default(),
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -2532,15 +2543,17 @@ impl Engine {
     pub(crate) fn on_event(&self, ev: Event<'_>) {
         match ev {
             Event::Output { id, stream, data, time_ns, carrier } => {
-                let mut st = self.lock();
-                let ((full, mut cut), log) = if let Some(c) = st.containers.get_mut(id) {
-                    (c.attached.offer(stream, data, carrier), Some(c.log.clone()))
-                } else if let Some(e) = st.execs.get_mut(id) {
+                let of = self.lock().containers.get(id).map(|c| (c.turn.clone(), c.log.clone()));
+                let ((full, mut cut), unsent) = if let Some((turn, log)) = of {
+                    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+                    let unsent = super::logfile::keep(&log, stream, output_time(time_ns), data);
+                    let offered = self.lock().containers.get_mut(id).map(|c| c.attached.offer(stream, data, carrier));
+                    (offered.unwrap_or_default(), unsent)
+                } else if let Some(e) = self.lock().execs.get_mut(id) {
                     (e.attached.offer(stream, data, carrier), None)
                 } else {
                     return;
                 };
-                drop(st);
                 // Only this process's own connection waits here: its later
                 // output, and its exit after it, wait for the slowest reader.
                 for f in full {
@@ -2549,8 +2562,8 @@ impl Engine {
                 if cut {
                     crate::diag::warn!("a reader of a process's output fell behind; its stream ended early", id = &id[..id.len().min(12)]);
                 }
-                if let Some(log) = log {
-                    super::logfile::take(&log, stream, output_time(time_ns), data, carrier);
+                if let Some(unsent) = unsent {
+                    unsent.send(carrier);
                 }
             }
             Event::Reaped { id } => {
@@ -3424,6 +3437,7 @@ impl Engine {
                 endpoint_networks: BTreeMap::new(),
                 log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
                 attached: Attached::default(),
+                turn: Arc::default(),
             },
         );
         drop(st);
@@ -4337,7 +4351,7 @@ impl Engine {
     /// Subscribes to a container's output from now on. Returns the full id,
     /// whether it runs on a terminal (raw stream, no multiplexing), and the
     /// run it is now in, or next starts, which is all the input is for.
-    pub fn attach(&self, key: &str) -> Result<(String, bool, Output, u64), Error> {
+    pub fn attach(&self, key: &str) -> Result<Joined, Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let c = st.containers.get_mut(&id).expect("resolved");
@@ -4352,6 +4366,19 @@ impl Engine {
         drop(st);
         self.emit_container_with("attach", &id, &image, attrs, &[]);
         Ok((id, tty, rx, run))
+    }
+
+    /// [`Engine::attach`] with the output so far: together they have all
+    /// that the container said, each piece once.
+    pub fn attach_after_log(&self, key: &str) -> Result<(Joined, Option<Logs>), Error> {
+        let turn = {
+            let st = self.lock();
+            st.containers[&resolve(&st, key)?].turn.clone()
+        };
+        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        let joined = self.attach(key)?;
+        let logs = self.logs(&joined.0, false)?;
+        Ok((joined, logs))
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -4371,8 +4398,9 @@ impl Engine {
         let mut log = lock_log(&shared);
         drop(st);
         let past = log.snapshot();
+        let unfinished = log.unfinished();
         let live = (follow && running).then(|| log.follow(&shared));
-        Ok(Some(Logs { tty, past, live, details }))
+        Ok(Some(Logs { tty, past, unfinished, live, details }))
     }
 
     /// Where a container's log is, for inspect's `LogPath`.
@@ -6706,6 +6734,64 @@ mod record_compat_tests {
         engine.wait_recorded(&"a".repeat(64), 0);
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!((saved[0].status, saved[0].exit_code), (Status::Exited, 7));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Beside a client that does not read, which holds the output back, and
+    /// in the middle of lines: a piece in neither the log nor the output
+    /// was lost to a client that asked for both, and one in both came twice.
+    #[test]
+    fn a_client_that_attaches_after_the_log_gets_each_piece_once() {
+        let root = std::env::temp_dir().join(format!("ctrs-attach-log-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        let slow = engine.attach("web").unwrap().2;
+        // Half a line at a time, of which the slow client's queue holds 32.
+        let piece = |n: u32| format!("{n:06}{}{}", "x".repeat(128 << 10), if n % 2 == 1 { "\n" } else { "" });
+        let last = 160;
+        let said = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || {
+                for n in 0..last {
+                    engine.on_event(Event::Output { id: &id, stream: ctrs_proto::Stream::Stdout, data: piece(n).as_bytes(), time_ns: 0, carrier: Carrier::Own });
+                }
+                engine.on_event(Event::Exited { id: &id, code: 0, oom: false, carrier: Carrier::Own });
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!said.is_finished(), "the slow client held nothing back");
+        let join = || {
+            let ((_, _, rx, _), logs) = engine.attach_after_log("web").unwrap();
+            let logs = logs.unwrap();
+            let mut got: Vec<Vec<u8>> = logs.past.tail(None).map(|r| r.data).collect();
+            got.extend(logs.unfinished.into_iter().map(|(_, d)| d));
+            std::thread::spawn(move || {
+                got.extend(rx.map(|(_, d)| d));
+                got.concat()
+            })
+        };
+        let mut clients = vec![join()];
+        let slow = std::thread::spawn(move || {
+            for _ in slow {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        while !said.is_finished() && clients.len() < 12 {
+            clients.push(join());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        said.join().unwrap();
+        slow.join().unwrap();
+        assert!(clients.len() > 3, "only {} clients came in time", clients.len());
+        let all = (0..last).map(piece).collect::<String>().into_bytes();
+        for (i, client) in clients.into_iter().enumerate() {
+            let got = client.join().unwrap();
+            assert!(got == all, "client {i} got {} bytes of {}, the same as far as {:?}", got.len(), all.len(), got.iter().zip(&all).position(|(a, b)| a != b));
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
