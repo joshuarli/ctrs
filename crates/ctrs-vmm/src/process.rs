@@ -349,7 +349,13 @@ mod tests {
         assert!(run.join("other-1-0/g7.sock").exists(), "a link was followed");
         // The engine ended without a word.
         drop(lock);
-        remove_left_over(&run);
+        // An agent that another test is just starting holds the lock too,
+        // from its fork to its exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while left() != kept && Instant::now() < deadline {
+            remove_left_over(&run);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(left(), kept);
         std::fs::remove_dir_all(&run).unwrap();
     }
