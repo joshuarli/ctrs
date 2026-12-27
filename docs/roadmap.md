@@ -8,14 +8,14 @@ As of 2026-12-18, but for the handoff below. Tickets are in [TODO.md](../TODO.md
 
 ### Handoff, 2026-12-27
 
-Work on everyday faults (stock Docker CLI, Compose, Linux hosts) stopped on the owner's word. What was merged ends with #193, at 75c4b472. What follows is finished and not merged; a second agent read all of it and found no fault.
+Work on everyday faults (stock Docker CLI, Compose, Linux hosts) stopped on the owner's word. What was merged ends with #197, at 01c6963f. What follows is finished and not merged, but for number 2; a second agent read all of it and found no fault.
 
-**Merge in this order.** Each branch holds the ones above it, so merge at exactly these heads, one pull request each, once every hosted check is green. Only the first has a pull request.
+**Merge in this order.** One pull request each, once every hosted check is green. Only the first two have one. Each branch from number 3 on holds number 1 and the branches before it. All of them, number 1 too, were made before #197: merge main into a branch first, which goes without a conflict in each, and run its tests again on the new head.
 
 | # | Branch and head | What it changes |
 | --- | --- | --- |
 | 1 | #194, `fix/ctrs-everyday-9`, aee16a2ab3081ddd0e5a30d67ff50fc5bed10f23 | links follow the container they name; `distribution inspect` |
-| 2 | held back, no branch | one reviewed fix that belongs right after #194; the owner has been told |
+| 2 | #197, `fix/ctrs-registry-login`, 1270ec9e4b777f4eddf7698977fa9a9bc485220b | **merged**, every hosted check green: a registry login goes to that registry alone, by scheme, host and port. No release has it yet |
 | 3 | `fix/ctrs-everyday-10`, 0d8019d4b6b666cc4e8650a1a3bdea588ede6b5e | last log lines after a killed engine, `--restart always` after a stop, deleted bind folders made again, `Mounts` in inspect |
 | 4 | `fix/ctrs-everyday-11`, fbd7c2cf53d4276b6450184a7486fd98eaadf485 | an exec beside a pause, a start while an engine is stopping, networks that can't be made |
 | 5 | `fix/ctrs-exit-code`, 7aa2957a8219e47f01080b44bf86eeb5daf605aa | the exit code of a very short container; scripts could take a failure for a success |
@@ -34,9 +34,9 @@ Work on everyday faults (stock Docker CLI, Compose, Linux hosts) stopped on the 
 
 **Tell users** in the pull requests: containers made before number 3 keep their old behavior for a deleted `--mount` folder until they are made again; from number 11 on, a published port needs a network that is not internal; `docker stop` can still answer before the container's files are on the disk (CTRS-283).
 
-**Tested:** on Linux x86-64, each head: the workspace tests, the tests with a real engine (59 at the last head), stock Docker CLI and Compose cases before and after, kill and power-cut runs. **Not tested:** nothing ran on a Mac with a guest. Hosted checks ran for #194 alone, all green but "Test (macOS)", which was cancelled for want of a machine and takes "CI evidence" down with it. Builds with BuildKit, limits that need cgroup controllers, IPv6 and `docker compose down` were not run; a safety check stopped the last.
+**Tested:** on Linux x86-64, each head: the workspace tests, the tests with a real engine (59 at the last head), stock Docker CLI and Compose cases before and after, kill and power-cut runs. **Not tested:** nothing ran on a Mac with a guest. Hosted checks ran for #194, all green but "Test (macOS)", which was cancelled for want of a machine and takes "CI evidence" down with it, and for #197, all green, the Mac too. Builds with BuildKit, limits that need cgroup controllers, IPv6 and `docker compose down` were not run; a safety check stopped the last.
 
-**Next step:** run the Mac check of #194, merge it, then go down the table. Before a release, try on a Mac with a guest: loading and starting a large image beside a running container, a new volume filled from it, health checks, a restart of a `--rm` container, published ports, a deleted bind folder, and `docker exec` while another container is slow to start.
+**Next step:** merge main into #194, run all its checks, the Mac's too, merge it, then go down the table. Before a release, try on a Mac with a guest: loading and starting a large image beside a running container, a new volume filled from it, health checks, a restart of a `--rm` container, published ports, a deleted bind folder, and `docker exec` while another container is slow to start.
 
 **Open choices of the owner:**
 
@@ -45,7 +45,7 @@ Work on everyday faults (stock Docker CLI, Compose, Linux hosts) stopped on the 
 - CTRS-284: should 32-bit programs run on Linux hosts? They fail now. Both tickets are in the TODO of branches 10 and 12.
 - May BuildKit's public image be pulled for the build tests? CTRS-278 and CTRS-279 wait for that, CTRS-281 for builds of several platforms.
 
-#159 (CTRS-259) and #195 are other writers' and were left alone.
+#159 (CTRS-259) is another writer's and was left alone.
 
 **Owner, 2026-12-18: ctrs is reopened for sustained work.** It is the container engine every dev environment runs on, and no other agent holds it. ctrs's macOS work runs on m1-max, so macOS gates are not deferred. Fleet CI speed (Stuff STUF-225, P0) still comes first across the fleet.
 
