@@ -1883,14 +1883,20 @@ pub const DOCKER_ENV: &str = ".dockerenv";
 
 /// Binds `src` over `target` (relative to the container root, looked up
 /// inside it), creating the target (and /etc) first if the image does not
-/// have it.
-fn bind_file(root: BorrowedFd<'_>, src: &CStr, target: &CStr) -> io::Result<()> {
+/// have it. As read-only as the root is, `ro`.
+fn bind_file(root: BorrowedFd<'_>, src: &CStr, target: &CStr, ro: bool) -> io::Result<()> {
     // Only create the target when the image lacks it: opening an existing
     // lower-layer file for writing would copy it up into the writable layer,
     // three times per container, for nothing. A bind mount sits over a
     // lower-layer file just fine, and an O_PATH lookup copies nothing.
-    let at = inroot::open(root, Path::new(std::ffi::OsStr::from_bytes(target.to_bytes())), Last::File)?;
-    sys::mount(src, &at.proc_path(), c"none", libc::MS_BIND, None)
+    let path = Path::new(std::ffi::OsStr::from_bytes(target.to_bytes()));
+    let at = inroot::open(root, path, Last::File)?;
+    sys::mount(src, &at.proc_path(), c"none", libc::MS_BIND, None)?;
+    if !ro {
+        return Ok(());
+    }
+    let mounted = inroot::open(root, path, Last::Exists)?;
+    sys::mount(c"none", &mounted.proc_path(), c"none", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, None)
 }
 
 /// This agent's binary, read-only at /sbin/docker-init, as Docker binds
@@ -1940,7 +1946,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     mount_container_filesystems(p).unwrap_or_else(|e| fail("mount", e));
     super::hostopts::make_nodes(root, &p.host.nodes).unwrap_or_else(|e| fail("devices", e));
     for (src, target) in &p.etc_files {
-        bind_file(root, src, target).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
+        bind_file(root, src, target, p.readonly_rootfs).unwrap_or_else(|e| fail(&target.to_string_lossy(), e));
     }
     docker_env(root).unwrap_or_else(|e| fail("/.dockerenv", e));
     if p.init {

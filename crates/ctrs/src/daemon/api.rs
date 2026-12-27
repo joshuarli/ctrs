@@ -2822,12 +2822,21 @@ fn caps_from(host: &Value) -> Result<u64, Error> {
         }
         CAPS.iter().position(|c| *c == n).map(|i| 1u64 << i).ok_or_else(|| Error::BadRequest(format!("unknown capability: {name:?}")))
     };
+    let all = bit("ALL")?;
     let mut mask = DEFAULT_CAPS.iter().map(|c| bit(c)).sum::<Result<u64, Error>>()?;
+    let mut dropped = 0;
     for d in &drop {
-        mask &= !bit(d)?;
+        let d = bit(d)?;
+        mask &= !d;
+        // `ALL` in both adds all, as in moby's TweakCapabilities.
+        dropped |= if d == all { 0 } else { d };
     }
     for a in &add {
-        mask |= bit(a)?;
+        // `ALL` is all but those named in the drop.
+        mask |= match bit(a)? {
+            a if a == all => all & !dropped,
+            a => a,
+        };
     }
     // Dropping everything still has to be told apart from "default".
     Ok(if mask == 0 { 1u64 << 63 } else { mask })
@@ -5619,6 +5628,18 @@ mod tests {
     #[test]
     fn vm_platforms_report_the_guest_kernel() {
         assert_eq!(version()["KernelVersion"], GUEST_KERNEL);
+    }
+
+    #[test]
+    fn a_dropped_capability_stays_dropped_beside_all() {
+        let kept = |add: &[&str], drop: &[&str]| cap_names(caps_from(&json!({"CapAdd": add, "CapDrop": drop})).unwrap());
+        let without = kept(&["ALL"], &["SYS_ADMIN", "cap_net_admin"]);
+        assert_eq!(without.len(), CAPS.len() - 2);
+        assert!(!without.iter().any(|c| c == "CAP_SYS_ADMIN" || c == "CAP_NET_ADMIN"), "{without:?}");
+        assert_eq!(kept(&["ALL"], &["ALL"]).len(), CAPS.len());
+        assert_eq!(kept(&["CHOWN"], &["ALL"]), ["CAP_CHOWN"]);
+        assert_eq!(kept(&["SYS_ADMIN"], &["CHOWN"]).len(), DEFAULT_CAPS.len());
+        assert!(kept(&["NET_RAW"], &["NET_RAW"]).contains(&"CAP_NET_RAW".to_owned()));
     }
 
     #[test]
