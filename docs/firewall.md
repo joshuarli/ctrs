@@ -232,7 +232,11 @@ redirect to :<port>`. The agent's sockets are on ports of their own: on port
 53 they would keep it from a DNS server of the host's on every address, and
 from a container that publishes it, or could not be opened beside one. They
 take only what comes in by their bridge (`SO_BINDTODEVICE`), so a machine
-that routes to the gateway cannot ask for the containers' names.
+that routes to the gateway cannot ask for the containers' names. A
+host whose own firewall drops input and lets in port 53 alone from the
+bridges has to let in these ports too, or lookups at a gateway's address fail
+there: `ct status dnat` from `ctrs*` covers them. Those at 127.0.0.11 stay in
+the container's namespace and never meet it.
 
 Per published port, TCP **and** UDP, `dnat_rules("prerouting", d, local)`:
 - `fib daddr type local` form (default): `ip daddr` any address assigned to
