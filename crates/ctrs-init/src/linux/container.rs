@@ -1125,9 +1125,11 @@ fn remove_cgroup(dir: &std::path::Path) {
 }
 
 fn undo_now(t: &Teardown) {
-    let _ = sys::umount_lazy(&t.rootfs);
-    if let Some(id) = t.base.file_name() {
-        remove_run_dir(&PathBuf::from("/run/ctrs").join(id));
+    let run = t.base.file_name().map(|id| PathBuf::from("/run/ctrs").join(id));
+    let shm = run.as_ref().map(|run| run.join("shm"));
+    sys::umount_apart(&[Some(t.rootfs.as_path()), shm.as_deref()].into_iter().flatten().collect::<Vec<_>>());
+    if let Some(run) = &run {
+        remove_run_dir(run);
     }
     if t.kill_rest {
         kill_cgroup(&t.cgroup);
@@ -1136,7 +1138,7 @@ fn undo_now(t: &Teardown) {
 }
 
 /// Deletes a container's runtime files, unmounting a shareable /dev/shm
-/// first: its files belong to the containers that joined it, not to this
+/// first if it still is mounted: its files belong to the containers that joined it, not to this
 /// delete.
 fn remove_run_dir(dir: &Path) {
     let _ = sys::umount_lazy(&dir.join("shm"));
@@ -1180,7 +1182,7 @@ fn volume_unmounted(dir: &Path) -> io::Result<()> {
 pub fn remove(paths: &Paths, id: &str, trash: &mut Trash) {
     if valid_id(id).is_ok() {
         let base = paths.containers.join(id);
-        let _ = sys::umount_lazy(&base.join("rootfs"));
+        sys::umount_apart(&[&base.join("rootfs")]);
         let _ = trash.remove(&base);
     }
 }
@@ -2952,12 +2954,14 @@ mod tests {
                 let gone = super::remove_volume(volumes.to_str().unwrap(), name, &mut trash).map_err(|(why, left)| (why.to_string(), left))?;
                 let mut end = gone.then_some(Ok(()));
                 while end.is_none() {
-                    // SAFETY: plain waitpid on the child that deletes.
+                    // SAFETY: plain waitpid on this process's children.
                     let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
-                    assert!(trash.reaped(pid, |of, why, left| {
+                    assert!(pid > 0, "nothing deletes it");
+                    // Or the child that unmounted.
+                    trash.reaped(pid, |of, why, left| {
                         assert_eq!(of, name);
                         end = Some(why.map_or(Ok(()), |why| Err((why.to_owned(), left.to_owned()))));
-                    }));
+                    });
                 }
                 end.unwrap()
             };

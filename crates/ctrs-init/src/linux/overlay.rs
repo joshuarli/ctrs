@@ -23,12 +23,31 @@ const OPTIONS: usize = 4096;
 /// working directory meanwhile: only for a process with one thread then. The
 /// new mount calls that take a layer at a time are missing from older kernels.
 pub fn mount(lower: &str, writable: Option<(&Path, &Path)>, target: &Path) -> io::Result<()> {
+    mount_with(lower, writable, "", target)
+}
+
+/// [`mount`] for a layer that is made and unmounted at once. The last unmount
+/// of a writable overlay writes out all that is unsaved on its disk, of every
+/// container, but not of a `volatile` one (Linux 5.10).
+pub fn mount_unsaved(lower: &str, writable: (&Path, &Path), target: &Path) -> io::Result<()> {
+    mount_with(lower, Some(writable), ",volatile", target).or_else(|_| mount(lower, Some(writable), target))
+}
+
+fn mount_with(lower: &str, writable: Option<(&Path, &Path)>, more: &str, target: &Path) -> io::Result<()> {
     let count = lower.split(':').count();
     if count > MAX_STACK {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{count} layers are too many: overlayfs stacks at most {MAX_STACK}")));
     }
     let (rest, flags) = match writable {
-        Some((upper, work)) => (format!(",upperdir={},workdir={}", upper.display(), work.display()), 0),
+        // With an index a layer can't be mounted while an unmount of it still
+        // saves its files: off, as Docker has it, where that is not the default.
+        // The kernel calls writes through two mounts of a layer undefined, but
+        // nothing can write through the old one: its processes are gone, and
+        // the last references to it (`sys::umount_apart`) only end it.
+        Some((upper, work)) => {
+            let index = if fs::read_to_string("/sys/module/overlay/parameters/index").is_ok_and(|on| on.starts_with('Y')) { ",index=off" } else { "" };
+            (format!(",upperdir={},workdir={}{index}{more}", upper.display(), work.display()), 0)
+        }
         None => (String::new(), libc::MS_RDONLY),
     };
     let at = sys::cstr(target)?;
@@ -154,6 +173,20 @@ mod tests {
                 assert_eq!(fs::read_dir(&base).unwrap().count(), 3, "links are left");
                 assert_eq!(std::env::current_dir().unwrap(), store);
             }
+            // The layer that is made at a start is not saved by its unmount.
+            let base = root.join("unsaved");
+            let [upper, work, at] = ["upper", "work", "rootfs"].map(|d| base.join(d));
+            for d in [&upper, &work, &at] {
+                fs::create_dir_all(d).unwrap();
+            }
+            mount_unsaved(&name(0), (&upper, &work), &at).unwrap();
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let mounted = mounts.lines().find(|l| l.contains(at.to_str().unwrap())).unwrap();
+            assert!(mounted.contains("volatile"), "{mounted}");
+            fs::write(at.join("new"), "it").unwrap();
+            sys::umount(&at).unwrap();
+            assert_eq!(fs::read_to_string(upper.join("new")).unwrap(), "it");
+
             let base = root.join("over");
             fs::create_dir(&base).unwrap();
             let lower = (0..=MAX_STACK).map(name).collect::<Vec<_>>().join(":");

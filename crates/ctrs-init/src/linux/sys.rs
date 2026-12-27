@@ -73,6 +73,55 @@ pub fn umount_lazy(target: &Path) -> io::Result<()> {
     check(unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) } as _, "umount").map(drop)
 }
 
+/// [`umount_lazy`] for each of `targets` that is mounted, without a wait for
+/// what the end of its file system takes: the last unmount of an overlay
+/// writes out all that is unsaved on the disk below it, of every container,
+/// and a tmpfs frees all it holds. The names are free when this returns, and
+/// a forked child has the last references.
+pub fn umount_apart(targets: &[&Path]) {
+    let mut last: Vec<OwnedFd> = Vec::new();
+    for target in targets {
+        let Ok(t) = cstr(target) else { continue };
+        // SAFETY: `t` is a valid NUL-terminated string.
+        let fd = unsafe { libc::open(t.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        // SAFETY: a fresh descriptor from open, owned once.
+        let root = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        if umount_lazy(target).is_ok() {
+            last.extend(root);
+        }
+    }
+    if last.is_empty() {
+        return;
+    }
+    let Ok((wait, go)) = pipe() else { return };
+    // SAFETY: the child only waits for the parent and exits.
+    if let Ok(0) = unsafe { fork() } {
+        super::agent::first_to_go();
+        close_all_but(last.iter().chain([&wait]).map(AsRawFd::as_raw_fd).collect());
+        // Until the parent has let go of them.
+        wait_ready(wait.as_raw_fd(), std::time::Duration::from_secs(60));
+        // SAFETY: ends the child, and with it the last references.
+        unsafe { libc::_exit(0) }
+    }
+    drop(last);
+    drop(go);
+}
+
+/// Closes every descriptor of this forked child but stdio and `keep`.
+pub fn close_all_but(mut keep: Vec<RawFd>) {
+    keep.sort_unstable();
+    let mut from = 3;
+    for fd in keep {
+        if fd > from {
+            // SAFETY: closing descriptor ranges affects only this process.
+            unsafe { libc::syscall(libc::SYS_close_range, from as libc::c_uint, (fd - 1) as libc::c_uint, 0) };
+        }
+        from = from.max(fd + 1);
+    }
+    // SAFETY: as above.
+    unsafe { libc::syscall(libc::SYS_close_range, from as libc::c_uint, libc::c_uint::MAX, 0) };
+}
+
 pub fn mkdir(p: &CStr, mode: libc::mode_t) {
     // SAFETY: `p` is a valid NUL-terminated string. EEXIST is expected and fine.
     unsafe { libc::mkdir(p.as_ptr(), mode) };
@@ -477,6 +526,48 @@ mod tests {
     use super::*;
 
     const CAP_NET_ADMIN: u32 = 12;
+
+    /// The end of a container's root file system wrote out what every other
+    /// one had not saved, and nothing else was done until it had.
+    #[test]
+    fn an_unmount_apart_does_not_wait_for_the_end_of_the_file_system() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to mount");
+            return;
+        }
+        let at = std::env::temp_dir().join(format!("ctrs-umount-apart-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        in_one_thread(std::time::Duration::from_secs(60), || {
+            // Freeing many files takes a while, as saving does.
+            let took = |unmount: &dyn Fn()| {
+                if let Err(e) = mount(c"tmpfs", &cstr(&at).unwrap(), c"tmpfs", 0, None) {
+                    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+                    eprintln!("skipped: this environment forbids mounts");
+                    return None;
+                }
+                for n in 0..100_000 {
+                    std::fs::File::create(at.join(n.to_string())).unwrap();
+                }
+                let started = std::time::Instant::now();
+                unmount();
+                let took = started.elapsed();
+                assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0, "it is still mounted");
+                Some(took)
+            };
+            let Some(waited) = took(&|| umount_lazy(&at).unwrap()) else { return };
+            let apart = took(&|| umount_apart(&[&at, &at.join("nothing")])).unwrap();
+            assert!(apart < waited / 2, "{apart:?} beside {waited:?}");
+            let mut status = 0;
+            // SAFETY: reaps the one child there is.
+            assert!(unsafe { libc::waitpid(-1, &mut status, 0) } > 0 && status == 0);
+            // Nothing mounted: no child for it.
+            umount_apart(&[&at]);
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::waitpid(-1, &mut status, 0) }, -1);
+        });
+        std::fs::remove_dir(&at).unwrap();
+    }
 
     /// clone3, whose clone exits at once.
     fn clone_and_exit(args: &CloneArgs) -> io::Result<libc::pid_t> {

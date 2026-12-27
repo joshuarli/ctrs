@@ -95,7 +95,7 @@ fn make(made: &Path, work: &Path, at: &Path, lower: &str, dirs: &[(PathBuf, fs::
     }
     fs::create_dir(work)?;
     fs::create_dir(at)?;
-    super::overlay::mount(lower, Some((made, work)), at).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", at.display())))?;
+    super::overlay::mount_unsaved(lower, (made, work), at).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", at.display())))?;
     let filled = give(at, dirs).and_then(|()| setup(at));
     filled.and(sys::umount(at))
 }

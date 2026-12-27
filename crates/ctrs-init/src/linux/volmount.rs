@@ -22,8 +22,13 @@ fn invalid(what: &str) -> io::Error {
 
 /// Whether `path` is a mount point in this mount namespace.
 pub fn mounted(path: &str) -> bool {
-    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return false };
-    info.lines().any(|l| l.split(' ').nth(4) == Some(path))
+    mounts_at(path) > 0
+}
+
+/// How many mounts are at `path`, one on top of another.
+fn mounts_at(path: &str) -> usize {
+    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return 0 };
+    info.lines().filter(|l| l.split(' ').nth(4) == Some(path)).count()
 }
 
 /// Mounts the volume at `path` unless something already is: `kind` is the
@@ -156,7 +161,7 @@ impl ImageMounts {
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.users.retain(|path, users| {
             users.retain(|id| keep(id));
-            if users.is_empty() && !release(path) {
+            if users.is_empty() && !unmount_here(path) {
                 eprintln!("ctrs-init: image mount {path} is still mounted");
             }
             !users.is_empty()
@@ -169,7 +174,7 @@ impl ImageMounts {
         let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return };
         let stacked: BTreeSet<&str> = info.lines().filter_map(|l| l.split(' ').nth(4)).filter(|p| p.starts_with(&self.store)).collect();
         for path in stacked {
-            if !release(path) {
+            if !unmount_here(path) {
                 eprintln!("ctrs-init: image mount {path} is still mounted");
             }
         }
@@ -178,13 +183,63 @@ impl ImageMounts {
 
 /// Unmounts whatever is mounted at a volume's path before its data is
 /// deleted, so removing a volume never deletes the NFS export or the host
-/// folder behind it. False if something is still mounted there.
+/// folder behind it. False if something is still mounted there. The last
+/// unmount of an export saves what was written to it, and waits for a server
+/// that is gone: a forked child does it, and the name is free before that.
 pub fn release(path: &str) -> bool {
+    release_with(path, || {
+        let _ = super::sys::umount_lazy(Path::new(path));
+    })
+}
+
+/// [`release`], with `unmount` run in each child. It takes off one mount and
+/// no more: the name may be another volume's by the time that it returns.
+fn release_with(path: &str, unmount: impl Fn()) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for _ in 0..16 {
+        let before = mounts_at(path);
+        if before == 0 {
+            return true;
+        }
+        // SAFETY: the child only unmounts and exits.
+        let child = match unsafe { super::sys::fork() } {
+            Ok(0) => {
+                super::sys::close_all_but(Vec::new());
+                unmount();
+                // SAFETY: leaving the child without running the parent's destructors.
+                unsafe { libc::_exit(0) }
+            }
+            Ok(child) => child,
+            Err(_) => return unmount_here(path),
+        };
+        while mounts_at(path) >= before {
+            // SAFETY: a plain waitpid on the child just forked.
+            if unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) } != 0 {
+                break;
+            }
+            if std::time::Instant::now() > until {
+                // It may not have come to its unmount, and must not later.
+                // SAFETY: the child has not been reaped.
+                unsafe { libc::kill(child, libc::SIGKILL) };
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        if mounts_at(path) >= before {
+            return false;
+        }
+    }
+    !mounted(path)
+}
+
+/// Unmounts what is at `path`, one on top of another too; whether nothing is
+/// left.
+fn unmount_here(path: &str) -> bool {
     for _ in 0..16 {
         if !mounted(path) {
             return true;
         }
-        if super::sys::umount_lazy(std::path::Path::new(path)).is_err() {
+        if super::sys::umount_lazy(Path::new(path)).is_err() {
             break;
         }
     }
@@ -198,6 +253,58 @@ mod tests {
     #[test]
     fn passwords_stay_out_of_errors() {
         assert_eq!(hide_password("username=u,password=secret,vers=3.0"), "username=u,password=********,vers=3.0");
+    }
+
+    /// The unmount of a dead server's export returns long after the name was
+    /// free. By then it can be a new volume's.
+    #[test]
+    fn a_late_unmount_leaves_what_is_mounted_there_since() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to mount");
+            return;
+        }
+        let at = std::env::temp_dir().canonicalize().unwrap().join(format!("ctrs-late-unmount-{}", std::process::id()));
+        fs::create_dir_all(&at).unwrap();
+        super::super::sys::in_one_thread(std::time::Duration::from_secs(30), || {
+            let path = at.to_str().unwrap();
+            let mount = || super::super::sys::mount(c"tmpfs", &super::super::sys::cstr(&at).unwrap(), c"tmpfs", 0, None);
+            if let Err(e) = mount() {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+                eprintln!("skipped: this environment forbids mounts");
+                return;
+            }
+            // The child is held as its unmount would be, once the name is free.
+            assert!(release_with(path, || {
+                super::super::sys::umount_lazy(&at).unwrap();
+                // SAFETY: stops this child.
+                unsafe { libc::raise(libc::SIGSTOP) };
+            }));
+            mount().unwrap();
+            fs::write(at.join("new"), "").unwrap();
+            // SAFETY: finds the one child there is, lets it go on and reaps it.
+            unsafe {
+                let child = libc::waitpid(-1, std::ptr::null_mut(), libc::WUNTRACED);
+                assert!(child > 0 && libc::kill(child, libc::SIGCONT) == 0);
+                assert_eq!(libc::waitpid(child, std::ptr::null_mut(), 0), child);
+            }
+            assert!(at.join("new").exists(), "the new volume was unmounted");
+            // Two on top of each other both go.
+            mount().unwrap();
+            assert!(release(path) && !mounted(path));
+
+            // What is not unmounted in time stays, also from then on.
+            mount().unwrap();
+            assert!(!release_with(path, || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = super::super::sys::umount_lazy(&at);
+            }));
+            // SAFETY: as above, each child there was.
+            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+            assert!(mounted(path));
+            assert!(release(path));
+        });
+        fs::remove_dir(&at).unwrap();
     }
 
     #[test]

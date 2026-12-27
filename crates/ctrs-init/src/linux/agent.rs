@@ -1327,7 +1327,6 @@ fn signal_process(procs: &HashMap<libc::pid_t, Proc>, id: &str, signal: libc::c_
     }
 }
 
-/// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
 /// Makes an error of an answer that the host would not accept: it ends the
 /// connection at one. The command lines of `docker top` have no limit of
 /// their own.
@@ -1339,6 +1338,7 @@ pub fn no_longer_than_a_frame(out: &mut Vec<u8>) {
     }
 }
 
+/// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
 fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::path::PathBuf> {
     procs.values().find(|p| p.run.id == id && p.runs()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
 }
