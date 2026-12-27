@@ -442,7 +442,11 @@ impl Declared {
     fn port_bindings_of(ports: &[super::ports::Binding]) -> BTreeMap<String, Vec<HostPort>> {
         let mut out: BTreeMap<String, Vec<HostPort>> = BTreeMap::new();
         for b in ports {
-            let host_port = if b.host_port == 0 { String::new() } else { b.host_port.to_string() };
+            let host_port = match (b.host_port, b.host_port_end) {
+                (0, _) => String::new(),
+                (only, 0) => only.to_string(),
+                (first, last) => format!("{first}-{last}"),
+            };
             out.entry(format!("{}/{}", b.container_port, b.proto)).or_default().push(HostPort { host_ip: b.host_ip.clone(), host_port });
         }
         out
@@ -5900,7 +5904,7 @@ impl Engine {
 mod net_opts_tests {
     #[test]
     fn ports_ctrs_is_given_inspect_as_the_cli_would_send_them() {
-        let bind = |container_port, proto: &str, host_ip: &str, host_port| super::super::ports::Binding { container_port, proto: proto.into(), host_ip: host_ip.into(), host_port };
+        let bind = |container_port, proto: &str, host_ip: &str, host_port| super::super::ports::Binding { container_port, proto: proto.into(), host_ip: host_ip.into(), host_port, host_port_end: 0 };
         let host = |host_ip: &str, host_port: &str| super::HostPort { host_ip: host_ip.into(), host_port: host_port.into() };
         let shown = super::Declared::port_bindings_of(&[bind(80, "tcp", "", 0), bind(53, "udp", "", 53), bind(80, "tcp", "127.0.0.1", 8080)]);
         let want = [("53/udp".to_owned(), vec![host("", "53")]), ("80/tcp".to_owned(), vec![host("", ""), host("127.0.0.1", "8080")])];

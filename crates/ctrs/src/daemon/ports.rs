@@ -217,6 +217,15 @@ pub struct Binding {
     pub host_ip: String,
     /// 0 asks for any free port; the chosen one is reported once bound.
     pub host_port: u16,
+    /// The last of a range that the first free port is taken from
+    /// (`-p 9100-9110:80`), 0 when `host_port` is the only one.
+    #[serde(default, skip_serializing_if = "no_range")]
+    pub host_port_end: u16,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn no_range(end: &u16) -> bool {
+    *end == 0
 }
 
 /// A running forward for one container; dropping it closes every listener.
@@ -519,15 +528,22 @@ pub struct Bound {
 pub fn bind(bindings: &[Binding], gateways: &[IpAddr]) -> io::Result<Bound> {
     let mut all = Bound::default();
     for b in bindings {
-        bind_one(b, gateways, &mut all)?;
+        let mut ports = b.host_port..=b.host_port.max(b.host_port_end);
+        loop {
+            let port = ports.next().expect("a range has a port, and the last one's clash returns");
+            match bind_one(b, port, gateways, &mut all) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !ports.is_empty() => {}
+                r => break r?,
+            }
+        }
     }
     Ok(all)
 }
 
-/// Binds `b` on each of its addresses, or on none.
-fn bind_one(b: &Binding, gateways: &[IpAddr], all: &mut Bound) -> io::Result<()> {
+/// Binds `b` at `port` on each of its addresses, or on none.
+fn bind_one(b: &Binding, mut port: u16, gateways: &[IpAddr], all: &mut Bound) -> io::Result<()> {
     let udp = b.proto == "udp";
-    let (asked, mut port) = (b.host_port, b.host_port);
+    let asked = port;
     let mut socks = Vec::new();
     for (ip, required) in listen_addrs(b) {
         // A port picked by the kernel (0) is picked once: the `::` listener
@@ -2099,7 +2115,7 @@ mod tests {
     }
 
     fn tcp(host_ip: &str, host_port: u16) -> super::Binding {
-        super::Binding { container_port: 80, proto: "tcp".into(), host_ip: host_ip.into(), host_port }
+        super::Binding { container_port: 80, proto: "tcp".into(), host_ip: host_ip.into(), host_port, host_port_end: 0 }
     }
 
     /// A stand-in for another program's listener, on a port no socket has
@@ -2184,6 +2200,27 @@ mod tests {
             let p = loopback6.local_addr().unwrap().port();
             assert_eq!(refusal(&[tcp("::", p)]), format!("Bind for [::]:{p} failed: port is already allocated"));
         }
+    }
+
+    /// `-p 9100-9110:80`: Docker gives each container the first one free.
+    #[test]
+    fn a_range_for_one_port_gives_the_first_that_is_free() {
+        // Three ports in a row that nobody has now.
+        let first = (0..100)
+            .find_map(|_| {
+                let first = stand_in("127.0.0.1").local_addr().unwrap().port().checked_add(2)? - 2;
+                super::bind(&[tcp("127.0.0.1", first), tcp("127.0.0.1", first + 1), tcp("127.0.0.1", first + 2)], &[]).is_ok().then_some(first)
+            })
+            .expect("three free ports in a row");
+        let range = super::Binding { host_port_end: first + 2, ..tcp("127.0.0.1", first) };
+        let ports = |bound: &super::Bound| bound.listeners.iter().map(|(_, _, port, _)| *port).collect::<Vec<_>>();
+        let a = super::bind(std::slice::from_ref(&range), &[]).unwrap();
+        assert_eq!(ports(&a), [first]);
+        let b = super::bind(&[range.clone(), range.clone()], &[]).unwrap();
+        assert_eq!(ports(&b), [first + 1, first + 2], "two container ports of one range");
+        assert_eq!(refusal(std::slice::from_ref(&range)), format!("Bind for 127.0.0.1:{} failed: port is already allocated", first + 2));
+        drop(a);
+        assert_eq!(ports(&super::bind(&[range], &[]).unwrap()), [first]);
     }
 
     /// The address alone says what is wrong with `-p 192.0.2.7:80:80`; a
