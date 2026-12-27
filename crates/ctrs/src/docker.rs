@@ -88,7 +88,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found on PATH; install the Docker CLI, then retry"))?;
     let socket = client::socket()?;
     if !client::alive() {
-        return Err(io::Error::other("the engine isn't running; start it with `ctrs start` (or `ctrs daemon`)"));
+        return Err(io::Error::other("the engine isn't running; start it with `ctrs engine start` (or `ctrs daemon`)"));
     }
     let mut cmd = docker_command(args, &docker, &socket);
     Err(cmd.exec())

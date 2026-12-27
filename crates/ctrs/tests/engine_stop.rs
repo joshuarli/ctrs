@@ -114,3 +114,33 @@ fn engine_stop_returns_only_after_the_engine_process_has_exited() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ctrs: stopped\n");
 }
+
+/// With no engine there: where to go on, in words that work.
+#[test]
+fn a_stopped_engine_is_told_of_with_the_command_that_starts_it() {
+    let dir = std::env::temp_dir().join(format!("ctrs-engine-hint-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("state/logs")).unwrap();
+    std::fs::write(dir.join("docker"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(dir.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("state/logs/daemon.log"), "{\"ts\":\"2026-12-27T12:00:00.000Z\",\"level\":\"info\",\"part\":\"daemon\",\"msg\":\"a line of the engine\"}\n").unwrap();
+    let ctrs = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+            .args(args)
+            .env_clear()
+            .env("PATH", &dir)
+            .env("HOME", &dir)
+            .env("CTRS_STATE_DIR", dir.join("state"))
+            .env("CTRS_SOCKET", dir.join("docker.sock"))
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, said) = ctrs(&["ps"]);
+    assert!(!ok && said.contains("start it with `ctrs engine start`"), "{said}");
+    // The report has the logs from where this engine keeps them.
+    let report = dir.join("report");
+    let (ok, said) = ctrs(&["diag", "report", "--out", report.to_str().unwrap()]);
+    let text = std::fs::read_to_string(&report).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok && text.contains("a line of the engine"), "{said}\n{text}");
+}

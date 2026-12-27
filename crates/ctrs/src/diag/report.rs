@@ -425,7 +425,7 @@ pub fn assemble(home: &Path, state: &Path, facts: &Facts, redactor: &Redactor) -
 /// window may add the container list.
 pub fn report_text(containers: bool) -> io::Result<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
-    let state = home.join(".local/share/ctrs");
+    let state = super::state_dir().ok_or_else(|| io::Error::other("HOME is not set"))?;
     let facts = Facts { engine: engine_line(), created: SystemTime::now(), containers: containers.then(container_lines) };
     Ok(assemble(&home, &state, &facts, &Redactor::for_user()))
 }
