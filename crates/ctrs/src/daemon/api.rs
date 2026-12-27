@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -1495,9 +1495,12 @@ fn import_platform(p: &str) -> Result<(String, Option<String>), Error> {
 /// request names (Docker's from API 1.48), else every platform the store has.
 fn image_save(engine: &Engine, names: &[String], platforms: &[OciPlatform], w: &mut UnixStream) -> io::Result<Next> {
     let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
+    // Held until the archive is written: an image that is removed, or whose
+    // name another gets, meanwhile would leave it cut short.
+    let lease = engine.store.lease();
     let mut images = Vec::new();
     for n in names {
-        let image = match find_image(engine, n) {
+        let image = match lease.hold_image(|| find_image(engine, n)) {
             Ok(image) => image,
             Err(e) => return reply(w, Err(e), 200),
         };
@@ -1701,12 +1704,23 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
     let failed = |message: String| line(json!({"errorDetail": {"message": message}, "error": message}));
     let repo_name = if repository.registry == "docker.io" { format!("docker.io/{}", repository.repository) } else { format!("{}/{}", repository.registry, repository.repository) };
     line(json!({"status": format!("The push refers to repository [{repo_name}]")}));
+    // Held to the end of the push: a removal, or a build or a pull that gives
+    // the name to another image, would take the layers not yet sent.
+    let lease = engine.store.lease();
+    let held = |name: &str| {
+        lease.hold_image(|| match engine.image(name) {
+            Ok(Some(i)) => Ok(i),
+            Ok(None) => Err(None),
+            Err(e) => Err(Some(e.to_string())),
+        })
+    };
     let targets: Vec<(ctrs_image::Image, Reference)> = if tag.is_empty() {
         let mut all: Vec<(ctrs_image::Image, Reference)> = images
             .into_iter()
             .filter(|i| !i.is_dangling())
             .filter_map(|i| Reference::parse(&i.name).ok().map(|r| (i, r)))
             .filter(|(_, r)| !r.is_digest() && r.registry == repository.registry && r.repository == repository.repository)
+            .filter_map(|(i, r)| Some((held(&i.name).ok()?, r)))
             .collect();
         all.sort_by_key(|(_, r)| r.full());
         if all.is_empty() {
@@ -1715,13 +1729,13 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
         }
         all
     } else {
-        match engine.image(&full) {
-            Ok(Some(i)) => vec![(i, repository.clone())],
-            Err(e) => {
-                failed(e.to_string());
+        match held(&full) {
+            Ok(i) => vec![(i, repository.clone())],
+            Err(Some(e)) => {
+                failed(e);
                 Vec::new()
             }
-            Ok(None) => {
+            Err(None) => {
                 failed(format!("tag does not exist: {}", repository.short()));
                 Vec::new()
             }
@@ -4320,8 +4334,9 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     // and only then start the container.
     http::begin_stream(w, 200, "application/json")?;
     let condition = req.query("condition").unwrap_or("not-running");
-    let body = match engine.wait(&id, condition) {
-        Ok(code) => json!({"StatusCode": code, "Error": null}),
+    let body = match engine.wait_while(&id, condition, &|| !super::ops::left(w)) {
+        Ok(None) => return Ok(Next::Close),
+        Ok(Some(code)) => json!({"StatusCode": code, "Error": null}),
         Err(_) => json!({"StatusCode": 0, "Error": null}),
     };
     http::chunk(w, format!("{body}\n").as_bytes())?;
@@ -4412,8 +4427,11 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 /// reports as an error, exiting non-zero; a terminal's raw stream has no
 /// way to say so. Each chunk goes out in pieces of at most `PUMP_PIECE`,
 /// and each piece written counts as progress, so a client that reads
-/// slowly is not taken for one that stopped.
-fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+/// slowly is not taken for one that stopped. While there is no output, it
+/// asks every second whether the client is still there: a process may say
+/// nothing for days, and each client that went would leave its thread and
+/// its sockets behind.
+fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
     // Linux keeps a writer blocked on a full Unix socket until all but a
     // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
     // so a client reading 64 KiB a second would show no progress for over
@@ -4425,12 +4443,22 @@ fn pump(mut rx: super::output::Output, tty: bool, want_out: bool, want_err: bool
         // SAFETY: setsockopt with an int of the stated size on a socket we own.
         unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
     }
-    while let Some((stream, data)) = rx.next() {
+    loop {
+        let (stream, data) = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(chunk) => chunk,
+            Err(mpsc::RecvTimeoutError::Timeout) if super::ops::left(w) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
         };
         if !wanted {
+            // Nothing is written that would tell.
+            if super::ops::left(w) {
+                return Ok(());
+            }
             continue;
         }
         for piece in data.chunks(PUMP_PIECE) {
@@ -4788,7 +4816,7 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     http::chunk(w, &out)?;
     out.clear();
     if let (Some(mut live), false) = (logs.live, ended) {
-        'live: while let Some(r) = live.recv() {
+        'live: while let Some(r) = live.recv_while(|| !super::ops::left(w)) {
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -4798,6 +4826,10 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
                 }
                 put(&r, &mut out)?;
                 next = if out.len() < 32 << 10 { live.try_recv() } else { None };
+            }
+            // With nothing in it for the client, no write would tell.
+            if out.is_empty() && super::ops::left(w) {
+                return Ok(Next::Close);
             }
             http::chunk(w, &out)?;
             out.clear();
@@ -5059,6 +5091,47 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that left a process which says nothing kept its thread and
+    /// sockets for as long as the process ran. One that only ended its own
+    /// input still gets what comes.
+    #[test]
+    fn output_to_a_client_that_left_ends_though_there_is_none() {
+        use super::super::output::{Attached, Reader};
+        use super::super::vmlink::Carrier;
+        let mut attached = Attached::default();
+        let rx = attached.subscribe(Reader::Client);
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(pump(rx, true, true, true, &mut ours).is_ok()));
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(ended.recv_timeout(Duration::from_millis(1500)).is_err(), "it reads on");
+        attached.offer(Stream::Stdout, b"late", Carrier::Shared);
+        let mut got = [0; 4];
+        io::Read::read_exact(&mut theirs, &mut got).unwrap();
+        assert_eq!(&got, b"late");
+        drop(theirs);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    /// The same with output that the client didn't ask for: nothing of it
+    /// is written, so no write fails.
+    #[test]
+    fn output_to_a_client_that_left_ends_though_there_is_none_for_it() {
+        use super::super::output::{Attached, Reader};
+        use super::super::vmlink::Carrier;
+        let mut attached = Attached::default();
+        let rx = attached.subscribe(Reader::Client);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(pump(rx, false, true, false, &mut ours).is_ok()));
+        drop(theirs);
+        let left = (0..50).any(|_| {
+            attached.offer(Stream::Stderr, b"unasked", Carrier::Shared);
+            ended.recv_timeout(Duration::from_millis(100)).is_ok()
+        });
+        assert!(left, "the client's thread stays");
+    }
 
     /// #135: a client's stream cut short ends with a system-error frame,
     /// which the Docker CLI reports; a terminal's raw stream cannot say so.
@@ -6428,6 +6501,98 @@ mod platform_archive_tests {
             String::from_utf8_lossy(&body).trim_end(),
             "{\"message\":\"no suitable export target found: image with reference savemissing:latest was found but does not provide the specified platform (linux/arm/v7)\"}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An engine with the image `name` of four layers of 2 MB.
+    fn with_layers(name: &str) -> (Arc<Engine>, std::path::PathBuf) {
+        use std::io::Write as _;
+        let dir = scratch("held");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let lease = engine.store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = lease.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let layers: Vec<ctrs_image::Layer> = (0..4u8).map(|i| put(&vec![i; 2 << 20])).map(|(digest, size)| ctrs_image::Layer { digest, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }).collect();
+        let config = json!({"os": "linux", "architecture": go_arch(), "config": {}, "rootfs": {"type": "layers", "diff_ids": layers.iter().map(|l| l.digest.clone()).collect::<Vec<_>>()}});
+        let (digest, _) = put(config.to_string().as_bytes());
+        engine.store.put_image(ctrs_image::archive::from_config(name.into(), &digest, &config, layers).unwrap()).unwrap();
+        drop(lease);
+        (engine, dir)
+    }
+
+    /// The image's layers were deleted under the archive, which ended there:
+    /// `docker save` said "unexpected EOF".
+    #[test]
+    fn an_image_removed_while_it_is_saved_is_saved_whole() {
+        let (engine, dir) = with_layers("held:1");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let serving = std::thread::spawn({
+            let engine = engine.clone();
+            move || serve(server, engine)
+        });
+        client.write_all(b"GET /images/get?names=held:1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = vec![0; 1000];
+        client.read_exact(&mut answer).unwrap();
+        engine.store.remove_image("held:1").unwrap().unwrap();
+        client.read_to_end(&mut answer).unwrap();
+        let _ = serving.join();
+        let body = find(&answer, b"\r\n\r\n").unwrap() + 4;
+        let archive = dechunk(&answer[body..]).expect("the answer ends as it should");
+        assert_eq!(member_names(&archive).iter().filter(|m| m.starts_with("blobs/sha256/") && !m.ends_with('/')).count(), 5, "the config and every layer");
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_removed_while_it_is_pushed_is_pushed_whole() {
+        use std::io::BufRead as _;
+        let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = registry.local_addr().unwrap();
+        let name = format!("{host}/held:1");
+        let (engine, dir) = with_layers(&name);
+        let serving = std::thread::spawn({
+            let engine = engine.clone();
+            move || {
+                let mut sizes = Vec::new();
+                loop {
+                    let (mut conn, _) = registry.accept().unwrap();
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    let (mut head, mut length) = (String::new(), 0);
+                    while r.read_line(&mut head).unwrap() > 2 {}
+                    for l in head.to_ascii_lowercase().lines() {
+                        if let Some(n) = l.strip_prefix("content-length: ") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    r.read_exact(&mut body).unwrap();
+                    // The first request, before any layer is sent.
+                    let _ = engine.store.remove_image(&name).unwrap();
+                    let answer = match head.split(' ').next().unwrap() {
+                        "HEAD" => "404 Not Found\r\n",
+                        "POST" => "202 Accepted\r\nLocation: /upload\r\n",
+                        "PUT" => {
+                            sizes.push(length);
+                            "201 Created\r\n"
+                        }
+                        _ => return sizes,
+                    };
+                    conn.write_all(format!("HTTP/1.1 {answer}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                }
+            }
+        });
+        let (status, body) = request(&engine, "POST", &format!("/images/{host}/held/push?tag=1"), b"");
+        let mut end = std::net::TcpStream::connect(host).unwrap();
+        end.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let sizes = serving.join().unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(status == 200 && body.contains("1: digest: sha256:") && !body.contains("error"), "{body}");
+        assert_eq!(sizes.iter().filter(|s| **s == 2 << 20).count(), 4, "every layer: {sizes:?}");
+        assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1012,8 +1012,14 @@ struct Reading {
 }
 
 impl Follow {
-    /// The next record, waiting for it; `None` once the stream is over.
-    pub fn recv(&mut self) -> Option<Record> {
+    #[cfg(test)]
+    fn recv(&mut self) -> Option<Record> {
+        self.recv_while(|| true)
+    }
+
+    /// The next record, waiting for it; `None` once the stream is over, or
+    /// once `wanted`, asked every second there is none, says no.
+    pub fn recv_while(&mut self, wanted: impl Fn() -> bool) -> Option<Record> {
         loop {
             if let Some(r) = self.batch.pop_front() {
                 return Some(r);
@@ -1036,7 +1042,11 @@ impl Follow {
                 if s.end.is_some() {
                     return None;
                 }
-                s = self.feed.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+                let waited;
+                (s, waited) = self.feed.changed.wait_timeout(s, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
+                if waited.timed_out() && !wanted() {
+                    return None;
+                }
             }
         }
     }
@@ -1783,6 +1793,18 @@ mod tests {
         drop(log);
         assert_eq!(text(snap.tail(None)), "one\n");
         assert_eq!(text(std::iter::from_fn(|| live.recv())), "two\nthree\n");
+        shared.lock().unwrap().remove();
+    }
+
+    /// `docker logs -f` of a container that says nothing, whose client has
+    /// gone: its thread and sockets stayed until the container did.
+    #[test]
+    fn following_a_quiet_log_ends_with_its_reader() {
+        let shared = Arc::new(Mutex::new(Log::new(tmp("quiet"), &LogConfig::default())));
+        let mut live = shared.lock().unwrap().follow(&shared);
+        let began = Instant::now();
+        assert_eq!(live.recv_while(|| began.elapsed() < Duration::from_millis(1500)), None);
+        assert!(began.elapsed() < Duration::from_secs(5));
         shared.lock().unwrap().remove();
     }
 

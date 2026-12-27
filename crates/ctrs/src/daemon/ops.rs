@@ -771,10 +771,25 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
     Ok(Value::Null)
 }
 
-/// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`).
-fn epoch(v: Option<&str>) -> Option<f64> {
-    v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
+/// The bounds `since` and `until` give, as moby's `getEvents` reads them:
+/// Unix seconds, refused when they are not, or when they leave no time.
+fn event_bounds(since: Option<&str>, until: Option<&str>) -> Result<[Option<time::Timestamp>; 2], Error> {
+    let read = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(time::unix_timestamp).transpose().map_err(Error::BadRequest);
+    let bounds = [read(since)?, read(until)?];
+    if let [Some(s), Some(u)] = bounds
+        && u < s
+    {
+        return Err(Error::BadRequest(format!("`since` time ({}) cannot be after `until` time ({})", since.unwrap_or_default(), until.unwrap_or_default())));
+    }
+    Ok(bounds)
+}
+
+/// moby's `matchImage`: `name` as it stands, or its repository alone.
+fn is_image(name: &str, want: &str) -> bool {
+    let short = super::api::familiar(name);
+    let repository = short.split_once('@').map_or(short.as_str(), |(r, _)| r);
+    let repository = repository.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')).map_or(repository, |(r, _)| r);
+    name == want || short == want || repository == want
 }
 
 fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
@@ -783,13 +798,27 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let actor = ev["Actor"]["ID"].as_str().unwrap_or_default();
     let attrs = &ev["Actor"]["Attributes"];
     let name = attrs["name"].as_str().unwrap_or_default();
+    let image = attrs[if typ == "image" { "name" } else { "image" }].as_str();
     f.any("type", |v| v == typ)
         && f.any("event", |v| action == v || action.split(':').next() == Some(v))
         && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
-        && f.any("image", |v| attrs["image"].as_str() == Some(v) || (typ == "image" && actor == v))
+        && f.any("image", |v| actor == v || image.is_some_and(|i| is_image(i, v)))
         && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
         && f.any("volume", |v| typ == "volume" && actor == v)
+        && f.any("scope", |v| ev["scope"] == v)
+        && f.any("daemon", |v| typ == "daemon" && (actor.starts_with(v) || name == v))
         && f.labels(attrs)
+}
+
+/// The client is not there any more: its end of the socket is closed, not
+/// only for sending, as a client may do that has nothing more to say and
+/// waits for its answer. Asked with POLLOUT because macOS says POLLHUP to a
+/// poll for input after the half-close too.
+pub(super) fn left(w: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    // SAFETY: one valid pollfd, no wait.
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// The client hung up: a readable socket that reads nothing.
@@ -835,9 +864,13 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
             return Ok(Next::KeepAlive);
         }
     };
-    let since = epoch(req.query("since"));
-    let until = epoch(req.query("until"));
-    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let [since, until] = match event_bounds(req.query("since"), req.query("until")) {
+        Ok(b) => b,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
     let (recent, subscription) = engine.subscribe();
     let content_type = http::accept_strict(req, &http::JSON_STREAMS).unwrap_or(if req.api_at_least("1.52") { "application/jsonl" } else { "application/json" });
     http::begin_stream(w, 200, content_type)?;
@@ -848,7 +881,7 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
         let text = if legacy { ev.to_string() } else { super::api::shape::to_string(&ev, &super::api::shape::EVENT) };
         http::chunk(w, format!("{separator}{text}\n").as_bytes())
     };
-    let at = |ev: &Value| ev["timeNano"].as_u64().map_or(0.0, |n| n as f64 / 1e9);
+    let at = |ev: &Value| time::Timestamp::from_unix_nanos(ev["timeNano"].as_u64().unwrap_or(0));
     // moby replays its buffer for either bound, from its start without since.
     if since.is_some() || until.is_some() {
         for ev in recent.iter().filter(|ev| since.is_none_or(|s| at(ev) >= s) && until.is_none_or(|u| at(ev) <= u) && event_matches(&f, ev)) {
@@ -856,19 +889,23 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
         }
     }
     loop {
-        if until.is_some_and(|u| now() >= u) {
-            break;
-        }
-        match subscription.events.recv_timeout(Duration::from_millis(500)) {
+        // What is queued already came before `until`, or says that it did not.
+        let left = until.map_or(Duration::MAX, |u| u.saturating_since(time::Timestamp::of(std::time::SystemTime::now())));
+        match subscription.events.recv_timeout(left.min(Duration::from_millis(500))) {
             Ok(ev) => {
                 if until.is_some_and(|u| at(&ev) > u) {
                     break;
                 }
                 if event_matches(&f, &ev) {
                     send(w, &ev)?;
+                } else if gone(w) {
+                    return Ok(Next::Close);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if left.is_zero() {
+                    break;
+                }
                 if gone(w) {
                     return Ok(Next::Close);
                 }
@@ -878,6 +915,63 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::{event_bounds, event_matches};
+    use crate::daemon::filters::Filters;
+    use crate::daemon::time::Timestamp;
+    use serde_json::{Value, json};
+
+    fn matches(filters: Value, ev: &Value) -> bool {
+        event_matches(&Filters::parse(Some(&filters.to_string())).unwrap(), ev)
+    }
+
+    /// As moby's `Filter.Include`: an image by its repository alone too, and
+    /// every event here is the engine's own.
+    #[test]
+    fn image_scope_and_daemon_filters_match_as_mobys_do() {
+        let start = |image: &str| json!({"Type": "container", "Action": "start", "scope": "local", "Actor": {"ID": "c1", "Attributes": {"image": image, "name": "web"}}});
+        let tag = |name: &str| json!({"Type": "image", "Action": "tag", "scope": "local", "Actor": {"ID": "sha256:ab", "Attributes": {"name": name}}});
+        for ev in [start("nginx:1.27"), tag("nginx:1.27"), tag("docker.io/library/nginx:1.27")] {
+            assert!(matches(json!({"image": ["nginx"]}), &ev), "{ev}");
+            assert!(matches(json!({"image": ["nginx:1.27"]}), &ev), "{ev}");
+            assert!(!matches(json!({"image": ["ngin"]}), &ev), "{ev}");
+            assert!(!matches(json!({"image": ["nginx:1.28"]}), &ev), "{ev}");
+            assert!(matches(json!({"scope": ["local"]}), &ev) && !matches(json!({"scope": ["swarm"]}), &ev), "{ev}");
+            assert!(!matches(json!({"daemon": ["web"]}), &ev), "{ev}");
+        }
+        assert!(matches(json!({"image": ["localhost:5000/a"]}), &start("localhost:5000/a")));
+        assert!(matches(json!({"image": ["localhost:5000/a"]}), &start("localhost:5000/a:2")));
+        assert!(matches(json!({"image": ["sha256:ab"]}), &tag("nginx:1.27")));
+        assert!(!matches(json!({"image": ["nginx"]}), &json!({"Type": "network", "Action": "create", "scope": "local", "Actor": {"ID": "n1", "Attributes": {"name": "nginx"}}})));
+    }
+
+    #[test]
+    fn times_that_are_none_or_leave_no_time_are_refused() {
+        for (since, until) in [("abc", ""), ("", "1h"), ("1.5x", ""), ("20", "10"), ("10.000000002", "10.000000001")] {
+            assert!(event_bounds(Some(since), Some(until)).is_err(), "{since} to {until}");
+        }
+        assert_eq!(event_bounds(None, Some("")).unwrap(), [None, None]);
+        assert_eq!(event_bounds(Some("10.5"), Some("10.5")).unwrap(), [Some(Timestamp { secs: 10, nanos: 500_000_000 }); 2]);
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_client_that_only_ended_its_request_has_not_left() {
+        let (client, ours) = UnixStream::pair().unwrap();
+        assert!(!super::left(&ours));
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!super::left(&ours), "it reads on");
+        drop(client);
+        assert!(super::left(&ours));
+    }
 }
 
 #[cfg(test)]

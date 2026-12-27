@@ -1429,8 +1429,9 @@ const UNPACKED_WAIT: Duration = Duration::from_secs(10);
 
 /// Events kept for `docker events --since`.
 const RECENT_EVENTS: usize = 512;
-/// Events queued for a slow listener before it starts missing some.
-const EVENT_QUEUE: usize = 256;
+/// Events queued for a slow listener before it starts missing some, as
+/// many as moby queues.
+const EVENT_QUEUE: usize = 1024;
 
 /// Events streams whose handler has not finished, which the engine's
 /// shutdown waits for.
@@ -4189,26 +4190,40 @@ impl Engine {
     /// Blocks until the condition holds. Returns the exit code.
     /// `condition`: `not-running` (default), `next-exit` or `removed`.
     pub fn wait(&self, key: &str, condition: &str) -> Result<i32, Error> {
+        self.wait_while(key, condition, &|| true).map(|code| code.unwrap_or(0))
+    }
+
+    /// [`Engine::wait`] for as long as `wanted` says so, asked every
+    /// second; None once it does not.
+    pub fn wait_while(&self, key: &str, condition: &str, wanted: &dyn Fn() -> bool) -> Result<Option<i32>, Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let exits_before = st.containers.get(&id).map_or(0, |c| c.exits);
+        let mut asked = std::time::Instant::now();
         loop {
             match st.containers.get(&id) {
                 None => {
                     let code = st.removed.iter().rev().find(|(r, _)| *r == id).map_or(0, |(_, c)| *c);
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 Some(c) => match condition {
                     "removed" => {}
-                    "next-exit" if c.exits > exits_before => return Ok(c.exit_code),
+                    "next-exit" if c.exits > exits_before => return Ok(Some(c.exit_code)),
                     "next-exit" => {}
                     // A restarting container is running to Docker, so its
                     // wait goes on until it stops or exits again.
-                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(c.exit_code),
+                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(Some(c.exit_code)),
                     _ => {}
                 },
             }
-            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self.changed.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            // By the clock: what other containers do ends the wait above too.
+            if asked.elapsed() >= Duration::from_secs(1) {
+                if !wanted() {
+                    return Ok(None);
+                }
+                asked = std::time::Instant::now();
+            }
         }
     }
 
@@ -6214,6 +6229,36 @@ mod record_compat_tests {
         }
         assert!(engine.lock().containers.is_empty(), "a --rm container outlived the guest it ran in");
         assert_eq!(waiting.join().unwrap().unwrap(), 255);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wait_for_a_client_that_left_ends() {
+        let root = std::env::temp_dir().join(format!("ctrs-left-wait-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        // Another container that changes all the time is no sign of the client.
+        let (busy, over) = (engine.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let ended = over.clone();
+        let other = std::thread::spawn(move || {
+            for _ in 0..50 {
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    return true;
+                }
+                busy.changed.notify_all();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        });
+        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), None);
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(other.join().unwrap(), "waited until nothing changed any more");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), Some(0), "an answer that is there is given");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
