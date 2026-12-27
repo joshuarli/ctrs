@@ -259,6 +259,13 @@ fn a_restart_keeps_a_container_that_goes_with_its_exit() {
         runs(3);
         a.ok("POST", "/containers/web/restart?signal=CONT&t=0", "");
         runs(6);
+        // At the same time, each stops what another has just started.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| a.ok("POST", "/containers/web/restart?t=0", ""));
+            }
+        });
+        runs(10);
         a.ok("POST", "/containers/web/stop", "");
         let started = Instant::now();
         while a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
@@ -306,6 +313,30 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
         a.ok("POST", "/containers/web/stop", "");
         says(&format!("/exec/{second}/start"), 409, "is not running");
         says("/containers/web/stop", 304, "");
+        a.stop();
+    });
+}
+
+/// Of restarts of one container at the same time, some never returned: they
+/// waited for the end of the run that another had started.
+#[test]
+fn restarts_at_the_same_time_all_end() {
+    in_namespaces("restarts_at_the_same_time_all_end", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 60", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let started = Instant::now();
+        for _ in 0..5 {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| a.ok("POST", "/containers/web/restart?t=0", ""));
+                }
+            });
+            assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Status":"running""#));
+        }
+        assert!(started.elapsed() < WAIT / 2, "{:?}", started.elapsed());
+        a.ok("DELETE", "/containers/web?force=1", "");
         a.stop();
     });
 }

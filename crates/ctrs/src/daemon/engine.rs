@@ -925,12 +925,15 @@ pub struct Container {
     pub vm_stopped: bool,
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
-    /// A `--rm` container in a `docker restart`: this run's exit leaves it.
-    kept: bool,
+    /// The `docker restart`s under way of a `--rm` container: until they are
+    /// done an exit leaves it.
+    restarts: u32,
+    /// The guest leaves this run's files when it exits, `--rm` or not.
+    guest_keeps: bool,
     pub restart_count: u32,
-    /// Consecutive failed exits, for restart backoff only (see
+    /// Short runs in a row, for restart backoff only (see
     /// `restart_backoff`); `restart_count` is Docker's cumulative count and
-    /// never resets on a clean exit.
+    /// never resets on a long one.
     fail_streak: u32,
     /// How many times it has exited; `wait?condition=next-exit` waits for this to grow.
     exits: u64,
@@ -1613,6 +1616,20 @@ impl Drop for Starting<'_> {
     }
 }
 
+/// A `docker restart` under way ([`Container::restarts`]).
+struct Restart<'a> {
+    engine: &'a Engine,
+    id: String,
+}
+
+impl Drop for Restart<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.engine.lock().containers.get_mut(&self.id) {
+            c.restarts -= 1;
+        }
+    }
+}
+
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Engine")
@@ -2259,7 +2276,8 @@ impl Engine {
                     oom_killed: !was_running && s.oom_killed,
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
-                    kept: false,
+                    restarts: 0,
+                    guest_keeps: true,
                     restart_count: s.restart_count,
                     fail_streak: s.fail_streak,
                     exits: 0,
@@ -2487,15 +2505,17 @@ impl Engine {
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
                         }
-                        c.spec.auto_remove && !c.kept
+                        c.spec.auto_remove && c.restarts == 0
                     }
                     None => false,
                 };
                 let mut anon = Vec::new();
                 let mut removed_log = None;
                 let mut let_go = Vec::new();
+                let mut guest_keeps = false;
                 if remove {
                     if let Some(c) = st.containers.remove(id) {
+                        guest_keeps = c.guest_keeps;
                         let_go = layers_of(&c).map(str::to_owned).collect();
                         anon = c.spec.anon_volumes;
                         removed_log = Some(c.log);
@@ -2503,6 +2523,9 @@ impl Engine {
                     note_removed(&mut st, id, code);
                 }
                 drop(st);
+                if let (true, Some(vm)) = (guest_keeps, self.awake()) {
+                    let _ = vm.remove(id);
+                }
                 self.layers_let_go(&let_go);
                 // `--rm` takes the container's anonymous volumes with it,
                 // before the container's own destroy, as Docker's order is.
@@ -3232,7 +3255,8 @@ impl Engine {
                 oom_killed: false,
                 vm_stopped: false,
                 stopped_by_user: false,
-                kept: false,
+                restarts: 0,
+                guest_keeps: true,
                 restart_count: 0,
                 fail_streak: 0,
                 exits: 0,
@@ -3308,14 +3332,6 @@ impl Engine {
         self.start_inner(key, true)
     }
 
-    /// The start of `docker restart`, once the container has stopped.
-    pub fn restart_start(&self, key: &str) -> Result<(), Error> {
-        self.start(key)?;
-        let id = self.resolve(key)?;
-        self.emit_container("restart", &id, &[]);
-        Ok(())
-    }
-
     fn start_inner(&self, key: &str, by_user: bool) -> Result<(), Error> {
         if by_user {
             let checked: Vec<(PathBuf, String)> = {
@@ -3342,7 +3358,7 @@ impl Engine {
                     // Docker's start of a restarting container changes nothing;
                     // its restart policy starts it.
                     Status::Restarting if by_user => return Ok(()),
-                    Status::Exited if c.spec.auto_remove && !c.kept => return Err(Error::Conflict("container is being removed".into())),
+                    Status::Exited if c.spec.auto_remove && c.restarts == 0 => return Err(Error::Conflict("container is being removed".into())),
                     // Stopped while its restart waited here.
                     status if !by_user && waited.is_some_and(|before| before != status) => return Ok(()),
                     _ => {}
@@ -3365,7 +3381,7 @@ impl Engine {
             c.error.clear();
             c.oom_killed = false;
             c.vm_stopped = false;
-            c.kept = false;
+            c.guest_keeps = !c.spec.auto_remove || c.restarts > 0;
             if by_user {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
@@ -3485,8 +3501,8 @@ impl Engine {
             && let Some(c) = self.lock().containers.get_mut(&id) {
                 c.ip = Some(ip);
             }
-        // A restarted container keeps its writable layer, so only --rm deletes it.
-        if spec.auto_remove {
+        // A container keeps its writable layer when it exits, but for --rm.
+        if spec.auto_remove && self.lock().containers.get(&id).is_some_and(|c| !c.guest_keeps) {
             flags |= run_flags::REMOVE;
         }
         if spec.tty {
@@ -3660,7 +3676,7 @@ impl Engine {
                     c.ifaces = ifaces;
                     c.spec.mounts.iter_mut().for_each(fill_no_more);
                 }
-                // Whoever waits to signal it (`runs_once_started`) can now.
+                // Whoever waits to signal it (`run_once_started`) can now.
                 self.changed.notify_all();
             }
             Err(e) => {
@@ -4751,74 +4767,102 @@ impl Engine {
         self.lock().containers.get(id).is_some_and(|c| c.paused)
     }
 
-    /// Has a running `--rm` container outlast its stop, for the start that
-    /// follows in a `docker restart`; any other container does anyway.
-    pub fn keep_for_restart(&self, key: &str) -> Result<(), Error> {
+    /// `docker restart`: [`Engine::stop`], if it runs, and a start.
+    pub fn restart(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        if !self.lock().containers.get(&id).is_some_and(|c| c.spec.auto_remove) || self.ask_running(&id, |vm| vm.keep(&id))?.is_none() {
-            return Ok(());
+        let under_way = self.outlast_stops(&id)?;
+        if let Some(run) = self.stop_run(&id, timeout, signal)? {
+            // Killed, but not reaped yet. Another restart's start of it is
+            // not waited for: that one runs on.
+            self.wait_run_end(&id, run, None);
         }
-        if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
-            c.kept = true;
-            return Ok(());
+        self.start(&id)?;
+        drop(under_way);
+        self.emit_container("restart", &id, &[]);
+        Ok(())
+    }
+
+    /// Has a `--rm` container stay when it exits, until the returned
+    /// restart is done.
+    fn outlast_stops(&self, id: &str) -> Result<Restart<'_>, Error> {
+        let gone = || Error::NotFound(format!("No such container: {id}"));
+        loop {
+            let run = {
+                let mut st = self.lock();
+                let c = st.containers.get_mut(id).ok_or_else(gone)?;
+                if c.guest_keeps || c.status != Status::Running {
+                    c.restarts += 1;
+                    return Ok(Restart { engine: self, id: id.to_owned() });
+                }
+                c.exits
+            };
+            // The guest first: once the exit is on its way, the files are gone.
+            let kept = self.ask_running(id, |vm| vm.keep(id)).map_err(|e| e.wrapped(&format!("Cannot restart container {id}")))?.is_some();
+            let mut st = self.lock();
+            match st.containers.get_mut(id) {
+                Some(c) => c.guest_keeps |= kept && c.exits == run,
+                None => {
+                    drop(st);
+                    // It ended by itself just then.
+                    if let (true, Some(vm)) = (kept, self.awake()) {
+                        let _ = vm.remove(id);
+                    }
+                    return Err(gone());
+                }
+            }
         }
-        // It ended by itself just now, and is gone but for its files.
-        self.vm()?.remove(&id)?;
-        Err(Error::NotFound(format!("No such container: {key}")))
     }
 
     /// Sends `signal`, else the container's stop signal, then SIGKILL once
     /// `timeout` passes without an exit.
     pub fn stop(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
-        let id = self.resolve(key)?;
-        self.thaw_for_signal(&id);
-        if self.mark_stopped(&id) {
-            self.emit_container("stop", &id, &[]);
-            return Ok(());
+        self.stop_run(&self.resolve(key)?, timeout, signal).map(|_| ())
+    }
+
+    /// [`Engine::stop`], and the run it ended.
+    fn stop_run(&self, id: &str, timeout: Duration, signal: Option<u32>) -> Result<Option<u64>, Error> {
+        self.thaw_for_signal(id);
+        if self.mark_stopped(id) {
+            self.emit_container("stop", id, &[]);
+            return Ok(None);
         }
-        if !self.runs_once_started(&id) {
-            return Ok(());
+        let Some(run) = self.run_once_started(id) else { return Ok(None) };
+        let sig = signal.or_else(|| self.lock().containers.get(id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
+        self.emit_container("kill", id, &[("signal", sig.to_string())]);
+        self.vm()?.kill(id, sig)?;
+        if !self.wait_run_end(id, run, Some(timeout)) {
+            self.emit_container("kill", id, &[("signal", libc::SIGKILL.to_string())]);
+            self.vm()?.kill(id, libc::SIGKILL as u32)?;
+            self.abandon_output(id);
         }
-        let sig = signal.or_else(|| self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
-        self.emit_container("kill", &id, &[("signal", sig.to_string())]);
-        self.vm()?.kill(&id, sig)?;
-        let deadline = std::time::Instant::now() + timeout;
-        let mut late = false;
+        self.wait_recorded(id, run);
+        self.emit_container("stop", id, &[]);
+        Ok(Some(run))
+    }
+
+    /// Waits until `run` of the container has ended, for `timeout` at most;
+    /// whether it has. It may be started again right after, by a restart at
+    /// the same time: that is another run.
+    fn wait_run_end(&self, id: &str, run: u64, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut st = self.lock();
-        while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+        while st.containers.get(id).is_some_and(|c| c.in_run(run)) {
+            let left = deadline.map_or(Duration::from_secs(5), |d| d.saturating_duration_since(std::time::Instant::now()));
             if left.is_zero() {
-                late = true;
-                break;
+                return false;
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        drop(st);
-        if late {
-            self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-            self.vm()?.kill(&id, libc::SIGKILL as u32)?;
-            self.abandon_output(&id);
-        }
-        self.wait_recorded(&id);
-        self.emit_container("stop", &id, &[]);
-        Ok(())
+        true
     }
 
     /// Like Docker: a stop or a SIGKILL returns only once the exit is
     /// recorded, so an immediate inspect, start or rm sees the container
     /// stopped, and so does the engine after a power cut.
-    fn wait_recorded(&self, id: &str) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut st = self.lock();
-        while st.containers.get(id).is_some_and(|c| c.status == Status::Running) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                crate::diag::warn!("a container was still running 10 seconds after it was killed", id = &id[..12.min(id.len())]);
-                break;
-            }
-            st = self.changed.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+    fn wait_recorded(&self, id: &str, run: u64) {
+        if !self.wait_run_end(id, run, Some(Duration::from_secs(10))) {
+            crate::diag::warn!("a container was still running 10 seconds after it was killed", id = &id[..12.min(id.len())]);
         }
-        drop(st);
         self.save();
     }
 
@@ -4864,9 +4908,7 @@ impl Engine {
             }
             return Ok(());
         }
-        if !self.runs_once_started(&id) {
-            return Err(not_running(&id));
-        }
+        let run = self.run_once_started(&id).ok_or_else(|| not_running(&id))?;
         if calls_off {
             self.mark_stopped(&id);
         }
@@ -4874,7 +4916,7 @@ impl Engine {
         self.vm()?.kill(&id, signal)?;
         if signal == libc::SIGKILL as u32 {
             self.abandon_output(&id);
-            self.wait_recorded(&id);
+            self.wait_recorded(&id, run);
         }
         Ok(())
     }
@@ -4902,14 +4944,11 @@ impl Engine {
                     return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
                 }
                 self.mark_stopped(&id);
-                if self.runs_once_started(&id) {
+                if let Some(run) = self.run_once_started(&id) {
                     self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
                     self.vm()?.kill(&id, libc::SIGKILL as u32)?;
                     self.abandon_output(&id);
-                }
-                let mut st = self.lock();
-                while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
-                    st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+                    self.wait_run_end(&id, run, None);
                 }
             }
             let st = self.lock();
@@ -5282,14 +5321,10 @@ impl Engine {
         self.lock().containers.get(id).is_some_and(|c| c.status == Status::Running)
     }
 
-    /// Whether the container runs, once a start under way has ended. The
-    /// agent drops a signal for a process it does not have yet, so whoever
-    /// is to signal the container waits for its process first.
-    fn runs_once_started(&self, id: &str) -> bool {
-        self.run_once_started(id).is_some()
-    }
-
-    /// [`Engine::runs_once_started`], and which of its runs that is.
+    /// Which run the container is in, once a start under way has ended; None
+    /// if it does not run. The agent drops a signal for a process it does
+    /// not have yet, so whoever is to signal the container waits for its
+    /// process first.
     fn run_once_started(&self, id: &str) -> Option<u64> {
         let mut st = self.lock();
         while st.containers.get(id).is_some_and(|c| c.status == Status::Running && c.pid == 0) {
@@ -6303,7 +6338,7 @@ mod record_compat_tests {
         drop(slow_disk);
         link.join().unwrap();
         handled.expect("the exit waited for the disk");
-        engine.wait_recorded(&"a".repeat(64));
+        engine.wait_recorded(&"a".repeat(64), 0);
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!((saved[0].status, saved[0].exit_code), (Status::Exited, 7));
         drop(engine);

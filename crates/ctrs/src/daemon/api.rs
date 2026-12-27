@@ -353,16 +353,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                             Ok(sig) => sig,
                             Err(e) => return reply(w, Err(Error::Internal(format!("Cannot restart container {id}: {e}"))), 204),
                         };
-                        let kept = engine.keep_for_restart(id).map_err(|e| e.wrapped(&format!("Cannot restart container {id}")));
-                        let stopped = kept.and_then(|()| engine.stop(id, t, sig)).and_then(|()| {
-                            // Wait for the exit to be recorded before starting again.
-                            engine.wait(id, "not-running")?;
-                            Ok(())
-                        });
-                        match stopped {
-                            Ok(()) => return reply(w, engine.restart_start(id).map(|()| Value::Null), 204),
-                            Err(e) => return reply(w, Err(e), 409),
-                        }
+                        return reply(w, engine.restart(id, t, sig).map(|()| Value::Null), 204);
                     }
                     BuilderBoot::Replaced => {
                         return reply(w, Err(Error::Conflict("ctrs's builder was replaced with the pinned image while restarting; the request was not applied — retry the build".into())), 409);
