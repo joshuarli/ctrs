@@ -477,20 +477,21 @@ pub(super) fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error
     for i in engine.store.images()? {
         let held = engine.store.blobs_of(&i);
         // Asked for each image, as a container may be created during a long prune.
-        if (dangling_only && !i.is_dangling()) || !engine.each(|c| super::api::uses_image(c, &held).then_some(())).is_empty() {
+        let in_use = || !engine.each(|c| super::api::uses_image(c, &held).then_some(())).is_empty();
+        if (dangling_only && !i.is_dangling()) || in_use() {
             continue;
         }
         if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| super::api::image_arrived(&i) > u) {
             continue;
         }
-        let present: Vec<(String, u64)> = held
-            .into_iter()
+        let present: Vec<(&String, u64)> = held
+            .iter()
             .filter_map(|d| {
-                let len = std::fs::metadata(engine.store.blob_path(&d).ok()?).ok()?.len();
+                let len = std::fs::metadata(engine.store.blob_path(d).ok()?).ok()?.len();
                 Some((d, len))
             })
             .collect();
-        if engine.store.remove_image(&i.name)?.is_some() {
+        if engine.store.remove_same(&i, in_use)?.is_some() {
             reclaimed += present.iter().filter(|(d, _)| !engine.store.blob_path(d).is_ok_and(|p| p.is_file())).map(|(_, len)| len).sum::<u64>();
             deleted.push(json!({"Untagged": i.name}));
             engine.emit_image("untag", i.identity(), &i.name);

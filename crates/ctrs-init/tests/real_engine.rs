@@ -69,14 +69,14 @@ fn private_dirs() -> PathBuf {
     let scratch = std::env::temp_dir().join("ctrs-two-data-directories");
     std::fs::create_dir_all(DATA).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
-    mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE);
+    mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, "");
     for dir in [DATA, "/run", scratch.to_str().unwrap()] {
-        mount("tmpfs", dir, "tmpfs", 0);
+        mount("tmpfs", dir, "tmpfs", 0, "");
     }
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         // SAFETY: a valid NUL-terminated path.
         unsafe { libc::umount2(c"/sys/fs/cgroup".as_ptr(), libc::MNT_DETACH) };
-        mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
+        mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, "");
     }
     scratch
 }
@@ -178,6 +178,36 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
         a.ok("DELETE", "/containers/web?force=1", "");
         for net in ["home", "one", "two"] {
             a.ok("DELETE", &format!("/networks/{net}"), "");
+        }
+        a.stop();
+    });
+}
+
+/// `docker rmi` and `docker image prune` said "No space left on device":
+/// what makes room needed some.
+#[test]
+fn an_image_can_be_removed_from_a_full_disk() {
+    in_namespaces("an_image_can_be_removed_from_a_full_disk", |daemon, scratch| {
+        let disk = scratch.join("a");
+        std::fs::create_dir(&disk).unwrap();
+        mount("tmpfs", disk.to_str().unwrap(), "tmpfs", 0, "size=64m");
+        let a = Engine::start(daemon, scratch, "a");
+        let shell = shell();
+        for name in ["one", "two"] {
+            a.ok_with("POST", &format!("/images/create?fromSrc=-&repo={name}"), &shell);
+            let mut rest = std::fs::File::options().create(true).append(true).open(disk.join("rest")).unwrap();
+            // Down to the last byte: a smaller part may still fit.
+            for part in [1 << 20, 4096, 1] {
+                while rest.write_all(&vec![1; part]).is_ok() {}
+            }
+            let (status, answer) = a.request("POST", "/volumes/create", br#"{"Name":"v"}"#).unwrap();
+            assert!(status == 500 && answer.contains("No space left"), "{answer}");
+            match name {
+                "one" => a.ok("DELETE", "/images/one", ""),
+                _ => a.ok("POST", "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D", ""),
+            };
+            assert_eq!(std::fs::read_dir(disk.join("blobs/sha256")).unwrap().count(), 0, "its files are gone");
+            std::fs::remove_file(disk.join("rest")).unwrap();
         }
         a.stop();
     });
@@ -856,11 +886,11 @@ fn everything() -> BTreeMap<String, Vec<u8>> {
     found
 }
 
-fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong) {
+fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong, options: &str) {
     let c = |s: &str| CString::new(s).unwrap();
-    let (source, at, kind) = (c(source), c(target), c(kind));
-    // SAFETY: valid NUL-terminated strings, and no data.
-    let r = unsafe { libc::mount(source.as_ptr(), at.as_ptr(), kind.as_ptr(), flags, std::ptr::null()) };
+    let (source, at, kind, options) = (c(source), c(target), c(kind), c(options));
+    // SAFETY: valid NUL-terminated strings.
+    let r = unsafe { libc::mount(source.as_ptr(), at.as_ptr(), kind.as_ptr(), flags, options.as_ptr().cast()) };
     assert_eq!(r, 0, "mounting {target}: {}", std::io::Error::last_os_error());
 }
 

@@ -1172,13 +1172,16 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
     let other_names = names.iter().any(|o| o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let in_use = if by_name && other_names { Vec::new() } else { engine.each(|c| uses_image(c, &held).then(|| (c.short_id().to_owned(), c.status.running_for_docker()))) };
+    let users = || engine.each(|c| uses_image(c, &held).then(|| (c.short_id().to_owned(), c.status.running_for_docker())));
+    let in_use = if by_name && other_names { Vec::new() } else { users() };
     let id: String = i.identity().trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {
         return match (by_name, *running, force) {
             (true, _, false) => Err(Error::Conflict(format!("conflict: unable to delete {} (must be forced) - container {c} is using its referenced image {id}", i.name))),
             (true, _, true) => {
-                engine.store.untag_image(&i.name)?;
+                if engine.store.untag_same(&i)?.is_none() {
+                    return image_remove(req, engine, name);
+                }
                 engine.emit_image("untag", i.identity(), &i.name);
                 Ok(json!([{"Untagged": i.name}]))
             }
@@ -1190,7 +1193,10 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
         };
     }
     if by_name || !other_names {
-        engine.store.remove_image(&i.name)?;
+        if engine.store.remove_same(&i, || !users().is_empty())?.is_none() {
+            // Its name went or is another image's, or a container uses it now.
+            return image_remove(req, engine, name);
+        }
         let mut out = Vec::new();
         if !i.is_dangling() {
             engine.emit_image("untag", i.identity(), &i.name);
@@ -1207,12 +1213,15 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     }
     let mut out = Vec::new();
     for n in &names {
-        engine.store.remove_image(&n.name)?;
-        engine.emit_image("untag", n.identity(), &n.name);
-        out.push(json!({"Untagged": n.name}));
+        if engine.store.remove_same(n, || !users().is_empty())?.is_some() {
+            engine.emit_image("untag", n.identity(), &n.name);
+            out.push(json!({"Untagged": n.name}));
+        }
     }
-    engine.emit_image("delete", i.identity(), &i.name);
-    out.push(json!({"Deleted": i.identity()}));
+    if !engine.store.has(&i)? {
+        engine.emit_image("delete", i.identity(), &i.name);
+        out.push(json!({"Deleted": i.identity()}));
+    }
     Ok(Value::Array(out))
 }
 

@@ -6983,6 +6983,32 @@ mod record_compat_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The prune saw that nothing used the image `y:1` was, and removed the
+    /// name after it was given to one that a container runs.
+    #[test]
+    fn an_image_prune_leaves_a_name_that_moves_to_an_image_in_use() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-moved-{}", random_hex(8)));
+        let run = image(&engine(&root), "run:1");
+        let mut saved: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+        saved[0]["spec"]["image_id"] = json!(run.config_digest);
+        std::fs::write(root.join("containers.json"), saved.to_string()).unwrap();
+        let engine = engine(&root);
+        for round in 0..20 {
+            for i in 0..8 {
+                image(&engine, &format!("other{i}:1"));
+            }
+            image(&engine, "y:1");
+            std::thread::scope(|s| {
+                s.spawn(|| prune(&engine, "images", r#"{"dangling":["false"]}"#).unwrap());
+                std::thread::sleep(std::time::Duration::from_micros(500 * round));
+                engine.store.put_image(run.tagged("y:1".into())).unwrap();
+            });
+            assert!(engine.store.images().unwrap().iter().any(|i| i.name == "y:1" && i.same_image(&run)), "round {round}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// With the containers' records unreadable, all volumes and images look
     /// unused: `docker volume prune -a` deleted the data of a container whose
     /// record was kept to be recovered.
