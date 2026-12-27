@@ -317,6 +317,50 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
     });
 }
 
+/// A `--rm` container whose restart ends it for good stayed: its next run was
+/// over before the restart was, or could not be started.
+#[test]
+fn a_restart_leaves_no_container_that_goes_with_its_exit() {
+    in_namespaces("a_restart_leaves_no_container_that_goes_with_its_exit", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let goes = |more: &str| format!(r#""HostConfig":{{"AutoRemove":true,{more}"#);
+        let up = Path::new(DATA).join("volumes/v/_data/up");
+        let is_up = || {
+            let started = Instant::now();
+            while !up.exists() {
+                assert!(started.elapsed() < WAIT, "it never ran");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::remove_file(&up).unwrap();
+        };
+        let once = "if [ -e /kept ]; then exit 0; fi; echo > /kept; echo > /v/up; while :; do sleep 0.1; done";
+        for _ in 0..40 {
+            a.ok("POST", "/containers/create?name=web", &spec(once, "").replace(r#""HostConfig":{"#, &goes("")));
+            a.ok("POST", "/containers/web/start", "");
+            is_up();
+            a.ok("POST", "/containers/web/restart?t=0", "");
+            let started = Instant::now();
+            while a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
+                assert!(started.elapsed() < WAIT / 10, "it stays: {}", a.ok("GET", "/containers/web/json", ""));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // What it mounts has gone by the time it is to start again.
+        let source = scratch.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let mounts = goes(&format!(r#""Mounts":[{{"Type":"bind","Source":"{}","Target":"/m"}}],"#, source.display()));
+        a.ok("POST", "/containers/create?name=web", &spec(once, "").replace(r#""HostConfig":{"#, &mounts));
+        a.ok("POST", "/containers/web/start", "");
+        is_up();
+        std::fs::remove_dir(&source).unwrap();
+        let (status, said) = a.request("POST", "/containers/web/restart?t=0", b"").unwrap();
+        assert!(status == 400 && said.contains("bind source path does not exist"), "{status} {said}");
+        assert_eq!(a.request("GET", "/containers/web/json", b"").unwrap().0, 404, "it stays");
+        a.stop();
+    });
+}
+
 /// Of restarts of one container at the same time, some never returned: they
 /// waited for the end of the run that another had started.
 #[test]

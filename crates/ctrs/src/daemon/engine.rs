@@ -926,8 +926,12 @@ pub struct Container {
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
     /// The `docker restart`s under way of a `--rm` container: until they are
-    /// done an exit leaves it.
+    /// done an exit leaves it, and the last of them removes it if it has
+    /// ended by then ([`Engine::remove_if_over`]).
     restarts: u32,
+    /// The exits of such a container whose events are still to be sent: they
+    /// come before its `destroy`.
+    exits_untold: u32,
     /// The guest leaves this run's files when it exits, `--rm` or not.
     guest_keeps: bool,
     pub restart_count: u32,
@@ -1624,9 +1628,7 @@ struct Restart<'a> {
 
 impl Drop for Restart<'_> {
     fn drop(&mut self) {
-        if let Some(c) = self.engine.lock().containers.get_mut(&self.id) {
-            c.restarts -= 1;
-        }
+        self.engine.remove_if_over(&self.id, |c| c.restarts -= 1);
     }
 }
 
@@ -2277,6 +2279,7 @@ impl Engine {
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
                     restarts: 0,
+                    exits_untold: 0,
                     guest_keeps: true,
                     restart_count: s.restart_count,
                     fail_streak: s.fail_streak,
@@ -2454,6 +2457,7 @@ impl Engine {
                 let mut st = self.lock();
                 let mut restart_in = None;
                 let mut persist = false;
+                let mut in_restart = false;
                 let mut closed_ports = None;
                 let actor = st.containers.get(id).map(|c| {
                     let ran = c.started.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
@@ -2505,31 +2509,18 @@ impl Engine {
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
                         }
-                        c.spec.auto_remove && c.restarts == 0
+                        in_restart = c.spec.auto_remove && c.restarts > 0;
+                        c.exits_untold += u32::from(in_restart);
+                        c.spec.auto_remove && !in_restart
                     }
                     None => false,
                 };
-                let mut anon = Vec::new();
-                let mut removed_log = None;
-                let mut let_go = Vec::new();
-                let mut guest_keeps = false;
+                let removed = if remove { st.containers.remove(id) } else { None };
                 if remove {
-                    if let Some(c) = st.containers.remove(id) {
-                        guest_keeps = c.guest_keeps;
-                        let_go = layers_of(&c).map(str::to_owned).collect();
-                        anon = c.spec.anon_volumes;
-                        removed_log = Some(c.log);
-                    }
                     note_removed(&mut st, id, code);
                 }
                 drop(st);
-                if let (true, Some(vm)) = (guest_keeps, self.awake()) {
-                    let _ = vm.remove(id);
-                }
-                self.layers_let_go(&let_go);
-                // `--rm` takes the container's anonymous volumes with it,
-                // before the container's own destroy, as Docker's order is.
-                let destroyed = self.forget_volumes(&anon);
+                let (destroyed, removed_log) = removed.map(|c| self.gone_with_exit(c)).unzip();
                 if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
                     events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
@@ -2542,11 +2533,11 @@ impl Engine {
                         events.push(PendingEvent::container("oom", id, &image, attrs.clone(), &[]));
                     }
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
-                    events.extend(destroyed.iter().map(|v| PendingEvent::volume_destroy(v)));
-                    if remove {
-                        events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
-                    }
+                    events.extend(destroyed.into_iter().flatten());
                     self.emit_after_start(id, events);
+                }
+                if in_restart {
+                    self.remove_if_over(id, |c| c.exits_untold -= 1);
                 }
                 // Closing listeners joins their threads: never under the lock.
                 drop(closed_ports);
@@ -3256,6 +3247,7 @@ impl Engine {
                 vm_stopped: false,
                 stopped_by_user: false,
                 restarts: 0,
+                exits_untold: 0,
                 guest_keeps: true,
                 restart_count: 0,
                 fail_streak: 0,
@@ -4776,10 +4768,50 @@ impl Engine {
             // not waited for: that one runs on.
             self.wait_run_end(&id, run, None);
         }
-        self.start(&id)?;
+        let started = self.start(&id);
+        match &started {
+            Ok(()) => self.emit_container("restart", &id, &[]),
+            // Docker's code for a `docker run --rm` that waits.
+            Err(_) => {
+                if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.spec.auto_remove && c.status == Status::Exited && c.exit_code == 0) {
+                    c.exit_code = 128;
+                }
+            }
+        }
         drop(under_way);
-        self.emit_container("restart", &id, &[]);
-        Ok(())
+        started
+    }
+
+    /// Removes a `--rm` container as its exit would have, once that has been
+    /// told and no restart of it is under way. `done` says which of them is.
+    fn remove_if_over(&self, id: &str, done: impl FnOnce(&mut Container)) {
+        let mut st = self.lock();
+        let Some(c) = st.containers.get_mut(id) else { return };
+        done(c);
+        if !c.spec.auto_remove || c.status != Status::Exited || c.restarts + c.exits_untold > 0 {
+            return;
+        }
+        let Some(c) = st.containers.remove(id) else { return };
+        note_removed(&mut st, id, c.exit_code);
+        drop(st);
+        let (events, log) = self.gone_with_exit(c);
+        self.emit_after_start(id, events);
+        lock_log(&log).remove();
+        self.changed.notify_all();
+    }
+
+    /// What goes with a `--rm` container that has left the list: its files
+    /// and its anonymous volumes. The events that say so, and its log.
+    fn gone_with_exit(&self, c: Container) -> (Vec<PendingEvent>, Arc<Mutex<super::logfile::Log>>) {
+        // Those of a run that no restart kept are gone already.
+        if let (true, Some(vm)) = (c.guest_keeps, self.awake()) {
+            let _ = vm.remove(&c.id);
+        }
+        self.layers_let_go(&layers_of(&c).map(str::to_owned).collect::<Vec<_>>());
+        // The volumes come before the container, as Docker's order is.
+        let mut events: Vec<PendingEvent> = self.forget_volumes(&c.spec.anon_volumes).iter().map(|v| PendingEvent::volume_destroy(v)).collect();
+        events.push(PendingEvent::container("destroy", &c.id, &c.spec.image, container_attrs(&c), &[]));
+        (events, c.log)
     }
 
     /// Has a `--rm` container stay when it exits, until the returned
@@ -6412,6 +6444,43 @@ mod record_compat_tests {
             engine.volume_remove("data", false).unwrap();
             assert!(engine.volume_get("data").is_none(), "nothing uses it now");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `docker restart` of a `--rm` container whose new run ended before the
+    /// restart was done, or was never started: nothing removed it after that.
+    #[test]
+    fn a_rm_container_that_ended_goes_with_the_last_restart() {
+        let root = std::env::temp_dir().join(format!("ctrs-restart-rm-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut one: Value = serde_json::from_slice(&records(json!({}))).unwrap();
+        one[0]["spec"]["anon_volumes"] = json!(["data"]);
+        std::fs::write(root.join("containers.json"), one.to_string()).unwrap();
+        let engine = engine(&root);
+        engine.volume_ensure("data", Value::Null, true).unwrap();
+        let id = "a".repeat(64);
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.spec.auto_remove = true;
+            (c.status, c.pid, c.guest_keeps) = (Status::Running, 7, true);
+        }
+        let restarts = [engine.outlast_stops(&id).unwrap(), engine.outlast_stops(&id).unwrap()];
+        let waiting = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || engine.wait(&id, "removed"))
+        };
+        let (_, events) = engine.subscribe();
+        engine.on_event(Event::Exited { id: &id, code: 9, oom: false, carrier: Carrier::Own });
+        for restart in restarts {
+            assert!(engine.lock().containers.contains_key(&id) && engine.volume_get("data").is_some(), "gone during a restart");
+            drop(restart);
+        }
+        assert!(engine.lock().containers.is_empty() && engine.volume_get("data").is_none(), "it stays for good");
+        assert_eq!(waiting.join().unwrap().unwrap(), 9);
+        let said: Vec<String> = std::iter::from_fn(|| events.events.try_recv().ok()).map(|e| format!("{} {}", e["Type"], e["Action"]).replace('"', "")).collect();
+        assert_eq!(said[said.len() - 3..], ["container die", "volume destroy", "container destroy"], "{said:?}");
+        drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
 
