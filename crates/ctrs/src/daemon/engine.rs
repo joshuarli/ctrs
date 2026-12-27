@@ -1141,6 +1141,8 @@ struct State {
     /// Containers in a `docker update`, which changes some limits and keeps
     /// the others as it read them: the next one waits.
     updating: std::collections::HashSet<String>,
+    /// Containers that a request connects to a network or takes off one now.
+    networking: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -1237,6 +1239,21 @@ impl Drop for CopyHold<'_> {
             }
         }
         drop(st);
+        self.engine.changed.notify_all();
+    }
+}
+
+/// Keeps a container's networks from being changed by another request, and
+/// the container from starting, while one of them changes: as on Docker's
+/// lock of the container. It may still end, or go.
+struct NetworkHold<'a> {
+    engine: &'a Engine,
+    id: String,
+}
+
+impl Drop for NetworkHold<'_> {
+    fn drop(&mut self) {
+        self.engine.lock().networking.remove(&self.id);
         self.engine.changed.notify_all();
     }
 }
@@ -1681,6 +1698,10 @@ impl Error {
 /// moby's error for a name another container holds.
 fn name_conflict(name: &str, holder: &str) -> Error {
     Error::Conflict(format!("Conflict. The container name \"/{name}\" is already in use by container \"{holder}\". You have to remove (or rename) that container to be able to reuse that name."))
+}
+
+fn no_such_container(id: &str) -> Error {
+    Error::NotFound(format!("No such container: {id}"))
 }
 
 /// moby's `errNotRunning`, naming the container by its full ID.
@@ -3361,7 +3382,7 @@ impl Engine {
                     status if !by_user && waited.is_some_and(|before| before != status) => return Ok(()),
                     _ => {}
                 }
-                if !st.copies.contains_key(&id) {
+                if !st.copies.contains_key(&id) && !st.networking.contains(&id) {
                     break id;
                 }
                 waited = Some(c.status);
@@ -4355,28 +4376,40 @@ impl Engine {
         self.lock().containers.get(id).and_then(|c| c.endpoint_networks.get(name).cloned()).unwrap_or_else(|| name.to_owned())
     }
 
-    /// Plugs a running container into one more network as `iface`.
-    fn attach_extra(&self, vm: &VmLink, id: &str, iface: &Iface, extra: &ExtraNetwork) -> Result<(), Error> {
+    /// Plugs a container in its run `run` into one more network as `iface`.
+    /// Whether it is on it: not if the run was over first.
+    fn attach_extra(&self, id: &str, run: u64, iface: &Iface, extra: &ExtraNetwork) -> Result<bool, Error> {
         let ep = self.extra_endpoint(id, iface, extra)?;
-        if let Err(e) = vm.net_attach(id, iface.slot, &ep.net.bridge, ep.ip, ep.net.prefix, ep.net.gateway, &ep.names, &ep.opts) {
+        let told = self.ask_running(id, |vm| {
+            let attached = vm.net_attach(id, iface.slot, &ep.net.bridge, ep.ip, ep.net.prefix, ep.net.gateway, &ep.names, &ep.opts);
+            // Its process, and so its namespace, went as the guest looked.
+            attached.map_err(|e| if e.to_string().ends_with("(os error 2)") { io::Error::other(format!("container {id} is not running")) } else { e })
+        });
+        let mut renamed = false;
+        let attached = matches!(told, Ok(Some(()))) && {
+            let mut st = self.lock();
+            let c = st.containers.get_mut(id).filter(|c| c.in_run(run));
+            c.map(|c| {
+                c.extra_ips.push((ep.net.name.clone(), ep.ip));
+                c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
+                c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
+                c.endpoints.insert(extra.name.clone(), ep.endpoint.clone());
+                renamed = Some(&c.name) != ep.names.first();
+            }).is_some()
+        };
+        if !attached {
             let mut nets = self.lock_networks();
             nets.release(&ep.net.name, ep.ip);
             if let Some(a) = ep.ip6 {
                 nets.release6(&ep.net.name, a);
             }
-            return Err(Error::Io(e));
         }
-        if let Some(c) = self.lock().containers.get_mut(id) {
-            c.extra_ips.push((ep.net.name.clone(), ep.ip));
-            c.extra_ip6s.extend(ep.ip6.map(|a| (ep.net.name.clone(), a)));
-            c.ifaces.push(Iface { network: ep.net.name.clone(), ..iface.clone() });
-            c.endpoints.insert(extra.name.clone(), ep.endpoint);
-        }
+        told?;
         // Renamed since: as at a start.
-        if self.lock().containers.get(id).is_some_and(|c| Some(&c.name) != ep.names.first()) {
+        if renamed {
             self.tell_names(id);
         }
-        Ok(())
+        Ok(attached)
     }
 
     /// A start that failed on an extra network's interface takes the
@@ -4391,10 +4424,25 @@ impl Engine {
         }
     }
 
+    /// The container `key` names, once no other request changes its networks
+    /// and no start of it is under way.
+    fn hold_networks(&self, key: &str) -> Result<NetworkHold<'_>, Error> {
+        let mut st = self.lock();
+        let id = resolve(&st, key)?;
+        while st.networking.contains(&id) || st.containers.get(&id).is_some_and(|c| c.status == Status::Running && c.pid == 0) {
+            st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // Removed while it waited.
+        let id = resolve(&st, &id)?;
+        st.networking.insert(id.clone());
+        Ok(NetworkHold { engine: self, id })
+    }
+
     /// `docker network connect`, with the endpoint the request asks for
     /// (its `name` the network's own).
     pub fn connect(&self, network: &str, key: &str, endpoint: ExtraNetwork) -> Result<(), Error> {
-        let id = self.resolve(key)?;
+        let held = self.hold_networks(key)?;
+        let id = &held.id;
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
         if let Some(ip) = super::network::parse_ip(&endpoint.ipv4_address) {
             net.check_static(ip).map_err(Error::BadRequest)?;
@@ -4402,9 +4450,10 @@ impl Engine {
         if let Some(ip) = super::network::parse_ip6(&endpoint.ipv6_address) {
             net.check_static6(ip).map_err(Error::BadRequest)?;
         }
-        let (n, running) = {
+        let extra = ExtraNetwork { name: net.name.clone(), ..endpoint };
+        let (iface, run) = {
             let mut st = self.lock();
-            let c = st.containers.get_mut(&id).expect("resolved");
+            let c = st.containers.get_mut(id).ok_or_else(|| no_such_container(id))?;
             if c.spec.network_mode == net.name || c.spec.extra_networks.iter().any(|x| x.name == net.name) {
                 return Err(Error::Conflict(format!("endpoint with name {} already exists in network {}", c.name, net.name)));
             }
@@ -4414,67 +4463,76 @@ impl Engine {
             if c.spec.network_mode.starts_with("container:") {
                 return Err(Error::BadRequest("container sharing network namespace with another container or host cannot be connected to any other network".into()));
             }
-            c.spec.extra_networks.push(ExtraNetwork { name: net.name.clone(), ..endpoint });
+            c.spec.extra_networks.push(extra.clone());
             let slot = (1..).find(|s| !c.ifaces.iter().any(|f| f.slot == *s)).expect("a free slot");
-            let iface = Iface::named(&net.name, net.iface_prefix(), slot, &c.ifaces, c.spec.extra_networks.last().and_then(|x| x.driver_opts.as_ref()));
-            (iface, c.status == Status::Running)
+            let iface = Iface::named(&net.name, net.iface_prefix(), slot, &c.ifaces, extra.driver_opts.as_ref());
+            (iface, (c.status == Status::Running).then_some(c.exits))
         };
+        // One that ended meanwhile is on the network from its next start.
+        let attached = run.map_or(Ok(false), |run| self.attach_extra(id, run, &iface, &extra));
+        if attached.is_err()
+            && let Some(c) = self.lock().containers.get_mut(id)
+        {
+            c.spec.extra_networks.retain(|x| x.name != net.name);
+        }
         self.save();
-        if running {
-            let extra = self.lock().containers.get(&id).and_then(|c| c.spec.extra_networks.last().cloned()).expect("just added");
-            let vm = self.vm()?;
-            if let Err(e) = self.attach_extra(&vm, &id, &n, &extra) {
-                if let Some(c) = self.lock().containers.get_mut(&id) {
-                    c.spec.extra_networks.retain(|x| x.name != net.name);
-                }
-                return Err(e);
-            }
-            self.emit_network("connect", &net, Some(&id));
+        if attached? {
+            self.emit_network("connect", &net, Some(id));
         }
         Ok(())
     }
 
     /// `docker network disconnect`.
     pub fn disconnect(&self, network: &str, key: &str) -> Result<(), Error> {
-        let id = self.resolve(key)?;
+        let held = self.hold_networks(key)?;
+        let id = &held.id;
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
-        let (n, ip) = {
-            let mut st = self.lock();
-            let c = st.containers.get_mut(&id).expect("resolved");
+        let plugged = {
+            let st = self.lock();
+            let c = st.containers.get(id).ok_or_else(|| no_such_container(id))?;
             if c.spec.network_mode == net.name {
                 return Err(Error::BadRequest(format!("ctrs cannot disconnect a container from its first network ({})", net.name)));
             }
-            let Some(pos) = c.spec.extra_networks.iter().position(|x| x.name == net.name) else {
+            if !c.spec.extra_networks.iter().any(|x| x.name == net.name) {
                 let the = if c.status == Status::Running { "" } else { "the " };
                 return Err(Error::Internal(format!("container {id} is not connected to {the}network {}", net.name)));
-            };
-            c.spec.extra_networks.remove(pos);
+            }
+            let slot = c.ifaces.iter().find(|f| f.network == net.name).map_or(0, |f| f.slot);
+            c.extra_ips.iter().find(|(x, _)| *x == net.name).map(|(_, ip)| (slot, *ip))
+        };
+        // Its address is another's to take only once the interface is gone.
+        if let Some((slot, ip)) = plugged {
+            self.ask_running(id, |vm| vm.net_detach(id, slot, &net.bridge, ip))?;
+        }
+        let mut unplugged = false;
+        if let Some(c) = self.lock().containers.get_mut(id) {
+            c.spec.extra_networks.retain(|x| x.name != net.name);
             c.endpoint_networks.remove(&net.name);
             c.endpoints.remove(&net.name);
-            let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
+            c.ifaces.retain(|f| f.network != net.name);
+            // An exit meanwhile has released them, and told of it.
+            if let Some(i) = c.extra_ips.iter().position(|(x, _)| *x == net.name) {
+                let (_, ip) = c.extra_ips.remove(i);
+                self.release_ip(&net.name, ip);
+                unplugged = true;
+            }
             if let Some(i) = c.extra_ip6s.iter().position(|(x, _)| *x == net.name) {
                 let (_, a) = c.extra_ip6s.remove(i);
                 self.lock_networks().release6(&net.name, a);
             }
-            let slot = c.ifaces.iter().position(|f| f.network == net.name).map_or(0, |i| c.ifaces.remove(i).slot);
-            (slot, ip)
-        };
+        }
         self.save();
-        if let Some(ip) = ip {
-            if let Some(vm) = self.awake() {
-                vm.net_detach(&id, n, &net.bridge, ip)?;
-            }
-            self.release_ip(&net.name, ip);
-            self.emit_network("disconnect", &net, Some(&id));
+        if unplugged {
+            self.emit_network("disconnect", &net, Some(id));
         }
         Ok(())
     }
 
     /// `docker pause` / `docker unpause`.
     pub fn pause(&self, key: &str, paused: bool) -> Result<(), Error> {
-        let id = self.resolve(key)?;
-        {
+        let id = {
             let st = self.lock();
+            let id = resolve(&st, key)?;
             let c = st.containers.get(&id).expect("resolved");
             if paused && c.status == Status::Restarting {
                 return Err(restarting(&id));
@@ -4488,7 +4546,8 @@ impl Engine {
             if !paused && !c.paused {
                 return Err(Error::Internal(format!("Container {id} is not paused")));
             }
-        }
+            id
+        };
         self.set_frozen(&id, paused)
     }
 
@@ -4544,7 +4603,7 @@ impl Engine {
         // The container's own first: a start from here on takes them.
         let (limits, before) = {
             let mut st = self.lock();
-            let c = st.containers.get_mut(id).ok_or_else(|| Error::NotFound(format!("No such container: {id}")))?;
+            let c = st.containers.get_mut(id).ok_or_else(|| no_such_container(id))?;
             let (limits, restart) = change(c)?;
             let before = (std::mem::replace(&mut c.spec.limits, limits.clone()), restart.map(|r| std::mem::replace(&mut c.spec.restart, r)));
             (limits, before)
@@ -4627,9 +4686,9 @@ impl Engine {
     /// running: its ports are relays on the Mac, so only they are replaced.
     /// If the new ones cannot be bound, the old ones are put back.
     pub fn set_ports(&self, key: &str, ports: Vec<super::ports::Binding>) -> Result<(), Error> {
-        let id = self.resolve(key)?;
-        let (old_ports, old_declared, old_fw, running, target, run) = {
+        let (id, old_ports, old_declared, old_fw, running, target, run) = {
             let mut st = self.lock();
+            let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
             if c.spec.network_mode == "none" && !ports.is_empty() {
                 return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
@@ -4640,7 +4699,8 @@ impl Engine {
             let target = if c.spec.network_mode == "host" { Some([127, 0, 0, 1]) } else { c.ip };
             let old = std::mem::replace(&mut c.spec.ports, ports.clone());
             let old_declared = std::mem::replace(&mut c.spec.declared.port_bindings, Declared::port_bindings_of(&ports));
-            (old, old_declared, c.forwards.take(), c.status == Status::Running, target, c.exits)
+            let (forwards, running, run) = (c.forwards.take(), c.status == Status::Running, c.exits);
+            (id, old, old_declared, forwards, running, target, run)
         };
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
@@ -4673,12 +4733,13 @@ impl Engine {
     /// ctrs's own: a container's environment. Takes effect at its next start;
     /// says whether it is running now, so the caller can restart it.
     pub fn set_env(&self, key: &str, env: Vec<String>) -> Result<bool, Error> {
-        let id = self.resolve(key)?;
-        let running = {
+        let (id, running) = {
             let mut st = self.lock();
+            let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
             c.spec.env = env;
-            c.status == Status::Running
+            let running = c.status == Status::Running;
+            (id, running)
         };
         self.save();
         self.emit_container("update", &id, &[]);
