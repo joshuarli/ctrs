@@ -409,6 +409,65 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
     });
 }
 
+/// The size of a terminal that changed while its program was being started
+/// was lost: the guest had no terminal yet.
+#[test]
+fn a_size_given_during_a_start_counts() {
+    in_namespaces("a_size_given_during_a_start_counts", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let held = spec("exec sleep 100", r#""Tty":true,"StopSignal":"KILL","#).replace(r#""HostConfig":{"#, r#""HostConfig":{"CgroupParent":"/ctrs-held","#);
+        a.ok("POST", "/containers/create?name=web", &held);
+        a.ok("POST", "/containers/web/start", "");
+        // What is cloned into it stands still before its first step. It
+        // outlives this test: thawed however the test ends.
+        struct Held(PathBuf);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "0");
+            }
+        }
+        let parent = Held(PathBuf::from("/sys/fs/cgroup/ctrs-held/cgroup.freeze"));
+        let size = |what: &str| {
+            let said = a.ok("GET", what, "");
+            let pid = said.split_once("\"Pid\":").unwrap().1.split([',', '}']).next().unwrap().trim();
+            let terminal = std::fs::File::open(format!("/proc/{pid}/fd/0")).unwrap();
+            // SAFETY: a zeroed winsize is valid, and the call writes one.
+            unsafe {
+                let mut size: libc::winsize = std::mem::zeroed();
+                assert_eq!(libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&terminal), libc::TIOCGWINSZ, &mut size), 0);
+                (size.ws_row, size.ws_col)
+            }
+        };
+        let started = |path: &str, body: &str, resize: &str| {
+            std::fs::write(&parent.0, "1").unwrap();
+            std::thread::scope(|s| {
+                let start = s.spawn(|| a.request("POST", path, body.as_bytes()).unwrap());
+                std::thread::sleep(Duration::from_millis(300));
+                for size in ["h=30&w=90", "h=40&w=120"] {
+                    a.ok("POST", &format!("{resize}/resize?{size}"), "");
+                }
+                assert!(!start.is_finished());
+                std::fs::write(&parent.0, "0").unwrap();
+                let (status, said) = start.join().unwrap();
+                assert!(matches!(status, 200 | 204), "{status} {said}");
+            });
+        };
+        let made = a.ok("POST", "/containers/web/exec", r#"{"Tty":true,"ConsoleSize":[20,60],"Cmd":["/bin/sleep","100"]}"#);
+        let exec = format!("/exec/{}", made.split('"').nth(3).unwrap());
+        started(&format!("{exec}/start"), r#"{"Detach":true,"Tty":true}"#, &exec);
+        assert_eq!(size(&format!("{exec}/json")), (40, 120));
+        a.ok("POST", "/containers/web/stop?t=0", "");
+        started("/containers/web/start", "", "/containers/web");
+        assert_eq!(size("/containers/web/json"), (40, 120));
+        a.ok("POST", "/containers/web/resize?h=50&w=150", "");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(size("/containers/web/json"), (50, 150));
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// The end of a program with a terminal was told a tenth of a second late: the
 /// terminal, hung up by then, was left alone for that long.
 #[test]

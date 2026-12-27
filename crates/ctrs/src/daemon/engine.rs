@@ -3959,8 +3959,8 @@ impl Engine {
                 return Err(e);
             }
         }
-        if let (true, Some((rows, cols))) = (spec.tty, size) {
-            let _ = vm.resize(&id, rows, cols);
+        if spec.tty {
+            let _ = self.resize_begun(&id, |st| st.containers.get(&id).and_then(|c| c.size.or(c.spec.console_size)));
         }
         // Renamed since: the guest may have its old name.
         if self.lock().containers.get(&id).is_some_and(|c| c.name != name) {
@@ -4572,23 +4572,38 @@ impl Engine {
         self.vm()?.close_stdin(id)
     }
 
-    /// Resizes a container's (or exec's) terminal; remembered for a container
-    /// that has not started yet.
+    /// Resizes a container's (or exec's) terminal; remembered for one that
+    /// has not started yet.
     pub fn resize(&self, key: &str, rows: u16, cols: u16) -> Result<(), Error> {
         let mut st = self.lock();
-        if st.execs.contains_key(key) {
+        if let Some(e) = st.execs.get_mut(key) {
+            e.config.console_size = Some((rows, cols));
+            let begun = e.pid != 0;
             drop(st);
-            return Ok(self.vm()?.resize(key, rows, cols)?);
+            return if begun { Ok(self.vm()?.resize(key, rows, cols)?) } else { Ok(()) };
         }
         let id = resolve(&st, key)?;
         let c = st.containers.get_mut(&id).expect("resolved");
         c.size = Some((rows, cols));
-        let running = c.status == Status::Running;
+        let begun = c.status == Status::Running && c.pid != 0;
         drop(st);
-        if running {
+        if begun {
             self.vm()?.resize(&id, rows, cols)?;
         }
         Ok(())
+    }
+
+    /// Gives the terminal of `id`, whose start has just come to its end, the
+    /// size last asked for: the guest had no terminal to take one meanwhile.
+    fn resize_begun(&self, id: &str, size: impl Fn(&State) -> Option<(u16, u16)>) -> Result<(), Error> {
+        let mut given = None;
+        loop {
+            // Again if another came, which this one may have overtaken.
+            let now = size(&self.lock());
+            let Some((rows, cols)) = now.filter(|_| now != given) else { return Ok(()) };
+            self.vm()?.resize(id, rows, cols)?;
+            given = now;
+        }
     }
 
     /// The start of a wait for `condition`: `not-running` (default),
@@ -5768,7 +5783,6 @@ impl Engine {
             flags |= run_flags::PRIVILEGED;
         }
         flags |= exec_security.0;
-        let console = config.console_size;
         if !config.internal {
             self.emit_container(&format!("exec_start: {}", exec_command(&config.argv)), &container_id, &[("execID", exec_id.to_owned())]);
         }
@@ -5807,8 +5821,8 @@ impl Engine {
             self.changed.notify_all();
             return Err(if code == START_FAILED_UNKNOWN { Error::Io(e) } else { Error::BadRequest(e.to_string()) });
         }
-        if let (true, Some((rows, cols))) = (config.tty, console) {
-            let _ = self.vm()?.resize(exec_id, rows, cols);
+        if config.tty {
+            let _ = self.resize_begun(exec_id, |st| st.execs.get(exec_id)?.config.console_size);
         }
         Ok((config.tty, rx))
     }

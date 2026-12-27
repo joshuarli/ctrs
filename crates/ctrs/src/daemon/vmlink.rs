@@ -295,14 +295,14 @@ impl VmLink {
                     }
                     Ok(Msg::LayerStatus(have)) => Reply::LayerStatus(have),
                     Ok(Msg::LayerStored(_)) => Reply::LayerStored,
-                    // No reply from an agent that goes on while a program starts.
-                    Ok(Msg::Started { id, pid }) => match waits_for_start(id) {
-                        Some(slot) => {
+                    Ok(Msg::Started { pid, .. }) if agent_protocol < ctrs_proto::STARTS_APART_SINCE => Reply::Started(pid),
+                    // No reply, and never to be taken for one.
+                    Ok(Msg::Started { id, pid }) => {
+                        if let Some(slot) = waits_for_start(id) {
                             let _ = slot.send(Reply::Started(pid));
-                            continue;
                         }
-                        None => Reply::Started(pid),
-                    },
+                        continue;
+                    }
                     Ok(Msg::NotStarted { id, error }) => {
                         if let Some(slot) = waits_for_start(id) {
                             let _ = slot.send(Reply::Error(error.to_owned()));
