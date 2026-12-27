@@ -352,6 +352,26 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
         let healthy = r#""Healthcheck":{"Test":["CMD","/bin/sh","-c",":"],"Interval":1000000,"Retries":1},"#;
         a.ok("POST", "/containers/create?name=web", &spec("while :; do sleep 0.1; done", healthy));
         a.ok("POST", "/containers/web/start", "");
+        // Frozen as a pause does it, before the engine knows: refused once,
+        // the exec runs like any other after it.
+        let web = a.ok("GET", "/containers/web/json", "");
+        let pid = web.split_once("\"Pid\":").unwrap().1.split(',').next().unwrap().trim();
+        let group = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let freeze = Path::new("/sys/fs/cgroup").join(group.trim().rsplit_once(":/").unwrap().1).join("cgroup.freeze");
+        let exec = a.ok("POST", "/containers/web/exec", r#"{"AttachStdout":true,"Cmd":["/bin/sh","-c","echo first; echo last; exit 3"]}"#);
+        let id = exec.split('"').nth(3).unwrap();
+        let start = || a.request("POST", &format!("/exec/{id}/start"), br#"{"Detach":false}"#).unwrap();
+        std::fs::write(&freeze, "1").unwrap();
+        let refused = start();
+        std::fs::write(&freeze, "0").unwrap();
+        assert!(refused.0 == 409 && refused.1.contains("is paused, unpause the container before exec"), "{refused:?}");
+        let (_, said) = start();
+        assert!(said.contains("first\n") && said.contains("last\n"), "{said:?}");
+        let exec = a.ok("GET", &format!("/exec/{id}/json"), "");
+        assert!(exec.contains(r#""ExitCode":3"#), "{exec}");
+        // As they happen: the engine keeps few of its past events.
+        let mut events = UnixStream::connect(&a.socket).unwrap();
+        write!(events, "GET /events?filters=%7B%22event%22%3A%5B%22health_status%22%5D%7D HTTP/1.1\r\nHost: ctrs\r\n\r\n").unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..4 {
@@ -379,8 +399,11 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(longest < Duration::from_secs(5), "{longest:?}");
         });
-        let events = a.ok("GET", &format!("/events?since=0&until={}&filters=%7B%22event%22%3A%5B%22health_status%22%5D%7D", now_secs() + 1), "");
-        assert!(!events.contains("unhealthy"), "{events}");
+        events.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut health = Vec::new();
+        let _ = events.read_to_end(&mut health);
+        let health = String::from_utf8_lossy(&health);
+        assert!(health.contains("health_status: healthy") && !health.contains("unhealthy"), "{health}");
         a.ok("DELETE", "/containers/web?force=1", "");
         a.stop();
     });

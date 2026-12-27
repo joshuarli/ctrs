@@ -4930,17 +4930,21 @@ impl Engine {
     fn set_frozen(&self, id: &str, paused: bool) -> Result<(), Error> {
         let id = id.to_owned();
         self.ask_running(&id, |vm| vm.freeze(&id, paused))?.ok_or_else(|| not_running(&id))?;
-        if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
-            c.paused = paused;
-            if is_builder(c) {
-                super::builder::invalidate_readiness();
+        {
+            let mut st = self.lock();
+            if let Some(c) = st.containers.get_mut(&id).filter(|c| c.status == Status::Running) {
+                c.paused = paused;
+                if is_builder(c) {
+                    super::builder::invalidate_readiness();
+                }
             }
-        }
-        // Docker probes only running, unpaused containers.
-        if paused {
-            if let Some(h) = self.lock().health.get_mut(&id) {
+            // Docker probes only running, unpaused containers. Its monitor
+            // ends before a probe can be refused for the pause.
+            if let Some(h) = st.health.get_mut(&id).filter(|_| paused) {
                 close_monitor(h);
             }
+        }
+        if paused {
             self.changed.notify_all();
         } else {
             self.health_resume(&id);
@@ -5768,7 +5772,10 @@ impl Engine {
             if e.to_string().ends_with(ctrs_proto::PAUSED) {
                 if let Some(x) = st.execs.get_mut(exec_id) {
                     x.running = false;
+                    x.attached.clear();
                 }
+                drop(st);
+                self.changed.notify_all();
                 return Err(Error::Conflict(e.to_string()));
             }
             if let Some(x) = st.execs.get_mut(exec_id) {
