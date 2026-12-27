@@ -185,6 +185,8 @@ fn a_folder_that_has_gone_is_made_again() {
         let a = Engine::start(daemon, scratch, "a");
         for name in ["binds", "mounts"] {
             ran(name);
+            // It can be the place of a drive that is not mounted yet.
+            assert!(a.log().lines().any(|l| l.contains("missing folder") && l.contains(folder(name).to_str().unwrap())), "{}", a.log());
             a.ok("POST", &format!("/containers/{name}/stop?t=0"), "");
             // Something else on the way there: the start says so.
             std::fs::remove_dir_all(scratch.join(name)).unwrap();

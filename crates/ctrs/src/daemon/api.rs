@@ -2388,7 +2388,10 @@ pub(super) fn shared_source(guest: &str) -> Option<&str> {
 /// A link to nowhere or a file on the way there fails, in moby's words.
 pub(super) fn make_bind_source(path: &std::path::Path, given: &str) -> Result<(), Error> {
     std::fs::create_dir_all(path)
-        .map_err(|e| Error::Io(io::Error::new(e.kind(), format!("error while creating mount source path '{given}': mkdir {given}: {}", crate::docker_client::errno_text(&e)))))
+        .map_err(|e| Error::Io(io::Error::new(e.kind(), format!("error while creating mount source path '{given}': mkdir {given}: {}", crate::docker_client::errno_text(&e)))))?;
+    // The place of a drive that is not mounted yet looks like this too.
+    crate::diag::info!("made the missing folder of a mount", path = given);
+    Ok(())
 }
 
 /// Where the engine host keeps a bind's source, for the daemon to look at:
