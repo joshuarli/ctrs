@@ -309,8 +309,8 @@ fn relays_too(ip: &str) -> bool {
 }
 
 /// A listening socket bound to `addr`, as [`bound_socket`] binds it.
-fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
-    let sock = bound_socket(addr, udp)?;
+fn bind_socket(addr: SocketAddr, udp: bool, not_yet_here: bool) -> io::Result<OwnedFd> {
+    let sock = bound_socket(addr, udp, not_yet_here)?;
     // SAFETY: listen on a bound stream socket we own.
     if !udp && unsafe { libc::listen(sock.as_raw_fd(), 1024) } != 0 {
         return Err(io::Error::last_os_error());
@@ -320,8 +320,9 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
 
 /// A socket bound to `addr`; an IPv6 one with IPV6_V6ONLY, so `[::]:port`
 /// sits beside `0.0.0.0:port` (as Docker binds both) instead of clashing
-/// with it, and serves IPv6 alone.
-fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
+/// with it, and serves IPv6 alone. `not_yet_here` is for an address the
+/// machine is about to have.
+fn bound_socket(addr: SocketAddr, udp: bool, not_yet_here: bool) -> io::Result<OwnedFd> {
     let (family, ty) = (if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET }, if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM });
     // SAFETY: plain socket creation; owned at once.
     let fd = unsafe { libc::socket(family, ty, 0) };
@@ -348,6 +349,12 @@ fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
     if addr.is_ipv6() && set(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    if not_yet_here {
+        if addr.is_ipv6() { set(libc::IPPROTO_IPV6, libc::IPV6_FREEBIND) } else { set(libc::IPPROTO_IP, libc::IP_FREEBIND) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = not_yet_here;
     // SAFETY: the sockaddr storage is filled for `addr`'s family and sized to match.
     let (storage, len) = sockaddr_of(addr);
     if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
@@ -375,7 +382,7 @@ fn shares_port(addr: SocketAddr) -> bool {
     };
     other_form.into_iter().any(|mut other| {
         other.set_port(addr.port());
-        matches!(bound_socket(other, false), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        matches!(bound_socket(other, false, false), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
     })
 }
 
@@ -498,63 +505,76 @@ fn holder_in(lsof: &str) -> Option<String> {
 /// Sockets bound for bindings: (binding, host address, host port, socket).
 type BoundSockets<S> = Vec<(Binding, String, u16, S)>;
 
-/// Binds every address of every binding, or none: the first clash fails
-/// in Docker's words, naming the program that has the port when it is not
-/// ctrs.
-fn bind_all(bindings: &[Binding]) -> io::Result<(BoundSockets<TcpListener>, BoundSockets<UdpSocket>)> {
-    let mut listeners = Vec::with_capacity(bindings.len());
-    let mut udp = Vec::new();
-    for b in bindings {
-        // A port picked by the kernel (0) is picked once: the `::` listener
-        // takes the one 0.0.0.0 got.
-        let mut port = b.host_port;
-        for (ip, required) in listen_addrs(b) {
-            let addr = host_addr(&ip, port)?;
-            let taken = |e: io::Error| {
-                if e.kind() == io::ErrorKind::AddrInUse {
-                    let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
-                    // Docker's words, then who has the port when it is not ctrs.
-                    let by = holder(b.host_port, b.proto == "udp").map(|name| format!(" (in use by {name})")).unwrap_or_default();
-                    io::Error::new(e.kind(), format!("Bind for {shown}:{} failed: port is already allocated{by}", b.host_port))
-                } else {
-                    e
-                }
-            };
-            let bound = if b.proto != "udp" && port != 0 && shares_port(addr) {
-                Err(io::Error::from(io::ErrorKind::AddrInUse))
-            } else {
-                bind_socket(addr, b.proto == "udp")
-            };
-            let sock = match bound {
-                Ok(s) => s,
-                Err(e) if required => return Err(taken(e)),
-                // No IPv6 on this host, or `::` of this port held by something
-                // else: IPv4 alone, as Docker does without IPv6.
-                Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
-                    continue;
-                }
-            };
-            if b.proto == "udp" {
-                let s = UdpSocket::from(sock);
-                s.set_nonblocking(true)?;
-                port = s.local_addr()?.port();
-                udp.push((b.clone(), ip, port, s));
-                continue;
-            }
-            let l = TcpListener::from(sock);
-            l.set_nonblocking(true)?;
-            port = l.local_addr()?.port();
-            listeners.push((b.clone(), ip, port, l));
-        }
-    }
-    Ok((listeners, udp))
+/// Every address of a container's bindings, bound but served by nobody yet.
+#[derive(Default)]
+pub struct Bound {
+    listeners: BoundSockets<TcpListener>,
+    udp: BoundSockets<UdpSocket>,
 }
 
-/// Binds every port first (so a clash fails the start cleanly), then starts
-/// one accept thread per listener.
-pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]) -> io::Result<Forwards> {
-    let (mut listeners, mut udp) = bind_all(bindings)?;
+/// Binds every address of every binding, or none: the first clash fails
+/// in Docker's words, naming the program that has the port when it is not
+/// ctrs. `gateways` are the network's own, which a Linux host may have only
+/// once the container is there.
+pub fn bind(bindings: &[Binding], gateways: &[IpAddr]) -> io::Result<Bound> {
+    let mut all = Bound::default();
+    for b in bindings {
+        bind_one(b, gateways, &mut all)?;
+    }
+    Ok(all)
+}
+
+/// Binds `b` on each of its addresses, or on none.
+fn bind_one(b: &Binding, gateways: &[IpAddr], all: &mut Bound) -> io::Result<()> {
+    let udp = b.proto == "udp";
+    let (asked, mut port) = (b.host_port, b.host_port);
+    let mut socks = Vec::new();
+    for (ip, required) in listen_addrs(b) {
+        // A port picked by the kernel (0) is picked once: the `::` listener
+        // takes the one 0.0.0.0 got.
+        let addr = host_addr(&ip, port)?;
+        let refused = |e: io::Error| {
+            let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
+            if e.kind() == io::ErrorKind::AddrInUse {
+                // Docker's words, then who has the port when it is not ctrs.
+                let by = holder(asked, udp).map(|name| format!(" (in use by {name})")).unwrap_or_default();
+                io::Error::new(e.kind(), format!("Bind for {shown}:{asked} failed: port is already allocated{by}"))
+            } else {
+                io::Error::new(e.kind(), format!("failed to bind host port {shown}:{asked}/{}: {e}", b.proto))
+            }
+        };
+        let bound = if !udp && port != 0 && shares_port(addr) { Err(io::Error::from(io::ErrorKind::AddrInUse)) } else { bind_socket(addr, udp, gateways.contains(&addr.ip())) };
+        let sock = match bound {
+            Ok(s) => s,
+            Err(e) if required => return Err(refused(e)),
+            // No IPv6 on this host, or `::` of this port held by something
+            // else: IPv4 alone, as Docker does without IPv6.
+            Err(e) => {
+                crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
+                continue;
+            }
+        };
+        // Either type's: `getsockname` and the flag don't look at it.
+        let sock = UdpSocket::from(sock);
+        sock.set_nonblocking(true)?;
+        port = sock.local_addr()?.port();
+        socks.push((ip, port, OwnedFd::from(sock)));
+    }
+    for (ip, port, sock) in socks {
+        if udp {
+            all.udp.push((b.clone(), ip, port, UdpSocket::from(sock)));
+        } else {
+            all.listeners.push((b.clone(), ip, port, TcpListener::from(sock)));
+        }
+    }
+    Ok(())
+}
+
+/// Serves the ports in `bound` for the container at `target_ip`: one accept
+/// thread per listener. They were bound before its program ran, as a port
+/// that can't be had keeps it from running at all.
+pub fn serve(vm: Arc<VmLink>, id: &str, bound: Bound, target_ip: [u8; 4]) -> io::Result<Forwards> {
+    let Bound { mut listeners, mut udp } = bound;
     let mut fw = Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, gateway: None, bound: Vec::new() };
     // On a Linux host the daemon shares the kernel with the containers, so
     // the kernel can rewrite the packets (nftables DNAT) instead of two
@@ -2109,7 +2129,7 @@ mod tests {
     /// program with the port in either family, which on a shared host may
     /// be an unrelated IPv6 listener.
     fn refusal(bindings: &[super::Binding]) -> String {
-        match super::bind_all(bindings) {
+        match super::bind(bindings, &[]) {
             Ok(_) => panic!("{bindings:?} bound beside another listener of the port"),
             Err(e) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
@@ -2145,7 +2165,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(refusal(&[tcp("", p)]), format!("Bind for 0.0.0.0:{p} failed: port is already allocated"));
         }
-        let loopback = std::net::TcpListener::from(super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), false).unwrap());
+        let loopback = std::net::TcpListener::from(super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), false, false).unwrap());
         use std::os::fd::AsRawFd;
         // SAFETY: listen on a fresh bound stream socket.
         assert_eq!(unsafe { libc::listen(loopback.as_raw_fd(), 8) }, 0);
@@ -2156,14 +2176,25 @@ mod tests {
         let _ = client.read(&mut [0u8; 1]);
         drop(client);
         drop(loopback);
-        let (wildcard_bound, _) = super::bind_all(&[tcp("", p)]).expect("the wildcard beside a connection in TIME_WAIT");
+        let wildcard_bound = super::bind(&[tcp("", p)], &[]).expect("the wildcard beside a connection in TIME_WAIT");
         drop(wildcard_bound);
-        super::bind_all(&[tcp("127.0.0.1", p)]).expect("the address beside a connection in TIME_WAIT");
+        super::bind(&[tcp("127.0.0.1", p)], &[]).expect("the address beside a connection in TIME_WAIT");
         if std::net::TcpListener::bind("[::1]:0").is_ok() {
             let loopback6 = stand_in("::1");
             let p = loopback6.local_addr().unwrap().port();
             assert_eq!(refusal(&[tcp("::", p)]), format!("Bind for [::]:{p} failed: port is already allocated"));
         }
+    }
+
+    /// The address alone says what is wrong with `-p 192.0.2.7:80:80`; a
+    /// network's own gateway is there once its first container is.
+    #[test]
+    fn an_address_that_is_not_here_is_named() {
+        let b = [tcp("192.0.2.7", 0)];
+        let e = super::bind(&b, &[]).map(|_| ()).unwrap_err().to_string();
+        assert!(e.starts_with("failed to bind host port 192.0.2.7:0/tcp: "), "{e}");
+        #[cfg(target_os = "linux")]
+        super::bind(&b, &["192.0.2.7".parse().unwrap()]).map(|_| ()).expect("an address the machine is about to have");
     }
 
     /// A pair of connected sockets as `accept` and `connect` make them.
@@ -2204,7 +2235,7 @@ mod tests {
     fn published_port_sockets_are_not_inherited_by_children() {
         use std::os::fd::AsRawFd;
         for udp in [false, true] {
-            let sock = super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), udp).unwrap();
+            let sock = super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), udp, false).unwrap();
             // SAFETY: fcntl F_GETFD on a descriptor we own.
             let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "udp={udp}");
