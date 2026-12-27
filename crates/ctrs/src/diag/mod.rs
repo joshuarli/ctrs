@@ -408,7 +408,7 @@ pub fn capture_stderr() {
 /// Fatal-signal forensics. The historical silent daemon deaths left no
 /// log line, no panic-hook output and no crash file, which points at a
 /// signal (most plausibly inside Virtualization.framework) rather than a
-/// Rust panic — `panic = "abort"` would still have run the hook first.
+/// Rust panic, which would have run the hook first.
 /// These handlers are async-signal-safe: one `write` to a file opened at
 /// init, then `_exit`. The next silent death leaves
 /// `<state>/crashes/signals.log` saying which signal and fault address.
