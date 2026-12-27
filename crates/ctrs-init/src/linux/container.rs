@@ -837,6 +837,13 @@ fn make_cgroup_parent(parent: &str) -> io::Result<()> {
 /// Mounts a container's root: its image layers, its init layer, then its
 /// writable layer, at `<containers>/<id>/rootfs`. Returns that path.
 pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::Result<PathBuf> {
+    mount_root(paths, id, image_layers, false)
+}
+
+/// [`mount_rootfs`], or if it is only to be read and nothing was written to
+/// it yet, without its writable layer: the unmount of one waits until all
+/// that is unsaved on its disk, of any container, is written.
+fn mount_root(paths: &Paths, id: &str, image_layers: StrList<'_>, only_read: bool) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     // Relative to the agent's working directory, the layer store.
@@ -869,7 +876,9 @@ pub fn mount_rootfs(paths: &Paths, id: &str, image_layers: StrList<'_>) -> io::R
         Some(init) => format!("{}:{lower}", init.display()),
         None => lower,
     };
-    super::overlay::mount(&lower, Some((&upper, &work)), &rootfs).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", rootfs.display())))?;
+    // overlayfs stacks two directories at least.
+    let writable = !only_read || !lower.contains(':') || fs::read_dir(&upper)?.next().is_some();
+    super::overlay::mount(&lower, writable.then_some((upper.as_path(), work.as_path())), &rootfs).map_err(|e| io::Error::new(e.kind(), format!("mount {}: {e}", rootfs.display())))?;
     Ok(rootfs)
 }
 
@@ -912,7 +921,7 @@ pub fn fill_volumes(paths: &Paths, id: &str, image_layers: StrList<'_>, mounts: 
     if !volumes_to_fill(mounts) {
         return Ok(());
     }
-    let rootfs = mount_rootfs(paths, id, image_layers)?;
+    let rootfs = mount_root(paths, id, image_layers, true)?;
     let filled = (|| {
         let lines: Vec<String> = mounts.iter().filter(|m| Entry::parse(m).is_ok_and(|e| e.has("copyup"))).map(without_propagation).collect();
         let root = inroot::open_root(&rootfs)?;

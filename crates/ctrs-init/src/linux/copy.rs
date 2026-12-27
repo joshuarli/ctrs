@@ -1508,6 +1508,9 @@ mod tests {
         assert_eq!((of("nothing").0, of("used").0), (String::new(), "mine".into()));
         assert!(!to_fill(&lines[..2]), "the start would ask for it again");
         assert!(!paths.containers.join("c1/upper/absent/here").exists(), "the start makes the mount points");
+        // The unmount of a writable overlay waits for the whole disk; each
+        // mount of one leaves a directory in here.
+        assert_eq!(fs::read_dir(paths.containers.join("c1/work")).unwrap().count(), 0, "it was mounted writable");
 
         // One that was cut short goes on.
         fs::write(volume("top").with_file_name(".filling"), "").unwrap();
