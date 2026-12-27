@@ -164,6 +164,13 @@ pub enum Status {
     Restarting,
 }
 
+/// A wait for a container's exit or removal, see [`Engine::await_exit`].
+pub struct Awaited<'a> {
+    id: String,
+    condition: &'a str,
+    exits: u64,
+}
+
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -4584,32 +4591,41 @@ impl Engine {
         Ok(())
     }
 
+    /// The start of a wait for `condition`: `not-running` (default),
+    /// `next-exit` or `removed`. What the container does from here on counts,
+    /// even before [`Engine::wait_while`] looks, and even if it is gone then.
+    pub fn await_exit<'a>(&self, key: &str, condition: &'a str) -> Result<Awaited<'a>, Error> {
+        let st = self.lock();
+        let id = resolve(&st, key)?;
+        let exits = st.containers.get(&id).map_or(0, |c| c.exits);
+        Ok(Awaited { id, condition, exits })
+    }
+
     /// Blocks until the condition holds. Returns the exit code.
-    /// `condition`: `not-running` (default), `next-exit` or `removed`.
     pub fn wait(&self, key: &str, condition: &str) -> Result<i32, Error> {
-        self.wait_while(key, condition, &|| true).map(|code| code.unwrap_or(0))
+        Ok(self.wait_while(&self.await_exit(key, condition)?, &|| true)?.unwrap_or(0))
     }
 
     /// [`Engine::wait`] for as long as `wanted` says so, asked every
-    /// second; None once it does not.
-    pub fn wait_while(&self, key: &str, condition: &str, wanted: &dyn Fn() -> bool) -> Result<Option<i32>, Error> {
+    /// second; None once it does not. An error when the container is gone and
+    /// nobody knows its exit code any more.
+    pub fn wait_while(&self, awaited: &Awaited<'_>, wanted: &dyn Fn() -> bool) -> Result<Option<i32>, Error> {
         let mut st = self.lock();
-        let id = resolve(&st, key)?;
-        let exits_before = st.containers.get(&id).map_or(0, |c| c.exits);
         let mut asked = std::time::Instant::now();
         loop {
-            match st.containers.get(&id) {
+            match st.containers.get(&awaited.id) {
                 None => {
-                    let code = st.removed.iter().rev().find(|(r, _)| *r == id).map_or(0, |(_, c)| *c);
-                    return Ok(Some(code));
+                    let ended = st.removed.iter().rev().find(|(r, _)| *r == awaited.id);
+                    let unknown = || Error::Internal(format!("container {} is gone, and its exit code is not known any more", awaited.id));
+                    return ended.map(|(_, code)| Some(*code)).ok_or_else(unknown);
                 }
-                Some(c) => match condition {
+                Some(c) => match awaited.condition {
                     "removed" => {}
-                    "next-exit" if c.exits > exits_before => return Ok(Some(c.exit_code)),
+                    "next-exit" if c.exits > awaited.exits => return Ok(Some(c.exit_code)),
                     "next-exit" => {}
                     // A restarting container is running to Docker, so its
                     // wait goes on until it stops or exits again.
-                    _ if !c.status.running_for_docker() || c.exits > exits_before => return Ok(Some(c.exit_code)),
+                    _ if !c.status.running_for_docker() || c.exits > awaited.exits => return Ok(Some(c.exit_code)),
                     _ => {}
                 },
             }
@@ -7078,7 +7094,7 @@ mod record_compat_tests {
         let (waits, once_waiting) = std::sync::mpsc::channel();
         let waiting = {
             let (engine, id) = (engine.clone(), id.clone());
-            std::thread::spawn(move || engine.wait_while(&id, "removed", &|| waits.send(()).is_ok()))
+            std::thread::spawn(move || engine.wait_while(&engine.await_exit(&id, "removed").unwrap(), &|| waits.send(()).is_ok()))
         };
         once_waiting.recv().unwrap();
         let (_, events) = engine.subscribe();
@@ -7093,6 +7109,60 @@ mod record_compat_tests {
         assert_eq!(said[said.len() - 3..], ["container die", "volume destroy", "container destroy"], "{said:?}");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A client starts its container once a wait has its headers. A container
+    /// that came to its end before the wait looked was reported as one that
+    /// went well, or, not removed, was waited for without end.
+    #[test]
+    fn a_wait_sees_what_its_container_does_once_it_is_answered() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        // Last one whose exit code is forgotten by the time the wait looks.
+        for (condition, auto_remove, forgotten) in [("removed", true, false), ("next-exit", true, false), ("next-exit", false, false), ("not-running", true, false), ("removed", true, true)] {
+            let root = std::env::temp_dir().join(format!("ctrs-wait-{}", random_hex(8)));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+            let engine = engine(&root);
+            let id = "a".repeat(64);
+            {
+                let mut st = engine.lock();
+                let c = st.containers.get_mut(&id).unwrap();
+                c.spec.auto_remove = auto_remove;
+                (c.status, c.pid) = (Status::Running, 7);
+            }
+            let (mut client, server) = UnixStream::pair().unwrap();
+            // No room for the headers, so the wait stays right behind them.
+            let mut full = server.try_clone().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let mut filled = 0;
+            while let Ok(n) = full.write(&[b' '; 4096]) {
+                filled += n;
+            }
+            server.set_nonblocking(false).unwrap();
+            write!(client, "POST /containers/{id}/wait?condition={condition} HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n").unwrap();
+            let serving = {
+                let engine = engine.clone();
+                std::thread::spawn(move || super::super::api::serve(server, engine))
+            };
+            std::thread::sleep(Duration::from_millis(500));
+            engine.on_event(Event::Exited { id: &id, code: 7, oom: false, carrier: Carrier::Own });
+            assert_eq!(engine.lock().containers.is_empty(), auto_remove);
+            if forgotten {
+                engine.lock().removed.clear();
+            }
+            client.read_exact(&mut vec![0; filled]).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut answer = Vec::new();
+            let read = client.read_to_end(&mut answer);
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let told = if forgotten { answer.contains(r#""StatusCode":-1"#) && answer.contains("is not known any more") } else { answer.contains(r#""Error":null,"StatusCode":7"#) };
+            assert!(read.is_ok() && told, "{condition}, removed {auto_remove}: {read:?} {answer}");
+            drop(client);
+            let _ = serving.join();
+            drop((full, engine));
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// The VM or a Linux host's agent died: no `Exited` comes for its
@@ -7229,11 +7299,11 @@ mod record_compat_tests {
             }
             false
         });
-        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), None);
+        assert_eq!(engine.wait_while(&engine.await_exit(&id, "not-running").unwrap(), &|| false).unwrap(), None);
         over.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(other.join().unwrap(), "waited until nothing changed any more");
         engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
-        assert_eq!(engine.wait_while(&id, "not-running", &|| false).unwrap(), Some(0), "an answer that is there is given");
+        assert_eq!(engine.wait_while(&engine.await_exit(&id, "not-running").unwrap(), &|| false).unwrap(), Some(0), "an answer that is there is given");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

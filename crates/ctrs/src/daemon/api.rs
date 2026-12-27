@@ -4714,8 +4714,8 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
         error(w, Error::BadRequest(format!("invalid condition: {condition:?}")))?;
         return Ok(Next::KeepAlive);
     }
-    let id = match engine.resolve(id) {
-        Ok(id) => id,
+    let awaited = match engine.await_exit(id, condition) {
+        Ok(awaited) => awaited,
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
@@ -4724,10 +4724,11 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     // Headers go out first: clients take them as "the wait is registered"
     // and only then start the container.
     http::begin_stream(w, 200, "application/json")?;
-    let body = match engine.wait_while(&id, condition, &|| !super::ops::left(w)) {
+    let body = match engine.wait_while(&awaited, &|| !super::ops::left(w)) {
         Ok(None) => return Ok(Next::Close),
         Ok(Some(code)) => json!({"StatusCode": code, "Error": null}),
-        Err(_) => json!({"StatusCode": 0, "Error": null}),
+        // Never 0, which reads as success; -1 is Docker's for a wait that failed.
+        Err(e) => json!({"StatusCode": -1, "Error": {"Message": super::engine::error_text(&e)}}),
     };
     http::chunk(w, format!("{body}\n").as_bytes())?;
     http::end(w)?;
