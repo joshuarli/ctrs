@@ -588,6 +588,16 @@ impl DeviceIo {
     }
 }
 
+/// Who starts a container.
+enum Starter {
+    User,
+    /// The engine as it comes up, as a user would: earlier stops and
+    /// restarts no longer count.
+    Engine,
+    /// The container's restart policy, after an exit.
+    Policy,
+}
+
 struct BindSource<'a> {
     guest: &'a str,
     given: &'a str,
@@ -2353,7 +2363,7 @@ impl Engine {
     fn start_held(&self) {
         let held = std::mem::take(&mut *self.held_restarts.lock().unwrap_or_else(|e| e.into_inner()));
         for id in held {
-            if let Err(e) = self.start_inner(&id, false) {
+            if let Err(e) = self.start_inner(&id, Starter::Engine) {
                 crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
             }
         }
@@ -2538,7 +2548,7 @@ impl Engine {
             }
         }
         for id in restart {
-            if let Err(e) = self.start_inner(&id, false) {
+            if let Err(e) = self.start_inner(&id, Starter::Engine) {
                 crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
             }
         }
@@ -2763,7 +2773,7 @@ impl Engine {
                         // it in the meantime: still this exit's restart.
                         let still_wanted = me.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting && c.exits == exits);
                         if still_wanted
-                            && let Err(e) = me.start_inner(&id, false) {
+                            && let Err(e) = me.start_inner(&id, Starter::Policy) {
                                 crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
                             }
                     });
@@ -2845,7 +2855,7 @@ impl Engine {
                                 }
                                 if !restart.is_empty() && me.vm().is_ok() {
                                     for id in restart {
-                                        if let Err(e) = me.start_inner(&id, false) {
+                                        if let Err(e) = me.start_inner(&id, Starter::Engine) {
                                             crate::diag::warn!("container did not restart", id = &id[..12], error = format!("{e:?}"));
                                         }
                                     }
@@ -3548,10 +3558,11 @@ impl Engine {
 
     /// `docker start`: also clears a previous `stop`, as Docker does.
     pub fn start(&self, key: &str) -> Result<(), Error> {
-        self.start_inner(key, true)
+        self.start_inner(key, Starter::User)
     }
 
-    fn start_inner(&self, key: &str, by_user: bool) -> Result<(), Error> {
+    fn start_inner(&self, key: &str, starter: Starter) -> Result<(), Error> {
+        let by_user = matches!(starter, Starter::User);
         if by_user {
             let checked: Vec<(PathBuf, String)> = {
                 let st = self.lock();
@@ -3601,7 +3612,7 @@ impl Engine {
             c.oom_killed = false;
             c.vm_stopped = false;
             c.guest_keeps = !c.spec.auto_remove || c.restarts > 0;
-            if by_user {
+            if !matches!(starter, Starter::Policy) {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
                 c.fail_streak = 0;

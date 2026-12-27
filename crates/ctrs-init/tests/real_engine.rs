@@ -149,6 +149,32 @@ fn a_killed_engine_has_what_a_container_said() {
     });
 }
 
+/// `--restart always` starts a container with the engine after a
+/// `docker stop` too, and from then on after each exit; it did not come back
+/// from its first exit.
+#[test]
+fn a_stop_is_forgotten_once_the_engine_starts_the_container() {
+    in_namespaces("a_stop_is_forgotten_once_the_engine_starts_the_container", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let always = r#""HostConfig":{"RestartPolicy":{"Name":"always"},"#;
+        a.ok("POST", "/containers/create?name=web", &spec("echo >> /v/runs; sleep 0.3", "").replace(r#""HostConfig":{"#, always));
+        let runs = || std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/runs")).unwrap_or_default().lines().count();
+        a.ok("POST", "/containers/web/start", "");
+        a.ok("POST", "/containers/web/stop?t=0", "");
+        let before = runs();
+        a.stop();
+        let a = Engine::start(daemon, scratch, "a");
+        let started = Instant::now();
+        while runs() < before + 3 {
+            assert!(started.elapsed() < WAIT, "it ran {} times: {}", runs() - before, a.ok("GET", "/containers/web/json", ""));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// `docker pause web web` sends both at once, and both were told that they
 /// had paused it.
 #[test]
