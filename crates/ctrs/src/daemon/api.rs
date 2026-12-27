@@ -832,7 +832,11 @@ pub(super) fn no_such_image(name: &str) -> Error {
 /// and one that names nothing here is [`no_such_image`].
 pub(super) fn find_image(engine: &Engine, name: &str) -> Result<ctrs_image::Image, Error> {
     Reference::check_any(name).map_err(|e| Error::BadRequest(e.to_string()))?;
-    engine.image(name)?.ok_or_else(|| no_such_image(name))
+    match engine.image(name)? {
+        Some(i) => Ok(i),
+        None if engine.is_ambiguous(name)? => Err(Error::NotFound("ambiguous reference".into())),
+        None => Err(no_such_image(name)),
+    }
 }
 
 /// What a pull of `from` with `tag` fetches, as moby's image create
@@ -4517,7 +4521,7 @@ fn networks(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
 
 /// `GET /networks/{id}`, with the IPAM `Status` from API 1.52.
 fn network_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, Error> {
-    let n = engine.lock_net().find(key).cloned().ok_or_else(|| Error::NotFound(format!("network {key} not found")))?;
+    let n = engine.lock_net().asked(key).cloned().map_err(net_error)?;
     let mut v = network_json(engine, &n, true);
     if req.api_at_least("1.52") {
         v["Status"] = ipam_status(&n, &engine.network_members(&n.name));
