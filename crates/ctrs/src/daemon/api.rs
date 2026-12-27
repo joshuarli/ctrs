@@ -3808,16 +3808,7 @@ fn links_from(list: &[String], engine: &Engine) -> Result<Vec<super::engine::Lin
 }
 
 fn status_text(c: &Container) -> String {
-    let ago = |t: Option<std::time::SystemTime>| {
-        let s = t.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-        match s {
-            0..=1 => "Less than a second".to_owned(),
-            2..=59 => format!("{s} seconds"),
-            60..=3599 => format!("{} minutes", s / 60),
-            3600..=86399 => format!("{} hours", s / 3600),
-            _ => format!("{} days", s / 86400),
-        }
-    };
+    let ago = |t: Option<std::time::SystemTime>| crate::docker_client::format::human_duration(t.and_then(|t| t.elapsed().ok()).unwrap_or_default().as_secs_f64());
     match c.status {
         Status::Created => "Created".into(),
         Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started)),
@@ -6260,6 +6251,38 @@ mod network_option_tests {
         assert_eq!(kept(json!({"Binds": [], "VolumesFrom": []})), (Some(Vec::new()), Some(Vec::new())), "an empty list is not an absent one");
         assert_eq!(kept(json!({"Binds": null})), (None, None));
         assert_eq!(kept(json!({})), (None, None));
+    }
+
+    /// `docker ps` said `1 minutes` and `1 hours`, and counted no weeks.
+    #[test]
+    fn a_list_words_times_as_docker_does() {
+        let root = std::env::temp_dir().join(format!("ctrs-list-times-{}", super::super::engine::random_hex(8)));
+        let store = ctrs_image::Store::open(&root).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let said = [(61, "About a minute"), (3600, "About an hour"), (47 * 3600, "47 hours"), (15 * 86400, "2 weeks"), (90 * 86400, "3 months")];
+        let records: Vec<Value> = said
+            .iter()
+            .map(|(ago, _)| {
+                json!({
+                    "id": format!("{ago:064x}"), "name": format!("c{ago}"),
+                    "spec": {
+                        "image": "app", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                        "auto_remove": false, "network_mode": "none", "labels": {},
+                    },
+                    "layers": [], "created_ns": 1, "status": "exited", "started_ns": 1, "finished_ns": now - ago * 1_000_000_000,
+                    "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+                })
+            })
+            .collect();
+        std::fs::write(root.join("containers.json"), json!(records).to_string()).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        let rows = list(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()).at_api("1.54"), &engine).unwrap().value;
+        for (ago, words) in said {
+            let row = rows.as_array().unwrap().iter().find(|r| r["Names"][0] == format!("/c{ago}")).unwrap();
+            assert_eq!(row["Status"], format!("Exited (0) {words} ago"));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What inspect shows of a create request and its image comes from the
