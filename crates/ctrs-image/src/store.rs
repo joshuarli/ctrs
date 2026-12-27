@@ -779,9 +779,12 @@ impl Store {
 
     /// The image whose config is `config_digest`: a record, or the record
     /// for a manifest in a record's root, which `--platform` makes
-    /// containers from.
+    /// containers from. Not one whose removal is under way.
     pub fn config_image(&self, config_digest: &str) -> io::Result<Option<Image>> {
-        let images = self.images()?;
+        let images = {
+            let _no_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            self.images()?
+        };
         if let Some(i) = images.iter().find(|i| i.config_digest == config_digest) {
             return Ok(Some(i.clone()));
         }

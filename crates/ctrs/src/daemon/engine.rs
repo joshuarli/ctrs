@@ -1156,6 +1156,9 @@ struct State {
     updating: std::collections::HashSet<String>,
     /// Containers that a request connects to a network or takes off one now.
     networking: std::collections::HashSet<String>,
+    /// What each create under way keeps of the image store, by the id of its
+    /// container ([`Creating`]).
+    creating: HashMap<String, BTreeSet<String>>,
     /// Signals on their way to a container's process, by container: the next
     /// one is not started before they have left ([`Engine::signal_run`]).
     signals: HashMap<String, usize>,
@@ -1256,6 +1259,27 @@ impl Drop for CopyHold<'_> {
         }
         drop(st);
         self.engine.changed.notify_all();
+    }
+}
+
+/// A create under way: its image and those it mounts are in use before the
+/// container has its record, so none is removed under it. The container ran
+/// all the same, but `docker commit` of it failed for good.
+struct Creating<'a> {
+    engine: &'a Engine,
+    id: String,
+}
+
+impl<'a> Creating<'a> {
+    fn begin(engine: &'a Engine, id: &str, spec: &Spec) -> Self {
+        engine.lock().creating.insert(id.to_owned(), super::api::image_blobs(spec).map(str::to_owned).collect());
+        Creating { engine, id: id.to_owned() }
+    }
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.engine.lock().creating.remove(&self.id);
     }
 }
 
@@ -3245,13 +3269,18 @@ impl Engine {
     /// deletes a container that isn't in the file, with its data.
     pub fn create(&self, name: Option<String>, spec: Spec, image: &Image, check: &dyn Fn(&str) -> Result<(), Error>) -> Result<String, Error> {
         few_enough_layers(image)?;
+        let id = random_hex(32);
+        let creating = Creating::begin(self, &id, &spec);
+        // A removal that did not see it yet may have taken the image.
+        if self.store.config_image(&image.config_digest)?.is_none() {
+            return Err(Error::NotFound(format!("No such image: {}", spec.image)));
+        }
         // Until the container's record names them.
         let lease = self.store.lease();
         for l in &image.layers {
             lease.hold(&l.digest);
         }
         self.ensure_layers(image.layers.iter().map(|l| (l.digest.as_str(), l.media_type.as_str())))?;
-        let id = random_hex(32);
         let persist = !spec.auto_remove;
         let (log_dir, log_config) = (super::logfile::dir(self.store.root(), &id), spec.log_config.clone());
         let mut st = self.lock();
@@ -3314,7 +3343,7 @@ impl Engine {
             },
         );
         drop(st);
-        drop(lease);
+        drop((creating, lease));
         let saved = || if persist { self.try_save().map_err(|e| Error::from(e).wrapped("saving the container failed")) } else { Ok(()) };
         let checked = check(&id).map(|()| self.fill_new_volumes(&id));
         if let Err(e) = checked.and_then(|()| saved()) {
@@ -5532,6 +5561,15 @@ impl Engine {
     /// Runs `f` over every container, under the lock.
     pub fn each<T>(&self, mut f: impl FnMut(&Container) -> Option<T>) -> Vec<T> {
         self.lock().containers.values().filter_map(&mut f).collect()
+    }
+
+    /// The containers that use an image whose blobs are `held`, those being
+    /// created too: the short id of each, and whether it runs.
+    pub fn users_of(&self, held: &BTreeSet<String>) -> Vec<(String, bool)> {
+        let st = self.lock();
+        let made = st.containers.values().filter(|c| super::api::image_blobs(&c.spec).any(|d| held.contains(d))).map(|c| (c.short_id().to_owned(), c.status.running_for_docker()));
+        let being_made = st.creating.iter().filter(|(_, blobs)| !blobs.is_disjoint(held)).map(|(id, _)| (id[..12].to_owned(), false));
+        made.chain(being_made).collect()
     }
 
     pub fn with<T>(&self, key: &str, f: impl FnOnce(&Container) -> T) -> Result<T, Error> {
