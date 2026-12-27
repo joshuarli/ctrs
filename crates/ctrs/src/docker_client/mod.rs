@@ -1008,7 +1008,9 @@ mod tests {
                 unsafe {
                     let mut state: libc::termios = std::mem::zeroed();
                     assert_eq!(libc::tcgetattr(theirs.as_raw_fd(), &mut state), 0);
-                    (state.c_iflag, state.c_oflag, state.c_cflag, state.c_lflag)
+                    // A Mac's kernel sets PENDIN itself as line editing comes
+                    // back, until the next read.
+                    (state.c_iflag, state.c_oflag, state.c_cflag, state.c_lflag & !libc::PENDIN)
                 }
             };
             let before = flags();
