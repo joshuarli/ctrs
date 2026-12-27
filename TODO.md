@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 284
+Next: 285
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -63,5 +63,15 @@ Next: 284
 - **Problem:** The agent tells of an exit before it unmounts the container's root, and the last unmount is what saves the files. With 1.5 GB just written, `docker stop` took 0.003 s and left 1.3 to 1.5 GB unsaved. In Docker the unmount comes first: moby's `handleContainerExit` (daemon/monitor.go) calls `Cleanup`, which unmounts, before `SetStopped`, which `docker stop`, `wait` and `run` wait for. So there all that a container wrote, its volumes on the same disk too, survives a loss of power right after. Here the last writes of a program that did not sync can be lost, for as long as the disk takes to write them.
 - **Cost:** The last unmount writes out all that is unsaved on the disk, of every container. Each `docker run` and `docker stop` would wait for that beside a container that writes much.
 - **Recommendation:** Decide first whether that is worth it. If so, tell of the exit once the child that holds the last references has ended. `syncfs` can't save one container's files alone, it takes the whole disk too; that would need an `fsync` of each file.
+- **Fix with:** none
+- **Effort:** M
+
+### CTRS-284 · P2 · 32-bit programs crash on a Linux host
+
+- **Area:** security
+- **Where:** crates/ctrs-init/src/linux/seccomp.rs (`head`), docs/security.md ("Only the native architecture's syscalls run")
+- **Problem:** Every filter, `--privileged`'s too, answers EPERM to each syscall of another architecture. That was made for the VM, whose processor has no 32-bit mode. On an amd64 Linux host a 32-bit program can make no syscall, not even the one that ends it, and dies with SIGSEGV (exit code 139, no message), where Docker runs it: `linux/386` images, SteamCMD and the game servers made with it, 32-bit Wine. The same goes for `linux/arm/v7` images on an arm64 host whose processor runs them. The create warns of no mismatch, as an amd64 host is taken to run 386 images.
+- **Cost:** The default filter needs the denied syscalls by their numbers there too, i386 and arm. An i386 program can make sockets through `socketcall`, whose arguments a filter can't read, so the refusals of vsock and AF_ALG don't hold for it. Docker accepts that and says so in its profile. Refusing the call would break the network of programs with an older glibc.
+- **Recommendation:** Decide first whether 32-bit programs are to run on Linux hosts. If so, only there, never in the VM. If not, refuse such an image at the create with a reason.
 - **Fix with:** none
 - **Effort:** M
