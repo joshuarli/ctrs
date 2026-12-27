@@ -19,8 +19,20 @@ use alloc::vec::Vec;
 pub const HOST_PORT: u32 = 1024;
 
 /// Largest frame either side will accept. Anything bigger is a protocol error,
-/// which keeps a misbehaving peer from making us allocate without bound.
-pub const MAX_FRAME: usize = 1 << 20;
+/// which keeps a misbehaving peer from making us allocate without bound. More
+/// than the environment and arguments of a program can take (6 MiB on Linux),
+/// or the daemon takes of a request (8 MiB): a [`Run`](Msg::Run) carries both.
+/// Whoever makes a frame of what a user gave checks it against [`max_frame`]:
+/// one that is too long ends the connection, and every container with it.
+pub const MAX_FRAME: usize = 16 << 20;
+
+/// [`MAX_FRAME`] of an agent from before protocol 24.
+pub const OLD_MAX_FRAME: usize = 1 << 20;
+
+/// The largest frame that an agent which speaks `agent` accepts.
+pub fn max_frame(agent: u16) -> usize {
+    if agent < LONG_FRAMES_SINCE { OLD_MAX_FRAME } else { MAX_FRAME }
+}
 
 /// A usage measurement failed; this cannot be a normal `KIND NAME BYTES` line.
 pub const USAGE_ERROR: &str = "!";
@@ -31,7 +43,7 @@ pub const PAUSED: &str = "is paused, unpause the container before exec";
 /// Bytes before the payload: length plus kind.
 pub const HEADER: usize = 6;
 
-/// Largest `Output` chunk; keeps frames under `MAX_FRAME` while making a
+/// Largest `Output` chunk; keeps frames well under `MAX_FRAME` while making a
 /// bulk stream cost one frame per few hundred KiB, not per 64 KiB.
 pub const MAX_OUTPUT_CHUNK: usize = 512 * 1024;
 /// Stdin bytes the host may have sent a process beyond what the guest has
@@ -80,7 +92,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 23 answers `Run` and `Exec` with `Ack`, and says later whether the program
 /// started, with `Started` or the added `NotStarted`. A 22 host would take
 /// those for the reply to the next request; it refuses a 23 agent.
-pub const PROTOCOL: u16 = 23;
+/// 24 takes and sends frames of up to [`MAX_FRAME`]; they had 1 MiB before.
+pub const PROTOCOL: u16 = 24;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -117,6 +130,9 @@ pub const LINKS_SINCE: u16 = 22;
 /// The first protocol whose agent goes on with other requests while a program
 /// starts: `Started` and `NotStarted` are no replies there.
 pub const STARTS_APART_SINCE: u16 = 23;
+
+/// The first protocol whose agent takes frames longer than [`OLD_MAX_FRAME`].
+pub const LONG_FRAMES_SINCE: u16 = 24;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -1124,7 +1140,7 @@ pub fn encode_host_fs_events(out: &mut Vec<u8>, events: &[FsEvent<'_>]) -> usize
     let mut size = HEADER + 4;
     let count = events.iter().take_while(|event| {
         let next = size + 5 + event.path.len();
-        if next > MAX_FRAME { false } else { size = next; true }
+        if next > OLD_MAX_FRAME { false } else { size = next; true }
     }).count();
     if count == 0 { return 0; }
     frame(out, kind::HOST_FS_EVENTS, |o| {
@@ -1894,11 +1910,11 @@ mod tests {
         round(Msg::HostFsEvents { events: decoded });
         round(Msg::HostRelay { addr: [192, 168, 64, 1], port: 50123, token: [7; 16] });
         round(Msg::RelayDial { token: [9; 16], ip: [172, 17, 0, 2], port: 8080 });
-        let long = "x".repeat(MAX_FRAME - HEADER - 4 - 5);
+        let long = "x".repeat(OLD_MAX_FRAME - HEADER - 4 - 5);
         let batch = [FsEvent { kind: FsEventKind::Modified, path: &long }, FsEvent { kind: FsEventKind::Removed, path: "/b" }];
         let mut limited = Vec::new();
         assert_eq!(encode_host_fs_events(&mut limited, &batch), 1);
-        assert_eq!(limited.len(), MAX_FRAME);
+        assert_eq!(limited.len(), OLD_MAX_FRAME, "any agent takes it");
         buf[10] = b'x';
         assert_eq!(decode(&buf), Err(DecodeError::UnknownEventKind(b'x')));
     }

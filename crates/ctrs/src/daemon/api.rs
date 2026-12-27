@@ -77,7 +77,11 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
             }
             crate::diag::warn!("malformed HTTP request", error = e);
             http::close_after_answer();
-            let _ = http::error(&mut w, 400, "bad request framing");
+            let _ = if e.kind() == io::ErrorKind::FileTooLarge {
+                http::error(&mut w, 413, &format!("the request is too large: the engine takes {} MiB of environment, labels and other settings", http::MAX_BODY >> 20))
+            } else {
+                http::error(&mut w, 400, "bad request framing")
+            };
             return Ok(());
         }
     } {
@@ -5933,6 +5937,25 @@ let req = Request::internal("GET", "/info", &[], Vec::new());
         assert_eq!(body.len(), length);
         assert!(body.contains("classic builder API"), "{body}");
         assert!(uploaded.is_ok(), "upload lost the early response connection: {uploaded:?}");
+    }
+
+    #[test]
+    fn a_request_that_is_too_large_is_told_why() {
+        let root = std::env::temp_dir().join(format!("ctrs-too-large-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        let too_large = http::MAX_BODY + 1;
+        for head in [format!("Content-Length: {too_large}\r\n\r\n"), format!("Transfer-Encoding: chunked\r\n\r\n{too_large:x}\r\n")] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(format!("POST /containers/create HTTP/1.1\r\nHost: d\r\n{head}").as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let engine = engine.clone();
+            std::thread::spawn(move || serve(server, engine)).join().unwrap().unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 413 ") && response.contains("the engine takes 8 MiB"), "{response}");
+        }
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

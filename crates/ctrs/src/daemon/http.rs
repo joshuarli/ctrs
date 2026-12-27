@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 pub fn lingering_close(stream: &mut UnixStream) {
     let _ = stream.flush();
     if stream.shutdown(std::net::Shutdown::Write).is_ok() {
-        drain_input(stream, 256 << 10, Duration::from_millis(500));
+        // Room for the rest of a request that was refused for its size: a
+        // client whose write fails may not read the answer.
+        drain_input(stream, 64 << 20, Duration::from_millis(500));
     }
 }
 
@@ -399,7 +401,7 @@ fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Re
                 break;
             }
             if body.len().checked_add(n).is_none_or(|t| t > MAX_BODY) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, "request body too large"));
             }
             let start = body.len();
             body.resize(start + n, 0);
@@ -408,7 +410,7 @@ fn read_buffered_body(r: &mut BufReader<UnixStream>, framing: Framing) -> io::Re
         },
         Framing::ContentLength(len) => {
             if len > MAX_BODY as u64 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, "request body too large"));
             }
             body.resize(len as usize, 0);
             r.read_exact(&mut body)?;
@@ -680,6 +682,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Request Entity Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         _ => "",

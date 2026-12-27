@@ -1260,6 +1260,13 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 Ok(other) => Msg::Error(&format!("unexpected {other:?}")).encode(&mut out),
                 Err(e) => Msg::Error(&format!("bad frame: {e:?}")).encode(&mut out),
             }
+            // The command lines of `docker top` have no limit of their own,
+            // and a reply the host does not accept ends the connection.
+            if out.len() > ctrs_proto::MAX_FRAME {
+                let why = format!("the answer is too long: {} bytes", out.len());
+                out.clear();
+                Msg::Error(&why).encode(&mut out);
+            }
             // `out` holds this frame's reply. With installs outstanding it
             // queues behind them so the host's FIFO reply matching holds;
             // the drain then writes whatever the front allows.
@@ -1269,6 +1276,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 outbox.push_back(OutItem::Ready(out.clone()));
             }
             drain_outbox(&mut conn, &mut out, &mut outbox, &mut done_jobs)?;
+            // A long one is rare: its room is not kept.
+            for kept in [&mut frame, &mut out] {
+                kept.shrink_to(ctrs_proto::OLD_MAX_FRAME);
+            }
         }
     }
 }

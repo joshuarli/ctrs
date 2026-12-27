@@ -368,6 +368,7 @@ impl VmLink {
             let Writer { conn, out, blob } = &mut *w;
             out.clear();
             encode(out);
+            self.fits(out)?;
             // Queue the slot before writing, so the reply can never arrive first.
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(tx);
             conn.write_all(out)?;
@@ -386,6 +387,19 @@ impl VmLink {
             }
         }
         Ok(rx)
+    }
+
+    /// Refuses a frame that is too long for this guest: its agent would end
+    /// the connection, and with it every container.
+    pub fn fits(&self, frame: &[u8]) -> io::Result<()> {
+        let most = ctrs_proto::max_frame(self.agent_protocol);
+        if frame.len() <= most {
+            return Ok(());
+        }
+        let older = if most < ctrs_proto::MAX_FRAME { "; the VM that is running is older than this ctrs, and takes more once ctrs is restarted" } else { "" };
+        let mib = |bytes: usize| bytes as f64 / f64::from(1 << 20);
+        let why = format!("argument list too long: its environment, arguments, mounts and other settings are {:.1} MiB, and one request can have {:.0} MiB{older}", mib(frame.len()), mib(most));
+        Err(io::Error::new(io::ErrorKind::ArgumentListTooLong, why))
     }
 
     /// Sends one request and waits for its reply.
@@ -425,6 +439,7 @@ impl VmLink {
         let Writer { conn, out, .. } = &mut *w;
         out.clear();
         encode(out);
+        self.fits(out)?;
         conn.write_all(out)
     }
 
@@ -753,7 +768,6 @@ impl VmLink {
 
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
     pub fn retain_layers(&self, digests: &[String]) -> io::Result<()> {
-        fits_a_frame(digests)?;
         self.send(|o| ctrs_proto::encode_retain_layers(o, digests))
     }
 
@@ -799,6 +813,7 @@ impl VmLink {
         let mut stream = CopyPortStream::over(self.connect(ctrs_proto::COPY_PORT)?)?;
         let mut out = Vec::new();
         first(&mut out);
+        self.fits(&out)?;
         stream.file.write_all(&out)?;
         Ok(stream)
     }
@@ -818,7 +833,6 @@ impl VmLink {
     /// which is done when this returns. The guest closes the connection
     /// returned once it has deleted their files too.
     pub fn collect_layers(&self, used: &[String]) -> io::Result<CopyPortStream> {
-        fits_a_frame(used)?;
         let mut stream = self.open_copy_port(|o| ctrs_proto::encode_collect_layers(o, used))?;
         stream.reply()?;
         Ok(stream)
@@ -886,15 +900,6 @@ impl VmLink {
         }
         true
     }
-}
-
-/// A list of digests longer than a frame would end the agent's connection.
-fn fits_a_frame(digests: &[String]) -> io::Result<()> {
-    let bytes = HEADER + 4 + digests.iter().map(|d| 4 + d.len()).sum::<usize>();
-    if bytes > ctrs_proto::MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} used digests do not fit one message to the guest", digests.len())));
-    }
-    Ok(())
 }
 
 /// The PID a `Run` or `Exec` was answered with.

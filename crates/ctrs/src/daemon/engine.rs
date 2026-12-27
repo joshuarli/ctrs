@@ -4377,6 +4377,7 @@ impl Engine {
         let stream = vm.connect(ctrs_proto::COPY_PORT)?;
         let mut out = Vec::new();
         ctrs_proto::encode_copy(&mut out, op, &hold.id, path, flags, &layers, &user, &mounts);
+        vm.fits(&out)?;
         if op == ctrs_proto::copy_op::IN {
             hold.writes = Some(stream.fd.try_clone()?);
         }

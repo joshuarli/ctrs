@@ -1167,6 +1167,27 @@ fn an_older_agents_links_are_in_etc_hosts() {
     }
 }
 
+/// An agent from before protocol 24 ends the connection, and every container,
+/// at a message longer than 1 MiB: what does not fit is not sent to it.
+#[test]
+fn what_is_too_long_for_an_older_agent_is_refused() {
+    let Some(engine) = Engine::start("long", ctrs_proto::LONG_FRAMES_SINCE - 1) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let create = |name: &str, kib: usize| {
+        let env: Vec<String> = (0..kib / 100).map(|i| format!("A{i}={}", "a".repeat(100 << 10))).collect();
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "Env": env, "HostConfig": {"NetworkMode": "none"}});
+        engine.ok("POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes());
+    };
+    create("long", 1500);
+    create("fits", 900);
+    let boots = engine.guest.boots.load(Ordering::SeqCst);
+    let (status, why) = engine.request("POST", "/containers/long/start", b"");
+    assert!(status == 500 && why.contains("argument list too long") && why.contains("1.5 MiB") && why.contains("older than this ctrs"), "{status} {why}");
+    engine.ok("POST", "/containers/fits/start", b"");
+    assert_eq!(engine.guest.boots.load(Ordering::SeqCst), boots, "the agent's connection ended");
+}
+
 /// CTRS-268: the look at its files that refuses a container made them.
 #[test]
 fn a_refused_create_leaves_no_files_in_the_guest() {

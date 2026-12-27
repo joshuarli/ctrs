@@ -409,6 +409,50 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
     });
 }
 
+/// A message to the guest agent, or from it, that was longer than 1 MiB ended
+/// the connection, and with it every container: a start or an exec with a
+/// large environment, or `docker top` where programs have long arguments.
+#[test]
+fn a_long_message_ends_no_container() {
+    in_namespaces("a_long_message_ends_no_container", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=other", &spec("exec sleep 100", ""));
+        a.ok("POST", "/containers/other/start", "");
+        // As much as Linux gives a program with a stack of 8 MiB, and more.
+        let env = |kib: usize| (0..kib / 100).map(|i| format!(r#""A{i}={}""#, "a".repeat(100 << 10))).collect::<Vec<_>>().join(",");
+        for (name, kib, code) in [("large", 1800, 0), ("larger", 6000, 255)] {
+            a.ok("POST", &format!("/containers/create?name={name}"), &spec("echo ${#A17}", &format!(r#""Env":[{}],"#, env(kib))));
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+            assert!(a.ok("POST", &format!("/containers/{name}/wait"), "").contains(&format!(r#""StatusCode":{code}"#)), "{name}");
+            let said = a.ok("GET", &format!("/containers/{name}/logs?stdout=1&stderr=1"), "");
+            assert!(said.contains(if code == 0 { "102400\n" } else { "argument list too long" }), "{said:?}");
+        }
+        let made = a.ok("POST", "/containers/other/exec", &format!(r#"{{"AttachStdout":true,"Cmd":["/bin/sh","-c","echo ${{#A17}}"],"Env":[{}]}}"#, env(1800)));
+        let (status, said) = a.request("POST", &format!("/exec/{}/start", made.split('"').nth(3).unwrap()), b"{}").unwrap();
+        assert!(status == 200 && said.contains("102400\n"), "{status} {said:?}");
+
+        // Each of its shells has the arguments of the first.
+        let long = "x".repeat(120_000);
+        let shells = "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do (while :; do sleep 1; done) & done; wait";
+        let many = spec("", "").replace(r#"["/bin/sh","-c",""]"#, &format!(r#"["/bin/sh","-c","{shells}","{long}"]"#));
+        a.ok("POST", "/containers/create?name=many", &many);
+        a.ok("POST", "/containers/many/start", "");
+        let started = Instant::now();
+        while a.ok("GET", "/containers/many/top", "").matches(&long).count() < 13 {
+            assert!(started.elapsed() < WAIT, "not all shells run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for name in ["other", "many"] {
+            assert!(a.ok("GET", &format!("/containers/{name}/json"), "").contains(r#""Running":true"#), "{name} was ended");
+        }
+        for name in ["other", "many", "large", "larger"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+    });
+}
+
 /// The size of a terminal that changed while its program was being started
 /// was lost: the guest had no terminal yet.
 #[test]
