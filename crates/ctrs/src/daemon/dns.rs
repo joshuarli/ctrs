@@ -6,7 +6,7 @@
 //! asked of the Mac's own resolvers.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 /// How long one resolver gets to answer a relayed lookup.
 const RELAY_TRY: Duration = Duration::from_millis(1500);
-/// All the resolvers together: the agent stops waiting at five seconds.
-const RELAY_BUDGET: Duration = Duration::from_millis(3500);
+/// All the resolvers together: the agent stops waiting 4.5 seconds after the
+/// client asked it, and comes here after up to one of them.
+const RELAY_BUDGET: Duration = Duration::from_millis(3200);
 /// How long the agent gets to send its query, and to take the reply.
 const RELAY_IO: Duration = Duration::from_secs(5);
 /// Relayed lookups at once, as many as the agent itself keeps in flight;
@@ -90,31 +91,70 @@ fn set_timeouts(fd: std::os::fd::RawFd, t: Duration) -> io::Result<()> {
     Ok(())
 }
 
-/// The first answer to `query` from `servers`, tried in order.
+/// The first answer to `query` from `servers`, tried in order. One that
+/// failed or refused it counts only when no other has better.
 fn relay_query(query: &[u8], servers: &[SocketAddr]) -> Option<Vec<u8>> {
-    let start = Instant::now();
-    let mut buf = vec![0u8; 65_535];
+    let end = Instant::now() + RELAY_BUDGET;
+    let mut failure = None;
     for server in servers {
-        let left = RELAY_BUDGET.checked_sub(start.elapsed())?;
-        let bind: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
-        let Ok(sock) = UdpSocket::bind(bind) else { continue };
-        if sock.connect(server).is_err() || sock.send(query).is_err() {
-            continue;
-        }
-        let until = Instant::now() + RELAY_TRY.min(left);
-        // Read past stray datagrams until this query's answer or the deadline.
-        while let Some(wait) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
-            if sock.set_read_timeout(Some(wait)).is_err() {
-                break;
-            }
-            let Ok(n) = sock.recv(&mut buf) else { break };
-            let r = &buf[..n];
-            if n >= 12 && r[..2] == query[..2] && r[2] & 0x80 != 0 {
-                return Some(r.to_vec());
-            }
+        let until = end.min(Instant::now() + RELAY_TRY);
+        let Some(reply) = ask_udp(query, *server, until) else { continue };
+        if matches!(reply[3] & 0x0f, 2 | 5) {
+            failure.get_or_insert(reply);
+        } else if reply[2] & 2 != 0 {
+            // Cut short to fit a datagram. The agent takes it whole.
+            return ask_tcp(query, *server, end).ok().or(Some(reply));
+        } else {
+            return Some(reply);
         }
     }
-    None
+    failure
+}
+
+fn is_reply(r: &[u8], query: &[u8]) -> bool {
+    r.len() >= 12 && r[..2] == query[..2] && r[2] & 0x80 != 0
+}
+
+fn left(until: Instant) -> Option<Duration> {
+    until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+}
+
+fn ask_udp(query: &[u8], server: SocketAddr, until: Instant) -> Option<Vec<u8>> {
+    let bind: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
+    let sock = UdpSocket::bind(bind).ok()?;
+    sock.connect(server).ok()?;
+    sock.send(query).ok()?;
+    let mut buf = vec![0u8; 65_535];
+    // Read past stray datagrams until this query's answer or the deadline.
+    loop {
+        sock.set_read_timeout(Some(left(until)?)).ok()?;
+        let n = sock.recv(&mut buf).ok()?;
+        if is_reply(&buf[..n], query) {
+            return Some(buf[..n].to_vec());
+        }
+    }
+}
+
+fn ask_tcp(query: &[u8], server: SocketAddr, until: Instant) -> io::Result<Vec<u8>> {
+    let left = || left(until).ok_or(io::ErrorKind::TimedOut);
+    let mut conn = TcpStream::connect_timeout(&server, left()?)?;
+    conn.set_write_timeout(Some(left()?))?;
+    conn.write_all(&[&(query.len() as u16).to_be_bytes(), query].concat())?;
+    let mut reply = Vec::new();
+    loop {
+        let whole = reply.first_chunk::<2>().map(|len| 2 + usize::from(u16::from_be_bytes(*len)));
+        if whole == Some(reply.len()) {
+            let reply = reply.split_off(2);
+            return if is_reply(&reply, query) { Ok(reply) } else { Err(io::ErrorKind::InvalidData.into()) };
+        }
+        conn.set_read_timeout(Some(left()?))?;
+        let mut buf = [0; 4096];
+        let want = (whole.unwrap_or(2) - reply.len()).min(buf.len());
+        match conn.read(&mut buf[..want])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => reply.extend_from_slice(&buf[..n]),
+        }
+    }
 }
 
 fn question_name(q: &[u8]) -> Option<String> {
@@ -216,6 +256,49 @@ mod tests {
         resolver.join().unwrap();
         assert_eq!((&r[..2], r[2] & 0x80, &r[12..]), (&q[..2], 0x80, &q[12..]));
         assert_eq!(super::question_name(&q).as_deref(), Some("registry-1.docker.io"));
+    }
+
+    /// The first resolver of a list often is a router or a VPN's that knows
+    /// only some names, and an answer too long for a datagram comes over TCP.
+    #[test]
+    fn a_resolver_that_fails_is_passed_over_and_a_cut_answer_is_asked_for_whole() {
+        use std::io::{Read as _, Write as _};
+        let resolver = |rcode: u8, cut: bool| {
+            // The same port for both; another test may hold one of them.
+            let (udp, tcp) = std::iter::repeat_with(|| UdpSocket::bind("127.0.0.1:0").unwrap())
+                .find_map(|u| std::net::TcpListener::bind(u.local_addr().unwrap()).ok().map(|t| (u, t)))
+                .unwrap();
+            let addr = udp.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                    buf[2] |= 0x80 | if cut { 2 } else { 0 };
+                    buf[3] = rcode;
+                    udp.send_to(&buf[..n], from).unwrap();
+                }
+            });
+            std::thread::spawn(move || {
+                for conn in tcp.incoming() {
+                    let mut conn = conn.unwrap();
+                    let mut buf = [0u8; 512];
+                    let n = conn.read(&mut buf).unwrap();
+                    buf[4] |= 0x80;
+                    let whole = [&buf[2..n], &[7; 3000]].concat();
+                    conn.write_all(&(whole.len() as u16).to_be_bytes()).unwrap();
+                    for part in whole.chunks(1000) {
+                        conn.write_all(part).unwrap();
+                    }
+                }
+            });
+            addr
+        };
+        let (fails, refuses, good, cuts) = (resolver(2, false), resolver(5, false), resolver(3, false), resolver(0, true));
+        let q = query("registry-1.docker.io", 1);
+        let code = |servers: &[std::net::SocketAddr]| super::relay_query(&q, servers).unwrap()[3];
+        assert_eq!(code(&[fails, refuses, good]), 3, "no such name is an answer");
+        assert_eq!(code(&[refuses, fails]), 5, "the first failure when all fail");
+        let whole = super::relay_query(&q, &[fails, cuts, good]).unwrap();
+        assert_eq!((whole.len(), whole[2] & 2), (q.len() + 3000, 0));
     }
 
     #[test]
