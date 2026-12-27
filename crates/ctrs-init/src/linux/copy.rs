@@ -6,13 +6,14 @@
 
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 
 use ctrs_proto::{COPY_PORT, CopySpec, FsEntry, Msg, copy_flags, copy_op};
 
 use super::container::{self, Paths};
+use super::inroot::{self, Last};
 use super::sys;
 
 pub fn listen() -> io::Result<OwnedFd> {
@@ -234,7 +235,7 @@ impl Owners {
     }
 
     fn ids(self, header: &tar::Header) -> io::Result<Option<(libc::uid_t, libc::gid_t)>> {
-        let id = |v: u64| libc::uid_t::try_from(v).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("owner id {v} is too large")));
+        use super::layers::id;
         Ok(match self {
             Owners::Root => None,
             Owners::Archive => Some((id(header.uid()?)?, id(header.gid()?)?)),
@@ -266,6 +267,46 @@ pub(super) fn own(target: &std::path::Path, header: &tar::Header, (uid, gid): (l
     Ok(())
 }
 
+/// Makes the member `path` a hard link to the member `link`, in place of a
+/// file that is there, as Docker does. tar-rs fails where one is there, and
+/// follows a `link` that is itself a symlink, which may lead nowhere: what is
+/// linked is the symlink. Works by descriptors alone, as `/proc` in here is
+/// the container's, if any.
+fn hard_link(dest: &std::path::Path, path: &std::path::Path, link: &std::path::Path) -> io::Result<()> {
+    let root = inroot::open_root(dest)?;
+    let find = |path: &std::path::Path, parent: Last| {
+        checked_join(dest, path)?;
+        let name = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok::<_, io::Error>((inroot::open(root.as_fd(), path.parent().unwrap_or(std::path::Path::new("")), parent)?.fd, sys::cstr(std::path::Path::new(name))?))
+    };
+    let (from, to) = (find(link, Last::Exists)?, find(path, Last::Dir)?);
+    // SAFETY: descriptors we own and valid NUL-terminated names, throughout.
+    let linked = || match unsafe { libc::linkat(from.0.as_raw_fd(), from.1.as_ptr(), to.0.as_raw_fd(), to.1.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+    let there = |(dir, name): &(OwnedFd, std::ffi::CString)| {
+        // SAFETY: fstatat into a zeroed stat.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        match unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } {
+            0 => Ok((st.st_dev, st.st_ino)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    match linked() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        done => return done,
+    }
+    if there(&from)? == there(&to)? {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::unlinkat(to.0.as_raw_fd(), to.1.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    linked()
+}
+
 /// Unpacks the archive that follows into `spec.path`, a directory.
 fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     let dest = std::path::Path::new(spec.path);
@@ -284,7 +325,7 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     {
         let mut archive = tar::Archive::new(&mut reader);
         archive.set_preserve_permissions(true);
-        archive.set_preserve_mtime(true);
+        archive.set_preserve_mtime(false);
         archive.set_preserve_ownerships(false);
         archive.set_unpack_xattrs(false);
         archive.set_overwrite(true);
@@ -293,10 +334,14 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
         let mut dirs = Vec::new();
         for entry in archive.entries()? {
             let mut entry = entry?;
+            // What `git archive` starts with: about the archive, no member.
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let path = entry.path()?.into_owned();
             let xattrs = super::layers::pax_xattrs(&mut entry)?;
             let target = checked_join(dest, &path)?;
-            let (kind, mtime) = (entry.header().entry_type(), entry.header().mtime()?);
+            let (kind, mtime) = (entry.header().entry_type(), super::layers::mtime(&mut entry)?);
             if spec.flags & copy_flags::NO_OVERWRITE_DIR_NON_DIR != 0
                 && let Ok(m) = fs::symlink_metadata(&target)
                 && m.is_dir() != entry.header().entry_type().is_dir()
@@ -306,10 +351,16 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
                     format!("cannot overwrite {} {} with {}", if m.is_dir() { "directory" } else { "non-directory" }, target.display(), if m.is_dir() { "non-directory" } else { "directory" }),
                 ));
             }
-            // unpack_in refuses entries whose paths escape the destination;
-            // refuse them loudly too, rather than record a short copy.
-            if !entry.unpack_in(dest)? {
+            if kind.is_hard_link() {
+                let link = entry.link_name()?.unwrap_or_default().into_owned();
+                hard_link(dest, &path, &link).map_err(|e| io::Error::new(e.kind(), format!("failed to link `{}` to `{}`: {e}", path.display(), link.display())))?;
+            } else if !entry.unpack_in(dest)? {
+                // unpack_in refuses entries whose paths escape the destination;
+                // refuse them loudly too, rather than record a short copy.
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("archive member {} escapes the destination", path.display())));
+            }
+            if super::layers::is_node(kind) && !super::layers::node(&entry, &target)? {
+                continue;
             }
             // Before the xattrs, as Docker's order is: a change of owner
             // drops a file's capabilities.
@@ -328,11 +379,11 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
                     dirs.push((target, mtime));
                 }
             } else if !kind.is_hard_link() {
-                set_times(&target, mtime)?;
+                super::layers::set_times(&target, mtime)?;
             }
         }
         for (dir, mtime) in &dirs {
-            set_times(dir, *mtime)?;
+            super::layers::set_times(dir, *mtime)?;
         }
     }
     // The archive's trailing padding: read it so the host's writes complete.
@@ -341,21 +392,6 @@ fn copy_in(conn: &mut fs::File, spec: &CopySpec<'_>) -> io::Result<()> {
     let mut out = Vec::new();
     Msg::CopyDone.encode(&mut out);
     conn.write_all(&out)
-}
-
-/// Sets `path`'s access and modification times to `mtime` seconds, a link's
-/// own rather than its target's, as Docker unpacks a member whose access
-/// time it does not have. tar-rs alone sets no directory's times and makes
-/// a zero time 1. Docker reads a time it cannot represent as zero.
-fn set_times(path: &std::path::Path, mtime: u64) -> io::Result<()> {
-    let at = libc::timespec { tv_sec: mtime.try_into().unwrap_or(0), tv_nsec: 0 };
-    let c = sys::cstr(path)?;
-    // SAFETY: a valid NUL-terminated path and an array of two timespecs.
-    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [at, at].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("set times of {}: {e}", path.display())));
-    }
-    Ok(())
 }
 
 /// A `copy_flags::CHUNKED` archive: chunks of `len: u32 LE | bytes`, read
@@ -840,8 +876,7 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         let mut links = Links::default();
         for (rel, m) in &entries {
             if is_whiteout(m) {
-                let name = format!(".wh.{}", rel.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
-                empty(b, rel.with_file_name(name))?;
+                empty(b, whiteout_of(rel))?;
                 continue;
             }
             append_one(b, &upper.join(rel), rel, m, &mut links)?;
@@ -852,6 +887,13 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
         Ok(())
     })?;
     w.flush()
+}
+
+/// The name in a layer that deletes `rel`, whatever bytes that has.
+fn whiteout_of(rel: &std::path::Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".wh.");
+    name.push(rel.file_name().unwrap_or_default());
+    rel.with_file_name(name)
 }
 
 /// Every path in the writable layer at `dir`, sorted, from inside a chroot
@@ -1563,6 +1605,62 @@ mod tests {
         assert_eq!(fs::metadata(d.join("t/h")).unwrap().ino(), fs::metadata(d.join("t/f")).unwrap().ino());
         assert!(fs::metadata(&d).unwrap().mtime() >= before, "the destination keeps its own times");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `git archive HEAD | docker cp - app:/src` failed, as did copying a
+    /// tree with hard links (pnpm's node_modules) for the second time or one
+    /// to a symlink, and a named pipe arrived as an empty file.
+    #[test]
+    fn members_that_are_no_files_are_unpacked_as_what_they_are() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("kinds");
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, link: Option<&str>, data: &[u8]| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_mode(0o640);
+            h.set_mtime(5);
+            h.set_size(data.len() as u64);
+            match link {
+                Some(to) => b.append_link(&mut h, name, to).unwrap(),
+                None => b.append_data(&mut h, name, data).unwrap(),
+            }
+        };
+        add("pax_global_header", tar::EntryType::XGlobalHeader, None, b"52 comment=0123456789012345678901234567890123456789\n");
+        add("t/f", tar::EntryType::Regular, None, b"data");
+        add("t/h", tar::EntryType::Link, Some("t/f"), b"");
+        add("t/nowhere", tar::EntryType::Symlink, Some("gone"), b"");
+        add("t/same", tar::EntryType::Link, Some("t/nowhere"), b"");
+        add("t/pipe", tar::EntryType::Fifo, None, b"");
+        // What GNU tar and Docker write for a time that is no whole second.
+        add("PaxHeaders/late", tar::EntryType::XHeader, None, b"26 mtime=1700000000.25001\n");
+        add("t/late", tar::EntryType::Regular, None, b"");
+        let bytes = b.into_inner().unwrap();
+        for _ in 0..2 {
+            copied_in(&bytes, &d);
+            let meta = |p: &str| fs::symlink_metadata(d.join("t").join(p)).unwrap();
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "the archive's own comment is no file");
+            assert_eq!((meta("h").ino(), meta("h").nlink()), (meta("f").ino(), 2));
+            assert_eq!(fs::read_link(d.join("t/same")).unwrap(), std::path::Path::new("gone"));
+            assert_eq!(meta("same").ino(), meta("nowhere").ino());
+            let pipe = meta("pipe");
+            assert!(pipe.file_type().is_fifo() && pipe.permissions().mode() & 0o7777 == 0o640 && pipe.mtime() == 5, "{pipe:?}");
+            assert_eq!((meta("late").mtime(), meta("late").mtime_nsec()), (1_700_000_000, 250_010_000));
+        }
+        // A directory is no link's to replace, here or in Docker's command line.
+        fs::remove_file(d.join("t/h")).unwrap();
+        fs::create_dir(d.join("t/h")).unwrap();
+        assert!(copied_in_as(&bytes, &d, 0, "").is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A commit wrote a name that is no UTF-8 with other characters in it, so
+    /// a file deleted in the container was back in its image.
+    #[test]
+    fn a_deleted_file_is_named_in_the_layer_as_it_was() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |bytes| std::path::Path::new(std::ffi::OsStr::from_bytes(bytes));
+        assert_eq!(whiteout_of(name(b"etc/caf\xe9")), name(b"etc/.wh.caf\xe9"));
     }
 
     /// The file capabilities an entry carries, as the archive records them.
