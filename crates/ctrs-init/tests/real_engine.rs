@@ -200,6 +200,71 @@ fn a_container_that_ends_as_it_is_committed_is_committed() {
     });
 }
 
+/// After Ctrl-C a commit went on to the end, with the container paused.
+#[test]
+fn a_commit_ends_with_its_client() {
+    in_namespaces("a_commit_ends_with_its_client", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let fill = "x=0123456789abcdef; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do x=$x$x; done; for i in $(echo 1 2 3 4 5 6 7 8) $(echo a b c d e f g h); do echo $x$x$x$x$x$x$x$x >> /big; done; echo > /v/full; sleep 60";
+        a.ok("POST", "/containers/create?name=web", &spec(fill, ""));
+        a.ok("POST", "/containers/web/start", "");
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !is() {
+                assert!(started.elapsed() < WAIT, "never {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed()
+        };
+        until("full", &|| a.request("GET", "/containers/web/archive?path=/v/full", b"").unwrap().0 == 200);
+        let paused = || a.ok("GET", "/containers/web/json", "").contains(r#""Paused":true"#);
+        let mut client = UnixStream::connect(&a.socket).unwrap();
+        client.write_all(b"POST /commit?container=web&repo=half HTTP/1.1\r\nHost: ctrs\r\nContent-Length: 0\r\n\r\n").unwrap();
+        until("paused", &paused);
+        drop(client);
+        let took = until("running again", &|| !paused());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.request("GET", "/images/half/json", b"").unwrap().0, 404, "made for no one, in {took:?}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
+/// A client that detached or lost its connection ended the input of a server
+/// started with `docker run -di`, which then ended or took no more commands.
+#[test]
+fn a_client_that_leaves_ends_no_input_but_its_own() {
+    in_namespaces("a_client_that_leaves_ends_no_input_but_its_own", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (once, says) in [("false", "got one\ngot two\n"), ("true", "got one\nend\n")] {
+            let script = "while read x; do echo got $x; done; echo end; sleep 60";
+            a.ok("POST", "/containers/create?name=server", &spec(script, &format!(r#""OpenStdin":true,"StdinOnce":{once},"#)));
+            a.ok("POST", "/containers/server/start", "");
+            for said in ["one\n", "two\n"] {
+                let mut client = UnixStream::connect(&a.socket).unwrap();
+                client.set_read_timeout(Some(WAIT)).unwrap();
+                client.write_all(b"POST /containers/server/attach?stream=1&stdin=1&stdout=1 HTTP/1.1\r\nHost: ctrs\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n").unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    client.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                client.write_all(said.as_bytes()).unwrap();
+                drop(client);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let logs = a.request("GET", "/containers/server/logs?stdout=1", b"").unwrap().1;
+            let lines: String = logs.lines().filter_map(|l| l.find("got ").or_else(|| l.find("end")).map(|at| format!("{}\n", &l[at..]))).collect();
+            assert_eq!(lines, says, "StdinOnce {once}");
+            a.ok("DELETE", "/containers/server?force=1", "");
+        }
+        a.stop();
+    });
+}
+
 /// `docker rmi` and `docker image prune` said "No space left on device":
 /// what makes room needed some.
 #[test]

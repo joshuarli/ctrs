@@ -1327,8 +1327,14 @@ impl Client {
     /// registry's digest is the image's own; when the root lists content
     /// that is not here, only the image's own platform manifest goes. Any
     /// other image gets a manifest made from its record. Returns the digest
-    /// and size of what the tag names.
-    pub fn push(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress)) -> Result<(String, u64), Error> {
+    /// and size of what the tag names. `cancel` can stop it from another
+    /// thread: the blobs that are there by then stay, the tag is as it was.
+    pub fn push(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress), cancel: &Cancel) -> Result<(String, u64), Error> {
+        let _on = cancel.enter();
+        self.push_until(store, image, target, progress, cancel).map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { e })
+    }
+
+    fn push_until(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress), cancel: &Cancel) -> Result<(String, u64), Error> {
         let base = target.api_base();
         let repo = &target.repository;
         let mut note = None;
@@ -1354,6 +1360,9 @@ impl Client {
             }
         }
         for Blob { digest, size, layer } in blobs {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let said = |p: PushProgress| {
                 if *layer {
                     progress(p);
@@ -1401,6 +1410,9 @@ impl Client {
         }
         let mut named = None;
         for (i, m) in upload.manifests.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let digest = sha256_digest(&m.bytes);
             let last = i + 1 == upload.manifests.len();
             let reference = if last { target.reference.as_str() } else { digest.as_str() };
@@ -2519,7 +2531,7 @@ mod tests {
                 one_platform.lock().unwrap().push((index["digest"].clone(), index["size"].clone(), manifest["digest"].clone(), manifest["platform"]["architecture"].clone()));
             }
         };
-        let (pushed, _) = test_client().push(&store, &image, &target, &said).unwrap();
+        let (pushed, _) = test_client().push(&store, &image, &target, &said, &Cancel::new()).unwrap();
         quit(&host);
         let puts = server.join().unwrap();
         assert_eq!(pushed, arm_digest, "the pulled platform's own manifest");
@@ -2680,7 +2692,10 @@ mod tests {
                 let (method, path) = (words.next().unwrap_or_default().to_owned(), words.next().unwrap_or_default().to_owned());
                 let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_owned()));
                 let mut body = vec![0u8; header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
-                c.read_exact(&mut body).unwrap();
+                if c.read_exact(&mut body).is_err() {
+                    // A push that was cancelled.
+                    continue;
+                }
                 let status = match method.as_str() {
                     "HEAD" => "404 Not Found",
                     "POST" => "202 Accepted\r\nLocation: /v2/test/repo/blobs/uploads/u1",
@@ -2696,6 +2711,37 @@ mod tests {
             puts
         });
         (host, server)
+    }
+
+    /// After Ctrl-C a push went on to the end and gave the tag to the image.
+    #[test]
+    fn a_cancelled_push_stops_in_a_blob_and_leaves_the_tag() {
+        let root_dir = tmp_root("push-cancel");
+        let store = Store::open(&root_dir).unwrap();
+        let lease = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = lease.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (layer, size) = put(&vec![7; 1 << 20]);
+        let config = json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [layer]}});
+        let (digest, _) = put(config.to_string().as_bytes());
+        let layer = crate::Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let image = crate::archive::from_config("app:latest".into(), &digest, &config, vec![layer]).unwrap();
+        let (host, server) = push_stub();
+        let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
+        let cancel = Cancel::new();
+        let said = |p: PushProgress| match p {
+            PushProgress::Uploading { .. } => cancel.cancel(),
+            PushProgress::Pushed { .. } => panic!("the layer was sent"),
+            _ => {}
+        };
+        let result = test_client().push(&store, &image, &target, &said, &cancel);
+        quit(&host);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(server.join().unwrap().is_empty(), "no manifest");
+        std::fs::remove_dir_all(&root_dir).unwrap();
     }
 
     #[test]
@@ -2725,7 +2771,7 @@ mod tests {
 
         let (host, server) = push_stub();
         let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
-        let (digest, size) = test_client().push(&store, &image, &target, &|_| {}).unwrap();
+        let (digest, size) = test_client().push(&store, &image, &target, &|_| {}, &Cancel::new()).unwrap();
         quit(&host);
         let puts = server.join().unwrap();
         assert_eq!((digest.as_str(), size), (root.as_str(), index_bytes.len() as u64), "the registry's digest is the image's own");
@@ -2747,7 +2793,7 @@ mod tests {
                 one_platform.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
-        let (digest, _) = test_client().push(&store, &image, &target, &said).unwrap();
+        let (digest, _) = test_client().push(&store, &image, &target, &said, &Cancel::new()).unwrap();
         quit(&host);
         let puts = server.join().unwrap();
         assert_eq!(digest, own);

@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 280
+Next: 281
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -44,5 +44,14 @@ Next: 280
 - **Where:** crates/ctrs/src/daemon/mirror.rs (`config`), crates/ctrs/src/daemon/builder.rs (`start_or_resume`)
 - **Problem:** The builder's configuration names the registries that images here are from when it starts, and an idle builder is paused, not stopped. After `docker build -t ghcr.io/me/base .`, the first image of that registry, a build `FROM ghcr.io/me/base` goes to ghcr.io: it fails, or gets another image than the one here. Images of `localhost:5000` are never named. Found by reading; not tried with BuildKit.
 - **Recommendation:** Keep the registries that the running builder was started with. When a build finds more here and no other build runs, start the builder again; beside another build, say which command does it. First see it with the real BuildKit.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-280 · P4 · A container made as its image is deleted can't be committed
+
+- **Area:** images
+- **Where:** crates/ctrs/src/daemon/engine.rs (`Engine::create`), crates/ctrs-image/src/store.rs (`Store::remove_same`)
+- **Problem:** `docker rmi` or a prune that looks for the image's users just before a create records its container deletes the image. The container has its layers and runs, but `docker commit` answers "the image of container … is gone" for as long as it is there.
+- **Recommendation:** Keep the image as a dangling one when the create finds it gone, with its config held by the create's lease. `a_collection_during_a_create_spares_its_layers` wants the create to succeed and the layers gone with the container, so the dangling image has to go then too.
 - **Fix with:** none
 - **Effort:** S

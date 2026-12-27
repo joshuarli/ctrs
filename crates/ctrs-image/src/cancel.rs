@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use h12tiny_client_sync::{ResponseBody, ResponseBodyShutdown};
 
-/// A pull's cancel switch. Clones share it.
+/// The cancel switch of a pull or a push. Clones share it.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<Inner>);
 
@@ -24,7 +24,7 @@ struct Inner {
 }
 
 thread_local! {
-    /// The pull this thread is working for, if any (see [`Cancel::enter`]).
+    /// The pull or push this thread is working for, if any (see [`Cancel::enter`]).
     static CURRENT: RefCell<Option<Cancel>> = const { RefCell::new(None) };
 }
 
@@ -33,7 +33,7 @@ impl Cancel {
         Cancel::default()
     }
 
-    /// Stops the pull and interrupts active response bodies.
+    /// Stops the pull or push and interrupts active response bodies.
     pub fn cancel(&self) {
         if self.0.cancelled.swap(true, Ordering::SeqCst) {
             return;
@@ -48,8 +48,13 @@ impl Cancel {
         self.0.cancelled.load(Ordering::SeqCst)
     }
 
+    /// The switch this thread's requests answer to.
+    pub(crate) fn current() -> Option<Cancel> {
+        CURRENT.with(|current| current.borrow().clone())
+    }
+
     pub(crate) fn register_body(body: &ResponseBody) -> io::Result<Option<RegisteredBody>> {
-        let Some(cancel) = CURRENT.with(|current| current.borrow().clone()) else {
+        let Some(cancel) = Cancel::current() else {
             return Ok(None);
         };
         let shutdown = Arc::new(body.shutdown_handle()?);

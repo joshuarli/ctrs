@@ -30,7 +30,10 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
         ("POST", "/containers/prune") => reply(w, container_prune(req, engine), 200),
         ("POST", "/images/prune") => reply(w, image_prune(req, engine), 200),
         ("GET", "/images/search") => reply(w, search(req), 200),
-        ("POST", "/commit") => reply(w, commit(req, engine), 201),
+        ("POST", "/commit") => {
+            let made = commit(req, engine, w);
+            reply(w, made, 201)
+        },
         _ => {
             if let Some(rest) = p.strip_prefix("/containers/") {
                 let (id, action) = rest.split_once('/')?;
@@ -322,8 +325,10 @@ fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
 /// nothing changed, which Docker leaves out of a commit.
 const EMPTY_TAR_DIGEST: &str = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
 
-/// `docker commit`: the container's writable layer on top of its image.
-fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
+/// `docker commit`: the container's writable layer on top of its image. It
+/// ends with its client, as on Docker's containerd store, since the container
+/// is paused for it.
+fn commit(req: &Request, engine: &Engine, client: &UnixStream) -> Result<Value, Error> {
     let repo = req.query("repo").unwrap_or_default();
     let target = if repo.is_empty() { None } else { Some(super::api::repo_tag_reference(repo, req.query("tag").unwrap_or_default())?.short()) };
     let key = req.query("container").unwrap_or_default();
@@ -371,7 +376,7 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // Gzipped, as Docker's containerd store diffs a commit; the diff ID is
     // the tar's digest.
     let layer = (|| -> Result<(String, String, u64), Error> {
-        let mut layer = layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?;
+        let mut layer = WhileThere { from: layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?, client, asked: std::time::Instant::now() };
         let mut w = lease.ingest()?;
         let mut gz = flate2::write::GzEncoder::new(&mut w, flate2::Compression::default());
         let diff_id = ctrs_image::archive::read_tar(&mut layer, &mut gz).map_err(|e| match e {
@@ -420,6 +425,9 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut image = ctrs_image::archive::from_config(name, &config_digest, &cfg, layers).map_err(Error::Io)?;
     ctrs_image::archive::put_made_manifest(&lease, &mut image, ctrs_image::archive::MadeManifest::Commit)?;
     let target = image.identity().to_owned();
+    if left(client) {
+        return Err(Error::Io(io::ErrorKind::BrokenPipe.into()));
+    }
     engine.store.put_image(image)?;
     engine.emit_container("commit", &id, &[]);
     Ok(json!({"Id": target}))
@@ -842,6 +850,25 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
         && f.any("scope", |v| ev["scope"] == v)
         && f.any("daemon", |v| typ == "daemon" && (actor.starts_with(v) || name == v))
         && f.labels(attrs)
+}
+
+/// Reads `from` for as long as `client` is there.
+struct WhileThere<'a, R> {
+    from: R,
+    client: &'a UnixStream,
+    asked: std::time::Instant,
+}
+
+impl<R: io::Read> io::Read for WhileThere<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.asked.elapsed() >= Duration::from_millis(250) {
+            if left(self.client) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.asked = std::time::Instant::now();
+        }
+        self.from.read(buf)
+    }
 }
 
 /// The client is not there any more: its end of the socket is closed, not

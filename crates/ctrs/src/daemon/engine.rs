@@ -1143,6 +1143,9 @@ struct State {
     updating: std::collections::HashSet<String>,
     /// Containers that a request connects to a network or takes off one now.
     networking: std::collections::HashSet<String>,
+    /// Signals on their way to a container's process, by container: the next
+    /// one is not started before they have left ([`Engine::signal_run`]).
+    signals: HashMap<String, usize>,
 }
 
 impl State {
@@ -3382,7 +3385,7 @@ impl Engine {
                     status if !by_user && waited.is_some_and(|before| before != status) => return Ok(()),
                     _ => {}
                 }
-                if !st.copies.contains_key(&id) && !st.networking.contains(&id) {
+                if !st.copies.contains_key(&id) && !st.networking.contains(&id) && !st.signals.contains_key(&id) {
                     break id;
                 }
                 waited = Some(c.status);
@@ -4927,16 +4930,40 @@ impl Engine {
         }
         let Some(run) = self.run_once_started(id) else { return Ok(None) };
         let sig = signal.or_else(|| self.lock().containers.get(id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
-        self.emit_container("kill", id, &[("signal", sig.to_string())]);
-        self.vm()?.kill(id, sig)?;
-        if !self.wait_run_end(id, run, Some(timeout)) {
-            self.emit_container("kill", id, &[("signal", libc::SIGKILL.to_string())]);
-            self.vm()?.kill(id, libc::SIGKILL as u32)?;
+        self.signal_run(id, run, sig)?;
+        if !self.wait_run_end(id, run, Some(timeout)) && self.signal_run(id, run, libc::SIGKILL as u32)? {
             self.abandon_output(id);
         }
         self.wait_recorded(id, run);
         self.emit_container("stop", id, &[]);
         Ok(Some(run))
+    }
+
+    /// Sends `signal` to the container's process if it is still in its run
+    /// `run`; whether it was. The guest knows a container by its id alone, so
+    /// of two restarts at once, one's late SIGKILL ended what the other had
+    /// just started, and the container stayed down with both answered as done.
+    fn signal_run(&self, id: &str, run: u64, signal: u32) -> Result<bool, Error> {
+        {
+            let mut st = self.lock();
+            if !st.containers.get(id).is_some_and(|c| c.in_run(run)) {
+                return Ok(false);
+            }
+            *st.signals.entry(id.to_owned()).or_default() += 1;
+        }
+        self.emit_container("kill", id, &[("signal", signal.to_string())]);
+        let sent = self.vm().and_then(|vm| vm.kill(id, signal));
+        let mut st = self.lock();
+        if let Some(n) = st.signals.get_mut(id) {
+            *n -= 1;
+            if *n == 0 {
+                st.signals.remove(id);
+            }
+        }
+        drop(st);
+        self.changed.notify_all();
+        sent?;
+        Ok(true)
     }
 
     /// Waits until `run` of the container has ended, for `timeout` at most;
@@ -5011,8 +5038,9 @@ impl Engine {
         if calls_off {
             self.mark_stopped(&id);
         }
-        self.emit_container("kill", &id, &[("signal", signal.to_string())]);
-        self.vm()?.kill(&id, signal)?;
+        if !self.signal_run(&id, run, signal)? {
+            return Err(not_running(&id));
+        }
         if signal == libc::SIGKILL as u32 {
             self.abandon_output(&id);
             self.wait_recorded(&id, run);
@@ -5043,9 +5071,9 @@ impl Engine {
                     return Err(Error::Conflict(format!("cannot remove container \"{key}\": container is running: stop the container before removing or force remove")));
                 }
                 self.mark_stopped(&id);
-                if let Some(run) = self.run_once_started(&id) {
-                    self.emit_container("kill", &id, &[("signal", libc::SIGKILL.to_string())]);
-                    self.vm()?.kill(&id, libc::SIGKILL as u32)?;
+                if let Some(run) = self.run_once_started(&id)
+                    && self.signal_run(&id, run, libc::SIGKILL as u32)?
+                {
                     self.abandon_output(&id);
                     self.wait_run_end(&id, run, None);
                 }
@@ -6717,6 +6745,29 @@ mod record_compat_tests {
         assert!(held(Status::Running, 3));
         assert!(!held(Status::Exited, 4), "an ended container holds its ports");
         assert!(!held(Status::Running, 4), "the next run holds the last one's ports");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Of two restarts at once, one's late SIGKILL ended the run that the
+    /// other had started, and nothing started it again.
+    #[test]
+    fn a_signal_is_for_the_run_it_was_meant_for() {
+        let root = std::env::temp_dir().join(format!("ctrs-late-kill-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            (c.status, c.exits, c.pid) = (Status::Running, 4, 7);
+        }
+        assert!(!engine.signal_run(&id, 3, 9).unwrap(), "its run is over");
+        assert!(engine.lock_events().recent.is_empty());
+        // There is no guest here to take it.
+        assert!(engine.signal_run(&id, 4, 9).is_err());
+        assert!(engine.lock().signals.is_empty(), "no start would ever go on");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
