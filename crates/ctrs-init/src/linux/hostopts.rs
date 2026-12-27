@@ -489,8 +489,8 @@ pub fn supplementary_groups(user: &str, uid: u32, gid: libc::gid_t, add: &[Strin
     let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
     let groups: Vec<Vec<&str>> = group_file.lines().map(|l| l.split(':').collect()).filter(|f: &Vec<&str>| f.len() >= 3).collect();
     let mut out = vec![gid];
-    let (name, group) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
-    if group.is_none() {
+    let (name, group) = user.split_once(':').unwrap_or((user, ""));
+    if group.is_empty() {
         let name = if name.is_empty() || name.parse::<u32>().is_ok() { user_name(uid) } else { Some(name.to_owned()) };
         if let Some(name) = name {
             for f in &groups {

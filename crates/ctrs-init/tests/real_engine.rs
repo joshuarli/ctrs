@@ -361,6 +361,82 @@ fn a_restart_leaves_no_container_that_goes_with_its_exit() {
     });
 }
 
+/// `--read-only` left /etc/hosts, /etc/resolv.conf and /etc/hostname open,
+/// and `--cap-add ALL` gave back what `--cap-drop` had taken.
+#[test]
+fn a_container_is_kept_from_what_it_may_not_do() {
+    in_namespaces("a_container_is_kept_from_what_it_may_not_do", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let own = scratch.join("own");
+        std::fs::write(&own, "").unwrap();
+        let tries = "for f in hosts resolv.conf hostname; do (echo x >> /etc/$f) 2> /dev/null && echo $f >> /v/open; done; (echo x > /x) 2> /dev/null && echo root >> /v/open; \
+                     while read k v; do [ $k = CapEff: ] && echo $v > /v/caps; done < /proc/self/status; echo > /v/done";
+        let v = Path::new(DATA).join("volumes/v/_data");
+        let runs = |host: &str| {
+            a.ok("POST", "/containers/create?name=web", &spec(tries, "").replace(r#""HostConfig":{"#, &format!(r#""HostConfig":{{"AutoRemove":true,{host}"#)));
+            a.ok("POST", "/containers/web/start", "");
+            let started = Instant::now();
+            while !v.join("done").exists() || a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
+                assert!(started.elapsed() < WAIT, "it never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let open = std::fs::read_to_string(v.join("open")).unwrap_or_default();
+            let caps = std::fs::read_to_string(v.join("caps")).unwrap();
+            for name in ["open", "caps", "done"] {
+                let _ = std::fs::remove_file(v.join(name));
+            }
+            (open, u64::from_str_radix(caps.trim(), 16).unwrap())
+        };
+        assert_eq!(runs("").0, "hosts\nresolv.conf\nhostname\nroot\n");
+        assert_eq!(runs(r#""ReadonlyRootfs":true,"#).0, "");
+        // A file mounted there is as writable as it was asked for.
+        let mounts = format!(r#""ReadonlyRootfs":true,"Mounts":[{{"Type":"bind","Source":"{}","Target":"/etc/hosts"}}],"#, own.display());
+        assert_eq!(runs(&mounts).0, "hosts\n");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "x\n");
+        const SYS_ADMIN: u64 = 1 << 21;
+        assert_ne!(runs(r#""CapAdd":["ALL"],"#).1 & SYS_ADMIN, 0);
+        assert_eq!(runs(r#""CapAdd":["ALL"],"CapDrop":["SYS_ADMIN"],"#).1 & SYS_ADMIN, 0);
+        a.stop();
+    });
+}
+
+/// What Docker refuses in a create, or takes in another way.
+#[test]
+fn a_create_is_read_as_docker_reads_it() {
+    in_namespaces("a_create_is_read_as_docker_reads_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let create = |body: &str| a.request("POST", "/containers/create?name=web", body.as_bytes()).unwrap();
+        let host = |more: &str| spec("exit 0", "").replace(r#""Binds":["v:/v"]"#, more);
+        for (body, why) in [
+            // Mounted over the root before it was entered: it was not seen.
+            (host(r#""Binds":["/tmp:/"]"#), "invalid specification: destination can't be '/'"),
+            (host(r#""Binds":["v:/.."]"#), "invalid specification: destination can't be '/'"),
+            (host(r#""Mounts":[{"Type":"bind","Source":"/tmp","Target":"/"}]"#), r#"invalid mount config for type \"bind\": invalid specification: destination can't be '/'"#),
+            (host(r#""Tmpfs":{"/":""}"#), "destination can't be '/'"),
+            // The second hid the first.
+            (host(r#""Binds":["v:/v","w:/v/"]"#), "Duplicate mount point: /v"),
+            (host(r#""Binds":["v:/v"],"Tmpfs":{"/v":""}"#), "Duplicate mount point: /v"),
+            (host(r#""Binds":["v:/v"],"Mounts":[{"Type":"volume","Source":"w","Target":"/v"}]"#), "Duplicate mount point: /v"),
+            (spec("exit 0", r#""WorkingDir":"src","#), "the working directory 'src' is invalid, it needs to be an absolute path"),
+            (spec("exit 0", r#""Env":["=x"],"#), "invalid environment variable: =x"),
+        ] {
+            let (status, said) = create(&body);
+            assert!(status == 400 && said.contains(why), "{body}: {status} {said}");
+        }
+        // An empty entrypoint is none, a user may be left out before the
+        // group, and paths may go up and down.
+        let program = r#""Entrypoint":[""],"User":":0","WorkingDir":"/v/../v/./","#;
+        a.ok("POST", "/containers/create?name=web", &spec("echo $PWD > in", program).replace("v:/v", "v:/w/../v/"));
+        a.ok("POST", "/containers/web/start", "");
+        assert!(a.ok("POST", "/containers/web/wait", "").contains(r#""StatusCode":0"#));
+        assert_eq!(std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/in")).unwrap(), "/v\n");
+        a.ok("DELETE", "/containers/web", "");
+        a.stop();
+    });
+}
+
 /// Of restarts of one container at the same time, some never returned: they
 /// waited for the end of the run that another had started.
 #[test]
