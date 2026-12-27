@@ -4344,6 +4344,9 @@ impl Engine {
         if c.status == Status::Restarting {
             return Err(Error::Conflict(format!("container {key} is restarting, wait until the container is running")));
         }
+        if c.paused {
+            return Err(Error::Conflict(format!("container {key} is paused, unpause the container before attach")));
+        }
         let rx = if c.status != Status::Exited || !c.spec.auto_remove { c.attached.subscribe(Reader::Client) } else { Output::ended() };
         let (tty, image, attrs, run) = (c.spec.tty, c.spec.image.clone(), container_attrs(c), c.exits);
         drop(st);

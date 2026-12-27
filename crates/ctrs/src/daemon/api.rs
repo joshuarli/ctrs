@@ -4622,6 +4622,25 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         }
     };
     http::hijack(w, req.header("Upgrade").is_some())?;
+    // As moby's `containerAttach`: the log first, if asked for, read once
+    // the client is attached so that nothing is missing between the two,
+    // and then the output from here on, if that is asked for.
+    let mut stream = req.flag("stream");
+    if req.flag("logs") {
+        one_piece_buffer(w);
+        match engine.logs(&id, false).ok().flatten() {
+            Some(logs) => attached_log(logs, want_out, want_err, &rx, w)?,
+            None => {
+                let line = "Error attaching: configured logging driver does not support reading\n";
+                if tty { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
+                stream = false;
+            }
+        }
+    }
+    if !stream {
+        let _ = w.shutdown(std::net::Shutdown::Write);
+        return Ok(Next::Close);
+    }
     if want_in {
         // `StdinOnce`: else the input stays open for the next client, and
         // the program goes on. `docker run -i` sets it, `docker run -di` not.
@@ -4631,6 +4650,30 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
+}
+
+/// Sends an attached client what the container's log holds, framed as its
+/// output is. Each write counts as progress on that output, which waits.
+fn attached_log(logs: super::engine::Logs, want_out: bool, want_err: bool, rx: &super::output::Output, w: &mut UnixStream) -> io::Result<()> {
+    let mut out = Vec::with_capacity(PUMP_PIECE);
+    for r in logs.past.tail(None) {
+        let wanted = match r.stream {
+            Stream::Stdout => want_out,
+            Stream::Stderr => want_err,
+        };
+        if !wanted {
+            continue;
+        }
+        if logs.tty { out.extend_from_slice(&r.data) } else { http::mux_frame(&mut out, r.stream as u8, &r.data)? }
+        if out.len() >= PUMP_PIECE / 2 {
+            io::Write::write_all(w, &out)?;
+            rx.progress();
+            out.clear();
+        }
+    }
+    io::Write::write_all(w, &out)?;
+    rx.progress();
+    Ok(())
 }
 
 /// moby's `daemon.ContainerAttach` reads `detachKeys` through
@@ -4701,17 +4744,7 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 /// nothing for days, and each client that went would leave its thread and
 /// its sockets behind.
 fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
-    // Linux keeps a writer blocked on a full Unix socket until all but a
-    // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
-    // so a client reading 64 KiB a second would show no progress for over
-    // `output::GRACE`. Linux doubles the size it is given: this makes the
-    // buffer one piece.
-    #[cfg(target_os = "linux")]
-    {
-        let size = (PUMP_PIECE / 2) as libc::c_int;
-        // SAFETY: setsockopt with an int of the stated size on a socket we own.
-        unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
-    }
+    one_piece_buffer(w);
     loop {
         let (stream, data) = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(chunk) => chunk,
@@ -4743,6 +4776,24 @@ fn pump(rx: super::output::Output, tty: bool, want_out: bool, want_err: bool, w:
         http::mux_frame(w, 3, OUTPUT_CUT.as_bytes())?;
     }
     Ok(())
+}
+
+/// Makes the socket's buffer one piece, so that a client that reads slowly
+/// shows progress.
+fn one_piece_buffer(w: &UnixStream) {
+    // Linux keeps a writer blocked on a full Unix socket until all but a
+    // quarter of its buffer has been read, 156 KiB of the default 208 KiB,
+    // so a client reading 64 KiB a second would show no progress for over
+    // `output::GRACE`. Linux doubles the size it is given: this makes the
+    // buffer one piece.
+    #[cfg(target_os = "linux")]
+    {
+        let size = (PUMP_PIECE / 2) as libc::c_int;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        unsafe { libc::setsockopt(w.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = w;
 }
 
 /// The most of a chunk `pump` writes before it counts progress.

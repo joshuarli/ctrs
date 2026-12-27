@@ -1297,6 +1297,47 @@ fn an_exec_ends_although_a_program_it_started_runs_on() {
     });
 }
 
+/// Libraries attach with `logs` for what a program said before, and without
+/// `stream` when that is all they want: docker-py's `attach(logs=True)` never
+/// came back, and nobody was ever sent what was said before.
+#[test]
+fn an_attach_that_asks_for_the_log_gets_it() {
+    in_namespaces("an_attach_that_asks_for_the_log_gets_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let body = |answer: String| answer.split_once("\r\n\r\n").unwrap().1.to_owned();
+        a.ok("POST", "/containers/create?name=past", &spec("echo out; echo err >&2", ""));
+        a.ok("POST", "/containers/past/start", "");
+        a.ok("POST", "/containers/past/wait", "");
+        for (asked, says) in [
+            ("logs=1&stdout=1&stderr=1", "\u{1}\0\0\0\0\0\0\u{4}out\n\u{2}\0\0\0\0\0\0\u{4}err\n"),
+            ("logs=1&stdout=1&stream=0", "\u{1}\0\0\0\0\0\0\u{4}out\n"),
+            ("stdout=1&stderr=1", ""),
+        ] {
+            assert_eq!(body(a.ok("POST", &format!("/containers/past/attach?{asked}"), "")), says, "{asked}");
+        }
+
+        a.ok("POST", "/containers/create?name=now", &spec("echo before; while ! [ -s /v/go ]; do sleep 0.05; done; echo after", ""));
+        a.ok("POST", "/containers/now/start", "");
+        let started = Instant::now();
+        while !a.ok("GET", "/containers/now/logs?stdout=1", "").contains("before") {
+            assert!(started.elapsed() < WAIT, "it said nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.ok("POST", "/containers/now/pause", "");
+        let (status, why) = a.request("POST", "/containers/now/attach?stream=1&stdout=1", b"").unwrap();
+        assert!(status == 409 && why.contains("container now is paused, unpause the container before attach"), "{why}");
+        a.ok("POST", "/containers/now/unpause", "");
+        std::thread::scope(|s| {
+            let attached = s.spawn(|| body(a.ok("POST", "/containers/now/attach?logs=1&stream=1&stdout=1", "")));
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(Path::new(DATA).join("volumes/v/_data/go"), "go\n").unwrap();
+            assert_eq!(attached.join().unwrap(), "\u{1}\0\0\0\0\0\0\u{7}before\n\u{1}\0\0\0\0\0\0\u{6}after\n");
+        });
+        a.stop();
+    });
+}
+
 fn owned_data(daemon: &Path, scratch: &Path) {
     let start = |name: &str| Engine::start(daemon, scratch, name);
 
