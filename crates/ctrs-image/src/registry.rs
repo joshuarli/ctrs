@@ -317,6 +317,8 @@ pub struct Client {
     /// The transports of the registries asked so far that the program has
     /// certificates for.
     own: Mutex<HashMap<String, Transport>>,
+    /// The scheme that each insecure registry answers.
+    schemes: Mutex<HashMap<String, &'static str>>,
     credentials: Option<Credentials>,
     mirrors: RegistryMirrors,
     endpoint: Option<String>,
@@ -420,9 +422,12 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
     if realm.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return true;
     }
-    realm.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        && crate::reference::is_local(registry)
-        && host_of(realm).is_some_and(|h| crate::reference::is_local(&h))
+    if !realm.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        return false;
+    }
+    let authority = realm[7..].split(['/', '?', '#']).next().unwrap_or_default();
+    (crate::reference::is_local(registry) && host_of(realm).is_some_and(|h| crate::reference::is_local(&h)))
+        || (!authority.contains('@') && crate::insecure::is_set(registry) && crate::insecure::is_set(authority))
 }
 
 /// The process's one transport. The h12tiny backend keeps no pool (every
@@ -551,7 +556,7 @@ fn stale(e: &Error) -> bool {
 
 impl Client {
     pub fn new() -> Client {
-        Client { transport: shared_transport(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: shared_transport(), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     pub fn with_mirrors(mut self, mirrors: RegistryMirrors) -> Client {
@@ -560,7 +565,24 @@ impl Client {
     }
 
     fn api_base(&self, r: &Reference) -> String {
-        self.endpoint.as_ref().map(|s| s.strip_suffix('/').unwrap_or(s).to_owned()).unwrap_or_else(|| r.api_base())
+        self.endpoint.as_ref().map(|s| s.strip_suffix('/').unwrap_or(s).to_owned()).unwrap_or_else(|| self.base_of(&r.registry).unwrap_or_else(|| r.api_base()))
+    }
+
+    /// Where a registry that was set as insecure answers: at its HTTPS port,
+    /// else over plain HTTP. None for any other registry, which is never
+    /// asked over plain HTTP.
+    fn base_of(&self, registry: &str) -> Option<String> {
+        if !crate::insecure::is_set(registry) {
+            return None;
+        }
+        let known = self.schemes.lock().unwrap_or_else(|e| e.into_inner()).get(registry).copied();
+        let scheme = known.unwrap_or_else(|| {
+            let https = self.transport.send(Request::get(format!("https://{registry}/v2/"))).is_ok();
+            let scheme = if https { "https" } else { "http" };
+            self.schemes.lock().unwrap_or_else(|e| e.into_inner()).insert(registry.to_owned(), scheme);
+            scheme
+        });
+        Some(format!("{scheme}://{registry}"))
     }
 
     fn registry_key<'a>(&'a self, r: &'a Reference) -> &'a str {
@@ -568,15 +590,15 @@ impl Client {
     }
 
     fn mirror_client(&self, mirror: &str) -> Client {
-        Client { transport: self.transport.clone(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
+        Client { transport: self.transport.clone(), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
     }
 
     /// Sends a request that `registry` is asked for, or that it sent this
     /// client to: a token's realm, a blob's storage. Its certificates hold
     /// for these too, as in Docker, and are read once per client.
     fn send(&self, registry: &str, req: Request) -> Result<crate::transport::Response, Error> {
-        let Some(source) = CERTIFICATE_SOURCE.get().filter(|_| registry != "docker.io") else { return self.transport.send(req) };
         let host = registry.split_once("://").map_or(registry, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let Some(source) = CERTIFICATE_SOURCE.get().filter(|_| registry != "docker.io" && !crate::insecure::is_set(host)) else { return self.transport.send(req) };
         let known = self.own.lock().unwrap_or_else(|e| e.into_inner()).get(host).cloned();
         let transport = match known {
             Some(transport) => transport,
@@ -1189,6 +1211,10 @@ impl Client {
         if !secure && self.credentials.is_some() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("ctrs: not sending {registry}'s credentials to its token realm {realm}: not https"));
+            if scope.is_none() {
+                // A login is asked whether they are right.
+                return Err(Error::Certificates(format!("the registry has them checked at {realm}, over plain HTTP: they were not sent")));
+            }
         }
         let creds = self.credentials.as_ref().filter(|_| secure);
         let resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
@@ -1321,7 +1347,7 @@ impl Client {
     pub fn login(&self, server: &str) -> Result<(), Error> {
         let host = server.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or_default();
         let host = if host.is_empty() || host == "index.docker.io" || host == "docker.io" { "registry-1.docker.io" } else { host };
-        let base = format!("{}://{host}", if crate::reference::is_local(host) { "http" } else { "https" });
+        let base = self.base_of(host).unwrap_or_else(|| format!("{}://{host}", if crate::reference::is_local(host) { "http" } else { "https" }));
         let url = format!("{base}/v2/");
         let resp = self.send(host, Request::get(url.clone()))?;
         match resp.status {
@@ -1357,7 +1383,7 @@ impl Client {
     }
 
     fn push_until(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress), cancel: &Cancel) -> Result<(String, u64), Error> {
-        let base = target.api_base();
+        let base = self.api_base(target);
         let repo = &target.repository;
         let mut note = None;
         let upload = match image.root.as_deref() {
@@ -1959,7 +1985,7 @@ mod tests {
     }
 
     fn test_client() -> Client {
-        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     fn blob() -> (Vec<u8>, String) {

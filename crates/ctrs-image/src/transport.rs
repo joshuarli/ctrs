@@ -35,7 +35,7 @@ const STALL: Duration = Duration::from_secs(60);
 const ANSWER: Duration = Duration::from_secs(600);
 
 use crate::cancel::{Cancel, RegisteredBody};
-use crate::http_client::{HttpResponse, Outgoing, Proxies, ProxyUrl, SendError, TlsSettings, Tunnel};
+use crate::http_client::{HttpResponse, Outgoing, Proxies, ProxyUrl, SendError, TlsSettings, TlsVerification, Tunnel};
 use crate::registry::Error;
 
 pub(crate) enum Body {
@@ -212,6 +212,18 @@ impl Transport {
         .clone()
     }
 
+    /// The shared transport that checks no certificate.
+    fn unchecked() -> Result<Transport, Error> {
+        static T: std::sync::OnceLock<Transport> = std::sync::OnceLock::new();
+        if let Some(transport) = T.get() {
+            return Ok(transport.clone());
+        }
+        let mut settings = TlsSettings::default();
+        settings.verification = TlsVerification::Skip;
+        let made = Transport::with_tls(&settings)?;
+        Ok(T.get_or_init(|| made).clone())
+    }
+
     /// A transport that trusts and presents what `settings` add.
     pub fn with_tls(settings: &TlsSettings) -> Result<Transport, Error> {
         Ok(Transport::with(Some(settings.client_config().map_err(Error::Http)?), CONNECT, STALL))
@@ -246,6 +258,11 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
     let mut body = req.body;
 
     for _ in 0..=H12_MAX_REDIRECTS {
+        // Only a host that was set as insecure: not one that it names for
+        // its tokens or redirects to.
+        let unchecked = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && crate::insecure::is_set(url[8..].split(['/', '?', '#']).next().unwrap_or_default());
+        let unchecked = if unchecked { Some(Transport::unchecked()?) } else { None };
+        let h12 = unchecked.as_ref().map_or(h12, |t| &t.0);
         let hmethod = http::Method::from_bytes(method.as_bytes()).map_err(|_| Error::Http(format!("unsupported method {method}")))?;
         let mut builder = http::Request::builder().method(hmethod).uri(&url);
         for (k, v) in &headers {

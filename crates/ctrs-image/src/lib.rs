@@ -8,6 +8,7 @@ pub mod cancel;
 pub mod http_client;
 pub mod reference;
 mod transport;
+pub mod insecure;
 pub mod registry;
 pub mod store;
 pub mod tags;
