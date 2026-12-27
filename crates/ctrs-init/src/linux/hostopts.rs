@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ctrs_proto::StrList;
 
@@ -285,10 +286,13 @@ pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
         let meta = fs::metadata(&d.host).map_err(|e| gather_error(&d.host, errno_text(&e)))?;
         let mut found = Vec::new();
         if meta.is_dir() {
-            walk(Path::new(&d.host), Path::new(&d.container), &mut found)?;
+            if !walk(Path::new(&d.host), Path::new(&d.container), Instant::now() + LONGEST_WALK, &mut found) {
+                return Err(gather_error(&d.host, "too many files in it to look for devices"));
+            }
         } else if meta.file_type().is_char_device() || meta.file_type().is_block_device() {
             found.push((d.container.clone(), meta));
-        } else {
+        }
+        if found.is_empty() {
             return Err(gather_error(&d.host, "not a device node"));
         }
         for (target, m) in found {
@@ -302,18 +306,30 @@ pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     Ok((nodes, rules))
 }
 
-/// Device nodes under `host`, each with its path under `container`.
-fn walk(host: &Path, container: &Path, out: &mut Vec<(String, fs::Metadata)>) -> io::Result<()> {
-    for e in fs::read_dir(host).map_err(|e| gather_error(&host.to_string_lossy(), errno_text(&e)))?.flatten() {
-        let Ok(m) = fs::metadata(e.path()) else { continue };
+/// How long a folder may be searched for devices: /dev takes a few
+/// milliseconds. The agent looks while every other command waits, and
+/// `--device /` held them up for 13 seconds.
+const LONGEST_WALK: Duration = Duration::from_secs(1);
+
+/// Device nodes under `host`, each with its path under `container`. Links are
+/// left out, as in Docker: `/dev/fd` leads to /proc, whose links go round.
+/// False if that isn't done by `until`.
+fn walk(host: &Path, container: &Path, until: Instant, out: &mut Vec<(String, fs::Metadata)>) -> bool {
+    for e in fs::read_dir(host).into_iter().flatten().flatten() {
+        if Instant::now() > until {
+            return false;
+        }
+        let Ok(m) = e.metadata() else { continue };
         let target = container.join(e.file_name());
         if m.is_dir() {
-            walk(&e.path(), &target, out)?;
+            if !walk(&e.path(), &target, until, out) {
+                return false;
+            }
         } else if m.file_type().is_char_device() || m.file_type().is_block_device() {
             out.push((target.to_string_lossy().into_owned(), m));
         }
     }
-    Ok(())
+    true
 }
 
 /// Makes the device nodes in the container (relative paths looked up

@@ -1099,6 +1099,37 @@ fn a_file_that_is_not_utf_8_is_read() {
     });
 }
 
+/// A folder of devices was searched through its links. `--device /dev` led by
+/// way of /dev/fd to /proc and round for ever, in the one process that every
+/// command waits for.
+#[test]
+fn a_folder_of_devices_is_searched_without_its_links() {
+    in_namespaces("a_folder_of_devices_is_searched_without_its_links", |daemon, scratch| {
+        let (devices, empty) = (scratch.join("devices"), scratch.join("empty"));
+        std::fs::create_dir_all(devices.join("sub")).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        let null = devices.join("sub/null");
+        std::fs::write(&null, "").unwrap();
+        mount("/dev/null", null.to_str().unwrap(), "", libc::MS_BIND, "");
+        for name in ["one", "two", "sub/three"] {
+            std::os::unix::fs::symlink(&devices, devices.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink("sub/null", devices.join("link")).unwrap();
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let script = "[ -c /d/sub/null ] && [ ! -e /d/one ] && [ ! -e /d/link ] && exit 7";
+        let with = |folder: &Path| spec(script, "").replace(r#""NetworkMode""#, &format!(r#""Devices":[{{"PathOnHost":"{}","PathInContainer":"/d","CgroupPermissions":"rwm"}}],"NetworkMode""#, folder.display()));
+        a.ok("POST", "/containers/create?name=web", &with(&devices));
+        a.ok("POST", "/containers/web/start", "");
+        let ended = a.ok("POST", "/containers/web/wait", "");
+        assert!(ended.contains(r#""StatusCode":7"#), "{ended}");
+        a.ok("POST", "/containers/create?name=none", &with(&empty));
+        let (status, told) = a.request("POST", "/containers/none/start", b"").unwrap();
+        assert!(status == 500 && told.contains("not a device node"), "{told}");
+        a.stop();
+    });
+}
+
 /// `ip netns exec` gives a program a /sys without the cgroup tree, and the
 /// agent mounts it with the options that process 1's mounts show. One of those
 /// at a folder whose name is not UTF-8 kept the engine from starting.
