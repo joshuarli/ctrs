@@ -2549,6 +2549,14 @@ mod tests {
         assert_eq!(got.iter().map(|f| (f.0, f.2, f.3[0])).collect::<Vec<_>>(), [(F_HEADERS, 7, 0x88), (F_HEADERS, 7, 0x89)]);
     }
 
+    /// As little room to write ahead as macOS gives a Unix socket.
+    fn small_buffer(s: &UnixStream) {
+        let size: libc::c_int = 4096;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        let r = unsafe { libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const size).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+        assert_eq!(r, 0);
+    }
+
     /// A client that is killed while it is behind with a build's output
     /// leaves no window to send in, ever.
     #[test]
@@ -2557,6 +2565,9 @@ mod tests {
         let engine: Arc<Engine> = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
         let (mut client, sock) = UnixStream::pair().unwrap();
         let (mut builder, backend) = UnixStream::pair().unwrap();
+        for end in [&client, &sock, &builder, &backend] {
+            small_buffer(end);
+        }
         let (done, relay) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(grpc(&engine, Vec::new(), sock, backend));
@@ -2567,9 +2578,9 @@ mod tests {
         seen.preface().unwrap();
         while seen.frame().unwrap().is_some_and(|f| f.ftype != F_HEADERS) {}
         builder.write_all(&h2_frame(F_HEADERS, FL_END_HEADERS, 1, &[0x88])).unwrap();
-        for _ in 0..5 {
-            builder.write_all(&h2_frame(F_DATA, 0, 1, &[0; OUT_FRAME])).unwrap();
-        }
+        // Beside what the client reads, as BuildKit does: it can't write it
+        // all until the client has read some. The last of it goes nowhere.
+        std::thread::spawn(move || (0..5).try_for_each(|_| builder.write_all(&h2_frame(F_DATA, 0, 1, &[0; OUT_FRAME]))));
         let mut seen = FrameReader::new(client.try_clone().unwrap(), Vec::new());
         let mut got = 0;
         while got < 3 * OUT_FRAME {
