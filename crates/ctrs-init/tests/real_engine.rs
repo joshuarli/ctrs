@@ -149,6 +149,54 @@ fn a_killed_engine_has_what_a_container_said() {
     });
 }
 
+/// A folder given with `-v` and deleted since is made again at each start,
+/// whoever starts the container; the start was refused.
+#[test]
+fn a_folder_that_has_gone_is_made_again() {
+    in_namespaces("a_folder_that_has_gone_is_made_again", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let folder = |name: &str| scratch.join(name).join("deep");
+        let binds = format!(r#""Binds":["{}:/s"]"#, folder("binds").display());
+        let mounts = format!(r#""Mounts":[{{"Type":"bind","Source":"{}","Target":"/s","BindOptions":{{"CreateMountpoint":true}}}}]"#, folder("mounts").display());
+        for (name, mounted) in [("binds", binds), ("mounts", mounts)] {
+            let always = format!(r#""RestartPolicy":{{"Name":"always"}},{mounted}"#);
+            a.ok("POST", &format!("/containers/create?name={name}"), &spec("trap exit TERM; echo > /s/ran; while :; do sleep 0.1; done", "").replace(r#""Binds":["v:/v"]"#, &always));
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        }
+        let ran = |name: &str| {
+            let started = Instant::now();
+            while !folder(name).join("ran").exists() {
+                assert!(started.elapsed() < WAIT, "{name} did not run");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for name in ["binds", "mounts"] {
+            ran(name);
+            a.ok("POST", &format!("/containers/{name}/stop?t=0"), "");
+            std::fs::remove_dir_all(scratch.join(name)).unwrap();
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+            ran(name);
+        }
+        a.stop();
+        for name in ["binds", "mounts"] {
+            std::fs::remove_dir_all(scratch.join(name)).unwrap();
+        }
+        let a = Engine::start(daemon, scratch, "a");
+        for name in ["binds", "mounts"] {
+            ran(name);
+            a.ok("POST", &format!("/containers/{name}/stop?t=0"), "");
+            // Something else on the way there: the start says so.
+            std::fs::remove_dir_all(scratch.join(name)).unwrap();
+            std::fs::write(scratch.join(name), "").unwrap();
+            let (status, said) = a.request("POST", &format!("/containers/{name}/start"), b"").unwrap();
+            assert!(status == 500 && said.contains("error while creating mount source path"), "{status} {said}");
+            a.ok("DELETE", &format!("/containers/{name}"), "");
+        }
+        a.stop();
+    });
+}
+
 /// `--restart always` starts a container with the engine after a
 /// `docker stop` too, and from then on after each exit; it did not come back
 /// from its first exit.

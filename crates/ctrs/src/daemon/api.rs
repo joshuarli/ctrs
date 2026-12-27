@@ -2384,6 +2384,13 @@ pub(super) fn shared_source(guest: &str) -> Option<&str> {
     guest.strip_prefix(MAC_ROOT).filter(|rest| !MAC_ROOT.is_empty() && rest.starts_with('/'))
 }
 
+/// Makes a bind's missing source at `path`, which the client gave as `given`.
+/// A link to nowhere or a file on the way there fails, in moby's words.
+pub(super) fn make_bind_source(path: &std::path::Path, given: &str) -> Result<(), Error> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| Error::Io(io::Error::new(e.kind(), format!("error while creating mount source path '{given}': mkdir {given}: {}", crate::docker_client::errno_text(&e)))))
+}
+
 /// Where the engine host keeps a bind's source, for the daemon to look at:
 /// the Mac's path under the shares, and on a Linux host the path itself.
 pub(super) fn host_source(guest: &str) -> Option<&str> {
@@ -2481,11 +2488,11 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                     if !create_missing {
                         return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")));
                     }
-                    // A link to nowhere, or a file on the way there: in moby's words.
-                    std::fs::create_dir_all(p).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("error while creating mount source path '{src}': mkdir {src}: {}", crate::docker_client::errno_text(&e)))))?;
+                    make_bind_source(p, src)?;
                 }
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src), flag(&bind_flags(false))));
+                // Each start makes it again.
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src), flag(&bind_flags(create_missing))));
                 out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": "", "RW": !ro, "Propagation": propagation}));
             }
             "volume" => {

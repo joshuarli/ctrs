@@ -3626,6 +3626,15 @@ impl Engine {
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
+        // Made here and not by the guest, so that on a Mac the user has it.
+        for b in spec.bind_sources().filter(|b| b.made_when_missing) {
+            if let Some(path) = super::api::host_source(b.guest).map(std::path::Path::new).filter(|p| !p.exists())
+                && let Err(e) = super::api::make_bind_source(path, b.given)
+            {
+                self.fail_start(&id, &spec, &e, prior);
+                return Err(e);
+            }
+        }
         let starting = Starting::begin(&self.events, &self.announced, &id);
         let mut hostname = if spec.hostname.is_empty() { id[..12].to_owned() } else { spec.hostname.clone() };
         let mut domainname = spec.domainname.clone();
