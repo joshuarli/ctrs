@@ -106,6 +106,12 @@ impl Plug {
     pub fn bridge_has_ipv4(&self) -> bool {
         !self.no_ipv4 && !self.bridge_no_ipv4
     }
+
+    /// Whether an endpoint with these gateways has a way out of its network,
+    /// as moby's `hasExternalAccess` asks before it forwards lookups.
+    pub fn leads_out(&self, gateway: [u8; 4], v6: Option<Ip6>) -> bool {
+        !self.internal && ((!self.no_ipv4 && gateway != [0; 4]) || v6.is_some_and(|v| v.has_gateway()))
+    }
 }
 
 /// What an endpoint asks of its interface in the container: its name and
@@ -221,8 +227,9 @@ fn install_nat(nat: Nat) -> io::Result<()> {
     let bridges: Vec<String> = made.iter().map(|m| m.name.clone()).collect();
     let subnets: Vec<([u8; 4], u8)> = made.iter().filter_map(|m| m.subnet).collect();
     let unmasked: Vec<([u8; 4], u8)> = made.iter().filter_map(|m| m.unmasked).collect();
+    let dns: Vec<netlink::DnsPorts> = made.iter().filter_map(|m| m.dns.clone()).collect();
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
-    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, &subnets, &unmasked, local);
+    let install = |local: Option<&[[u8; 4]]>| netlink::install_nat_from(nat.uplink, HOST_ADDR, HOST_RELAY_PORT, nat.redirect, &nat.dnat, nat.gateway, &bridges, &subnets, &unmasked, &dns, local);
     let r = if any_addr && NO_FIB4.load(Ordering::Relaxed) {
         install(Some(&local_addrs()))
     } else {
@@ -584,7 +591,7 @@ impl Bridges {
         netlink::create_bridge(&mut nl, name)?;
         let mut made = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
         made.retain(|m| m.name != name);
-        made.push(MadeBridge { name: name.to_owned(), subnet: gateway.map(|g| (subnet_of(g, prefix), prefix)), unmasked });
+        made.push(MadeBridge { name: name.to_owned(), subnet: gateway.map(|g| (subnet_of(g, prefix), prefix)), unmasked, dns: None });
         drop(made);
         let index = netlink::index_of(name)?;
         if let Some(g) = gateway {
@@ -702,6 +709,17 @@ struct MadeBridge {
     name: String,
     subnet: Option<([u8; 4], u8)>,
     unmasked: Unmasked,
+    /// Linux host: where the DNS server for its gateway's address listens.
+    dns: Option<netlink::DnsPorts>,
+}
+
+/// Linux host: DNS to port 53 of `gateway`, `bridge`'s own address, that comes
+/// in by it goes to the agent's sockets there from now on.
+pub fn redirect_dns(bridge: &str, gateway: [u8; 4], udp: u16, tcp: u16) -> io::Result<()> {
+    if let Some(m) = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|m| m.name == bridge) {
+        m.dns = Some(netlink::DnsPorts { bridge: bridge.to_owned(), gateway, udp, tcp });
+    }
+    refresh_nat()
 }
 
 /// Every bridge this agent brought up, for `remove_bridges`.
@@ -732,6 +750,11 @@ pub fn remove_host_network() {
 pub const GW_PRIORITY: &str = "gwpriority";
 /// `netname=<network>`: the network's name, the last key of that choice.
 pub const NETWORK: &str = "netname";
+
+/// The network's name, when the host says it.
+pub fn network_name(opts: ctrs_proto::StrList<'_>) -> Option<&str> {
+    ctrs_proto::net_opts::values(opts, NETWORK).next()
+}
 
 /// One of a container's endpoints, as the default-gateway choice sees it:
 /// where it is, the network it is on, its priority, and the gateways it has.
@@ -1068,11 +1091,15 @@ pub fn attach_extra(bridges: &mut Bridges, id: &str, pid: libc::pid_t, ifname: &
 /// container's names registered there.
 pub fn extra_dns(dns: &mut super::dns::Dns, pid: libc::pid_t, n: &ctrs_proto::NetSpec<'_>) -> io::Result<()> {
     let plug = Plug::from_opts(n.opts);
+    let external = plug.leads_out(n.gateway, Ip6::from_opts(n.opts));
+    if let Some(name) = network_name(n.opts) {
+        dns.network(n.bridge, name);
+    }
     if plug.bridge_has_ipv4() && n.gateway != [0; 4] {
-        dns.serve(n.bridge, n.gateway)?;
+        dns.serve(n.bridge, n.gateway, external)?;
     }
     let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
-    dns.serve_in(&ns, pid, n.ip, n.bridge)?;
+    dns.serve_in(&ns, pid, n.ip, n.bridge, external)?;
     if !plug.no_ipv4 {
         dns.register(n.bridge, n.dns_names.iter(), n.ip);
     }
@@ -1249,6 +1276,52 @@ mod tests {
             let _ = stop_rx.recv();
         });
         (id_rx.recv().expect("the resident thread's id"), stop_tx)
+    }
+
+    /// The embedded DNS is where resolv.conf says, and leaves port 53 of
+    /// every address to a DNS server in the container, as Docker's does. An
+    /// engine run in the container doesn't take it away. Needs root.
+    #[test]
+    fn embedded_dns_leaves_port_53_to_the_container() {
+        use std::io::{Read as _, Write as _};
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for network namespaces");
+            return;
+        }
+        let ns = scratch_netns();
+        let mut dns = super::super::dns::Dns::default();
+        dns.register("ctrs1", ["web"].iter(), [10, 5, 0, 3]);
+        netlink::in_netns(&ns, sys::loopback_up).unwrap();
+        dns.serve_in(&ns, 42, [10, 5, 0, 2], "ctrs1", true).unwrap();
+        netlink::in_netns(&ns, || netlink::install_nat_from(9, HOST_ADDR, HOST_RELAY_PORT, false, &[], [0; 4], &[], &[], &[], &[], None)).expect("an engine in the container");
+        let (_udp, _tcp, client, mut conn) = netlink::in_netns(&ns, || {
+            let any = ("0.0.0.0", 53);
+            let client = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            client.connect(("127.0.0.11", 53))?;
+            let conn = std::net::TcpStream::connect(("127.0.0.11", 53))?;
+            Ok((std::net::UdpSocket::bind(any).expect("UDP 53 is free"), std::net::TcpListener::bind(any).expect("TCP 53 is free"), client, conn))
+        })
+        .unwrap();
+        let query = b"\0\x07\x01\0\0\x01\0\0\0\0\0\0\x03web\0\0\x01\0\x01";
+        let mut answers = Vec::new();
+        client.send(query).unwrap();
+        conn.write_all(&[&[0, query.len() as u8][..], query].concat()).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        client.set_nonblocking(true).unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut buf = [0; 512];
+        while answers.len() < 2 {
+            assert!(std::time::Instant::now() < end, "answered: {answers:?}");
+            let fds: Vec<_> = dns.fds().map(|(fd, _)| fd).collect();
+            for fd in fds {
+                dns.on_ready(fd, &[]);
+            }
+            for n in [client.recv(&mut buf).ok(), conn.read(&mut buf).ok()].into_iter().flatten() {
+                assert!(buf[..n].ends_with(&[10, 5, 0, 3]), "{:?}", &buf[..n]);
+                answers.push(n);
+            }
+        }
     }
 
     /// Plugs the container whose first process is `pid` into network

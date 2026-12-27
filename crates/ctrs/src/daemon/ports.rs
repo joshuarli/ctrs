@@ -38,9 +38,14 @@ const DIAL_WAIT: Duration = Duration::from_secs(5);
 type DialSender = std::sync::mpsc::SyncSender<ctrs_vmm::VsockStream>;
 static DIALS: Mutex<BTreeMap<[u8; 16], DialSender>> = Mutex::new(BTreeMap::new());
 static DIAL_READS: AtomicUsize = AtomicUsize::new(0);
-/// A UDP client quiet this long has its session closed, as conntrack does.
-const UDP_IDLE: Duration = Duration::from_secs(60);
-const TCP_IDLE: Duration = Duration::from_secs(300);
+/// A UDP session with no datagram either way for this long is closed, as by
+/// Docker's proxy.
+const UDP_IDLE: Duration = Duration::from_secs(90);
+/// How long a client that says nothing is kept once the container has ended
+/// its side. Clients with a pool of connections often see that only when they
+/// next want to use one. Until then a connection may be quiet for as long as
+/// it likes, as with Docker.
+const TCP_ENDED: Duration = Duration::from_secs(300);
 const MAX_TCP_SESSIONS: usize = 1024;
 static TCP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Connections from other machines (a port published on 0.0.0.0 is open
@@ -212,6 +217,15 @@ pub struct Binding {
     pub host_ip: String,
     /// 0 asks for any free port; the chosen one is reported once bound.
     pub host_port: u16,
+    /// The last of a range that the first free port is taken from
+    /// (`-p 9100-9110:80`), 0 when `host_port` is the only one.
+    #[serde(default, skip_serializing_if = "no_range")]
+    pub host_port_end: u16,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn no_range(end: &u16) -> bool {
+    *end == 0
 }
 
 /// A running forward for one container; dropping it closes every listener.
@@ -304,8 +318,8 @@ fn relays_too(ip: &str) -> bool {
 }
 
 /// A listening socket bound to `addr`, as [`bound_socket`] binds it.
-fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
-    let sock = bound_socket(addr, udp)?;
+fn bind_socket(addr: SocketAddr, udp: bool, not_yet_here: bool) -> io::Result<OwnedFd> {
+    let sock = bound_socket(addr, udp, not_yet_here)?;
     // SAFETY: listen on a bound stream socket we own.
     if !udp && unsafe { libc::listen(sock.as_raw_fd(), 1024) } != 0 {
         return Err(io::Error::last_os_error());
@@ -315,8 +329,9 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
 
 /// A socket bound to `addr`; an IPv6 one with IPV6_V6ONLY, so `[::]:port`
 /// sits beside `0.0.0.0:port` (as Docker binds both) instead of clashing
-/// with it, and serves IPv6 alone.
-fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
+/// with it, and serves IPv6 alone. `not_yet_here` is for an address the
+/// machine is about to have.
+fn bound_socket(addr: SocketAddr, udp: bool, not_yet_here: bool) -> io::Result<OwnedFd> {
     let (family, ty) = (if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET }, if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM });
     // SAFETY: plain socket creation; owned at once.
     let fd = unsafe { libc::socket(family, ty, 0) };
@@ -343,6 +358,12 @@ fn bound_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
     if addr.is_ipv6() && set(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    if not_yet_here {
+        if addr.is_ipv6() { set(libc::IPPROTO_IPV6, libc::IPV6_FREEBIND) } else { set(libc::IPPROTO_IP, libc::IP_FREEBIND) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = not_yet_here;
     // SAFETY: the sockaddr storage is filled for `addr`'s family and sized to match.
     let (storage, len) = sockaddr_of(addr);
     if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
@@ -370,7 +391,7 @@ fn shares_port(addr: SocketAddr) -> bool {
     };
     other_form.into_iter().any(|mut other| {
         other.set_port(addr.port());
-        matches!(bound_socket(other, false), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        matches!(bound_socket(other, false, false), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
     })
 }
 
@@ -493,63 +514,83 @@ fn holder_in(lsof: &str) -> Option<String> {
 /// Sockets bound for bindings: (binding, host address, host port, socket).
 type BoundSockets<S> = Vec<(Binding, String, u16, S)>;
 
-/// Binds every address of every binding, or none: the first clash fails
-/// in Docker's words, naming the program that has the port when it is not
-/// ctrs.
-fn bind_all(bindings: &[Binding]) -> io::Result<(BoundSockets<TcpListener>, BoundSockets<UdpSocket>)> {
-    let mut listeners = Vec::with_capacity(bindings.len());
-    let mut udp = Vec::new();
-    for b in bindings {
-        // A port picked by the kernel (0) is picked once: the `::` listener
-        // takes the one 0.0.0.0 got.
-        let mut port = b.host_port;
-        for (ip, required) in listen_addrs(b) {
-            let addr = host_addr(&ip, port)?;
-            let taken = |e: io::Error| {
-                if e.kind() == io::ErrorKind::AddrInUse {
-                    let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
-                    // Docker's words, then who has the port when it is not ctrs.
-                    let by = holder(b.host_port, b.proto == "udp").map(|name| format!(" (in use by {name})")).unwrap_or_default();
-                    io::Error::new(e.kind(), format!("Bind for {shown}:{} failed: port is already allocated{by}", b.host_port))
-                } else {
-                    e
-                }
-            };
-            let bound = if b.proto != "udp" && port != 0 && shares_port(addr) {
-                Err(io::Error::from(io::ErrorKind::AddrInUse))
-            } else {
-                bind_socket(addr, b.proto == "udp")
-            };
-            let sock = match bound {
-                Ok(s) => s,
-                Err(e) if required => return Err(taken(e)),
-                // No IPv6 on this host, or `::` of this port held by something
-                // else: IPv4 alone, as Docker does without IPv6.
-                Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
-                    continue;
-                }
-            };
-            if b.proto == "udp" {
-                let s = UdpSocket::from(sock);
-                s.set_nonblocking(true)?;
-                port = s.local_addr()?.port();
-                udp.push((b.clone(), ip, port, s));
-                continue;
-            }
-            let l = TcpListener::from(sock);
-            l.set_nonblocking(true)?;
-            port = l.local_addr()?.port();
-            listeners.push((b.clone(), ip, port, l));
-        }
-    }
-    Ok((listeners, udp))
+/// Every address of a container's bindings, bound but served by nobody yet.
+#[derive(Default)]
+pub struct Bound {
+    listeners: BoundSockets<TcpListener>,
+    udp: BoundSockets<UdpSocket>,
 }
 
-/// Binds every port first (so a clash fails the start cleanly), then starts
-/// one accept thread per listener.
-pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]) -> io::Result<Forwards> {
-    let (mut listeners, mut udp) = bind_all(bindings)?;
+/// Binds every address of every binding, or none: the first clash fails
+/// in Docker's words, naming the program that has the port when it is not
+/// ctrs. `gateways` are the network's own, which a Linux host may have only
+/// once the container is there.
+pub fn bind(bindings: &[Binding], gateways: &[IpAddr]) -> io::Result<Bound> {
+    let mut all = Bound::default();
+    for b in bindings {
+        let mut ports = b.host_port..=b.host_port.max(b.host_port_end);
+        loop {
+            let port = ports.next().expect("a range has a port, and the last one's clash returns");
+            match bind_one(b, port, gateways, &mut all) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !ports.is_empty() => {}
+                r => break r?,
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Binds `b` at `port` on each of its addresses, or on none.
+fn bind_one(b: &Binding, mut port: u16, gateways: &[IpAddr], all: &mut Bound) -> io::Result<()> {
+    let udp = b.proto == "udp";
+    let asked = port;
+    let mut socks = Vec::new();
+    for (ip, required) in listen_addrs(b) {
+        // A port picked by the kernel (0) is picked once: the `::` listener
+        // takes the one 0.0.0.0 got.
+        let addr = host_addr(&ip, port)?;
+        let refused = |e: io::Error| {
+            let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
+            if e.kind() == io::ErrorKind::AddrInUse {
+                // Docker's words, then who has the port when it is not ctrs.
+                let by = holder(asked, udp).map(|name| format!(" (in use by {name})")).unwrap_or_default();
+                io::Error::new(e.kind(), format!("Bind for {shown}:{asked} failed: port is already allocated{by}"))
+            } else {
+                io::Error::new(e.kind(), format!("failed to bind host port {shown}:{asked}/{}: {e}", b.proto))
+            }
+        };
+        let bound = if !udp && port != 0 && shares_port(addr) { Err(io::Error::from(io::ErrorKind::AddrInUse)) } else { bind_socket(addr, udp, gateways.contains(&addr.ip())) };
+        let sock = match bound {
+            Ok(s) => s,
+            Err(e) if required => return Err(refused(e)),
+            // No IPv6 on this host, or `::` of this port held by something
+            // else: IPv4 alone, as Docker does without IPv6.
+            Err(e) => {
+                crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
+                continue;
+            }
+        };
+        // Either type's: `getsockname` and the flag don't look at it.
+        let sock = UdpSocket::from(sock);
+        sock.set_nonblocking(true)?;
+        port = sock.local_addr()?.port();
+        socks.push((ip, port, OwnedFd::from(sock)));
+    }
+    for (ip, port, sock) in socks {
+        if udp {
+            all.udp.push((b.clone(), ip, port, UdpSocket::from(sock)));
+        } else {
+            all.listeners.push((b.clone(), ip, port, TcpListener::from(sock)));
+        }
+    }
+    Ok(())
+}
+
+/// Serves the ports in `bound` for the container at `target_ip`: one accept
+/// thread per listener. They were bound before its program ran, as a port
+/// that can't be had keeps it from running at all.
+pub fn serve(vm: Arc<VmLink>, id: &str, bound: Bound, target_ip: [u8; 4]) -> io::Result<Forwards> {
+    let Bound { mut listeners, mut udp } = bound;
     let mut fw = Forwards { wake: Vec::new(), threads: Vec::new(), kernel: None, nat: None, gateway: None, bound: Vec::new() };
     // On a Linux host the daemon shares the kernel with the containers, so
     // the kernel can rewrite the packets (nftables DNAT) instead of two
@@ -678,13 +719,18 @@ fn publish_nat(vm: &VmLink, id: &str, container_ports: &[u16], target_ip: [u8; 4
 /// One client address's session: a stream into the guest relay.
 struct UdpSession {
     to_guest: std::fs::File,
-    last: Instant,
+    /// The last datagram, whichever way it went.
+    last: Arc<Mutex<Instant>>,
     reader: JoinHandle<()>,
     // Keeps the connection open until the session ends.
     _guest: ctrs_vmm::VsockStream,
 }
 
 impl UdpSession {
+    fn last(&self) -> Instant {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn close(self) {
         // SAFETY: shutting down a socket we own wakes the reader with EOF.
         unsafe { libc::shutdown(self.to_guest.as_raw_fd(), libc::SHUT_RDWR) };
@@ -723,7 +769,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                 // Cap sessions so a source-spoofing flood cannot exhaust
                 // threads and guest connections; drop the oldest to make room.
                 if sessions.len() >= 1024
-                    && let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| *p)
+                    && let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last()).map(|(p, _)| *p)
                         && let Some(s) = sessions.remove(&old) {
                             s.close();
                         }
@@ -735,7 +781,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                 }
             }
             let s = sessions.get_mut(&peer).expect("just inserted");
-            s.last = Instant::now();
+            *s.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let mut frame = Vec::with_capacity(len + 2);
             frame.extend_from_slice(&(len as u16).to_be_bytes());
             frame.extend_from_slice(&buf[..len]);
@@ -744,7 +790,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                     s.close();
                 }
         }
-        let idle: Vec<SocketAddr> = sessions.iter().filter(|(_, s)| s.last.elapsed() >= UDP_IDLE || s.reader.is_finished()).map(|(a, _)| *a).collect();
+        let idle: Vec<SocketAddr> = sessions.iter().filter(|(_, s)| s.last().elapsed() >= UDP_IDLE || s.reader.is_finished()).map(|(a, _)| *a).collect();
         for a in idle {
             if let Some(s) = sessions.remove(&a) {
                 s.close();
@@ -767,6 +813,8 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
     // A clone shares the socket (and its non-blocking mode); a send to a
     // client rarely has to wait, and a dropped reply is UDP's to lose.
     let reply = sock.try_clone()?;
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let replied = last.clone();
     let reader = std::thread::Builder::new().name("ctrs-udp-reply".into()).spawn(move || {
         let mut len = [0u8; 2];
         let mut data = vec![0u8; 65_536];
@@ -775,12 +823,13 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
             if from_guest.read_exact(&mut data[..n]).is_err() {
                 break;
             }
+            *replied.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let _ = reply.send_to(&data[..n], peer);
         }
     })?;
     Ok(UdpSession {
         to_guest,
-        last: Instant::now(),
+        last,
         reader,
         _guest: guest,
     })
@@ -827,8 +876,6 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
     }
 }
 
-/// One client connection: a vsock stream to the agent, the target address,
-/// then bytes both ways until both sides are done.
 /// A vsock stream to the guest relay, already pointed at `ip:port`.
 fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::VsockStream> {
     let guest = vm.connect(RELAY_PORT)?;
@@ -884,14 +931,49 @@ fn reset(client: &TcpStream) {
     unsafe { libc::setsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
 }
 
+/// A connection can be quiet for hours, so only the kernel can tell that its
+/// peer is gone without a word: a machine that sleeps or left the network, or
+/// a container's namespace taken down. It asks after a quiet minute, and gives
+/// up a minute later. This machine's own programs never go like that.
+fn notice_a_lost_peer(sock: &TcpStream) {
+    if sock.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    for (level, option, value) in [(libc::IPPROTO_TCP, IDLE, 60), (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15), (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4), (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)] {
+        let value: libc::c_int = value;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        unsafe { libc::setsockopt(sock.as_raw_fd(), level, option, (&raw const value).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+}
+
+/// Runs `pass`, which moves what a client sends until its end, again each
+/// time the client has been silent for `TCP_ENDED`, for as long as the
+/// container has not ended its side.
+fn until_both_end(container_ended: &AtomicBool, mut pass: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match pass() {
+            // The client's read alone has a timeout, so nothing it sent is lost.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && !container_ended.load(Ordering::Acquire) => {}
+            r => return r,
+        }
+    }
+}
+
+/// One client connection: a vsock stream to the agent, the target address,
+/// then bytes both ways until both sides are done.
 fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
     if refused_recent(ip, port) {
         return Ok(());
     }
     client.set_nonblocking(false)?;
     client.set_nodelay(true)?;
-    client.set_read_timeout(Some(TCP_IDLE))?;
-    client.set_write_timeout(Some(TCP_IDLE))?;
+    // Only `until_both_end` minds it.
+    client.set_read_timeout(Some(TCP_ENDED))?;
+    notice_a_lost_peer(&client);
     // A Linux host reaches the container's address itself.
     if cfg!(target_os = "linux") {
         count(&RELAYS.published_direct);
@@ -903,7 +985,6 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         match open_relay(vm, [0; 4], id) {
             Ok(up) => {
                 count(&RELAYS.published_nat_leg);
-                socket_timeouts(up.fd.as_raw_fd(), TCP_IDLE)?;
                 vsock_buffers(up.fd.as_raw_fd());
                 let r = relay_leg(client, leg, std::fs::File::from(up.fd.try_clone()?), ip, port);
                 // The vsock connection is released on the VM's queue.
@@ -949,21 +1030,25 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         }
     };
     count(&RELAYS.published_vsock);
-    socket_timeouts(guest.fd.as_raw_fd(), TCP_IDLE)?;
+    // Without the limit that `serve_relay_dial` read its token under.
+    socket_timeouts(guest.fd.as_raw_fd(), Duration::ZERO)?;
     vsock_buffers(guest.fd.as_raw_fd());
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut client_read = client.try_clone()?;
     let mut client_write = client;
     let relay_start = Instant::now();
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut to_guest);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut to_guest));
         // Pass the client's half-close on.
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
         r
     })?;
     let down_res = copy_frames(&mut from_guest, &mut client_write);
+    ended.store(true, Ordering::Release);
     if matches!(down_res, Ok(true)) {
         note_refused(ip, port);
     }
@@ -1009,22 +1094,24 @@ fn leg_open(leg: &TcpStream) -> bool {
 /// leg, sent first so the guest has both before it connects), and the
 /// container's bytes back on the leg in frames, as on the framed vsock relay.
 fn relay_leg(client: TcpStream, leg: TcpStream, mut to_guest: std::fs::File, ip: [u8; 4], port: u16) -> io::Result<()> {
-    leg.set_read_timeout(Some(TCP_IDLE))?;
-    leg.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&leg);
     let mut header = [0u8; 6];
     header[..4].copy_from_slice(&ip);
     header[4..].copy_from_slice(&port.to_be_bytes());
     (&leg).write_all(&header)?;
     let start = Instant::now();
     let mut client_read = client.try_clone()?;
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut to_guest);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut to_guest));
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
         r
     })?;
     let (mut leg_read, mut client_write) = (leg, client);
     let down = copy_frames(&mut leg_read, &mut client_write);
+    ended.store(true, Ordering::Release);
     if matches!(down, Ok(true)) {
         note_refused(ip, port);
     }
@@ -1038,17 +1125,19 @@ fn relay_leg(client: TcpStream, leg: TcpStream, mut to_guest: std::fs::File, ip:
 /// each half-close passed on.
 fn relay_tcp(client: TcpStream, guest: TcpStream) -> io::Result<()> {
     guest.set_nodelay(true)?;
-    guest.set_read_timeout(Some(TCP_IDLE))?;
-    guest.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&guest);
     let start = Instant::now();
     let (mut client_read, mut guest_write) = (client.try_clone()?, guest.try_clone()?);
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut guest_write);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut guest_write));
         let _ = guest_write.shutdown(Shutdown::Write);
         r
     })?;
     let (mut guest_read, mut client_write) = (guest, client);
     let down = copy(&mut guest_read, &mut client_write);
+    ended.store(true, Ordering::Release);
     let down_ms = start.elapsed().as_millis();
     let _ = client_write.shutdown(Shutdown::Write);
     let up = up.join();
@@ -1071,14 +1160,16 @@ const SPLICE_PIPE: libc::c_int = 1 << 20;
 fn relay_direct(client: TcpStream, ip: [u8; 4], port: u16) -> io::Result<()> {
     let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), DIRECT_CONNECT)?;
     target.set_nodelay(true)?;
-    target.set_read_timeout(Some(TCP_IDLE))?;
-    target.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&target);
     let (client_read, target_write) = (client.try_clone()?, target.try_clone()?);
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let _ = splice_all(&client_read, &target_write);
+        let _ = until_both_end(&container_ended, || splice_all(&client_read, &target_write));
         let _ = target_write.shutdown(Shutdown::Write);
     })?;
     let _ = splice_all(&target, &client);
+    ended.store(true, Ordering::Release);
     let _ = client.shutdown(Shutdown::Write);
     let _ = up.join();
     Ok(())
@@ -2024,7 +2115,7 @@ mod tests {
     }
 
     fn tcp(host_ip: &str, host_port: u16) -> super::Binding {
-        super::Binding { container_port: 80, proto: "tcp".into(), host_ip: host_ip.into(), host_port }
+        super::Binding { container_port: 80, proto: "tcp".into(), host_ip: host_ip.into(), host_port, host_port_end: 0 }
     }
 
     /// A stand-in for another program's listener, on a port no socket has
@@ -2054,7 +2145,7 @@ mod tests {
     /// program with the port in either family, which on a shared host may
     /// be an unrelated IPv6 listener.
     fn refusal(bindings: &[super::Binding]) -> String {
-        match super::bind_all(bindings) {
+        match super::bind(bindings, &[]) {
             Ok(_) => panic!("{bindings:?} bound beside another listener of the port"),
             Err(e) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
@@ -2090,7 +2181,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(refusal(&[tcp("", p)]), format!("Bind for 0.0.0.0:{p} failed: port is already allocated"));
         }
-        let loopback = std::net::TcpListener::from(super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), false).unwrap());
+        let loopback = std::net::TcpListener::from(super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), false, false).unwrap());
         use std::os::fd::AsRawFd;
         // SAFETY: listen on a fresh bound stream socket.
         assert_eq!(unsafe { libc::listen(loopback.as_raw_fd(), 8) }, 0);
@@ -2101,9 +2192,9 @@ mod tests {
         let _ = client.read(&mut [0u8; 1]);
         drop(client);
         drop(loopback);
-        let (wildcard_bound, _) = super::bind_all(&[tcp("", p)]).expect("the wildcard beside a connection in TIME_WAIT");
+        let wildcard_bound = super::bind(&[tcp("", p)], &[]).expect("the wildcard beside a connection in TIME_WAIT");
         drop(wildcard_bound);
-        super::bind_all(&[tcp("127.0.0.1", p)]).expect("the address beside a connection in TIME_WAIT");
+        super::bind(&[tcp("127.0.0.1", p)], &[]).expect("the address beside a connection in TIME_WAIT");
         if std::net::TcpListener::bind("[::1]:0").is_ok() {
             let loopback6 = stand_in("::1");
             let p = loopback6.local_addr().unwrap().port();
@@ -2111,11 +2202,77 @@ mod tests {
         }
     }
 
+    /// `-p 9100-9110:80`: Docker gives each container the first one free.
+    #[test]
+    fn a_range_for_one_port_gives_the_first_that_is_free() {
+        // Three ports in a row that nobody has now.
+        let first = (0..100)
+            .find_map(|_| {
+                let first = stand_in("127.0.0.1").local_addr().unwrap().port().checked_add(2)? - 2;
+                super::bind(&[tcp("127.0.0.1", first), tcp("127.0.0.1", first + 1), tcp("127.0.0.1", first + 2)], &[]).is_ok().then_some(first)
+            })
+            .expect("three free ports in a row");
+        let range = super::Binding { host_port_end: first + 2, ..tcp("127.0.0.1", first) };
+        let ports = |bound: &super::Bound| bound.listeners.iter().map(|(_, _, port, _)| *port).collect::<Vec<_>>();
+        let a = super::bind(std::slice::from_ref(&range), &[]).unwrap();
+        assert_eq!(ports(&a), [first]);
+        let b = super::bind(&[range.clone(), range.clone()], &[]).unwrap();
+        assert_eq!(ports(&b), [first + 1, first + 2], "two container ports of one range");
+        assert_eq!(refusal(std::slice::from_ref(&range)), format!("Bind for 127.0.0.1:{} failed: port is already allocated", first + 2));
+        drop(a);
+        assert_eq!(ports(&super::bind(&[range], &[]).unwrap()), [first]);
+    }
+
+    /// The address alone says what is wrong with `-p 192.0.2.7:80:80`; a
+    /// network's own gateway is there once its first container is.
+    #[test]
+    fn an_address_that_is_not_here_is_named() {
+        let b = [tcp("192.0.2.7", 0)];
+        let e = super::bind(&b, &[]).map(|_| ()).unwrap_err().to_string();
+        assert!(e.starts_with("failed to bind host port 192.0.2.7:0/tcp: "), "{e}");
+        #[cfg(target_os = "linux")]
+        super::bind(&b, &["192.0.2.7".parse().unwrap()]).map(|_| ()).expect("an address the machine is about to have");
+    }
+
+    /// A pair of connected sockets as `accept` and `connect` make them.
+    fn connection() -> (std::net::TcpStream, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (client, l.accept().unwrap().0)
+    }
+
+    /// A database connection of a pool is quiet for hours. It was cut after
+    /// five minutes, and one that only listens told the container that its
+    /// client was gone.
+    #[test]
+    fn a_quiet_client_is_kept_until_the_container_ends() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let (mut client, relay_side) = connection();
+        relay_side.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let (to_container, mut container) = connection();
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = ended.clone();
+        let up = std::thread::spawn(move || super::until_both_end(&seen, || super::splice_all(&relay_side, &to_container)));
+        for part in [b"one", b"two"] {
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(!up.is_finished(), "a quiet client was cut off");
+            client.write_all(part).unwrap();
+            let mut got = [0; 3];
+            container.read_exact(&mut got).unwrap();
+            assert_eq!(&got, part);
+        }
+        ended.store(true, Ordering::Release);
+        assert!(up.join().unwrap().is_err(), "a client that never closes is let go once the container has");
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+    }
+
     #[test]
     fn published_port_sockets_are_not_inherited_by_children() {
         use std::os::fd::AsRawFd;
         for udp in [false, true] {
-            let sock = super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), udp).unwrap();
+            let sock = super::bound_socket(super::host_addr("127.0.0.1", 0).unwrap(), udp, false).unwrap();
             // SAFETY: fcntl F_GETFD on a descriptor we own.
             let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "udp={udp}");

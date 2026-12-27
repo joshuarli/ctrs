@@ -189,6 +189,37 @@ fn a_new_volume_has_the_images_files_from_the_create_on() {
     });
 }
 
+/// The program ran until it was found that its port is taken, and was killed
+/// then, in the middle of what a database does first.
+#[test]
+fn a_program_whose_port_is_taken_never_runs() {
+    in_namespaces("a_program_whose_port_is_taken_never_runs", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let other = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        let publishes = spec("echo ran > /v/ran; sleep 60", "").replace("\"NetworkMode\":\"none\"", &format!(r#""NetworkMode":"host","PortBindings":{{"80/tcp":[{{"HostPort":"{port}"}}]}}"#));
+        a.ok("POST", "/containers/create?name=web", &publishes);
+        let ran = Path::new(DATA).join("volumes/v/_data/ran");
+        for _ in 0..20 {
+            let (status, said) = a.request("POST", "/containers/web/start", b"").unwrap();
+            assert!(status == 500 && said.contains(&format!("Bind for 0.0.0.0:{port} failed: port is already allocated")), "{status} {said}");
+            assert!(!ran.exists(), "the program ran");
+        }
+        let state = a.ok("GET", "/containers/web/json", "");
+        assert!(state.contains(r#""Status":"created""#) && state.contains(r#""ExitCode":128"#), "{state}");
+        drop(other);
+        a.ok("POST", "/containers/web/start", "");
+        let started = Instant::now();
+        while !ran.exists() {
+            assert!(started.elapsed() < WAIT, "it never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// A program that an exec leaves running holds its output open. The exec
 /// ends all the same, as on Docker, and the program can go on writing. A
 /// health check that leaves one is still a success.

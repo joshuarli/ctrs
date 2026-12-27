@@ -1,23 +1,34 @@
 //! The embedded DNS server for user-defined networks, as Docker has: at
 //! 127.0.0.11:53 inside each container's network namespace (what its
 //! resolv.conf names, as with Docker), and on each bridge's gateway address,
-//! port 53. Container names and aliases on the container's networks resolve
-//! to their addresses (A, and AAAA on an IPv6 network); everything else is
-//! forwarded to the VM's upstream resolver (or the container's own `--dns`
-//! servers) and the answer relayed back. The 127.0.0.11 socket is opened in
-//! the container's namespace by this agent, so no process runs in there.
+//! port 53, over UDP and TCP. Container names and aliases on the container's
+//! networks, with or without `.<network>` after them, resolve to their
+//! addresses (A, and AAAA on an IPv6 network) and those back to the names
+//! (PTR); everything else is forwarded to the VM's upstream resolvers (or the
+//! container's own `--dns` servers) and the answer relayed back. The
+//! 127.0.0.11 sockets are opened in the container's namespace by this agent,
+//! so no process runs in there. They, and those of a Linux host's gateways,
+//! are on ports of their own that nf_tables leads port 53 to, which is left
+//! to whoever serves DNS there.
+//!
+//! The upstreams are asked in their order, each after the one before has
+//! failed or left the query unanswered for `FALLBACK_AFTER`, and the first
+//! good answer counts, from whichever. When none has one the client is told
+//! so (SERVFAIL), as by Docker's. A container that has only `--internal`
+//! networks gets nothing from outside: a lookup is a message to whoever
+//! answers for the name.
 //!
 //! In the VM the upstream is the Mac's resolver for the NAT network, at its
 //! gateway (192.168.64.1). macOS doesn't always answer there: after a
 //! network change, sleep or a VPN, lookups are refused or go unanswered
-//! while the Mac itself resolves fine. So a lookup the gateway refuses, or
-//! leaves unanswered for `FALLBACK_AFTER`, is asked again through the ctrs
+//! while the Mac itself resolves fine. So the last upstream there is the ctrs
 //! daemon on the Mac, over vsock, which asks the Mac's own resolvers
 //! (crates/ctrs/src/daemon/dns.rs). A container's own `--dns` servers are
 //! never second-guessed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -28,10 +39,19 @@ const TTL: u32 = 600;
 /// too, as Docker Desktop's DNS does, for what reads DNS rather than
 /// /etc/hosts: a kind or k3s node's CoreDNS forwards its pods' lookups here.
 const HOST_NAMES: &[&str] = &["host.docker.internal", "host.ctrs.internal", "gateway.docker.internal"];
-/// Forwarded queries not answered within this are dropped.
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
-/// At most this many forwarded queries in flight (each has its own socket);
-/// more are dropped, and the client asks again.
+/// Forwarded queries not answered within this have failed. Resolver libraries
+/// wait five seconds, and would ask again rather than hear of it.
+const FORWARD_TIMEOUT: Duration = Duration::from_millis(4500);
+/// At most this many upstreams for a query, as many as Docker's asks.
+const MAX_UPSTREAMS: usize = 3;
+/// The longest query taken, and the longest message there is.
+const MAX_QUERY: usize = 4096;
+const MAX_MESSAGE: usize = 65_535;
+/// TCP connections to one server, and how long one may do nothing.
+const MAX_CONNS: usize = 64;
+const CONN_IDLE: Duration = Duration::from_secs(10);
+/// At most this many forwarded queries in flight (each has a socket of its
+/// own); more are dropped, and the client asks again.
 const MAX_PENDING: usize = 256;
 /// At most this many of them from one container (or one address on a
 /// bridge), so a container flooding lookups can't take DNS from the rest.
@@ -42,50 +62,119 @@ const RELAY_CONNECT: Duration = Duration::from_millis(250);
 /// After the host failed to take one, lookups aren't relayed for this long:
 /// each would stall the loop for `RELAY_CONNECT` again.
 const RELAY_BACKOFF: Duration = Duration::from_secs(5);
-/// A lookup the VM's resolver hasn't answered within this goes through the
-/// host (VM only). Gateway answers take milliseconds; a slow recursive one
-/// that loses the race is simply replaced by the host's.
+/// A lookup an upstream hasn't answered within this goes to the next one
+/// too. Most answers take milliseconds; a slow recursive one still counts if
+/// it comes first.
 const FALLBACK_AFTER: Duration = Duration::from_secs(1);
-/// Largest reply the host relay may send (a DNS over TCP frame's limit).
-const MAX_RELAYED: usize = 2 + 65_535;
 
 /// Docker's embedded DNS address, inside each container.
 pub const EMBEDDED: [u8; 4] = [127, 0, 0, 11];
 
 struct Server {
     /// The networks whose names it answers: a gateway's one, or every
-    /// network of the container it is in.
-    bridges: Vec<String>,
+    /// network of the container it is in, each with whether it leads out of
+    /// this machine. Names from elsewhere are looked up for a server that
+    /// has one that does.
+    bridges: Vec<(String, bool)>,
     sock: OwnedFd,
-    /// In a container's namespace: (its PID, the address its `--dns`
-    /// servers are kept under). Every query there comes from 127.0.0.1.
-    container: Option<(i32, [u8; 4])>,
+    /// The same port over TCP, for the answers too long for a datagram.
+    tcp: OwnedFd,
+    place: Place,
 }
 
-struct Pending {
+/// Where a [`Server`] answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// On a bridge, at its gateway's address.
+    Gateway([u8; 4]),
+    /// In a container's namespace: its PID, and the address its `--dns`
+    /// servers are kept under. Every query there comes from 127.0.0.1.
+    Container(i32, [u8; 4]),
+}
+
+impl Server {
+    fn is_in(&self, pid: i32) -> bool {
+        matches!(self.place, Place::Container(p, _) if p == pid)
+    }
+
+    fn has(&self, bridge: &str) -> bool {
+        self.bridges.iter().any(|(b, _)| b == bridge)
+    }
+
+    /// Whether names from outside may be asked for from this machine: not
+    /// for a container that has only `--internal` networks, whose lookups
+    /// would carry out what the network keeps in.
+    fn external(&self) -> bool {
+        self.bridges.iter().any(|(_, external)| *external)
+    }
+}
+
+/// Who asked, and so where the answer goes.
+#[derive(Clone, Copy)]
+enum Client {
+    /// Over UDP from this address, for an answer of at most so many bytes.
+    Udp(libc::sockaddr_in, usize),
+    /// On the TCP connection with this number.
+    Tcp(u64),
+}
+
+/// A client's TCP connection: `u16 len | message` each way.
+struct Conn {
+    number: u64,
+    sock: OwnedFd,
+    server: RawFd,
+    peer: [u8; 4],
+    input: Vec<u8>,
+    out: Vec<u8>,
+    /// It sends no more queries.
+    ended: bool,
+    used: Instant,
+}
+
+/// Somebody a forwarded query can go to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Upstream {
+    /// A resolver, asked over what the client asked over.
+    Resolver([u8; 4]),
+    /// The host, which asks its own resolvers (in the VM).
+    Host,
+}
+
+/// A forwarded query on its way to one [`Upstream`].
+struct Asked {
     /// Its own socket, connected to the resolver: a fresh source port for
     /// every query, as Docker's embedded DNS does, so one lost or blocked
     /// flow doesn't take the resolver away from every later query, and an
-    /// answer has to guess the port as well as the ID. Once the query goes
-    /// through the host, the vsock stream to it instead.
+    /// answer has to guess the port as well as the ID. Or the vsock stream
+    /// to the host.
     sock: OwnedFd,
-    /// The ID it went out with.
+    /// Over TCP, or to the host: what is still to send, and the reply's
+    /// bytes so far, `u16 len | reply`.
+    stream: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+struct Pending {
+    /// The upstreams that haven't answered: a slow one may still be the first.
+    asked: Vec<Asked>,
+    /// Those to ask when none has answered by `next_at`, or all have failed.
+    next: VecDeque<Upstream>,
+    next_at: Instant,
+    /// The process in whose network namespace to ask, not this one.
+    from: Option<i32>,
+    /// The ID it goes out with.
     our: u16,
     /// Who asked, for `MAX_PER_CLIENT`: the container's address.
     key: [u8; 4],
     /// The server's socket the query came in on.
     server: RawFd,
-    client: libc::sockaddr_in,
+    client: Client,
     id: u16,
     question: Vec<u8>,
     sent: Instant,
-    /// The query as sent (with `our` ID), to send again through the host.
+    /// The query as sent (with `our` ID).
     query: Vec<u8>,
-    /// It may still go through the host: in the VM, asked of the VM's own
-    /// resolver (not `--dns` servers), and not tried there yet.
-    may_relay: bool,
-    /// Sent through the host: the reply's bytes so far, `u16 len | reply`.
-    relayed: Option<Vec<u8>>,
+    /// What an upstream that failed said, for when all of them do.
+    failure: Option<Vec<u8>>,
 }
 
 /// One name's IPv6 addresses, each with its container's IPv4 address.
@@ -94,11 +183,18 @@ type Owned6 = Vec<([u8; 4], [u8; 16])>;
 #[derive(Default)]
 pub struct Dns {
     servers: Vec<Server>,
+    conns: Vec<Conn>,
+    conn_count: u64,
     /// bridge → name (lowercase) → addresses.
     names: HashMap<String, HashMap<String, Vec<[u8; 4]>>>,
     /// bridge → name → (the container's IPv4 address there, its IPv6 one):
     /// the IPv4 address is what `unregister` names the container by.
     names6: HashMap<String, HashMap<String, Owned6>>,
+    /// bridge → each address, with its container's IPv4 one and first name:
+    /// what a reverse lookup is answered with.
+    reverse: HashMap<String, Vec<([u8; 4], IpAddr, String)>>,
+    /// bridge → its network's name.
+    networks: HashMap<String, String>,
     /// Container address → its `--dns` servers, used instead of the VM's.
     clients: HashMap<[u8; 4], Vec<[u8; 4]>>,
     pending: Vec<Pending>,
@@ -114,10 +210,10 @@ pub struct Dns {
     relay_down_until: Option<Instant>,
 }
 
-fn udp_socket() -> io::Result<OwnedFd> {
+fn socket(kind: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: plain socket creation; owned immediately.
     let fd = sys::check(
-        unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) } as _,
+        unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) } as _,
         "dns socket",
     )?;
     // SAFETY: `fd` is fresh and ours.
@@ -149,81 +245,123 @@ fn send_to(fd: RawFd, data: &[u8], to: &libc::sockaddr_in) {
 
 impl Dns {
     /// Starts answering on a bridge's gateway address (once per bridge).
-    pub fn serve(&mut self, bridge: &str, gateway: [u8; 4]) -> io::Result<()> {
-        if self.servers.iter().any(|s| s.container.is_none() && s.bridges.iter().any(|b| b == bridge)) {
+    /// `external`: the network leads out of this machine.
+    ///
+    /// Only what comes in by the bridge is answered: the address is this
+    /// machine's, and others on its network could reach it there too. On a
+    /// Linux host port 53 is left alone, as a DNS server of its own may have
+    /// it, or be published by a container: the firewall leads the bridge's
+    /// queries to a port of ours (`net::redirect_dns`).
+    pub fn serve(&mut self, bridge: &str, gateway: [u8; 4], external: bool) -> io::Result<()> {
+        if self.servers.iter().any(|s| s.place == Place::Gateway(gateway) && s.has(bridge)) {
             return Ok(());
         }
-        let sock = bound(gateway)?;
-        self.servers.push(Server { bridges: vec![bridge.to_owned()], sock, container: None });
+        // A network's bridge name used again, with another subnet.
+        self.servers.retain(|s| !(matches!(s.place, Place::Gateway(_)) && s.has(bridge)));
+        self.forget_unserved();
+        let (sock, tcp) = bound(gateway, if self.relay { 53 } else { 0 }, Some(bridge))?;
+        if !self.relay {
+            super::net::redirect_dns(bridge, gateway, port_of(&sock)?, port_of(&tcp)?)?;
+        }
+        self.servers.push(Server { bridges: vec![(bridge.to_owned(), external)], sock, tcp, place: Place::Gateway(gateway) });
         Ok(())
     }
 
     /// Starts answering at 127.0.0.11:53 in container `pid`'s network
     /// namespace `netns` (lo up) for the names on `bridge`, or adds `bridge`
     /// to the networks its server answers for. `owner` is the address its
-    /// `--dns` servers are kept under (`set_upstream`).
-    pub fn serve_in(&mut self, netns: &std::fs::File, pid: i32, owner: [u8; 4], bridge: &str) -> io::Result<()> {
-        if let Some(s) = self.servers.iter_mut().find(|s| s.container.is_some_and(|(p, _)| p == pid)) {
-            if !s.bridges.iter().any(|b| b == bridge) {
-                s.bridges.push(bridge.to_owned());
+    /// `--dns` servers are kept under (`set_upstream`), `external` as for
+    /// [`Dns::serve`].
+    ///
+    /// The sockets are on other ports there, and the namespace's firewall
+    /// leads port 53 to them, as Docker's does: a DNS server in the container
+    /// could not take port 53 of every address beside them.
+    pub fn serve_in(&mut self, netns: &std::fs::File, pid: i32, owner: [u8; 4], bridge: &str, external: bool) -> io::Result<()> {
+        if let Some(s) = self.servers.iter_mut().find(|s| s.is_in(pid)) {
+            if !s.has(bridge) {
+                s.bridges.push((bridge.to_owned(), external));
             }
             return Ok(());
         }
-        let sock = super::netlink::in_netns(netns, || bound(EMBEDDED))?;
-        self.servers.push(Server { bridges: vec![bridge.to_owned()], sock, container: Some((pid, owner)) });
+        let (sock, tcp) = super::netlink::in_netns(netns, || bound(EMBEDDED, 0, None))?;
+        super::netlink::install_embedded_dns(netns, EMBEDDED, port_of(&sock)?, port_of(&tcp)?)?;
+        self.servers.push(Server { bridges: vec![(bridge.to_owned(), external)], sock, tcp, place: Place::Container(pid, owner) });
         Ok(())
     }
 
     /// Container `pid` left `bridge` (`network disconnect`).
     pub fn leave(&mut self, pid: i32, bridge: &str) {
-        for s in self.servers.iter_mut().filter(|s| s.container.is_some_and(|(p, _)| p == pid)) {
-            s.bridges.retain(|b| b != bridge);
+        for s in self.servers.iter_mut().filter(|s| s.is_in(pid)) {
+            s.bridges.retain(|(b, _)| b != bridge);
         }
     }
 
     /// Container `pid` is gone: its 127.0.0.11 server goes.
     pub fn drop_container(&mut self, pid: i32) {
-        self.servers.retain(|s| !s.container.is_some_and(|(p, _)| p == pid));
-        self.forget_pending();
+        self.servers.retain(|s| !s.is_in(pid));
+        self.forget_unserved();
     }
 
-    /// Forwarded queries whose server is gone go too, so a reused
-    /// descriptor never gets another server's answers.
-    fn forget_pending(&mut self) {
+    /// Forwarded queries and connections whose server is gone go too, so a
+    /// reused descriptor never gets another server's answers.
+    fn forget_unserved(&mut self) {
         let servers = &self.servers;
-        self.pending.retain(|p| servers.iter().any(|s| s.sock.as_raw_fd() == p.server));
+        let there = |fd: RawFd| servers.iter().any(|s| s.sock.as_raw_fd() == fd);
+        self.pending.retain(|p| there(p.server));
+        self.conns.retain(|c| there(c.server));
+    }
+
+    /// The name of the network that `bridge` is for: its containers are
+    /// found by `<name>.<network>` too, and reverse lookups say so.
+    pub fn network(&mut self, bridge: &str, name: &str) {
+        self.networks.insert(bridge.to_owned(), name.to_ascii_lowercase());
     }
 
     pub fn register(&mut self, bridge: &str, names: impl Iterator<Item = impl AsRef<str>>, ip: [u8; 4]) {
         let table = self.names.entry(bridge.to_owned()).or_default();
+        let mut first = None;
         for n in names {
+            first.get_or_insert_with(|| n.as_ref().to_owned());
             let list = table.entry(n.as_ref().to_ascii_lowercase()).or_default();
             if !list.contains(&ip) {
                 list.push(ip);
             }
         }
+        self.register_reverse(bridge, ip, IpAddr::from(ip), first);
     }
 
     /// The IPv6 address of the container that has `owner` on this network.
     pub fn register6(&mut self, bridge: &str, names: impl Iterator<Item = impl AsRef<str>>, owner: [u8; 4], ip: [u8; 16]) {
         let table = self.names6.entry(bridge.to_owned()).or_default();
+        let mut first = None;
         for n in names {
+            first.get_or_insert_with(|| n.as_ref().to_owned());
             let list = table.entry(n.as_ref().to_ascii_lowercase()).or_default();
             if !list.contains(&(owner, ip)) {
                 list.push((owner, ip));
             }
         }
+        self.register_reverse(bridge, owner, IpAddr::from(ip), first);
+    }
+
+    fn register_reverse(&mut self, bridge: &str, owner: [u8; 4], ip: IpAddr, name: Option<String>) {
+        let Some(name) = name else { return };
+        let list = self.reverse.entry(bridge.to_owned()).or_default();
+        list.retain(|(_, at, _)| *at != ip);
+        list.push((owner, ip, name));
     }
 
     /// A removed network's bridge: its server and names go.
     pub fn forget_bridge(&mut self, bridge: &str) {
-        self.servers.retain(|s| s.container.is_some() || !s.bridges.iter().any(|b| b == bridge));
+        self.servers.retain(|s| !(matches!(s.place, Place::Gateway(_)) && s.has(bridge)));
         for s in &mut self.servers {
-            s.bridges.retain(|b| b != bridge);
+            s.bridges.retain(|(b, _)| b != bridge);
         }
         self.names.remove(bridge);
         self.names6.remove(bridge);
-        self.forget_pending();
+        self.reverse.remove(bridge);
+        self.networks.remove(bridge);
+        self.forget_unserved();
     }
 
     /// Where queries from `client` that no container name answers go;
@@ -268,49 +406,48 @@ impl Dns {
             }
             table.retain(|_, list| !list.is_empty());
         }
+        if let Some(list) = self.reverse.get_mut(bridge) {
+            list.retain(|(owner, ..)| *owner != ip);
+        }
     }
 
-    /// Descriptors to poll: each server's, plus each forwarded query's.
-    pub fn fds(&self) -> impl Iterator<Item = RawFd> + '_ {
-        self.servers.iter().map(|s| s.sock.as_raw_fd()).chain(self.pending.iter().map(|p| p.sock.as_raw_fd()))
+    /// Descriptors to poll, and for what: each server's, its clients'
+    /// connections, and each forwarded query's.
+    pub fn fds(&self) -> impl Iterator<Item = (RawFd, libc::c_short)> + '_ {
+        let servers = self.servers.iter().flat_map(|s| [&s.sock, &s.tcp]).map(|fd| (fd.as_raw_fd(), libc::POLLIN));
+        let conns = self.conns.iter().map(|c| (c.sock.as_raw_fd(), if c.ended { 0 } else { libc::POLLIN } | if c.out.is_empty() { 0 } else { libc::POLLOUT }));
+        let asked = self.pending.iter().flat_map(|p| &p.asked).map(|a| {
+            let to_send = a.stream.as_ref().is_some_and(|(out, _)| !out.is_empty());
+            (a.sock.as_raw_fd(), if to_send { libc::POLLOUT } else { libc::POLLIN })
+        });
+        servers.chain(conns).chain(asked)
     }
 
     pub fn owns(&self, fd: RawFd) -> bool {
-        self.fds().any(|f| f == fd)
+        self.fds().any(|(f, _)| f == fd)
     }
 
-    pub fn on_readable(&mut self, fd: RawFd, upstream: &[[u8; 4]]) {
-        let mut buf = [0u8; 1500];
-        if let Some(at) = self.pending.iter().position(|p| p.sock.as_raw_fd() == fd) {
-            if self.pending[at].relayed.is_some() {
-                self.read_relayed(at);
-                return;
+    /// `fd`, one of `fds`, has something of what it was polled for.
+    pub fn on_ready(&mut self, fd: RawFd, upstream: &[[u8; 4]]) {
+        let asked = self.pending.iter().enumerate().find_map(|(at, p)| p.asked.iter().position(|a| a.sock.as_raw_fd() == fd).map(|which| (at, which)));
+        if let Some((at, which)) = asked {
+            if self.pending[at].asked[which].stream.is_some() {
+                self.on_stream(at, which);
+            } else {
+                self.on_datagram(at, which);
             }
-            // A forwarded answer: hand it back to whoever asked.
-            loop {
-                // SAFETY: receiving into a buffer we own.
-                let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED) {
-                    // Nothing listens at the resolver: ask the host now
-                    // rather than wait for the client to give up.
-                    self.relay(at);
-                    break;
-                }
-                if n < 12 {
-                    break;
-                }
-                let msg = &mut buf[..n as usize];
-                let p = &self.pending[at];
-                if u16::from_be_bytes([msg[0], msg[1]]) == p.our && response_matches(msg, p) {
-                    self.answered(at, msg);
-                    break;
-                }
-            }
-            return;
+        } else if let Some(at) = self.conns.iter().position(|c| c.sock.as_raw_fd() == fd) {
+            self.on_conn(at, upstream);
+        } else if let Some(server) = self.servers.iter().position(|s| s.tcp.as_raw_fd() == fd) {
+            self.accept(server);
+        } else if let Some(server) = self.servers.iter().position(|s| s.sock.as_raw_fd() == fd) {
+            self.on_queries(server, upstream);
         }
-        let Some(server) = self.servers.iter().position(|s| s.sock.as_raw_fd() == fd) else {
-            return;
-        };
+    }
+
+    fn on_queries(&mut self, server: usize, upstream: &[[u8; 4]]) {
+        let fd = self.servers[server].sock.as_raw_fd();
+        let mut buf = [0u8; MAX_QUERY];
         loop {
             // SAFETY: sockaddr_in is plain data; recvfrom fills it in.
             let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -321,25 +458,133 @@ impl Dns {
                 break;
             }
             let query = &buf[..n as usize];
-            match self.answer(server, query) {
+            let Some(question) = ctrs_dns::parse_question(query) else { continue };
+            let limit = ctrs_dns::udp_limit(query, question.end);
+            match self.answer(server, query, &question, limit) {
                 Some(reply) => send_to(fd, &reply, &from),
-                None => self.forward(server, query, from, upstream),
+                None => self.forward(server, query, &question, Client::Udp(from, limit), from.sin_addr.s_addr.to_ne_bytes(), upstream),
             }
         }
     }
 
+    /// Takes a client's TCP connections. A server has `MAX_CONNS`: the one
+    /// that has done nothing for longest makes room.
+    fn accept(&mut self, server: usize) {
+        let (listener, server) = (self.servers[server].tcp.as_raw_fd(), self.servers[server].sock.as_raw_fd());
+        loop {
+            // SAFETY: sockaddr_in is plain data; accept4 fills it in.
+            let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
+            // SAFETY: accepting on a listener we own, into buffers we own.
+            let fd = unsafe { libc::accept4(listener, (&mut from as *mut libc::sockaddr_in).cast(), &mut len, libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) };
+            if fd < 0 {
+                return;
+            }
+            if self.conns.iter().filter(|c| c.server == server).count() >= MAX_CONNS
+                && let Some(oldest) = self.conns.iter().enumerate().filter(|(_, c)| c.server == server).min_by_key(|(_, c)| c.used).map(|(at, _)| at)
+            {
+                self.conns.swap_remove(oldest);
+            }
+            self.conn_count += 1;
+            // SAFETY: a fresh descriptor that nothing else owns.
+            let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+            self.conns.push(Conn { number: self.conn_count, sock, server, peer: from.sin_addr.s_addr.to_ne_bytes(), input: Vec::new(), out: Vec::new(), ended: false, used: Instant::now() });
+        }
+    }
+
+    fn on_conn(&mut self, at: usize, upstream: &[[u8; 4]]) {
+        let conn = &mut self.conns[at];
+        if conn.ended && conn.out.is_empty() {
+            // Polled for nothing: it broke.
+            self.conns.swap_remove(at);
+            return;
+        }
+        let number = conn.number;
+        let sent = write_some(&conn.sock, &mut conn.out);
+        let ended = conn.ended || !read_some(&conn.sock, &mut conn.input, 2 + MAX_QUERY);
+        conn.ended = ended;
+        if sent.is_err() {
+            self.conns.swap_remove(at);
+            return;
+        }
+        loop {
+            let Some(at) = self.conns.iter().position(|c| c.number == number) else { return };
+            let conn = &mut self.conns[at];
+            let Some(query) = framed(&conn.input).map(<[u8]>::to_vec) else {
+                // Nothing whole left: done if it can't grow, and nothing is owed.
+                let stuck = conn.input.len() >= 2 + MAX_QUERY;
+                if stuck || (ended && conn.out.is_empty() && !self.pending.iter().any(|p| matches!(p.client, Client::Tcp(n) if n == number))) {
+                    self.conns.swap_remove(at);
+                }
+                return;
+            };
+            conn.input.drain(..2 + query.len());
+            conn.used = Instant::now();
+            let (server, peer) = (conn.server, conn.peer);
+            let Some(server) = self.servers.iter().position(|s| s.sock.as_raw_fd() == server) else { return };
+            let question = (query.len() >= 12).then(|| ctrs_dns::parse_question(&query)).flatten();
+            let Some(question) = question else {
+                self.conns.swap_remove(at);
+                return;
+            };
+            match self.answer(server, &query, &question, MAX_MESSAGE) {
+                Some(reply) => self.reply(self.servers[server].sock.as_raw_fd(), Client::Tcp(number), &reply),
+                None => self.forward(server, &query, &question, Client::Tcp(number), peer, upstream),
+            }
+        }
+    }
+
+    /// Hands `msg` to whoever asked, if still there.
+    fn reply(&mut self, server: RawFd, client: Client, msg: &[u8]) {
+        match client {
+            Client::Udp(to, _) => {
+                if self.servers.iter().any(|s| s.sock.as_raw_fd() == server) {
+                    send_to(server, msg, &to);
+                }
+            }
+            Client::Tcp(number) => {
+                let Some(at) = self.conns.iter().position(|c| c.number == number) else { return };
+                let conn = &mut self.conns[at];
+                conn.out.extend_from_slice(&frame(msg));
+                conn.used = Instant::now();
+                if write_some(&conn.sock, &mut conn.out).is_err() || (conn.ended && conn.out.is_empty() && conn.input.is_empty()) {
+                    self.conns.swap_remove(at);
+                }
+            }
+        }
+    }
+
+    /// The network of `server`'s that has a container called `name`, and what
+    /// it is called there: `name`, or with the network's own name after it.
+    fn find<'a>(&'a self, server: usize, name: &'a str) -> Option<(&'a str, &'a str)> {
+        let has = |bridge: &str, name: &str| self.names.get(bridge).is_some_and(|t| t.contains_key(name)) || self.names6.get(bridge).is_some_and(|t| t.contains_key(name));
+        let bridges = || self.servers[server].bridges.iter().map(|(b, _)| b.as_str());
+        // The first of the server's networks that has the name answers.
+        bridges().find(|b| has(b, name)).map(|b| (b, name)).or_else(|| {
+            bridges().find_map(|b| {
+                let short = name.strip_suffix(self.networks.get(b)?.as_str())?.strip_suffix('.')?;
+                has(b, short).then_some((b, short))
+            })
+        })
+    }
+
     /// Answers a query for a name on this network, or None to forward it.
-    fn answer(&self, server: usize, q: &[u8]) -> Option<Vec<u8>> {
-        let question = ctrs_dns::parse_question(q)?;
+    fn answer(&self, server: usize, q: &[u8], question: &ctrs_dns::Question, limit: usize) -> Option<Vec<u8>> {
         let name = &question.name;
         let qtype = question.record_type;
+        let id = u16::from_be_bytes(q[..2].try_into().ok()?);
+        if qtype == 12 {
+            let ip = ctrs_dns::reverse_address(name)?;
+            return self.servers[server].bridges.iter().find_map(|(b, _)| {
+                let (.., name) = self.reverse.get(b)?.iter().find(|(_, at, _)| *at == ip)?;
+                let whole = self.networks.get(b).map_or_else(|| name.clone(), |network| format!("{name}.{network}"));
+                ctrs_dns::pointer(question, id, &whole, TTL, limit)
+            });
+        }
         let host = vec![super::net::HOST_ADDR];
-        // The first of the server's networks that has the name answers.
-        let bridge = self.servers[server].bridges.iter().find(|b| {
-            self.names.get(*b).is_some_and(|t| t.contains_key(name)) || self.names6.get(*b).is_some_and(|t| t.contains_key(name))
-        });
-        let addrs = bridge.and_then(|b| self.names.get(b)).and_then(|t| t.get(name));
-        let addrs6 = bridge.and_then(|b| self.names6.get(b)).and_then(|t| t.get(name));
+        let found = self.find(server, name);
+        let addrs = found.and_then(|(b, n)| self.names.get(b)?.get(n));
+        let addrs6 = found.and_then(|(b, n)| self.names6.get(b)?.get(n));
         // The host's names answer A with the host's address, and AAAA with
         // no records: the host relay is IPv4 only.
         let addrs = match addrs {
@@ -353,119 +598,147 @@ impl Dns {
         }
         let a: &[[u8; 4]] = if qtype == 1 || qtype == 255 { addrs.map_or(&[], Vec::as_slice) } else { &[] };
         let aaaa: &[([u8; 4], [u8; 16])] = if qtype == 28 || qtype == 255 { addrs6.map_or(&[], Vec::as_slice) } else { &[] };
-        let addresses = a.iter().copied().map(|ip| std::net::IpAddr::V4(ip.into()))
-            .chain(aaaa.iter().map(|(_, ip)| std::net::IpAddr::V6((*ip).into())));
-        ctrs_dns::answer(&question, u16::from_be_bytes(q[..2].try_into().ok()?), addresses, TTL)
+        let addresses = a.iter().copied().map(IpAddr::from).chain(aaaa.iter().map(|(_, ip)| IpAddr::from(*ip)));
+        ctrs_dns::answer(question, id, addresses, TTL, limit)
     }
 
-    fn forward(&mut self, server: usize, q: &[u8], client: libc::sockaddr_in, upstream: &[[u8; 4]]) {
+    /// Asks the upstreams for what no container is called, in their order.
+    fn forward(&mut self, server: usize, q: &[u8], question: &ctrs_dns::Question, client: Client, peer: [u8; 4], upstream: &[[u8; 4]]) {
         let now = Instant::now();
-        self.pending.retain(|p| now.duration_since(p.sent) < FORWARD_TIMEOUT);
-        let key = self.servers[server].container.map_or(client.sin_addr.s_addr.to_ne_bytes(), |(_, owner)| owner);
-        let own = self.clients.get(&key).and_then(|v| v.first()).copied();
+        let s = &self.servers[server];
+        let (key, pid) = match s.place {
+            Place::Gateway(_) => (peer, None),
+            Place::Container(pid, owner) => (owner, Some(pid)),
+        };
+        let own = self.clients.get(&key);
+        // A container that nothing leads out of may still have `--dns`
+        // servers on its own networks: it asks them itself.
+        let from = if s.external() { None } else { pid };
+        let next: VecDeque<Upstream> = match own {
+            Some(own) if s.external() || from.is_some() => own.iter().take(MAX_UPSTREAMS).copied().map(Upstream::Resolver).collect(),
+            _ if !s.external() => VecDeque::new(),
+            _ => {
+                let resolvers = if upstream.is_empty() { &self.host_upstream } else { upstream };
+                resolvers.iter().take(MAX_UPSTREAMS).copied().map(Upstream::Resolver).chain(self.relay.then_some(Upstream::Host)).collect()
+            }
+        };
+        let server = s.sock.as_raw_fd();
         if self.pending.len() >= MAX_PENDING || self.pending.iter().filter(|p| p.key == key).count() >= MAX_PER_CLIENT {
+            // Over TCP nobody asks again.
+            if let (Client::Tcp(_), Some(msg)) = (client, ctrs_dns::servfail(q)) {
+                self.reply(server, client, &msg);
+            }
             return;
         }
-        let Some(question) = ctrs_dns::parse_question(q) else {
-            return;
-        };
-        let end = question.end;
         let Some(our) = random_id() else { return };
-        let mut msg = q.to_vec();
-        let id = u16::from_be_bytes([msg[0], msg[1]]);
-        msg[0..2].copy_from_slice(&our.to_be_bytes());
-        let may_relay = self.relay && own.is_none();
-        let dest = own.or(upstream.first().copied()).or(self.host_upstream.first().copied());
-        // No resolver yet, or it can't be reached: the host, if allowed.
-        let (sock, relayed) = match dest.and_then(|d| ask(d, &msg)) {
-            Some(s) => (s, false),
-            None if may_relay => match self.relay_stream(&msg) {
-                Some(s) => (s, true),
-                None => return,
-            },
-            None => return,
-        };
-        let p = Pending {
-            sock,
-            our,
-            key,
-            server: self.servers[server].sock.as_raw_fd(),
-            client,
-            id,
-            question: q[12..end].to_vec(),
-            sent: now,
-            query: msg,
-            may_relay: may_relay && !relayed,
-            relayed: relayed.then(Vec::new),
-        };
-        self.pending.push(p);
+        let mut query = q.to_vec();
+        let id = u16::from_be_bytes([q[0], q[1]]);
+        query[..2].copy_from_slice(&our.to_be_bytes());
+        self.pending.push(Pending { asked: Vec::new(), next, next_at: now, from, our, key, server, client, id, question: q[12..question.end].to_vec(), sent: now, query, failure: None });
+        self.ask_next(self.pending.len() - 1);
     }
 
-    /// Hands a matching answer to whoever asked, and forgets the query.
-    fn answered(&mut self, at: usize, msg: &mut [u8]) {
-        let p = self.pending.swap_remove(at);
-        msg[0..2].copy_from_slice(&p.id.to_be_bytes());
-        if let Some(s) = self.servers.iter().find(|s| s.sock.as_raw_fd() == p.server) {
-            send_to(s.sock.as_raw_fd(), msg, &p.client);
+    /// Asks the next upstream that can be asked. With none left, and none
+    /// that may still answer, the query has failed.
+    fn ask_next(&mut self, at: usize) {
+        while let Some(next) = self.pending[at].next.pop_front() {
+            let p = &self.pending[at];
+            let tcp = matches!(p.client, Client::Tcp(_));
+            let asked = match next {
+                Upstream::Resolver(ip) => {
+                    let ask = || ask(ip, &p.query, tcp);
+                    match p.from {
+                        None => ask(),
+                        Some(pid) => std::fs::File::open(format!("/proc/{pid}/ns/net")).and_then(|ns| super::netlink::in_netns(&ns, ask)),
+                    }
+                    .ok()
+                }
+                Upstream::Host => {
+                    let query = p.query.clone();
+                    self.relay_stream(&query).map(|sock| Asked { sock, stream: Some((Vec::new(), Vec::new())) })
+                }
+            };
+            if let Some(asked) = asked {
+                let p = &mut self.pending[at];
+                p.asked.push(asked);
+                p.next_at = Instant::now() + FALLBACK_AFTER;
+                return;
+            }
+        }
+        if self.pending[at].asked.is_empty() {
+            self.fail(at);
         }
     }
 
-    /// Sends pending query `at` again, through the host, once.
-    fn relay(&mut self, at: usize) {
-        if !self.pending[at].may_relay {
+    /// Upstream `which` of query `at` won't answer: the next one is asked now.
+    fn lost(&mut self, at: usize, which: usize) {
+        self.pending[at].asked.swap_remove(which);
+        self.ask_next(at);
+    }
+
+    /// Nobody answered query `at`: the client hears so at once rather than
+    /// wait, as from Docker's.
+    fn fail(&mut self, at: usize) {
+        let p = self.pending.swap_remove(at);
+        let Some(mut msg) = p.failure.or_else(|| ctrs_dns::servfail(&p.query)) else { return };
+        msg[..2].copy_from_slice(&p.id.to_be_bytes());
+        self.reply(p.server, p.client, &msg);
+    }
+
+    /// `msg` answers query `at`, or is some upstream's word that it can't,
+    /// which counts only when all have failed.
+    fn answered(&mut self, at: usize, which: usize, mut msg: Vec<u8>) {
+        let p = &mut self.pending[at];
+        const SERVFAIL: u8 = 2;
+        const REFUSED: u8 = 5;
+        if matches!(msg[3] & 15, SERVFAIL | REFUSED) {
+            p.failure = Some(msg);
+            self.lost(at, which);
             return;
         }
-        self.pending[at].may_relay = false;
-        let query = std::mem::take(&mut self.pending[at].query);
-        let stream = self.relay_stream(&query);
-        let p = &mut self.pending[at];
-        p.query = query;
-        if let Some(stream) = stream {
-            p.sock = stream;
-            p.relayed = Some(Vec::new());
-            p.sent = Instant::now();
+        let p = self.pending.swap_remove(at);
+        msg[..2].copy_from_slice(&p.id.to_be_bytes());
+        // A resolver asked over UDP has kept to the client's limit, or sends
+        // more to anyone. The host has the whole answer.
+        if let Client::Udp(_, limit) = p.client
+            && p.asked[which].stream.is_some()
+        {
+            msg = ctrs_dns::fit(msg, 12 + p.question.len(), limit);
+        }
+        self.reply(p.server, p.client, &msg);
+    }
+
+    /// A resolver's datagrams for query `at`.
+    fn on_datagram(&mut self, at: usize, which: usize) {
+        let fd = self.pending[at].asked[which].sock.as_raw_fd();
+        let mut buf = vec![0u8; MAX_MESSAGE];
+        loop {
+            // SAFETY: receiving into a buffer we own.
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                // Nothing listens at the resolver, or no way leads there.
+                if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                    self.lost(at, which);
+                }
+                return;
+            }
+            let msg = &buf[..n as usize];
+            if response_matches(msg, &self.pending[at]) {
+                self.answered(at, which, msg.to_vec());
+                return;
+            }
         }
     }
 
-    /// Reads the host's reply to query `at` as it arrives.
-    fn read_relayed(&mut self, at: usize) {
-        let fd = self.pending[at].sock.as_raw_fd();
-        let mut buf = [0u8; 4096];
-        let mut eof = false;
-        loop {
-            // SAFETY: reading into a buffer we own.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                let got = self.pending[at].relayed.get_or_insert_with(Vec::new);
-                got.extend_from_slice(&buf[..n as usize]);
-                if got.len() > MAX_RELAYED {
-                    eof = true;
-                    break;
-                }
-                continue;
-            }
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
-                break;
-            }
-            eof = true;
-            break;
-        }
-        let got = self.pending[at].relayed.take().unwrap_or_default();
-        match framed_reply(&got) {
-            Some(reply) => {
-                let mut msg = reply.to_vec();
-                let p = &self.pending[at];
-                if msg.len() >= 12 && u16::from_be_bytes([msg[0], msg[1]]) == p.our && response_matches(&msg, p) {
-                    self.answered(at, &mut msg);
-                } else {
-                    self.pending.swap_remove(at);
-                }
-            }
-            // Gone before a whole reply: the client asks again.
-            None if eof => {
-                self.pending.swap_remove(at);
-            }
-            None => self.pending[at].relayed = Some(got),
+    /// Sends the rest of query `at`, or reads the reply as it arrives.
+    fn on_stream(&mut self, at: usize, which: usize) {
+        let Asked { sock, stream: Some((out, got)) } = &mut self.pending[at].asked[which] else { return };
+        let ended = write_some(sock, out).is_err() || !read_some(sock, got, 2 + MAX_MESSAGE);
+        match framed(got).map(<[u8]>::to_vec) {
+            Some(msg) if response_matches(&msg, &self.pending[at]) => self.answered(at, which, msg),
+            Some(_) => self.lost(at, which),
+            None if ended => self.lost(at, which),
+            None => {}
         }
     }
 
@@ -480,9 +753,7 @@ impl Dns {
             return None;
         };
         self.relay_down_until = None;
-        let mut frame = Vec::with_capacity(2 + msg.len());
-        frame.extend_from_slice(&u16::try_from(msg.len()).ok()?.to_be_bytes());
-        frame.extend_from_slice(msg);
+        let frame = frame(msg);
         // A few hundred bytes on a fresh stream: one write, never short.
         // SAFETY: writing a buffer we own to a socket we own.
         if unsafe { libc::write(stream.as_raw_fd(), frame.as_ptr().cast(), frame.len()) } != frame.len() as isize {
@@ -492,27 +763,28 @@ impl Dns {
         Some(stream)
     }
 
-    /// Sends lookups the VM's resolver has left unanswered too long
-    /// through the host. Called on every turn of the agent's loop.
+    /// Asks the next upstream for lookups left unanswered too long, gives up
+    /// on those nobody answers, and closes connections nobody uses. Called
+    /// on every turn of the agent's loop.
     pub fn on_timer(&mut self) {
         let now = Instant::now();
-        for at in 0..self.pending.len() {
+        for at in (0..self.pending.len()).rev() {
             let p = &self.pending[at];
-            if p.may_relay && now.duration_since(p.sent) >= FALLBACK_AFTER {
-                self.relay(at);
+            if now >= p.sent + FORWARD_TIMEOUT {
+                self.fail(at);
+            } else if !p.next.is_empty() && now >= p.next_at {
+                self.ask_next(at);
             }
         }
+        self.conns.retain(|c| now < c.used + CONN_IDLE);
     }
 
     /// Milliseconds until `on_timer` has something to do; -1 for never.
     pub fn timeout_ms(&self) -> i32 {
-        let now = Instant::now();
-        self.pending
-            .iter()
-            .filter(|p| p.may_relay)
-            .map(|p| FALLBACK_AFTER.saturating_sub(now.duration_since(p.sent)).as_millis().min(i32::MAX as u128) as i32)
-            .min()
-            .unwrap_or(-1)
+        let pending = self.pending.iter().map(|p| if p.next.is_empty() { p.sent + FORWARD_TIMEOUT } else { p.next_at.min(p.sent + FORWARD_TIMEOUT) });
+        let conns = self.conns.iter().map(|c| c.used + CONN_IDLE);
+        // Rounded up, or the loop would turn with nothing to do for the last one.
+        pending.chain(conns).min().map_or(-1, |at| at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32)
     }
 }
 
@@ -550,43 +822,112 @@ impl Drop for StartingNames<'_> {
     }
 }
 
-/// A UDP socket connected to `dest`:53 with `msg` sent on it, or None if
-/// it couldn't be sent (no route, the network down).
-fn ask(dest: [u8; 4], msg: &[u8]) -> Option<OwnedFd> {
-    let sock = udp_socket().ok()?;
+/// `msg` on its way to `dest`:53, over TCP or UDP, on a socket of its own.
+fn ask(dest: [u8; 4], msg: &[u8], tcp: bool) -> io::Result<Asked> {
+    let sock = socket(if tcp { libc::SOCK_STREAM } else { libc::SOCK_DGRAM })?;
     let to = sockaddr(dest, 53);
     // Connected, so it only receives datagrams from this resolver.
     // SAFETY: connecting to a valid sockaddr_in.
     if unsafe { libc::connect(sock.as_raw_fd(), (&to as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } != 0 {
-        return None;
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(e);
+        }
+    }
+    if tcp {
+        return Ok(Asked { sock, stream: Some((frame(msg), Vec::new())) });
     }
     // SAFETY: sending a buffer we own on a connected socket.
     if unsafe { libc::send(sock.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) } < 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
-    Some(sock)
+    Ok(Asked { sock, stream: None })
 }
 
-/// The reply in `u16 len | reply`, once all of it is there.
-fn framed_reply(got: &[u8]) -> Option<&[u8]> {
+/// `msg` as it goes over a stream: `u16 len | msg`.
+fn frame(msg: &[u8]) -> Vec<u8> {
+    let len = msg.len().min(MAX_MESSAGE);
+    [&(len as u16).to_be_bytes()[..], &msg[..len]].concat()
+}
+
+/// The message in `u16 len | message`, once all of it is there.
+fn framed(got: &[u8]) -> Option<&[u8]> {
     let len = u16::from_be_bytes([*got.first()?, *got.get(1)?]) as usize;
     got.get(2..2 + len)
 }
 
-/// A UDP socket bound to `ip`:53.
-fn bound(ip: [u8; 4]) -> io::Result<OwnedFd> {
-    let sock = udp_socket()?;
-    let addr = sockaddr(ip, 53);
-    // SAFETY: binding to a valid sockaddr_in.
-    sys::check(
-        unsafe { libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } as _,
-        "dns bind",
-    )?;
-    Ok(sock)
+/// Sends what the socket takes of `out`. An error is the connection's end.
+fn write_some(sock: &OwnedFd, out: &mut Vec<u8>) -> io::Result<()> {
+    while !out.is_empty() {
+        // SAFETY: sending a buffer we own on a socket we own.
+        let n = unsafe { libc::send(sock.as_raw_fd(), out.as_ptr().cast(), out.len(), libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::WouldBlock { Ok(()) } else { Err(e) };
+        }
+        out.drain(..n as usize);
+    }
+    Ok(())
 }
 
+/// Reads what is there into `got`, to `most` bytes in all; false once the
+/// other side sends no more.
+fn read_some(sock: &OwnedFd, got: &mut Vec<u8>, most: usize) -> bool {
+    let mut buf = [0u8; 4096];
+    while got.len() < most {
+        let want = buf.len().min(most - got.len());
+        // SAFETY: reading into a buffer we own.
+        let n = unsafe { libc::read(sock.as_raw_fd(), buf.as_mut_ptr().cast(), want) };
+        if n <= 0 {
+            return n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+        }
+        got.extend_from_slice(&buf[..n as usize]);
+    }
+    true
+}
+
+/// A UDP and a listening TCP socket bound to `ip`:`port` (0: any), which with
+/// `device` take only what comes in by that interface.
+fn bound(ip: [u8; 4], port: u16, device: Option<&str>) -> io::Result<(OwnedFd, OwnedFd)> {
+    let bind = |kind, what| {
+        let sock = socket(kind)?;
+        let addr = sockaddr(ip, port);
+        let set = |opt, value: *const libc::c_void, len: usize| {
+            // SAFETY: `value` points at `len` bytes that outlive the call.
+            unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, opt, value, len as u32) }
+        };
+        if let Some(name) = device {
+            sys::check(set(libc::SO_BINDTODEVICE, name.as_ptr().cast(), name.len()) as _, what)?;
+        }
+        if kind == libc::SOCK_STREAM {
+            // Not held up by a last run's connections in TIME_WAIT.
+            let one: libc::c_int = 1;
+            set(libc::SO_REUSEADDR, (&raw const one).cast(), std::mem::size_of::<libc::c_int>());
+        }
+        // SAFETY: binding to a valid sockaddr_in.
+        sys::check(unsafe { libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) } as _, what)?;
+        Ok::<_, io::Error>(sock)
+    };
+    let (udp, tcp) = (bind(libc::SOCK_DGRAM, "dns bind")?, bind(libc::SOCK_STREAM, "dns bind")?);
+    // SAFETY: listening on a bound stream socket we own.
+    sys::check(unsafe { libc::listen(tcp.as_raw_fd(), 16) } as _, "dns listen")?;
+    Ok((udp, tcp))
+}
+
+fn port_of(sock: &OwnedFd) -> io::Result<u16> {
+    // SAFETY: sockaddr_in is plain data; getsockname fills it in.
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
+    // SAFETY: an address buffer of the stated size for a socket we own.
+    sys::check(unsafe { libc::getsockname(sock.as_raw_fd(), (&mut addr as *mut libc::sockaddr_in).cast(), &mut len) } as _, "dns port")?;
+    Ok(u16::from_be(addr.sin_port))
+}
+
+/// Whether `msg` is a response with the ID and question `pending` went out with.
 fn response_matches(msg: &[u8], pending: &Pending) -> bool {
-    msg.get(2).is_some_and(|flags| flags & 0x80 != 0) && msg.get(12..12 + pending.question.len()).is_some_and(|question| question == pending.question)
+    msg.get(..2) == Some(&pending.our.to_be_bytes()[..])
+        && msg.get(2).is_some_and(|flags| flags & 0x80 != 0)
+        && msg.get(12..12 + pending.question.len()).is_some_and(|question| question == pending.question)
 }
 
 fn random_id() -> Option<u16> {
@@ -597,7 +938,232 @@ fn random_id() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dns, Pending, Server, StartingNames, response_matches, udp_socket};
+    use super::{Asked, Client, Dns, Pending, Place, Server, StartingNames, bound, port_of, response_matches, socket};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::time::Duration;
+
+    const IN_42: Place = Place::Container(42, [10, 5, 0, 2]);
+
+    /// A server for `bridges`, all with a way out, on ports of 127.0.0.3.
+    fn server(bridges: &[&str], place: Place) -> Server {
+        let (sock, tcp) = bound([127, 0, 0, 3], 0, None).unwrap();
+        Server { bridges: bridges.iter().map(|b| ((*b).to_owned(), true)).collect(), sock, tcp, place }
+    }
+
+    impl Dns {
+        /// What server `at` says to `q` over TCP, None if it is forwarded.
+        fn says(&self, at: usize, q: &[u8]) -> Option<Vec<u8>> {
+            self.answer(at, q, &ctrs_dns::parse_question(q).unwrap(), super::MAX_MESSAGE)
+        }
+
+        /// The agent's loop, with `upstream`, until `done` or for five seconds.
+        fn turn_until(&mut self, upstream: &[[u8; 4]], mut done: impl FnMut(&Dns) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done(self) {
+                assert!(Instant::now() < end, "still waiting");
+                let mut fds: Vec<libc::pollfd> = self.fds().map(|(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
+                let wait = match self.timeout_ms() { -1 => 10, ms => ms.min(10) };
+                // SAFETY: a valid array of the given length.
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+                self.on_timer();
+                for fd in fds.iter().filter(|f| f.revents != 0) {
+                    if self.owns(fd.fd) {
+                        self.on_ready(fd.fd, upstream);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `q` asked of server `at` over UDP and its answer, as a client gets it.
+    fn ask_udp(dns: &mut Dns, at: usize, q: &[u8], upstream: &[[u8; 4]]) -> Vec<u8> {
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_nonblocking(true).unwrap();
+        client.send_to(q, ("127.0.0.3", port_of(&dns.servers[at].sock).unwrap())).unwrap();
+        let mut buf = vec![0; 70_000];
+        let mut got = None;
+        dns.turn_until(upstream, |_| {
+            got = client.recv(&mut buf).ok();
+            got.is_some()
+        });
+        buf.truncate(got.unwrap());
+        buf
+    }
+
+    /// The same over TCP, sent in two pieces.
+    fn ask_tcp(dns: &mut Dns, at: usize, q: &[u8], upstream: &[[u8; 4]]) -> Vec<u8> {
+        use std::io::{Read as _, Write as _};
+        let mut client = std::net::TcpStream::connect(("127.0.0.3", port_of(&dns.servers[at].tcp).unwrap())).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let framed = super::frame(q);
+        client.write_all(&framed[..5]).unwrap();
+        dns.turn_until(upstream, |d| d.conns.iter().any(|c| c.input.len() == 5));
+        client.write_all(&framed[5..]).unwrap();
+        let mut got = Vec::new();
+        dns.turn_until(upstream, |_| {
+            let mut buf = [0; 4096];
+            while let Ok(n) = client.read(&mut buf) {
+                assert_ne!(n, 0, "the connection ended before the answer did");
+                got.extend_from_slice(&buf[..n]);
+            }
+            super::framed(&got).is_some()
+        });
+        drop(client);
+        dns.turn_until(upstream, |d| d.conns.is_empty());
+        super::framed(&got).unwrap().to_vec()
+    }
+
+    /// A resolver at `ip`:53, over UDP and TCP, that answers with `answer`,
+    /// or not at all when that says None.
+    fn resolver(ip: [u8; 4], answer: impl Fn(&[u8], bool) -> Option<Vec<u8>> + Send + Clone + 'static) {
+        use std::io::{Read as _, Write as _};
+        let addr = std::net::SocketAddr::from((ip, 53));
+        let (udp, tcp) = (std::net::UdpSocket::bind(addr).unwrap(), std::net::TcpListener::bind(addr).unwrap());
+        let over_udp = answer.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                if let Some(a) = over_udp(&buf[..n], false) {
+                    udp.send_to(&a, from).unwrap();
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for conn in tcp.incoming() {
+                let mut conn = conn.unwrap();
+                let mut len = [0; 2];
+                conn.read_exact(&mut len).unwrap();
+                let mut q = vec![0; u16::from_be_bytes(len) as usize];
+                conn.read_exact(&mut q).unwrap();
+                if let Some(a) = answer(&q, true) {
+                    conn.write_all(&super::frame(&a)).unwrap();
+                }
+            }
+        });
+    }
+
+    /// `q` answered with `n` addresses, and response code `rcode`.
+    fn reply(q: &[u8], n: usize, rcode: u8) -> Vec<u8> {
+        let mut r = q.to_vec();
+        r[2] = 0x81;
+        r[3] = 0x80 | rcode;
+        r[6..8].copy_from_slice(&(n as u16).to_be_bytes());
+        for i in 0..n {
+            r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 192, 0, (i >> 8) as u8, i as u8]);
+        }
+        r
+    }
+
+    /// Docker gives a container that has only `--internal` networks no names
+    /// from outside: a lookup is a way out for whatever it holds.
+    #[test]
+    fn a_lookup_does_not_leave_an_internal_network() {
+        let mut dns = Dns::default();
+        dns.servers.push(server(&["ctrs1"], IN_42));
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
+        for s in &mut dns.servers {
+            s.bridges[0].1 = false;
+        }
+        dns.register("ctrs1", ["web"].iter(), [10, 5, 0, 3]);
+        let outside = query("secret.example.com", 1);
+        // An upstream that nobody is at: a query that went there would wait.
+        for at in 0..2 {
+            let r = ask_udp(&mut dns, at, &outside, &[[127, 0, 0, 40]]);
+            assert_eq!((r[3] & 15, dns.pending.len()), (2, 0), "answered with SERVFAIL");
+            assert_eq!(ask_tcp(&mut dns, at, &outside, &[[127, 0, 0, 40]])[3] & 15, 2);
+            assert_eq!(answers(&ask_udp(&mut dns, at, &query("web", 1), &[]), query("web", 1).len()), [(1, vec![10, 5, 0, 3])]);
+        }
+        // One more network, that leads out.
+        resolver([127, 0, 0, 41], |q, _| Some(reply(q, 1, 0)));
+        dns.servers[0].bridges.push(("ctrs2".into(), true));
+        assert_eq!(answers(&ask_udp(&mut dns, 0, &outside, &[[127, 0, 0, 41]]), outside.len()).len(), 1);
+        dns.leave(42, "ctrs2");
+        assert_eq!(ask_udp(&mut dns, 0, &outside, &[[127, 0, 0, 41]])[3] & 15, 2);
+    }
+
+    #[test]
+    fn the_next_resolver_is_asked_when_one_fails_or_says_nothing() {
+        let (silent, fails, refuses, good, nobody) = ([127, 0, 0, 50], [127, 0, 0, 51], [127, 0, 0, 52], [127, 0, 0, 53], [127, 0, 0, 54]);
+        resolver(silent, |_, _| None);
+        resolver(fails, |q, _| Some(reply(q, 0, 2)));
+        resolver(refuses, |q, _| Some(reply(q, 0, 5)));
+        resolver(good, |q, _| Some(reply(q, 1, 0)));
+        let mut dns = Dns::default();
+        dns.servers.push(server(&["ctrs1"], IN_42));
+        let q = query("example.com", 1);
+        for (first, wait) in [(fails, 0), (refuses, 0), (nobody, 0), (silent, 900)] {
+            let start = Instant::now();
+            assert_eq!(answers(&ask_udp(&mut dns, 0, &q, &[first, good]), q.len()).len(), 1, "{first:?}");
+            assert!(start.elapsed().as_millis() >= wait);
+            assert_eq!(answers(&ask_tcp(&mut dns, 0, &q, &[first, good]), q.len()).len(), 1, "{first:?} over TCP");
+        }
+        // The container's own servers, in place of those.
+        dns.set_upstream([10, 5, 0, 2], vec![fails, good]);
+        assert_eq!(answers(&ask_udp(&mut dns, 0, &q, &[nobody]), q.len()).len(), 1);
+        // Nobody left to ask: the client hears it at once.
+        let start = Instant::now();
+        dns.set_upstream([10, 5, 0, 2], vec![refuses, fails, nobody]);
+        assert_eq!(ask_udp(&mut dns, 0, &q, &[])[3] & 15, 2);
+        dns.set_upstream([10, 5, 0, 2], vec![]);
+        assert_eq!(ask_udp(&mut dns, 0, &q, &[])[3] & 15, 2, "no resolver at all");
+        assert!(start.elapsed() < Duration::from_millis(900));
+    }
+
+    /// An answer too long for a datagram is marked so, and the client asks
+    /// again over TCP; one longer than an Ethernet frame came cut short.
+    #[test]
+    fn a_long_answer_comes_whole() {
+        let ip = [127, 0, 0, 60];
+        resolver(ip, |q, tcp| {
+            let r = reply(q, 400, 0);
+            Some(if tcp || q[12..].starts_with(b"\x04over") { r } else { ctrs_dns::fit(r, q.len(), 512) })
+        });
+        let mut dns = Dns::default();
+        dns.servers.push(server(&["ctrs1"], IN_42));
+        let q = query("many.example.com", 1);
+        let short = ask_udp(&mut dns, 0, &q, &[ip]);
+        assert_eq!((short[2] & 2, short.len()), (2, q.len()));
+        assert_eq!(answers(&ask_tcp(&mut dns, 0, &q, &[ip]), q.len()).len(), 400);
+        // A resolver that sends more than was asked for, as some routers do.
+        let q = query("over.example.com", 1);
+        assert_eq!(answers(&ask_udp(&mut dns, 0, &q, &[ip]), q.len()).len(), 400);
+
+        // A service of many containers.
+        for n in 0..100 {
+            dns.register("ctrs1", ["many"].iter(), [10, 5, 1, n]);
+        }
+        let q = query("many", 1);
+        let short = ask_udp(&mut dns, 0, &q, &[]);
+        assert!(short[2] & 2 != 0 && short.len() <= 512 && answers(&short, q.len()).len() > 20);
+        assert_eq!(u16::from_be_bytes(ask_tcp(&mut dns, 0, &q, &[])[6..8].try_into().unwrap()), 100);
+    }
+
+    #[test]
+    fn a_name_with_its_network_and_an_address_are_found() {
+        let mut dns = Dns::default();
+        dns.servers.push(server(&["ctrs1", "ctrs2"], IN_42));
+        dns.network("ctrs1", "app_Default");
+        dns.network("ctrs2", "back");
+        let v6 = [0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        for (bridge, ip) in [("ctrs1", [10, 5, 0, 3]), ("ctrs2", [10, 6, 0, 3])] {
+            dns.register(bridge, ["App-web-1", "web"].iter(), ip);
+        }
+        dns.register6("ctrs2", ["App-web-1", "web"].iter(), [10, 6, 0, 3], v6);
+        let ask = |dns: &Dns, name: &str| dns.says(0, &query(name, 1)).map(|r| answers(&r, query(name, 1).len()));
+        assert_eq!(ask(&dns, "web.back"), Some(vec![(1, vec![10, 6, 0, 3])]));
+        assert_eq!(ask(&dns, "web.APP_default"), Some(vec![(1, vec![10, 5, 0, 3])]));
+        for other in ["web.front", "webback", "nobody.back", "back"] {
+            assert!(ask(&dns, other).is_none(), "{other}");
+        }
+        let reverse = |dns: &Dns, name: &str| dns.says(0, &query(name, 12));
+        assert!(reverse(&dns, "3.0.5.10.in-addr.arpa").unwrap().ends_with(b"\x09App-web-1\x0bapp_default\0"));
+        assert!(reverse(&dns, "2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0.0.0.d.f.ip6.arpa").unwrap().ends_with(b"\x09App-web-1\x04back\0"));
+        assert!(reverse(&dns, "4.0.5.10.in-addr.arpa").is_none(), "no container's");
+        dns.rename("ctrs1", &["new", "web"], [10, 5, 0, 3]);
+        assert!(reverse(&dns, "3.0.5.10.in-addr.arpa").unwrap().ends_with(b"\x03new\x0bapp_default\0"));
+        dns.unregister("ctrs2", [10, 6, 0, 3]);
+        assert!(reverse(&dns, "3.0.6.10.in-addr.arpa").is_none() && ask(&dns, "web.back").is_none());
+    }
 
     #[test]
     fn question_parser_rejects_compression_and_truncation() {
@@ -612,33 +1178,33 @@ mod tests {
     #[test]
     fn host_names_answer_on_every_network() {
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         let q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04host\x06docker\x08internal\x00\x00\x01\x00\x01";
-        let r = dns.answer(0, q).expect("answered, not forwarded");
+        let r = dns.says(0, q).expect("answered, not forwarded");
         assert_eq!(&r[6..8], &[0, 1], "one answer");
         assert_eq!(&r[r.len() - 4..], &super::super::net::HOST_ADDR);
         let other = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-        assert!(dns.answer(0, other).is_none(), "anything else is forwarded");
+        assert!(dns.says(0, other).is_none(), "anything else is forwarded");
         // AAAA: answered with no records (NODATA), not forwarded upstream.
         let q6 = query("host.ctrs.internal", 28);
-        let r = dns.answer(0, &q6).expect("AAAA answered, not forwarded");
+        let r = dns.says(0, &q6).expect("AAAA answered, not forwarded");
         assert_eq!((r[3] & 0x0f, answers(&r, q6.len()).len()), (0, 0));
         let q = query("gateway.docker.internal", 255);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, super::super::net::HOST_ADDR.to_vec())]);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()), [(1, super::super::net::HOST_ADDR.to_vec())]);
     }
 
     #[test]
     fn a_containers_server_answers_for_each_of_its_networks() {
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into(), "ctrs2".into()], sock: udp_socket().unwrap(), container: Some((42, [10, 5, 0, 2])) });
+        dns.servers.push(server(&["ctrs1", "ctrs2"], IN_42));
         dns.register("ctrs1", ["web"].iter(), [10, 5, 0, 3]);
         dns.register("ctrs2", ["db"].iter(), [10, 6, 0, 3]);
         let q = query("db", 1);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 6, 0, 3])]);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()), [(1, vec![10, 6, 0, 3])]);
         let q = query("web", 1);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
         dns.leave(42, "ctrs2");
-        assert!(dns.answer(0, &query("db", 1)).is_none(), "gone with the network");
+        assert!(dns.says(0, &query("db", 1)).is_none(), "gone with the network");
         dns.drop_container(42);
         assert!(dns.servers.is_empty());
     }
@@ -646,17 +1212,17 @@ mod tests {
     #[test]
     fn a_start_that_fails_takes_back_the_names_it_gave() {
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         {
             let mut names = StartingNames::new(&mut dns, 42);
-            names.dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: Some((42, [10, 5, 0, 2])) });
+            names.dns.servers.push(server(&["ctrs1"], IN_42));
             names.dns.register("ctrs1", ["web", "alias"].iter(), [10, 5, 0, 2]);
             names.dns.register6("ctrs1", ["web"].iter(), [10, 5, 0, 2], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
             names.dns.set_upstream([10, 5, 0, 2], vec![[9, 9, 9, 9]]);
             names.add("ctrs1", [10, 5, 0, 2]);
         }
         for (name, kind) in [("web", 1), ("alias", 1), ("web", 28)] {
-            assert!(dns.answer(0, &query(name, kind)).is_none(), "{name} {kind} still answered");
+            assert!(dns.says(0, &query(name, kind)).is_none(), "{name} {kind} still answered");
         }
         assert_eq!(dns.servers.len(), 1, "only the gateway's server is left");
         assert!(dns.clients.is_empty());
@@ -665,13 +1231,13 @@ mod tests {
         names.add("ctrs1", [10, 5, 0, 3]);
         assert_eq!(names.started(), [("ctrs1".to_owned(), [10, 5, 0, 3])]);
         let q = query("db", 1);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()), [(1, vec![10, 5, 0, 3])]);
     }
 
     #[test]
     fn a_renamed_container_answers_to_its_new_names_alone() {
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         let (old, new, v6) = ([10, 5, 0, 2], [10, 5, 0, 3], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         dns.register("ctrs1", ["app", "service"].iter(), old);
         dns.register6("ctrs1", ["app", "service"].iter(), old, v6);
@@ -680,7 +1246,7 @@ mod tests {
         dns.register("ctrs1", ["app", "service"].iter(), new);
         let ask = |dns: &mut Dns, name: &str, kind: u16| {
             let q = query(name, kind);
-            answers(&dns.answer(0, &q).unwrap(), q.len())
+            answers(&dns.says(0, &q).unwrap(), q.len())
         };
         assert_eq!(ask(&mut dns, "app", 1), [(1, new.to_vec())]);
         assert_eq!(ask(&mut dns, "app-old", 1), [(1, old.to_vec())]);
@@ -691,72 +1257,42 @@ mod tests {
         // One that ended just before leaves no name behind.
         dns.unregister("ctrs1", old);
         dns.rename("ctrs1", &["ghost"], old);
-        assert!(dns.answer(0, &query("ghost", 1)).is_none());
+        assert!(dns.says(0, &query("ghost", 1)).is_none());
     }
 
     #[test]
     fn every_forwarded_query_has_its_own_port_and_its_answer_goes_back() {
-        use std::os::fd::AsRawFd;
-        let bind = |ip: [u8; 4], port: u16| {
-            let s = udp_socket().unwrap();
-            let a = super::sockaddr(ip, port);
-            assert_eq!(unsafe { libc::bind(s.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) }, 0, "bind");
-            s
-        };
-        let name = |fd: i32| {
-            let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
-            unsafe { libc::getsockname(fd, (&mut a as *mut libc::sockaddr_in).cast(), &mut len) };
-            a
-        };
-        let recv = |fd: i32| {
-            let mut buf = [0u8; 512];
-            let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of::<libc::sockaddr_in>() as u32;
-            for _ in 0..100 {
-                let n = unsafe { libc::recvfrom(fd, buf.as_mut_ptr().cast(), buf.len(), 0, (&mut from as *mut libc::sockaddr_in).cast(), &mut len) };
-                if n > 0 {
-                    return (buf[..n as usize].to_vec(), from);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ip = [127, 0, 0, 2];
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::from(ip), 53)).unwrap();
+        let ports = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                ports.lock().unwrap().push((from.port(), buf[..n].to_vec()));
+                buf[2] |= 0x80;
+                // Not the answer: another ID, another question, a query.
+                udp.send_to(&[&[!buf[0], buf[1]], &buf[2..n]].concat(), from).unwrap();
+                udp.send_to(&[&buf[..13], b"X", &buf[14..n]].concat(), from).unwrap();
+                udp.send_to(&buf[..n], from).unwrap();
             }
-            panic!("nothing arrived");
-        };
-        // A resolver at 127.0.0.2:53, a server for the containers, a client.
-        let resolver = bind([127, 0, 0, 2], 53);
-        let server = bind([127, 0, 0, 3], 0);
-        let client = bind([127, 0, 0, 1], 0);
+        });
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: server, container: None });
-        let server_fd = dns.servers[0].sock.as_raw_fd();
-        let to = name(server_fd);
-        let mut ports = Vec::new();
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         for id in [0x1111u16, 0x2222] {
             let mut q = query("example.com", if id == 0x2222 { 65280 } else { 1 });
             if id == 0x2222 {
                 q[11] = 1;
                 q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
             }
-            q[0..2].copy_from_slice(&id.to_be_bytes());
-            super::send_to(client.as_raw_fd(), &q, &to);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            dns.on_readable(server_fd, &[[127, 0, 0, 2]]);
-            let (got, from) = recv(resolver.as_raw_fd());
-            assert_eq!(&got[2..], &q[2..]);
-            ports.push(from.sin_port);
-            // The resolver answers; its answer goes back with the client's ID.
-            let mut reply = got.clone();
-            reply[2] |= 0x80;
-            super::send_to(resolver.as_raw_fd(), &reply, &from);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let fd = dns.pending.iter().find(|p| p.our == u16::from_be_bytes([got[0], got[1]])).expect("in flight").sock.as_raw_fd();
-            dns.on_readable(fd, &[[127, 0, 0, 2]]);
-            let (answer, _) = recv(client.as_raw_fd());
-            assert_eq!(u16::from_be_bytes([answer[0], answer[1]]), id);
-            reply[0..2].copy_from_slice(&id.to_be_bytes());
-            assert_eq!(answer, reply);
+            q[..2].copy_from_slice(&id.to_be_bytes());
+            let mut expected = q.clone();
+            expected[2] |= 0x80;
+            assert_eq!(ask_udp(&mut dns, 0, &q, &[ip]), expected);
+            assert_eq!(seen.lock().unwrap().last().unwrap().1[2..], q[2..], "asked as it came");
         }
-        assert_ne!(ports[0], ports[1], "a fresh source port per query");
+        let seen = seen.lock().unwrap();
+        assert_ne!(seen[0].0, seen[1].0, "a fresh source port per query");
         assert!(dns.pending.is_empty(), "answered queries close their sockets");
     }
 
@@ -803,14 +1339,14 @@ mod tests {
     fn names_answer_a_and_aaaa() {
         let mut dns = Dns::default();
         // A server needs a socket; any UDP socket stands in for the bridge's.
-        dns.servers.push(super::Server { bridges: vec!["ctrs1".into()], sock: super::udp_socket().unwrap(), container: None });
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         dns.register("ctrs1", ["web", "Alias"].iter(), [10, 5, 0, 2]);
         let v6 = [0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
         dns.register6("ctrs1", ["web", "Alias"].iter(), [10, 5, 0, 2], v6);
         dns.register("ctrs1", ["old"].iter(), [10, 5, 0, 3]);
 
         let q = query("web", 1);
-        let answer = dns.answer(0, &q).unwrap();
+        let answer = dns.says(0, &q).unwrap();
         assert_eq!(answers(&answer, q.len()), [(1, vec![10, 5, 0, 2])]);
         let mut expected = q.clone();
         expected[2..4].copy_from_slice(&[0x81, 0x80]);
@@ -818,54 +1354,59 @@ mod tests {
         expected.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 2, 88, 0, 4, 10, 5, 0, 2]);
         assert_eq!(answer, expected);
         let q = query("alias", 28);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()), [(28, v6.to_vec())]);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()), [(28, v6.to_vec())]);
         let q = query("web", 255);
-        assert_eq!(answers(&dns.answer(0, &q).unwrap(), q.len()).len(), 2);
+        assert_eq!(answers(&dns.says(0, &q).unwrap(), q.len()).len(), 2);
         // An IPv4-only container: AAAA is answered, empty (NODATA).
         let q = query("old", 28);
-        let r = dns.answer(0, &q).unwrap();
+        let r = dns.says(0, &q).unwrap();
         assert_eq!((r[3] & 0x0f, answers(&r, q.len()).len()), (0, 0));
         // Not a container: forwarded.
-        assert!(dns.answer(0, &query("example.com", 28)).is_none());
+        assert!(dns.says(0, &query("example.com", 28)).is_none());
         // Gone with the container's IPv4 address.
         dns.unregister("ctrs1", [10, 5, 0, 2]);
-        assert!(dns.answer(0, &query("web", 28)).is_none());
+        assert!(dns.says(0, &query("web", 28)).is_none());
         dns.forget_bridge("ctrs1");
         assert!(dns.servers.is_empty() && dns.names.is_empty() && dns.names6.is_empty());
     }
 
     fn pending() -> Pending {
+        let question = b"\x03www\x07example\x03com\x00\x00\x01\x00\x01".to_vec();
         Pending {
-            sock: udp_socket().unwrap(),
+            asked: vec![Asked { sock: socket(libc::SOCK_DGRAM).unwrap(), stream: None }],
+            next: Default::default(),
+            next_at: Instant::now() + super::FALLBACK_AFTER,
+            from: None,
             our: 1,
             key: [0; 4],
             server: -1,
-            client: unsafe { std::mem::zeroed() },
+            client: Client::Udp(super::sockaddr([127, 0, 0, 1], 9), 512),
             id: 7,
-            question: b"\x03www\x07example\x03com\x00\x00\x01\x00\x01".to_vec(),
+            query: [&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0], &question[..]].concat(),
+            question,
             sent: Instant::now(),
-            query: Vec::new(),
-            may_relay: false,
-            relayed: None,
+            failure: None,
         }
     }
 
     #[test]
     fn one_client_cant_take_every_forwarded_slot() {
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs0".into()], sock: udp_socket().unwrap(), container: None });
-        let client = super::sockaddr([172, 17, 0, 2], 4000);
+        dns.servers.push(server(&["ctrs0"], Place::Gateway([172, 17, 0, 1])));
         for _ in 0..super::MAX_PER_CLIENT {
             let mut p = pending();
             p.key = [172, 17, 0, 2];
             dns.pending.push(p);
         }
         let q = query("example.com", 1);
-        // Loopback as the resolver: sending always works.
-        dns.forward(0, &q, client, &[[127, 0, 0, 1]]);
-        assert_eq!(dns.pending.len(), super::MAX_PER_CLIENT, "that container's next lookup waits");
-        dns.forward(0, &q, super::sockaddr([172, 17, 0, 3], 4000), &[[127, 0, 0, 1]]);
-        assert_eq!(dns.pending.len(), super::MAX_PER_CLIENT + 1, "another container's goes out");
+        let question = ctrs_dns::parse_question(&q).unwrap();
+        let mut ask = |peer: [u8; 4]| {
+            // Loopback as the resolver: sending always works.
+            dns.forward(0, &q, &question, Client::Udp(super::sockaddr(peer, 4000), 512), peer, &[[127, 0, 0, 1]]);
+            dns.pending.len()
+        };
+        assert_eq!(ask([172, 17, 0, 2]), super::MAX_PER_CLIENT, "that container's next lookup waits");
+        assert_eq!(ask([172, 17, 0, 3]), super::MAX_PER_CLIENT + 1, "another container's goes out");
     }
 
     #[test]
@@ -881,52 +1422,56 @@ mod tests {
 
     #[test]
     fn a_relayed_reply_is_whole_only_once_its_length_is_there() {
-        use super::framed_reply;
-        assert_eq!(framed_reply(&[]), None);
-        assert_eq!(framed_reply(&[0]), None);
-        assert_eq!(framed_reply(&[0, 3, 1, 2]), None);
-        assert_eq!(framed_reply(&[0, 3, 1, 2, 3]), Some(&[1u8, 2, 3][..]));
-        assert_eq!(framed_reply(&[0, 0]), Some(&[][..]));
+        use super::framed;
+        assert_eq!(framed(&[]), None);
+        assert_eq!(framed(&[0]), None);
+        assert_eq!(framed(&[0, 3, 1, 2]), None);
+        assert_eq!(framed(&[0, 3, 1, 2, 3]), Some(&[1u8, 2, 3][..]));
+        assert_eq!(framed(&[0, 0]), Some(&[][..]));
     }
 
     #[test]
-    fn only_lookups_the_vm_resolver_may_miss_wait_for_the_host() {
+    fn a_lookup_waits_for_the_next_upstream_and_then_for_its_end() {
         let mut dns = Dns::default();
         assert_eq!(dns.timeout_ms(), -1, "nothing pending");
         dns.pending.push(pending());
-        assert_eq!(dns.timeout_ms(), -1, "--dns servers are not second-guessed");
+        let t = dns.timeout_ms();
+        assert!((4000..=4500).contains(&t), "{t}: no other upstream");
         let mut p = pending();
-        p.may_relay = true;
+        p.next.push_back(super::Upstream::Host);
         dns.pending.push(p);
         let t = dns.timeout_ms();
-        assert!((0..=1000).contains(&t), "{t}");
-        // Past the wait it is tried through the host once, whatever comes of it.
-        dns.pending[1].sent = Instant::now() - super::FALLBACK_AFTER;
+        assert!((1..=1000).contains(&t), "{t}");
+        // Past the wait the host is tried once, whatever comes of it.
+        dns.pending[1].next_at = Instant::now();
         assert_eq!(dns.timeout_ms(), 0);
         dns.on_timer();
-        assert!(!dns.pending[1].may_relay);
-        assert_eq!(dns.timeout_ms(), -1);
+        assert!(dns.pending[1].next.is_empty() && dns.pending[1].asked.len() == 1, "the first may still answer");
+        assert!(dns.timeout_ms() > 4000);
+        dns.pending[1].sent -= super::FORWARD_TIMEOUT;
+        assert_eq!(dns.timeout_ms(), 0);
+        dns.on_timer();
+        assert_eq!(dns.pending.len(), 1);
     }
 
     #[test]
     fn the_hosts_reply_goes_back_to_whoever_asked() {
         use std::net::UdpSocket;
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let std::net::SocketAddr::V4(addr) = client.local_addr().unwrap() else { panic!() };
         let mut dns = Dns::default();
-        dns.servers.push(Server { bridges: vec!["ctrs1".into()], sock: udp_socket().unwrap(), container: None });
+        dns.servers.push(server(&["ctrs1"], Place::Gateway([10, 5, 0, 1])));
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for the pair.
         assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0, fds.as_mut_ptr()) }, 0);
         // SAFETY: fresh descriptors from socketpair.
         let (ours, host) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let fd: RawFd = ours.as_raw_fd();
         let mut p = pending();
-        p.sock = ours;
+        p.asked = vec![Asked { sock: ours, stream: Some((Vec::new(), Vec::new())) }];
         p.server = dns.servers[0].sock.as_raw_fd();
-        p.client = super::sockaddr(addr.ip().octets(), addr.port());
-        p.relayed = Some(Vec::new());
+        p.client = Client::Udp(super::sockaddr(addr.ip().octets(), addr.port()), 512);
         let question = p.question.clone();
         dns.pending.push(p);
         let mut reply = vec![0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -939,11 +1484,10 @@ mod tests {
         };
         // Half a reply waits for the rest.
         send(&frame[..5]);
-        let fd = dns.pending[0].sock.as_raw_fd();
-        dns.on_readable(fd, &[]);
+        dns.on_ready(fd, &[]);
         assert_eq!(dns.pending.len(), 1);
         send(&frame[5..]);
-        dns.on_readable(fd, &[]);
+        dns.on_ready(fd, &[]);
         assert!(dns.pending.is_empty());
         let mut buf = [0u8; 512];
         let n = client.recv(&mut buf).unwrap();
@@ -954,7 +1498,7 @@ mod tests {
     #[test]
     fn response_must_match_the_whole_question() {
         let p = pending();
-        let mut response = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        let mut response = vec![0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
         response.extend_from_slice(&p.question);
         assert!(response_matches(&response, &p));
 
@@ -966,6 +1510,10 @@ mod tests {
         let mut wrong_type = response.clone();
         *wrong_type.last_mut().unwrap() = 6;
         assert!(!response_matches(&wrong_type, &p));
+
+        let mut wrong_id = response.clone();
+        wrong_id[0] = 9;
+        assert!(!response_matches(&wrong_id, &p));
 
         response[2] = 0x01;
         assert!(!response_matches(&response, &p));

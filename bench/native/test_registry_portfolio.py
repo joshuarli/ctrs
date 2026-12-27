@@ -206,7 +206,8 @@ class RegistryTests(unittest.TestCase):
 
         def launch(args, **kwargs):
             # A shell may start this suite with SIGINT ignored, and Python keeps an inherited SIG_IGN.
-            script = ('import signal,sys,urllib.request; signal.signal(signal.SIGINT, signal.default_int_handler); '
+            # Python's own handler doesn't end a read that begins just after the signal came.
+            script = ('import signal,sys,urllib.request; signal.signal(signal.SIGINT, signal.SIG_DFL); '
                       'urllib.request.urlopen(sys.argv[1],timeout=5).read()')
             return popen([sys.executable, '-c', script, args[-1]], **kwargs)
 

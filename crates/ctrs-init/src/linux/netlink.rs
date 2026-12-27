@@ -457,8 +457,12 @@ fn nft_in(family: u8, msg: u16, flags: u16) -> Msg {
 
 /// A nat chain on `hook` (NF_INET_*) at `priority`.
 fn nat_chain(name: &str, hook: u32, priority: i32) -> Msg {
+    nat_chain_in("ctrs", name, hook, priority)
+}
+
+fn nat_chain_in(table: &str, name: &str, hook: u32, priority: i32) -> Msg {
     let mut chain = nft(NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);
-    chain.attr_str(1, "ctrs").attr_str(3, name);
+    chain.attr_str(1, table).attr_str(3, name);
     chain.nest(4).attr_be32(1, hook).attr_be32(2, priority as u32).end();
     chain.attr_be32(5, 1).attr_str(7, "nat");
     chain
@@ -534,17 +538,56 @@ fn dns_redirect_rule(addr: [u8; 4]) -> Msg {
     rule
 }
 
-/// `iifgroup ctrs udp dport 53 fib daddr . iif type local accept`: DNS
+/// Where a Linux host's agent answers DNS for a bridge's gateway: ports of
+/// its own, as port 53 there would keep any DNS server of the host's, and a
+/// container that publishes one, from port 53 of every address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsPorts {
+    pub bridge: String,
+    pub gateway: [u8; 4],
+    pub udp: u16,
+    pub tcp: u16,
+}
+
+/// `iifname <bridge> ip daddr <gateway> <udp|tcp> dport 53 redirect to :<port>`:
+/// DNS that containers send to their network's gateway, on a Linux host.
+fn gateway_dns_rule(d: &DnsPorts, protocol: libc::c_int, port: u16) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "prerouting");
+    rule.nest(4);
+    // meta iifname => reg 1; cmp eq the whole name (IFNAMSIZ, NUL-padded)
+    let mut name = [0u8; 16];
+    let n = d.bridge.len().min(15);
+    name[..n].copy_from_slice(&d.bridge.as_bytes()[..n]);
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 6).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &name).end().end().end();
+    // payload network header + 16 (daddr), 4 bytes => reg 1; cmp eq the gateway
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 16).attr_be32(4, 4).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &d.gateway).end().end().end();
+    // meta l4proto => reg 1; cmp eq the protocol
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[protocol as u8]).end().end().end();
+    // payload transport header + 2 (dport), 2 bytes => reg 1; cmp eq 53
+    rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
+    // immediate reg 1 = port; redir to it
+    rule.nest(1).attr_str(1, "immediate").nest(2).attr_be32(1, 1).nest(2).attr(1, &port.to_be_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "redir").nest(2).attr_be32(1, 1).end().end();
+    rule.end();
+    rule
+}
+
+/// `iifgroup ctrs <udp|tcp> dport 53 fib daddr . iif type local accept`: DNS
 /// for the gateway of the bridge it came in by stays with the embedded DNS
 /// there, which is the nameserver of the default bridge's containers, when
-/// a UDP port 53 published on every address is forwarded from the bridges.
-fn own_gateway_dns_rule() -> Msg {
+/// a port 53 published on every address is forwarded from the bridges.
+fn own_gateway_dns_rule(protocol: libc::c_int) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
     rule.attr_str(1, "ctrs").attr_str(2, "prerouting");
     rule.nest(4);
     match_bridges(&mut rule, Side::In, true);
     rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 16).end().end();
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[libc::IPPROTO_UDP as u8]).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &[protocol as u8]).end().end().end();
     rule.nest(1).attr_str(1, "payload").nest(2).attr_be32(1, 1).attr_be32(2, 2).attr_be32(3, 2).attr_be32(4, 2).end().end();
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &53u16.to_be_bytes()).end().end().end();
     // fib daddr . iif type => reg 1 (RESULT = ADDRTYPE 3, FLAGS = DADDR 2 | IIF 8); cmp eq RTN_LOCAL
@@ -585,8 +628,12 @@ enum Source {
 /// <tcp|udp> dport <host_port> dnat to <to_ip>:<to_port>`, matching only
 /// packets from `source`.
 fn dnat_rule_from(chain: &str, d: &Dnat, source: Source) -> Msg {
+    dnat_rule_in("ctrs", chain, d, source)
+}
+
+fn dnat_rule_in(table: &str, chain: &str, d: &Dnat, source: Source) -> Msg {
     let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
-    rule.attr_str(1, "ctrs").attr_str(2, chain);
+    rule.attr_str(1, table).attr_str(2, chain);
     rule.nest(4);
     match source {
         Source::Anywhere => {}
@@ -973,6 +1020,31 @@ fn host_loopback_table(cgroup: &str, port: u16) -> io::Result<Vec<Msg>> {
     Ok(vec![begin, table, chain, rule, end])
 }
 
+/// In a container's network namespace: port 53 of `address`, over UDP and TCP,
+/// leads to the agent's sockets on these ports of it. The table is one of its
+/// own: an engine run in the container replaces the table `ctrs` there.
+///
+/// ```text
+/// table ip ctrs_dns {
+///   chain output { type nat hook output priority -100;
+///     ip daddr 127.0.0.11 udp dport 53 dnat to 127.0.0.11:<udp>
+///     ip daddr 127.0.0.11 tcp dport 53 dnat to 127.0.0.11:<tcp>
+///   }
+/// }
+/// ```
+pub fn install_embedded_dns(netns: &std::fs::File, address: [u8; 4], udp: u16, tcp: u16) -> io::Result<()> {
+    const TABLE: &str = "ctrs_dns";
+    let mut begin = Msg::new(NFNL_MSG_BATCH_BEGIN, 0);
+    begin.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut table = nft(NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
+    table.attr_str(1, TABLE);
+    let rule = |udp, to_port| dnat_rule_in(TABLE, "output", &Dnat { udp, host_ip: address, host_port: 53, to_ip: address, to_port }, Source::Anywhere);
+    let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
+    end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
+    let mut nl = in_netns(netns, || Netlink::open(libc::NETLINK_NETFILTER))?;
+    nl.request(&mut [begin, table, nat_chain_in(TABLE, "output", 3, -100), rule(true, udp), rule(false, tcp), end])
+}
+
 /// The cgroup must exist: the kernel resolves the path when the rule is added.
 pub fn install_host_loopback(netns: &std::fs::File, cgroup: &str, port: u16) -> io::Result<()> {
     let mut msgs = host_loopback_table(cgroup, port)?;
@@ -1094,7 +1166,7 @@ pub fn remove_nat() -> io::Result<()> {
 /// addresses: they match only packets from the bridges, and the container
 /// serving one sees them come from its gateway. UDP port 53 at a bridge's
 /// own gateway stays the embedded DNS.
-pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], subnets: &[([u8; 4], u8)], unmasked: &[([u8; 4], u8)], local: Option<&[[u8; 4]]>) -> io::Result<()> {
+pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, redirect: bool, dnat: &[Dnat], gateway: [u8; 4], bridges: &[String], subnets: &[([u8; 4], u8)], unmasked: &[([u8; 4], u8)], dns: &[DnsPorts], local: Option<&[[u8; 4]]>) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_NETFILTER)?;
     // The table is replaced, not appended to (on a Linux host it outlives
     // the agent and changes with every published port). Destroying it in
@@ -1138,6 +1210,8 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
         msgs.extend(localnet_guard());
         msgs.push(nat_chain("prerouting", 0, -100));
         msgs.push(nat_chain("output", 3, -100));
+        // Ahead of a port 53 that a container publishes on every address.
+        msgs.extend(dns.iter().flat_map(|d| [gateway_dns_rule(d, libc::IPPROTO_UDP, d.udp), gateway_dns_rule(d, libc::IPPROTO_TCP, d.tcp)]));
         for d in dnat {
             msgs.extend(dnat_rules("prerouting", d, local));
             msgs.extend(dnat_rules("output", d, local));
@@ -1167,11 +1241,11 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
     for d in &from_mac {
         msgs.push(dnat_rule_from("prerouting", d, Source::Peer { iif: uplink_index, saddr: gateway }));
     }
-    let dns = |d: &&Dnat| d.udp && d.host_port == 53;
+    let dns = |d: &&Dnat| d.host_port == 53;
     if from_bridges.iter().any(dns) {
         // Without fib the gateways are not known apart, so DNS keeps all of them.
         match local {
-            None => msgs.push(own_gateway_dns_rule()),
+            None => msgs.extend([libc::IPPROTO_UDP, libc::IPPROTO_TCP].map(own_gateway_dns_rule)),
             Some(_) => from_bridges.retain(|d| !dns(d)),
         }
     }
@@ -1506,7 +1580,7 @@ mod tests {
 
     #[test]
     fn dns_for_a_bridges_own_gateway_is_never_forwarded() {
-        let r = own_gateway_dns_rule();
+        let r = own_gateway_dns_rule(libc::IPPROTO_UDP);
         assert_eq!(names(&r), ["meta", "cmp", "meta", "cmp", "payload", "cmp", "fib", "cmp", "immediate"]);
         let e = exprs(&r);
         assert_eq!(be32(get(&e[0].1, 2)), 21, "meta iifgroup");

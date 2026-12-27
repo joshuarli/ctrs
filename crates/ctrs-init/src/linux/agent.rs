@@ -413,8 +413,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
         fds.push(libc::pollfd { fd: sigfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         // Always present (fd -1 is ignored by poll), so process fds start at 3.
         fds.push(libc::pollfd { fd: dhcp.as_ref().map_or(-1, Dhcp::fd), events: libc::POLLIN, revents: 0 });
-        for fd in dns.fds() {
-            fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        for (fd, events) in dns.fds() {
+            fds.push(libc::pollfd { fd, events, revents: 0 });
         }
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: host_bound.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
@@ -637,7 +637,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             }
             if dns.owns(pfd.fd) {
                 let upstream = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns);
-                dns.on_readable(pfd.fd, upstream);
+                dns.on_ready(pfd.fd, upstream);
                 continue;
             }
             // A bulk connection's POLLOUT: drain its pending output. A dead

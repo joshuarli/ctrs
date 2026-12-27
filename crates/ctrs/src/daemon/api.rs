@@ -1638,7 +1638,7 @@ fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
         if proto != "tcp" && proto != "udp" {
             return Err(Error::BadRequest(format!("proto must be tcp or udp, not {proto}")));
         }
-        ports.push(super::ports::Binding { container_port, proto: proto.into(), host_ip: p["host_ip"].as_str().unwrap_or("").into(), host_port });
+        ports.push(super::ports::Binding { container_port, proto: proto.into(), host_ip: p["host_ip"].as_str().unwrap_or("").into(), host_port, host_port_end: 0 });
     }
     engine.set_ports(id, ports)?;
     Ok(Value::Null)
@@ -2107,6 +2107,18 @@ fn pull_hint(e: &ctrs_image::registry::Error, registry: &str, proxy: Option<&str
     }
 }
 
+/// A binding's `HostPort`: none (any free port), one, or the range `a-b` that
+/// `docker run -p a-b:80` sends, of which the container gets a free one.
+fn host_ports(p: &str) -> Result<(u16, u16), Error> {
+    let port = |n: &str| n.parse::<u16>().ok();
+    match p.split_once('-') {
+        None if p.is_empty() => Some((0, 0)),
+        None => port(p).map(|n| (n, 0)),
+        Some((first, last)) => port(first).zip(port(last)).filter(|(first, last)| 0 < *first && first <= last).map(|(first, last)| (first, if first == last { 0 } else { last })),
+    }
+    .ok_or_else(|| Error::BadRequest(format!("invalid host port {p}")))
+}
+
 /// `-p` (`HostConfig.PortBindings`) and `-P` (`PublishAllPorts`: every port
 /// the image or `--expose` declares, on a free host port).
 fn port_bindings(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Result<Vec<super::ports::Binding>, Error> {
@@ -2123,15 +2135,13 @@ fn port_bindings(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Re
         for (key, list) in map {
             let (container_port, proto) = parse(key)?;
             for b in list.as_array().into_iter().flatten() {
-                let host_port = match b["HostPort"].as_str().unwrap_or("") {
-                    "" => 0,
-                    p => p.parse().map_err(|_| Error::BadRequest(format!("invalid host port {p}")))?,
-                };
+                let (host_port, host_port_end) = host_ports(b["HostPort"].as_str().unwrap_or(""))?;
                 out.push(super::ports::Binding {
                     container_port,
                     proto: proto.clone(),
                     host_ip: b["HostIp"].as_str().unwrap_or("").to_owned(),
                     host_port,
+                    host_port_end,
                 });
             }
         }
@@ -2147,7 +2157,7 @@ fn port_bindings(body: &Value, engine: &Engine, image: &ctrs_image::Image) -> Re
         for key in exposed {
             let Ok((container_port, proto)) = parse(&key) else { continue };
             if !out.iter().any(|b| b.container_port == container_port && b.proto == proto) {
-                out.push(super::ports::Binding { container_port, proto, host_ip: String::new(), host_port: 0 });
+                out.push(super::ports::Binding { container_port, proto, host_ip: String::new(), host_port: 0, host_port_end: 0 });
             }
         }
     }
@@ -5093,6 +5103,17 @@ pub(super) fn parse_signal(raw: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_port_is_none_one_or_a_range() {
+        let ports = |p: &str| super::host_ports(p).map_err(|e| super::super::engine::error_text(&e));
+        for (given, want) in [("", (0, 0)), ("0", (0, 0)), ("8080", (8080, 0)), ("9100-9110", (9100, 9110)), ("9100-9100", (9100, 0))] {
+            assert_eq!(ports(given), Ok(want), "{given:?}");
+        }
+        for bad in ["x", "-", "9110-9100", "0-10", "9100-", "65535-65536", "1-2-3", "-1"] {
+            assert_eq!(ports(bad), Err(format!("invalid host port {bad}")));
+        }
+    }
 
     /// A client that left a process which says nothing kept its thread and
     /// sockets for as long as the process ran. One that only ended its own

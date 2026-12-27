@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -441,7 +442,11 @@ impl Declared {
     fn port_bindings_of(ports: &[super::ports::Binding]) -> BTreeMap<String, Vec<HostPort>> {
         let mut out: BTreeMap<String, Vec<HostPort>> = BTreeMap::new();
         for b in ports {
-            let host_port = if b.host_port == 0 { String::new() } else { b.host_port.to_string() };
+            let host_port = match (b.host_port, b.host_port_end) {
+                (0, _) => String::new(),
+                (only, 0) => only.to_string(),
+                (first, last) => format!("{first}-{last}"),
+            };
             out.entry(format!("{}/{}", b.container_port, b.proto)).or_default().push(HostPort { host_ip: b.host_ip.clone(), host_port });
         }
         out
@@ -2435,6 +2440,13 @@ impl Engine {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(watcher) = self.fs_events.get() { watcher.remove(id); }
+                // Its ports are free before anyone can see that it ended, and
+                // start it or another with the same ones. Closing listeners
+                // joins their threads: never under the lock.
+                let closed_ports = st.containers.get_mut(id).and_then(|c| c.forwards.take());
+                drop(st);
+                drop(closed_ports);
+                let mut st = self.lock();
                 let mut restart_in = None;
                 let mut persist = false;
                 let mut closed_ports = None;
@@ -3416,6 +3428,7 @@ impl Engine {
         };
         let mut dns_names: Vec<String> = Vec::new();
         let mut net6_opts: Vec<String> = Vec::new();
+        let mut gateway6: Option<[u8; 16]> = None;
         let mut ifaces: Vec<Iface> = Vec::new();
         let (bridge, ip, prefix, gateway) = match net.as_ref().map(|n| n.driver.as_str()) {
             Some("host") => {
@@ -3445,6 +3458,7 @@ impl Engine {
                         if let Some(c) = self.lock().containers.get_mut(&id) {
                             c.ip6 = ip6;
                         }
+                        gateway6 = n.v6.as_ref().map(|v| v.gateway);
                         if let (Some(a), Some(v)) = (ip6, &n.v6) {
                             net6_opts.push(format!("{}={}/{}", ctrs_proto::net_opts::IP6, super::network::ip6_str(a), v.prefix));
                             net6_opts.push(format!("{}={}", ctrs_proto::net_opts::GW6, super::network::ip6_str(v.gateway)));
@@ -3576,6 +3590,8 @@ impl Engine {
                 ifaces.push(Iface { network: endpoint.net.name.clone(), ..next });
             }
         }
+        // The bridge, and so its address, is there only once a container is.
+        let gateways: Vec<IpAddr> = (gateway != [0; 4]).then(|| IpAddr::from(gateway)).into_iter().chain(gateway6.map(IpAddr::from)).collect();
         let net_args = ctrs_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
         let vm = match self.vm() {
             Ok(vm) => vm,
@@ -3631,6 +3647,20 @@ impl Engine {
             self.fail_start(&id, &spec, &e, prior);
             return Err(e);
         }
+        // Every published port is the container's before its program runs: one
+        // that is taken fails the start, as with Docker, and the program never
+        // gets to touch its volumes.
+        let bound = match super::ports::bind(&self.published_on(&spec.network_mode, &spec.ports), &gateways) {
+            Ok(bound) => bound,
+            Err(e) => {
+                let endpoint = self.lock().containers.get(&id).and_then(|c| c.endpoints.get(&spec.network_mode)).map(|ep| format!("driver failed programming external connectivity on endpoint {name} ({}): ", ep.id));
+                let e = Error::Io(io::Error::new(e.kind(), format!("failed to set up container networking: {}{e}", endpoint.unwrap_or_default())));
+                #[cfg(target_os = "macos")]
+                if let Some(watcher) = self.fs_events.get() { watcher.remove(&id); }
+                self.fail_start(&id, &spec, &e, prior);
+                return Err(e);
+            }
+        };
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.attached.rearm();
         }
@@ -3664,11 +3694,10 @@ impl Engine {
         }
         if !spec.ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
-            match super::ports::start(vm.clone(), &id, &self.published_on(&spec.network_mode, &spec.ports), target) {
+            match super::ports::serve(vm.clone(), &id, bound, target) {
                 Ok(fw) => self.hold_ports(&id, run, fw),
                 Err(e) => {
                     crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = e);
-                    // Docker refuses to run a container whose ports clash.
                     let _ = self.vm()?.kill(&id, libc::SIGKILL as u32);
                     return Err(Error::Conflict(e.to_string()));
                 }
@@ -4591,11 +4620,12 @@ impl Engine {
             let vm = self.vm()?;
             let target = target.unwrap_or([127, 0, 0, 1]);
             let network = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
-            match super::ports::start(vm.clone(), &id, &self.published_on(&network, &ports), target) {
+            let publish = |ports: &[super::ports::Binding]| super::ports::bind(&self.published_on(&network, ports), &[]).and_then(|bound| super::ports::serve(vm.clone(), &id, bound, target));
+            match publish(&ports) {
                 Ok(fw) => self.hold_ports(&id, run, fw),
                 Err(e) => {
                     crate::diag::warn!("new ports not published; the old ones are kept", id = &id[..12], error = e);
-                    let back = super::ports::start(vm, &id, &self.published_on(&network, &old_ports), target).ok();
+                    let back = publish(&old_ports).ok();
                     if let Some(c) = self.lock().containers.get_mut(&id) {
                         c.spec.ports = old_ports;
                         c.spec.declared.port_bindings = old_declared;
@@ -5874,7 +5904,7 @@ impl Engine {
 mod net_opts_tests {
     #[test]
     fn ports_ctrs_is_given_inspect_as_the_cli_would_send_them() {
-        let bind = |container_port, proto: &str, host_ip: &str, host_port| super::super::ports::Binding { container_port, proto: proto.into(), host_ip: host_ip.into(), host_port };
+        let bind = |container_port, proto: &str, host_ip: &str, host_port| super::super::ports::Binding { container_port, proto: proto.into(), host_ip: host_ip.into(), host_port, host_port_end: 0 };
         let host = |host_ip: &str, host_port: &str| super::HostPort { host_ip: host_ip.into(), host_port: host_port.into() };
         let shown = super::Declared::port_bindings_of(&[bind(80, "tcp", "", 0), bind(53, "udp", "", 53), bind(80, "tcp", "127.0.0.1", 8080)]);
         let want = [("53/udp".to_owned(), vec![host("", "53")]), ("80/tcp".to_owned(), vec![host("", ""), host("127.0.0.1", "8080")])];

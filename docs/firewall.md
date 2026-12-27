@@ -19,7 +19,9 @@ the call sites.
 | `dnat_rule()` / `dnat_rule_from()` / `dnat_rules()` | published ports | `install_nat_from` |
 | `redirect_rule()` | host.docker.internal → local listener | `install_nat_from` |
 | `dns_redirect_rule()` | UDP/53 to the reserved address → bridge-gateway DNS | `install_nat_from` |
-| `own_gateway_dns_rule()` | UDP/53 to the receiving bridge's own gateway stays with its DNS | `install_nat_from` (VM mode, UDP 53 published on every address) |
+| `own_gateway_dns_rule()` | port 53 of the receiving bridge's own gateway stays with its DNS | `install_nat_from` (VM mode, port 53 published on every address) |
+| `gateway_dns_rule()` | port 53 of a bridge's gateway → the agent's sockets there | `install_nat_from` (Linux host mode, one per network and protocol) |
+| `install_embedded_dns()` | port 53 of 127.0.0.11 → the agent's sockets, in a container's namespace | `dns::Dns::serve_in` |
 | `published_masq_rule()` | MASQ of VM-uplink→bridge traffic from the Mac | `install_nat_from` (VM mode, TCP dnat only) |
 | `bridge_published_masq_rule()` | MASQ of container→published-port traffic | `install_nat_from` (VM mode, TCP or UDP ports published on every address) |
 | `forward_filter_in()` | filter isolation, IPv4 + IPv6 | `install_nat_from`, `install_nat6` |
@@ -78,10 +80,12 @@ table ip ctrs {                                  # created iff the engine manage
     iifname "ctrs*" udp dport 53 ip daddr 198.19.248.254 redirect to :53           # dns_redirect_rule
     iif <uplink> ip saddr <gateway> fib daddr type local                           # published TCP ports,
       ip daddr != 127.0.0.0/8 tcp dport <hp> dnat to <ip>:<p>                      #   from the Mac only
-    iifname "ctrs*" udp dport 53 fib daddr . iif type local accept                # only with UDP 53 below
+    iifname "ctrs*" udp|tcp dport 53 fib daddr . iif type local accept            # only with a port 53 below
     iifname "ctrs*" fib daddr type local                                           # TCP and UDP ports published
       ip daddr != 127.0.0.0/8 tcp|udp dport <hp> dnat to <ip>:<p>                  #   on every address, from containers
-    # Linux host mode (redirect=false):
+    # Linux host mode (redirect=false), per network whose gateway has DNS:
+    iifname <bridge> ip daddr <gateway> udp|tcp dport 53 redirect to :<port>
+    # and per published port:
     [iif <any>] [ip daddr X | fib daddr type local ip daddr != 127.0.0.0/8]
       tcp|udp dport <hp> dnat to <ip>:<p>
   }
@@ -113,6 +117,18 @@ table ip6 ctrs {                                 # created iff an IPv6 network e
   chain forward    { … same as IPv4, family NFPROTO_IPV6 … }
 }
 ```
+
+```text
+table ip ctrs_dns {                              # in the namespace of each container with the DNS server
+  chain output { type nat hook output priority -100; policy accept;
+    ip daddr 127.0.0.11 udp|tcp dport 53 dnat to 127.0.0.11:<port>
+  }
+}
+```
+
+That table has a name of its own because an engine run in the container
+replaces `ctrs` there, and it leaves port 53 of every address to a DNS server
+in the container, as Docker's rules do.
 
 The reserved host address is `HOST_ADDR = 198.19.248.254` (`net.rs`);
 the VM's host relay port is `HOST_RELAY_PORT = 1026`. `iptables` priorities
@@ -197,18 +213,27 @@ rules, not by chain policy.
    port this way too: the DNATed packet is bridged back out of the port
    it came in by, which every container's bridge port allows (hairpin
    mode, set by `create_veth`).
-5. Only with a UDP port 53 published on every address,
-   `own_gateway_dns_rule()` before the rules of 4: `iifname "ctrs*" udp
-   dport 53 fib daddr . iif type local accept` (NFTA_FIB_FLAGS DADDR |
-   IIF). The embedded DNS answers on every bridge's gateway, and the
-   default bridge's containers name their gateway in resolv.conf, so DNS
-   to the gateway of the bridge it came in by is never forwarded; another
-   bridge's gateway and the uplink's address reach the published port. The
-   reference forwards the container's own gateway too, since its default
-   bridge uses the host's resolvers. Without nft_fib_ipv4 the gateways
-   cannot be told apart, and UDP 53 is not forwarded from the bridges.
+5. Only with a port 53 published on every address,
+   `own_gateway_dns_rule()` before the rules of 4, for UDP and for TCP:
+   `iifname "ctrs*" udp|tcp dport 53 fib daddr . iif type local accept`
+   (NFTA_FIB_FLAGS DADDR | IIF). The embedded DNS answers on every bridge's
+   gateway, and the default bridge's containers name their gateway in
+   resolv.conf, so DNS to the gateway of the bridge it came in by is never
+   forwarded; another bridge's gateway and the uplink's address reach the
+   published port. The reference forwards the container's own gateway too,
+   since its default bridge uses the host's resolvers. Without nft_fib_ipv4
+   the gateways cannot be told apart, and port 53 is not forwarded from the
+   bridges.
 
 ### prerouting (IPv4, Linux-host mode)
+First, per network whose gateway has the embedded DNS, `gateway_dns_rule()`
+for UDP and for TCP: `iifname <bridge> ip daddr <gateway> udp|tcp dport 53
+redirect to :<port>`. The agent's sockets are on ports of their own: on port
+53 they would keep it from a DNS server of the host's on every address, and
+from a container that publishes it, or could not be opened beside one. They
+take only what comes in by their bridge (`SO_BINDTODEVICE`), so a machine
+that routes to the gateway cannot ask for the containers' names.
+
 Per published port, TCP **and** UDP, `dnat_rules("prerouting", d, local)`:
 - `fib daddr type local` form (default): `ip daddr` any address assigned to
   this machine (`RTN_LOCAL`), 127.0.0.0/8 excluded, `tcp|udp dport <hp>` →
@@ -336,7 +361,7 @@ its bridge port is in hairpin mode (`RTM_SETLINK`, `AF_BRIDGE`,
 2. In the VM, UDP published ports are DNATed only from the bridges
    (host address 0.0.0.0); the daemon relays the Mac's datagrams over
    vsock. IPv6 published ports are never DNATed by the kernel anywhere.
-   UDP 53 at a container's own gateway stays the embedded DNS (prerouting
+   Port 53 at a container's own gateway stays the embedded DNS (prerouting
    rule 5), where Docker's proxy would forward it.
 3. `iifname`/`oifname "ctrs*"` is a 4-byte prefix match: a bridge named
    `ctrsfoo` that is not ctrs.s would match. Bridges are named `ctrs<N>`
