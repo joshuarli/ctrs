@@ -3319,6 +3319,12 @@ impl Engine {
         resolve(&st, key)
     }
 
+    /// When the container that `key` names was made.
+    pub fn created(&self, key: &str) -> Result<SystemTime, Error> {
+        let st = self.lock();
+        Ok(st.containers[&resolve(&st, key)?].created)
+    }
+
     /// `docker start`: also clears a previous `stop`, as Docker does.
     pub fn start(&self, key: &str) -> Result<(), Error> {
         self.start_inner(key, true)
@@ -6799,6 +6805,93 @@ mod record_compat_tests {
             c.endpoints = [("none".into(), super::Endpoint::new(String::new()))].into();
         }
         assert_eq!(ports(), json!({}), "it has no network");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker image prune --filter dangling=false` sends both values, and
+    /// the first alone counted: all unused images went. Docker refuses it.
+    #[test]
+    fn a_prune_whose_filter_is_no_answer_removes_nothing() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-filters-{}", random_hex(8)));
+        let engine = engine(&root);
+        // Built long ago, and pulled just now.
+        let mut pulled = image(&engine, "pulled:1");
+        pulled.created = "2020-01-01T00:00:00Z".into();
+        pulled.pulled_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        engine.store.put_image(pulled).unwrap();
+        engine.volume_ensure("data", Value::Null, true).unwrap();
+        engine.lock_net().create("front", Default::default()).unwrap();
+        for (kind, filters) in [
+            ("images", r#"{"dangling":["false","true"]}"#),
+            ("images", r#"{"dangling":["no"]}"#),
+            ("images", r#"{"dangling":["false"],"until":[24]}"#),
+            ("images", r#"{"dangling":["false"],"label":{"keep":1}}"#),
+            ("volumes", r#"{"all":["true","false"]}"#),
+            ("volumes", r#"{"all":["true"],"label":[1]}"#),
+            ("networks", r#"{"until":[]}"#),
+            ("networks", r#"{"until":24}"#),
+        ] {
+            let Err(Error::BadRequest(why)) = prune(&engine, kind, filters) else { panic!("{kind} {filters}: pruned") };
+            assert!(why.starts_with("invalid filter"), "{why}");
+        }
+        // `until` goes by when the image came here, as in Docker.
+        assert_eq!(prune(&engine, "images", r#"{"dangling":["false"],"until":["24h"]}"#).unwrap()["ImagesDeleted"], Value::Null);
+        assert_eq!(engine.store.images().unwrap().len(), 1);
+        assert!(engine.volume_get("data").is_some() && engine.lock_net().find("front").is_some());
+        assert_eq!(prune(&engine, "images", r#"{"dangling":["false"]}"#).unwrap()["ImagesDeleted"][0], json!({"Untagged": "pulled:1"}));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker ps` refused the filters by port and by another container, and
+    /// found a container only by its first network and a plain name.
+    #[test]
+    fn containers_are_found_by_port_network_name_and_age() {
+        let root = std::env::temp_dir().join(format!("ctrs-ps-filters-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let record = |n: u64, name: &str, ports: Value| {
+            let mut c: Value = serde_json::from_slice::<Value>(&records(json!({"exposed_ports": ports}))).unwrap()[0].take();
+            (c["id"], c["name"], c["created_ns"]) = (json!(format!("{n}").repeat(64)), json!(name), json!(n));
+            c
+        };
+        let mut saved = [record(1, "web-1", json!(["80/tcp", "53/udp"])), record(2, "db", json!(["5432"])), record(3, "web-2", json!(["80/tcp"]))];
+        saved[0]["spec"]["extra_networks"] = json!([{"name": "front"}]);
+        std::fs::write(root.join("containers.json"), json!(saved).to_string()).unwrap();
+        let engine = engine(&root);
+        engine.lock_net().create("front", Default::default()).unwrap();
+        for c in engine.lock().containers.values_mut().filter(|c| c.name != "web-2") {
+            c.status = Status::Running;
+            c.endpoints.insert("bridge".into(), super::Endpoint::new("02:00:00:00:00:01".into()));
+        }
+        let ps = |filters: Value| {
+            let r = super::super::http::Request::internal("GET", "/containers/json", &[("all", "1"), ("filters", &filters.to_string())], Vec::new());
+            super::super::api::list(&r, &engine).map(|rows| rows.value.as_array().unwrap().iter().map(|r| r["Names"][0].as_str().unwrap()[1..].to_owned()).collect::<Vec<_>>())
+        };
+        for (filters, found) in [
+            (json!({"network": ["front"]}), &["web-1"][..]),
+            (json!({"network": ["bridge"]}), &["web-2", "db", "web-1"]),
+            (json!({"name": ["^web-[0-9]$"]}), &["web-2", "web-1"]),
+            (json!({"name": ["^/(db|cache)$"]}), &["db"]),
+            (json!({"expose": ["80"]}), &["web-1"]),
+            (json!({"expose": ["50-60/udp", "5432/tcp"]}), &["db", "web-1"]),
+            (json!({"publish": ["80"]}), &[]),
+            (json!({"before": ["db"]}), &["web-1"]),
+            (json!({"since": ["web-1"]}), &["web-2", "db"]),
+            (json!({"is-task": ["true"]}), &[]),
+            (json!({"status": ["running"], "is-task": ["false"]}), &["db", "web-1"]),
+        ] {
+            assert_eq!(ps(filters.clone()).unwrap(), found, "{filters}");
+        }
+        for (filters, why) in [
+            (json!({"status": ["up"]}), "invalid filter 'status=up'"),
+            (json!({"exited": ["x"]}), "invalid filter 'exited=x'"),
+            (json!({"publish": ["80:80"]}), "should not contain ':'"),
+            (json!({"since": ["nope"]}), "No such container: nope"),
+        ] {
+            let e = format!("{:?}", ps(filters).unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

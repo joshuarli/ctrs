@@ -619,6 +619,14 @@ fn reference_filter(patterns: &[String], image: &ctrs_image::Image) -> bool {
     false
 }
 
+/// When an image came to be here, which is what `until` goes by, as in
+/// Docker's containerd store: a prune of images older than a day leaves
+/// one that was pulled just now, however long ago it was built.
+pub(super) fn image_arrived(i: &ctrs_image::Image) -> time::Timestamp {
+    let pulled = i64::try_from(i.pulled_at).unwrap_or(i64::MAX);
+    time::Timestamp { secs: if pulled > 0 { pulled } else { time::parse_unix(&i.created) }, nanos: 0 }
+}
+
 /// `GET /images/json`, as Docker's containerd store lists: each name is
 /// filtered on its own, then the names that pass make one row per image.
 /// At the request's API version as moby's handler writes it: `Manifests`
@@ -626,14 +634,23 @@ fn reference_filter(patterns: &[String], image: &ctrs_image::Image) -> bool {
 /// counted from 1.51 (-1 before), each manifest's `Identity` when asked
 /// for from 1.54, and before 1.44 the `VirtualSize` merged in.
 fn images(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
-    let f = filters(req, &["reference", "dangling", "label"])?;
+    let f = filters(req, &["reference", "dangling", "label", "label!", "before", "since", "until"])?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
+    let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
+    // The times of the images that `before` and `since` name.
+    let times = |key: &str| f.values(key).unwrap_or_default().iter().map(|name| find_image(engine, name).map(|i| time::parse_unix(&i.created))).collect::<Result<Vec<_>, _>>();
+    let (before, since) = (times("before")?, times("since")?);
+    let made_between = |i: &ctrs_image::Image| {
+        let created = time::parse_unix(&i.created);
+        before.iter().all(|t| created < *t) && since.iter().all(|t| created > *t)
+    };
     let manifests = req.api_at_least("1.47") && req.flag("manifests");
     let identity = req.api_at_least("1.54") && req.flag("identity");
     if identity && !manifests {
         return Err(Error::BadRequest("conflicting options: identity requires manifests=1".into()));
     }
     let list = engine.store.images()?;
-    let passed = list.iter().filter(|i| f.values("reference").is_none_or(|p| reference_filter(p, i)) && f.labels(&image_labels(engine, i)) && f.bool("dangling").is_none_or(|d| d == i.is_dangling()));
+    let passed = list.iter().filter(|i| f.values("reference").is_none_or(|p| reference_filter(p, i)) && f.labels(&image_labels(engine, i)) && dangling.is_none_or(|d| d == i.is_dangling()) && made_between(i) && until.is_none_or(|u| image_arrived(i) < u));
     let named = ctrs_image::store::by_identity(passed);
     let unpacked = if named.is_empty() { HashMap::new() } else { engine.unpacked_sizes() };
     let users = engine.each(|c| Some((c.spec.image_id.clone(), c.id.clone())));
@@ -2700,7 +2717,14 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
 /// `all=true` takes named ones too.
 pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["label", "label!", "all"])?;
-    let all = f.bool("all") == Some(true);
+    // Go's ParseBool, for this filter alone.
+    let all = match f.values("all") {
+        None => false,
+        Some([v]) if matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+        Some([v]) if matches!(v.as_str(), "0" | "f" | "F" | "false" | "FALSE" | "False") => false,
+        Some([v]) => return Err(Error::BadRequest(format!("invalid filter 'all': strconv.ParseBool: parsing \"{v}\": invalid syntax"))),
+        Some(v) => return Err(Error::BadRequest(format!("invalid filter 'all=[{}]': only one value is expected", v.join(" ")))),
+    };
     engine.can_prune("volumes")?;
     let unused: Vec<String> = engine
         .volume_list()
@@ -2716,6 +2740,7 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["name", "label", "label!", "dangling", "driver"])?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
     let list: Vec<Value> = engine
         .volume_list()
         .iter()
@@ -2723,7 +2748,7 @@ fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {
             f.name(&v.name)
                 && f.labels(&v.labels)
                 && f.any("driver", |d| d == "local")
-                && f.bool("dangling").is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
+                && dangling.is_none_or(|d| d == engine.volume_users(&v.name).is_empty())
         })
         .map(volume_json)
         .collect();
@@ -3909,10 +3934,30 @@ fn manifest_descriptor(engine: &Engine, images: &[ctrs_image::Image], config: &s
     })
 }
 
+/// What the `status` filter takes, in moby's order.
+const CONTAINER_STATES: [&str; 7] = ["created", "running", "paused", "restarting", "removing", "exited", "dead"];
+
+/// Whether one of the container's ports is in a `publish` or an `expose`
+/// filter: either is enough, as in Docker.
+fn has_port(c: &Container, published: &[(String, u16, u16)], exposed: &[(String, u16, u16)]) -> bool {
+    let among = |list: &[(String, u16, u16)], port: &Value, proto: &Value| list.iter().any(|(p, first, last)| proto == p && port.as_u64().is_some_and(|n| (u64::from(*first)..=u64::from(*last)).contains(&n)));
+    ports_list(c).as_array().is_some_and(|ports| ports.iter().any(|p| among(published, &p["PublicPort"], &p["Type"]) || among(exposed, &p["PrivatePort"], &p["Type"])))
+}
+
 /// `GET /containers/json`, at the request's API version as moby's handler
 /// writes it: `ImageManifestDescriptor` from 1.48 and `Health` from 1.52.
-fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
-    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
+pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
+    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health", "before", "since", "publish", "expose", "is-task", "isolation"])?;
+    if let Some(bad) = f.values("status").and_then(|v| v.iter().find(|v| !CONTAINER_STATES.contains(&v.as_str()))) {
+        return Err(Error::BadRequest(format!("invalid filter 'status={bad}': invalid value for state ({bad}): must be one of {}", CONTAINER_STATES.join(", "))));
+    }
+    let exited = f.numbers("exited").map_err(Error::BadRequest)?;
+    // Ctrs has no Swarm, so no container is a task's.
+    let tasks_only = f.bool("is-task").map_err(Error::BadRequest)? == Some(true);
+    let (published, exposed) = (f.ports("publish").map_err(Error::BadRequest)?, f.ports("expose").map_err(Error::BadRequest)?);
+    // The times of the containers that `before` and `since` name.
+    let times = |key: &str| f.values(key).unwrap_or_default().iter().map(|name| engine.created(name)).collect::<Result<Vec<_>, _>>();
+    let (before, since) = (times("before")?, times("since")?);
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
         return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
     }
@@ -3932,16 +3977,25 @@ fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             return None;
         }
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
-        let net = networks.iter().find(|n| n.name == c.spec.network_mode || n.id == c.spec.network_mode || (c.spec.network_mode == "default" && n.name == "bridge"));
+        let on_network = |v: &str| {
+            std::iter::once(&c.spec.network_mode).chain(c.spec.extra_networks.iter().map(|x| &x.name)).any(|name| {
+                let net = networks.iter().find(|n| n.name == *name || n.id == *name || (name == "default" && n.name == "bridge"));
+                net.is_some_and(|n| n.name == v || n.id.starts_with(v))
+            })
+        };
         let keep = f.any("id", |v| c.id.starts_with(v))
-            && f.name(&c.name)
+            && f.container_name(&c.name)
+            && !tasks_only
+            && before.iter().all(|t| c.created < *t)
+            && since.iter().all(|t| c.created > *t)
+            && (published.is_empty() && exposed.is_empty() || has_port(c, &published, &exposed))
             && f.labels(&labels)
             && f.any("status", |v| v == state_word(c))
-            && f.any("exited", |v| c.status == Status::Exited && v.parse() == Ok(c.exit_code))
+            && exited.as_ref().is_none_or(|codes| c.status == Status::Exited && codes.contains(&i64::from(c.exit_code)))
             && ancestors.as_ref().is_none_or(|images| images.iter().any(|i| {
                 c.spec.declared.image_target.as_deref().map_or(i.config_digest == c.spec.image_id, |target| target == i.identity())
             }))
-            && f.any("network", |v| net.is_some_and(|n| n.name == v || n.id.starts_with(v)))
+            && f.any("network", on_network)
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
             && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()));
         if !keep {
@@ -4327,7 +4381,7 @@ fn ipam_status(n: &super::network::Network, members: &[super::engine::Member]) -
     if subnets.is_empty() { json!({"IPAM": {}}) } else { json!({"IPAM": {"Subnets": subnets}}) }
 }
 
-fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) -> bool {
+fn network_matches(f: &Filters, dangling: Option<bool>, engine: &Engine, n: &super::network::Network) -> bool {
     let labels = if n.labels.is_object() { n.labels.clone() } else { json!({}) };
     f.name(&n.name)
         && f.any("id", |v| n.id.starts_with(v))
@@ -4335,15 +4389,19 @@ fn network_matches(f: &Filters, engine: &Engine, n: &super::network::Network) ->
         && f.labels(&labels)
         && f.any("scope", |v| v == "local")
         && f.any("type", |v| (v == "custom") != n.builtin())
-        && f.bool("dangling").is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
+        && dangling.is_none_or(|d| d == (!n.builtin() && engine.network_members(&n.name).is_empty()))
 }
 
 const NETWORK_FILTERS: &[&str] = &["name", "id", "driver", "label", "label!", "scope", "type", "dangling"];
 
 fn networks(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let f = filters(req, NETWORK_FILTERS)?;
+    let dangling = f.bool("dangling").map_err(Error::BadRequest)?;
+    if let Some(bad) = f.values("type").and_then(|v| v.iter().find(|v| !matches!(v.as_str(), "builtin" | "custom"))) {
+        return Err(Error::BadRequest(format!("invalid filter: 'type'='{bad}'")));
+    }
     let list: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    Ok(Shaped { value: Value::Array(list.iter().filter(|n| network_matches(&f, engine, n)).map(|n| network_json(engine, n, false)).collect()), shape: &shape::NETWORK_LIST })
+    Ok(Shaped { value: Value::Array(list.iter().filter(|n| network_matches(&f, dangling, engine, n)).map(|n| network_json(engine, n, false)).collect()), shape: &shape::NETWORK_LIST })
 }
 
 /// `GET /networks/{id}`, with the IPAM `Status` from API 1.52.

@@ -14,13 +14,15 @@ impl Filters {
         let Value::Object(map) = v else { return Err("invalid filters: not an object".into()) };
         let mut out = Vec::with_capacity(map.len());
         for (k, v) in map {
+            // A value that is passed over would make a prune take more than
+            // was asked for.
             let values = match v {
-                Value::Array(a) => a.into_iter().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
-                Value::Object(o) => o.into_iter().filter(|(_, on)| on.as_bool().unwrap_or(false)).map(|(s, _)| s).collect(),
-                Value::String(s) => vec![s],
-                _ => Vec::new(),
+                Value::Array(a) => a.into_iter().map(|s| if let Value::String(s) = s { Some(s) } else { None }).collect(),
+                Value::Object(o) => o.into_iter().map(|(s, on)| (on == Value::Bool(true)).then_some(s)).collect(),
+                Value::String(s) => Some(vec![s]),
+                _ => None,
             };
-            out.push((k, values));
+            out.push((k, values.ok_or("invalid filter")?));
         }
         Ok(Filters(out))
     }
@@ -54,47 +56,68 @@ impl Filters {
 
     /// The `name` filter, which Docker matches as a regular expression:
     /// clients send `^kind$` to mean exactly "kind" (kind, Compose and
-    /// Testcontainers all do). Anchors are honoured; any other pattern is
-    /// matched as a substring, which is what an unanchored literal means.
+    /// Testcontainers all do). One that Go can't read matches only a name
+    /// that is written the same.
     pub fn name(&self, name: &str) -> bool {
-        self.any("name", |p| name_matches(p, name))
+        self.any("name", |p| p == name || super::goregex::matches(p, name) == Some(true))
+    }
+
+    /// The `name` filter for a container, whose name Docker looks at with
+    /// and without its slash.
+    pub fn container_name(&self, name: &str) -> bool {
+        let name = name.trim_start_matches('/');
+        self.name(name) || self.name(&format!("/{name}"))
+    }
+
+    /// The numbers of a filter that takes some, refused as Docker refuses
+    /// what is none.
+    pub fn numbers(&self, key: &str) -> Result<Option<Vec<i64>>, String> {
+        let number = |v: &String| v.parse().map_err(|_| format!("invalid filter '{key}={v}': strconv.Atoi: parsing \"{v}\": invalid syntax"));
+        self.values(key).map(|v| v.iter().map(number).collect()).transpose()
+    }
+
+    /// The ports of a `publish` or `expose` filter: `80`, `80/udp` or
+    /// `8000-8010/tcp`, as protocol, first and last.
+    pub fn ports(&self, key: &str) -> Result<Vec<(String, u16, u16)>, String> {
+        let mut out = Vec::new();
+        for value in self.values(key).unwrap_or_default() {
+            if value.contains(':') {
+                return Err(format!("filter for '{key}' should not contain ':': {value}"));
+            }
+            let (range, proto) = value.split_once('/').unwrap_or((value, "tcp"));
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            let (Ok(first), Ok(last)) = (first.parse(), last.parse()) else {
+                return Err(format!("error while looking up for {key} {value}: invalid port"));
+            };
+            if last < first {
+                return Err(format!("error while looking up for {key} {value}: invalid range specified for port: {range}"));
+            }
+            out.push((if proto.is_empty() { "tcp" } else { proto }.to_owned(), first, last));
+        }
+        Ok(out)
     }
 
     /// The `until` filter of a prune, read as Docker reads it: one time at
     /// most. What was created after it is kept.
     pub fn until(&self, now: std::time::SystemTime) -> Result<Option<super::time::Timestamp>, String> {
-        match self.values("until") {
+        match self.0.iter().find(|(k, _)| k == "until").map(|(_, v)| v.as_slice()) {
             None => Ok(None),
+            Some([]) => Err("invalid filter 'until=[]'".into()),
             Some([v]) => super::time::docker_time(v, now).map(Some),
             Some(_) => Err("more than one until filter specified".into()),
         }
     }
 
-    /// `true`/`1` or `false`/`0` for a boolean filter, if given.
-    pub fn bool(&self, key: &str) -> Option<bool> {
-        self.values(key).and_then(|v| v.first()).map(|s| matches!(s.as_str(), "true" | "1"))
-    }
-}
-
-/// `pattern` against `name` with Docker's `name` filter semantics for the
-/// patterns clients use: `^x$` exact, `^x` prefix, `x$` suffix, `x` substring.
-/// A leading `/` (container names) is optional on both sides.
-pub fn name_matches(pattern: &str, name: &str) -> bool {
-    let (start, rest) = match pattern.strip_prefix('^') {
-        Some(r) => (true, r),
-        None => (false, pattern),
-    };
-    let (end, lit) = match rest.strip_suffix('$') {
-        Some(r) => (true, r),
-        None => (false, rest),
-    };
-    let lit = lit.trim_start_matches('/');
-    let name = name.trim_start_matches('/');
-    match (start, end) {
-        (true, true) => name == lit,
-        (true, false) => name.starts_with(lit),
-        (false, true) => name.ends_with(lit),
-        (false, false) => name.contains(lit),
+    /// `true`/`1` or `false`/`0` for a boolean filter, if given. Anything
+    /// else is refused, and so are both at once, as Docker refuses them: a
+    /// prune would take one for the other and remove all images.
+    pub fn bool(&self, key: &str) -> Result<Option<bool>, String> {
+        let Some((_, values)) = self.0.iter().find(|(k, _)| k == key) else { return Ok(None) };
+        let has = |words: [&str; 2]| values.iter().any(|v| words.contains(&v.as_str()));
+        match (has(["1", "true"]), has(["0", "false"])) {
+            (yes, no) if yes != no => Ok(Some(yes)),
+            _ => Err(format!("invalid filter '{key}=[{}]'", values.join(" "))),
+        }
     }
 }
 
@@ -286,14 +309,18 @@ mod tests {
 
     #[test]
     fn name_filter_is_anchored_like_docker() {
-        assert!(name_matches("^kind$", "kind"));
-        assert!(!name_matches("^kind$", "kind-2"));
-        assert!(!name_matches("^kind$", "mykind"));
-        assert!(name_matches("^kind", "kind-2"));
-        assert!(name_matches("plane$", "dev-control-plane"));
-        assert!(name_matches("ind", "kind"));
-        assert!(name_matches("^/web$", "web"));
-        assert!(name_matches("^web$", "/web"));
+        let matches = |pattern: &str, name: &str| Filters::parse(Some(&json!({"name": [pattern]}).to_string())).unwrap().container_name(name);
+        assert!(matches("^kind$", "kind"));
+        assert!(!matches("^kind$", "kind-2"));
+        assert!(!matches("^kind$", "mykind"));
+        assert!(matches("^kind", "kind-2"));
+        assert!(matches("plane$", "dev-control-plane"));
+        assert!(matches("ind", "kind"));
+        assert!(matches("^/web$", "web"));
+        assert!(matches("^web$", "/web"));
+        assert!(matches("^kind-[0-9]+$", "kind-12"));
+        assert!(matches("^(web|db)$", "db") && !matches("^(web|db)$", "dbx"));
+        assert!(!matches("(", "web") && matches("(", "("));
         let f = Filters::parse(Some(r#"{"name":["^kind$"]}"#)).unwrap();
         assert!(f.name("kind") && !f.name("kind-old"));
         assert!(f.any("status", |_| false));
@@ -304,6 +331,29 @@ mod tests {
         let f = Filters::parse(Some(r#"{"bogus":["x"]}"#)).unwrap();
         assert!(f.only(&["label"]).is_err());
         assert!(Filters::parse(Some("[1]")).is_err());
+    }
+
+    /// What a filter says is never passed over: a prune would remove more
+    /// than was asked for.
+    #[test]
+    fn a_filter_that_cannot_be_read_is_refused() {
+        for raw in [r#"{"until":[24]}"#, r#"{"until":24}"#, r#"{"label":{"keep":"true"}}"#, r#"{"label":{"keep":false}}"#, r#"{"label":[null]}"#, r#"{"label":null}"#] {
+            assert_eq!(Filters::parse(Some(raw)).unwrap_err(), "invalid filter", "{raw}");
+        }
+        let bool = |raw: &str| Filters::parse(Some(raw)).unwrap().bool("dangling");
+        assert_eq!(bool(r#"{"dangling":["false"]}"#), Ok(Some(false)));
+        assert_eq!(bool(r#"{"dangling":["1","true"]}"#), Ok(Some(true)));
+        assert_eq!(bool("{}"), Ok(None));
+        for (raw, value) in [(r#"["false","true"]"#, "false true"), (r#"["True"]"#, "True"), ("[]", "")] {
+            assert_eq!(bool(&format!(r#"{{"dangling":{raw}}}"#)), Err(format!("invalid filter 'dangling=[{value}]'")));
+        }
+        assert!(Filters::parse(Some(r#"{"until":[]}"#)).unwrap().until(std::time::SystemTime::now()).is_err());
+        let ports = |v: &str| Filters::parse(Some(&json!({"publish": [v]}).to_string())).unwrap().ports("publish");
+        assert_eq!(ports("80"), Ok(vec![("tcp".into(), 80, 80)]));
+        assert_eq!(ports("80-90/udp"), Ok(vec![("udp".into(), 80, 90)]));
+        for bad in ["x", "", "90-80", "8080:80", "99999", "-1"] {
+            assert!(ports(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
