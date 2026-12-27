@@ -2775,13 +2775,21 @@ fn no_volume_plugin(name: &str, driver: &str) -> Error {
 
 const NOT_A_SWARM_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
 
-fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
+pub(super) fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let body: Value = request::read(req, &request::VOLUME_CREATE)?;
     if !body["ClusterVolumeSpec"].is_null() && req.api_at_least("1.42") {
         return Err(Error::Unavailable(NOT_A_SWARM_MANAGER.into()));
     }
+    let mut labels = body["Labels"].clone();
     let name = match body["Name"].as_str().unwrap_or("") {
-        "" => super::engine::random_hex(32),
+        "" => {
+            // An anonymous one, which a prune takes.
+            if !labels.is_object() {
+                labels = json!({});
+            }
+            labels[super::volumes::ANONYMOUS_LABEL] = "".into();
+            super::engine::random_hex(32)
+        }
         n => n.to_owned(),
     };
     match body["Driver"].as_str().unwrap_or("local") {
@@ -2789,12 +2797,13 @@ fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         d => return Err(no_volume_plugin(&name, d)),
     }
     let options = super::volumes::local_options(&body["DriverOpts"]).map_err(|e| Error::BadRequest(format!("create {name}: {e}")))?;
-    let v = engine.volume_ensure_with(&name, body["Labels"].clone(), options)?;
+    let v = engine.volume_ensure_with(&name, labels, options)?;
     Ok(volume_json(&v))
 }
 
 /// Docker's default prune: anonymous volumes no container uses.
-/// `all=true` takes named ones too.
+/// `all=true` takes named ones too. One with driver options stays in either
+/// case: its data is elsewhere, and only this says where.
 pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["label", "label!", "all"])?;
     // Go's ParseBool, for this filter alone.
@@ -2809,7 +2818,9 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
     let unused: Vec<String> = engine
         .volume_list()
         .into_iter()
-        .filter(|v| (all || v.anonymous) && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
+        .filter(|v| all || v.anonymous || !v.labels[super::volumes::ANONYMOUS_LABEL].is_null())
+        .filter(|v| v.options.as_ref().is_none_or(|o| o.is_empty()))
+        .filter(|v| f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
     // A container may have come to one meanwhile: it stays, and is not named.

@@ -7141,6 +7141,28 @@ mod record_compat_tests {
         image
     }
 
+    /// `docker volume prune -a` forgot where an NFS share is, and without
+    /// `-a` it left what `docker volume create` had made without a name.
+    #[test]
+    fn a_prune_keeps_a_volume_with_options_and_takes_one_without_a_name() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-options-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = engine(&root);
+        let create = |body: Value| {
+            let r = super::super::http::Request::internal("POST", "/volumes/create", &[], body.to_string().into_bytes());
+            super::super::api::volume_create(&r, &engine).unwrap()["Name"].as_str().unwrap().to_owned()
+        };
+        create(json!({"Name": "named"}));
+        create(json!({"Name": "nfs", "DriverOpts": {"type": "nfs", "o": "addr=192.0.2.1", "device": ":/share"}}));
+        let unnamed = create(json!({"Labels": {"a": "b"}}));
+        assert_eq!(engine.volume_get(&unnamed).unwrap().labels, json!({"a": "b", "com.docker.volume.anonymous": ""}));
+        assert_eq!(prune(&engine, "volumes", "{}").unwrap()["VolumesDeleted"], json!([unnamed]));
+        assert_eq!(prune(&engine, "volumes", r#"{"all":["true"]}"#).unwrap()["VolumesDeleted"], json!(["named"]));
+        assert!(engine.volume_get("nfs").is_some());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Ports that are exposed and not published were nowhere to be seen, so
     /// a proxy that looks for a service's port, as Traefik does, found none.
     #[test]
