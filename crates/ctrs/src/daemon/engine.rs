@@ -5178,7 +5178,8 @@ impl Engine {
         let _naming = self.naming.lock().unwrap_or_else(|e| e.into_inner());
         let endpoints: Vec<(String, [u8; 4], Vec<String>)> = {
             let st = self.lock();
-            let Some(c) = st.containers.get(id).filter(|c| c.status == Status::Running) else { return };
+            // One that is starting is told once it has, by its start.
+            let Some(c) = st.containers.get(id).filter(|c| c.status == Status::Running && c.pid != 0) else { return };
             let main = c.ip.map(|ip| (c.spec.network_mode.clone(), ip, c.dns_names(&c.spec.aliases)));
             let extra = c.extra_ips.iter().map(|(net, ip)| {
                 let aliases = c.spec.extra_networks.iter().find(|x| x.name == *net).map_or(&[][..], |x| &x.aliases);
@@ -5771,6 +5772,8 @@ impl Engine {
         if !config.internal {
             self.emit_container(&format!("exec_start: {}", exec_command(&config.argv)), &container_id, &[("execID", exec_id.to_owned())]);
         }
+        // The guest runs an exec only in a container that has started.
+        self.run_once_started(&container_id);
         // An exec created before the Mac filled is refused too.
         let started = match if config.internal { Ok(()) } else { self.check_mac_space() } {
             Ok(()) => self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2),

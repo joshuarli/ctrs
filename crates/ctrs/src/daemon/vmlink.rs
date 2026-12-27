@@ -78,6 +78,8 @@ pub struct VmLink {
     /// The guest's latest `Usage` lines, for `usage`.
     usage: Arc<UsageSlot>,
     pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
+    /// Who waits to hear whether a container or an exec started, by its id.
+    starts: Starts,
     removals: Arc<Mutex<Removals>>,
     /// Kept so the VM lives as long as the link. Behind a mutex only so the
     /// link can be shared between threads; nothing touches it after boot.
@@ -93,6 +95,8 @@ impl std::fmt::Debug for VmLink {
         f.write_str("VmLink")
     }
 }
+
+type Starts = Arc<Mutex<HashMap<String, SyncSender<Reply>>>>;
 
 struct Writer {
     conn: File,
@@ -234,6 +238,8 @@ impl VmLink {
         let pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>> = Arc::new(Mutex::new(VecDeque::new()));
         let mut reader = conn.try_clone()?;
         let queue = pending.clone();
+        let starts = Starts::default();
+        let starting = starts.clone();
         let windows = Arc::new(Windows::default());
         let wins = windows.clone();
         let usage = Arc::new(UsageSlot::default());
@@ -242,6 +248,7 @@ impl VmLink {
         let removing = removals.clone();
         std::thread::Builder::new().name("ctrs-vm-reader".into()).spawn(move || {
             let mut frame = Vec::with_capacity(64 * 1024);
+            let waits_for_start = |id: &str| starting.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             while read_frame(&mut reader, &mut frame).is_ok() {
                 let msg = ctrs_proto::decode(&frame);
                 let reply = match msg {
@@ -288,7 +295,20 @@ impl VmLink {
                     }
                     Ok(Msg::LayerStatus(have)) => Reply::LayerStatus(have),
                     Ok(Msg::LayerStored(_)) => Reply::LayerStored,
-                    Ok(Msg::Started { pid, .. }) => Reply::Started(pid),
+                    // No reply from an agent that goes on while a program starts.
+                    Ok(Msg::Started { id, pid }) => match waits_for_start(id) {
+                        Some(slot) => {
+                            let _ = slot.send(Reply::Started(pid));
+                            continue;
+                        }
+                        None => Reply::Started(pid),
+                    },
+                    Ok(Msg::NotStarted { id, error }) => {
+                        if let Some(slot) = waits_for_start(id) {
+                            let _ = slot.send(Reply::Error(error.to_owned()));
+                        }
+                        continue;
+                    }
                     Ok(Msg::Stats(s)) => Reply::Stats(s),
                     Ok(Msg::Pong(_)) => Reply::Pong,
                     Ok(Msg::Ack) => Reply::Ack,
@@ -308,6 +328,7 @@ impl VmLink {
             for slot in queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 let _ = slot.send(Reply::Error("the VM stopped".into()));
             }
+            starting.lock().unwrap_or_else(|e| e.into_inner()).clear();
             wins.lose();
             on_event(Event::Lost);
             let cut_short = lock_removals(&removing).unanswered.take().unwrap_or_default();
@@ -319,6 +340,7 @@ impl VmLink {
         Ok(VmLink {
             writer: Mutex::new(Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024] }),
             pending,
+            starts,
             removals,
             windows,
             usage,
@@ -373,6 +395,28 @@ impl VmLink {
             Ok(r) => Ok(r),
             Err(_) => Err(io::Error::other("the VM stopped")),
         }
+    }
+
+    /// Asks for the start of the container or exec `id` and waits until its
+    /// program runs or could not: its PID.
+    fn start(&self, id: &str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<u32> {
+        if self.agent_protocol < ctrs_proto::STARTS_APART_SINCE {
+            return self.call(encode, None).and_then(started);
+        }
+        let starts = || self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::sync_channel(1);
+        starts().insert(id.to_owned(), tx);
+        let begun = match self.call(encode, None) {
+            Ok(Reply::Ack) => match rx.recv() {
+                Ok(Reply::Error(e)) => Err(io::Error::other(e)),
+                Ok(r) => started(r),
+                Err(_) => Err(io::Error::other("the VM stopped")),
+            },
+            Ok(other) => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+            Err(e) => Err(e),
+        };
+        starts().remove(id);
+        begun
     }
 
     /// Sends a message that has no reply.
@@ -500,7 +544,7 @@ impl VmLink {
         opts: &[String],
     ) -> io::Result<u32> {
         self.windows.open(id);
-        let run = |flags| self.call(|o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, ctrs_proto::Net { ..net }, mounts, limits, caps, opts), None).and_then(started);
+        let run = |flags| self.start(id, |o| ctrs_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, ctrs_proto::Net { ..net }, mounts, limits, caps, opts));
         let mut r = run(flags | ctrs_proto::run_flags::FILL_APART);
         if r.as_ref().is_err_and(|e| e.to_string() == ctrs_proto::VOLUMES_TO_FILL) {
             // On a connection of its own, as everything asked of the guest
@@ -600,7 +644,7 @@ impl VmLink {
 
     pub fn exec(&self, container_id: &str, exec_id: &str, argv: &[String], env: &[String], cwd: &str, user: &str, flags: u32, caps: u64, opts: &[String]) -> io::Result<u32> {
         self.windows.open(exec_id);
-        let r = self.call(|o| ctrs_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None).and_then(started);
+        let r = self.start(exec_id, |o| ctrs_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts));
         if r.is_err() {
             self.windows.close(exec_id);
         }

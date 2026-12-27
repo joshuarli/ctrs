@@ -112,13 +112,43 @@ pub struct Process {
     shares_pid_ns: bool,
     /// What to undo when a container exits; None for execs.
     teardown: Option<Teardown>,
+    /// Until its program runs: what its child still has to say.
+    pub starting: Option<Starting>,
 }
+
+/// A child between its clone and its program, looked at when it has something
+/// to say (see [`begun`]): what holds it up holds up nobody else.
+#[derive(Debug)]
+pub struct Starting {
+    /// Where the master of its terminal comes from, until it has.
+    terminal: Option<OwnedFd>,
+    /// Closed by the exec of its program, or says why there was none.
+    report: OwnedFd,
+    said: Vec<u8>,
+    since: std::time::Instant,
+}
+
+impl Starting {
+    /// What the child writes to or closes next.
+    pub fn fd(&self) -> RawFd {
+        self.terminal.as_ref().unwrap_or(&self.report).as_raw_fd()
+    }
+
+    /// How long until the start counts as made whatever the child does.
+    /// None before it has its terminal, which nothing can do without.
+    pub fn left(&self) -> Option<std::time::Duration> {
+        self.terminal.is_none().then(|| START_WAIT.saturating_sub(self.since.elapsed()))
+    }
+}
+
+/// How long the host waits for a program that has not begun yet.
+pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
 impl Process {
     /// A process with its PID and nothing else: no output, input or teardown.
     pub fn bare(id: &str, pid: libc::pid_t) -> Process {
-        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), hosts: Hosts::default(), late_dns: None, veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
+        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), hosts: Hosts::default(), late_dns: None, veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None, starting: None }
     }
 }
 
@@ -244,36 +274,88 @@ fn child_report(fd: RawFd) -> Option<Refusal> {
     start_failure(&String::from_utf8_lossy(&buf[..n as usize]))
 }
 
-/// Waits until the child has execed its program, when its end of the
-/// report pipe closes, or has said why it could not. A child still busy
-/// after 10 s is let go: the agent serves every container from one thread.
-fn started(report: RawFd) -> Result<(), Refusal> {
-    let mut said = Vec::new();
-    loop {
-        let mut ready = libc::pollfd { fd: report, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        match unsafe { libc::poll(&mut ready, 1, 10_000) } {
-            0 => {
-                eprintln!("ctrs-init: a container has not started its program after 10 s");
-                return Ok(());
+/// Whether the child of a [`Starting`] process has begun its program, without
+/// waiting; None while that is open. Its terminal is the process's from the
+/// moment it is there.
+pub fn begun(p: &mut Process) -> Option<Result<(), ExecFailure>> {
+    let s = p.starting.as_mut()?;
+    let told = 'told: {
+        if let Some(sock) = &s.terminal {
+            if !sys::ready(sock.as_raw_fd()) {
+                return None;
             }
-            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
-            n if n < 0 => return Err(Refusal::Runc(format!("waiting for the container to start: {}", io::Error::last_os_error()))),
-            _ => {}
+            match terminal(sock) {
+                Ok((input, master)) => (p.stdin, p.stdout, s.terminal) = (Some(input), Some(master), None),
+                // The child's own message is the error, if it left one.
+                Err(e) => break 'told Err(child_report(s.report.as_raw_fd()).map_or(ExecFailure::Agent(e), ExecFailure::from)),
+            }
         }
         let mut buf = [0u8; 2048];
-        // SAFETY: reading into a local buffer from a descriptor that is ready.
-        let n = unsafe { libc::read(report, buf.as_mut_ptr().cast(), buf.len()) };
-        match n {
-            0 => break,
-            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
-            n if n < 0 => return Err(Refusal::Runc(format!("waiting for the container to start: {}", io::Error::last_os_error()))),
-            n => said.extend_from_slice(&buf[..n as usize]),
+        loop {
+            // SAFETY: reading into a local buffer from a descriptor we own.
+            let n = unsafe { libc::read(s.report.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                s.said.extend_from_slice(&buf[..n as usize]);
+                continue;
+            }
+            match (n, io::Error::last_os_error()) {
+                (0, _) => break,
+                (_, e) if e.kind() == io::ErrorKind::Interrupted => {}
+                (_, e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if s.since.elapsed() < START_WAIT {
+                        return None;
+                    }
+                    eprintln!("ctrs-init: {} has not started its program after 10 s", p.id);
+                    break;
+                }
+                (_, e) => break 'told Err(Refusal::Runc(format!("waiting for the container to start: {e}")).into()),
+            }
+        }
+        start_failure(&String::from_utf8_lossy(&s.said)).map_or(Ok(()), |refusal| Err(refusal.into()))
+    };
+    p.starting = None;
+    Some(told)
+}
+
+/// The two uses the agent makes of the terminal that the child has sent.
+fn terminal(sock: &OwnedFd) -> io::Result<(OwnedFd, OwnedFd)> {
+    match sys::recv_fd(sock.as_raw_fd())? {
+        Received::Fd(master) => {
+            sys::set_nonblocking(master.as_raw_fd())?;
+            Ok((master.try_clone()?, master))
+        }
+        Received::Message(m) if m.is_empty() => Err(io::Error::other("container exited before its terminal was ready")),
+        Received::Message(m) => Err(io::Error::other(m)),
+    }
+}
+
+/// Docker's words for the start of `p` that [`begun`] says failed.
+pub fn start_error(p: &Process, why: ExecFailure) -> String {
+    match (&p.container, why) {
+        (Some(container), why) => exec_error(container, why),
+        (None, ExecFailure::Program(why)) => super::data_disk::explain(&io::Error::other(Refusal::Runc(why).start_error())),
+        (None, ExecFailure::Daemon(why)) => super::data_disk::explain(&io::Error::other(why)),
+        (None, ExecFailure::Agent(e)) => super::data_disk::explain(&e),
+    }
+}
+
+/// Ends the child of a start that failed, and undoes all that was made for a
+/// container: a later start would mount over what is left. `reaped`: the
+/// agent has collected it already, and its number may be another's.
+pub fn undo_start(p: &Process, reaped: bool) {
+    if !reaped {
+        // SAFETY: killing a child the agent has not reaped, and for a
+        // container waiting for it, since its cgroup can't go before it has.
+        unsafe {
+            libc::kill(p.pid, libc::SIGKILL);
+            while p.teardown.is_some() && libc::waitpid(p.pid, std::ptr::null_mut(), 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
         }
     }
-    match start_failure(&String::from_utf8_lossy(&said)) {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
+    if let Some(t) = &p.teardown {
+        undo_now(t);
+        if t.remove {
+            let _ = fs::remove_dir_all(&t.base);
+        }
     }
 }
 
@@ -340,24 +422,26 @@ fn stdio(p: &Prepared) -> io::Result<(ParentStdio, ChildStdio)> {
     ))
 }
 
-/// After clone: collect the agent's ends. For a TTY this waits for the child
-/// to send the pty master, or the reason it could not.
-fn finish_stdio(parent: ParentStdio, child: ChildStdio) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>)> {
+/// After the clone: the agent's ends of the pipes, and what is left to hear
+/// from the child. The child's own ends go.
+fn left_to_start(parent: ParentStdio, child: ChildStdio, report: OwnedFd) -> io::Result<([Option<OwnedFd>; 3], Starting)> {
     drop(child);
-    match parent {
-        ParentStdio::Pipes { stdin, stdout, stderr } => Ok((stdin, Some(stdout), Some(stderr))),
-        ParentStdio::Tty { sock } => match sys::recv_fd(sock.as_raw_fd())? {
-            Received::Fd(master) => {
-                sys::set_nonblocking(master.as_raw_fd())?;
-                let input = master.try_clone()?;
-                Ok((Some(input), Some(master), None))
-            }
-            Received::Message(m) if m.is_empty() => Err(io::Error::other("container exited before its terminal was ready")),
-            Received::Message(m) => Err(io::Error::other(m)),
-        },
-    }
+    sys::set_nonblocking(report.as_raw_fd())?;
+    let (streams, terminal) = match parent {
+        ParentStdio::Pipes { stdin, stdout, stderr } => ([stdin, Some(stdout), Some(stderr)], None),
+        ParentStdio::Tty { sock } => ([None, None, None], Some(sock)),
+    };
+    Ok((streams, Starting { terminal, report, said: Vec::new(), since: std::time::Instant::now() }))
 }
 
+/// The containers whose namespaces the new one enters.
+pub fn joins<'a>(spec: &RunSpec<'a>) -> Vec<&'a str> {
+    let ns = |line: &'a str| line.strip_prefix("ns\tpid\tcontainer\t").or_else(|| line.strip_prefix("ns\tipc\tcontainer\t"));
+    net_opts::values(spec.net.opts, net_opts::NETNS).chain(spec.opts.iter().filter_map(ns)).collect()
+}
+
+/// Starts a container: returns once its child has all it waits for, with
+/// `starting` set.
 pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, net: NetCtx<'_>) -> io::Result<Process> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
@@ -546,7 +630,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     // fails on a child that is already gone ("dns: No such file or
     // directory", "failed to set up container networking: Out of memory"): that is only where it was
     // noticed, so the child's own message is the error.
-    let report = report.as_raw_fd();
+    let report_fd = report.as_raw_fd();
     // Killed, reaped, and all that was made for it undone: nobody else knows
     // it was here, and a later start would mount over what is left. Reaped
     // here because its cgroup can't go before it has.
@@ -559,7 +643,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         }
         cleanup(e)
     };
-    let kill_child = |e: io::Error| match child_report(report) {
+    let kill_child = |e: io::Error| match child_report(report_fd) {
         Some(refusal) => end_child(io::Error::new(e.kind(), refusal.start_error())),
         None => end_child(e),
     };
@@ -652,10 +736,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         // SAFETY: one byte to a pipe we own: "your network is ready".
         unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
     }
-    let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(kill_child)?;
-    if let Err(refusal) = started(report) {
-        return Err(end_child(io::Error::other(refusal.start_error())));
-    }
+    let ([stdin, stdout, stderr], starting) = left_to_start(parent_io, child_io, report).map_err(kill_child)?;
     Ok(Process {
         id: spec.id.to_owned(),
         container: None,
@@ -672,6 +753,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         loopback,
         shares_pid_ns,
         teardown: Some(Teardown { base, rootfs, cgroup, remove, kill_rest: shares_pid_ns }),
+        starting: Some(starting),
     })
 }
 
@@ -872,8 +954,17 @@ impl From<io::Error> for ExecFailure {
     }
 }
 
+/// Docker's words for an exec that did not start in `container`.
+pub fn exec_error(container: &str, why: ExecFailure) -> String {
+    match why {
+        ExecFailure::Program(why) => format!("OCI runtime exec failed: exec failed: unable to start container process: {why}"),
+        ExecFailure::Daemon(why) => why,
+        ExecFailure::Agent(e) => format!("exec in {container}: {e}"),
+    }
+}
+
 /// Starts a process inside a running container: same namespaces, same
-/// cgroup. Returns once the program runs or has failed to start.
+/// cgroup. Returns with `starting` set.
 pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Path) -> Result<Process, ExecFailure> {
     if spec.argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run").into());
@@ -945,18 +1036,10 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
     let pid = cloned?;
     restored?;
     drop(cgroup_fd);
-    let report = report.as_raw_fd();
-    let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(|e| {
-        let own = child_report(report);
+    let ([stdin, stdout, stderr], starting) = left_to_start(parent_io, child_io, report).inspect_err(|_| {
         // SAFETY: killing the child we just cloned.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        own.map_or(ExecFailure::Agent(e), ExecFailure::from)
     })?;
-    if let Err(refusal) = started(report) {
-        // SAFETY: killing the child we just cloned, which has said it failed.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        return Err(refusal.into());
-    }
     Ok(Process {
         id: spec.exec_id.to_owned(),
         container: Some(spec.container_id.to_owned()),
@@ -973,6 +1056,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         loopback: None,
         shares_pid_ns: false,
         teardown: None,
+        starting: Some(starting),
     })
 }
 
@@ -2282,6 +2366,16 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         }
     }
 
+    // The agent's descriptors go now and not only at the exec, which a stuck
+    // network folder can hold up: another program would wait for the end of
+    // its input as long as this process has the pipe.
+    // SAFETY: closing descriptor ranges that nothing below uses; what holds
+    // one of them is never dropped, since this process execs or exits.
+    unsafe {
+        libc::syscall(libc::SYS_close_range, 3, err as libc::c_uint - 1, 0);
+        libc::syscall(libc::SYS_close_range, err as libc::c_uint + 1, libc::c_uint::MAX, 0);
+    }
+
     // While still root with every capability: raising a hard limit, or
     // lowering the OOM score, needs CAP_SYS_RESOURCE.
     super::hostopts::set_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
@@ -2950,7 +3044,15 @@ mod tests {
                 let (mut bridges, mut dns) = Default::default();
                 let ctx = super::NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: &[], host_dns: None, join_pid: None, running: &|_| None };
                 let mut image_mounts = super::ImageMounts::new("/nowhere/");
-                let error = super::spawn(&spec, &paths, &mut image_mounts, ctx).unwrap_err().to_string();
+                let mut run = super::spawn(&spec, &paths, &mut image_mounts, ctx).unwrap();
+                let why = loop {
+                    if let Some(begun) = super::begun(&mut run) {
+                        break begun.unwrap_err();
+                    }
+                    crate::linux::sys::wait_ready(run.starting.as_ref().unwrap().fd(), super::START_WAIT);
+                };
+                let error = super::start_error(&run, why);
+                super::undo_start(&run, false);
                 assert!(error.contains("no such file or directory"), "{error}");
                 assert_eq!(mounts(), 0, "its root is still mounted");
                 assert!(!cgroup.join(&id).exists(), "its cgroup is still there");

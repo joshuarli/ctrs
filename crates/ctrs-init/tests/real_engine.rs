@@ -409,6 +409,122 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
     });
 }
 
+/// The guest agent waited up to ten seconds for a program to begin, and did
+/// nothing for any other container meanwhile. A program can be held up by a
+/// network folder that does not answer; here its /etc/passwd has no writer.
+#[test]
+fn a_program_that_is_slow_to_begin_holds_up_no_other() {
+    in_namespaces("a_program_that_is_slow_to_begin_holds_up_no_other", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let ends = r#""StopSignal":"KILL","#;
+        for name in ["slow", "other"] {
+            a.ok("POST", &format!("/containers/create?name={name}"), &spec("exec sleep 100", ends));
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        }
+        let exec = |container: &str, more: &str, script: &str| {
+            let made = a.ok("POST", &format!("/containers/{container}/exec"), &format!(r#"{{"AttachStdout":true,{more}"Cmd":["/bin/sh","-c","{script}"]}}"#));
+            made.split('"').nth(3).unwrap().to_owned()
+        };
+        let open = |id: &str| {
+            let mut c = UnixStream::connect(&a.socket).unwrap();
+            c.set_read_timeout(Some(WAIT)).unwrap();
+            write!(c, "POST /exec/{id}/start HTTP/1.1\r\nHost: ctrs\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{{\"Detach\":false}}").unwrap();
+            c
+        };
+        let pid = |container: &str| {
+            let said = a.ok("GET", &format!("/containers/{container}/json"), "");
+            said.split_once("\"Pid\":").unwrap().1.split(',').next().unwrap().trim().parse::<u32>().unwrap()
+        };
+        let etc = PathBuf::from(format!("/proc/{}/root/etc", pid("slow")));
+        let _ = std::fs::remove_file(etc.join("passwd"));
+        let fifo = std::ffi::CString::new(etc.join("passwd").into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "{}", std::io::Error::last_os_error());
+        // Whoever waits for a writer goes on, with an empty file.
+        let let_go = || {
+            use std::os::unix::fs::OpenOptionsExt;
+            for process in std::fs::read_dir("/proc").unwrap().flatten() {
+                let passwd = process.path().join("root/etc/passwd");
+                if std::fs::metadata(&passwd).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type())) {
+                    let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(passwd);
+                }
+            }
+        };
+        let others_go_on = |when: &str| {
+            let asked = Instant::now();
+            assert!(a.ok("GET", "/containers/other/top", "").contains("sleep"));
+            let mut hello = open(&exec("other", "", "echo hello"));
+            let mut said = String::new();
+            hello.read_to_string(&mut said).unwrap();
+            assert!(said.contains("hello"), "{said:?}");
+            a.ok("POST", "/containers/create?name=new", &spec("exec sleep 100", ends));
+            for request in ["new/start", "new/pause", "new/unpause", "new/stop?t=0"] {
+                a.ok("POST", &format!("/containers/{request}"), "");
+            }
+            a.ok("DELETE", "/containers/new", "");
+            assert!(asked.elapsed() < Duration::from_secs(5), "{when}: {:?}", asked.elapsed());
+        };
+
+        let mut reads = open(&exec("other", r#""AttachStdin":true,"#, "read word; echo $word; read more || echo end"));
+        reads.write_all(b"first\n").unwrap();
+        let slow = [exec("slow", "", "echo ran; exit 3"), exec("slow", r#""Tty":true,"#, "echo ran; exit 3"), exec("slow", "", "echo ran; exit 3")];
+        let started: Vec<UnixStream> = slow.iter().map(|id| open(id)).collect();
+        // Until the host waits no longer for one of them, which takes 10 s.
+        let begun = Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+        others_go_on("beside three slow execs");
+        // Its input ends, though the slow ones were cloned with that open.
+        reads.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut said = String::new();
+        reads.read_to_string(&mut said).unwrap();
+        assert!(said.contains("first") && said.contains("end"), "{said:?}");
+        assert!(begun.elapsed() < Duration::from_secs(9), "{:?}", begun.elapsed());
+        let gone_on = Instant::now();
+        std::thread::scope(|s| {
+            let ran = s.spawn(|| {
+                for (mut c, id) in started.into_iter().zip(&slow) {
+                    let mut said = String::new();
+                    c.read_to_string(&mut said).unwrap();
+                    assert!(said.contains("ran"), "{said:?}");
+                    let exec = a.ok("GET", &format!("/exec/{id}/json"), "");
+                    assert!(exec.contains(r#""ExitCode":3"#), "{exec}");
+                }
+            });
+            while !ran.is_finished() {
+                let_go();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert!(gone_on.elapsed() < Duration::from_secs(5), "{:?}", gone_on.elapsed());
+
+        // The start of a container itself, with an exec that comes meanwhile.
+        a.ok("POST", "/containers/slow/stop?t=0", "");
+        std::thread::scope(|s| {
+            let start = s.spawn(|| a.request("POST", "/containers/slow/start", b"").unwrap().0);
+            std::thread::sleep(Duration::from_millis(500));
+            others_go_on("beside a slow start");
+            let early = s.spawn(|| {
+                let mut said = String::new();
+                open(&exec("slow", "", "echo ran")).read_to_string(&mut said).unwrap();
+                said
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!start.is_finished() && !early.is_finished());
+            while !start.is_finished() || !early.is_finished() {
+                let_go();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(start.join().unwrap(), 204);
+            assert!(early.join().unwrap().contains("ran"));
+        });
+        for name in ["slow", "other"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+    });
+}
+
 /// Requests that change one container's networks at the same time, or remove
 /// it meanwhile, ended the engine, and all it did for the others.
 #[test]

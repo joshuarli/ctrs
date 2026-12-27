@@ -251,7 +251,9 @@ impl Guest {
                     self.names.lock().unwrap().insert(r.net.ip, r.net.dns_names.iter().map(str::to_owned).collect());
                     self.hosts.lock().unwrap().insert(r.net.ip, r.net.extra_hosts.iter().map(str::to_owned).collect());
                     self.links.lock().unwrap().insert(r.net.ip, ctrs_proto::net_opts::values(r.net.opts, ctrs_proto::net_opts::LINK).map(str::to_owned).collect());
-                    encoded(Msg::Started { id: r.id, pid: 4242 })
+                    let mut out = if self.protocol.load(Ordering::SeqCst) >= ctrs_proto::STARTS_APART_SINCE { encoded(Msg::Ack) } else { Vec::new() };
+                    out.extend(encoded(Msg::Started { id: r.id, pid: 4242 }));
+                    out
                 }
                 Msg::Names { ip, names, .. } => {
                     self.names.lock().unwrap().insert(ip, names.iter().map(str::to_owned).collect());

@@ -14,6 +14,18 @@ pub fn readable(fd: &OwnedFd) -> usize {
     if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD as _, &mut n) } < 0 { 0 } else { n as usize }
 }
 
+/// Whether reading from `fd` would say something now, its end included.
+pub fn ready(fd: RawFd) -> bool {
+    wait_ready(fd, std::time::Duration::ZERO)
+}
+
+/// [`ready`], once it is or `wait` is over.
+pub fn wait_ready(fd: RawFd, wait: std::time::Duration) -> bool {
+    let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut ready, 1, wait.as_millis() as libc::c_int) == 1 }
+}
+
 pub fn boottime_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid, writable timespec.

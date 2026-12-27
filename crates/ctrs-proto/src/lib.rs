@@ -77,7 +77,10 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 21 added `Keep`, which the host does not send to a 20 agent.
 /// 22 added [`net_opts::LINK`] and `HostsAddress`. A 21 agent ignores the one,
 /// so the host writes a link into /etc/hosts there, and is not sent the other.
-pub const PROTOCOL: u16 = 22;
+/// 23 answers `Run` and `Exec` with `Ack`, and says later whether the program
+/// started, with `Started` or the added `NotStarted`. A 22 host would take
+/// those for the reply to the next request; it refuses a 23 agent.
+pub const PROTOCOL: u16 = 23;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -110,6 +113,10 @@ pub const KEEP_SINCE: u16 = 21;
 /// The first protocol whose agent's DNS knows links, and that takes
 /// `HostsAddress`.
 pub const LINKS_SINCE: u16 = 22;
+
+/// The first protocol whose agent goes on with other requests while a program
+/// starts: `Started` and `NotStarted` are no replies there.
+pub const STARTS_APART_SINCE: u16 = 23;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -193,10 +200,16 @@ pub enum Msg<'a> {
     /// connection.
     LayerBegin(LayerBegin<'a>),
     LayerStored(LayerStored),
-    /// Host → guest: start a container. Answered by `Started` (or `Error`),
-    /// then any number of `Output`, then `Exited`.
+    /// Host → guest: start a container. Answered by `Ack`, or by `Error` when
+    /// nothing was started. After the `Ack` comes `Started`, any number of
+    /// `Output` and `Exited`, or `NotStarted` alone, each with the
+    /// container's `id` and between the replies to other requests. An agent
+    /// from before protocol 23 answers with `Started` or `Error`.
     Run(RunSpec<'a>),
+    /// Guest → host: the program runs, or still has not begun after 10 s.
     Started { id: &'a str, pid: u32 },
+    /// Guest → host, in place of `Started` (protocol 23): why it does not.
+    NotStarted { id: &'a str, error: &'a str },
     /// A chunk of a process's output. `time_ns` is the guest's wall clock (Unix
     /// nanoseconds) when it read the chunk, a trailing field: 0 from an agent that
     /// does not stamp, which the host then stamps itself, and ignored by a host
@@ -232,7 +245,7 @@ pub enum Msg<'a> {
     /// Host → guest: drop every `Publish` for this id. No reply.
     Unpublish { id: &'a str },
     /// Host → guest: run another process inside a running container.
-    /// Answered like `Run`: `Started`, `Output`…, `Exited`, all with `exec_id`.
+    /// Answered like `Run`, all with `exec_id`.
     Exec(ExecSpec<'a>),
     /// Host → guest: delete every stopped container's files except these.
     /// Sent once after connecting. No reply.
@@ -1181,6 +1194,7 @@ mod kind {
     pub const NAMES: u16 = 83;
     pub const KEEP: u16 = 84;
     pub const HOSTS_ADDRESS: u16 = 85;
+    pub const NOT_STARTED: u16 = 86;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1425,6 +1439,10 @@ impl Msg<'_> {
                 o.extend_from_slice(r.net.opts.raw);
                 put_u32(o, r.opts.count);
                 o.extend_from_slice(r.opts.raw);
+            }),
+            Msg::NotStarted { id, error } => frame(out, kind::NOT_STARTED, |o| {
+                put_str(o, id);
+                put_str(o, error);
             }),
             Msg::Started { id, pid } => frame(out, kind::STARTED, |o| {
                 put_str(o, id);
@@ -1754,6 +1772,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             run
         }),
         kind::STARTED => Msg::Started { id: r.str()?, pid: r.u32()? },
+        kind::NOT_STARTED => Msg::NotStarted { id: r.str()?, error: r.str()? },
         kind::OUTPUT => {
             let id = r.str()?;
             let stream = match r.u8()? {
@@ -1906,6 +1925,7 @@ mod tests {
         round(Msg::LayerFetch(LayerFetch { path: "/mnt/mac/x/blobs/sha256/ab", digest: "sha256:ab", media_type: "x+gzip", size: 9 }));
         round(Msg::LayerStored(LayerStored { unpacked_bytes: 1, elapsed_ns: 2 }));
         round(Msg::Started { id: "c1", pid: 42 });
+        round(Msg::NotStarted { id: "c1", error: "no such file or directory" });
         round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n", time_ns: 1_792_800_000_123_456_789 });
         round(Msg::Output { id: "c1", stream: Stream::Stdout, data: b"", time_ns: 0 });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));

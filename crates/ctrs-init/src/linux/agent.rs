@@ -53,6 +53,11 @@ pub(super) struct Proc {
 }
 
 impl Proc {
+    /// A container whose program runs: neither starting nor ended, and no exec.
+    fn runs(&self) -> bool {
+        self.run.container.is_none() && self.run.starting.is_none() && self.exited.is_none()
+    }
+
     /// How long until this ended exec's output counts as left open.
     fn left_open_in(&self) -> Option<std::time::Duration> {
         let (_, at) = self.exited.filter(|_| self.run.container.is_some() && self.owed.is_none())?;
@@ -445,6 +450,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             fds.push(libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
         for p in procs.values() {
+            if let Some(s) = &p.run.starting {
+                fds.push(libc::pollfd { fd: s.fd(), events: libc::POLLIN, revents: 0 });
+                continue;
+            }
             // A hung-up pty polls as ready all the time; skip it a moment.
             if p.tty_hup.is_some_and(|t| t.elapsed() < TTY_HUP_WAIT) {
                 hung = true;
@@ -472,6 +481,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
         if let Some(wait) = procs.values().filter_map(Proc::left_open_in).min() {
+            let wait = wait.as_millis() as i32 + 1;
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
+        if let Some(wait) = procs.values().filter_map(|p| p.run.starting.as_ref()?.left()).min() {
             let wait = wait.as_millis() as i32 + 1;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
@@ -604,7 +617,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             }
             if pfd.fd == copies.as_raw_fd() {
                 let running: Vec<(&str, libc::pid_t)> =
-                    procs.iter().filter(|(_, p)| p.run.container.is_none() && p.exited.is_none()).map(|(pid, p)| (p.run.id.as_str(), *pid)).collect();
+                    procs.iter().filter(|(_, p)| p.runs()).map(|(pid, p)| (p.run.id.as_str(), *pid)).collect();
                 super::copy::accept(&copies, &running, paths);
                 continue;
             }
@@ -758,6 +771,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 }
             }
         }
+
+        // Also of those that have ended since: first that they began.
+        tell_starts(&mut procs, &mut dns, &mut conn, &mut out)?;
 
         if usage.as_ref().is_some_and(super::usage_worker::UsageWorker::complete) {
             out = match usage.take().expect("completed usage helper").finish() {
@@ -959,6 +975,11 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         if spec.flags & (ctrs_proto::run_flags::NET_NONE | ctrs_proto::run_flags::NET_HOST) == 0 {
                             wait_for_lease(&mut dhcp, std::time::Duration::from_secs(3));
                         }
+                        // Only a start that needs another container waits for it.
+                        for id in container::joins(&spec) {
+                            await_start(id, &mut procs, &mut dns, &mut conn, &mut out)?;
+                        }
+                        out.clear();
                         let join_pid = ctrs_proto::net_opts::values(spec.net.opts, ctrs_proto::net_opts::NETNS).next().and_then(|t| running_pid(&procs, t));
                         let running = |id: &str| running_pid(&procs, id);
                         container::spawn(
@@ -970,12 +991,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     };
                     match prepared {
                         Ok(run) => {
-                            let cloned_ns = sys::boottime_ns();
-                            Msg::Started { id: &run.id, pid: run.pid as u32 }.encode(&mut out);
-                            let pid = run.pid;
-                            let mut p = new_proc(run, received_ns, cloned_ns);
-                            p.bulk = bulk_connect(&p.run.id);
-                            procs.insert(pid, p);
+                            Msg::Ack.encode(&mut out);
+                            procs.insert(run.pid, new_proc(run, received_ns));
                         }
                         Err(e) => Msg::Error(&super::data_disk::explain(&e)).encode(&mut out),
                     }
@@ -985,18 +1002,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         None => Msg::Error(&format!("container {} is not running", spec.container_id)).encode(&mut out),
                         Some((pid, cgroup)) => match container::exec(&spec, pid, &cgroup) {
                             Ok(run) => {
-                                let cloned_ns = sys::boottime_ns();
-                                Msg::Started { id: &run.id, pid: run.pid as u32 }.encode(&mut out);
-                                let pid = run.pid;
-                                let mut p = new_proc(run, received_ns, cloned_ns);
-                                p.bulk = bulk_connect(&p.run.id);
-                                procs.insert(pid, p);
+                                Msg::Ack.encode(&mut out);
+                                procs.insert(run.pid, new_proc(run, received_ns));
                             }
-                            Err(container::ExecFailure::Program(why)) => {
-                                Msg::Error(&format!("OCI runtime exec failed: exec failed: unable to start container process: {why}")).encode(&mut out)
-                            }
-                            Err(container::ExecFailure::Daemon(why)) => Msg::Error(&why).encode(&mut out),
-                            Err(container::ExecFailure::Agent(e)) => Msg::Error(&format!("exec in {}: {e}", spec.container_id)).encode(&mut out),
+                            Err(why) => Msg::Error(&container::exec_error(spec.container_id, why)).encode(&mut out),
                         },
                     }
                 }
@@ -1145,7 +1154,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
-                Ok(Msg::Keep { id }) => match procs.values_mut().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()) {
+                Ok(Msg::Keep { id }) => match procs.values_mut().find(|p| p.run.id == id && p.runs()) {
                     Some(p) => {
                         container::keep(&mut p.run);
                         Msg::Ack.encode(&mut out);
@@ -1301,7 +1310,7 @@ fn has_address(procs: &HashMap<libc::pid_t, Proc>, id: &str, bridge: &str, ip: [
 
 /// A running container's init (not an exec).
 fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid_t> {
-    procs.iter().find(|(_, p)| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).map(|(pid, _)| *pid)
+    procs.iter().find(|(_, p)| p.run.id == id && p.runs()).map(|(pid, _)| *pid)
 }
 
 /// Signals the container or exec `id`, unless it was reaped: its entry stays
@@ -1324,11 +1333,60 @@ fn signal_process(procs: &HashMap<libc::pid_t, Proc>, id: &str, signal: libc::c_
 
 /// The cgroup of a running container: ctrs's own, or under its `--cgroup-parent`.
 fn running_cgroup(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<std::path::PathBuf> {
-    procs.values().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
+    procs.values().find(|p| p.run.id == id && p.runs()).and_then(|p| container::cgroup(&p.run)).map(std::path::Path::to_path_buf)
 }
 
-fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false, owed: None }
+fn new_proc(run: Process, received_ns: u64) -> Proc {
+    Proc { run, received_ns, cloned_ns: received_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, bulk: None, reaped_sent: false, owed: None }
+}
+
+/// Tells the host of each start that has come to its end: the program runs,
+/// or could not, and then nothing of it is left. One that is still under way
+/// is looked at again when its child has something to say. The host has had
+/// an `Ack` for it, so this is no reply and may come at any time.
+fn tell_starts(procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dns, conn: &mut File, out: &mut Vec<u8>) -> io::Result<()> {
+    let told: Vec<_> = procs.iter_mut().filter_map(|(key, p)| Some((*key, container::begun(&mut p.run)?))).collect();
+    for (key, begun) in told {
+        out.clear();
+        match begun {
+            Ok(()) => {
+                let p = procs.get_mut(&key).expect("just listed");
+                // It can have ended before its beginning was noticed.
+                p.cloned_ns = p.exited.map_or_else(sys::boottime_ns, |(_, at)| at);
+                Msg::Started { id: &p.run.id, pid: p.run.pid as u32 }.encode(out);
+                p.bulk = bulk_connect(&p.run.id);
+            }
+            Err(why) => {
+                let p = procs.remove(&key).expect("just listed");
+                let error = container::start_error(&p.run, why);
+                container::undo_start(&p.run, p.exited.is_some());
+                for (bridge, ip) in &p.run.dns_entries {
+                    dns.unregister(bridge, *ip);
+                }
+                if p.run.container.is_none() && p.exited.is_none() {
+                    dns.drop_container(p.run.pid);
+                }
+                Msg::NotStarted { id: &p.run.id, error: &error }.encode(out);
+            }
+        }
+        conn.write_all(out)?;
+    }
+    Ok(())
+}
+
+/// Waits for the start of the container `id`, if one is under way, as long as
+/// the host waits for one.
+fn await_start(id: &str, procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dns, conn: &mut File, out: &mut Vec<u8>) -> io::Result<()> {
+    let end = std::time::Instant::now() + container::START_WAIT;
+    while let Some(fd) = procs.values().find(|p| p.run.id == id).and_then(|p| p.run.starting.as_ref()).map(container::Starting::fd) {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        sys::wait_ready(fd, left);
+        tell_starts(procs, dns, conn, out)?;
+    }
+    Ok(())
 }
 
 /// Writes as much pending input as the process will take without blocking,
@@ -1618,10 +1676,10 @@ mod signal_tests {
                     }
                 };
                 let first = exits(7);
-                let mut procs = HashMap::from([(first, new_proc(Process::bare("first", first), 0, 0))]);
+                let mut procs = HashMap::from([(first, new_proc(Process::bare("first", first), 0))]);
                 assert_eq!(super::reap(&mut procs, None), [first]);
                 // The number is free, and so is its place.
-                assert!(procs.insert(first, new_proc(Process::bare("next", first), 0, 0)).is_none(), "the first one's entry was replaced");
+                assert!(procs.insert(first, new_proc(Process::bare("next", first), 0)).is_none(), "the first one's entry was replaced");
                 let mut next = procs.remove(&first).unwrap();
                 let second = exits(3);
                 next.run.pid = second;
@@ -1646,7 +1704,7 @@ mod signal_tests {
     fn new_names_are_for_the_container_that_still_has_the_address() {
         let ip = [10, 5, 0, 2];
         let with = |id: &str, pid| {
-            let mut p = new_proc(Process::bare(id, pid), 0, 0);
+            let mut p = new_proc(Process::bare(id, pid), 0);
             p.run.dns_entries.push(("ctrs1".into(), ip));
             p
         };
@@ -1666,7 +1724,7 @@ mod signal_tests {
         let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let pid = other.id() as libc::pid_t;
         let (ours, _unread) = UnixStream::pair().unwrap();
-        let mut p = new_proc(Process::bare("web", pid), 0, 0);
+        let mut p = new_proc(Process::bare("web", pid), 0);
         p.bulk = Some(BulkConn { fd: OwnedFd::from(ours), pending: vec![0; 1 << 20], pos: 0, closing: true });
         p.exited = Some((0, 1));
         let mut procs = HashMap::from([(pid, p)]);
