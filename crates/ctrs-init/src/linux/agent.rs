@@ -353,7 +353,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             }
         }
     };
-    // On a Linux host, SIGTERM or SIGINT stops the agent as Shutdown does.
+    // On a Linux host, SIGTERM or SIGINT would stop the agent as Shutdown
+    // does, but its daemon starts it with both blocked: sent to them all by
+    // Ctrl-C or a service manager, they are for the daemon, which gives each
+    // container its stop signal and time first.
     let term = if host_process { Some(term_signals()?) } else { None };
     let mut bridges = Bridges::default();
     let mut image_mounts = super::volmount::ImageMounts::new(super::volmount::IMAGES);

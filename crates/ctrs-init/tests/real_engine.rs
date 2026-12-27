@@ -189,6 +189,34 @@ fn a_new_volume_has_the_images_files_from_the_create_on() {
     });
 }
 
+/// Ctrl-C and service managers signal the agent as well as the daemon, which
+/// stops the containers in order. The agent must not end them before that.
+#[test]
+fn a_signal_for_the_whole_group_leaves_the_containers_to_the_daemon() {
+    in_namespaces("a_signal_for_the_whole_group_leaves_the_containers_to_the_daemon", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let waits = "trap 'echo asked > /v/asked; exit' TERM; echo up > /v/up; while :; do sleep 0.1; done";
+        a.ok("POST", "/containers/create?name=web", &spec(waits, ""));
+        a.ok("POST", "/containers/web/start", "");
+        let file = |name: &str| Path::new(DATA).join("volumes/v/_data").join(name).exists();
+        let started = Instant::now();
+        while !file("up") {
+            assert!(started.elapsed() < WAIT, "it never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let agent: i32 = std::fs::read_to_string(Path::new(DATA).join("agent.lock")).unwrap().trim().parse().unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: signals a process of this test's own PID namespace.
+            assert_eq!(unsafe { libc::kill(agent, signal) }, 0);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Status":"running""#) && !file("asked"));
+        a.stop();
+        assert!(file("asked"), "the container was ended without its stop signal");
+    });
+}
+
 /// The program ran until it was found that its port is taken, and was killed
 /// then, in the middle of what a database does first.
 #[test]
