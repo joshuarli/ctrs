@@ -1577,6 +1577,8 @@ static OPEN_EVENT_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// its handler does once it has ended its response.
 pub struct Subscription {
     pub events: Receiver<serde_json::Value>,
+    /// Its listener is dropped by the next one once this is.
+    _open: Arc<()>,
 }
 
 impl Drop for Subscription {
@@ -1588,7 +1590,8 @@ impl Drop for Subscription {
 #[derive(Default)]
 struct Events {
     recent: VecDeque<serde_json::Value>,
-    listeners: Vec<std::sync::mpsc::SyncSender<serde_json::Value>>,
+    /// Each with what its [`Subscription`] holds.
+    listeners: Vec<(std::sync::mpsc::SyncSender<serde_json::Value>, Weak<()>)>,
     /// Containers being started whose `start` is not sent yet, each with
     /// the events of an exit that came first, which wait for it.
     unannounced: HashMap<String, Vec<PendingEvent>>,
@@ -1673,7 +1676,7 @@ impl Events {
         while self.recent.len() > RECENT_EVENTS {
             self.recent.pop_front();
         }
-        self.listeners.retain(|tx| !matches!(tx.try_send(json.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
+        self.listeners.retain(|(tx, _)| !matches!(tx.try_send(json.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
     }
 
     /// Sends events of container `id`'s exit, unless its `start` is still
@@ -3899,9 +3902,13 @@ impl Engine {
     pub fn subscribe(&self) -> (Vec<serde_json::Value>, Subscription) {
         let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE);
         let mut e = self.lock_events();
-        e.listeners.push(tx);
+        // One whose client has left goes with the next event, which can be
+        // days away: its queue is 32 KiB.
+        e.listeners.retain(|(_, open)| open.strong_count() > 0);
+        let open = Arc::new(());
+        e.listeners.push((tx, Arc::downgrade(&open)));
         OPEN_EVENT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        (e.recent.iter().cloned().collect(), Subscription { events: rx })
+        (e.recent.iter().cloned().collect(), Subscription { events: rx, _open: open })
     }
 
     /// A container event, with its name, image and labels as attributes.
@@ -6732,6 +6739,24 @@ mod record_compat_tests {
             assert!(engine.volume_get("data").is_none(), "nothing uses it now");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each `docker events` that ended kept its queue of 32 KiB until
+    /// something happened, which in an idle engine can take days.
+    #[test]
+    fn a_listener_that_left_is_dropped_by_the_next_one() {
+        let root = std::env::temp_dir().join(format!("ctrs-listeners-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = engine(&root);
+        for _ in 0..3 {
+            drop(engine.subscribe());
+        }
+        let (_, stays) = engine.subscribe();
+        let (_, last) = engine.subscribe();
+        assert_eq!(engine.lock_events().listeners.len(), 2);
+        engine.emit("volume", "create", "v", serde_json::Map::new(), None);
+        assert!(stays.events.try_recv().is_ok() && last.events.try_recv().is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A `docker restart` of a `--rm` container whose new run ended before the

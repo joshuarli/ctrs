@@ -450,6 +450,53 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
+/// The agent was killed while an exec began in a container that a commit had
+/// paused: the program stood still with the agent's connection open, so the
+/// engine waited for the agent's answers for good, with every request.
+#[test]
+fn an_agent_that_is_gone_is_noticed_whoever_holds_its_connection() {
+    in_namespaces("an_agent_that_is_gone_is_noticed_whoever_holds_its_connection", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "ctrs-real-orphan");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 100", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let web = a.ok("GET", "/containers/web/json", "");
+        let pid: u32 = web.split_once("\"Pid\":").unwrap().1.split(',').next().unwrap().trim().parse().unwrap();
+        let group = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let group = Path::new("/sys/fs/cgroup").join(group.trim().rsplit_once(":/").unwrap().1);
+        let exec = a.ok("POST", "/containers/web/exec", r#"{"Cmd":["/bin/sleep","1"]}"#);
+        let id = exec.split_once("\"Id\":\"").unwrap().1.split('"').next().unwrap().to_owned();
+        let before = programs(&group);
+        std::fs::write(group.join("cgroup.freeze"), "1").unwrap();
+        let mut start = UnixStream::connect(&a.socket).unwrap();
+        write!(start, "POST /exec/{id}/start HTTP/1.1\r\nHost: ctrs\r\nContent-Length: 17\r\n\r\n{{\"Detach\": false}}").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while programs(&group) == before {
+            assert!(Instant::now() < deadline, "the exec did not begin\n{}", a.log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let agent: libc::pid_t = std::fs::read_to_string(Path::new(DATA).join("agent.lock")).unwrap().trim().parse().unwrap();
+        // SAFETY: signalling the agent of the daemon this test started, in a
+        // pid namespace of its own.
+        unsafe { libc::kill(agent, libc::SIGKILL) };
+        // What is asked at that moment fails, and the next request starts another.
+        let deadline = Instant::now() + WAIT;
+        while a.request("POST", "/containers/create?name=next", spec("echo", "").as_bytes()).expect("an answer").0 != 201 {
+            assert!(Instant::now() < deadline, "{}", a.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        a.ok("POST", "/containers/next/start", "");
+        a.ok("POST", "/containers/next/wait", "");
+        a.stop();
+    });
+}
+
+/// How many processes a control group and those below it have.
+fn programs(group: &Path) -> usize {
+    let own = std::fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default().lines().count();
+    own + std::fs::read_dir(group).unwrap().flatten().filter(|e| e.path().is_dir()).map(|e| programs(&e.path())).sum::<usize>()
+}
+
 /// A sparse file, as a database or a disk image is, shrinks so far that the
 /// commit's image was refused at each start, saved and loaded too: what was
 /// in it was lost with the container.

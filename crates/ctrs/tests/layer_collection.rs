@@ -437,10 +437,12 @@ impl Engine {
             boots: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
-        let (agent_dir, serving) = (PathBuf::from(format!("/run/ctrs-agent-{}", daemon.id())), guest.clone());
+        let (engine, serving) = (daemon.id(), guest.clone());
         std::thread::spawn(move || {
             while !serving.stop.load(Ordering::SeqCst) {
-                serving.serve(&agent_dir);
+                if let Some(newest) = agent_dirs(engine).last() {
+                    serving.serve(newest);
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
@@ -568,13 +570,24 @@ impl Engine {
     }
 }
 
+/// The folders of the agents that an engine has started, the newest last.
+fn agent_dirs(engine: u32) -> Vec<PathBuf> {
+    let of = format!("ctrs-agent-{engine}-");
+    let dirs = std::fs::read_dir("/run").unwrap().flatten();
+    let mut dirs: Vec<(u64, PathBuf)> = dirs.filter_map(|d| Some((d.file_name().to_str()?.strip_prefix(&of)?.parse().ok()?, d.path()))).collect();
+    dirs.sort_unstable();
+    dirs.into_iter().map(|(_, dir)| dir).collect()
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         self.guest.stop.store(true, Ordering::SeqCst);
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
         self.stop_agent();
-        let _ = std::fs::remove_dir_all(format!("/run/ctrs-agent-{}", self.daemon.id()));
+        for dir in agent_dirs(self.daemon.id()) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
