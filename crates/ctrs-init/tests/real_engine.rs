@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -449,6 +449,41 @@ fn a_long_message_ends_no_container() {
         for name in ["other", "many", "large", "larger"] {
             a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
         }
+        a.stop();
+    });
+}
+
+/// `docker compose up` and `logs -f` ask about a container when they hear that
+/// it has exited, and leave one that does not run. In a `docker restart` it
+/// was between two runs then, and they stopped following it.
+#[test]
+fn a_container_in_a_restart_runs_to_whoever_asks() {
+    in_namespaces("a_container_in_a_restart_runs_to_whoever_asks", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("trap 'exit 0' TERM; while :; do sleep 0.02; done", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let mut events = UnixStream::connect(&a.socket).unwrap();
+        events.set_read_timeout(Some(WAIT)).unwrap();
+        write!(events, "GET /events?filters=%7B%22event%22%3A%5B%22die%22%5D%7D HTTP/1.1\r\nHost: ctrs\r\n\r\n").unwrap();
+        let mut events = BufReader::new(events).lines().map(Result::unwrap);
+        events.find(|line| line.is_empty());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..12 {
+                    a.ok("POST", "/containers/web/restart?t=9", "");
+                }
+            });
+            for _ in 0..12 {
+                events.find(|line| line.contains(r#""Action":"die""#)).unwrap();
+                let web = a.ok("GET", "/containers/web/json", "");
+                assert!(web.contains(r#""Running":true"#), "{web}");
+            }
+        });
+        // One that is stopped does not.
+        a.ok("POST", "/containers/web/stop?t=9", "");
+        assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Running":false"#));
+        a.ok("DELETE", "/containers/web", "");
         a.stop();
     });
 }

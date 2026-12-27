@@ -1838,6 +1838,7 @@ struct Restart<'a> {
 impl Drop for Restart<'_> {
     fn drop(&mut self) {
         self.engine.remove_if_over(&self.id, |c| c.restarts -= 1);
+        self.engine.changed.notify_all();
     }
 }
 
@@ -3634,6 +3635,7 @@ impl Engine {
             let actor = (c.spec.image.clone(), container_attrs(c));
             (id, c.name.clone(), c.layers.clone(), argv, c.spec.clone(), c.size.or(c.spec.console_size), actor, prior)
         };
+        self.changed.notify_all();
         let run = prior.run;
         if let Err(e) = self.check_mac_space() {
             let e = Error::Io(e);
@@ -5279,6 +5281,15 @@ impl Engine {
         let mut events: Vec<PendingEvent> = self.forget_volumes(&c.spec.anon_volumes).iter().map(|v| PendingEvent::volume_destroy(v)).collect();
         events.push(PendingEvent::container("destroy", &c.id, &c.spec.image, container_attrs(&c), &[]));
         (events, c.log)
+    }
+
+    /// Waits while a `docker restart` has ended the container `id` and not
+    /// begun to start it: to a client that inspects it then, it runs, as in
+    /// Docker, whose restart holds the container from its exit on. By that
+    /// Compose knows the exit of a restart from one that is the end.
+    pub fn outlast_restart(&self, id: &str) {
+        let between = |st: &mut State| st.containers.get(id).is_some_and(|c| c.restarts > 0 && c.status == Status::Exited);
+        drop(self.changed.wait_timeout_while(self.lock(), Duration::from_secs(10), between).unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Has a `--rm` container stay when it exits, until the returned

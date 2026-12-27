@@ -4100,6 +4100,7 @@ fn ipam_config(want4: &str, want6: &str, link_local: &[String]) -> Value {
 /// the snapshotter as `Storage` instead of `GraphDriver`.
 fn container_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, Error> {
     let id = engine.resolve(key)?;
+    engine.outlast_restart(&id);
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
     let health = engine.health(&id);
     let exec_ids = engine.exec_ids(&id);
