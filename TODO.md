@@ -33,7 +33,8 @@ Next: 280
 - **Area:** images
 - **Where:** crates/ctrs-init/src/linux/layers.rs (unpacking)
 - **Problem:** `docker load` checks the layers of a classic archive against the config. A pulled image and an OCI layout are checked only by the digests in their manifest. An image whose publisher put another diff ID in its config runs, where containerd refuses it.
-- **Recommendation:** Hash the tar while it is unpacked, in the decoder's thread, and send the expected diff ID with the layer. Measure what the hash costs a pull first.
+- **Cost:** On x86 with SHA instructions, hashing the tar takes about 30% as long as decoding it from gzip (300 MB: 540 ms decoded, 690 ms decoded and hashed). Every pull would pay that in CPU time; in a thread of its own it need not take longer.
+- **Recommendation:** Decide first whether refusing such an image is worth that. If so, hash the tar between the decoder and the untar, and have the guest answer with the diff ID: a layer is unpacked while it downloads, before the engine has the config to compare with. A layer unpacked earlier needs its diff ID kept beside it.
 - **Fix with:** none
 - **Effort:** M
 
