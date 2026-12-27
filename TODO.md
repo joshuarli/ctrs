@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 281
+Next: 283
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -44,5 +44,23 @@ Next: 281
 - **Where:** crates/ctrs/src/daemon/mirror.rs (`config`), crates/ctrs/src/daemon/builder.rs (`start_or_resume`)
 - **Problem:** The builder's configuration names the registries that images here are from when it starts, and an idle builder is paused, not stopped. After `docker build -t ghcr.io/me/base .`, the first image of that registry, a build `FROM ghcr.io/me/base` goes to ghcr.io: it fails, or gets another image than the one here. Images of `localhost:5000` are never named. Found by reading; not tried with BuildKit.
 - **Recommendation:** Keep the registries that the running builder was started with. When a build finds more here and no other build runs, start the builder again; beside another build, say which command does it. First see it with the real BuildKit.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-281 · P3 · The engine reports no containerd image store
+
+- **Area:** build
+- **Where:** crates/ctrs/src/daemon/api.rs (`info`)
+- **Problem:** `docker info --format '{{.DriverStatus}}'` prints `[]`, where Docker's containerd store has `[[driver-type io.containerd.snapshotter.v1]]`. Crabc's CI looks for it before it relies on image ids that are manifest digests, which ctrs has. buildx goes by it too: it refuses `--load` of several platforms or attestations from its docker-container driver, although `docker load` has kept such an image whole since CTRS-33.
+- **Recommendation:** Report it, once builds of several platforms, with attestations and with `--output type=oci` have been run with the real buildx and BuildKit on both drivers: buildx asks a containerd store for more than it asks ctrs now.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-282 · P4 · A container on several networks has one address in /etc/hosts
+
+- **Area:** network
+- **Where:** crates/ctrs-init/src/linux/container.rs (`write_etc_files`)
+- **Problem:** Docker adds a line with the container's name for each network it is on, at the start and at `docker network connect`, and takes it out at a disconnect (moby `Endpoint.sbJoin`, `addHostsEntries`). In ctrs the file has the first network's address alone, so `hostname -i` gives one address, and a program that listens on all addresses of its own name is not reached over the others.
+- **Recommendation:** Write a line for each extra interface as it is set up, and change the file in place at a connect and disconnect, as it is bind-mounted. Leave a file alone that the container has changed.
 - **Fix with:** none
 - **Effort:** S

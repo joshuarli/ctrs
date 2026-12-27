@@ -338,7 +338,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     // The published ports the kernel forwards, by container (on a Linux
     // host; in the VM, TCP ones reached over the NAT network).
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
-    let host_dns = if host_process { super::transport::host_dns() } else { Vec::new() };
+    let mut host_dns = super::transport::HostDns::default();
     let mut dhcp: Option<Dhcp> = if host_process {
         if let Err(e) = net::host_uplink() {
             eprintln!("ctrs-init: no uplink: {e}");
@@ -365,7 +365,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     dns.relay = !host_process;
     // A Linux host's agent asks DNS from the host's namespace, so it can use
     // a resolver on the machine itself (127.0.0.1) that a container cannot.
-    dns.host_upstream = if host_process { super::transport::upstream(&host_dns, &super::transport::host_dns_local()) } else { Vec::new() };
+    if host_process && host_dns.refresh() {
+        dns.host_upstream = host_dns.upstream();
+    }
     let forward = super::relay::listen()?;
     // host.docker.internal's relay to the Mac (VM only). A Linux host maps
     // that name to the bridge gateway and redirects nothing here, so the
@@ -639,7 +641,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                 continue;
             }
             if dns.owns(pfd.fd) {
-                let upstream = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns);
+                if host_process && host_dns.refresh() {
+                    dns.host_upstream = host_dns.upstream();
+                }
+                let upstream = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns);
                 dns.on_ready(pfd.fd, upstream);
                 continue;
             }
@@ -947,6 +952,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     // A container that wants the network must not start before the
                     // VM has it: right after boot the DHCP lease can be a few
                     // hundred milliseconds away.
+                    if host_process && host_dns.refresh() {
+                        dns.host_upstream = host_dns.upstream();
+                    }
                     let prepared = {
                         if spec.flags & (ctrs_proto::run_flags::NET_NONE | ctrs_proto::run_flags::NET_HOST) == 0 {
                             wait_for_lease(&mut dhcp, std::time::Duration::from_secs(3));
@@ -957,7 +965,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                             &spec,
                             paths,
                             &mut image_mounts,
-                            NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns[..], |l| &l.dns), join_pid, running: &running },
+                            NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns), host_dns: host_process.then_some(&host_dns), join_pid, running: &running },
                         )
                     };
                     match prepared {

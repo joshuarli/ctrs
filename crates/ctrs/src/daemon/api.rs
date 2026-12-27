@@ -1303,15 +1303,19 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
 
 /// `docker load`: an image archive, streamed into the store, holding the
 /// platforms the request names (Docker's from API 1.48), else every platform
-/// the archive names.
+/// the archive names. The archive may be compressed.
 fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
     http::close_after_answer();
-    let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
-    let body = http::Body::new(req, r);
-    let loaded = if platforms.is_empty() {
-        ctrs_image::archive::load(&engine.store, body)
-    } else {
-        ctrs_image::archive::load_selected(&engine.store, body, Some(&want))
+    let load = |archive: &mut dyn io::Read| {
+        let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
+        ctrs_image::archive::load_selected(&engine.store, archive, (!platforms.is_empty()).then_some(&want))
+    };
+    // Compressed or not, as Docker takes one: `docker save | gzip`.
+    let loaded = match decompressed(Box::new(http::Body::new(req, r)), load) {
+        Ok(Ok(images)) => Ok(images),
+        Ok(Err(Undecoded::Read(e))) | Err(Error::Io(e)) => Err(e),
+        Ok(Err(Undecoded::Decoder(why))) => Err(io::Error::other(why)),
+        Err(e) => Err(io::Error::other(super::engine::error_text(&e))),
     };
     // As moby's LoadImage, an archive that provides none of the platforms
     // asked for is an error once the import is done, in the stream.
@@ -3356,9 +3360,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     // Checked before mounts, which may create volumes.
     let healthcheck = healthcheck_from(&body, &image_cfg)?;
     let mounts = mounts(&body, engine, &image)?;
-    let ports = port_bindings(&body, engine, &image)?;
-    if !ports.is_empty() && network_mode == "none" {
-        return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
+    let mut ports = port_bindings(&body, engine, &image)?;
+    if !super::engine::publishes(&network_mode) {
+        ports.clear();
+        if network_mode == "host" && body["HostConfig"]["PortBindings"].as_object().is_some_and(|b| !b.is_empty()) {
+            warnings.push("Published ports are discarded when using host network mode".to_owned());
+        }
     }
     let (entrypoint, cmd) = merge_entry_cmd(strings(&body["Entrypoint"]), strings(&body["Cmd"]), &image.config.entrypoint, &image.config.cmd);
     let env = merged_env(strings(&body["Env"]).unwrap_or_default(), super::proxy::container_env(), &image.config.env);
@@ -3397,7 +3404,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         masked_paths,
         readonly_paths,
-        hostname: body["Hostname"].as_str().unwrap_or_default().to_owned(),
+        hostname: match body["Hostname"].as_str().unwrap_or_default() {
+            // On a Linux host's network the machine's own name, as Docker's:
+            // the one that its /etc/hosts and its DNS know.
+            "" if cfg!(target_os = "linux") && network_mode == "host" => super::engine::host_name(),
+            name => name.to_owned(),
+        },
         stop_signal: Some(declared.stop_signal.as_str()).filter(|s| !s.is_empty()).map(signal),
         stop_timeout: body["StopTimeout"].as_i64(),
         healthcheck,
@@ -6830,6 +6842,27 @@ mod platform_archive_tests {
         let (status, tarball) = request(&engine, "GET", "/images/get?names=loadone:latest", b"");
         assert_eq!(status, 200);
         assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(amd));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `docker save | gzip`, as images are kept and sent: it was refused, as
+    /// the first bytes are no tar header.
+    #[test]
+    fn a_compressed_archive_is_loaded() {
+        use std::io::Write;
+        let dir = scratch("loadgzip");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let mp = multi_platform("loadgzip");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&mp.tar).unwrap();
+        let gz = gz.finish().unwrap();
+        let (_, body) = request(&engine, "POST", "/images/load", &gz[..gz.len() / 2]);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("error") && engine.store.images().unwrap().is_empty(), "{text}");
+        let (status, body) = request(&engine, "POST", "/images/load", &gz);
+        let text = String::from_utf8_lossy(&body);
+        assert!(status == 200 && text.contains("Loaded image: loadgzip:latest"), "{status} {text}");
+        assert_eq!(engine.store.find("loadgzip:latest").unwrap().unwrap().root.as_deref(), Some(mp.index.as_str()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

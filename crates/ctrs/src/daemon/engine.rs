@@ -1030,8 +1030,15 @@ impl Container {
     }
 }
 
+/// Whether a container in `network_mode` can publish ports. On a Linux host's
+/// own network its ports are the host's already: a listener of the engine's
+/// there took the port that the program was to open.
+pub(super) fn publishes(network_mode: &str) -> bool {
+    network_mode != "none" && !(cfg!(target_os = "linux") && network_mode == "host")
+}
+
 /// This machine's name, as the log drivers give it.
-fn host_name() -> String {
+pub(super) fn host_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into the buffer.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -3594,13 +3601,16 @@ impl Engine {
                 return Err(e);
             }
         }
-        // Every container can reach the Mac, as with Docker Desktop and OrbStack.
-        let mut hosts = vec![
-            format!("{}\thost.docker.internal host.ctrs.internal", super::ports::HOST_ADDR),
-            format!("{}\tgateway.docker.internal", super::ports::HOST_ADDR),
-        ];
-        hosts.extend(spec.extra_hosts.iter().cloned());
-        hosts.extend(links);
+        let mut hosts: Vec<String> = spec.extra_hosts.iter().cloned().chain(links).collect();
+        // Every container can reach the Mac, as with Docker Desktop and
+        // OrbStack, by the names that it gives nothing else (`--add-host`).
+        for names in [&["host.docker.internal", "host.ctrs.internal"][..], &["gateway.docker.internal"]] {
+            let named = |n: &str| hosts.iter().any(|l| l.split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(n)));
+            let free: Vec<&str> = names.iter().copied().filter(|n| !named(n)).collect();
+            if !free.is_empty() {
+                hosts.push(format!("{}\t{}", super::ports::HOST_ADDR, free.join(" ")));
+            }
+        }
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));
@@ -3725,7 +3735,8 @@ impl Engine {
         // Every published port is the container's before its program runs: one
         // that is taken fails the start, as with Docker, and the program never
         // gets to touch its volumes.
-        let bound = match super::ports::bind(&self.published_on(&spec.network_mode, &spec.ports), &gateways) {
+        let ports = if publishes(&spec.network_mode) { self.published_on(&spec.network_mode, &spec.ports) } else { Vec::new() };
+        let bound = match super::ports::bind(&ports, &gateways) {
             Ok(bound) => bound,
             Err(e) => {
                 let endpoint = self.lock().containers.get(&id).and_then(|c| c.endpoints.get(&spec.network_mode)).map(|ep| format!("driver failed programming external connectivity on endpoint {name} ({}): ", ep.id));
@@ -3767,7 +3778,7 @@ impl Engine {
         if self.lock().containers.get(&id).is_some_and(|c| c.name != name) {
             self.tell_names(&id);
         }
-        if !spec.ports.is_empty() {
+        if !ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
             match super::ports::serve(vm.clone(), &id, bound, target) {
                 Ok(fw) => self.hold_ports(&id, run, fw),
@@ -4741,8 +4752,8 @@ impl Engine {
             let mut st = self.lock();
             let id = resolve(&st, key)?;
             let c = st.containers.get_mut(&id).expect("resolved");
-            if c.spec.network_mode == "none" && !ports.is_empty() {
-                return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
+            if !publishes(&c.spec.network_mode) && !ports.is_empty() {
+                return Err(Error::BadRequest(format!("a container with --network {} cannot publish ports", c.spec.network_mode)));
             }
             if c.spec.network_mode.starts_with("container:") && !ports.is_empty() {
                 return Err(Error::BadRequest("conflicting options: port publishing and the container type network mode".into()));

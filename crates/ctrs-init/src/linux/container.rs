@@ -49,6 +49,8 @@ pub struct NetCtx<'a> {
     pub dns: &'a mut super::dns::Dns,
     /// The VM's upstream resolvers, once DHCP has delivered them.
     pub upstream_dns: &'a [[u8; 4]],
+    /// The DNS settings of the Linux host that the agent runs on.
+    pub host_dns: Option<&'a super::transport::HostDns>,
     /// For `--network container:<id>`: that container's PID 1, if running.
     pub join_pid: Option<libc::pid_t>,
     /// A running container's PID 1 by id, for `--pid` and `--ipc container:<id>`.
@@ -434,7 +436,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     let etc_dir = PathBuf::from("/run/ctrs").join(spec.id);
     let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
     let nameserver = embedded_dns.then(|| embedded_address(spec, net.dns.relay));
-    prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver).map_err(cleanup)?;
+    prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver, net.host_dns).map_err(cleanup)?;
     let joined_ns = |what: &str, kind: &str, id: &str| -> io::Result<fs::File> {
         let pid = (net.running)(id).ok_or_else(|| io::Error::other(format!("failed to join {what} namespace: container {id} is not running")))?;
         fs::File::open(format!("/proc/{pid}/ns/{kind}"))
@@ -1205,7 +1207,7 @@ fn prepare(argv: StrList<'_>, env: StrList<'_>, cwd: &str, user: &str, hostname:
 
 /// Writes the container's /etc/hosts, /etc/resolv.conf and /etc/hostname
 /// beside its writable layer; the child binds them over the image's files.
-fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 4]], embedded: Option<[u8; 4]>) -> io::Result<Vec<(CString, CString)>> {
+fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 4]], embedded: Option<[u8; 4]>, host: Option<&super::transport::HostDns>) -> io::Result<Vec<(CString, CString)>> {
     fs::create_dir_all(base)?;
     // `--network container:<id>` shares that container's files, as Docker does.
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::NETNS).next() {
@@ -1220,7 +1222,31 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
         return Ok(out);
     }
     let domain = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty());
-    let mut hosts = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    let on_host_network = host.is_some() && spec.flags & run_flags::NET_HOST != 0;
+    let host_addr = net::ip_str(net::HOST_ADDR);
+    // Like Docker, the host's own file for a container on its network that
+    // names no hosts itself.
+    let hosts_file = || fs::read_to_string("/etc/hosts").ok().filter(|_| on_host_network && spec.net.extra_hosts.iter().all(|l| l.starts_with(&host_addr)));
+    let mut hosts = hosts_file().unwrap_or_else(|| "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_owned());
+    if !hosts.ends_with('\n') {
+        hosts.push('\n');
+    }
+    // On a Linux host there is no loopback redirect; host.docker.internal
+    // points at the bridge gateway, like Docker's host-gateway, so it reaches
+    // host services on 0.0.0.0 but not ones bound only to 127.0.0.1. On the
+    // host's own network it is the machine itself.
+    let gateway = net::ip_str(if on_host_network { [127, 0, 0, 1] } else { spec.net.gateway });
+    let map_host = on_host_network || super::transport::is_host_process() && spec.net.gateway != [0; 4];
+    // Ahead of the container's own name, which one of these may be: as with
+    // Docker, the first line that has a name counts.
+    for line in spec.net.extra_hosts.iter() {
+        if map_host {
+            hosts.push_str(&line.replace(&host_addr, &gateway));
+        } else {
+            hosts.push_str(line);
+        }
+        hosts.push('\n');
+    }
     // On an IPv6-only network the IPv4 address is ctrs's own name for it.
     let v4 = spec.net.ip != [0; 4] && !net::Plug::from_opts(spec.net.opts).no_ipv4;
     if v4 {
@@ -1238,21 +1264,7 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
             }
         }
     }
-    // On a Linux host there is no loopback redirect; host.docker.internal
-    // points at the bridge gateway, like Docker's host-gateway, so it reaches
-    // host services on 0.0.0.0 but not ones bound only to 127.0.0.1.
-    let host_addr = net::ip_str(net::HOST_ADDR);
-    let gateway = net::ip_str(spec.net.gateway);
-    let map_host = super::transport::is_host_process() && spec.net.gateway != [0; 4];
-    for line in spec.net.extra_hosts.iter() {
-        if map_host {
-            hosts.push_str(&line.replace(&host_addr, &gateway));
-        } else {
-            hosts.push_str(line);
-        }
-        hosts.push('\n');
-    }
-    let resolv = resolv_conf(spec, upstream, embedded);
+    let resolv = resolv_conf(spec, upstream, embedded, host);
     let files = [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{}\n", spec.hostname))];
     let mut out = Vec::with_capacity(files.len());
     for (name, text) in files {
@@ -1295,33 +1307,32 @@ fn embedded_address(spec: &RunSpec<'_>, relay: bool) -> [u8; 4] {
     if relay && spec.flags & run_flags::DNS_GATEWAY == 0 && spec.net.gateway != [0; 4] { spec.net.gateway } else { super::dns::EMBEDDED }
 }
 
-fn resolv_conf(spec: &RunSpec<'_>, upstream: &[[u8; 4]], embedded: Option<[u8; 4]>) -> String {
-    let mut resolv = String::new();
-    let mut servers = net_opts::values(spec.net.opts, net_opts::NAMESERVER).peekable();
-    if let Some(ns) = embedded {
-        resolv.push_str(&format!("nameserver {}\n", net::ip_str(ns)));
-    } else if servers.peek().is_some() {
-        for d in servers {
-            resolv.push_str(&format!("nameserver {d}\n"));
-        }
-    } else if upstream.is_empty() {
-        // The VM has no lease yet; a public resolver beats none.
-        resolv.push_str("nameserver 1.1.1.1\n");
-    } else {
-        for d in upstream {
-            resolv.push_str(&format!("nameserver {}\n", net::ip_str(*d)));
-        }
-    }
+fn resolv_conf(spec: &RunSpec<'_>, upstream: &[[u8; 4]], embedded: Option<[u8; 4]>, host: Option<&super::transport::HostDns>) -> String {
+    let named = |opt| net_opts::values(spec.net.opts, opt).collect::<Vec<_>>();
+    let (servers, options) = (named(net_opts::NAMESERVER), named(net_opts::OPTION));
     // `--dns-search .` means no search domains.
-    let search: Vec<&str> = net_opts::values(spec.net.opts, net_opts::SEARCH).filter(|s| *s != ".").collect();
-    if !search.is_empty() {
-        resolv.push_str(&format!("search {}\n", search.join(" ")));
+    let search = Some(named(net_opts::SEARCH)).filter(|s| !s.is_empty()).map(|s| s.into_iter().filter(|s| *s != ".").collect::<Vec<_>>());
+    if let (Some(host), true) = (host, spec.flags & run_flags::NET_HOST != 0) {
+        return host.on_host_network(&servers, search.as_deref(), &options);
     }
-    let options: Vec<&str> = net_opts::values(spec.net.opts, net_opts::OPTION).collect();
-    if !options.is_empty() {
-        resolv.push_str(&format!("options {}\n", options.join(" ")));
+    let (host_search, host_options) = host.map_or((&[][..], &[][..]), |h| h.inherited());
+    let servers: Vec<String> = match embedded {
+        Some(ns) => vec![net::ip_str(ns)],
+        None if !servers.is_empty() => servers.iter().map(|s| (*s).to_owned()).collect(),
+        // The VM has no lease yet; a public resolver beats none.
+        None if upstream.is_empty() => vec!["1.1.1.1".to_owned()],
+        None => upstream.iter().map(|d| net::ip_str(*d)).collect(),
+    };
+    let servers: Vec<&str> = servers.iter().map(String::as_str).collect();
+    let mut options = if options.is_empty() { host_options.iter().map(String::as_str).collect() } else { options };
+    let inherits = search.is_none() && !host_search.is_empty();
+    // As Docker does: another container's name is looked up as it is, before
+    // the search domains of the host are tried.
+    if inherits && embedded.is_some() && !options.iter().any(|o| o.starts_with("ndots:")) {
+        options.push("ndots:0");
     }
-    resolv
+    let search = search.unwrap_or_else(|| host_search.iter().map(String::as_str).collect());
+    super::transport::resolv_conf(&servers, &search, &options)
 }
 
 /// One mount, resolved before clone.
@@ -2711,7 +2722,7 @@ mod tests {
         let starts = || {
             for _ in 0..2 {
                 let (mut bridges, mut dns) = Default::default();
-                let ctx = super::NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: &[], join_pid: None, running: &|_| None };
+                let ctx = super::NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: &[], host_dns: None, join_pid: None, running: &|_| None };
                 let mut image_mounts = super::ImageMounts::new("/nowhere/");
                 let error = super::spawn(&spec, &paths, &mut image_mounts, ctx).unwrap_err().to_string();
                 assert!(error.contains("no such file or directory"), "{error}");
@@ -2971,7 +2982,7 @@ mod tests {
         let net = Net { bridge: "ctrs1", ip: [10, 5, 0, 2], prefix: 24, gateway: [10, 5, 0, 1], extra_hosts: &[], dns_names: &[], opts };
         encode_run(&mut buf, "c1", &[], &["sh"], &[], "/", "", "c1", flags, net, &[], &Limits::default(), 0, &[] as &[&str]);
         let Ok(Msg::Run(spec)) = decode(&buf) else { panic!() };
-        super::resolv_conf(&spec, upstream, (flags & run_flags::DNS_GATEWAY != 0).then_some(super::super::dns::EMBEDDED))
+        super::resolv_conf(&spec, upstream, (flags & run_flags::DNS_GATEWAY != 0).then_some(super::super::dns::EMBEDDED), None)
     }
 
     #[test]
@@ -3011,7 +3022,7 @@ mod tests {
         // Named by the bridge's gateway, not 127.0.0.11: builders keep it
         // for their steps rather than swapping in 8.8.8.8.
         spec_with(0, &[], &|s| assert_eq!(super::embedded_address(s, true), [172, 17, 0, 1]));
-        spec_with(0, &[], &|s| assert_eq!(super::resolv_conf(s, &gateway, Some(super::embedded_address(s, true))), "nameserver 172.17.0.1\n"));
+        spec_with(0, &[], &|s| assert_eq!(super::resolv_conf(s, &gateway, Some(super::embedded_address(s, true)), None), "nameserver 172.17.0.1\n"));
         // A user network keeps Docker's 127.0.0.11, as does a Linux host.
         spec_with(run_flags::DNS_GATEWAY, &[], &|s| assert_eq!(super::embedded_address(s, true), super::super::dns::EMBEDDED));
         spec_with(0, &[], &|s| assert_eq!(super::embedded_address(s, false), super::super::dns::EMBEDDED));
