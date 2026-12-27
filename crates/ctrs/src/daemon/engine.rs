@@ -1492,6 +1492,7 @@ pub struct Engine {
     /// Locked before `volumes` where both are.
     left_behind: Mutex<super::volumes::LeftBehind>,
     pub registry_mirrors: ctrs_image::registry::RegistryMirrors,
+    pub insecure_registries: ctrs_image::insecure::InsecureRegistries,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
     /// memory) when idle, and boots again on the next request.
     link: Mutex<Option<Arc<VmLink>>>,
@@ -1873,6 +1874,8 @@ impl Engine {
     pub fn boot(store: Store) -> io::Result<Arc<Engine>> {
         let configured_mirrors = crate::config::registry_mirrors()?;
         let registry_mirrors = ctrs_image::registry::RegistryMirrors::parse(&configured_mirrors)?;
+        let insecure_registries = ctrs_image::insecure::InsecureRegistries::parse(&crate::config::insecure_registries()?)?;
+        ctrs_image::insecure::set_insecure_registries(insecure_registries.clone());
         let records = super::Records::new(store.root().join("containers.json"));
         let volume_records = super::Records::new(store.root().join("volumes.json"));
         let network_records = super::Records::new(store.root().join("networks.json"));
@@ -1883,6 +1886,7 @@ impl Engine {
             volumes,
             left_behind: Mutex::default(),
             registry_mirrors,
+            insecure_registries,
             link: Mutex::new(None),
             #[cfg(target_os = "macos")]
             fs_events: OnceLock::new(),

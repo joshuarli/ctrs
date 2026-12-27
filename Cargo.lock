@@ -179,6 +179,7 @@ dependencies = [
  "ctrs-zstd",
  "flate2",
  "h12tiny-client-sync",
+ "h12tiny-tls-system",
  "http",
  "rustls",
  "ruzstd",

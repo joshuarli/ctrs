@@ -165,7 +165,27 @@ For a registry whose certificate the system does not trust, put the
 authority's certificate at `/etc/docker/certs.d/HOST:PORT/ca.crt`, as for
 Docker; a `client.cert` and `client.key` beside it are presented to a registry
 that asks for them. On a Mac `~/.docker/certs.d` is read too. The files are
-read at each pull and push, so the daemon needs no restart.
+read at each pull and push, so the daemon needs no restart. A certificate that
+the registry signed itself works too: `ca.crt` is then a copy of it.
+
+### Registries over plain HTTP
+
+A registry on this machine is asked over plain HTTP, any other over HTTPS with
+its certificate checked. To use one elsewhere that speaks plain HTTP, or shows
+a certificate that cannot be checked, name it for the daemon: set
+`CTRS_INSECURE_REGISTRIES` to a comma-separated list, or
+`"insecure-registries": ["nas:5000", "192.168.1.0/24"]` in `vm.json`. The
+environment variable overrides the file, and either needs a restart of the
+daemon. An entry is `host` or `host:port` as image names write it, or a
+network for every registry with an address there. As in Docker, HTTPS is tried
+first, without checking the certificate, and plain HTTP where that fails. A
+client certificate in `certs.d` is still shown to it.
+
+Anyone on the way to such a registry can read and change what is sent, a
+login's password included, so prefer `ca.crt` where the registry can speak
+HTTPS. Docker Hub cannot be named. A registry's token server gets the password
+over plain HTTP only if it is named too. `docker info` lists what is set.
+Builds do not read this setting: pull a base image from such a registry first.
 
 ### The ctrs-client link
 

@@ -60,6 +60,11 @@ impl TlsSettings {
         self.verification == TlsVerification::System && self.roots.is_empty() && self.identities.is_empty()
     }
 
+    /// The same identities, for a server whose certificate is not checked.
+    pub(crate) fn unchecked(&self) -> TlsSettings {
+        TlsSettings { verification: TlsVerification::Skip, roots: Vec::new(), identities: self.identities.clone() }
+    }
+
     /// Offers `identity` to servers that ask for a client certificate,
     /// after those added before it.
     pub fn add_identity(&mut self, identity: ClientIdentity) {
@@ -68,25 +73,28 @@ impl TlsSettings {
 
     pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, String> {
         let mut builder = h12tiny_client_sync::ClientTlsConfigBuilder::new();
-        match self.verification {
-            TlsVerification::Skip => builder = builder.root_certificates(rustls::RootCertStore::empty()),
-            TlsVerification::OwnRoots => {
-                let mut store = rustls::RootCertStore::empty();
-                for root in &self.roots {
-                    store.add(root.clone()).map_err(|e| e.to_string())?;
-                }
-                builder = builder.root_certificates(store);
-            }
-            TlsVerification::System => {
-                for root in &self.roots {
-                    builder = builder.add_root_certificate(root.clone()).map_err(|e| e.to_string())?;
-                }
-            }
+        let system_alone = self.verification == TlsVerification::System && self.roots.is_empty();
+        if !system_alone {
+            // Replaced below.
+            builder = builder.root_certificates(rustls::RootCertStore::empty());
         }
         let mut config = builder.build().map_err(|e| e.to_string())?;
+        let provider = config.crypto_provider().clone();
         if self.verification == TlsVerification::Skip {
-            let provider = config.crypto_provider().clone();
             config.dangerous().set_certificate_verifier(Arc::new(AnyCertificate(provider)));
+        } else if !system_alone {
+            let mut store = match self.verification {
+                TlsVerification::System => h12tiny_tls_system::system_roots_snapshot(&provider).map_err(|e| e.to_string())?,
+                _ => rustls::RootCertStore::empty(),
+            };
+            for root in &self.roots {
+                store.add(root.clone()).map_err(|e| e.to_string())?;
+            }
+            let chains = match store.is_empty() {
+                true => None,
+                false => Some(rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider.clone()).build().map_err(|e| e.to_string())?),
+            };
+            config.dangerous().set_certificate_verifier(Arc::new(OwnRoots { given: self.roots.clone(), chains, provider }));
         }
         if !self.identities.is_empty() {
             config.client_auth_cert_resolver = Arc::new(Identities(self.identities.iter().map(|i| i.0.clone()).collect()));
@@ -186,16 +194,19 @@ impl ClientIdentity {
                 _ => KeyPairError::NoKeyBlock(skipped),
             });
         };
-        let leaf = rustls::server::ParsedCertificate::try_from(&chain[0]).map_err(|_| KeyPairError::MalformedCertificate)?.subject_public_key_info();
+        // Not through rustls, which reads no X.509 version 1.
+        let leaf = public_key(&chain[0]).ok_or(KeyPairError::MalformedCertificate)?.to_vec();
         let provider = default_provider();
         let candidates = [PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key.clone())), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone())), PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key))];
         let signing = candidates.into_iter().find_map(|k| provider.key_provider.load_private_key(k).ok()).ok_or(KeyPairError::UnparsableKey)?;
         let certified = CertifiedKey::new(chain, signing);
-        match certified.keys_match() {
-            Ok(()) => Ok(ClientIdentity(Arc::new(certified))),
-            Err(_) if certified.key.public_key().as_deref().and_then(spki_algorithm) != spki_algorithm(&leaf) => Err(KeyPairError::KeyTypeMismatch),
-            Err(_) => Err(KeyPairError::KeyMismatch),
+        let key = certified.key.public_key();
+        match key.as_deref() {
+            Some(key) if *key == leaf => {}
+            key if key.and_then(spki_algorithm) != spki_algorithm(&leaf) => return Err(KeyPairError::KeyTypeMismatch),
+            _ => return Err(KeyPairError::KeyMismatch),
         }
+        Ok(ClientIdentity(Arc::new(certified)))
     }
 }
 
@@ -561,7 +572,7 @@ impl Proxies {
 }
 
 /// `net.ParseCIDR`.
-fn parse_cidr(text: &str) -> Option<(IpAddr, u32)> {
+pub(crate) fn parse_cidr(text: &str) -> Option<(IpAddr, u32)> {
     let (net, bits) = text.split_once('/')?;
     let net = net.parse::<IpAddr>().ok()?;
     let width = if net.is_ipv4() { 32 } else { 128 };
@@ -570,7 +581,7 @@ fn parse_cidr(text: &str) -> Option<(IpAddr, u32)> {
 }
 
 /// `net.SplitHostPort`.
-fn split_host_port(text: &str) -> Option<(String, String)> {
+pub(crate) fn split_host_port(text: &str) -> Option<(String, String)> {
     if let Some(inner) = text.strip_prefix('[') {
         let close = inner.find(']')?;
         let port = inner[close + 1..].strip_prefix(':')?;
@@ -587,7 +598,7 @@ fn split_host_port(text: &str) -> Option<(String, String)> {
     Some((host.to_owned(), text[colon + 1..].to_owned()))
 }
 
-fn in_network(ip: IpAddr, net: IpAddr, bits: u32) -> bool {
+pub(crate) fn in_network(ip: IpAddr, net: IpAddr, bits: u32) -> bool {
     let (ip, net, width) = match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(b)) => (u128::from(u32::from(a)), u128::from(u32::from(b)), 32),
         (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
@@ -1832,6 +1843,8 @@ fn classify_tls(error: &rustls::Error) -> SendError {
         // content type, which is how a plain HTTP answer arrives.
         rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => SendError::NotTls,
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => SendError::UnknownAuthority,
+        // webpki's word for a server's own certificate that nobody gave.
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(reason)) if reason.0.to_string() == "CaUsedAsEndEntity" => SendError::UnknownAuthority,
         rustls::Error::InvalidCertificate(rustls::CertificateError::Other(reason))
             if reason.0.is::<h12tiny_client_sync::PlatformChainFailure>() => SendError::PlatformChainFailure(reason.to_string()),
         rustls::Error::AlertReceived(alert) => SendError::RemoteAlert(u8::from(*alert)),
@@ -1860,8 +1873,128 @@ pub(crate) fn tls_error(error: &h12tiny_client_sync::Error) -> Option<&rustls::E
     source.downcast_ref::<io::Error>()?.get_ref()?.downcast_ref::<rustls::Error>()
 }
 
+/// Trusts what leads to a root, and also a certificate that is itself one of
+/// those given: a server's own certificate, made by `openssl req -x509` as
+/// Docker's documentation shows, says that it is an authority. webpki refuses
+/// such a one as a server's; Go takes it when its pool holds it.
+#[derive(Debug)]
+struct OwnRoots {
+    given: Vec<CertificateDer<'static>>,
+    chains: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for OwnRoots {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        use rustls::CertificateError;
+        if self.given.iter().any(|root| root == end_entity) {
+            let (from, until) = validity(end_entity).ok_or(CertificateError::BadEncoding)?;
+            if now < from {
+                return Err(CertificateError::NotValidYetContext { time: now, not_before: from }.into());
+            }
+            if now > until {
+                return Err(CertificateError::ExpiredContext { time: now, not_after: until }.into());
+            }
+            rustls::client::verify_server_name(&rustls::server::ParsedCertificate::try_from(end_entity)?, server_name)?;
+            return Ok(ServerCertVerified::assertion());
+        }
+        match &self.chains {
+            Some(chains) => chains.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now),
+            None => Err(CertificateError::UnknownIssuer.into()),
+        }
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The time from which a DER certificate holds, and the last at which it does.
+fn validity(cert: &[u8]) -> Option<(UnixTime, UnixTime)> {
+    let (_, times) = der_element(from_validity(cert)?, 0x30)?;
+    let (first, _) = der_element(times, *times.first()?)?;
+    Some((der_time(times)?, der_time(&times[first.len()..])?))
+}
+
+/// The `SubjectPublicKeyInfo` of a DER certificate.
+fn public_key(cert: &[u8]) -> Option<&[u8]> {
+    let mut rest = from_validity(cert)?;
+    for _ in ["validity", "subject"] {
+        rest = &rest[der_element(rest, 0x30)?.0.len()..];
+    }
+    Some(der_element(rest, 0x30)?.0)
+}
+
+/// What a DER certificate, of X.509 version 1 as well, says from its validity on.
+fn from_validity(cert: &[u8]) -> Option<&[u8]> {
+    let (_, certificate) = der_element(cert, 0x30)?;
+    let (_, mut tbs) = der_element(certificate, 0x30)?;
+    if let Some((version, _)) = der_element(tbs, 0xa0) {
+        tbs = &tbs[version.len()..];
+    }
+    for tag in [0x02, 0x30, 0x30] {
+        let (skipped, _) = der_element(tbs, tag)?;
+        tbs = &tbs[skipped.len()..];
+    }
+    Some(tbs)
+}
+
+/// The `UTCTime` or `GeneralizedTime` that `data` begins with, as RFC 5280
+/// has certificates write them: to the second, in UTC.
+fn der_time(data: &[u8]) -> Option<UnixTime> {
+    let tag = *data.first()?;
+    let (_, text) = der_element(data, tag)?;
+    let (digits, zone) = text.split_at_checked(text.len().checked_sub(1)?)?;
+    let wanted = match tag {
+        0x17 => 12,
+        0x18 => 14,
+        _ => return None,
+    };
+    if zone != b"Z" || digits.len() != wanted || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = |part: &[u8]| part.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0'));
+    let (year, rest) = digits.split_at(wanted - 10);
+    let year = match number(year) {
+        n if tag == 0x18 => n,
+        n if n < 50 => 2000 + n,
+        n => 1900 + n,
+    };
+    let [month, day, hour, minute, second] = [0, 2, 4, 6, 8].map(|at| number(&rest[at..at + 2]));
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1970, counting years from March so that a leap day is last.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(UnixTime::since_unix_epoch(Duration::from_secs(days * 86400 + hour * 3600 + minute * 60 + second)))
+}
+
 #[derive(Debug)]
 struct AnyCertificate(Arc<CryptoProvider>);
+
+impl AnyCertificate {
+    /// Whether the holder of the certificate's key signed `message`. Read
+    /// here, as rustls refuses a certificate of X.509 version 1, which is
+    /// what `openssl x509 -req` makes.
+    fn signed(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Option<HandshakeSignatureValid> {
+        let (_, key) = der_element(public_key(cert)?, 0x30)?;
+        let (whole, algorithm) = der_element(key, 0x30)?;
+        let (_, bits) = der_element(&key[whole.len()..], 0x03)?;
+        let known = self.0.signature_verification_algorithms.mapping.iter().filter(|(scheme, _)| *scheme == dss.scheme).flat_map(|(_, algorithms)| *algorithms);
+        let by = known.into_iter().find(|a| a.public_key_alg_id().as_ref() == algorithm)?;
+        by.verify_signature(bits.strip_prefix(&[0])?, message, dss.signature()).ok()?;
+        Some(HandshakeSignatureValid::assertion())
+    }
+}
 
 impl ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
@@ -1869,11 +2002,12 @@ impl ServerCertVerifier for AnyCertificate {
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        self.signed(message, cert, dss).ok_or(rustls::CertificateError::BadSignature.into())
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        let key = public_key(cert).ok_or(rustls::CertificateError::BadEncoding)?;
+        rustls::crypto::verify_tls13_signature_with_raw_key(message, &key.into(), dss, &self.0.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -2093,5 +2227,14 @@ mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
         assert_eq!(status_line("SSH-2.0-x"), Err(AnswerError::MalformedResponse("SSH-2.0-x".to_owned())));
         assert_eq!(status_line("HTTP/1.1 20 OK"), Err(AnswerError::MalformedStatusCode("20".to_owned())));
         assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\nbad").map(|h| h.0), Err(AnswerError::MalformedHeader("bad".to_owned())));
+    }
+
+    /// A day of 0 in January 1970 was before the first number.
+    #[test]
+    fn a_certificates_dates_need_a_day() {
+        let at = |text: &str| der_time(&[&[0x17, text.len() as u8], text.as_bytes()].concat()).map(|t| t.as_secs());
+        assert_eq!(at("700101000000Z"), Some(0));
+        assert_eq!(at("700131000000Z"), Some(30 * 86400));
+        assert_eq!([at("700100000000Z"), at("700132000000Z")], [None; 2]);
     }
 }

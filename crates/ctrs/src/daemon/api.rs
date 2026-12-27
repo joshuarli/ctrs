@@ -538,9 +538,18 @@ fn version() -> Value {
 /// published ports are its NAT, not a userland proxy.
 fn info(req: &Request, engine: &Engine) -> Value {
     let mut v = info_fields(engine);
-    if !engine.registry_mirrors.as_slice().is_empty() {
-        let mirrors = engine.registry_mirrors.as_slice();
-        v["RegistryConfig"] = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
+    let (mirrors, insecure) = (engine.registry_mirrors.as_slice(), &engine.insecure_registries);
+    if !mirrors.is_empty() || !insecure.is_empty() {
+        let mut config = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
+        if !insecure.is_empty() {
+            let mut networks = insecure.networks();
+            networks.extend(["::1/128", "127.0.0.0/8"].map(str::to_owned));
+            config["InsecureRegistryCIDRs"] = networks.into();
+            for name in insecure.named() {
+                config["IndexConfigs"][name] = json!({"Name": name, "Mirrors": [], "Secure": false, "Official": false});
+            }
+        }
+        v["RegistryConfig"] = config;
     }
     let proxies = super::proxy::effective();
     let shown = |url: Option<String>| url.map(super::proxy::masked).unwrap_or_default();
@@ -1692,7 +1701,7 @@ fn set_resources(req: &Request) -> Result<(), Error> {
     let max_mem = e::physical_memory_bytes() >> 20;
     let cpus = body["cpus"].as_u64().filter(|c| (1..=e::max_cpus() as u64).contains(c)).ok_or_else(|| Error::BadRequest(format!("cpus must be 1 to {}", e::max_cpus())))?;
     let mem = body["memory_mib"].as_u64().filter(|m| (1024..=max_mem).contains(m)).ok_or_else(|| Error::BadRequest(format!("memory_mib must be 1024 to {max_mem}")))?;
-    crate::config::Resources { cpus: Some(cpus), memory_mib: Some(mem), registry_mirrors: crate::config::Resources::load().registry_mirrors }.save().map_err(Error::Io)
+    crate::config::Resources { cpus: Some(cpus), memory_mib: Some(mem), ..crate::config::Resources::load() }.save().map_err(Error::Io)
 }
 
 fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
@@ -2167,7 +2176,7 @@ fn pull_hint(e: &ctrs_image::registry::Error, registry: &str, proxy: Option<&str
     use ctrs_image::registry::Error;
     let name = if registry == "docker.io" || registry.ends_with(".docker.io") { "Docker Hub".to_owned() } else { registry.to_owned() };
     match e {
-        Error::Http(m) | Error::Unreachable(m) => {
+        Error::Http(m) | Error::Unreachable(m) | Error::TurnedAway(m) => {
             let m = m.to_ascii_lowercase();
             let refused = m.contains("refused") || m.contains("reset") || m.contains("unexpected eof") || m.contains("broken pipe");
             let timeout = m.contains("timeout") || m.contains("timed out");

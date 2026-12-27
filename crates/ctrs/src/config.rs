@@ -18,6 +18,8 @@ pub struct Resources {
     pub memory_mib: Option<u64>,
     #[serde(rename = "registry-mirrors", skip_serializing_if = "Option::is_none")]
     pub registry_mirrors: Option<Vec<String>>,
+    #[serde(rename = "insecure-registries", skip_serializing_if = "Option::is_none")]
+    pub insecure_registries: Option<Vec<String>>,
 }
 
 impl Resources {
@@ -51,7 +53,16 @@ impl Resources {
 }
 
 pub fn registry_mirrors() -> io::Result<Vec<String>> {
-    match std::env::var("CTRS_REGISTRY_MIRRORS") {
+    list("CTRS_REGISTRY_MIRRORS", "registry-mirrors")
+}
+
+pub fn insecure_registries() -> io::Result<Vec<String>> {
+    list("CTRS_INSECURE_REGISTRIES", "insecure-registries")
+}
+
+/// A list from the environment, divided by commas, else from `vm.json`.
+fn list(variable: &str, key: &str) -> io::Result<Vec<String>> {
+    match std::env::var(variable) {
         Ok(value) if value.is_empty() => return Ok(Vec::new()),
         Ok(value) => return Ok(value.split(',').map(|v| v.trim().to_owned()).collect()),
         Err(std::env::VarError::NotPresent) => {}
@@ -60,9 +71,9 @@ pub fn registry_mirrors() -> io::Result<Vec<String>> {
     let Some(value) = Resources::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
         return Ok(Vec::new());
     };
-    match value.get("registry-mirrors") {
+    match value.get(key) {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(mirrors) => serde_json::from_value(mirrors.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("registry-mirrors: {e}"))),
+        Some(values) => serde_json::from_value(values.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{key}: {e}"))),
     }
 }
 
@@ -112,7 +123,7 @@ mod tests {
 
     #[test]
     fn vm_json_round_trip() {
-        let r = Resources { cpus: Some(4), memory_mib: Some(4096), registry_mirrors: None };
+        let r = Resources { cpus: Some(4), memory_mib: Some(4096), ..Resources::default() };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"cpus":4,"memory_mib":4096}"#);
         let back: Resources = serde_json::from_str(&json).unwrap();
@@ -132,12 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn vm_json_preserves_registry_mirrors_with_resources() {
-        let mut settings: Resources = serde_json::from_str(r#"{"cpus":2,"registry-mirrors":["http://localhost:5000"]}"#).unwrap();
+    fn vm_json_preserves_registry_settings_with_resources() {
+        let mut settings: Resources = serde_json::from_str(r#"{"cpus":2,"registry-mirrors":["http://localhost:5000"],"insecure-registries":["nas:5000"]}"#).unwrap();
         settings.cpus = Some(4);
         let saved = serde_json::to_string(&settings).unwrap();
         let restored: Resources = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.registry_mirrors, Some(vec!["http://localhost:5000".into()]));
+        assert_eq!(restored.insecure_registries, Some(vec!["nas:5000".into()]));
         assert_eq!(restored.cpus, Some(4));
     }
 }

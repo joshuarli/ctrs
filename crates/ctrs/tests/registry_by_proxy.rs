@@ -1,7 +1,8 @@
 //! Pulls on a network that lets only a proxy out. The real daemon, driven
 //! through its API, has its proxy variables name one in this process, which
-//! passes a plain mirror of Docker Hub on and refuses every tunnel. There is
-//! no guest agent, so a pull ends once its layers are here.
+//! passes two registries on over plain HTTP, a mirror of Docker Hub and a
+//! private one that asks for a login, and refuses every tunnel. There is no
+//! guest agent, so a pull ends once its layers are here.
 //!
 //! The daemon keeps its agent's sockets in /run, so this needs root.
 #![cfg(target_os = "linux")]
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sha2::Digest as _;
 
-/// `me:se@cret`
+/// `me:se@cret`, at the proxy and at the private registry.
 const LOGIN: &str = "Basic bWU6c2VAY3JldA==";
 
 fn digest(bytes: &[u8]) -> String {
@@ -78,7 +79,14 @@ impl Proxy {
             let _ = conn.write_all(b"HTTP/1.1 403 Not On The List\r\nContent-Length: 0\r\n\r\n");
             return;
         }
-        let (status, media_type, body) = match target.strip_prefix("http://mirror.example").and_then(|path| self.files.get(path)) {
+        let login = head.iter().any(|l| l.eq_ignore_ascii_case(&format!("authorization: {LOGIN}")));
+        if target.starts_with("http://nas.example:5000/") && !login {
+            assert!(!head.iter().any(|l| l.to_ascii_lowercase().starts_with("authorization:")), "{head:?}");
+            let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"nas\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let path = ["http://mirror.example", "http://nas.example:5000"].iter().find_map(|at| target.strip_prefix(at));
+        let (status, media_type, body) = match path.and_then(|path| self.files.get(path)) {
             Some((media_type, body)) => ("200 OK", *media_type, body.as_slice()),
             None => ("404 Not Found", "application/json", &b"{}"[..]),
         };
@@ -127,9 +135,14 @@ impl Engine {
     }
 
     fn request(&self, method: &str, path: &str) -> String {
+        self.request_with(method, path, "")
+    }
+
+    /// With more header lines, each with its line end.
+    fn request_with(&self, method: &str, path: &str, headers: &str) -> String {
         let mut conn = UnixStream::connect(self.dir.join("docker.sock")).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        write!(conn, "{method} {path} HTTP/1.1\r\nHost: ctrs\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        write!(conn, "{method} {path} HTTP/1.1\r\nHost: ctrs\r\nConnection: close\r\nContent-Length: 0\r\n{headers}\r\n").unwrap();
         let mut answer = String::new();
         conn.read_to_string(&mut answer).unwrap();
         answer
@@ -170,4 +183,35 @@ fn a_pull_goes_through_the_proxy_that_is_set() {
 
     let info = engine.request("GET", "/info");
     assert!(info.contains(&format!(r#""HttpsProxy":"http://xxxxx:xxxxx@127.0.0.1:{port}""#)) && !info.contains("cret"), "{info}");
+}
+
+#[test]
+fn only_a_registry_that_is_set_as_insecure_is_asked_over_plain_http() {
+    let (proxy, port) = Proxy::start();
+    let url = format!("http://me:se%40cret@127.0.0.1:{port}");
+    let env = [("HTTPS_PROXY", url.as_str()), ("HTTP_PROXY", &url), ("CTRS_INSECURE_REGISTRIES", "nas.example:5000, 10.0.0.0/8")];
+    // {"username":"me","password":"se@cret"}
+    let login = "X-Registry-Auth: eyJ1c2VybmFtZSI6Im1lIiwicGFzc3dvcmQiOiJzZUBjcmV0In0=\r\n";
+    let pull = |engine: &Engine, name: &str| engine.request_with("POST", &format!("/images/create?fromImage={name}/library/hub&tag=1"), login);
+
+    for (name, set) in [("by-proxy-unset", &env[..2]), ("by-proxy-other", &env[..])] {
+        let engine = Engine::start(name, set);
+        for registry in ["nas.example:5001", "nas.example", "docker.io"].into_iter().chain((set.len() < 3).then_some("nas.example:5000")) {
+            let refused = pull(&engine, registry);
+            assert!(refused.contains("Not On The List"), "{refused}");
+            let seen = proxy.take();
+            assert!(!seen.is_empty() && seen.iter().all(|r| r.starts_with("CONNECT ")), "{registry}: {seen:?}");
+        }
+    }
+
+    let engine = Engine::start("by-proxy-set", &env);
+    let pulled = pull(&engine, "nas.example:5000");
+    assert!(pulled.contains("Download complete"), "{pulled}\n{}", engine.log());
+    let seen = proxy.take();
+    assert_eq!(seen[0], "CONNECT nas.example:5000", "over TLS first");
+    assert!(seen[1..].iter().all(|r| r.starts_with("GET http://nas.example:5000/v2/library/hub/")), "{seen:?}");
+
+    let info = engine.request("GET", "/info");
+    let named = r#""nas.example:5000":{"Mirrors":[],"Name":"nas.example:5000","Official":false,"Secure":false}"#;
+    assert!(info.contains(named) && info.contains(r#""InsecureRegistryCIDRs":["10.0.0.0/8","::1/128","127.0.0.0/8"]"#), "{info}");
 }

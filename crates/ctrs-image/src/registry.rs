@@ -47,6 +47,8 @@ pub enum Error {
     /// The request never reached the registry, in the words moby's
     /// containerd resolver uses (`failed to do request: Head "URL": ...`).
     Unreachable(String),
+    /// The registry ended the TLS handshake with an alert, in such words.
+    TurnedAway(String),
     /// The registry's certificate directory cannot be used.
     Certificates(String),
     /// The registry's `/v2/` answered a login with `status`, not 200.
@@ -71,7 +73,7 @@ impl fmt::Display for Error {
                 write!(f, "no {wanted} image; available: {}", available.join(", "))
             }
             Error::Manifest(e) => write!(f, "unexpected manifest: {e}"),
-            Error::NotFound(e) | Error::Unresolved(e) | Error::Unreachable(e) | Error::Certificates(e) => write!(f, "{e}"),
+            Error::NotFound(e) | Error::Unresolved(e) | Error::Unreachable(e) | Error::TurnedAway(e) | Error::Certificates(e) => write!(f, "{e}"),
             Error::NoBasicCredentials => write!(f, "authorization failed: no basic auth credentials"),
             Error::CredentialsRefused => write!(f, "unauthorized: incorrect username or password"),
             Error::LoginRefused { url, status } => write!(f, "login attempt to {url} failed with status: {status} {}", status_text(*status)),
@@ -317,6 +319,8 @@ pub struct Client {
     /// The transports of the registries asked so far that the program has
     /// certificates for.
     own: Mutex<HashMap<String, Transport>>,
+    /// The scheme that each insecure registry answers.
+    schemes: Mutex<HashMap<String, &'static str>>,
     credentials: Option<Credentials>,
     mirrors: RegistryMirrors,
     endpoint: Option<String>,
@@ -420,9 +424,12 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
     if realm.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return true;
     }
-    realm.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        && crate::reference::is_local(registry)
-        && host_of(realm).is_some_and(|h| crate::reference::is_local(&h))
+    if !realm.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        return false;
+    }
+    let authority = realm[7..].split(['/', '?', '#']).next().unwrap_or_default();
+    (crate::reference::is_local(registry) && host_of(realm).is_some_and(|h| crate::reference::is_local(&h)))
+        || (!authority.contains('@') && crate::insecure::is_set(registry) && crate::insecure::is_set(authority))
 }
 
 /// The process's one transport. The h12tiny backend keeps no pool (every
@@ -551,7 +558,7 @@ fn stale(e: &Error) -> bool {
 
 impl Client {
     pub fn new() -> Client {
-        Client { transport: shared_transport(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: shared_transport(), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     pub fn with_mirrors(mut self, mirrors: RegistryMirrors) -> Client {
@@ -560,7 +567,28 @@ impl Client {
     }
 
     fn api_base(&self, r: &Reference) -> String {
-        self.endpoint.as_ref().map(|s| s.strip_suffix('/').unwrap_or(s).to_owned()).unwrap_or_else(|| r.api_base())
+        self.endpoint.as_ref().map(|s| s.strip_suffix('/').unwrap_or(s).to_owned()).unwrap_or_else(|| self.base_of(&r.registry).unwrap_or_else(|| r.api_base()))
+    }
+
+    /// Where a registry that was set as insecure answers: over HTTPS, else
+    /// over plain HTTP. One that ends the TLS handshake itself, for want of
+    /// a client certificate say, speaks HTTPS, and so does one whose own
+    /// certificates cannot be read: the next request says why. None for any
+    /// other registry, which is never asked over plain HTTP.
+    fn base_of(&self, registry: &str) -> Option<String> {
+        if !crate::insecure::is_set(registry) {
+            return None;
+        }
+        let known = self.schemes.lock().unwrap_or_else(|e| e.into_inner()).get(registry).copied();
+        let scheme = known.unwrap_or_else(|| {
+            let scheme = match self.send(registry, Request::get(format!("https://{registry}/v2/"))) {
+                Ok(_) | Err(Error::TurnedAway(_) | Error::Certificates(_)) => "https",
+                Err(_) => "http",
+            };
+            self.schemes.lock().unwrap_or_else(|e| e.into_inner()).insert(registry.to_owned(), scheme);
+            scheme
+        });
+        Some(format!("{scheme}://{registry}"))
     }
 
     fn registry_key<'a>(&'a self, r: &'a Reference) -> &'a str {
@@ -568,15 +596,15 @@ impl Client {
     }
 
     fn mirror_client(&self, mirror: &str) -> Client {
-        Client { transport: self.transport.clone(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
+        Client { transport: self.transport.clone(), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
     }
 
     /// Sends a request that `registry` is asked for, or that it sent this
     /// client to: a token's realm, a blob's storage. Its certificates hold
     /// for these too, as in Docker, and are read once per client.
     fn send(&self, registry: &str, req: Request) -> Result<crate::transport::Response, Error> {
-        let Some(source) = CERTIFICATE_SOURCE.get().filter(|_| registry != "docker.io") else { return self.transport.send(req) };
         let host = registry.split_once("://").map_or(registry, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let Some(source) = CERTIFICATE_SOURCE.get().filter(|_| registry != "docker.io") else { return self.transport.send(req) };
         let known = self.own.lock().unwrap_or_else(|e| e.into_inner()).get(host).cloned();
         let transport = match known {
             Some(transport) => transport,
@@ -1189,6 +1217,10 @@ impl Client {
         if !secure && self.credentials.is_some() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("ctrs: not sending {registry}'s credentials to its token realm {realm}: not https"));
+            if scope.is_none() {
+                // A login is asked whether they are right.
+                return Err(Error::Certificates(format!("the registry has them checked at {realm}, over plain HTTP: they were not sent")));
+            }
         }
         let creds = self.credentials.as_ref().filter(|_| secure);
         let resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
@@ -1321,7 +1353,7 @@ impl Client {
     pub fn login(&self, server: &str) -> Result<(), Error> {
         let host = server.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or_default();
         let host = if host.is_empty() || host == "index.docker.io" || host == "docker.io" { "registry-1.docker.io" } else { host };
-        let base = format!("{}://{host}", if crate::reference::is_local(host) { "http" } else { "https" });
+        let base = self.base_of(host).unwrap_or_else(|| format!("{}://{host}", if crate::reference::is_local(host) { "http" } else { "https" }));
         let url = format!("{base}/v2/");
         let resp = self.send(host, Request::get(url.clone()))?;
         match resp.status {
@@ -1357,7 +1389,7 @@ impl Client {
     }
 
     fn push_until(&self, store: &Store, image: &Image, target: &Reference, progress: &dyn Fn(PushProgress), cancel: &Cancel) -> Result<(String, u64), Error> {
-        let base = target.api_base();
+        let base = self.api_base(target);
         let repo = &target.repository;
         let mut note = None;
         let upload = match image.root.as_deref() {
@@ -1697,7 +1729,7 @@ fn not_found(e: Error, r: &Reference) -> Error {
 /// the resolve's own words follow it.
 fn resolve_failed(e: Error, r: &Reference) -> Error {
     match e {
-        Error::Unreachable(chain) => Error::Unresolved(format!("failed to resolve reference {:?}: {chain}", r.full())),
+        Error::Unreachable(chain) | Error::TurnedAway(chain) => Error::Unresolved(format!("failed to resolve reference {:?}: {chain}", r.full())),
         other => other,
     }
 }
@@ -1959,7 +1991,7 @@ mod tests {
     }
 
     fn test_client() -> Client {
-        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), own: Mutex::default(), schemes: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     fn blob() -> (Vec<u8>, String) {
@@ -2845,16 +2877,82 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
 -----END PRIVATE KEY-----
 ";
 
-    /// A registry with a company's own certificate, and what it names for
-    /// its tokens or blobs, is trusted by the certificates kept for that
-    /// registry, and by no other's.
-    #[test]
-    fn a_registrys_own_certificates_hold_for_what_it_is_asked() {
+    /// `localhost`'s certificate that nobody else signed, one that ended in
+    /// 2021, and their keys, as `openssl req -x509` makes them.
+    const SELF_SIGNED: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCAUmgAwIBAgIUOxACnV71bZBHGLmaQV+rNPe2FoEwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQY3RycyB0ZXN0IHNlcnZlcjAgFw0yNjEyMjcwODA4MTBaGA8y
+MTI2MTIwMzA4MDgxMFowGzEZMBcGA1UEAwwQY3RycyB0ZXN0IHNlcnZlcjBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABETYRQVHLvoiJxJ8pJ4woMugDnyahZhY29jc
+8qjymyix6Beu0TlnDzhBoEFkdMJkDWJH0qoZRnLLSK0HSddgqdijaTBnMB0GA1Ud
+DgQWBBQUP1WemnXSXQhMmm8THeBUZrQUgDAfBgNVHSMEGDAWgBQUP1WemnXSXQhM
+mm8THeBUZrQUgDAPBgNVHRMBAf8EBTADAQH/MBQGA1UdEQQNMAuCCWxvY2FsaG9z
+dDAKBggqhkjOPQQDAgNHADBEAiB0m1bQjR/sdVhTRzZZDNtVvOvyNk2BD49SsVIw
+3ZczyAIgFXHocG0QGWZNqPuUVHsY9FgdwRDePo1d2IxVdR7uzFk=
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYwy3IEr377r/lP+w
+mIPQewzLS9gsrbU+i3Nh67RjHTShRANCAARE2EUFRy76IicSfKSeMKDLoA58moWY
+WNvY3PKo8psosegXrtE5Zw84QaBBZHTCZA1iR9KqGUZyy0itB0nXYKnY
+-----END PRIVATE KEY-----
+";
+    const ENDED: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCCAQ2gAwIBAgIBATAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1jdHJzIHRl
+c3Qgb2xkMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowGDEWMBQGA1UE
+AwwNY3RycyB0ZXN0IG9sZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGcK6NWp
+FYAwp/PM8NKFMScBzyJorJtsYaO8Ra4Fr78JF5PvBCgeUByojggCrxeCTAyLUjDX
+gT19PDnQvB7/0MGjSDBGMA8GA1UdEwEB/wQFMAMBAf8wFAYDVR0RBA0wC4IJbG9j
+YWxob3N0MB0GA1UdDgQWBBQ8yfKM5TLjF3nBinv8C1gGu6bEejAKBggqhkjOPQQD
+AgNHADBEAiBibxcH4+RUG170rorR10T4AKl0tGSfB0S3w7IPK40RzQIgHvNyhPhG
+3yM/MHfXhi0X/MoQZ44/O86fMXIs4MEOQ8k=
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxZfRqabkXN7lwFB3
+LNgrjsXjnyh5hNm7aLwMSaZ9cpahRANCAARnCujVqRWAMKfzzPDShTEnAc8iaKyb
+bGGjvEWuBa+/CReT7wQoHlAcqI4IAq8XgkwMi1Iw14E9fTw50Lwe/9DB
+-----END PRIVATE KEY-----
+";
+
+    /// The certificates that this machine has for the registries of the tests.
+    fn certificates(host: &str) -> Result<Option<TlsSettings>, String> {
+        match host {
+            "own.example:5000" => Ok(Some(trusting(AUTHORITY))),
+            "known.example:5000" => {
+                let mut settings = TlsSettings::default();
+                settings.add_identity(crate::http_client::ClientIdentity::from_pem(LEAF.as_bytes(), LEAF_KEY.as_bytes()).unwrap());
+                Ok(Some(settings))
+            }
+            "broken.example" | "broken.example:5000" => Err("missing key client.key".into()),
+            _ => Ok(None),
+        }
+    }
+
+    fn serve_tls(pem: &str) -> String {
+        serve_tls_to(pem, None)
+    }
+
+    fn serve_tls_to(pem: &str, clients: Option<&str>) -> String {
+        serve_tls_with(pem, clients, rustls::DEFAULT_VERSIONS)
+    }
+
+    /// Answers every request on this machine's `localhost` with `hi`, as the
+    /// server that `pem` holds the certificate and the key of. With `clients`
+    /// only to one that shows a certificate from that authority.
+    fn serve_tls_with(pem: &str, clients: Option<&str>, versions: &[&'static rustls::SupportedProtocolVersion]) -> String {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let chain = vec![CertificateDer::from_pem_slice(LEAF.as_bytes()).unwrap()];
-        let key = PrivateKeyDer::from_pem_slice(LEAF_KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
         let provider = TlsSettings::default().client_config().unwrap().crypto_provider().clone();
-        let server = std::sync::Arc::new(rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let key = provider.key_provider.load_private_key(PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap()).unwrap();
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
+        let builder = match clients {
+            None => builder.with_no_client_auth(),
+            Some(authority) => {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(CertificateDer::from_pem_slice(authority.as_bytes()).unwrap()).unwrap();
+                builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider).build().unwrap())
+            }
+        };
+        let server = std::sync::Arc::new(builder.with_cert_resolver(std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(rustls::sign::CertifiedKey::new(chain, key)))));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://localhost:{}/token", listener.local_addr().unwrap().port());
         std::thread::spawn(move || {
@@ -2870,15 +2968,36 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
                 let _ = tls.flush();
             }
         });
-        set_certificate_source(|host| match host {
-            "own.example:5000" => {
-                let mut settings = TlsSettings::default();
-                assert!(settings.append_roots_pem(AUTHORITY.as_bytes()));
-                Ok(Some(settings))
-            }
-            "broken.example" => Err("missing key client.key".into()),
-            _ => Ok(None),
-        });
+        url
+    }
+
+    fn trusting(roots: &str) -> TlsSettings {
+        let mut settings = TlsSettings::default();
+        assert!(settings.append_roots_pem(roots.as_bytes()));
+        settings
+    }
+
+    /// What Docker's documentation has a person make for a registry of their
+    /// own: one certificate, which the registry shows and `ca.crt` holds.
+    #[test]
+    fn a_servers_own_certificate_is_trusted_where_it_is_given() {
+        let ask = |url: String, roots: &str| Transport::with_tls(&trusting(roots)).unwrap().send(Request::get(url)).map(|r| r.text(10).unwrap()).map_err(|e| e.to_string());
+        assert_eq!(ask(serve_tls(SELF_SIGNED), SELF_SIGNED).unwrap(), "hi");
+        let other = ask(serve_tls(SELF_SIGNED), ENDED).unwrap_err();
+        assert!(other.ends_with("x509: certificate signed by unknown authority"), "{other}");
+        let ended = ask(serve_tls(ENDED), ENDED).unwrap_err();
+        assert!(ended.contains("x509: ") && ended.contains("expired at 1609459200"), "{ended}");
+        let by_address = ask(serve_tls(SELF_SIGNED).replace("localhost", "127.0.0.1"), SELF_SIGNED).unwrap_err();
+        assert!(by_address.ends_with("certificate is valid for localhost, not 127.0.0.1"), "{by_address}");
+    }
+
+    /// A registry with a company's own certificate, and what it names for
+    /// its tokens or blobs, is trusted by the certificates kept for that
+    /// registry, and by no other's.
+    #[test]
+    fn a_registrys_own_certificates_hold_for_what_it_is_asked() {
+        let url = serve_tls(&format!("{LEAF}{LEAF_KEY}"));
+        set_certificate_source(certificates);
         let client = Client::new();
         let get = |registry: &str| client.send(registry, Request::get(url.clone()));
         for registry in ["own.example:5000", "https://own.example:5000/prefix/"] {
@@ -2892,5 +3011,96 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
         }
         let Err(e) = get("broken.example") else { panic!("its certificates were left out") };
         assert_eq!(e.to_string(), "missing key client.key");
+    }
+
+    /// A certificate of X.509 version 1, as `openssl x509 -req` makes it, and
+    /// its key. Go reads one, as a client's and as a server's that is not
+    /// checked; both were refused.
+    #[test]
+    fn a_certificate_of_the_first_version_is_read() {
+        const FIRST: &str = "-----BEGIN CERTIFICATE-----
+MIIBHzCBxgIUH5nmcJdKLlNGkjOL5g3YNSzZZWUwCgYIKoZIzj0EAwIwDTELMAkG
+A1UEAwwCY2EwIBcNMjYxMjI3MDgyNDUxWhgPMjEyNjEyMDMwODI0NTFaMBYxFDAS
+BgNVBAMMC25hcy5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESq1V
+2Sd6w8UAYKEHHj9qKRb6wZ+YLmXrxu6T1Wbwz72AgU9RLgc4B6pb5iUP9hx14f4y
+rmHys+gxLKgE7jmw4DAKBggqhkjOPQQDAgNIADBFAiEAit5kUN/v0ySD4U4bAacY
+qHpGtrJBLISQNXMCQqxuN4UCIEkwKa1Tz5dRnknlyILfK2uC2eoP+tc4w1U2X79l
+yi+a
+-----END CERTIFICATE-----
+";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFFxA/DBLQ55EwgH2
+sxJvnwrqunoT4tdEXkIiaua8u6qhRANCAARKrVXZJ3rDxQBgoQceP2opFvrBn5gu
+ZevG7pPVZvDPvYCBT1EuBzgHqlvmJQ/2HHXh/jKuYfKz6DEsqATuObDg
+-----END PRIVATE KEY-----
+";
+        use crate::http_client::{ClientIdentity, KeyPairError};
+        assert!(ClientIdentity::from_pem(FIRST.as_bytes(), KEY.as_bytes()).is_ok());
+        assert!(matches!(ClientIdentity::from_pem(FIRST.as_bytes(), LEAF_KEY.as_bytes()), Err(KeyPairError::KeyMismatch)));
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let ask = |pem: String| Transport::with_tls(&TlsSettings::default().unchecked()).unwrap().send(Request::get(serve_tls_with(&pem, None, &[version])));
+            assert_eq!(ask(format!("{FIRST}{KEY}")).unwrap().text(10).unwrap(), "hi");
+            assert!(ask(format!("{FIRST}{LEAF_KEY}")).is_err(), "it has not the certificate's key");
+        }
+    }
+
+    /// A registry that was set as insecure and asks for a client certificate,
+    /// all names being known to a proxy alone. It was asked without one, and
+    /// then over plain HTTP.
+    #[test]
+    fn an_insecure_registry_gets_the_client_certificate() {
+        static PROXY: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let url = serve_tls_to(SELF_SIGNED, Some(AUTHORITY));
+        let server: std::net::SocketAddr = url.replace("https://localhost", "127.0.0.1").trim_end_matches("/token").parse().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        PROXY.set(listener.local_addr().unwrap().port()).unwrap();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_owned();
+                SEEN.lock().unwrap().push(line.trim_end_matches(" HTTP/1.1").to_owned());
+                if !line.starts_with("CONNECT ") {
+                    continue;
+                }
+                let mut to = std::net::TcpStream::connect(server).unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let (mut back, mut from) = (conn.try_clone().unwrap(), to.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut from, &mut back);
+                    let _ = back.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || io::copy(&mut conn, &mut to).map(|_| to.shutdown(std::net::Shutdown::Write)));
+            }
+        });
+        set_proxy_source(|| {
+            let proxy = format!("http://127.0.0.1:{}", PROXY.get().unwrap());
+            Proxies::new(&proxy, &proxy, "", false)
+        });
+        set_certificate_source(certificates);
+        crate::insecure::set_insecure_registries(crate::insecure::InsecureRegistries::parse(&["known", "unknown", "broken"].map(|n| format!("{n}.example:5000"))).unwrap());
+        let seen = || std::mem::take(&mut *SEEN.lock().unwrap());
+
+        let client = Client::new();
+        let base = client.base_of("known.example:5000").unwrap();
+        assert_eq!(base, "https://known.example:5000");
+        assert_eq!(client.send("known.example:5000", Request::get(format!("{base}/v2/"))).unwrap().text(10).unwrap(), "hi");
+        assert_eq!(seen(), ["CONNECT known.example:5000"; 2]);
+
+        // Without one it is refused, and that is what a person reads.
+        let base = client.base_of("unknown.example:5000").unwrap();
+        let Err(refused) = client.send("unknown.example:5000", Request::get(format!("{base}/v2/"))) else { panic!("it asks for none") };
+        assert!(refused.to_string().ends_with("remote error: tls: certificate required"), "{refused}");
+        assert_eq!(seen(), ["CONNECT unknown.example:5000"; 2]);
+
+        // As with any other registry whose certificates cannot be read.
+        let base = client.base_of("broken.example:5000").unwrap();
+        let Err(broken) = client.send("broken.example:5000", Request::get(format!("{base}/v2/"))) else { panic!("they were left out") };
+        assert_eq!(broken.to_string(), "missing key client.key");
+        assert_eq!(seen(), [""; 0]);
     }
 }
