@@ -1230,6 +1230,35 @@ fn a_top_without_an_answer_holds_up_no_other_request() {
     }
 }
 
+/// A process that waits for a disk or a dead network folder outlasts SIGKILL:
+/// a kill and a stop said that it had ended, and the others never answered.
+#[test]
+fn what_can_not_be_killed_is_an_error() {
+    let Some(engine) = Engine::start("unkillable", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none"}}).to_string();
+    engine.ok("POST", "/containers/create?name=c", body.as_bytes());
+    engine.ok("POST", "/containers/c/start", b"");
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        for (method, path, prefix) in [
+            ("POST", "/containers/c/kill", "cannot kill container: c: "),
+            ("POST", "/containers/c/stop?t=0", "cannot stop container: c: "),
+            ("POST", "/containers/c/restart?t=0", "Cannot restart container c: "),
+            ("DELETE", "/containers/c?force=1", r#"cannot remove container \"c\": could not kill: "#),
+        ] {
+            let engine = &engine;
+            s.spawn(move || {
+                let (status, why) = engine.request(method, path, b"");
+                assert!(status == 500 && why.contains(&format!("{prefix}tried to kill container, but did not receive an exit event")), "{path}: {status} {why}");
+            });
+        }
+    });
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(engine.ok("GET", "/containers/c/json", b"").contains(r#""Running":true"#));
+}
+
 /// CTRS-268: the look at its files that refuses a container made them.
 #[test]
 fn a_refused_create_leaves_no_files_in_the_guest() {

@@ -5234,11 +5234,7 @@ impl Engine {
     pub fn restart(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
         let id = self.resolve(key)?;
         let under_way = self.outlast_stops(&id)?;
-        if let Some(run) = self.stop_run(&id, timeout, signal)? {
-            // Killed, but not reaped yet. Another restart's start of it is
-            // not waited for: that one runs on.
-            self.wait_run_end(&id, run, None);
-        }
+        self.stop_run(&id, timeout, signal).map_err(|e| e.wrapped(&format!("Cannot restart container {key}")))?;
         let started = self.start(&id);
         match &started {
             Ok(()) => self.emit_container("restart", &id, &[]),
@@ -5319,25 +5315,24 @@ impl Engine {
     /// Sends `signal`, else the container's stop signal, then SIGKILL once
     /// `timeout` passes without an exit.
     pub fn stop(&self, key: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
-        self.stop_run(&self.resolve(key)?, timeout, signal).map(|_| ())
+        self.stop_run(&self.resolve(key)?, timeout, signal).map_err(|e| e.wrapped(&format!("cannot stop container: {key}")))
     }
 
-    /// [`Engine::stop`], and the run it ended.
-    fn stop_run(&self, id: &str, timeout: Duration, signal: Option<u32>) -> Result<Option<u64>, Error> {
+    fn stop_run(&self, id: &str, timeout: Duration, signal: Option<u32>) -> Result<(), Error> {
         self.thaw_for_signal(id);
         if self.mark_stopped(id) {
             self.emit_container("stop", id, &[]);
-            return Ok(None);
+            return Ok(());
         }
-        let Some(run) = self.run_once_started(id) else { return Ok(None) };
+        let Some(run) = self.run_once_started(id) else { return Ok(()) };
         let sig = signal.or_else(|| self.lock().containers.get(id).and_then(|c| c.spec.stop_signal)).unwrap_or(libc::SIGTERM as u32);
         self.signal_run(id, run, sig)?;
         if !self.wait_run_end(id, run, Some(timeout)) && self.signal_run(id, run, libc::SIGKILL as u32)? {
             self.abandon_output(id);
         }
-        self.wait_recorded(id, run);
+        self.wait_recorded(id, run)?;
         self.emit_container("stop", id, &[]);
-        Ok(Some(run))
+        Ok(())
     }
 
     /// Sends `signal` to the container's process if it is still in its run
@@ -5385,12 +5380,13 @@ impl Engine {
 
     /// Like Docker: a stop or a SIGKILL returns only once the exit is
     /// recorded, so an immediate inspect, start or rm sees the container
-    /// stopped, and so does the engine after a power cut.
-    fn wait_recorded(&self, id: &str, run: u64) {
-        if !self.wait_run_end(id, run, Some(Duration::from_secs(10))) {
-            crate::diag::warn!("a container was still running 10 seconds after it was killed", id = &id[..12.min(id.len())]);
-        }
+    /// stopped, and so does the engine after a power cut. A process that
+    /// waits for a disk or a network folder can outlast SIGKILL: an error,
+    /// after as long as Docker takes.
+    fn wait_recorded(&self, id: &str, run: u64) -> Result<(), Error> {
+        let ended = self.wait_run_end(id, run, Some(Duration::from_secs(12)));
         self.save();
+        if ended { Ok(()) } else { Err(Error::Internal("tried to kill container, but did not receive an exit event".into())) }
     }
 
     /// The container, and with it its execs, was killed or removed, or the
@@ -5444,7 +5440,7 @@ impl Engine {
         }
         if signal == libc::SIGKILL as u32 {
             self.abandon_output(&id);
-            self.wait_recorded(&id, run);
+            self.wait_recorded(&id, run)?;
         }
         Ok(())
     }
@@ -5476,7 +5472,7 @@ impl Engine {
                     && self.signal_run(&id, run, libc::SIGKILL as u32)?
                 {
                     self.abandon_output(&id);
-                    self.wait_run_end(&id, run, None);
+                    self.wait_recorded(&id, run).map_err(|e| e.wrapped(&format!("cannot remove container \"{key}\": could not kill")))?;
                 }
             }
             let st = self.lock();
@@ -6937,7 +6933,7 @@ mod record_compat_tests {
         drop(slow_disk);
         link.join().unwrap();
         handled.expect("the exit waited for the disk");
-        engine.wait_recorded(&"a".repeat(64), 0);
+        engine.wait_recorded(&"a".repeat(64), 0).unwrap();
         let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(root.join("containers.json")).unwrap()).unwrap();
         assert_eq!((saved[0].status, saved[0].exit_code), (Status::Exited, 7));
         drop(engine);
