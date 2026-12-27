@@ -1873,8 +1873,7 @@ fn prune_argv(req: &Request, f: &super::filters::Filters, keep: &PruneSpace, now
         }
     }
     for key in ["inuse", "shared", "private"] {
-        one(key)?;
-        if f.bool(key) == Some(true) || f.values(key).is_some_and(|v| v.iter().any(String::is_empty)) {
+        if one(key)?.is_some_and(|v| matches!(v, "true" | "1" | "")) {
             a.extend(["--filter".into(), key.to_owned()]);
         }
     }

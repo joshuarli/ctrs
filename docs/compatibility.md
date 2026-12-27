@@ -124,7 +124,7 @@ these results do not establish native-client support.
 | archive PUT of bzip2, xz and zstd archives | needs verification | compat-semantics `cp-in-bzip2`, `cp-in-xz`, `cp-in-zstd`, `cp-in-xz-cut`; `cp-in-bzip2-cut` | decoded in process by XSH, including zstd with leading skippable frames; a failing decoder is a 500 |
 | remove (force, volumes) | verified | e2e `rm-*`, `rm-v-anon`, `rm-anon-default-kept` | |
 | prune (label filter) | verified | e2e `container-prune`, `pruned-gone`; compat-semantics `container-prune-*` | reclaimed space matches Docker for containers that ran; a never-started container has no writable layer yet and frees 0 where Docker frees 4,096 bytes (accepted difference) |
-| list filters | verified | e2e `filter-*` | |
+| list filters | verified | e2e `filter-*`; `engine::record_compat_tests::containers_are_found_by_port_network_name_and_age`; `goregex::tests::*` | every filter of `ps`, `images`, `volume ls` and `network ls`; a name is a Go regular expression; a value that Docker refuses is refused |
 | run/exec of a program that cannot run (125/126/127/255) | verified | compat-semantics `programs`, `start-error-*`, `classic-build-api-quiet` | start errors use runc's wording as Docker does; a bind's source is named as the client gave it; classic `q=1` sends only the image ID |
 | `stop -s`/`restart -s`, `--stop-signal`, image STOPSIGNAL | verified | compat-semantics `stop` section | signal numbers Linux lacks are refused where Docker kills after 2 s |
 | list order (newest first) and `-n`/`-l` limits | verified | compat-semantics `ps-order-*` | |
@@ -151,7 +151,7 @@ these results do not establish native-client support.
 | list `reference` and `dangling` filters | verified | e2e `filter-images-*`, `dangling-*`; compat-semantics `images-reference-*` | `reference` matches as Go's `path.Match` does, registry ports included |
 | list `label` filter | verified | compat-semantics `images-label-*` | |
 | dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are collected (e2e `rebuild-store-bounded`) |
-| prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images`; `image-prune-reclaims-only-freed-blobs` | |
+| prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images`; `image-prune-reclaims-only-freed-blobs`; `real_engine::a_prune_removes_nothing_when_it_cannot_read_its_filter` | for an image, `until` goes by when it came here, as in Docker's containerd store |
 | distribution inspect | refused | not routed | |
 
 ## Build

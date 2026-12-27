@@ -470,7 +470,7 @@ pub(super) fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
     let until = f.until(std::time::SystemTime::now()).map_err(Error::BadRequest)?;
     // Without `-a` only dangling images go.
-    let dangling_only = f.bool("dangling").unwrap_or(true);
+    let dangling_only = f.bool("dangling").map_err(Error::BadRequest)?.unwrap_or(true);
     engine.can_prune("images")?;
     let mut deleted = Vec::new();
     let mut reclaimed = 0u64;
@@ -480,8 +480,7 @@ pub(super) fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error
         if (dangling_only && !i.is_dangling()) || !engine.each(|c| super::api::uses_image(c, &held).then_some(())).is_empty() {
             continue;
         }
-        let created = time::Timestamp { secs: time::parse_unix(&i.created), nanos: 0 };
-        if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| created > u) {
+        if !f.labels(&super::api::image_labels(engine, &i)) || until.is_some_and(|u| super::api::image_arrived(&i) > u) {
             continue;
         }
         let present: Vec<(String, u64)> = held
@@ -760,10 +759,11 @@ fn search(req: &Request) -> Result<Value, Error> {
     let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
     let results = ctrs_image::Client::new().search(term, limit).map_err(|e| Error::BadRequest(format!("search failed: {e}")))?;
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
+    let official = f.bool("is-official").map_err(Error::BadRequest)?;
     let rows: Vec<Value> = results
         .into_iter()
         .filter(|r| {
-            f.bool("is-official").is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
+            official.is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
                 && f.any("stars", |s| r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0))
         })
         .map(|r| {

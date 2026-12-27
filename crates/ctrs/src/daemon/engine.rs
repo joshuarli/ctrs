@@ -3319,6 +3319,12 @@ impl Engine {
         resolve(&st, key)
     }
 
+    /// When the container that `key` names was made.
+    pub fn created(&self, key: &str) -> Result<SystemTime, Error> {
+        let st = self.lock();
+        Ok(st.containers[&resolve(&st, key)?].created)
+    }
+
     /// `docker start`: also clears a previous `stop`, as Docker does.
     pub fn start(&self, key: &str) -> Result<(), Error> {
         self.start_inner(key, true)
@@ -5067,11 +5073,13 @@ impl Engine {
                 self.write_volumes();
                 return Err(Error::from(e).wrapped("saving the volume failed"));
             }
-            if new {
-                self.emit_volume("create", name);
-            }
-            // The other's could not be recorded, or was removed at once.
-            if new || kept {
+            // It is gone when another request for it could not record it, or
+            // when it was removed at once. Then it is made again, whichever
+            // request made it first.
+            if kept {
+                if new {
+                    self.emit_volume("create", name);
+                }
                 return Ok(v);
             }
         }
@@ -6780,6 +6788,116 @@ mod record_compat_tests {
         image
     }
 
+    /// Ports that are exposed and not published were nowhere to be seen, so
+    /// a proxy that looks for a service's port, as Traefik does, found none.
+    #[test]
+    fn a_running_container_shows_the_ports_it_only_exposes() {
+        let root = std::env::temp_dir().join(format!("ctrs-exposed-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({"exposed_ports": ["80/tcp", "53/udp", "5432"]}))).unwrap();
+        let engine = engine(&root);
+        let ports = || engine.each(|c| Some(super::super::api::network_settings(c)["Ports"].clone())).remove(0);
+        assert_eq!(ports(), json!({}), "it doesn't run");
+        for c in engine.lock().containers.values_mut() {
+            c.status = Status::Running;
+            c.endpoints.insert("bridge".into(), super::Endpoint::new("02:00:00:00:00:01".into()));
+        }
+        assert_eq!(ports(), json!({"53/udp": null, "80/tcp": null, "5432/tcp": null}));
+        for c in engine.lock().containers.values_mut() {
+            c.endpoints = [("none".into(), super::Endpoint::new(String::new()))].into();
+        }
+        assert_eq!(ports(), json!({}), "it has no network");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker image prune --filter dangling=false` sends both values, and
+    /// the first alone counted: all unused images went. Docker refuses it.
+    #[test]
+    fn a_prune_whose_filter_is_no_answer_removes_nothing() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-filters-{}", random_hex(8)));
+        let engine = engine(&root);
+        // Built long ago, and pulled just now.
+        let mut pulled = image(&engine, "pulled:1");
+        pulled.created = "2020-01-01T00:00:00Z".into();
+        pulled.pulled_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        engine.store.put_image(pulled).unwrap();
+        engine.volume_ensure("data", Value::Null, true).unwrap();
+        engine.lock_net().create("front", Default::default()).unwrap();
+        for (kind, filters) in [
+            ("images", r#"{"dangling":["false","true"]}"#),
+            ("images", r#"{"dangling":["no"]}"#),
+            ("images", r#"{"dangling":["false"],"until":[24]}"#),
+            ("images", r#"{"dangling":["false"],"label":{"keep":1}}"#),
+            ("volumes", r#"{"all":["true","false"]}"#),
+            ("volumes", r#"{"all":["true"],"label":[1]}"#),
+            ("networks", r#"{"until":[]}"#),
+            ("networks", r#"{"until":24}"#),
+        ] {
+            let Err(Error::BadRequest(why)) = prune(&engine, kind, filters) else { panic!("{kind} {filters}: pruned") };
+            assert!(why.starts_with("invalid filter"), "{why}");
+        }
+        // `until` goes by when the image came here, as in Docker.
+        assert_eq!(prune(&engine, "images", r#"{"dangling":["false"],"until":["24h"]}"#).unwrap()["ImagesDeleted"], Value::Null);
+        assert_eq!(engine.store.images().unwrap().len(), 1);
+        assert!(engine.volume_get("data").is_some() && engine.lock_net().find("front").is_some());
+        assert_eq!(prune(&engine, "images", r#"{"dangling":["false"]}"#).unwrap()["ImagesDeleted"][0], json!({"Untagged": "pulled:1"}));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker ps` refused the filters by port and by another container, and
+    /// found a container only by its first network and a plain name.
+    #[test]
+    fn containers_are_found_by_port_network_name_and_age() {
+        let root = std::env::temp_dir().join(format!("ctrs-ps-filters-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let record = |n: u64, name: &str, ports: Value| {
+            let mut c: Value = serde_json::from_slice::<Value>(&records(json!({"exposed_ports": ports}))).unwrap()[0].take();
+            (c["id"], c["name"], c["created_ns"]) = (json!(format!("{n}").repeat(64)), json!(name), json!(n));
+            c
+        };
+        let mut saved = [record(1, "web-1", json!(["80/tcp", "53/udp"])), record(2, "db", json!(["5432"])), record(3, "web-2", json!(["80/tcp"]))];
+        saved[0]["spec"]["extra_networks"] = json!([{"name": "front"}]);
+        std::fs::write(root.join("containers.json"), json!(saved).to_string()).unwrap();
+        let engine = engine(&root);
+        engine.lock_net().create("front", Default::default()).unwrap();
+        for c in engine.lock().containers.values_mut().filter(|c| c.name != "web-2") {
+            c.status = Status::Running;
+            c.endpoints.insert("bridge".into(), super::Endpoint::new("02:00:00:00:00:01".into()));
+        }
+        let ps = |filters: Value| {
+            let r = super::super::http::Request::internal("GET", "/containers/json", &[("all", "1"), ("filters", &filters.to_string())], Vec::new());
+            super::super::api::list(&r, &engine).map(|rows| rows.value.as_array().unwrap().iter().map(|r| r["Names"][0].as_str().unwrap()[1..].to_owned()).collect::<Vec<_>>())
+        };
+        for (filters, found) in [
+            (json!({"network": ["front"]}), &["web-1"][..]),
+            (json!({"network": ["bridge"]}), &["web-2", "db", "web-1"]),
+            (json!({"name": ["^web-[0-9]$"]}), &["web-2", "web-1"]),
+            (json!({"name": ["^/(db|cache)$"]}), &["db"]),
+            (json!({"expose": ["80"]}), &["web-1"]),
+            (json!({"expose": ["50-60/udp", "5432/tcp"]}), &["db", "web-1"]),
+            (json!({"publish": ["80"]}), &[]),
+            (json!({"before": ["db"]}), &["web-1"]),
+            (json!({"since": ["web-1"]}), &["web-2", "db"]),
+            (json!({"is-task": ["true"]}), &[]),
+            (json!({"status": ["running"], "is-task": ["false"]}), &["db", "web-1"]),
+        ] {
+            assert_eq!(ps(filters.clone()).unwrap(), found, "{filters}");
+        }
+        for (filters, why) in [
+            (json!({"status": ["up"]}), "invalid filter 'status=up'"),
+            (json!({"exited": ["x"]}), "invalid filter 'exited=x'"),
+            (json!({"publish": ["80:80"]}), "should not contain ':'"),
+            (json!({"since": ["nope"]}), "No such container: nope"),
+        ] {
+            let e = format!("{:?}", ps(filters).unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `docker rmi` refuses an image that a container mounts, and the prune
     /// deleted it: the container could not start any more.
     #[test]
@@ -6929,6 +7047,40 @@ mod record_compat_tests {
         engine.volume_ensure("new", Value::Null, false).unwrap();
         engine.network_create("net", Default::default()).unwrap();
         assert_eq!(names(), ["old", "new"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two requests made a volume, and the second one's write came first and
+    /// failed: it took the volume out of the list and wrote that, which was
+    /// a write for the first one too. So that was answered as done, with no
+    /// volume there. Seen on a Mac, where the test above failed by it.
+    #[test]
+    fn a_volume_that_another_request_could_not_record_is_not_answered_as_made() {
+        let root = std::env::temp_dir().join(format!("ctrs-not-answered-{}", random_hex(8)));
+        let engine = engine(&root);
+        for disk_is_back in [false, true] {
+            let mut second = engine.volume_records.hold();
+            let asked = engine.volume_records.asked();
+            let first = {
+                let engine = engine.clone();
+                std::thread::spawn(move || engine.volume_ensure("new", Value::Null, false).map(|v| v.name))
+            };
+            while engine.volume_records.asked() < asked + 1 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let v = engine.volume_get("new").unwrap();
+            assert!(!engine.lock_volumes().written(&v, false));
+            second.has_all_asked();
+            if !disk_is_back {
+                std::fs::create_dir(root.join("volumes.json.tmp")).unwrap();
+            }
+            drop(second);
+            let answer = first.join().unwrap();
+            let there = engine.volume_get("new").is_some_and(|v| v.recorded);
+            assert!(answer.is_ok() == there && there == disk_is_back, "{answer:?}, there: {there}");
+            let _ = std::fs::remove_dir(root.join("volumes.json.tmp"));
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

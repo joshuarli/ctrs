@@ -437,6 +437,36 @@ fn a_create_is_read_as_docker_reads_it() {
     });
 }
 
+/// A prune took a filter that it couldn't read for none, or for the other
+/// of its two values, and removed everything.
+#[test]
+fn a_prune_removes_nothing_when_it_cannot_read_its_filter() {
+    in_namespaces("a_prune_removes_nothing_when_it_cannot_read_its_filter", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("exit 0", ""));
+        a.ok("POST", "/networks/create", r#"{"Name":"front"}"#);
+        let prune = |kind: &str, filters: &str| a.request("POST", &format!("/{kind}/prune?filters={}", filters.replace('"', "%22").replace('{', "%7B").replace('}', "%7D")), b"").unwrap();
+        for (kind, filters) in [
+            ("containers", r#"{"until":[24]}"#),
+            ("containers", r#"{"label":{"keep":"no"}}"#),
+            ("networks", r#"{"until":[24]}"#),
+            ("volumes", r#"{"all":["true","false"]}"#),
+        ] {
+            let (status, said) = prune(kind, filters);
+            assert!(status == 400 && said.contains("invalid filter"), "{kind} {filters}: {status} {said}");
+        }
+        a.ok("GET", "/networks/front", "");
+        assert_eq!(prune("containers", r#"{"until":["24h"]}"#).0, 200);
+        a.ok("DELETE", "/containers/web", "");
+        // What `docker image prune --filter dangling=false` sends.
+        let (status, said) = prune("images", r#"{"dangling":{"false":true,"true":true}}"#);
+        assert!(status == 400 && said.contains("invalid filter 'dangling=[false true]'"), "{status} {said}");
+        a.ok("GET", "/images/shell/json", "");
+        a.stop();
+    });
+}
+
 /// Of restarts of one container at the same time, some never returned: they
 /// waited for the end of the run that another had started.
 #[test]

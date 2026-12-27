@@ -16,6 +16,7 @@ pub mod dns;
 pub mod proxy;
 mod engine;
 mod filters;
+mod goregex;
 mod health;
 mod hostetc;
 mod hostopts;
