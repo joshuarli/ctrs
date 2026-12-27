@@ -378,12 +378,10 @@ fn commit(req: &Request, engine: &Engine, client: &UnixStream) -> Result<Value, 
     let layer = (|| -> Result<(String, String, u64), Error> {
         let mut layer = WhileThere { from: layer_job(engine, &id, ctrs_proto::copy_op::COMMIT)?, client, asked: std::time::Instant::now() };
         let mut w = lease.ingest()?;
-        let mut gz = flate2::write::GzEncoder::new(&mut w, flate2::Compression::default());
-        let diff_id = ctrs_image::archive::read_tar(&mut layer, &mut gz).map_err(|e| match e {
+        let diff_id = ctrs_image::archive::gzip_layer(&mut layer, &mut w).map_err(|e| match e {
             ctrs_image::archive::IngestError::Io(e) => Error::Io(e),
             ctrs_image::archive::IngestError::NotATar { why, .. } => Error::Io(why),
         })?;
-        gz.finish()?;
         let (digest, size) = w.finish()?;
         Ok((diff_id, digest, size))
     })();

@@ -175,6 +175,7 @@ dependencies = [
 name = "ctrs-image"
 version = "0.0.0"
 dependencies = [
+ "ctrs-proto",
  "ctrs-zstd",
  "flate2",
  "h12tiny-client-sync",

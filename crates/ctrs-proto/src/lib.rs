@@ -135,6 +135,15 @@ pub fn agent_supported(agent: u16) -> bool {
 /// directories, and one is the container's init layer.
 pub const MAX_LAYERS: usize = 499;
 
+/// The most a layer of `compressed` bytes may expand to. The blob's digest
+/// covers only its compressed bytes, so a tiny, digest-valid layer could
+/// otherwise expand without limit onto the disk (on a Linux host or in WSL,
+/// the host's own). 256x the compressed size, never below 1 GiB nor above
+/// 64 GiB. The agent refuses a layer past it, and the host makes none.
+pub fn expansion_cap(compressed: u64) -> u64 {
+    compressed.saturating_mul(256).clamp(1 << 30, 64 << 30)
+}
+
 /// The byte a host sends after a streamed layer's last blob byte on a
 /// [`COPY_PORT`] connection, once the blob has passed its digest check: the
 /// guest installs the layer only then. Any other byte, or the end of the

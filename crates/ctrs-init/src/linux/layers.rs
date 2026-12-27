@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ctrs_proto::LayerBegin;
+use ctrs_proto::{LayerBegin, expansion_cap};
 #[cfg(test)]
 use ctrs_proto::LayerStored;
 
@@ -370,14 +370,6 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     }
 }
 
-/// The most a layer may expand to. The blob's digest covers only its
-/// compressed bytes, so a tiny, digest-valid layer could otherwise expand
-/// without limit onto the disk (on a Linux host or in WSL, the host's own).
-/// 256x the compressed size, never below 1 GiB nor above 64 GiB.
-fn expansion_cap(compressed: u64) -> u64 {
-    compressed.saturating_mul(256).clamp(1 << 30, 64 << 30)
-}
-
 /// A reader that fails once more than `left` bytes have come through.
 pub(super) struct Capped<R> {
     pub(super) inner: R,
@@ -541,13 +533,19 @@ fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
-    archive.set_preserve_mtime(true);
+    archive.set_preserve_mtime(false);
     archive.set_overwrite(true);
     let mut total = 0u64;
+    // A directory's times are set once everything in it is unpacked, which
+    // would change them again.
+    let mut times = Vec::new();
     // What this layer has deleted from those below and not made again.
     let mut deleted = HashSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let path = entry.path()?.into_owned();
         dirs.entry(&path, entry.header().entry_type());
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
@@ -595,13 +593,114 @@ fn untar_noting(reader: impl Read, dest: &Path, dirs: &mut Dirs) -> io::Result<u
         } else {
             return Err(escapes());
         };
+        if is_node(entry.header().entry_type()) {
+            if !node(&entry, &unpacked)? {
+                continue;
+            }
+            super::copy::own(&unpacked, entry.header(), (id(entry.header().uid()?)?, id(entry.header().gid()?)?))?;
+        }
         if !xattrs.is_empty() {
             for (key, value) in xattrs {
                 set_pax_xattr(&unpacked, &key, &value);
             }
         }
+        let kind = entry.header().entry_type();
+        if let Ok(mtime) = mtime(&mut entry) {
+            if kind.is_dir() {
+                times.push((in_layer(&path), mtime));
+            } else if !kind.is_hard_link() {
+                set_times(&unpacked, mtime)?;
+            }
+        }
+    }
+    let root = inroot::open_root(dest)?;
+    for (dir, mtime) in times {
+        // An entry since can have put a link in a parent's place, or a file
+        // in the directory's own.
+        if let Ok(found) = inroot::open_dir(root.as_fd(), &dir) {
+            set_times_at(&fd_path(&found), mtime, 0)?;
+        }
     }
     Ok(total)
+}
+
+/// An owner id as Linux has them.
+pub(super) fn id(v: u64) -> io::Result<libc::uid_t> {
+    libc::uid_t::try_from(v).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("owner id {v} is too large")))
+}
+
+/// When an entry was modified, as Docker unpacks it: by the entry's PAX
+/// record where it has one, as only that holds a part of a second or a time
+/// past the header's field. A time Docker cannot represent, before 1970 or
+/// after 2262, is read as zero.
+pub(super) fn mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<libc::timespec> {
+    let record = entry.pax_extensions()?.and_then(|exts| exts.flatten().filter(|e| e.key_bytes() == b"mtime").last().and_then(|e| Some(e.value().ok()?.to_owned())));
+    let (secs, nanos) = match record {
+        Some(text) => {
+            let (secs, part) = text.split_once('.').unwrap_or((&text, ""));
+            let digits: String = part.chars().chain(std::iter::repeat('0')).take(9).collect();
+            match (secs.parse::<i64>(), digits.parse()) {
+                (Ok(_), Ok(_)) if text.starts_with('-') => (0, 0),
+                (Ok(secs), Ok(nanos)) => (secs, nanos),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid tar header")),
+            }
+        }
+        None => (entry.header().mtime()? as i64, 0),
+    };
+    if !(0..=i64::MAX / 1_000_000_000).contains(&secs) {
+        return Ok(libc::timespec { tv_sec: 0, tv_nsec: 0 });
+    }
+    Ok(libc::timespec { tv_sec: secs, tv_nsec: nanos })
+}
+
+/// Sets `path`'s access and modification times to `mtime`, a link's own
+/// rather than its target's, as Docker unpacks an entry whose access time it
+/// does not have. tar-rs alone sets no directory's times and makes a zero
+/// time 1.
+pub(super) fn set_times(path: &Path, mtime: libc::timespec) -> io::Result<()> {
+    set_times_at(path, mtime, libc::AT_SYMLINK_NOFOLLOW)
+}
+
+fn set_times_at(path: &Path, mtime: libc::timespec, flags: libc::c_int) -> io::Result<()> {
+    let c = sys::cstr(path)?;
+    // SAFETY: a valid NUL-terminated path and an array of two timespecs.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [mtime, mtime].as_ptr(), flags) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("set times of {}: {e}", path.display())));
+    }
+    Ok(())
+}
+
+/// Whether an entry is a device or a named pipe.
+pub(super) fn is_node(kind: tar::EntryType) -> bool {
+    matches!(kind, tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block)
+}
+
+/// Puts the device or named pipe an entry is at `target`, where tar-rs has
+/// just unpacked it as an empty file. False where [`make_node`] made none.
+pub(super) fn node<R: Read>(entry: &tar::Entry<'_, R>, target: &Path) -> io::Result<bool> {
+    let header = entry.header();
+    let kind = match header.entry_type() {
+        tar::EntryType::Fifo => libc::S_IFIFO,
+        tar::EntryType::Char => libc::S_IFCHR,
+        _ => libc::S_IFBLK,
+    };
+    let device = if kind == libc::S_IFIFO { (0, 0) } else { (header.device_major()?.unwrap_or(0), header.device_minor()?.unwrap_or(0)) };
+    fs::remove_file(target)?;
+    make_node(target, kind, header.mode()? & 0o7777, device)
+}
+
+/// Makes a device, pipe or socket with exactly `mode`. False, and nothing
+/// made, for a device where root may make none: in a user namespace, where
+/// Docker leaves devices out too.
+pub(super) fn make_node(path: &Path, kind: libc::mode_t, mode: u32, (major, minor): (u32, u32)) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    match sys::mknod(&sys::cstr(path)?, kind | 0o600, major, minor) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && matches!(kind, libc::S_IFCHR | libc::S_IFBLK) => return Ok(false),
+        made => made?,
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(true)
 }
 
 /// The `SCHILY.xattr.*` pax keywords an entry carries, filtered to Linux
@@ -866,6 +965,57 @@ mod tests {
             assert_eq!(xattr_of(&dest.join("plain"), c"security.capability"), Some(cap));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Every directory of an image had the time of its unpacking, which
+    /// fontconfig, for one, takes for fonts that changed; a pipe or device
+    /// was an empty file.
+    #[test]
+    fn a_layer_keeps_its_times_and_its_pipes_and_devices() {
+        use std::os::unix::fs::FileTypeExt;
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(std::env::var_os("CI").is_none(), "needs root to make a device");
+            eprintln!("skipped: needs root to make a device");
+            return;
+        }
+        let dest = scratch("times");
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, mtime: u64, data: &[u8]| {
+            let mut h = header(data.len() as u64, 0o750);
+            h.set_entry_type(kind);
+            h.set_mtime(mtime);
+            if kind == tar::EntryType::Char {
+                h.set_device_major(1).unwrap();
+                h.set_device_minor(3).unwrap();
+            }
+            b.append_data(&mut h, name, data).unwrap();
+        };
+        add("pax_global_header", tar::EntryType::XGlobalHeader, 9, b"13 comment=x\n");
+        add("d", tar::EntryType::Directory, 1000, b"");
+        add("d/sub", tar::EntryType::Directory, 1100, b"");
+        add("d/zero", tar::EntryType::Regular, 0, b"x");
+        add("d/.wh.gone", tar::EntryType::Regular, 7, b"");
+        add("d/pipe", tar::EntryType::Fifo, 1200, b"");
+        add("d/null", tar::EntryType::Char, 1300, b"");
+        add("d/sub/f", tar::EntryType::Regular, 1400, b"x");
+        // One that became a link leads nowhere: not out of the layer either.
+        add("l", tar::EntryType::Directory, 1500, b"");
+        let mut h = header(0, 0o777);
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_link_name("/").unwrap();
+        fs::write(dest.join("k"), "").unwrap();
+        b.append_data(&mut h, "k", io::empty()).unwrap();
+        let bytes = b.into_inner().unwrap();
+        untar(&bytes[..], &dest).unwrap();
+        let meta = |p: &str| fs::symlink_metadata(dest.join(p)).unwrap();
+        for (name, mtime) in [("d", 1000), ("d/sub", 1100), ("d/zero", 0), ("d/pipe", 1200), ("d/null", 1300), ("d/sub/f", 1400), ("l", 1500)] {
+            assert_eq!(meta(name).mtime(), mtime, "{name}");
+        }
+        assert!(meta("d/pipe").file_type().is_fifo() && meta("d/pipe").mode() & 0o7777 == 0o750);
+        assert!(meta("d/null").file_type().is_char_device() && meta("d/null").rdev() == libc::makedev(1, 3));
+        assert!(!dest.join("pax_global_header").exists());
+        fs::remove_dir_all(&dest).unwrap();
     }
 
     /// A member named from `/` is unpacked under the layer, and its xattrs go

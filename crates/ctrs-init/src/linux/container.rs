@@ -5,6 +5,7 @@
 //! namespaces and cgroup the same way. No runc, no shim, no extra fork:
 //! every process is a direct child of the agent, so waiting just works.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Write as _};
@@ -1916,7 +1917,7 @@ fn fill_volume(from: &Path, to: &Path) -> io::Result<()> {
     }
     let mark = volume.join(FILLING);
     fs::File::create(&mark)?;
-    copy_tree(from, to)?;
+    copy_tree(from, to, &mut HashMap::new())?;
     fs::remove_file(&mark)
 }
 
@@ -1929,22 +1930,30 @@ fn unfilled(to: &Path) -> bool {
     }
 }
 
-/// Copies a directory tree keeping modes, owners and symlinks: what Docker
-/// does to fill a new volume from the image. `from` may be a
+/// Copies a directory tree with everything in it as it is there, owners,
+/// modes, times, xattrs, hard links, devices and pipes: what Docker does to
+/// fill a new volume from the image. `from` may be a
 /// `/proc/self/fd/N` path to the image's directory (see `apply_mount`): its
 /// own owner and mode are read through the link, never off the link itself,
 /// which is root's with mode 000. What is there already is whole, from a
 /// fill cut short or written since, and stays.
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+fn copy_tree(from: &std::path::Path, to: &std::path::Path, links: &mut HashMap<(u64, u64), PathBuf>) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let meta = fs::metadata(from)?;
-    // Owner first, then mode: a chown clears set-user-ID and set-group-ID.
-    let keep = |p: &std::path::Path, m: &fs::Metadata| -> io::Result<()> {
+    // Owner first: a chown clears set-user-ID, set-group-ID and file
+    // capabilities. Times last, as the rest changes them.
+    let keep = |src: &std::path::Path, p: &std::path::Path, m: &fs::Metadata| -> io::Result<()> {
         let c = sys::cstr(p)?;
         // SAFETY: valid NUL-terminated path; lchown does not follow links.
         unsafe { libc::lchown(c.as_ptr(), m.uid(), m.gid()) };
         if !m.file_type().is_symlink() {
             fs::set_permissions(p, fs::Permissions::from_mode(m.mode() & 0o7777))?;
+        }
+        copy_xattrs(src, p)?;
+        let times = [(m.atime(), m.atime_nsec()), (m.mtime(), m.mtime_nsec())].map(|(tv_sec, tv_nsec)| libc::timespec { tv_sec, tv_nsec });
+        // SAFETY: valid NUL-terminated path and an array of two timespecs.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     };
@@ -1953,27 +1962,66 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         let m = fs::symlink_metadata(&src)?;
         let there = fs::symlink_metadata(&dst).ok();
+        let kind = m.file_type();
+        let first = if m.nlink() > 1 && !m.is_dir() { links.get(&(m.dev(), m.ino())) } else { None };
         if m.is_dir() && there.as_ref().is_none_or(fs::Metadata::is_dir) {
             fs::create_dir_all(&dst)?;
-            copy_tree(&src, &dst)?;
+            copy_tree(&src, &dst, links)?;
             continue; // copy_tree set its owner and mode
         } else if there.is_some() {
-            continue;
-        } else if m.file_type().is_symlink() {
+        } else if let Some(first) = first {
+            fs::hard_link(first, &dst)?;
+        } else if kind.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+            keep(&src, &dst, &m)?;
         } else if m.is_file() {
             // Under its own name only once it is whole.
             let part = to.join(FILLING_FILE);
             fs::copy(&src, &part)?;
-            keep(&part, &m)?;
+            keep(&src, &part, &m)?;
             fs::rename(&part, &dst)?;
-            continue;
         } else {
-            continue; // devices, fifos and sockets are not copied
+            let rdev = if kind.is_char_device() || kind.is_block_device() { m.rdev() } else { 0 };
+            if !super::layers::make_node(&dst, m.mode() & libc::S_IFMT, m.mode() & 0o7777, (libc::major(rdev), libc::minor(rdev)))? {
+                continue;
+            }
+            keep(&src, &dst, &m)?;
         }
-        keep(&dst, &m)?;
+        if m.nlink() > 1 {
+            links.entry((m.dev(), m.ino())).or_insert(dst);
+        }
     }
-    keep(to, &meta)
+    keep(from, to, &meta)
+}
+
+/// Gives `to` every extended attribute of `from`, a file's capabilities
+/// among them, as far as its filesystem takes them. Neither is followed
+/// where it is a link, but `from` itself may be a `/proc/self/fd/N` path.
+fn copy_xattrs(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    let (src, dst) = (sys::cstr(from)?, sys::cstr(to)?);
+    let opened = from.starts_with("/proc/self/fd") && from.components().count() == 5;
+    let mut names = vec![0u8; 64 << 10];
+    // SAFETY: a valid NUL-terminated path and a buffer of the length given.
+    let n = unsafe {
+        let list = if opened { libc::listxattr } else { libc::llistxattr };
+        list(src.as_ptr(), names.as_mut_ptr().cast(), names.len())
+    };
+    // A filesystem without any, or one that does not tell.
+    names.truncate(usize::try_from(n).unwrap_or(0));
+    let mut value = vec![0u8; if names.is_empty() { 0 } else { 64 << 10 }];
+    for name in names.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+        let name = std::ffi::CString::new(name)?;
+        // SAFETY: valid NUL-terminated path and name, a buffer of the length
+        // given, and a value of the length just read.
+        unsafe {
+            let get = if opened { libc::getxattr } else { libc::lgetxattr };
+            let n = get(src.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len());
+            if let Ok(n) = usize::try_from(n) {
+                libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), n, 0);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The empty /.dockerenv Docker puts in every container, by which tools
@@ -2950,7 +2998,7 @@ mod tests {
 
         let fd = super::inroot::open_root(&img).unwrap();
         let through = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-        super::copy_tree(&through, &vol).unwrap();
+        super::copy_tree(&through, &vol, &mut Default::default()).unwrap();
 
         let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o7777;
         assert_eq!(mode(&vol), 0o751, "the volume takes the image directory's mode");
@@ -2959,6 +3007,41 @@ mod tests {
         assert_eq!(mode(&vol.join("conf")), 0o640);
         assert_eq!(mode(&vol.join("sub")), 0o700);
         assert_eq!(std::fs::read_link(vol.join("link")).unwrap(), std::path::Path::new("conf"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Docker fills a volume with the image's files as they are. Here each had
+    /// a new time, so that Python compiled every module again and make every
+    /// target, and hard links became files of their own.
+    #[test]
+    fn a_volume_is_filled_with_the_images_times_links_and_pipes() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let base = std::env::temp_dir().join(format!("ctrs-filltimes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (img, vol) = (base.join("img"), base.join("v/_data"));
+        std::fs::create_dir_all(img.join("sub")).unwrap();
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(img.join("a"), "a").unwrap();
+        std::fs::hard_link(img.join("a"), img.join("sub/b")).unwrap();
+        std::os::unix::fs::symlink("gone", img.join("link")).unwrap();
+        super::super::layers::make_node(&img.join("pipe"), libc::S_IFIFO, 0o620, (0, 0)).unwrap();
+        let named = super::sys::cstr(&img.join("a")).unwrap();
+        // SAFETY: valid NUL-terminated names and a value of the length given.
+        let labelled = unsafe { libc::setxattr(named.as_ptr(), c"user.note".as_ptr(), b"kept".as_ptr().cast(), 4, 0) } == 0;
+        for (n, name) in ["a", "link", "pipe", "sub", "."].iter().enumerate() {
+            super::super::layers::set_times(&img.join(name), libc::timespec { tv_sec: 1000 + n as i64, tv_nsec: 500 }).unwrap();
+        }
+        super::fill_volume(&img, &vol).unwrap();
+        let meta = |p: &str| std::fs::symlink_metadata(vol.join(p)).unwrap();
+        for (n, name) in ["a", "link", "pipe", "sub", "."].iter().enumerate() {
+            assert_eq!((meta(name).mtime(), meta(name).mtime_nsec()), (1000 + n as i64, 500), "{name}");
+        }
+        assert_eq!((meta("a").ino(), meta("a").nlink()), (meta("sub/b").ino(), 2));
+        assert!(meta("pipe").file_type().is_fifo() && meta("pipe").mode() & 0o7777 == 0o620);
+        let (at, mut note) = (super::sys::cstr(&vol.join("a")).unwrap(), [0u8; 8]);
+        // SAFETY: valid NUL-terminated names and a buffer of the length given.
+        let n = unsafe { libc::getxattr(at.as_ptr(), c"user.note".as_ptr(), note.as_mut_ptr().cast(), note.len()) };
+        assert!(!labelled || &note[..n as usize] == b"kept");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

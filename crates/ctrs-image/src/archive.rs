@@ -109,6 +109,82 @@ pub fn read_tar(src: impl Read, out: impl Write) -> Result<String, IngestError> 
     Ok(crate::store::digest_of(tee.digest))
 }
 
+/// Reads `src` as [`read_tar`] does and writes it to `out` gzipped, as the
+/// layer the engine makes of a tar, which it can always unpack again: it
+/// refuses a layer that expands past [`ctrs_proto::expansion_cap`], so one
+/// that shrinks further (a sparse file of some GiB is all zeros) is filled up
+/// with a second gzip member that holds nothing.
+pub fn gzip_layer(src: impl Read, out: impl Write) -> Result<String, IngestError> {
+    let (mut src, out) = (Counted { inner: src, bytes: 0 }, Counted { inner: out, bytes: 0 });
+    let mut gz = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+    let diff_id = read_tar(&mut src, &mut gz)?;
+    let mut out = gz.finish()?;
+    fill_up(src.bytes, out.bytes, &mut out)?;
+    out.flush()?;
+    Ok(diff_id)
+}
+
+/// What an empty gzip member is made of: its header, deflate blocks stored
+/// with no bytes in them, as many as wanted, the last one and the trailer.
+const EMPTY_MEMBER: ([u8; 10], [u8; 5], [u8; 13]) = ([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff], [0, 0, 0, 0xff, 0xff], [1, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+fn fill_up(expanded: u64, compressed: u64, mut out: impl Write) -> io::Result<()> {
+    if expanded <= ctrs_proto::expansion_cap(compressed) {
+        return Ok(());
+    }
+    let (head, block, tail) = EMPTY_MEMBER;
+    const STEP: u64 = 1 << 16;
+    let mut blocks = STEP;
+    let size = |blocks: u64| compressed + (head.len() + tail.len()) as u64 + blocks * block.len() as u64;
+    while expanded > ctrs_proto::expansion_cap(size(blocks)) && size(blocks) < expanded {
+        blocks += STEP;
+    }
+    out.write_all(&head)?;
+    io::copy(&mut io::Read::take(Repeated { block, at: 0 }, blocks * block.len() as u64), &mut out)?;
+    out.write_all(&tail)
+}
+
+struct Repeated {
+    block: [u8; 5],
+    at: usize,
+}
+
+impl Read for Repeated {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        for b in &mut *buf {
+            *b = self.block[self.at];
+            self.at = (self.at + 1) % self.block.len();
+        }
+        Ok(buf.len())
+    }
+}
+
+/// How many bytes went through.
+struct Counted<T> {
+    inner: T,
+    bytes: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Reads an archive into the store. Returns the images it named. An input
 /// that ends inside the tar fails with `unexpected EOF`, and one with no
 /// manifest with `unrecognized image format`, Docker's words for both.
@@ -1587,6 +1663,31 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A commit with a sparse file of some GiB made an image that the agent
+    /// refused at each start, as its layer shrank to a thousandth.
+    #[test]
+    fn a_layer_is_never_smaller_than_what_the_agent_lets_expand() {
+        for (expanded, compressed) in [(3 << 30, 3_132_091), (64 << 30, 1), ((1 << 30) + 1, 1 << 20)] {
+            assert!(expanded > ctrs_proto::expansion_cap(compressed));
+            let mut added = Counted { inner: io::sink(), bytes: 0 };
+            fill_up(expanded, compressed, &mut added).unwrap();
+            assert!(expanded <= ctrs_proto::expansion_cap(compressed + added.bytes), "{expanded}");
+            assert!(compressed + added.bytes <= expanded / 256 + (1 << 20), "and by no more than that takes: {}", added.bytes);
+        }
+        let mut none = Vec::new();
+        fill_up(1 << 30, 1, &mut none).unwrap();
+        assert!(none.is_empty(), "most layers are left as they are");
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"the layer").unwrap();
+        let mut blob = gz.finish().unwrap();
+        fill_up(2 << 30, blob.len() as u64, &mut blob).unwrap();
+        let mut read = Vec::new();
+        flate2::read::MultiGzDecoder::new(&blob[..]).read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"the layer");
+        assert!(blob.len() > 8 << 20);
     }
 
     #[test]
