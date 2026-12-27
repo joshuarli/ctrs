@@ -130,6 +130,25 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
     });
 }
 
+/// What a container said last before it went quiet was in the engine's memory
+/// alone until its next line, and gone with an engine that was killed.
+#[test]
+fn a_killed_engine_has_what_a_container_said() {
+    in_namespaces("a_killed_engine_has_what_a_container_said", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=quiet", &spec("echo ready; exec sleep 60", ""));
+        a.ok("POST", "/containers/quiet/start", "");
+        std::thread::sleep(Duration::from_secs(3));
+        a.crash();
+        let a = Engine::start(daemon, scratch, "a");
+        let said = a.ok("GET", "/containers/quiet/logs?stdout=1", "");
+        assert!(said.contains("ready"), "{said}");
+        a.ok("DELETE", "/containers/quiet?force=1", "");
+        a.stop();
+    });
+}
+
 /// Requests that change one container's networks at the same time, or remove
 /// it meanwhile, ended the engine, and all it did for the others.
 #[test]

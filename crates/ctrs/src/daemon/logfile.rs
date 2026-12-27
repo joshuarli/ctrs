@@ -9,9 +9,9 @@
 //! from the end of a file without reading the rest. Lines longer than 16
 //! KiB are split, as Docker splits them.
 //!
-//! Writes go to a buffer and reach the file every 32 KiB or second, never
-//! with an fsync: a crash of the Mac loses at most that much. Readers flush
-//! it first, so `docker logs` always sees everything.
+//! Writes go to a buffer and reach the file every 32 KiB or second (see
+//! [`Late`]), never with an fsync: a crash of the engine loses at most that
+//! much. Readers flush it first, so `docker logs` always sees everything.
 //!
 //! Files rotate as Docker's drivers rotate theirs (see [`Rotation`]):
 //! `json-file` keeps one file that grows for as long as the container
@@ -523,6 +523,9 @@ pub struct Log {
     size: u64,
     buf: Vec<u8>,
     flushed: Instant,
+    /// This log, for [`LATE`], and whether it is there.
+    me: Weak<Mutex<Log>>,
+    late: bool,
     /// `docker logs -f` readers, sent each record as it is kept.
     followers: Vec<Weak<Feed>>,
     /// How many times the files have rotated since the log was opened:
@@ -538,7 +541,49 @@ pub struct Log {
     draining: Option<remote::Draining>,
 }
 
+/// The logs with something in their buffer. Without it a line that a
+/// container goes quiet after, for hours maybe, was in no file until the
+/// next one, and lost if the engine was killed first.
+static LATE: Late = Late { logs: Mutex::new(Vec::new()), more: Condvar::new() };
+
+struct Late {
+    logs: Mutex<Vec<Weak<Mutex<Log>>>>,
+    more: Condvar,
+}
+
+impl Late {
+    /// Has `log` flushed within [`FLUSH_AFTER`] or so. False if it cannot.
+    fn add(&'static self, log: Weak<Mutex<Log>>) -> bool {
+        static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*RUNS.get_or_init(|| std::thread::Builder::new().name("log flush".into()).spawn(|| self.run()).is_ok()) {
+            return false;
+        }
+        self.logs.lock().unwrap_or_else(|e| e.into_inner()).push(log);
+        self.more.notify_one();
+        true
+    }
+
+    /// Sleeps for as long as no container says anything.
+    fn run(&self) {
+        loop {
+            drop(self.more.wait_while(self.logs.lock().unwrap_or_else(|e| e.into_inner()), |logs| logs.is_empty()).unwrap_or_else(|e| e.into_inner()));
+            std::thread::sleep(FLUSH_AFTER);
+            let logs = std::mem::take(&mut *self.logs.lock().unwrap_or_else(|e| e.into_inner()));
+            for log in logs.iter().filter_map(Weak::upgrade) {
+                let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                log.late = false;
+                log.flush();
+            }
+        }
+    }
+}
+
 impl Log {
+    /// One that several share, and that [`LATE`] flushes.
+    pub fn shared(dir: PathBuf, config: &LogConfig) -> Arc<Mutex<Log>> {
+        Arc::new_cyclic(|me| Mutex::new(Log { me: me.clone(), ..Log::new(dir, config) }))
+    }
+
     pub fn new(dir: PathBuf, config: &LogConfig) -> Log {
         Log {
             logger_started: dir.join(FILE).exists(),
@@ -552,6 +597,8 @@ impl Log {
             size: 0,
             buf: Vec::new(),
             flushed: Instant::now(),
+            me: Weak::new(),
+            late: false,
             followers: Vec::new(),
             rotations: 0,
             remote: None,
@@ -642,6 +689,8 @@ impl Log {
         }
         if self.buf.len() >= FLUSH_BYTES || self.flushed.elapsed() >= FLUSH_AFTER {
             self.flush();
+        } else if !self.buf.is_empty() && !self.late {
+            self.late = LATE.add(self.me.clone());
         }
     }
 
@@ -1762,6 +1811,22 @@ mod tests {
         assert_eq!(parse_tail(Some("0")), Some(0));
         assert_eq!(parse_tail(Some("50")), Some(50));
         assert_eq!(parse_tail(None), None);
+    }
+
+    /// Nobody writes or reads after it.
+    #[test]
+    fn a_containers_last_words_reach_the_file() {
+        let d = tmp("last-words");
+        let log = Log::shared(d.clone(), &LogConfig::default());
+        let written = || fs::metadata(d.join(FILE)).map_or(0, |m| m.len());
+        for (line, all) in [(&b"up\n"[..], 20), (b"ready\n", 43)] {
+            keep(&log, Stream::Stdout, 1, line);
+            let started = Instant::now();
+            while written() < all {
+                assert!(started.elapsed() < Duration::from_secs(10), "{} bytes", written());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]
