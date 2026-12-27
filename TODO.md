@@ -19,15 +19,6 @@ Next: 280
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-270 · P3 · An image from a killed build stays under a made-up name
-
-- **Area:** builds
-- **Where:** crates/ctrs/src/daemon/mirror.rs (`push_repo`, `record_manifest`), crates/ctrs/src/daemon/builder.rs (`retag_pushed_names`, `discard_pushed`)
-- **Problem:** What BuildKit pushes is recorded as an image named `b` and eight hex digits until the build ends. Only that build renames or drops it, so a daemon killed in between leaves the image, its layers and its name in `docker images`. Found by reading; not reproduced.
-- **Recommendation:** Mark such records as temporary in the store and drop them when the daemon starts. Don't go by the name alone: a user's image may have one like it.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-271 · P4 · SIGTERM never reaches the agent
 
 - **Area:** agent
@@ -42,16 +33,17 @@ Next: 280
 - **Area:** images
 - **Where:** crates/ctrs-init/src/linux/layers.rs (unpacking)
 - **Problem:** `docker load` checks the layers of a classic archive against the config. A pulled image and an OCI layout are checked only by the digests in their manifest. An image whose publisher put another diff ID in its config runs, where containerd refuses it.
-- **Recommendation:** Hash the tar while it is unpacked, in the decoder's thread, and send the expected diff ID with the layer. Measure what the hash costs a pull first.
+- **Cost:** On x86 with SHA instructions, hashing the tar takes about 30% as long as decoding it from gzip (300 MB: 540 ms decoded, 690 ms decoded and hashed). Every pull would pay that in CPU time; in a thread of its own it need not take longer.
+- **Recommendation:** Decide first whether refusing such an image is worth that. If so, hash the tar between the decoder and the untar, and have the guest answer with the diff ID: a layer is unpacked while it downloads, before the engine has the config to compare with. A layer unpacked earlier needs its diff ID kept beside it.
 - **Fix with:** none
 - **Effort:** M
 
-### CTRS-273 · P4 · Many volumes or networks changed at once each wait for the disk
+### CTRS-273 · P4 · Volumes or networks made at once each wait for the disk
 
 - **Area:** storage
 - **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
-- **Problem:** Each change writes its record file and waits twice for the disk, with the list locked, so a listing waits too. Containers changed at the same time share one write (`Saves` in engine.rs); volumes and networks don't. With 5 ms for each flush, `docker volume prune` of 100 volumes took 1.1 seconds, and 17 ms before the files were flushed.
-- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A prune can remove all it found and save once.
+- **Problem:** Each request that makes or removes a volume or network writes the record file and waits twice for the disk, with the list locked, so requests at the same time go one after the other and a listing waits too. A prune, and a container's volumes, are one write. Containers changed at the same time share one write (`Saves` in engine.rs).
+- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A volume that another request finds before it is saved must not vanish when that save fails.
 - **Fix with:** none
 - **Effort:** S
 

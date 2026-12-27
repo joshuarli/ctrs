@@ -1039,26 +1039,6 @@ impl Store {
         Ok(())
     }
 
-    /// Adds `image`, replacing the record with its name and no other: for
-    /// records that name nothing a client asked for, the build mirror's,
-    /// which hold a build's blobs until the build names its result.
-    pub fn put_record(&self, image: Image) -> io::Result<()> {
-        let replaced = {
-            let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut images = self.images()?;
-            let before = images.len();
-            images.retain(|i| i.name != image.name);
-            let replaced = images.len() < before;
-            images.push(image);
-            self.write_index(&images)?;
-            replaced
-        };
-        if replaced {
-            let _ = self.collect();
-        }
-        Ok(())
-    }
-
     /// Removes the name `name` and keeps its image dangling if no other name
     /// holds it, as `docker rmi --force` does to an image a container uses.
     /// Frees no blob.
@@ -1826,8 +1806,7 @@ mod tests {
         assert_eq!(names(&store), ["app:back", "app:v1"]);
 
         store.put_image(image_of(&fixture, "app:v1", "newer")).unwrap();
-        store.put_record(Image { name: "b1:latest".into(), ..new.clone() }).unwrap();
-        assert_eq!(names(&store), ["app:back", "app:v1", "b1:latest", new.config_digest.as_str()], "a build mirror record is not a name for the dangling image");
+        assert_eq!(names(&store), ["app:back", "app:v1", new.config_digest.as_str()]);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1879,7 +1858,7 @@ mod tests {
 
         let mut built = image_of(&build, "b1:latest", "built");
         built.layers.push(shared.clone());
-        store.put_record(built).unwrap();
+        store.put_image(built).unwrap();
         let mut pulled = image_of(&pull, "base:1", "base");
         pulled.layers.push(shared.clone());
         store.put_image(pulled).unwrap();
@@ -1905,11 +1884,9 @@ mod tests {
         for n in 0..10 {
             let build = store.lease();
             assert!(build.has_blob(&base.layers[0].digest, base.layers[0].size));
-            let mut built = image_of(&build, "b1:latest", &format!("build {n}"));
+            let mut built = image_of(&build, "app:v1", &format!("build {n}"));
             built.layers.insert(0, base.layers[0].clone());
-            store.put_record(built.clone()).unwrap();
-            store.name_image(built.tagged("app:v1".into()), Previous::Forgotten).unwrap();
-            store.remove_image("b1:latest").unwrap();
+            store.name_image(built, Previous::Forgotten).unwrap();
             drop(build);
             counts.push(blobs());
         }

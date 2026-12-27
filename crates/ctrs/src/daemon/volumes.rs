@@ -109,18 +109,22 @@ impl Volumes {
         }
     }
 
-    /// False if there is no such volume, or it is claimed.
-    pub fn forget(&mut self, name: &str) -> bool {
-        if self.claimed.iter().any(|n| n == name) {
-            return false;
+    /// Forgets those of `names` that are there and not claimed, with one
+    /// write for all, and returns them.
+    pub fn forget<'a>(&mut self, names: &[&'a str]) -> Vec<&'a str> {
+        let mut gone = Vec::new();
+        for &name in names {
+            if !self.claimed.iter().any(|n| n == name)
+                && let Some(at) = self.list.iter().position(|v| v.name == name)
+            {
+                self.list.remove(at);
+                gone.push(name);
+            }
         }
-        let before = self.list.len();
-        self.list.retain(|v| v.name != name);
-        let removed = self.list.len() != before;
-        if removed && let Err(e) = self.save(true) {
+        if !gone.is_empty() && let Err(e) = self.save(true) {
             crate::diag::error!("saving volumes failed", error = e);
         }
-        removed
+        gone
     }
 }
 
@@ -337,11 +341,11 @@ mod tests {
         v.claim("a");
         v.claim("a");
         v.ensure("a", json!(null), false).unwrap();
-        assert!(!v.forget("a"));
+        assert_eq!(v.forget(&["a"]), [""; 0]);
         v.release("a");
-        assert!(!v.forget("a") && v.get("a").is_some());
+        assert!(v.forget(&["a"]).is_empty() && v.get("a").is_some());
         v.release("a");
-        assert!(v.forget("a") && v.get("a").is_none());
+        assert!(v.forget(&["a", "a", "b"]) == ["a"] && v.get("a").is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
