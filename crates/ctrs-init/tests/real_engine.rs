@@ -267,6 +267,55 @@ fn inspect_shows_the_mounts_a_container_was_made_with() {
     });
 }
 
+/// `ctrs engine start` while the engine still gave its containers their stop
+/// timeouts failed, and `ctrs engine stop` said that nothing ran.
+#[test]
+fn an_engine_that_is_stopping_is_waited_for() {
+    in_namespaces("an_engine_that_is_stopping_is_waited_for", |daemon, scratch| {
+        let ctrs = |args: &[&str]| {
+            let mut c = Command::new(daemon);
+            c.args(args).env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").env("HOME", scratch).env("CTRS_IDLE_SECS", "0").env("CTRS_AGENT", env!("CARGO_BIN_EXE_ctrs-init"));
+            c.env("CTRS_STATE_DIR", scratch.join("a-state")).env("CTRS_DATA_DIR", scratch.join("a")).env("CTRS_SOCKET", "/run/a.sock");
+            c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        };
+        let said = |c: Child| {
+            let out = c.wait_with_output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+        };
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("trap '' TERM; while :; do sleep 0.1; done", r#""StopTimeout":3,"#));
+        a.ok("POST", "/containers/web/start", "");
+        let (socket, pid) = (a.socket.clone(), a.daemon.id());
+        // The first is interrupted, and the second too must find the engine.
+        let mut first = ctrs(&["engine", "stop"]);
+        let asked = Instant::now();
+        while socket.exists() {
+            assert!(asked.elapsed() < WAIT, "it was not told to stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert_eq!(said(ctrs(&["engine", "status"])), (Some(1), format!("ctrs: stopping (pid {pid})\n")));
+        assert_eq!(said(ctrs(&["engine", "status", "--json"])), (Some(1), format!("{{\"pid\":{pid},\"running\":false,\"stopping\":true}}\n")));
+        let (stops, starts) = ([ctrs(&["engine", "stop"]), ctrs(&["engine", "stop"])], [ctrs(&["engine", "start"]), ctrs(&["engine", "start"])]);
+        std::thread::sleep(Duration::from_millis(500));
+        let mut old = a;
+        assert!(old.daemon.try_wait().unwrap().is_none(), "it ended before its container's stop timeout");
+        old.daemon.wait().unwrap();
+        for stop in stops {
+            assert_eq!(said(stop), (Some(0), "ctrs: stopped\n".into()));
+        }
+        for start in starts {
+            let (code, text) = said(start);
+            assert!(code == Some(0) && text.contains("ctrs: running (pid "), "{code:?} {text}");
+        }
+        assert!(old.ok("GET", "/containers/web/json", "").contains(r#""ExitCode":137"#));
+        assert_eq!(said(ctrs(&["engine", "stop"])).0, Some(0));
+        assert_eq!(said(ctrs(&["engine", "stop"])), (Some(0), "ctrs: not running\n".into()));
+    });
+}
+
 /// `docker pause web web` sends both at once, and both were told that they
 /// had paused it.
 #[test]

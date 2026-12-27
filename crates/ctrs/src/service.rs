@@ -12,6 +12,11 @@
 //! `stop`. The pidfile is named for the socket (`<socket>.pid`), so engines
 //! in one directory never share lifecycle metadata.
 //!
+//! An engine that stops takes its socket away first and then gives its
+//! containers their stop timeouts, which can take minutes. The pidfile says
+//! `stopping` for as long: `start` waits for its end, `stop` too, and
+//! `status` says so.
+//!
 //! Nothing here creates a docker context; the socket is the contract.
 
 use std::io;
@@ -36,11 +41,32 @@ fn pidfile() -> Option<PathBuf> {
 
 /// `(pid, start-time-in-unix-seconds)` from the pidfile.
 fn read_pid(path: &std::path::Path) -> Option<(u32, u64)> {
+    read_pidfile(path).map(|(pid, started, _)| (pid, started))
+}
+
+/// The same, and whether the engine wrote there that it is stopping.
+fn read_pidfile(path: &std::path::Path) -> Option<(u32, u64, bool)> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut parts = text.split_whitespace();
     let pid = parts.next()?.parse().ok()?;
     let started = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some((pid, started))
+    Some((pid, started, parts.next() == Some("stopping")))
+}
+
+/// The engine that no longer answers because it is stopping its containers.
+fn stopping() -> Option<u32> {
+    let (pid, started, stopping) = read_pidfile(&pidfile()?)?;
+    (stopping && pidfile_identity(pid, started)).then_some(pid)
+}
+
+fn did_not_exit(pid: u32) -> io::Error {
+    io::Error::other(format!("the engine (pid {pid}) did not exit within {SHUTDOWN_SECS}s of being asked to stop"))
+}
+
+/// Where the engine logs, for a person to look.
+fn daemon_log() -> String {
+    let log = super::diag::logs_dir().unwrap_or_default().join("daemon.log");
+    super::diag::redact::Redactor::home_only().apply(&log.display().to_string())
 }
 
 /// `kill(pid, 0)`: alive (or EPERM, which means alive and not ours — treat as alive),
@@ -160,9 +186,11 @@ fn wait_gone(pid: u32, secs: u64) -> bool {
     false
 }
 
-fn wait_socket_dead(secs: u64) -> bool {
+/// Nobody answers, or already the next engine does.
+fn wait_socket_dead(engine: Option<u32>, secs: u64) -> bool {
     for _ in 0..secs * 10 {
-        if socket_pid().is_none() {
+        let answers = socket_pid();
+        if answers.is_none() || answers != engine {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -181,6 +209,14 @@ fn status_json(args: &[String]) -> io::Result<bool> {
 
 fn status(args: &[String]) -> io::Result<()> {
     let json = status_json(args)?;
+    if let Some(pid) = stopping() {
+        if json {
+            println!("{}", serde_json::json!({"running": false, "stopping": true, "pid": pid}));
+        } else {
+            println!("ctrs: stopping (pid {pid})");
+        }
+        std::process::exit(1);
+    }
     match engine_running() {
         Some((pid, started)) => {
             let rss_kb = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()
@@ -251,6 +287,9 @@ fn engine_warnings() -> Vec<String> {
 
 /// Checks or repairs the data disk, which only a stopped engine leaves alone.
 fn data_disk(run: fn() -> io::Result<()>) -> io::Result<()> {
+    if let Some(pid) = stopping() {
+        return Err(io::Error::other(format!("the engine is still stopping (pid {pid}): try again when it has ended")));
+    }
     if let Some((pid, _)) = engine_running() {
         return Err(io::Error::other(format!("the engine is running (pid {pid}): stop it with `ctrs engine stop` first")));
     }
@@ -258,6 +297,12 @@ fn data_disk(run: fn() -> io::Result<()>) -> io::Result<()> {
 }
 
 fn start() -> io::Result<()> {
+    if let Some(pid) = stopping() {
+        eprintln!("ctrs: waiting for the engine that is stopping (pid {pid})");
+        if !wait_gone(pid, SHUTDOWN_SECS) {
+            return Err(did_not_exit(pid));
+        }
+    }
     if let Some((pid, _)) = engine_running() {
         println!("ctrs: already running (pid {pid})");
         return Ok(());
@@ -279,29 +324,46 @@ fn start() -> io::Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            // Lost the bind race to a sibling start: the socket answers
-            // with that engine's identity, so this one succeeded too.
+            // Lost the race to a sibling start: once the socket answers, it
+            // is with that engine's identity, so this one succeeded too.
+            let sibling = Instant::now() + Duration::from_millis(500);
+            while socket_pid().is_none() && (Instant::now() < sibling || (listening() && Instant::now() < deadline)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if let Some(pid) = socket_pid() {
                 println!("ctrs: running (pid {pid})");
                 return Ok(());
             }
-            return Err(io::Error::other(format!("the daemon exited during startup ({status}); see ~/.local/share/ctrs/logs/daemon.log")));
+            return Err(io::Error::other(format!("the daemon exited during startup ({status}); see {}", daemon_log())));
         }
         if Instant::now() > deadline {
-            return Err(io::Error::other("the socket did not answer within 10s (see ~/.local/share/ctrs/logs/daemon.log)"));
+            return Err(io::Error::other(format!("the socket did not answer within 10s (see {})", daemon_log())));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
+/// An engine has the socket, though it may not answer before it has booted.
+fn listening() -> bool {
+    socket().is_ok_and(|s| std::os::unix::net::UnixStream::connect(s).is_ok())
+}
+
 fn stop() -> io::Result<()> {
+    // Another `ctrs engine stop` was first, or the service manager.
+    if let Some(pid) = stopping() {
+        if !wait_gone(pid, SHUTDOWN_SECS) {
+            return Err(did_not_exit(pid));
+        }
+        println!("ctrs: stopped");
+        return Ok(());
+    }
     // The engine itself: the same teardown as SIGTERM, asked for over the
     // socket rather than signalled at a pid.
     let engine_pid = socket_pid();
     if let Ok(r) = super::client::request("POST", "/ctrs/shutdown", None)
         && r.ok()
     {
-        if !wait_socket_dead(10) {
+        if !wait_socket_dead(engine_pid, 10) {
             return Err(io::Error::other("the engine did not exit within 10s of being asked to stop"));
         }
         // The daemon removes its socket first, then stops its containers and
@@ -309,7 +371,7 @@ fn stop() -> io::Result<()> {
         if let Some(pid) = engine_pid
             && !wait_gone(pid, SHUTDOWN_SECS)
         {
-            return Err(io::Error::other(format!("the engine (pid {pid}) did not exit within {SHUTDOWN_SECS}s of being asked to stop")));
+            return Err(did_not_exit(pid));
         }
         println!("ctrs: stopped");
         return Ok(());
@@ -329,7 +391,7 @@ fn stop() -> io::Result<()> {
                 }
             } else {
                 if alive(pid) {
-                    Err(io::Error::other(format!("pid {pid} does not look like this engine's daemon; refusing to signal it (verify ~/.local/share/ctrs/logs/daemon.log and the process)")))
+                    Err(io::Error::other(format!("pid {pid} does not look like this engine's daemon; refusing to signal it (verify {} and the process)", daemon_log())))
                 } else {
                     let _ = std::fs::remove_file(&path);
                     println!("ctrs: not running (removed stale pidfile)");

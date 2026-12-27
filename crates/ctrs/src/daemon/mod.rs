@@ -378,6 +378,12 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Before the socket is touched: a second engine that starts at the same
+    // time took the first one's socket away, and then ended for want of the
+    // data root.
+    let root = ctrs_image::Store::default_root()?;
+    prepare_root(&root)?;
+    let _root_lock = root_lock(&root)?;
     let _ = std::fs::remove_file(&socket); // stale, from a daemon that died
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -404,9 +410,6 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         None => None,
     };
 
-    let root = ctrs_image::Store::default_root()?;
-    prepare_root(&root)?;
-    let _root_lock = root_lock(&root)?;
     let store = ctrs_image::Store::open(root)?;
     match store.clear_unfinished() {
         Ok(0) => {}
@@ -421,12 +424,14 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     let engine = engine::Engine::boot(store).inspect_err(|e| diag::error!("engine did not start", error = e))?;
     diag::info!("engine ready", version = env!("CARGO_PKG_VERSION"), ms = t0.elapsed().as_millis(), socket = format!("unix://{}", socket.display()));
     // The pidfile is the fallback handle for `ctrs engine stop` when the
-    // socket is wedged; it exists only once the engine is actually up.
+    // socket is wedged; it exists only once the engine is actually up. It
+    // has the time this process started, however long the containers that
+    // came back with the engine took.
     {
         use std::os::unix::fs::PermissionsExt;
         let pidfile = crate::config::pidfile(&socket);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Err(e) = std::fs::write(&pidfile, format!("{} {now}\n", std::process::id())).and_then(|()| std::fs::set_permissions(&pidfile, std::fs::Permissions::from_mode(0o600))) {
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().saturating_sub(t0.elapsed()).as_secs();
+        if let Err(e) = std::fs::write(&pidfile, format!("{} {started}\n", std::process::id())).and_then(|()| std::fs::set_permissions(&pidfile, std::fs::Permissions::from_mode(0o600))) {
             diag::warn!("pidfile not written", error = e);
         }
     }
@@ -446,11 +451,15 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             continue;
         }
         diag::info!("engine shutting down", signal = sig);
+        // The containers' stop timeouts can take minutes. `ctrs engine`
+        // finds in the pidfile that nobody answers because of that.
+        let pidfile = crate::config::pidfile(&sock);
+        let _ = std::fs::OpenOptions::new().append(true).open(&pidfile).and_then(|mut f| io::Write::write_all(&mut f, b"stopping\n"));
         let _ = std::fs::remove_file(&sock);
-        let _ = std::fs::remove_file(crate::config::pidfile(&sock));
         on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = std::fs::remove_file(pidfile);
         std::process::exit(0);
     })?;
 
