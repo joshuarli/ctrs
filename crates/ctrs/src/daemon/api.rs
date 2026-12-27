@@ -3418,6 +3418,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         extra_networks,
         log_config: super::logfile::LogConfig::from_host(&host["LogConfig"]).map_err(Error::BadRequest)?,
         network_mode,
+        asked_mode: None,
         ipv4_address,
         ipv6_address,
         mac_address,
@@ -3874,7 +3875,9 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
             }),
         );
     };
-    add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref(), c.spec.gw_priority);
+    if !c.spec.off_networks() {
+        add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref(), c.spec.gw_priority);
+    }
     for x in &c.spec.extra_networks {
         let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip);
         add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref(), x.gw_priority);
@@ -4018,7 +4021,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
         }
         let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
         let on_network = |v: &str| {
-            std::iter::once(&c.spec.network_mode).chain(c.spec.extra_networks.iter().map(|x| &x.name)).any(|name| {
+            c.spec.network_names().any(|name| {
                 let net = networks.iter().find(|n| n.name == *name || n.id == *name || (name == "default" && n.name == "bridge"));
                 net.is_some_and(|n| n.name == v || n.id.starts_with(v))
             })
@@ -4059,7 +4062,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "CtrsVmStopped": c.vm_stopped,
             "Ports": ports_list(c),
             "Labels": if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) },
-            "HostConfig": {"NetworkMode": c.spec.network_mode},
+            "HostConfig": {"NetworkMode": c.spec.asked_mode.as_ref().unwrap_or(&c.spec.network_mode)},
             "NetworkSettings": {"Networks": endpoints(c, &networks)},
             "Mounts": c.spec.mount_info,
         });
@@ -4182,7 +4185,7 @@ fn host_config(c: &Container) -> Value {
         "MaskedPaths": c.spec.masked_paths,
         "ReadonlyPaths": c.spec.readonly_paths,
         "ReadonlyRootfs": c.spec.readonly_rootfs,
-        "NetworkMode": c.spec.network_mode,
+        "NetworkMode": c.spec.asked_mode.as_ref().unwrap_or(&c.spec.network_mode),
         "PidMode": c.spec.pid_mode,
         "IpcMode": if c.spec.ipc_mode.is_empty() { "private" } else { c.spec.ipc_mode.as_str() },
         "UTSMode": c.spec.uts_mode,

@@ -149,7 +149,7 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
         };
         let until = Instant::now() + Duration::from_secs(3);
         std::thread::scope(|s| {
-            for (act, net) in [("connect", "one"), ("disconnect", "one"), ("connect", "two"), ("disconnect", "two"), ("connect", "two")] {
+            for (act, net) in [("connect", "home"), ("disconnect", "home"), ("connect", "one"), ("disconnect", "one"), ("connect", "two"), ("disconnect", "two"), ("connect", "two")] {
                 s.spawn(move || {
                     while Instant::now() < until {
                         change(act, net, "web");
@@ -179,6 +179,171 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
         for net in ["home", "one", "two"] {
             a.ok("DELETE", &format!("/networks/{net}"), "");
         }
+        a.stop();
+    });
+}
+
+/// /etc/hosts had the address on the first network alone. As with Docker the
+/// container's name has a line for each, while it is on that network.
+#[test]
+fn a_container_is_named_by_its_address_on_every_network() {
+    in_namespaces("a_container_is_named_by_its_address_on_every_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (i, net) in ["one", "two", "three"].iter().enumerate() {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}","IPAM":{{"Config":[{{"Subnet":"10.77.{i}.0/24"}}]}}}}"#));
+        }
+        let script = "while read l; do echo $l; done < /etc/hosts > /v/first; echo 10.9.9.9 mine >> /etc/hosts; while :; do while read l; do echo $l; done < /etc/hosts > /v/now; sleep 0.05; done";
+        let on_two = r#""NetworkingConfig":{"EndpointsConfig":{"one":{},"two":{}}},"Hostname":"web.shop.test","#;
+        a.ok("POST", "/containers/create?name=web", &spec(script, "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"one""#).replacen('{', &format!("{{{on_two}"), 1));
+        a.ok("POST", "/containers/web/start", "");
+        let named = |file: &str, expected: &str| {
+            let read = || {
+                let text = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data").join(file)).unwrap_or_default();
+                text.lines().filter_map(|l| l.strip_suffix(" web.shop.test web").or(l.strip_suffix(" mine"))).collect::<Vec<_>>().join(" ")
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            while read() != expected && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(), expected);
+        };
+        named("first", "10.77.0.2 10.77.1.2");
+        a.ok("POST", "/networks/three/connect", r#"{"Container":"web"}"#);
+        named("now", "10.77.0.2 10.77.1.2 10.9.9.9 10.77.2.2");
+        // What the container wrote stays.
+        a.ok("POST", "/networks/two/disconnect", r#"{"Container":"web"}"#);
+        named("now", "10.77.0.2 10.9.9.9 10.77.2.2");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        for net in ["one", "two", "three"] {
+            a.ok("DELETE", &format!("/networks/{net}"), "");
+        }
+        a.stop();
+    });
+}
+
+/// A container on the default bridge kept the host's nameservers when it was
+/// connected to another network, and found none of the names there.
+#[test]
+fn a_container_connected_to_a_network_finds_its_names() {
+    in_namespaces("a_container_connected_to_a_network_finds_its_names", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/networks/create", r#"{"Name":"shop","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"}]}}"#);
+        let on = |net: &str, script: &str| spec(script, "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{net}""#));
+        let start = |name: &str, spec: &str| {
+            a.ok("POST", &format!("/containers/create?name={name}"), spec);
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        };
+        start("db", &on("shop", "sleep 60"));
+        start("web", &on("bridge", "sleep 60"));
+        // One that wrote its own file keeps it.
+        start("own", &on("bridge", "echo nameserver 10.9.9.9 > /etc/resolv.conf; echo > /v/wrote; sleep 60"));
+        while !Path::new(DATA).join("volumes/v/_data/wrote").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = |name: &str| -> u32 {
+            let told = a.ok("GET", &format!("/containers/{name}/json"), "");
+            told.split_once(r#""Pid":"#).unwrap().1.split(',').next().unwrap().parse().unwrap()
+        };
+        let resolv = |name: &str| std::fs::read_to_string(format!("/proc/{}/root/etc/resolv.conf", pid(name))).unwrap();
+        let before = resolv("web");
+        assert!(!before.contains("127.0.0.11"), "{before}");
+        for name in ["web", "own"] {
+            a.ok("POST", "/networks/shop/connect", &format!(r#"{{"Container":"{name}"}}"#));
+        }
+        assert_eq!(resolv("own"), "nameserver 10.9.9.9\n");
+        for start in ["connected", "restarted"] {
+            assert!(resolv("web").starts_with("nameserver 127.0.0.11\n"), "{start}: {}", resolv("web"));
+            assert_eq!(asks_for(pid("web"), "db"), [10, 77, 0, 2], "{start}");
+            a.ok("POST", "/containers/web/restart?t=0", "");
+        }
+        for name in ["web", "own", "db"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.ok("DELETE", "/networks/shop", "");
+        a.stop();
+    });
+}
+
+/// The address that the DNS server in the network namespace of `pid` has for
+/// `name`, a single label.
+fn asks_for(pid: u32, name: &str) -> [u8; 4] {
+    let query = [&[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8], name.as_bytes(), &[0, 0, 1, 0, 1]].concat();
+    std::thread::spawn(move || {
+        let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).unwrap();
+        // SAFETY: only this thread, which ends here, enters the namespace.
+        assert_eq!(unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&ns), libc::CLONE_NEWNET) }, 0);
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket.send_to(&query, "127.0.0.11:53").unwrap();
+        let mut answer = [0; 512];
+        let n = socket.recv(&mut answer).expect("an answer");
+        *answer[..n].last_chunk().unwrap()
+    }).join().unwrap()
+}
+
+/// `docker network disconnect` refused a container's first network. Compose
+/// takes the services off a network whose settings changed, to make it anew,
+/// so its `up` failed there, with the services stopped.
+#[test]
+fn a_container_leaves_its_first_network() {
+    in_namespaces("a_container_leaves_its_first_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let make = |net: &str, subnet: u8| a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}","IPAM":{{"Config":[{{"Subnet":"10.77.{subnet}.0/24"}}]}}}}"#));
+        let change = |act: &str, net: &str| a.ok("POST", &format!("/networks/{net}/{act}"), r#"{"Container":"web"}"#);
+        let told = || {
+            let told = a.ok("GET", "/containers/web/json", "");
+            assert!(told.contains(r#""NetworkMode":"one""#), "as it was made: {told}");
+            told
+        };
+        let port = |told: &str| told.split_once(r#""HostIp":"0.0.0.0","HostPort":""#).map(|(_, p)| p.split('"').next().unwrap().to_owned());
+        make("one", 1);
+        make("two", 2);
+        let script = "while :; do while read l; do echo $l; done < /etc/hosts > /v/now; while read d; do case $d in *eth*) echo ${d%%:*};; esac; done < /proc/net/dev >> /v/now; sleep 0.05; done";
+        a.ok("POST", "/containers/create?name=web", &spec(script, r#""Hostname":"web","#).replace(r#""NetworkMode":"none""#, r#""NetworkMode":"one","PortBindings":{"80/tcp":[{}]}"#));
+        let has = |expected: &str| {
+            let read = || {
+                let text = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/now")).unwrap_or_default();
+                text.lines().filter_map(|l| l.strip_suffix(" web").or(Some(l).filter(|l| l.starts_with("eth")))).collect::<Vec<_>>().join(" ")
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            while read() != expected && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(), expected);
+        };
+        // As Compose does with one that is stopped.
+        change("disconnect", "one");
+        assert!(told().contains(r#""Networks":{}"#), "{}", told());
+        a.ok("DELETE", "/networks/one", "");
+        make("one", 3);
+        change("connect", "one");
+        a.ok("POST", "/containers/web/start", "");
+        has("10.77.3.2 eth0");
+        let published = port(&told()).expect("its port is published");
+
+        change("connect", "two");
+        has("10.77.3.2 10.77.2.2 eth0 eth1");
+        change("disconnect", "one");
+        has("10.77.2.2 eth1");
+        a.ok("DELETE", "/networks/one", "");
+        assert_eq!(port(&told()), Some(published), "on the other network");
+        assert!(told().contains(r#""IPAddress":"10.77.2.2""#) && !told().contains(r#""one":{"#), "{}", told());
+
+        change("disconnect", "two");
+        has("");
+        assert_eq!(port(&told()), None);
+        a.ok("DELETE", "/networks/two", "");
+        a.ok("POST", "/containers/web/restart?t=0", "");
+        assert!(told().contains(r#""Networks":{}"#) && told().contains(r#""Running":true"#), "{}", told());
+        make("four", 4);
+        change("connect", "four");
+        has("10.77.4.2 eth0");
+        assert!(port(&told()).is_some(), "{}", told());
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.ok("DELETE", "/networks/four", "");
         a.stop();
     });
 }

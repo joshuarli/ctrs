@@ -256,7 +256,13 @@ pub struct Spec {
     pub cwd: String,
     pub user: String,
     pub auto_remove: bool,
+    /// The network it is on first, `host`, `none` or `container:<id>`.
     pub network_mode: String,
+    /// The `HostConfig.NetworkMode` of the create, once the container has
+    /// left that network (`docker network disconnect`): `network_mode` is
+    /// then another it is on, or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_mode: Option<String>,
     pub labels: serde_json::Value,
     #[serde(default)]
     pub tty: bool,
@@ -654,6 +660,18 @@ impl Spec {
         lines
     }
 
+    /// Whether it has left every network it was on, and so has none, not
+    /// even the one that is called `none`.
+    pub fn off_networks(&self) -> bool {
+        self.asked_mode.is_some() && self.network_mode == "none"
+    }
+
+    /// The names of the networks that it is on, its first one first.
+    pub fn network_names(&self) -> impl Iterator<Item = &String> {
+        let first = (!self.off_networks()).then_some(&self.network_mode);
+        first.into_iter().chain(self.extra_networks.iter().map(|x| &x.name))
+    }
+
     /// Containers whose namespaces this one joins, which must run first.
     pub fn joins(&self) -> impl Iterator<Item = &str> {
         [&self.network_mode, &self.pid_mode, &self.ipc_mode].into_iter().filter_map(|m| m.strip_prefix("container:"))
@@ -1027,6 +1045,43 @@ impl Container {
             env: self.spec.env.clone(),
             daemon_host: host_name(),
         }
+    }
+}
+
+impl Container {
+    /// Takes the container off its first network: the next one it is on
+    /// takes that place. The addresses it had there are the caller's.
+    fn leave_first_network(&mut self) -> (Option<[u8; 4]>, Option<[u8; 16]>) {
+        self.spec.asked_mode.get_or_insert_with(|| self.spec.network_mode.clone());
+        self.spec.network_mode = "none".into();
+        let had = (self.ip.take(), self.ip6.take());
+        self.fill_first_network();
+        had
+    }
+
+    /// One that is on no network but has been connected to one is on that
+    /// one first.
+    fn fill_first_network(&mut self) {
+        if !self.spec.off_networks() {
+            return;
+        }
+        let next = if self.spec.extra_networks.is_empty() { ExtraNetwork { name: "none".into(), ..Default::default() } } else { self.spec.extra_networks.remove(0) };
+        if let Some(i) = self.extra_ips.iter().position(|(n, _)| *n == next.name) {
+            self.ip = Some(self.extra_ips.remove(i).1);
+        }
+        if let Some(i) = self.extra_ip6s.iter().position(|(n, _)| *n == next.name) {
+            self.ip6 = Some(self.extra_ip6s.remove(i).1);
+        }
+        if next.name != "none" && self.spec.asked_mode.as_ref() == Some(&next.name) {
+            self.spec.asked_mode = None;
+        }
+        self.spec.network_mode = next.name;
+        self.spec.aliases = next.aliases;
+        self.spec.ipv4_address = next.ipv4_address;
+        self.spec.ipv6_address = next.ipv6_address;
+        self.spec.mac_address = next.mac_address;
+        self.spec.endpoint_driver_opts = next.driver_opts;
+        self.spec.gw_priority = next.gw_priority;
     }
 }
 
@@ -3638,6 +3693,7 @@ impl Engine {
             opts.push(format!("{}={}", NETWORK_NAME, n.name));
         }
         if joined.is_none()
+            && !spec.off_networks()
             && let Some(c) = self.lock().containers.get_mut(&id)
         {
             c.endpoints.insert(spec.network_mode.clone(), primary);
@@ -3896,7 +3952,7 @@ impl Engine {
             return Vec::new();
         }
         let nets = self.lock_networks();
-        std::iter::once(&spec.network_mode).chain(spec.extra_networks.iter().map(|x| &x.name)).filter_map(|n| nets.find(n).cloned()).collect()
+        spec.network_names().filter_map(|n| nets.find(n).cloned()).collect()
     }
 
     /// Fixed addresses containers not running ask for on a network: an
@@ -4165,7 +4221,7 @@ impl Engine {
         let canonical = self.lock_networks().find(network).map(|n| n.name.clone()).unwrap_or_default();
         self.each(|c| {
             let theirs = self.lock_networks().find(&c.spec.network_mode).map(|n| n.name.clone()).unwrap_or_default();
-            if theirs == canonical {
+            if theirs == canonical && !c.spec.off_networks() {
                 return Some((c.id.clone(), c.name.clone(), c.ip, c.ip6, c.endpoints.get(&c.spec.network_mode).cloned()));
             }
             c.spec.extra_networks.iter().any(|x| x.name == canonical).then(|| {
@@ -4516,10 +4572,10 @@ impl Engine {
         let (iface, run) = {
             let mut st = self.lock();
             let c = st.containers.get_mut(id).ok_or_else(|| no_such_container(id))?;
-            if c.spec.network_mode == net.name || c.spec.extra_networks.iter().any(|x| x.name == net.name) {
+            if c.spec.network_names().any(|n| *n == net.name) {
                 return Err(Error::Conflict(format!("endpoint with name {} already exists in network {}", c.name, net.name)));
             }
-            if matches!(c.spec.network_mode.as_str(), "host" | "none") {
+            if matches!(c.spec.network_mode.as_str(), "host" | "none") && !c.spec.off_networks() {
                 return Err(Error::BadRequest(format!("container cannot be connected to {} while on {}", net.name, c.spec.network_mode)));
             }
             if c.spec.network_mode.starts_with("container:") {
@@ -4537,11 +4593,43 @@ impl Engine {
         {
             c.spec.extra_networks.retain(|x| x.name != net.name);
         }
+        let first = self.lock().containers.get_mut(id).is_some_and(|c| {
+            let off = c.spec.off_networks();
+            c.fill_first_network();
+            off && !c.spec.off_networks()
+        });
         self.save();
         if attached? {
+            if first {
+                self.republish(id);
+            }
             self.emit_network("connect", &net, Some(id));
         }
         Ok(())
+    }
+
+    /// Publishes a running container's ports at the address it has now on
+    /// its first network, or none when it is on no network.
+    fn republish(&self, id: &str) {
+        let (old, ports, network, ip, run) = {
+            let mut st = self.lock();
+            let Some(c) = st.containers.get_mut(id) else { return };
+            (c.forwards.take(), c.spec.ports.clone(), c.spec.network_mode.clone(), c.ip, c.exits)
+        };
+        // A port that the engine picked stays the one it was.
+        let had = old.as_ref().map(|fw| fw.bound.clone()).unwrap_or_default();
+        // Closing listeners joins their threads: never under the lock.
+        drop(old);
+        let Some(ip) = ip.filter(|_| !ports.is_empty() && publishes(&network)) else { return };
+        let ports: Vec<_> = ports.into_iter().map(|b| match had.iter().find(|(was, ..)| (was.container_port, &was.proto, was.host_port) == (b.container_port, &b.proto, b.host_port)) {
+            Some((_, _, port)) => super::ports::Binding { host_port: *port, host_port_end: *port, ..b },
+            None => b,
+        }).collect();
+        let published = self.vm().and_then(|vm| super::ports::bind(&self.published_on(&network, &ports), &[]).and_then(|bound| super::ports::serve(vm, id, bound, ip)));
+        match published {
+            Ok(fw) => self.hold_ports(id, run, fw),
+            Err(e) => crate::diag::warn!("ports not published on the container's next network", id = &id[..12], network = network, error = e),
+        }
     }
 
     /// `docker network disconnect`.
@@ -4549,18 +4637,20 @@ impl Engine {
         let held = self.hold_networks(key)?;
         let id = &held.id;
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
-        let plugged = {
+        let (first, plugged) = {
             let st = self.lock();
             let c = st.containers.get(id).ok_or_else(|| no_such_container(id))?;
-            if c.spec.network_mode == net.name {
-                return Err(Error::BadRequest(format!("ctrs cannot disconnect a container from its first network ({})", net.name)));
+            if c.spec.network_mode == "host" && net.name == "host" {
+                return Err(Error::BadRequest("container cannot be disconnected from host network or connected to host network".into()));
             }
-            if !c.spec.extra_networks.iter().any(|x| x.name == net.name) {
+            if !c.spec.network_names().any(|n| *n == net.name) {
                 let the = if c.status == Status::Running { "" } else { "the " };
                 return Err(Error::Internal(format!("container {id} is not connected to {the}network {}", net.name)));
             }
+            let first = c.spec.network_mode == net.name;
             let slot = c.ifaces.iter().find(|f| f.network == net.name).map_or(0, |f| f.slot);
-            c.extra_ips.iter().find(|(x, _)| *x == net.name).map(|(_, ip)| (slot, *ip))
+            let ip = if first { c.ip } else { c.extra_ips.iter().find(|(x, _)| *x == net.name).map(|(_, ip)| *ip) };
+            (first, ip.map(|ip| (slot, ip)))
         };
         // Its address is another's to take only once the interface is gone.
         if let Some((slot, ip)) = plugged {
@@ -4568,23 +4658,29 @@ impl Engine {
         }
         let mut unplugged = false;
         if let Some(c) = self.lock().containers.get_mut(id) {
-            c.spec.extra_networks.retain(|x| x.name != net.name);
+            // An exit meanwhile has released its addresses, and told of it.
+            let (ip, ip6) = if first {
+                c.leave_first_network()
+            } else {
+                c.spec.extra_networks.retain(|x| x.name != net.name);
+                let ip = c.extra_ips.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ips.remove(i).1);
+                (ip, c.extra_ip6s.iter().position(|(x, _)| *x == net.name).map(|i| c.extra_ip6s.remove(i).1))
+            };
             c.endpoint_networks.remove(&net.name);
-            c.endpoints.remove(&net.name);
+            unplugged = c.endpoints.remove(&net.name).is_some();
             c.ifaces.retain(|f| f.network != net.name);
-            // An exit meanwhile has released them, and told of it.
-            if let Some(i) = c.extra_ips.iter().position(|(x, _)| *x == net.name) {
-                let (_, ip) = c.extra_ips.remove(i);
+            if let Some(ip) = ip {
                 self.release_ip(&net.name, ip);
-                unplugged = true;
             }
-            if let Some(i) = c.extra_ip6s.iter().position(|(x, _)| *x == net.name) {
-                let (_, a) = c.extra_ip6s.remove(i);
+            if let Some(a) = ip6 {
                 self.lock_networks().release6(&net.name, a);
             }
         }
         self.save();
         if unplugged {
+            if first {
+                self.republish(id);
+            }
             self.emit_network("disconnect", &net, Some(id));
         }
         Ok(())

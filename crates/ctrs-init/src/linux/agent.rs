@@ -340,8 +340,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
     let mut host_dns = super::transport::HostDns::default();
     let mut dhcp: Option<Dhcp> = if host_process {
-        if let Err(e) = net::host_uplink() {
-            eprintln!("ctrs-init: no uplink: {e}");
+        if let Err(e) = net::host_network() {
+            eprintln!("ctrs-init: the containers' way out: {e}");
         }
         None
     } else {
@@ -1185,6 +1185,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         Ok(host_if) => {
                             if let Some(p) = procs.get_mut(&pid) {
                                 p.run.dns_entries.push((n.bridge.to_owned(), n.ip));
+                                p.run.hosts.join(&n);
+                                if let Some(Err(e)) = p.run.late_dns.take().map(|late| late.joined(&mut dns, pid, n.ip)) {
+                                    eprintln!("ctrs-init: the names on the first network that {id} was connected to: {e}");
+                                }
                                 p.run.veths.push(host_if);
                             }
                             Msg::Ack.encode(&mut out)
@@ -1218,10 +1222,18 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         let num: u32 = ifname.strip_prefix("eth").and_then(|v| v.parse().ok()).unwrap_or(1);
                         dns.unregister(bridge, ip);
                         dns.leave(pid, bridge);
-                        let host_if = ctrs_proto::extra_veth(id, num);
+                        let mut host_if = ctrs_proto::extra_veth(id, num);
                         if let Some(p) = procs.get_mut(&pid) {
+                            // The first network's is numbered by the start.
+                            if num == 0 && let Some(first) = p.run.veths.iter().find(|v| v.starts_with("kv")) {
+                                host_if.clone_from(first);
+                            }
                             p.run.dns_entries.retain(|(b, a)| !(b == bridge && *a == ip));
                             p.run.veths.retain(|v| *v != host_if);
+                            p.run.hosts.leave(bridge);
+                            if let Some(late) = &mut p.run.late_dns {
+                                late.left(bridge);
+                            }
                         }
                         match net::detach(&host_if) {
                             Ok(()) => Msg::Ack.encode(&mut out),

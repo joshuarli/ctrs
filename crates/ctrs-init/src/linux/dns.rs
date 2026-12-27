@@ -87,8 +87,8 @@ struct Server {
 enum Place {
     /// On a bridge, at its gateway's address.
     Gateway([u8; 4]),
-    /// In a container's namespace: its PID, and the address its `--dns`
-    /// servers are kept under. Every query there comes from 127.0.0.1.
+    /// In a container's namespace: its PID, and the address its queries
+    /// count for. Every query there comes from 127.0.0.1.
     Container(i32, [u8; 4]),
 }
 
@@ -197,6 +197,9 @@ pub struct Dns {
     networks: HashMap<String, String>,
     /// Container address → its `--dns` servers, used instead of the VM's.
     clients: HashMap<[u8; 4], Vec<[u8; 4]>>,
+    /// The same by container PID, for the servers in containers: one may
+    /// leave the network that it had its address on.
+    own: HashMap<i32, Vec<[u8; 4]>>,
     pending: Vec<Pending>,
     /// Lookups the VM's resolver fails go through the host (in the VM; a
     /// Linux host's agent asks the host's resolvers itself).
@@ -270,8 +273,7 @@ impl Dns {
     /// Starts answering at 127.0.0.11:53 in container `pid`'s network
     /// namespace `netns` (lo up) for the names on `bridge`, or adds `bridge`
     /// to the networks its server answers for. `owner` is the address its
-    /// `--dns` servers are kept under (`set_upstream`), `external` as for
-    /// [`Dns::serve`].
+    /// queries count for, `external` as for [`Dns::serve`].
     ///
     /// The sockets are on other ports there, and the namespace's firewall
     /// leads port 53 to them, as Docker's does: a DNS server in the container
@@ -299,6 +301,7 @@ impl Dns {
     /// Container `pid` is gone: its 127.0.0.11 server goes.
     pub fn drop_container(&mut self, pid: i32) {
         self.servers.retain(|s| !s.is_in(pid));
+        self.own.remove(&pid);
         self.forget_unserved();
     }
 
@@ -364,13 +367,15 @@ impl Dns {
         self.forget_unserved();
     }
 
-    /// Where queries from `client` that no container name answers go;
-    /// empty means the VM's resolvers.
-    pub fn set_upstream(&mut self, client: [u8; 4], servers: Vec<[u8; 4]>) {
+    /// Where queries from `client`, the container `pid`, that no container
+    /// name answers go; empty means the VM's resolvers.
+    pub fn set_upstream(&mut self, client: [u8; 4], pid: i32, servers: Vec<[u8; 4]>) {
         if servers.is_empty() {
             self.clients.remove(&client);
+            self.own.remove(&pid);
         } else {
-            self.clients.insert(client, servers);
+            self.clients.insert(client, servers.clone());
+            self.own.insert(pid, servers);
         }
     }
 
@@ -610,7 +615,10 @@ impl Dns {
             Place::Gateway(_) => (peer, None),
             Place::Container(pid, owner) => (owner, Some(pid)),
         };
-        let own = self.clients.get(&key);
+        let own = match pid {
+            Some(pid) => self.own.get(&pid),
+            None => self.clients.get(&key),
+        };
         // A container that nothing leads out of may still have `--dns`
         // servers on its own networks: it asks them itself.
         let from = if s.external() { None } else { pid };
@@ -1098,13 +1106,13 @@ mod tests {
             assert_eq!(answers(&ask_tcp(&mut dns, 0, &q, &[first, good]), q.len()).len(), 1, "{first:?} over TCP");
         }
         // The container's own servers, in place of those.
-        dns.set_upstream([10, 5, 0, 2], vec![fails, good]);
+        dns.set_upstream([10, 5, 0, 2], 42, vec![fails, good]);
         assert_eq!(answers(&ask_udp(&mut dns, 0, &q, &[nobody]), q.len()).len(), 1);
         // Nobody left to ask: the client hears it at once.
         let start = Instant::now();
-        dns.set_upstream([10, 5, 0, 2], vec![refuses, fails, nobody]);
+        dns.set_upstream([10, 5, 0, 2], 42, vec![refuses, fails, nobody]);
         assert_eq!(ask_udp(&mut dns, 0, &q, &[])[3] & 15, 2);
-        dns.set_upstream([10, 5, 0, 2], vec![]);
+        dns.set_upstream([10, 5, 0, 2], 42, vec![]);
         assert_eq!(ask_udp(&mut dns, 0, &q, &[])[3] & 15, 2, "no resolver at all");
         assert!(start.elapsed() < Duration::from_millis(900));
     }
@@ -1218,7 +1226,7 @@ mod tests {
             names.dns.servers.push(server(&["ctrs1"], IN_42));
             names.dns.register("ctrs1", ["web", "alias"].iter(), [10, 5, 0, 2]);
             names.dns.register6("ctrs1", ["web"].iter(), [10, 5, 0, 2], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-            names.dns.set_upstream([10, 5, 0, 2], vec![[9, 9, 9, 9]]);
+            names.dns.set_upstream([10, 5, 0, 2], 42, vec![[9, 9, 9, 9]]);
             names.add("ctrs1", [10, 5, 0, 2]);
         }
         for (name, kind) in [("web", 1), ("alias", 1), ("web", 28)] {
@@ -1241,7 +1249,7 @@ mod tests {
         let (old, new, v6) = ([10, 5, 0, 2], [10, 5, 0, 3], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         dns.register("ctrs1", ["app", "service"].iter(), old);
         dns.register6("ctrs1", ["app", "service"].iter(), old, v6);
-        dns.set_upstream(old, vec![[9, 9, 9, 9]]);
+        dns.set_upstream(old, 42, vec![[9, 9, 9, 9]]);
         dns.rename("ctrs1", &["App-Old", "service"], old);
         dns.register("ctrs1", ["app", "service"].iter(), new);
         let ask = |dns: &mut Dns, name: &str, kind: u16| {
@@ -1299,12 +1307,15 @@ mod tests {
     #[test]
     fn own_servers_go_with_the_container() {
         let mut dns = Dns::default();
-        dns.set_upstream([10, 5, 0, 2], vec![[8, 8, 8, 8]]);
+        dns.set_upstream([10, 5, 0, 2], 42, vec![[8, 8, 8, 8]]);
         assert_eq!(dns.clients.get(&[10, 5, 0, 2]), Some(&vec![[8, 8, 8, 8]]));
+        // It is off this network, and may still ask from others.
         dns.unregister("ctrs1", [10, 5, 0, 2]);
         assert!(dns.clients.is_empty());
-        dns.set_upstream([10, 5, 0, 3], vec![]);
-        assert!(dns.clients.is_empty());
+        assert_eq!(dns.own.get(&42), Some(&vec![[8, 8, 8, 8]]));
+        dns.drop_container(42);
+        dns.set_upstream([10, 5, 0, 3], 43, vec![]);
+        assert!(dns.clients.is_empty() && dns.own.is_empty());
     }
     use std::time::Instant;
 

@@ -13,7 +13,7 @@ the call sites.
 
 | Constructor | Purpose | Called by |
 | --- | --- | --- |
-| `install_nat_from()` | IPv4 table, whole replacement | `net::install_nat` ← `host_uplink()`, `uplink()`, `publish()`, `publish_vm()`, `refresh_nat()` |
+| `install_nat_from()` | IPv4 table, whole replacement | `net::install_nat` ← `host_network()`, `uplink()`, `publish()`, `publish_vm()`, `refresh_nat()` |
 | `install_nat6()` | IPv6 table (per IPv6 network) | `Bridges::bring_up`/`update_v6` (adds), `Bridges::remove` (last removal), `remove_host_network()` |
 | `remove_nat()` | destroy the IPv4 table | `remove_host_network()` (clean stop of a Linux host agent) |
 | `dnat_rule()` / `dnat_rule_from()` / `dnat_rules()` | published ports | `install_nat_from` |
@@ -22,6 +22,7 @@ the call sites.
 | `own_gateway_dns_rule()` | port 53 of the receiving bridge's own gateway stays with its DNS | `install_nat_from` (VM mode, port 53 published on every address) |
 | `gateway_dns_rule()` | port 53 of a bridge's gateway → the agent's sockets there | `install_nat_from` (Linux host mode, one per network and protocol) |
 | `install_embedded_dns()` | port 53 of 127.0.0.11 → the agent's sockets, in a container's namespace | `dns::Dns::serve_in` |
+| `masq_rule()` | MASQ per IPv4 network, whichever interface its traffic goes out by | `install_nat_from` (Linux host mode) |
 | `published_masq_rule()` | MASQ of VM-uplink→bridge traffic from the Mac | `install_nat_from` (VM mode, TCP dnat only) |
 | `bridge_published_masq_rule()` | MASQ of container→published-port traffic | `install_nat_from` (VM mode, TCP or UDP ports published on every address) |
 | `forward_filter_in()` | filter isolation, IPv4 + IPv6 | `install_nat_from`, `install_nat6` |
@@ -65,7 +66,10 @@ Attribute numbering follows the nftables UAPI: `NFTA_TABLE_NAME` = 1,
 ```text
 table ip ctrs {                                  # created iff the engine manages any network
   chain postrouting { type nat hook postrouting priority 100; policy accept;
+    # VM mode:
     oif <uplink> masquerade
+    # Linux host mode:
+    ip saddr <subnet> oifgroup != ctrs masquerade   # one per IPv4 network that masquerades
     # VM mode with >=1 published TCP port the Mac dials over the NAT network:
     iif <uplink> ip saddr <gateway> oifname "ctrs*" masquerade fully-random
     # VM mode with >=1 TCP or UDP port published on every address:
@@ -139,10 +143,14 @@ rules, not by chain policy.
 ## Every rule, precisely
 
 ### postrouting (IPv4)
-1. `meta oif (NFT_META_OIF = 5) => reg 1; cmp eq <uplink ifindex>; masquerade`.
-   Matches only packets leaving the uplink; the VM or Linux host is NATed to
-   its own address, as Docker's default. On a Linux host this was written
-   once at `host_uplink()`; in the VM at `uplink()` boot.
+1. VM mode: `meta oif (NFT_META_OIF = 5) => reg 1; cmp eq <uplink ifindex>;
+   masquerade`, written at `uplink()` boot. Matches only packets leaving the
+   uplink, the one interface that the VM has.
+   Linux host mode: `masq_rule()` — `ip saddr <subnet>/<prefix> oifgroup !=
+   ctrs masquerade` — one per IPv4 network, as Docker's `-s <subnet> ! -o
+   <bridge> -j MASQUERADE`. It names no interface: the machine may be offline
+   as the engine starts, have a VPN beside its network, or change from one
+   network to another.
 2. VM mode, only with ≥1 published TCP port: `published_masq_rule()` —
    `meta iif <uplink> (NFT_META_IIF = 4)` `and` `payload saddr <gateway>`
    `and` `oifname "ctrs*"` `masq fully-random`
@@ -346,7 +354,7 @@ cross-process lock and no generation counter; the table is treated as
 
 ## Kernel requirements
 
-`ip_forward` (written by `host_uplink`/`uplink`, not restored), IPv6
+`ip_forward` (written by `host_network`/`uplink`, not restored), IPv6
 forwarding only while an IPv6 network exists, `NODAD` addresses, `nft`
 tables with `DESTROYTABLE` (6.3+), `nft_fib_ipv4` **optional** (per-address
 fallback), `nft_fib_ipv6` deliberately **unused** (prefix-match tables
@@ -375,7 +383,7 @@ its bridge port is in hairpin mode (`RTM_SETLINK`, `AF_BRIDGE`,
    on every change.
 5. The `output` redirect rule (VM mode) exists in the table that `/proc`
    relay clients in the VM rely on; removing it breaks `host.docker.internal`.
-6. On a Linux host, `host_uplink()` writes `ip_forward=1` globally and
+6. On a Linux host, `host_network()` writes `ip_forward=1` globally and
    never restores it — a host's forwarding posture changes silently.
 7. Container bridge ports are in hairpin mode, so that a container reaches
    its own published port at its gateway (bridged DNAT sends the frame back

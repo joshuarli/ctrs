@@ -50,7 +50,7 @@ enum Reader {
 }
 
 /// One life of an agent, which has a line to write before it answers: it
-/// finds no uplink here.
+/// can't turn forwarding on here.
 fn serve(reader: Reader) {
     std::fs::create_dir_all("/var/lib/ctrs").unwrap();
     mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE);
@@ -62,6 +62,9 @@ fn serve(reader: Reader) {
         unsafe { libc::umount2(c"/sys/fs/cgroup".as_ptr(), libc::MNT_DETACH) };
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
     }
+    let knob = "/proc/sys/net/ipv4/ip_forward";
+    mount(knob, knob, "", libc::MS_BIND);
+    mount("none", knob, "", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY);
     let engine = UnixListener::bind(format!("/run/h{}.sock", ctrs_proto::HOST_PORT)).unwrap();
     engine.set_nonblocking(true).unwrap();
     let (mut log, stderr) = io::pipe().unwrap();
@@ -118,7 +121,7 @@ fn serve(reader: Reader) {
     assert!(answered.is_ok() && status.success(), "{reader:?}: {answered:?}, the agent ended with {status}");
     if reader == Reader::Reads {
         let text = log.as_mut().unwrap()();
-        assert!(text.contains("ctrs-init: no uplink"), "nothing was written, so nothing was tested: {text:?}");
+        assert!(text.contains("ctrs-init: the containers' way out"), "nothing was written, so nothing was tested: {text:?}");
     }
 }
 
