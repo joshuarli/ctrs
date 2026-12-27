@@ -568,8 +568,9 @@ fn info(req: &Request, engine: &Engine) -> Value {
 }
 
 fn info_fields(engine: &Engine) -> Value {
-    let states = engine.each(|c| Some(c.status));
-    let running = states.iter().filter(|s| **s == Status::Running).count();
+    let states = engine.each(|c| Some((c.status, c.paused)));
+    let count = |paused: bool| states.iter().filter(|s| **s == (Status::Running, paused)).count();
+    let (running, paused) = (count(false), count(true));
     let images = engine.store.images().map(|v| ctrs_image::store::by_identity(&v).len()).unwrap_or(0);
     let guest = engine.guest_stats();
     let mem_total = guest.as_ref().map_or_else(|| engine.memory().0, |s| s.mem_total_kib * 1024);
@@ -580,8 +581,8 @@ fn info_fields(engine: &Engine) -> Value {
         "Name": "ctrs",
         "Containers": states.len(),
         "ContainersRunning": running,
-        "ContainersPaused": 0,
-        "ContainersStopped": states.len() - running,
+        "ContainersPaused": paused,
+        "ContainersStopped": states.len() - running - paused,
         "Images": images,
         "Driver": "overlayfs",
         "ServerVersion": env!("CARGO_PKG_VERSION"),

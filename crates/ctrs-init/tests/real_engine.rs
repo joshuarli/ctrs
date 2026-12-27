@@ -870,6 +870,8 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
         let exec = || a.ok("POST", "/containers/web/exec", r#"{"Cmd":["true"],"AttachStdout":true}"#).split('"').nth(3).unwrap().to_owned();
         let (first, second) = (exec(), exec());
         a.ok("POST", "/containers/web/pause", "");
+        let info = a.ok("GET", "/info", "");
+        assert!(info.contains(r#""ContainersPaused":1,"ContainersRunning":0,"#), "{info}");
         says(&format!("/exec/{first}/start"), 409, "is paused, unpause the container before exec");
         a.ok("POST", "/containers/web/unpause", "");
         a.ok("POST", &format!("/exec/{first}/start"), "{}");
