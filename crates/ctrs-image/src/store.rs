@@ -332,6 +332,29 @@ pub fn digest_hex(digest: &str) -> io::Result<&str> {
     Ok(h)
 }
 
+/// What [`keep_room`] holds back at least: room for the records of some
+/// dozens of containers, or of some hundreds of images.
+pub const ROOM: u64 = 256 << 10;
+
+/// Has the file `room` take up `size` bytes of the disk, so that it can be
+/// deleted for records that must be written when the disk is full.
+pub fn keep_room(room: &Path, size: u64) -> io::Result<()> {
+    let has = fs::metadata(room).map_or(0, |m| m.len());
+    if has >= size {
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new().append(true).create(true).open(room)?;
+    // Not zeros, which some filesystems don't store.
+    let part = [0x55; 16 << 10];
+    let mut left = size - has;
+    while left > 0 {
+        let n = left.min(part.len() as u64);
+        file.write_all(&part[..n as usize])?;
+        left -= n;
+    }
+    Ok(())
+}
+
 impl Store {
     /// The per-user data directory: `~/.local/share/ctrs/data`. `CTRS_DATA_DIR`
     /// overrides it. The root is made private on open (0700).
@@ -366,11 +389,18 @@ impl Store {
                 freed += meta.len();
             }
         }
+        // A store from before it was kept has none.
+        let _ = keep_room(&self.room(), ROOM);
         Ok(freed)
     }
 
     pub fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    /// The file that [`keep_room`] fills for the image index.
+    fn room(&self) -> PathBuf {
+        self.root().join("images.reserve")
     }
 
     fn leases(&self) -> MutexGuard<'_, Leases> {
@@ -603,11 +633,21 @@ impl Store {
 
     fn write_doc<T: serde::Serialize>(&self, name: &str, doc: &T) -> io::Result<()> {
         let tmp = self.root().join("tmp").join(name);
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec(doc).map_err(io::Error::other)?)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.root().join(name))?;
+        self.put_in_place(&tmp, name, &serde_json::to_vec(doc).map_err(io::Error::other)?)
+    }
+
+    /// Writes `bytes` to `tmp`, on the disk before it becomes the store's
+    /// file `name`. One that can't be written leaves nothing in the way.
+    fn put_in_place(&self, tmp: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let write = || {
+            let mut f = fs::File::create(tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            fs::rename(tmp, self.root().join(name))
+        };
+        write().inspect_err(|_| {
+            let _ = fs::remove_file(tmp);
+        })?;
         fs::File::open(self.root())?.sync_all()
     }
 
@@ -1030,7 +1070,7 @@ impl Store {
                 keep_unnamed(&mut images, &old);
             }
             images.push(image);
-            self.write_index(&images)?;
+            self.write_index(&images, false)?;
             images.len() <= before
         };
         if dropped {
@@ -1043,14 +1083,24 @@ impl Store {
     /// holds it, as `docker rmi --force` does to an image a container uses.
     /// Frees no blob.
     pub fn untag_image(&self, name: &str) -> io::Result<Option<Image>> {
+        self.untag_where(|i| i.name == name)
+    }
+
+    /// [`Store::untag_image`] for `image`'s name while it is still its, as
+    /// [`Store::remove_same`].
+    pub fn untag_same(&self, image: &Image) -> io::Result<Option<Image>> {
+        self.untag_where(|i| i.name == image.name && i.same_image(image))
+    }
+
+    fn untag_where(&self, which: impl Fn(&Image) -> bool) -> io::Result<Option<Image>> {
         let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut images = self.images()?;
-        let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
+        let Some(pos) = images.iter().position(which) else { return Ok(None) };
         let removed = images.remove(pos);
         if !removed.is_dangling() {
             keep_unnamed(&mut images, &removed);
         }
-        self.write_index(&images)?;
+        self.write_index(&images, true)?;
         Ok(Some(removed))
     }
 
@@ -1066,32 +1116,59 @@ impl Store {
         for i in images.iter_mut().filter(|i| i.config_digest == config_digest && i.repo() == repo) {
             (i.digest, i.index_digest) = if i.root.as_deref() == Some(digest) { self.root_identity(digest, config_digest) } else { (digest.to_owned(), None) };
         }
-        self.write_index(&images)
+        self.write_index(&images, false)
     }
 
-    /// Removes the image and frees the blobs nothing else keeps.
+    /// Removes the image and frees the blobs nothing else keeps, also when
+    /// the disk is full: that is how to make room.
     pub fn remove_image(&self, name: &str) -> io::Result<Option<Image>> {
+        self.remove_where(|i| i.name == name, || false)
+    }
+
+    /// [`Store::remove_image`] for one that was looked at first. None when
+    /// its name is gone or is another image's by now: a pull or a tag may
+    /// give it to one that nobody looked at, and that may be in use. Nor
+    /// does its last name go if it is `in_use` by now.
+    pub fn remove_same(&self, image: &Image, in_use: impl Fn() -> bool) -> io::Result<Option<Image>> {
+        self.remove_where(|i| i.name == image.name && i.same_image(image), in_use)
+    }
+
+    /// Whether the store has `image`, under any name.
+    pub fn has(&self, image: &Image) -> io::Result<bool> {
+        Ok(self.images()?.iter().any(|i| i.same_image(image)))
+    }
+
+    fn remove_where(&self, which: impl Fn(&Image) -> bool, in_use: impl Fn() -> bool) -> io::Result<Option<Image>> {
         let removed = {
             let _one_writer = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut images = self.images()?;
-            let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
+            let Some(pos) = images.iter().position(which) else { return Ok(None) };
             let removed = images.remove(pos);
-            self.write_index(&images)?;
+            if !images.iter().any(|i| i.same_image(&removed)) && in_use() {
+                return Ok(None);
+            }
+            self.write_index(&images, true)?;
             removed
         };
         let _ = self.collect();
+        let _ = keep_room(&self.room(), ROOM);
         Ok(Some(removed))
     }
 
-    fn write_index(&self, images: &[Image]) -> io::Result<()> {
+    /// Writes the image index. `must` is for one that names less, which may
+    /// use the room kept for it on a full disk.
+    fn write_index(&self, images: &[Image], must: bool) -> io::Result<()> {
         let tmp = self.root().join("tmp/images.json");
         let bytes = serde_json::to_vec_pretty(images).map_err(io::Error::other)?;
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.root().join("images.json"))?;
-        fs::File::open(self.root())?.sync_all()
+        let write = || self.put_in_place(&tmp, "images.json", &bytes);
+        let mut written = write();
+        if must && written.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) && fs::remove_file(self.room()).is_ok() {
+            written = write();
+        }
+        written?;
+        // The file this one replaced has made room again.
+        let _ = keep_room(&self.room(), ROOM.max(2 * bytes.len() as u64));
+        Ok(())
     }
 }
 
@@ -1827,6 +1904,30 @@ mod tests {
         assert_eq!(names(&store), [new.config_digest.as_str()], "the last name leaves it dangling");
         assert!(store.blobs_of(&new).iter().all(|d| store.blob_path(d).unwrap().is_file()));
         assert_eq!(store.untag_image("app:v1").unwrap(), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A prune looked at who uses an image and then removed it by its name,
+    /// which a tag had given to another image that a container ran.
+    #[test]
+    fn an_image_that_was_looked_at_goes_only_if_it_is_still_that_one_and_unused() {
+        let root = std::env::temp_dir().join(format!("ctrs-store-same-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let fixture = store.lease();
+        let (old, new) = (image_of(&fixture, "app:v1", "old"), image_of(&fixture, "app:v1", "new"));
+        store.put_image(old.clone()).unwrap();
+        store.put_image(new.clone()).unwrap();
+        assert_eq!(store.remove_same(&old, || false).unwrap(), None, "its name is another's");
+        assert_eq!(store.untag_same(&old).unwrap(), None);
+        assert_eq!(names(&store), ["app:v1", old.config_digest.as_str()]);
+
+        store.put_image(new.tagged("app:v2".into())).unwrap();
+        assert!(store.remove_same(&new, || true).unwrap().is_some(), "a container keeps its image, not each name");
+        let last = new.tagged("app:v2".into());
+        assert_eq!(store.remove_same(&last, || true).unwrap(), None);
+        assert!(store.has(&new).unwrap());
+        assert!(store.remove_same(&last, || false).unwrap().is_some());
+        assert!(!store.has(&new).unwrap() && store.has(&old).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
 

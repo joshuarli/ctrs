@@ -69,14 +69,14 @@ fn private_dirs() -> PathBuf {
     let scratch = std::env::temp_dir().join("ctrs-two-data-directories");
     std::fs::create_dir_all(DATA).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
-    mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE);
+    mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, "");
     for dir in [DATA, "/run", scratch.to_str().unwrap()] {
-        mount("tmpfs", dir, "tmpfs", 0);
+        mount("tmpfs", dir, "tmpfs", 0, "");
     }
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         // SAFETY: a valid NUL-terminated path.
         unsafe { libc::umount2(c"/sys/fs/cgroup".as_ptr(), libc::MNT_DETACH) };
-        mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
+        mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, "");
     }
     scratch
 }
@@ -126,6 +126,106 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
         let took = crashes(3);
         assert!(took < Duration::from_millis(1500), "two restarts took {took:?}");
         a.ok("DELETE", "/containers/crash?force=1", "");
+        a.stop();
+    });
+}
+
+/// Requests that change one container's networks at the same time, or remove
+/// it meanwhile, ended the engine, and all it did for the others.
+#[test]
+fn a_containers_networks_changed_at_the_same_time_are_as_told() {
+    in_namespaces("a_containers_networks_changed_at_the_same_time_are_as_told", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for net in ["home", "one", "two"] {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}"}}"#));
+        }
+        let on_home = |script: &str| spec(script, "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"home""#);
+        a.ok("POST", "/containers/create?name=web", &on_home("while :; do n=; while read i _; do n=\\\"$n$i\\\"; done < /proc/net/dev; echo $n > /v/now; sleep 0.05; done"));
+        a.ok("POST", "/containers/web/start", "");
+        let change = |act: &str, net: &str, of: &str| {
+            let (status, answer) = a.request("POST", &format!("/networks/{net}/{act}"), format!(r#"{{"Container":"{of}"}}"#).as_bytes()).expect("the engine is there");
+            assert!([204, 403, 404, 409, 500].contains(&status), "{answer}");
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        std::thread::scope(|s| {
+            for (act, net) in [("connect", "one"), ("disconnect", "one"), ("connect", "two"), ("disconnect", "two"), ("connect", "two")] {
+                s.spawn(move || {
+                    while Instant::now() < until {
+                        change(act, net, "web");
+                    }
+                });
+            }
+            for net in ["one", "two"] {
+                s.spawn(move || {
+                    while Instant::now() < until {
+                        change("connect", net, "gone");
+                    }
+                });
+            }
+            s.spawn(|| {
+                while Instant::now() < until {
+                    a.ok("POST", "/containers/create?name=gone", &on_home("sleep 60"));
+                    a.ok("DELETE", "/containers/gone?force=1", "");
+                }
+            });
+        });
+        let told = a.ok("GET", "/containers/web/json", "");
+        let on = ["home", "one", "two"].iter().filter(|n| told.contains(&format!("\"{n}\":{{"))).count();
+        std::thread::sleep(Duration::from_millis(300));
+        let now = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/now")).unwrap_or_else(|_| panic!("{:?}", std::fs::read_dir(Path::new(DATA).join("volumes")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())));
+        assert_eq!(now.matches("eth").count(), on, "it has {now}, and {told}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        for net in ["home", "one", "two"] {
+            a.ok("DELETE", &format!("/networks/{net}"), "");
+        }
+        a.stop();
+    });
+}
+
+/// A container that ended while its commit began was refused, as one that is
+/// not running can't be paused. Docker commits it.
+#[test]
+fn a_container_that_ends_as_it_is_committed_is_committed() {
+    in_namespaces("a_container_that_ends_as_it_is_committed_is_committed", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for _ in 0..20 {
+            a.ok("POST", "/containers/create?name=short", &spec("echo done > /made", ""));
+            a.ok("POST", "/containers/short/start", "");
+            a.ok("POST", "/commit?container=short&repo=made", "");
+            a.ok("DELETE", "/containers/short?force=1", "");
+        }
+        a.stop();
+    });
+}
+
+/// `docker rmi` and `docker image prune` said "No space left on device":
+/// what makes room needed some.
+#[test]
+fn an_image_can_be_removed_from_a_full_disk() {
+    in_namespaces("an_image_can_be_removed_from_a_full_disk", |daemon, scratch| {
+        let disk = scratch.join("a");
+        std::fs::create_dir(&disk).unwrap();
+        mount("tmpfs", disk.to_str().unwrap(), "tmpfs", 0, "size=64m");
+        let a = Engine::start(daemon, scratch, "a");
+        let shell = shell();
+        for name in ["one", "two"] {
+            a.ok_with("POST", &format!("/images/create?fromSrc=-&repo={name}"), &shell);
+            let mut rest = std::fs::File::options().create(true).append(true).open(disk.join("rest")).unwrap();
+            // Down to the last byte: a smaller part may still fit.
+            for part in [1 << 20, 4096, 1] {
+                while rest.write_all(&vec![1; part]).is_ok() {}
+            }
+            let (status, answer) = a.request("POST", "/volumes/create", br#"{"Name":"v"}"#).unwrap();
+            assert!(status == 500 && answer.contains("No space left"), "{answer}");
+            match name {
+                "one" => a.ok("DELETE", "/images/one", ""),
+                _ => a.ok("POST", "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D", ""),
+            };
+            assert_eq!(std::fs::read_dir(disk.join("blobs/sha256")).unwrap().count(), 0, "its files are gone");
+            std::fs::remove_file(disk.join("rest")).unwrap();
+        }
         a.stop();
     });
 }
@@ -803,11 +903,11 @@ fn everything() -> BTreeMap<String, Vec<u8>> {
     found
 }
 
-fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong) {
+fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong, options: &str) {
     let c = |s: &str| CString::new(s).unwrap();
-    let (source, at, kind) = (c(source), c(target), c(kind));
-    // SAFETY: valid NUL-terminated strings, and no data.
-    let r = unsafe { libc::mount(source.as_ptr(), at.as_ptr(), kind.as_ptr(), flags, std::ptr::null()) };
+    let (source, at, kind, options) = (c(source), c(target), c(kind), c(options));
+    // SAFETY: valid NUL-terminated strings.
+    let r = unsafe { libc::mount(source.as_ptr(), at.as_ptr(), kind.as_ptr(), flags, options.as_ptr().cast()) };
     assert_eq!(r, 0, "mounting {target}: {}", std::io::Error::last_os_error());
 }
 

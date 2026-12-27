@@ -43,6 +43,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use ctrs_image::store::{ROOM, keep_room};
+
 use crate::diag;
 
 /// Writes a file only this user can read: the record files may carry
@@ -64,10 +66,6 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<std::fs::Fi
         std::fs::File::open(path)
     }
 }
-
-/// What [`keep_room`] holds back at least: room for the records of some
-/// dozens of containers.
-const ROOM: u64 = 256 << 10;
 
 #[cfg(test)]
 thread_local! {
@@ -191,26 +189,6 @@ fn before_what_follows(file: &std::fs::File) -> io::Result<()> {
         }
     }
     file.sync_all()
-}
-
-/// Has the file `room` take up `size` bytes of the disk, so that it can be
-/// deleted for records that must be written when the disk is full.
-fn keep_room(room: &Path, size: u64) -> io::Result<()> {
-    use std::io::Write;
-    let has = std::fs::metadata(room).map_or(0, |m| m.len());
-    if has >= size {
-        return Ok(());
-    }
-    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(room)?;
-    // Not zeros, which some filesystems don't store.
-    let part = [0x55; 16 << 10];
-    let mut left = size - has;
-    while left > 0 {
-        let n = left.min(part.len() as u64);
-        file.write_all(&part[..n as usize])?;
-        left -= n;
-    }
-    Ok(())
 }
 
 /// Where a record file that can't be read is kept: the first is
