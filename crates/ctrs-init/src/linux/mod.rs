@@ -52,6 +52,12 @@ const DATA: &str = "/var/lib/ctrs";
 const MAC_SHARE: &str = "/mnt/mac";
 
 pub fn main() {
+    // A thread or a forked child that is gone would leave the others waiting.
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::abort();
+    }));
     if pid1::invoked() {
         pid1::main();
     }

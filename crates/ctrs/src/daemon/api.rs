@@ -89,8 +89,8 @@ fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
             engine.touch();
         }
         // A handler that panics (an expect on attacker-influenced JSON) must
-        // not take the connection thread down silently: answer 500 and close.
-        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&req, &engine, &mut w, &mut r)));
+        // not end the engine: answer 500 and close.
+        let dispatched = crate::diag::contained(|| route(&req, &engine, &mut w, &mut r));
         let result = match dispatched {
             Ok(result) => result,
             Err(payload) => {

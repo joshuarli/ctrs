@@ -559,9 +559,23 @@ pub fn system() -> System {
     System { os, build, arch: std::env::consts::ARCH, model }
 }
 
-/// Writes a crash file (and an error line) on every panic, then lets the
-/// previous hook print as before. With `panic = "abort"` the process ends
-/// right after: everything here is synchronous.
+thread_local! {
+    /// Whether a panic of this thread is caught by [`contained`].
+    static CONTAINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `work` gives, or what it panicked with. Any other panic ends the
+/// process: a thread that is gone would leave the rest of it waiting.
+pub fn contained<T>(work: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let before = CONTAINED.replace(true);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    CONTAINED.set(before);
+    done
+}
+
+/// Writes a crash file (and an error line) on every panic and lets the
+/// previous hook print as before, then ends the process unless the panic is
+/// [`contained`]: everything here is synchronous.
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -587,6 +601,9 @@ fn install_panic_hook() {
             let _ = save_crash(&dir, SystemTime::now(), part(), &text);
         }
         prev(info);
+        if !CONTAINED.get() {
+            std::process::abort();
+        }
     }));
 }
 
@@ -747,6 +764,33 @@ mod tests {
         assert!(text.contains("Message:  boom") && text.contains("Thread:   ctrs-api") && text.contains("Backtrace:\n0: main"), "{text}");
         assert!(text.contains(&format!("Version:  ctrs {}", env!("CARGO_PKG_VERSION"))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that hit a fault ended the engine with every container of
+    /// it, though the engine catches the panic to answer 500.
+    #[test]
+    fn a_panic_ends_the_process_unless_it_is_contained() {
+        const PART: &str = "CTRS_TEST_PANIC_IN";
+        match std::env::var(PART).as_deref() {
+            Ok("request") => {
+                install_panic_hook();
+                assert!(contained(|| panic!("in a request")).is_err());
+                return;
+            }
+            Ok(_) => {
+                install_panic_hook();
+                let _ = contained(|| std::thread::spawn(|| panic!("in a thread")).join());
+                return;
+            }
+            Err(_) => {}
+        }
+        let run = |part| {
+            let this = "diag::tests::a_panic_ends_the_process_unless_it_is_contained";
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([this, "--exact"]).env(PART, part).env("CTRS_STATE_DIR", temp("panic")).output().unwrap().status
+        };
+        assert!(run("request").success());
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&run("thread")), Some(libc::SIGABRT));
     }
 
     #[cfg(unix)]
