@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1093,6 +1095,29 @@ fn a_file_that_is_not_utf_8_is_read() {
         until("the container's own resolv.conf", &changed);
         a.ok("POST", "/networks/shop/connect", r#"{"Container":"own"}"#);
         assert!(changed());
+        a.stop();
+    });
+}
+
+/// `ip netns exec` gives a program a /sys without the cgroup tree, and the
+/// agent mounts it with the options that process 1's mounts show. One of those
+/// at a folder whose name is not UTF-8 kept the engine from starting.
+#[test]
+fn an_engine_without_a_cgroup_tree_mounts_one() {
+    in_namespaces("an_engine_without_a_cgroup_tree_mounts_one", |daemon, scratch| {
+        let old = scratch.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&old).unwrap();
+        assert!(Command::new("mount").args(["-t", "tmpfs", "none"]).arg(&old).status().unwrap().success());
+        let netns = scratch.join("netns");
+        let body = r#"mount -t sysfs none /sys && [ ! -e /sys/fs/cgroup/cgroup.controllers ] && exec "$0" "$@""#;
+        std::fs::write(&netns, format!("#!/bin/sh\nexec unshare -m sh -c '{body}' '{}' \"$@\"\n", daemon.display())).unwrap();
+        std::fs::set_permissions(&netns, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let a = Engine::start(&netns, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("exit 3", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let ended = a.ok("POST", "/containers/web/wait", "");
+        assert!(ended.contains(r#""StatusCode":3"#), "{ended}");
         a.stop();
     });
 }

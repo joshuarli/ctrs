@@ -324,7 +324,7 @@ pub fn containers_cgroup(ctrs: &std::path::Path) {
 /// machine. So it repeats the options that the machine's init sees.
 fn mount_cgroup2(root: &std::path::Path) -> io::Result<()> {
     let empty = std::fs::read_dir(root).map(|mut d| d.next().is_none());
-    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}; cannot tell which options cgroup2 has")));
+    let read = |path: &str| sys::read_text(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}; cannot tell which options cgroup2 has")));
     match empty {
         Ok(true) => std::ffi::CString::new(cgroup::options_in_force(&read("/proc/1/mountinfo")?, &read("/sys/kernel/cgroup/features")?))
             .map_err(io::Error::from)
