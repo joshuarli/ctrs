@@ -987,6 +987,30 @@ fn a_container_is_kept_from_what_it_may_not_do() {
     });
 }
 
+/// A volume that nothing used yet was in use with -1 bytes, as was one that
+/// is on no disk of ours, and a container was listed in fewer words.
+#[test]
+fn a_disk_is_listed_as_docker_lists_it() {
+    in_namespaces("a_disk_is_listed_as_docker_lists_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/volumes/create", r#"{"Name":"unused"}"#);
+        a.ok("POST", "/volumes/create", r#"{"Name":"elsewhere","DriverOpts":{"type":"tmpfs","device":"tmpfs"}}"#);
+        a.ok("POST", "/containers/create?name=web", &spec("cd /v; exit 3", ""));
+        a.ok("POST", "/containers/web/start", "");
+        a.ok("POST", "/containers/web/wait", "");
+        let listed = a.ok("GET", "/containers/json?all=1", "");
+        let command = r#""Command":"/bin/sh -c 'cd /v; exit 3'""#;
+        let disk = a.ok("GET", "/system/df", "");
+        for list in [&listed, &disk] {
+            assert!(list.contains(command) && list.contains(r#""Status":"Exited (3) "#) && list.contains(r#""Destination":"/v""#), "{list}");
+        }
+        assert!(disk.contains(r#""Name":"unused""#) && !disk.contains("elsewhere") && !disk.contains(r#""Size":-1"#), "{disk}");
+        assert!(disk.contains(r#""RefCount":0,"Size":0"#) || disk.contains(r#""Size":0,"RefCount":0"#), "{disk}");
+        a.stop();
+    });
+}
+
 /// What Docker refuses in a create, or takes in another way.
 #[test]
 fn a_create_is_read_as_docker_reads_it() {

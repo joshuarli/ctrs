@@ -547,7 +547,7 @@ fn system_df(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     let want = |kind: &str| !typed || req.queries("type").any(|t| t == kind);
     let verbose = req.api_at_least("1.52") && req.flag("verbose");
     let legacy = !verbose;
-    let usage = disk_usage(engine)?;
+    let usage = disk_usage(req, engine)?;
     let mut v = json!({});
     let images_total = i64::try_from(usage.layers_size).unwrap_or(i64::MAX);
     let image_reclaimable: i64 = usage.images.iter().filter(|i| i["Containers"] == 0).map(|i| i["Size"].as_i64().unwrap_or(0) - i["SharedSize"].as_i64().unwrap_or(0)).sum();
@@ -631,7 +631,7 @@ struct DiskUsageRows {
     build_cache: Value,
 }
 
-fn disk_usage(engine: &Engine) -> Result<DiskUsageRows, Error> {
+fn disk_usage(req: &Request, engine: &Engine) -> Result<DiskUsageRows, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let measured = engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
@@ -676,28 +676,24 @@ fn disk_usage(engine: &Engine) -> Result<DiskUsageRows, Error> {
             })
         })
         .collect();
-    let containers = engine.each(|c| {
+    // As the list of containers has them, but for the image's descriptor.
+    let sizes = engine.each(|c| {
         let rw = du.as_ref().and_then(|d| d.containers.get(&c.id).copied()).unwrap_or(0);
         let image = images.iter().find(|i| i.config_digest == c.spec.image_id).map_or(0, image_size);
-        Some(json!({
-            "Id": c.id,
-            "Names": [format!("/{}", c.name)],
-            "Image": c.spec.image,
-            "ImageID": c.spec.display_image_id(),
-            "Command": c.argv().join(" "),
-            "Created": time::unix(c.created),
-            "State": c.status.as_str(),
-            "Status": c.status.as_str(),
-            "SizeRw": rw,
-            "SizeRootFs": rw + image,
-            "Labels": c.spec.labels,
-        }))
+        Some((c.id.clone(), (rw, rw + image)))
     });
+    let mut containers = super::api::list_rows(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()).like(req), engine, || Some(sizes.into_iter().collect()))?;
+    for c in containers.iter_mut().filter_map(Value::as_object_mut) {
+        c.remove("ImageManifestDescriptor");
+    }
+    // One with driver options is not on this disk, so Docker leaves it out.
+    // One that nothing used yet has no folder in the guest.
     let volumes: Vec<Value> = engine
         .volume_list()
         .iter()
+        .filter(|v| v.options.as_ref().is_none_or(|o| o.is_empty()))
         .map(|v| {
-            let size = du.as_ref().and_then(|d| d.volumes.get(&v.name)).map_or(-1, |b| *b as i64);
+            let size = du.as_ref().map_or(-1, |d| d.volumes.get(&v.name).map_or(0, |b| *b as i64));
             json!({
                 "Name": v.name,
                 "Driver": "local",

@@ -3852,6 +3852,13 @@ fn healthcheck_from(body: &Value, image_cfg: &Value) -> Result<Option<super::hea
     Ok(super::health::merge(mine, Healthcheck::from_json(&image_cfg["config"]["Healthcheck"])))
 }
 
+/// `docker ps`'s Command: the words with a space between, one that has a
+/// space of its own in quotes, the program's name aside.
+fn command_line(argv: &[String]) -> String {
+    let word = |(i, w): (usize, &String)| if i > 0 && w.contains(' ') { format!("'{w}'") } else { w.clone() };
+    argv.iter().enumerate().map(word).collect::<Vec<_>>().join(" ")
+}
+
 /// `docker ps`'s Status: "Up 2 minutes (healthy)" while running unpaused
 /// with a healthcheck.
 fn ps_status(c: &Container, health: Option<&super::health::Health>) -> String {
@@ -4029,6 +4036,13 @@ fn has_port(c: &Container, published: &[(String, u16, u16)], exposed: &[(String,
 /// `GET /containers/json`, at the request's API version as moby's handler
 /// writes it: `ImageManifestDescriptor` from 1.48 and `Health` from 1.52.
 pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
+    let rows = list_rows(req, engine, || if req.flag("size") { engine.container_sizes() } else { None })?;
+    Ok(Shaped { value: Value::Array(rows), shape: &shape::CONTAINER_LIST })
+}
+
+/// The rows of that list, with each container's SizeRw and SizeRootFs as
+/// `sizes` has them, by id.
+pub(super) fn list_rows(req: &Request, engine: &Engine, sizes: impl FnOnce() -> Option<HashMap<String, (u64, u64)>>) -> Result<Vec<Value>, Error> {
     let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health", "before", "since", "publish", "expose", "is-task", "isolation"])?;
     if let Some(bad) = f.values("status").and_then(|v| v.iter().find(|v| !CONTAINER_STATES.contains(&v.as_str()))) {
         return Err(Error::BadRequest(format!("invalid filter 'status={bad}': invalid value for state ({bad}): must be one of {}", CONTAINER_STATES.join(", "))));
@@ -4049,7 +4063,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     // A status filter lists stopped containers without --all, as Docker does.
     let all = req.flag("all") || limit.is_some() || f.values("status").is_some() || f.values("exited").is_some();
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    let sizes = if req.flag("size") { engine.container_sizes() } else { None };
+    let sizes = sizes();
     // moby's ancestor filter: each value an image, looked up as `GetImage`
     // looks one up (one that names none is passed over), and the
     // containers made from one of them.
@@ -4088,7 +4102,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "Names": [format!("/{}", c.name)],
             "Image": c.spec.image,
             "ImageID": c.spec.display_image_id(),
-            "Command": c.argv().join(" "),
+            "Command": command_line(&c.argv()),
             "Created": time::unix(c.created),
             "State": state_word(c),
             "Status": ps_status(c, health.get(&c.id)),
@@ -4142,7 +4156,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     if let Some(n) = limit {
         rows.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
-    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, v, _)| v).collect()), shape: &shape::CONTAINER_LIST })
+    Ok(rows.into_iter().map(|(_, v, _)| v).collect())
 }
 
 fn inspect(c: &Container) -> Value {

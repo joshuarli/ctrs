@@ -128,6 +128,11 @@ impl Request {
         Request { method: method.to_owned(), path: path.to_owned(), api_version: None, query, headers: Vec::new(), body, framing: Framing::Empty }
     }
 
+    /// The same request at the API version of `other`.
+    pub fn like(self, other: &Request) -> Request {
+        Request { api_version: other.api_version.clone(), ..self }
+    }
+
     /// The same request at API version `v`, as a client's `/v{v}` path asks.
     #[cfg(test)]
     pub fn at_api(self, v: &str) -> Request {
