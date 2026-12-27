@@ -3,7 +3,6 @@
 //! are ordinary volumes with generated names that `--rm` and `rm -v` delete.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::SystemTime;
 
 use std::collections::{BTreeMap, HashSet};
@@ -38,12 +37,18 @@ pub struct Volume {
     /// none, as for a plain directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<BTreeMap<String, String>>,
+    /// Whether it is in `volumes.json`, so that a power cut leaves it.
+    #[serde(skip, default = "from_the_file")]
+    pub recorded: bool,
+}
+
+fn from_the_file() -> bool {
+    true
 }
 
 #[derive(Debug)]
 pub struct Volumes {
     list: Vec<Volume>,
-    path: PathBuf,
     /// Volumes of containers being made, once for each: in use, though no
     /// container's record names them yet.
     claimed: Vec<String>,
@@ -51,14 +56,13 @@ pub struct Volumes {
 
 impl Volumes {
     pub fn load(root: &std::path::Path) -> io::Result<Volumes> {
-        let path = root.join("volumes.json");
-        let list = super::read_records(&path)?;
-        Ok(Volumes { list, path, claimed: Vec::new() })
+        let list = super::read_records(&root.join("volumes.json"))?;
+        Ok(Volumes { list, claimed: Vec::new() })
     }
 
-    /// See [`super::write_records`] for `must`.
-    fn save(&self, must: bool) -> io::Result<()> {
-        super::write_records(&self.path, &serde_json::to_vec(&self.list)?, must).map(drop)
+    /// What `volumes.json` is to hold: its caller writes that after each change.
+    pub fn json(&self) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self.list)?)
     }
 
     pub fn all(&self) -> &[Volume] {
@@ -69,33 +73,38 @@ impl Volumes {
         self.list.iter().find(|v| v.name == name)
     }
 
-    /// Creates the volume if it does not exist yet; returns it either way.
-    pub fn ensure(&mut self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<Volume, Error> {
-        self.ensure_with(name, labels, anonymous, None)
-    }
-
-    /// [`Volumes::ensure`] with the local driver's options for a new volume.
-    /// An existing volume keeps its own, as Docker's local driver does.
-    pub fn ensure_with(&mut self, name: &str, labels: serde_json::Value, anonymous: bool, options: Option<BTreeMap<String, String>>) -> Result<Volume, Error> {
+    /// The volume `name`, and whether it was made now, with these labels and
+    /// the local driver's options. An existing one keeps its own, as Docker's
+    /// local driver does. It is only in the list yet: see [`Volume::recorded`].
+    pub fn ensure(&mut self, name: &str, labels: &serde_json::Value, anonymous: bool, options: Option<&BTreeMap<String, String>>) -> Result<(Volume, bool), Error> {
         if !valid_name(name) {
             return Err(Error::BadRequest(format!("invalid volume name {name:?}: only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")));
         }
         if let Some(v) = self.get(name) {
-            return Ok(v.clone());
+            return Ok((v.clone(), false));
         }
         let v = Volume {
             name: name.to_owned(),
             created_ns: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0),
-            labels,
+            labels: labels.clone(),
             anonymous,
-            options,
+            options: options.cloned(),
+            recorded: false,
         };
         self.list.push(v.clone());
-        if let Err(e) = self.save(false) {
-            self.list.pop();
-            return Err(Error::from(e).wrapped("saving the volume failed"));
+        Ok((v, true))
+    }
+
+    /// The file was written with `v` in the list, or could not be. Whether
+    /// there still is that volume: one that isn't on record goes.
+    pub fn written(&mut self, v: &Volume, ok: bool) -> bool {
+        let Some(at) = self.list.iter().position(|w| w.name == v.name && w.created_ns == v.created_ns) else { return false };
+        self.list[at].recorded |= ok;
+        let kept = self.list[at].recorded;
+        if !kept {
+            self.list.remove(at);
         }
-        Ok(v)
+        kept
     }
 
     /// Keeps `name` from being forgotten until it is released as often.
@@ -109,8 +118,8 @@ impl Volumes {
         }
     }
 
-    /// Forgets those of `names` that are there and not claimed, with one
-    /// write for all, and returns them.
+    /// Forgets those of `names` that are there and not claimed, and returns
+    /// them.
     pub fn forget<'a>(&mut self, names: &[&'a str]) -> Vec<&'a str> {
         let mut gone = Vec::new();
         for &name in names {
@@ -120,9 +129,6 @@ impl Volumes {
                 self.list.remove(at);
                 gone.push(name);
             }
-        }
-        if !gone.is_empty() && let Err(e) = self.save(true) {
-            crate::diag::error!("saving volumes failed", error = e);
         }
         gone
     }
@@ -340,7 +346,7 @@ mod tests {
         let mut v = Volumes::load(&root).unwrap();
         v.claim("a");
         v.claim("a");
-        v.ensure("a", json!(null), false).unwrap();
+        v.ensure("a", &json!(null), false, None).unwrap();
         assert_eq!(v.forget(&["a"]), [""; 0]);
         v.release("a");
         assert!(v.forget(&["a"]).is_empty() && v.get("a").is_some());

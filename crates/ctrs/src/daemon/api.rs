@@ -4311,8 +4311,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         no_ipv4: req.api_at_least("1.48") && body["EnableIPv4"].as_bool() == Some(false),
         ipam6,
     };
-    let n = engine.lock_net().create(name, settings).map_err(net_error)?;
-    engine.emit_network("create", &n, None);
+    let n = engine.network_create(name, settings).map_err(net_error)?;
     Ok(json!({"Id": n.id, "Warning": ""}))
 }
 

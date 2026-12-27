@@ -1348,16 +1348,6 @@ enum Collecting {
     Again,
 }
 
-/// What the last writes put in `containers.json`.
-#[derive(Default)]
-struct Saves {
-    /// How many of the saves asked for it has.
-    has: u64,
-    /// The file, or nothing when a power cut may still undo its last write:
-    /// the next save then writes it again, changed or not.
-    json: Vec<u8>,
-}
-
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// Locked before `volumes` where both are.
@@ -1400,10 +1390,10 @@ pub struct Engine {
     /// without the share pays one failed round trip, not one per layer.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     layer_vfs: std::sync::atomic::AtomicBool,
-    records: PathBuf,
-    /// Serialises writes of `containers.json`.
-    saving: Mutex<Saves>,
-    saves_asked: std::sync::atomic::AtomicU64,
+    /// `containers.json`, `volumes.json` and `networks.json`.
+    records: super::Records,
+    volume_records: super::Records,
+    network_records: super::Records,
     me: OnceLock<Weak<Engine>>,
     /// Containers whose restart policy would have started them when the
     /// daemon came up, held because ctrs was stopped (Start starts them) or
@@ -1725,7 +1715,9 @@ impl Engine {
     pub fn boot(store: Store) -> io::Result<Arc<Engine>> {
         let configured_mirrors = crate::config::registry_mirrors()?;
         let registry_mirrors = ctrs_image::registry::RegistryMirrors::parse(&configured_mirrors)?;
-        let records = store.root().join("containers.json");
+        let records = super::Records::new(store.root().join("containers.json"));
+        let volume_records = super::Records::new(store.root().join("volumes.json"));
+        let network_records = super::Records::new(store.root().join("networks.json"));
         let ceiling = memory_ceiling();
         let networks = Mutex::new(Networks::load(store.root())?);
         let volumes = Mutex::new(super::volumes::Volumes::load(store.root())?);
@@ -1751,8 +1743,8 @@ impl Engine {
             unpacked: Unpacked::default(),
             layer_vfs: std::sync::atomic::AtomicBool::new(cfg!(target_os = "macos")),
             records,
-            saving: Mutex::new(Saves::default()),
-            saves_asked: std::sync::atomic::AtomicU64::new(0),
+            volume_records,
+            network_records,
             me: OnceLock::new(),
             held_restarts: Mutex::new(Vec::new()),
             ceiling: std::sync::atomic::AtomicU64::new(ceiling),
@@ -1863,7 +1855,7 @@ impl Engine {
             let keep: Vec<String> = self.lock().containers.keys().cloned().collect();
             vm.retain(&keep)?;
         } else {
-            crate::diag::warn!("kept every container's data: some container records can't be read", records = self.records.display());
+            crate::diag::warn!("kept every container's data: some container records can't be read", records = self.records.path.display());
         }
         // And every unpacked layer nothing uses. Skipped if what is used
         // can't be told, rather than deleting everything.
@@ -2207,7 +2199,7 @@ impl Engine {
     /// could not be read is kept, when a container's logs, writable layer or
     /// image layers may look like nobody's.
     fn records_whole(&self) -> bool {
-        !super::records_unread(&self.records)
+        !super::records_unread(&self.records.path)
     }
 
     /// An error while some container records can't be read: what those
@@ -2216,13 +2208,13 @@ impl Engine {
         if self.records_whole() {
             return Ok(());
         }
-        Err(Error::Conflict(format!("cannot tell which {what} are in use: some container records could not be read and are kept as {}.unreadable; recover or remove that file, then prune", self.records.display())))
+        Err(Error::Conflict(format!("cannot tell which {what} are in use: some container records could not be read and are kept as {}.unreadable; recover or remove that file, then prune", self.records.path.display())))
     }
 
     /// Restores saved containers. Ones that were running when the daemon
     /// stopped are recorded as exited, as Docker does without live restore.
     fn load(&self) -> io::Result<()> {
-        let mut saved: Vec<Saved> = super::read_records(&self.records)?;
+        let mut saved: Vec<Saved> = super::read_records(&self.records.path)?;
         let now = SystemTime::now();
         if saved.iter().any(|s| s.spec.declared.image_target.is_none()) {
             match self.store.images() {
@@ -2342,19 +2334,7 @@ impl Engine {
     }
 
     fn write_records(&self, must: bool) -> io::Result<()> {
-        let this = self.saves_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        // Held from before the records are read, so the last writer has the
-        // newest: one that read first and wrote last put back what had
-        // changed meanwhile, and a container missing from the file is
-        // deleted with its data at the next start.
-        let mut saved = self.saving.lock().unwrap_or_else(|e| e.into_inner());
-        // Each write waits for the disk, so those that waited here for one
-        // share the next: it has every change made before its save was asked.
-        if saved.has >= this {
-            return Ok(());
-        }
-        let asked = self.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
-        let json = {
+        self.records.write(must, || {
             let st = self.lock();
             let containers: Vec<Saved> = st
                 .containers
@@ -2380,14 +2360,8 @@ impl Engine {
                     endpoint_networks: c.endpoint_networks.clone(),
                 })
                 .collect();
-            serde_json::to_vec(&containers)
-        };
-        let mut json = json?;
-        if json != saved.json && !super::write_records(&self.records, &json, must)? {
-            json.clear();
-        }
-        *saved = Saves { has: asked, json };
-        Ok(())
+            Ok(serde_json::to_vec(&containers)?)
+        })
     }
 
     pub(crate) fn on_event(&self, ev: Event<'_>) {
@@ -4090,11 +4064,28 @@ impl Engine {
         })
     }
 
+    /// `POST /networks/create`. Networks made at the same time share the wait
+    /// for the disk, and nobody else waits for it.
+    pub fn network_create(&self, name: &str, settings: super::network::Settings) -> Result<super::network::Network, String> {
+        let n = self.lock_networks().create(name, settings)?;
+        if let Err(e) = self.network_records.write(false, || self.lock_networks().json()) {
+            // Unless a container that didn't wait for the answer has come to it.
+            let _ = self.lock_networks().remove(&n.id);
+            return Err(format!("saving the network failed: {e}"));
+        }
+        self.emit_network("create", &n, None);
+        Ok(n)
+    }
+
     /// `DELETE /networks/{id}`: the network goes, and with it its bridge in
     /// the guest (addresses, routes, DNS, the IPv6 NAT rule), if the VM is up.
     pub fn network_remove(&self, key: &str) -> Result<(), String> {
         let n = self.lock_networks().find(key).cloned();
-        let removed = self.lock_networks().remove(key);
+        let removed = {
+            let mut file = self.network_records.hold();
+            let mut nets = self.lock_networks();
+            nets.remove(key).inspect(|_| recorded("networks", file.write(true, || nets.json())))
+        };
         if let (Err(e), Some(n)) = (&removed, &n)
             && e.ends_with("has active endpoints")
         {
@@ -4116,7 +4107,15 @@ impl Engine {
 
     /// Removes those of `names` no container has come to, and returns them.
     pub fn networks_remove_unused(&self, names: &[String]) -> Vec<String> {
-        let gone = self.lock_networks().remove_unused(names);
+        let gone = {
+            let mut file = self.network_records.hold();
+            let mut nets = self.lock_networks();
+            let gone = nets.remove_unused(names);
+            if !gone.is_empty() {
+                recorded("networks", file.write(true, || nets.json()));
+            }
+            gone
+        };
         gone.iter().for_each(|n| self.network_gone(n));
         gone.into_iter().map(|n| n.name).collect()
     }
@@ -4941,23 +4940,38 @@ impl Engine {
     /// Records a volume (creating it if needed). Its directory appears in
     /// the guest on first use.
     pub fn volume_ensure(&self, name: &str, labels: serde_json::Value, anonymous: bool) -> Result<super::volumes::Volume, Error> {
-        let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure(name, labels, anonymous)?;
-        if new {
-            self.emit_volume("create", name);
-        }
-        Ok(v)
+        self.volume_recorded(name, &labels, anonymous, None)
     }
 
     /// [`Engine::volume_ensure`] with the local driver's options, which a
     /// new volume keeps (an existing one keeps its own).
     pub fn volume_ensure_with(&self, name: &str, labels: serde_json::Value, options: Option<std::collections::BTreeMap<String, String>>) -> Result<super::volumes::Volume, Error> {
-        let new = self.volume_get(name).is_none();
-        let v = self.lock_volumes().ensure_with(name, labels, false, options)?;
-        if new {
-            self.emit_volume("create", name);
+        self.volume_recorded(name, &labels, false, options.as_ref())
+    }
+
+    /// The volume `name`, made if it isn't there, once it is on record.
+    /// Volumes made at the same time share the wait for the disk, and nobody
+    /// else waits for it.
+    fn volume_recorded(&self, name: &str, labels: &serde_json::Value, anonymous: bool, options: Option<&std::collections::BTreeMap<String, String>>) -> Result<super::volumes::Volume, Error> {
+        loop {
+            let (v, new) = self.lock_volumes().ensure(name, labels, anonymous, options)?;
+            if v.recorded {
+                return Ok(v);
+            }
+            // Made here, or by another request that waits for the disk too.
+            let written = self.volume_records.write(false, || self.lock_volumes().json());
+            let kept = self.lock_volumes().written(&v, written.is_ok());
+            if let (Err(e), false) = (written, kept) {
+                return Err(Error::from(e).wrapped("saving the volume failed"));
+            }
+            if new {
+                self.emit_volume("create", name);
+            }
+            // The other's could not be recorded, or was removed at once.
+            if new || kept {
+                return Ok(v);
+            }
         }
-        Ok(v)
     }
 
     /// Containers using a volume, by ID.
@@ -5016,10 +5030,16 @@ impl Engine {
             return Vec::new();
         }
         let gone: Vec<String> = {
+            let mut file = self.volume_records.hold();
             let mut left = self.lock_left_behind();
             let mut volumes = self.lock_volumes();
             let unused: Vec<&str> = names.iter().map(String::as_str).filter(|n| self.volume_users(n).is_empty()).collect();
             let gone = volumes.forget(&unused);
+            if !gone.is_empty() {
+                // With the list locked: a volume made again under the name
+                // must not come before its data is deleted.
+                recorded("volumes", file.write(true, || volumes.json()));
+            }
             gone.iter().for_each(|name| left.deleting(name));
             gone.into_iter().map(str::to_owned).collect()
         };
@@ -5678,6 +5698,13 @@ fn close_monitor(h: &mut HealthRun) {
     }
 }
 
+/// A removal stands whether or not it could be recorded.
+fn recorded(what: &str, written: io::Result<()>) {
+    if let Err(e) = written {
+        crate::diag::error!("saving records failed", what = what, error = e);
+    }
+}
+
 pub(super) fn error_text(e: &Error) -> String {
     match e {
         Error::NotFound(m) | Error::Conflict(m) | Error::BadRequest(m) | Error::Unauthorized(m) | Error::Forbidden(m) | Error::Unavailable(m) | Error::Internal(m) => m.clone(),
@@ -6088,7 +6115,7 @@ mod record_compat_tests {
             names
         };
         std::fs::create_dir(root.join("containers.json.tmp")).unwrap();
-        let writer = engine.saving.lock().unwrap();
+        let writer = engine.records.hold();
         let rename = |from: &'static str, to: &'static str| {
             let engine = engine.clone();
             std::thread::spawn(move || engine.rename(from, to))
@@ -6117,7 +6144,7 @@ mod record_compat_tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
         let engine = engine(&root);
-        let other_writer = engine.saving.lock().unwrap();
+        let other_writer = engine.records.hold();
         let waiting = {
             let engine = engine.clone();
             std::thread::spawn(move || engine.save())
@@ -6140,9 +6167,9 @@ mod record_compat_tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
         let engine = engine(&root);
-        let asked = || engine.saves_asked.load(std::sync::atomic::Ordering::SeqCst);
+        let asked = || engine.records.asked();
         let before = asked();
-        let mut other_writer = engine.saving.lock().unwrap();
+        let mut other_writer = engine.records.hold();
         let waiting: Vec<_> = (0..3)
             .map(|_| {
                 let engine = engine.clone();
@@ -6153,7 +6180,7 @@ mod record_compat_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // As if the other writer had read the state after all three asked.
-        other_writer.has = asked();
+        other_writer.has_all_asked();
         std::fs::remove_file(root.join("containers.json")).unwrap();
         drop(other_writer);
         for save in waiting {
@@ -6218,7 +6245,7 @@ mod record_compat_tests {
         std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
         let engine = engine(&root);
         engine.lock().containers.values_mut().next().unwrap().status = Status::Running;
-        let slow_disk = engine.saving.lock().unwrap();
+        let slow_disk = engine.records.hold();
         let (done, handled) = std::sync::mpsc::channel();
         let link = {
             let engine = engine.clone();
@@ -6675,6 +6702,84 @@ mod record_compat_tests {
             assert_eq!(super::super::RECORDS_WRITTEN.get() - before, 1, "{kind}: nothing removed, nothing written");
         }
         drop(making);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CTRS-273: each request held the list for its own two waits for the
+    /// disk, so twenty volumes at once took twenty times as long, and a
+    /// listing waited too.
+    #[test]
+    fn volumes_and_networks_made_at_once_share_a_write() {
+        let root = std::env::temp_dir().join(format!("ctrs-made-at-once-{}", random_hex(8)));
+        let engine = engine(&root);
+        for kind in ["volumes", "networks"] {
+            let make = |name: String| {
+                let engine = engine.clone();
+                std::thread::spawn(move || {
+                    let before = super::super::RECORDS_WRITTEN.get();
+                    match kind {
+                        "volumes" => drop(engine.volume_ensure(&name, Value::Null, false).unwrap()),
+                        _ => drop(engine.network_create(&name, Default::default()).unwrap()),
+                    }
+                    super::super::RECORDS_WRITTEN.get() - before
+                })
+            };
+            let file = if kind == "volumes" { &engine.volume_records } else { &engine.network_records };
+            let slow_disk = file.hold();
+            // Two of one name: the second finds the first's before it is on record.
+            let mut made: Vec<_> = (0..20).map(|i| make(format!("n{i}"))).collect();
+            if kind == "volumes" {
+                made.push(make("n0".into()));
+            }
+            while file.asked() < made.len() as u64 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let listed = if kind == "volumes" { engine.volume_list().len() } else { engine.lock_net().all().iter().filter(|n| !n.builtin()).count() };
+            assert_eq!(listed, 20, "a listing during the write");
+            assert!(made.iter().all(|m| !m.is_finished()), "{kind}: answered before it was on record");
+            drop(slow_disk);
+            assert_eq!(made.into_iter().map(|m| m.join().unwrap()).sum::<u32>(), 1, "{kind}: writes");
+            let saved: Vec<Value> = serde_json::from_slice(&std::fs::read(root.join(format!("{kind}.json"))).unwrap()).unwrap();
+            assert_eq!(saved.len(), 20);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One request may find a volume that another could not record.
+    #[test]
+    fn a_volume_or_network_that_cannot_be_recorded_is_not_made() {
+        let root = std::env::temp_dir().join(format!("ctrs-not-recorded-{}", random_hex(8)));
+        let engine = engine(&root);
+        engine.volume_ensure("old", Value::Null, false).unwrap();
+        std::fs::create_dir(root.join("volumes.json.tmp")).unwrap();
+        std::fs::create_dir(root.join("networks.json.tmp")).unwrap();
+        let slow_disk = engine.volume_records.hold();
+        let asked = engine.volume_records.asked();
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                let engine = engine.clone();
+                std::thread::spawn(move || engine.volume_ensure("new", Value::Null, false).map(drop))
+            })
+            .collect();
+        while engine.volume_records.asked() < asked + 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(slow_disk);
+        for one in both {
+            assert!(matches!(one.join().unwrap(), Err(Error::Io(_))));
+        }
+        let names = || engine.volume_list().into_iter().map(|v| v.name).collect::<Vec<_>>();
+        assert_eq!(names(), ["old"]);
+        assert!(engine.volume_ensure("old", Value::Null, false).is_ok(), "one on record needs no write");
+        assert!(engine.network_create("net", Default::default()).unwrap_err().starts_with("saving the network failed: "));
+        assert!(engine.lock_net().find("net").is_none());
+        std::fs::remove_dir(root.join("volumes.json.tmp")).unwrap();
+        std::fs::remove_dir(root.join("networks.json.tmp")).unwrap();
+        engine.volume_ensure("new", Value::Null, false).unwrap();
+        engine.network_create("net", Default::default()).unwrap();
+        assert_eq!(names(), ["old", "new"]);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
