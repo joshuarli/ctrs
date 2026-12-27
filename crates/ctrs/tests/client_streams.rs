@@ -353,6 +353,69 @@ fn attach_streams_until_the_engine_closes_then_reports_the_exit() {
     assert_eq!(attach.target, "/v1.47/containers/web/attach?stderr=1&stdout=1&stream=1");
 }
 
+/// Ctrl+P, the last command in a shell, begins the detach keys. Typed on a
+/// terminal it comes alone, which was taken for the end of the input: the
+/// shell got nothing more.
+#[test]
+fn the_start_of_the_detach_keys_is_no_end_of_the_input() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let typed = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&typed);
+    let engine = Engine::start(move |seen, out, input| match (seen.method.as_str(), path(seen).as_str()) {
+        ("GET", "/containers/web/json") => json(out, "200 OK", &INSPECT.replace(r#""Tty":false"#, r#""Tty":true"#)),
+        ("POST", "/containers/web/wait") => json(out, "200 OK", r#"{"Error":null,"StatusCode":7}"#),
+        ("POST", "/containers/web/attach") => {
+            let _ = out.write_all(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+            let mut byte = [0];
+            while !heard.lock().unwrap().ends_with(b"q") && input.read(&mut byte).is_ok_and(|n| n == 1) {
+                heard.lock().unwrap().push(byte[0]);
+            }
+        }
+        _ => json(out, "200 OK", ""),
+    });
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: openpty writes two descriptors, which nothing else owns.
+    let (ours, theirs) = unsafe {
+        assert_eq!(libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    let home = std::env::temp_dir().join(format!("ctrs-cs-home-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+        .args(["client", "-H", &engine.host(), "attach", "web"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("DOCKER_CONFIG", home.join("cfg"))
+        .stdin(theirs.try_clone().unwrap())
+        .stdout(theirs.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let raw = || {
+        // SAFETY: termios is a plain C struct that tcgetattr fills in.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: a terminal this test holds open.
+        unsafe { libc::tcgetattr(theirs.as_raw_fd(), &mut t) == 0 && t.c_lflag & libc::ICANON == 0 }
+    };
+    while !raw() {
+        assert!(std::time::Instant::now() < deadline, "the terminal was never put in raw mode");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut keyboard = std::fs::File::from(ours);
+    for key in [b"\x10", b"q"] {
+        keyboard.write_all(key).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let status = child.wait().unwrap();
+    assert_eq!((typed.lock().unwrap().as_slice(), status.code()), (&b"\x10q"[..], Some(7)));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn a_truncated_frame_is_dropped_and_the_command_succeeds() {
     let engine = Engine::start(|seen, out, _| match path(seen).as_str() {

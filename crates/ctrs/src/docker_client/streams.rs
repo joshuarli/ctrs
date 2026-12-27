@@ -796,6 +796,7 @@ enum Sent {
 fn send_stdin(mut conn: &Conn, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent {
     let mut buf = vec![0u8; 32 * 1024];
     let stopped = std::cell::Cell::new(false);
+    let over = std::cell::Cell::new(false);
     let read = |b: &mut [u8]| -> io::Result<usize> {
         loop {
             let mut fds = [libc::pollfd { fd: STDIN.0, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
@@ -810,9 +811,12 @@ fn send_stdin(mut conn: &Conn, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent
             }
             if fds[1].revents != 0 {
                 stopped.set(true);
+                over.set(true);
                 return Ok(0);
             }
-            return STDIN.read(b);
+            let n = STDIN.read(b)?;
+            over.set(n == 0);
+            return Ok(n);
         }
     };
     let ended = || if stopped.get() { Sent::Stopped } else { Sent::Ended };
@@ -831,7 +835,11 @@ fn send_stdin(mut conn: &Conn, keys: Option<Vec<u8>>, stop: &UnixStream) -> Sent
             let mut proxy = EscapeProxy::new(read, keys);
             loop {
                 match proxy.read(&mut buf) {
-                    Ok(Proxied::Data(0)) | Err(_) => return ended(),
+                    Err(_) => return ended(),
+                    Ok(Proxied::Data(0)) if over.get() => return ended(),
+                    // The start of the detach keys, ctrl-p alone say: held
+                    // until the next key, and no end of the input.
+                    Ok(Proxied::Data(0)) => {}
                     Ok(Proxied::Data(n)) => {
                         if conn.write_all(&buf[..n]).is_err() {
                             return ended();
