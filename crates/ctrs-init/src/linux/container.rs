@@ -910,7 +910,7 @@ pub fn volumes_to_fill(mounts: StrList<'_>) -> bool {
     mounts.iter().filter_map(|m| Entry::parse(m).ok()).filter(|e| e.has("copyup")).any(|e| match e.driver() {
         // Filled apart, it would be gone with the mount made for that.
         Some(("tmpfs", ..)) => false,
-        Some(_) if !super::volmount::mounted(e.source) => true,
+        Some(_) if !super::volmount::mounted(e.source).unwrap_or(false) => true,
         _ => unfilled(Path::new(e.source)),
     })
 }

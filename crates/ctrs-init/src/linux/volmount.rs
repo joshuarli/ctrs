@@ -20,15 +20,16 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
 }
 
-/// Whether `path` is a mount point in this mount namespace.
-pub fn mounted(path: &str) -> bool {
-    mounts_at(path) > 0
+/// Whether `path` is a mount point in this mount namespace. An error leaves
+/// that open, as with no descriptor left to look: nothing may be deleted there.
+pub fn mounted(path: &str) -> io::Result<bool> {
+    mounts_at(path).map(|n| n > 0)
 }
 
 /// How many mounts are at `path`, one on top of another.
-fn mounts_at(path: &str) -> usize {
-    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return 0 };
-    info.lines().filter(|l| l.split(' ').nth(4) == Some(path)).count()
+fn mounts_at(path: &str) -> io::Result<usize> {
+    let info = fs::read_to_string("/proc/self/mountinfo").map_err(|e| io::Error::new(e.kind(), format!("/proc/self/mountinfo: {e}")))?;
+    Ok(info.lines().filter(|l| l.split(' ').nth(4) == Some(path)).count())
 }
 
 /// Mounts the volume at `path` unless something already is: `kind` is the
@@ -38,7 +39,7 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
     if !path.starts_with(ROOT) || path.split('/').any(|c| c == "..") {
         return Err(invalid("volume mount outside the volume store"));
     }
-    if mounted(path) {
+    if mounted(path)? {
         return Ok(());
     }
     let flags = u64::from_str_radix(flags_hex, 16).map_err(|_| invalid("bad volume mount flags"))? as libc::c_ulong;
@@ -115,7 +116,7 @@ impl ImageMounts {
         if !path.starts_with(&self.store) || path.split('/').any(|c| c == "..") {
             return Err(invalid("image mount outside the image mount store"));
         }
-        if !mounted(path) {
+        if !mounted(path)? {
             self.stack(layer_store, path, digests)?;
         }
         self.users.entry(path.to_owned()).or_default().insert(id.to_owned());
@@ -183,7 +184,7 @@ impl ImageMounts {
 
 /// Unmounts whatever is mounted at a volume's path before its data is
 /// deleted, so removing a volume never deletes the NFS export or the host
-/// folder behind it. False if something is still mounted there. The last
+/// folder behind it. False if something is still mounted there, or may be. The last
 /// unmount of an export saves what was written to it, and waits for a server
 /// that is gone: a forked child does it, and the name is free before that.
 pub fn release(path: &str) -> bool {
@@ -197,10 +198,12 @@ pub fn release(path: &str) -> bool {
 fn release_with(path: &str, unmount: impl Fn()) -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     for _ in 0..16 {
-        let before = mounts_at(path);
-        if before == 0 {
-            return true;
-        }
+        let before = match mounts_at(path) {
+            Ok(0) => return true,
+            Ok(before) => before,
+            Err(_) => return false,
+        };
+        let gone = || mounts_at(path).is_ok_and(|now| now < before);
         // SAFETY: the child only unmounts and exits.
         let child = match unsafe { super::sys::fork() } {
             Ok(0) => {
@@ -212,7 +215,7 @@ fn release_with(path: &str, unmount: impl Fn()) -> bool {
             Ok(child) => child,
             Err(_) => return unmount_here(path),
         };
-        while mounts_at(path) >= before {
+        while !gone() {
             // SAFETY: a plain waitpid on the child just forked.
             if unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) } != 0 {
                 break;
@@ -225,30 +228,34 @@ fn release_with(path: &str, unmount: impl Fn()) -> bool {
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        if mounts_at(path) >= before {
+        if !gone() {
             return false;
         }
     }
-    !mounted(path)
+    matches!(mounted(path), Ok(false))
 }
 
 /// Unmounts what is at `path`, one on top of another too; whether nothing is
 /// left.
 fn unmount_here(path: &str) -> bool {
     for _ in 0..16 {
-        if !mounted(path) {
+        if matches!(mounted(path), Ok(false)) {
             return true;
         }
         if super::sys::umount_lazy(Path::new(path)).is_err() {
             break;
         }
     }
-    !mounted(path)
+    matches!(mounted(path), Ok(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mounted(path: &str) -> bool {
+        super::mounted(path).unwrap()
+    }
 
     #[test]
     fn passwords_stay_out_of_errors() {
@@ -302,6 +309,20 @@ mod tests {
             // SAFETY: as above, each child there was.
             while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
             assert!(mounted(path));
+
+            // Without a descriptor to look with, it may still be mounted: what
+            // is in it would be deleted with the volume.
+            fs::write(at.join("new"), "").unwrap();
+            // SAFETY: plain data, read and set in this child.
+            unsafe {
+                let mut limit: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+                let none = libc::rlimit { rlim_cur: 0, ..limit };
+                libc::setrlimit(libc::RLIMIT_NOFILE, &none);
+                let released = release(path);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                assert!(!released && at.join("new").exists());
+            }
             assert!(release(path));
         });
         fs::remove_dir(&at).unwrap();
