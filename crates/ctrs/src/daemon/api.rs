@@ -1990,7 +1990,10 @@ fn pull(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> 
     // This client follows on a thread of its own, as any other would, so
     // the pull carries on for the rest when it hangs up.
     std::thread::scope(|s| {
-        let following = s.spawn(move || follower.stream(w));
+        let following = s.spawn(move || {
+            http::serving(&req.method, &req.path, &req.query_string());
+            follower.stream(w)
+        });
         for tag in tags {
             let each = Reference { reference: tag, ..reference.clone() };
             if let Err((status, message)) = run_pull(req, engine, &each, &job) {

@@ -179,6 +179,9 @@ fn a_pull_goes_through_the_proxy_that_is_set() {
     assert!(refused.contains("Not On The List"), "{refused}");
     let seen = proxy.take();
     assert!(!seen.is_empty() && seen.iter().all(|r| r == "CONNECT registry.example:5443"), "{seen:?}");
+    let log = engine.log();
+    let failed = log.lines().find(|l| l.contains("request failed")).unwrap_or_default();
+    assert!(failed.contains("method=POST path=/images/create ") && failed.contains("registry.example"), "it names no request: {log}");
 
     let direct = engine.request("POST", "/images/create?fromImage=registry.internal.invalid/app&tag=1");
     assert!(direct.contains("lookup registry.internal.invalid"), "{direct}");
