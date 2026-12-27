@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 278
+Next: 280
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -52,5 +52,23 @@ Next: 278
 - **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
 - **Problem:** Each change writes its record file and waits twice for the disk, with the list locked, so a listing waits too. Containers changed at the same time share one write (`Saves` in engine.rs); volumes and networks don't. With 5 ms for each flush, `docker volume prune` of 100 volumes took 1.1 seconds, and 17 ms before the files were flushed.
 - **Recommendation:** Give both the same shared writes, with the list unlocked during one. A prune can remove all it found and save once.
+- **Fix with:** none
+- **Effort:** S
+
+### CTRS-278 · P2 · `docker build --pull` keeps the base image that is here
+
+- **Area:** build
+- **Where:** crates/ctrs/src/daemon/mirror.rs (`find`), crates/ctrs/src/daemon/builder.rs (`Options::argv`), crates/ctrs/src/daemon/buildgrpc.rs (`plan_exports`)
+- **Problem:** `--pull` has BuildKit ask the registry for a tag's digest again, and BuildKit asks the mirror first, which answers with the image that is here. A newer base image is never fetched, and nothing says so. Found by reading; not tried with BuildKit.
+- **Recommendation:** Note `image-resolve-mode=pull` from the classic query and the solve's frontend attributes with the build's `Reading`. While only such builds run, answer a tag with 404, so that BuildKit goes on to the registry with the client's login; beside other builds, do so for images that were pulled and serve the ones only made here. First see with the real BuildKit that `docker build --pull` gives a changed tag's old image.
+- **Fix with:** none
+- **Effort:** M
+
+### CTRS-279 · P2 · A local base image of a new registry is looked for in that registry
+
+- **Area:** build
+- **Where:** crates/ctrs/src/daemon/mirror.rs (`config`), crates/ctrs/src/daemon/builder.rs (`start_or_resume`)
+- **Problem:** The builder's configuration names the registries that images here are from when it starts, and an idle builder is paused, not stopped. After `docker build -t ghcr.io/me/base .`, the first image of that registry, a build `FROM ghcr.io/me/base` goes to ghcr.io: it fails, or gets another image than the one here. Images of `localhost:5000` are never named. Found by reading; not tried with BuildKit.
+- **Recommendation:** Keep the registries that the running builder was started with. When a build finds more here and no other build runs, start the builder again; beside another build, say which command does it. First see it with the real BuildKit.
 - **Fix with:** none
 - **Effort:** S

@@ -1372,6 +1372,9 @@ pub struct Engine {
     pub networks: Mutex<Networks>,
     state: Mutex<State>,
     changed: Condvar,
+    /// Held while the guest is told a container's names: the last to tell
+    /// them has read the newest.
+    naming: Mutex<()>,
     /// The layers on their way into the guest.
     unpacking: Mutex<Unpacking>,
     /// Notified whenever one has arrived or failed.
@@ -1733,6 +1736,7 @@ impl Engine {
             store,
             state: Mutex::default(),
             changed: Condvar::new(),
+            naming: Mutex::default(),
             unpacking: Mutex::default(),
             unpacked_one: Condvar::new(),
             collecting: Mutex::default(),
@@ -4602,6 +4606,7 @@ impl Engine {
     /// they are now.
     fn tell_names(&self, id: &str) {
         let Some(vm) = self.awake() else { return };
+        let _naming = self.naming.lock().unwrap_or_else(|e| e.into_inner());
         let endpoints: Vec<(String, [u8; 4], Vec<String>)> = {
             let st = self.lock();
             let Some(c) = st.containers.get(id).filter(|c| c.status == Status::Running) else { return };
@@ -4615,7 +4620,7 @@ impl Engine {
         for (net, ip, names) in endpoints {
             let bridge = self.lock_networks().find(&net).filter(|n| !n.builtin()).map(|n| n.bridge.clone());
             if let Some(bridge) = bridge
-                && let Err(e) = vm.names(&bridge, ip, &names)
+                && let Err(e) = vm.names(id, &bridge, ip, &names)
             {
                 crate::diag::warn!("a container's new name is not in its network's DNS", id = &id[..12], network = net, error = e);
             }
