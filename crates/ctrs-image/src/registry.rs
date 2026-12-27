@@ -840,7 +840,9 @@ impl Client {
                         }
                     }
                     let bytes = store.read_config(&config.digest)?;
-                    let cfg: ImageConfig = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(format!("image config is not JSON: {e}")))?;
+                    let not_json = |e| Error::Manifest(format!("image config is not JSON: {e}"));
+                    crate::archive::check_config(&serde_json::from_slice(&bytes).map_err(not_json)?).map_err(|e| Error::Manifest(e.to_string()))?;
+                    let cfg: ImageConfig = serde_json::from_slice(&bytes).map_err(not_json)?;
                     verify_config_against(&cfg, platform)
                 })();
                 if let Err(e) = done {
@@ -3034,12 +3036,55 @@ sxJvnwrqunoT4tdEXkIiaua8u6qhRANCAARKrVXZJ3rDxQBgoQceP2opFvrBn5gu
 ZevG7pPVZvDPvYCBT1EuBzgHqlvmJQ/2HHXh/jKuYfKz6DEsqATuObDg
 -----END PRIVATE KEY-----
 ";
+        const RSA: &str = "-----BEGIN CERTIFICATE-----
+MIIB6zCCAZECFB+Z5nCXSi5TRpIzi+YN2DUs2WVmMAoGCCqGSM49BAMCMA0xCzAJ
+BgNVBAMMAmNhMCAXDTI2MTIyNzA4NTczN1oYDzIxMjYxMjAzMDg1NzM3WjAWMRQw
+EgYDVQQDDAtuYXMuZXhhbXBsZTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoC
+ggEBAN372uhBdFalVSp325G2r9e0V8PNlNK6MrD9b0crasNEkjvGGOozUYlbelcw
+msTx6syEcdAKSY+UY5ElRIIBLE1jzUsS+M2SEbLuD5vFBJcPF++WhQ2MtKnTFxnx
+seXv1Y9GGFJPItPKGcfDwU6QwsgfcPeC8scHYQukToEIOekglhv1w1PLKeGzMyE5
+3A7BoauTHRdcwc13Crwl6flHBEe/D0X3L9QXI9Ile8hPbdF5MOQb3gTAKjqCUGrJ
+yg4hcGgvwrQO/zHYZDVSMpI6/hzxDQevMQBaurGkOMPfte8j4rOfClpR88/ctW8j
+JSHtHLzUV4xsNKKAgWDmtttqUP8CAwEAATAKBggqhkjOPQQDAgNIADBFAiAb5+ZJ
+tAYZoO9avyq4/nVHDImQubUhdkwwO264dKkIVAIhAMgULfu3j1cSlZVgReBVsHzw
+LvCmp3p6CUB1OfEwU+vC
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDd+9roQXRWpVUq
+d9uRtq/XtFfDzZTSujKw/W9HK2rDRJI7xhjqM1GJW3pXMJrE8erMhHHQCkmPlGOR
+JUSCASxNY81LEvjNkhGy7g+bxQSXDxfvloUNjLSp0xcZ8bHl79WPRhhSTyLTyhnH
+w8FOkMLIH3D3gvLHB2ELpE6BCDnpIJYb9cNTyynhszMhOdwOwaGrkx0XXMHNdwq8
+Jen5RwRHvw9F9y/UFyPSJXvIT23ReTDkG94EwCo6glBqycoOIXBoL8K0Dv8x2GQ1
+UjKSOv4c8Q0HrzEAWrqxpDjD37XvI+KznwpaUfPP3LVvIyUh7Ry81FeMbDSigIFg
+5rbbalD/AgMBAAECggEADjQ65iimCpNKt0xzEshXSRyjjwZdEvzSGIwm7i1jh/of
+x05eMsI04e6mDeUwyhBWv15sL+0wlszecB+r2gu8K3mK3dZpcDH8CvB7tDJvoEDZ
+fb2qZtsNhl5Y+JKEGRv3FNNd5ApnRpkEfElU2bOemxKT9mp9IWoh9g497bi6h+Ws
+4VP7rzvdmqUs0OkPsdlRMgKyZU7DRN8BuhbCpNG8fIvDcvG1W2a71YaNiQBtsVpU
+y0ienvgjTosB3LTPJYILiKcQZPQ2JvEEHW1aFvJqVyR3hcP5YN5GdAxfbasVCcPz
+27uqcJpjdaCZZuqeJ4ZDkvvlDLl7R1b7hef8SZxjNQKBgQDz0Rv08+ntBG6DMNfu
+iAYPNP6YGhomVyBKyL5+GLy3WyT/YBexl27wxTG1iT05SoIXIJZ/hvctucHqsPHn
+t/Eh6TBMK/J0/VdC2FtrvUhVYnjX1EbXbkqYRSa8Ygq8rGuk9YBEQojvJyuXPevb
+KxY7rxIkmF9yltSlMYUSRRGdLQKBgQDpE3WJMfgzhgPrPaUSrcV9UiwaxHoYHJ0Z
+rxAUZGDUvHtLd40+npIWCZoAVEGwEaG3tyoMf/9cu3We6fARUsn1ghr2NciIbObF
+GCK6ue8xQZP5XFb5KBtY8wxOcR+fErzIGBI/prynAxlDGBgPIwrS79EnST0jLprO
+TcBv1kB6WwKBgQDOvn5KU5oElUFwlTZE2arpsjJAn8GUyURkpZyCKE+92teghMcS
+nCpCl7PzD5COyBNPsR5svPFUILPCYpB9wIgEDUwbCxjpAvm/gN7kmPiBDqMRwLrh
+anBudhTGoQwhuML+ef5t401iHYDlGmioy/xqV6W2yk4FSMi/2yHPwCmTcQKBgHit
+76SKr/WVhT/vGiJywRejTVzKsGD9p8Ydo5i7ZHuh38DydLqghglNDWTwO1a7ul0S
+RH5WY9US5tLSU8/UaudoZydmL5+bq10PoyPFk/iP+NsbGZlGT+qdZZjT78iAfiio
+dgJpBbL/4rufpQ1pWnhfXY8W18X4ooUBMwt1BsuTAoGBAOVJBAjJP4MY2TnFa5T8
+uMDYxYpNMGRyOmYQtS0SgOnIDf/SJT2BCz8lqbqt6QyHTwdAeGeKWCNhacrlBlrX
+GADO8LtnMISFAmv07pZZgwacJk1NbiUZTuTVU5BW/mwtMpoKSbt+8VcXA+rK3MAt
+c7ZAK3H2AGMdaRaJ/a/bHmsS
+-----END PRIVATE KEY-----
+";
         use crate::http_client::{ClientIdentity, KeyPairError};
         assert!(ClientIdentity::from_pem(FIRST.as_bytes(), KEY.as_bytes()).is_ok());
         assert!(matches!(ClientIdentity::from_pem(FIRST.as_bytes(), LEAF_KEY.as_bytes()), Err(KeyPairError::KeyMismatch)));
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             let ask = |pem: String| Transport::with_tls(&TlsSettings::default().unchecked()).unwrap().send(Request::get(serve_tls_with(&pem, None, &[version])));
             assert_eq!(ask(format!("{FIRST}{KEY}")).unwrap().text(10).unwrap(), "hi");
+            assert_eq!(ask(RSA.to_owned()).unwrap().text(10).unwrap(), "hi");
             assert!(ask(format!("{FIRST}{LEAF_KEY}")).is_err(), "it has not the certificate's key");
         }
     }

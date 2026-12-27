@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, Shaped, copy_error, error, filters, guest_frame, reply, reply_shaped};
+use super::api::{Next, Shaped, copy_error, error, filters, guest_frame, reply, reply_shaped, request};
 use super::copyread::CopyReader;
 use super::engine::{CopyOwner, Engine, Error, Status};
 use super::http::{self, Request};
@@ -69,13 +69,6 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
             return None;
         }
     })
-}
-
-fn body(req: &Request) -> Result<Value, Error> {
-    if req.body.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))
 }
 
 /// A sample of a running container, and when it was taken.
@@ -253,7 +246,7 @@ fn check_ps_args(args: &str) -> Result<(), Error> {
 /// `docker update`: settings checked first, then what the container
 /// already has, whose conflicts moby names the container in.
 fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
-    let b = body(req)?;
+    let b = request::read(req, &request::CONTAINER_UPDATE)?;
     engine.with(key, |_| ())?;
     super::api::check_restart_policy(&b["RestartPolicy"])?;
     let restart = b["RestartPolicy"]["Name"].as_str().filter(|n| !n.is_empty()).map(|n| super::engine::RestartPolicy {
@@ -340,6 +333,7 @@ fn commit(req: &Request, engine: &Engine, client: &UnixStream) -> Result<Value, 
         return Err(gone());
     }
     let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
+    ctrs_image::archive::check_config(&cfg)?;
     // What the container ran with becomes the image's config.
     cfg["config"]["Cmd"] = json!(spec.cmd);
     cfg["config"]["Entrypoint"] = if spec.entrypoint.is_empty() { Value::Null } else { json!(spec.entrypoint) };
@@ -362,9 +356,9 @@ fn commit(req: &Request, engine: &Engine, client: &UnixStream) -> Result<Value, 
         let labels = cfg["config"]["Labels"].as_object_mut().expect("object");
         labels.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    if let Value::Object(overrides) = body(req)? {
+    if let Value::Object(overrides) = request::read(req, &request::COMMIT)? {
         for (k, v) in overrides {
-            if !v.is_null() {
+            if !v.is_null() && request::COMMIT.has(&k) {
                 cfg["config"][k] = v;
             }
         }
@@ -787,7 +781,7 @@ fn search(req: &Request) -> Result<Value, Error> {
 /// `POST /networks/{id}/connect`. Before API 1.54 moby drops the
 /// endpoint's `MacAddress`, which it took but never applied.
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
-    let b = body(req)?;
+    let b = request::read(req, &request::NETWORK_CONNECT)?;
     let container = b["Container"].as_str().unwrap_or_default();
     let mut endpoint = super::api::endpoint(&b["EndpointConfig"], String::new())?;
     if !req.api_at_least("1.54") {
@@ -806,7 +800,7 @@ fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error
 }
 
 fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
-    let b = body(req)?;
+    let b = request::read(req, &request::NETWORK_DISCONNECT)?;
     engine.disconnect(network, b["Container"].as_str().unwrap_or_default())?;
     Ok(Value::Null)
 }

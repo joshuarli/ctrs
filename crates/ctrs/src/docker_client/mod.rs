@@ -571,9 +571,22 @@ pub fn find<'a>(commands: &'a [Command], name: &str) -> Option<&'a Command> {
     commands.iter().find(|c| c.name == name || c.aliases.contains(&name))
 }
 
-/// Runs `ctrs client ARGS...`. `args` are the arguments after `client`.
-pub fn main(args: &[String]) -> ExitCode {
-    let result = run("ctrs client", args, Environment::capture());
+/// Ends the process on a panic of any of its threads, once the hook before
+/// has printed it: the command would wait for a thread that is gone.
+/// [`streams::enter_raw_mode`] adds its own hook, before or after this one.
+fn end_on_panic() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        before(info);
+        std::process::abort();
+    }));
+}
+
+/// Runs `PROGRAM ARGS...`: `ctrs client`, whose `args` come after `client`,
+/// or the plugins' entry point.
+pub fn main(program: &str, args: &[String]) -> ExitCode {
+    end_on_panic();
+    let result = run(program, args, Environment::capture());
     finish(result)
 }
 
@@ -964,6 +977,52 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The command would go on without its thread, and wait for it: in a
+    /// `docker attach`, with a raw terminal.
+    #[test]
+    fn a_panic_of_a_thread_ends_the_client_and_puts_the_terminal_back() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const PART: &str = "CTRS_TEST_CLIENT_PANIC";
+        let raw = || streams::enter_raw_mode(streams::STDIN, &Environment::default()).unwrap();
+        match std::env::var(PART).as_deref() {
+            Ok(order) => {
+                if order == "raw first" { raw() }
+                end_on_panic();
+                if order != "raw first" { raw() }
+                let _ = std::thread::spawn(|| panic!("in a thread")).join();
+                return;
+            }
+            Err(_) => {}
+        }
+        for order in ["raw first", "raw last"] {
+            let (mut ours, mut theirs) = (0, 0);
+            // SAFETY: openpty writes two descriptors, which nothing else owns.
+            let (_ours, theirs) = unsafe {
+                assert_eq!(libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+                (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+            };
+            let flags = || {
+                // SAFETY: tcgetattr writes one termios into the struct it is given.
+                unsafe {
+                    let mut state: libc::termios = std::mem::zeroed();
+                    assert_eq!(libc::tcgetattr(theirs.as_raw_fd(), &mut state), 0);
+                    // A Mac's kernel sets PENDIN itself as line editing comes
+                    // back, until the next read.
+                    (state.c_iflag, state.c_oflag, state.c_cflag, state.c_lflag & !libc::PENDIN)
+                }
+            };
+            let before = flags();
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["docker_client::tests::a_panic_of_a_thread_ends_the_client_and_puts_the_terminal_back", "--exact"])
+                .env(PART, order)
+                .stdin(theirs.try_clone().unwrap())
+                .output()
+                .unwrap();
+            assert_eq!(std::os::unix::process::ExitStatusExt::signal(&ended.status), Some(libc::SIGABRT), "{order}: {ended:?}");
+            assert_eq!(flags(), before, "{order}");
+        }
     }
 
     #[test]

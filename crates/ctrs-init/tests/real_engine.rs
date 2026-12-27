@@ -989,6 +989,20 @@ fn a_create_is_read_as_docker_reads_it() {
             let (status, said) = create(&body);
             assert!(status == 400 && said.contains(why), "{body}: {status} {said}");
         }
+        // What these asked for was left out without a word, and a list in the
+        // place of an object ended the engine.
+        for (body, why) in [
+            ("[]".to_owned(), "cannot unmarshal array into Go value of type CreateRequest"),
+            (host(r#""ReadonlyRootfs":"true""#), "cannot unmarshal string into Go struct field HostConfig.HostConfig.ReadonlyRootfs of type bool"),
+            (host(r#""Binds":"v:/v""#), "cannot unmarshal string into Go struct field HostConfig.HostConfig.Binds of type []string"),
+        ] {
+            let (status, said) = create(&body);
+            assert!(status == 400 && said.contains(why), "{body}: {status} {said}");
+        }
+        // As the list of containers names one, and as Go finds a field.
+        a.ok("POST", "/containers/create?name=web", &host(r#""readonlyrootfs":true"#));
+        assert!(a.ok("GET", "/containers//web/json", "").contains(r#""ReadonlyRootfs":true"#));
+        a.ok("DELETE", "/containers/web", "");
         // An empty entrypoint is none, a user may be left out before the
         // group, and paths may go up and down.
         let program = r#""Entrypoint":[""],"User":":0","WorkingDir":"/v/../v/./","#;

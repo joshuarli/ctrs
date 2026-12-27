@@ -446,6 +446,7 @@ pub fn read_request(r: &mut BufReader<UnixStream>, w: &mut UnixStream, stream: i
             w.flush()?;
             return Ok(None);
         };
+        let decoded = single_slashes(decoded);
         let (api_version, path) = split_version(&decoded);
         let query: Vec<(String, String)> = raw_query
             .split('&')
@@ -616,6 +617,14 @@ fn newer_than(v: &str, max: &str) -> bool {
 /// Go's net/http answer to a request target it cannot parse, after which
 /// it closes the connection.
 const MALFORMED_TARGET: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
+
+/// A path with every run of slashes as one: Docker's router sends a client
+/// on from `/containers//web/json`, which names the container as the list
+/// of containers does, to the path without.
+fn single_slashes(path: String) -> String {
+    let mut before = ' ';
+    if path.contains("//") { path.chars().filter(|&c| std::mem::replace(&mut before, c) != '/' || c != '/').collect() } else { path }
+}
 
 /// A request path with its escapes decoded, as Go's `URL.Path` has it,
 /// which Docker's router matches: `+` stays itself, and a `%` without two
@@ -875,6 +884,9 @@ mod tests {
     fn decodes_query_values() {
         assert_eq!(percent_decode("docker.io%2Flibrary%2Falpine"), "docker.io/library/alpine");
         assert_eq!(percent_decode("a+b"), "a b");
+        for (path, one) in [("/v1.51/containers//web/json", "/v1.51/containers/web/json"), ("///a//", "/a/"), ("/a/b", "/a/b"), ("", "")] {
+            assert_eq!(single_slashes(path.to_owned()), one);
+        }
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%7B%22a%22%3A1%7D"), "{\"a\":1}");
     }

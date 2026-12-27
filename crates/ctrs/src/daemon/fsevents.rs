@@ -3,7 +3,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ctrs_proto::{FsEvent, FsEventKind};
@@ -177,12 +177,12 @@ impl Watcher {
             let mut pending_entries: Option<(Vec<(FsEventKind, String)>, bool)> = None;
             loop {
                 if stopped.load(Ordering::Acquire) { break; }
-                let waiting = recovery.is_some() || state.reconcile_from.lock().unwrap().is_some();
+                let waiting = recovery.is_some() || state.reconcile_from.lock().unwrap_or_else(PoisonError::into_inner).is_some();
                 let change = if waiting { rx.recv_timeout(Duration::from_millis(20)) } else { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) };
                 match change {
                     Ok(Change::Wake) => {
                         let (next, directories) = {
-                            let roots = roots.lock().unwrap();
+                            let roots = roots.lock().unwrap_or_else(PoisonError::into_inner);
                             (roots.counts.keys().cloned().collect::<HashSet<_>>(), roots.directories())
                         };
                         if next != watched {
@@ -203,10 +203,10 @@ impl Watcher {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 if recovery.is_none() && Instant::now() >= retry_at {
-                    let pending = state.reconcile_from.lock().unwrap().take();
+                    let pending = state.reconcile_from.lock().unwrap_or_else(PoisonError::into_inner).take();
                     if let Some(since) = pending {
                         let (dirs, targets) = {
-                            let roots = roots.lock().unwrap();
+                            let roots = roots.lock().unwrap_or_else(PoisonError::into_inner);
                             (roots.directories().into_iter().collect::<Vec<_>>(), roots.counts.keys().cloned().collect::<Vec<_>>())
                         };
                         let rescans: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str().map(|path| FsEvent { kind: FsEventKind::Rescan, path })).collect();
@@ -254,11 +254,11 @@ impl Watcher {
         }).collect::<HashSet<_>>().into_iter().collect()
     }
     pub fn add(&self, id: &str, roots: Vec<Root>) {
-        self.roots.lock().unwrap().insert(id.to_owned(), roots);
+        self.roots.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), roots);
         let _ = self.changes.try_send(Change::Wake);
     }
-    pub fn remove(&self, id: &str) { self.roots.lock().unwrap().remove(id); let _ = self.changes.try_send(Change::Wake); }
-    pub fn clear(&self) { *self.roots.lock().unwrap() = Roots::default(); let _ = self.changes.try_send(Change::Wake); }
+    pub fn remove(&self, id: &str) { self.roots.lock().unwrap_or_else(PoisonError::into_inner).remove(id); let _ = self.changes.try_send(Change::Wake); }
+    pub fn clear(&self) { *self.roots.lock().unwrap_or_else(PoisonError::into_inner) = Roots::default(); let _ = self.changes.try_send(Change::Wake); }
 }
 impl Drop for Watcher {
     fn drop(&mut self) {
@@ -310,7 +310,7 @@ impl Default for Delivery {
 }
 impl Delivery {
     fn schedule_reconcile(&self, since: SystemTime) {
-        let mut pending = self.reconcile_from.lock().unwrap();
+        let mut pending = self.reconcile_from.lock().unwrap_or_else(PoisonError::into_inner);
         *pending = Some(pending.map_or(since, |old| old.min(since)));
     }
 }
@@ -350,13 +350,13 @@ unsafe extern "C" fn events(_: StreamRef, info: *mut c_void, count: usize, paths
     let (callback, paths, flags, ids) = unsafe { (&*(info as *const Callback), std::slice::from_raw_parts(paths as *const *const c_char, count), std::slice::from_raw_parts(flags, count), std::slice::from_raw_parts(ids, count)) };
     let state = &callback.state;
     if let Some(gate) = &state.test_drop_gate {
-        let mut pending = state.test_overflow_events.lock().unwrap();
+        let mut pending = state.test_overflow_events.lock().unwrap_or_else(PoisonError::into_inner);
         if gate.with_extension("overflow").exists() {
             let events = pending.get_or_insert_with(|| {
                 crate::diag::warn!("test gate collecting bind mount changes for guest overflow");
                 Vec::new()
             });
-            let roots = callback.roots.lock().unwrap();
+            let roots = callback.roots.lock().unwrap_or_else(PoisonError::into_inner);
             for ((path, flags), id) in paths.iter().zip(flags).zip(ids) {
                 state.last_id.fetch_max(*id, Ordering::Relaxed);
                 let Ok(path) = unsafe { CStr::from_ptr(*path) }.to_str() else { continue };
@@ -395,7 +395,7 @@ unsafe extern "C" fn events(_: StreamRef, info: *mut c_void, count: usize, paths
     let mut ordered = Vec::new();
     let mut lost = BTreeSet::new();
     {
-        let roots = callback.roots.lock().unwrap();
+        let roots = callback.roots.lock().unwrap_or_else(PoisonError::into_inner);
         let directories = roots.directories();
         if state.undelivered.swap(false, Ordering::Relaxed) { lost.extend(directories.iter().cloned()); }
         for ((path, flags), id) in paths.iter().zip(flags).zip(ids) {

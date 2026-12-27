@@ -813,11 +813,22 @@ fn made_manifest(made: MadeManifest, config_digest: &str, config_size: u64, laye
     Ok(out)
 }
 
+/// Fails for an image config that is no object, or whose `config` or
+/// `rootfs` is none, as Docker does when it decodes one.
+pub fn check_config(config: &Value) -> io::Result<()> {
+    let parts = [("", Some(config)), (".config", config.get("config").filter(|c| !c.is_null())), (".rootfs", config.get("rootfs").filter(|r| !r.is_null()))];
+    match parts.iter().find(|(_, part)| part.is_some_and(|part| !part.is_object())) {
+        Some((name, _)) => Err(invalid(format!("the image config{name} is not a JSON object"))),
+        None => Ok(()),
+    }
+}
+
 /// An image record from its config JSON. Platform metadata is validated:
 /// absent `os`/`architecture` are the documented legacy fallback (os
 /// `linux`, the host's architecture); present values must be nonempty
 /// strings and aliases normalize. Bad metadata fails, it does not pass.
 pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Vec<Layer>) -> io::Result<Image> {
+    check_config(config)?;
     let c = &config["config"];
     let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -1175,6 +1186,23 @@ mod tests {
         assert_eq!(load_with(&[&real, &other]), Err("invalid manifest, layers length mismatch: expected 1, got 2".into()));
         assert!(store.images().unwrap().is_empty());
         assert_eq!(load_with(&[&real]), Ok(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Such an image loaded, and a commit of a container made from it ended
+    /// the engine.
+    #[test]
+    fn an_image_config_that_is_no_object_does_not_load() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        for (config, part) in [(json!([[]]), ""), (json!({"config": "x"}), ".config"), (json!({"config": null, "rootfs": []}), ".rootfs")] {
+            let made = scratch();
+            let bytes = archive_of(&Store::open(&made).unwrap(), &config, Some("odd:1"));
+            std::fs::remove_dir_all(&made).unwrap();
+            let e = load(&store, bytes.as_slice()).unwrap_err();
+            assert_eq!(e.to_string(), format!("the image config{part} is not a JSON object"));
+        }
+        assert!(store.images().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
