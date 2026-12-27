@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The same fields as on macOS, so callers build one `Config`. On Linux,
@@ -95,8 +95,11 @@ impl Vm {
         let control = UnixListener::bind(dir.join(format!("h{}.sock", cfg.agent_port)))?;
         let listeners = Mutex::new(vec![control.try_clone()?]);
         let tx = sender.clone();
+        let connected = Arc::new(OnceLock::new());
+        let kept = connected.clone();
         std::thread::Builder::new().name("ctrs-agent-accept".into()).spawn(move || {
             if let Ok((s, _)) = control.accept() {
+                let _ = s.try_clone().map(|s| kept.set(s));
                 let _ = tx.send(Event::GuestConnected(OwnedFd::from(s)));
             }
         })?;
@@ -115,6 +118,14 @@ impl Vm {
         std::thread::Builder::new().name("ctrs-agent-wait".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_millis(100));
             let status = waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
+            if !matches!(status, Ok(None)) {
+                // Ends the connection for the daemon too. A program of the
+                // agent's can still have it open: one started in a paused
+                // container is stopped before it closes what it inherited.
+                if let Some(s) = connected.get() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
             match status {
                 Ok(Some(s)) => {
                     let _ = tx.send(Event::Stopped((!s.success()).then(|| format!("the agent exited: {s}"))));
