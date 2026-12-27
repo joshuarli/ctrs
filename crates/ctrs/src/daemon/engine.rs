@@ -144,13 +144,12 @@ const RESTART_CAP: Duration = Duration::from_secs(60);
 /// the first of a row again.
 const RESTART_GOOD_RUN: Duration = Duration::from_secs(10);
 
-/// How long a container waits to be started again after a run of `ran` that
-/// ended with `code`, and its failures in a row from here on, given those
-/// before.
-fn restart_backoff(failures: u32, ran: Duration, code: i32) -> (Duration, u32) {
-    let failures = if ran >= RESTART_GOOD_RUN { 0 } else { failures };
-    let wait = RESTART_BASE.saturating_mul(1 << failures.min(10)).min(RESTART_CAP);
-    (wait, if code == 0 { 0 } else { failures + 1 })
+/// How long a container waits to be started again after a run of `ran`,
+/// whatever its exit code, and its short runs in a row from here on, given
+/// those before.
+fn restart_backoff(short_runs: u32, ran: Duration) -> (Duration, u32) {
+    let short_runs = if ran >= RESTART_GOOD_RUN { 0 } else { short_runs };
+    (RESTART_BASE.saturating_mul(1 << short_runs.min(10)).min(RESTART_CAP), short_runs.saturating_add(1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2472,7 +2471,7 @@ impl Engine {
                         if wants && !c.spec.auto_remove && !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                             let ran = c.started.and_then(|t| t.elapsed().ok()).unwrap_or_default();
                             let backoff;
-                            (backoff, c.fail_streak) = restart_backoff(c.fail_streak, ran, code);
+                            (backoff, c.fail_streak) = restart_backoff(c.fail_streak, ran);
                             c.restart_count += 1;
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
@@ -5610,25 +5609,23 @@ mod restart_backoff_tests {
     use std::time::Duration;
 
     #[test]
-    fn a_good_run_ends_a_row_of_failures() {
+    fn a_long_run_ends_a_row_of_short_ones() {
         let ms = Duration::from_millis;
-        let mut failures = 0;
-        let mut after = |ran: u64, code: i32| {
+        let mut short_runs = 0;
+        let mut after = |ran: u64| {
             let wait;
-            (wait, failures) = restart_backoff(failures, ms(ran), code);
+            (wait, short_runs) = restart_backoff(short_runs, ms(ran));
             wait
         };
-        assert_eq!([0; 5].map(|ran| after(ran, 1)), [100, 200, 400, 800, 1600].map(ms));
+        assert_eq!([0; 5].map(&mut after), [100, 200, 400, 800, 1600].map(ms));
         // A server that ran for ten seconds or for days is back at once.
-        assert_eq!(after(9_999, 1), ms(3200));
-        assert_eq!(after(10_000, 1), ms(100));
-        assert_eq!(after(0, 1), ms(200));
-        // So is one that ended by itself, after the wait that was due.
-        assert_eq!([after(0, 0), after(0, 1)], [ms(400), ms(100)]);
+        assert_eq!(after(9_999), ms(3200));
+        assert_eq!(after(10_000), ms(100));
+        assert_eq!(after(0), ms(200));
         for _ in 0..40 {
-            after(0, 1);
+            after(0);
         }
-        assert_eq!(after(0, 1), ms(60_000));
+        assert_eq!(after(0), ms(60_000));
     }
 }
 

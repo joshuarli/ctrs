@@ -87,7 +87,7 @@ A record file (`containers.json`, `volumes.json`, `networks.json`) that can't be
 
 ## Restart policy
 
-`--restart always|unless-stopped|on-failure` re-runs an exited container after a delay of 100 ms that doubles with each failure in a row, up to a minute (`restart_backoff` in `engine.rs`). A run of 10 s or more ends the row, as in Docker, so a server that crashes once in a while is back at once, and so does a start by `docker start` or `docker restart`. A run that exits with code 0 ends it too: its own delay is still the one that was due, the next one is 100 ms. The row is kept in `containers.json`, so a crash loop goes on where it was after a daemon restart. `RestartCount` is another number: only a start by hand sets it back. `on-failure` additionally honors `--restart-max-retries`; `unless-stopped` and `always` re-run even after an exit code 0. Pinned by `conformance/failure.sh` S8 (RestartCount ≥ 2 under a crash loop).
+`--restart always|unless-stopped|on-failure` re-runs an exited container after a delay of 100 ms that doubles with each short run in a row, whatever its exit code, up to a minute (`restart_backoff` in `engine.rs`). A run of 10 s or more ends the row, as in Docker, so a server that crashes once in a while is back at once, and so does a start by `docker start` or `docker restart`. The row is kept in `containers.json`, so a crash loop goes on where it was after a daemon restart. `RestartCount` is another number: only a start by hand sets it back. `on-failure` additionally honors `--restart-max-retries`; `unless-stopped` and `always` re-run even after an exit code 0. Pinned by `conformance/failure.sh` S8 (RestartCount ≥ 2 under a crash loop).
 
 ## External delegations (audit, CTRS-10)
 

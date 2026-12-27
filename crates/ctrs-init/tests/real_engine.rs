@@ -130,6 +130,24 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
     });
 }
 
+/// A program that ends well at once, started again by its policy, was run
+/// ten times a second for as long as its container was there.
+#[test]
+fn a_program_that_ends_well_at_once_is_started_less_and_less_often() {
+    in_namespaces("a_program_that_ends_well_at_once_is_started_less_and_less_often", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=job", &spec("echo >> /v/runs", "").replace(r#""HostConfig":{"#, r#""HostConfig":{"RestartPolicy":{"Name":"always"},"#));
+        a.ok("POST", "/containers/job/start", "");
+        std::thread::sleep(Duration::from_millis(2500));
+        // At 0, 0.1, 0.3, 0.7 and 1.5 seconds; the next is at 3.1.
+        let runs = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/runs")).unwrap().lines().count();
+        assert!((2..=5).contains(&runs), "{runs} runs in 2.5 seconds");
+        a.ok("DELETE", "/containers/job?force=1", "");
+        a.stop();
+    });
+}
+
 /// `docker stats` and `docker top` of a container that starts and ends all
 /// the while: the guest was asked for one it did not have yet, or no
 /// longer, and the answer was an error, which ended a stats stream.
