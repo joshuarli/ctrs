@@ -11,7 +11,7 @@ pub mod api;
 mod archive;
 mod auth;
 mod base64;
-mod certs;
+pub mod certs;
 mod commands;
 mod configfile;
 mod container_ops;

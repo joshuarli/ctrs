@@ -151,6 +151,22 @@ Docker Hub pulls try the mirrors in order and then Docker Hub; pulls from
 other registries go directly to those registries. `docker info` shows the
 normalized mirror URLs.
 
+### Proxies and a registry's own certificate
+
+Pulls, pushes, `docker login`, `docker search` and `docker import URL` go
+through the proxy that is set: on a Linux host the daemon's `HTTPS_PROXY`,
+`HTTP_PROXY` and `NO_PROXY` (or their lowercase names), read as Docker reads
+them; on a Mac the system's proxy settings, but not a PAC file. `http://`,
+`https://` and `socks5://` proxies work, with `user:password@` where the proxy
+asks for a login. A registry on this machine is always asked directly.
+`docker info` shows the proxies in use.
+
+For a registry whose certificate the system does not trust, put the
+authority's certificate at `/etc/docker/certs.d/HOST:PORT/ca.crt`, as for
+Docker; a `client.cert` and `client.key` beside it are presented to a registry
+that asks for them. On a Mac `~/.docker/certs.d` is read too. The files are
+read at each pull and push, so the daemon needs no restart.
+
 ### The ctrs-client link
 
 Docker CLI plugins (Compose, buildx) run their client again through the

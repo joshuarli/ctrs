@@ -32,6 +32,30 @@ pub fn certs_dir(env: &Environment) -> PathBuf {
     config_home.join("docker").join("certs.d")
 }
 
+/// What the engine trusts and presents besides the platform's roots at the
+/// registry `host[:port]`: Docker's directory, and on a Mac also the one in
+/// the user's home that Docker Desktop reads.
+///
+/// # Errors
+///
+/// As [`load`].
+pub fn of_registry(host: &str) -> Result<Option<TlsSettings>, String> {
+    let env = Environment::capture();
+    let mut dirs = vec![certs_dir(&env)];
+    if cfg!(target_os = "macos") && let Some(home) = env.get_os("HOME") {
+        dirs.push(Path::new(home).join(".docker/certs.d"));
+    }
+    from_dirs(&dirs, host)
+}
+
+fn from_dirs(dirs: &[PathBuf], host: &str) -> Result<Option<TlsSettings>, String> {
+    let mut settings = TlsSettings::default();
+    for dir in dirs {
+        load(&dir.join(host), &mut settings)?;
+    }
+    Ok((!settings.adds_nothing()).then_some(settings))
+}
+
 /// `loadTLSConfig` of `dir`, the directory of one `host[:port]`: a missing
 /// directory adds nothing.
 ///
@@ -134,6 +158,19 @@ mod tests {
             assert_eq!(xdg, PathBuf::from("/etc/docker/certs.d"));
         }
         assert_eq!(relative, PathBuf::from("/etc/docker/certs.d"));
+    }
+
+    #[test]
+    fn a_registry_without_certificates_adds_none() {
+        let dir = std::env::temp_dir().join(format!("ctrs-certs-none-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("empty.example:5000")).unwrap();
+        let dirs = [dir.join("missing"), dir.clone()];
+        for host in ["empty.example:5000", "other.example"] {
+            assert!(from_dirs(&dirs, host).unwrap().is_none(), "{host}");
+        }
+        std::fs::write(dir.join("empty.example:5000/client.cert"), "x").unwrap();
+        assert!(from_dirs(&dirs, "empty.example:5000").unwrap_err().starts_with("missing key client.key"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

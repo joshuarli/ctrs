@@ -4,8 +4,9 @@
 //! dance, the token and manifest caches, digest verification, multiarch
 //! selection, blob resume over `Range`. The backend is h12tiny-client-sync
 //! 0.9.0 with explicit Graviola + platform trust roots (fails closed if the
-//! trust store is unreadable). No pool (every request pays TCP+TLS), no
-//! proxy, no automatic redirects — this module resolves them, at most five
+//! trust store is unreadable). A request that a proxy is set for goes
+//! through [`crate::http_client`]'s tunnel, with the same TLS settings.
+//! No pool (every request pays TCP+TLS), no automatic redirects — this module resolves them, at most five
 //! hops, dropping `Authorization` on every hop. The owner picked this
 //! transport for stack coherence over measured pull speed (see
 //! docs/evidence/registry.md; the previous incumbent, ureq with a Happy
@@ -20,6 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long a connection may take to be made, its TLS handshake included.
+const CONNECT: Duration = Duration::from_secs(15);
+
 /// How long one blocking body read may wait, before a stalled download
 /// is resumed from where it got to.
 const STALL: Duration = Duration::from_secs(60);
@@ -31,6 +35,7 @@ const STALL: Duration = Duration::from_secs(60);
 const ANSWER: Duration = Duration::from_secs(600);
 
 use crate::cancel::{Cancel, RegisteredBody};
+use crate::http_client::{HttpResponse, Outgoing, Proxies, ProxyUrl, SendError, TlsSettings, Tunnel};
 use crate::registry::Error;
 
 pub(crate) enum Body {
@@ -68,7 +73,7 @@ pub(crate) struct Response {
 }
 
 struct ResponseReader {
-    body: h12tiny_client_sync::ResponseBody,
+    body: HttpResponse,
     _registered: Option<RegisteredBody>,
 }
 
@@ -144,6 +149,10 @@ pub(crate) struct Transport(Arc<H12TinyClient>);
 
 pub(crate) struct H12TinyClient {
     client: h12tiny_client_sync::Client,
+    /// The same handshake settings, for a connection through a proxy; None
+    /// when the trust store cannot be read.
+    tls: Option<Arc<rustls::ClientConfig>>,
+    connect_timeout: Duration,
     /// How long one blocking body read may wait; blob downloads resume from
     /// where they stopped after a stall.
     stall: Duration,
@@ -175,15 +184,20 @@ impl std::fmt::Debug for Transport {
 
 impl Transport {
     pub fn send(&self, req: Request) -> Result<Response, Error> {
-        crate::registry::note_ignored_proxy(&req.url);
         h12tiny_send(&self.0, req)
+    }
+
+    fn with(tls: Option<rustls::ClientConfig>, connect_timeout: Duration, stall: Duration) -> Transport {
+        let mut client = h12tiny_client_sync::Client::builder().connect_timeout(connect_timeout).expect("connect timeout");
+        if let Some(tls) = &tls {
+            client = client.tls_config(tls.clone());
+        }
+        Transport(Arc::new(H12TinyClient { client: client.build(), tls: tls.map(Arc::new), connect_timeout, stall, answer: ANSWER }))
     }
 
     #[cfg(test)]
     pub fn test_h12tiny(stall: Duration) -> Transport {
-        let tls = h12tiny_client_sync::ClientTlsConfigBuilder::new().build().expect("system trust store loads");
-        let client = h12tiny_client_sync::Client::builder().connect_timeout(stall).expect("connect timeout").tls_config(tls).build();
-        Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
+        Transport::with(Some(TlsSettings::default().client_config().expect("system trust store loads")), stall, stall)
     }
 
     /// The shared transport; the trust store is read once. A store that
@@ -192,20 +206,15 @@ impl Transport {
     pub fn shared_h12tiny() -> Transport {
         static T: std::sync::OnceLock<Transport> = std::sync::OnceLock::new();
         T.get_or_init(|| {
-            let stall = STALL;
-            match h12tiny_client_sync::ClientTlsConfigBuilder::new().build() {
-                Ok(tls) => {
-                    let client = h12tiny_client_sync::Client::builder().connect_timeout(Duration::from_secs(15)).expect("connect timeout").tls_config(tls).build();
-                    Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
-                }
-                Err(e) => {
-                    eprintln!("ctrs: h12tiny trust store unavailable ({e}); HTTPS registry requests will fail");
-                    let client = h12tiny_client_sync::Client::builder().connect_timeout(Duration::from_secs(15)).expect("connect timeout").build();
-                    Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
-                }
-            }
+            let tls = TlsSettings::default().client_config().inspect_err(|e| eprintln!("ctrs: h12tiny trust store unavailable ({e}); HTTPS registry requests will fail"));
+            Transport::with(tls.ok(), CONNECT, STALL)
         })
         .clone()
+    }
+
+    /// A transport that trusts and presents what `settings` add.
+    pub fn with_tls(settings: &TlsSettings) -> Result<Transport, Error> {
+        Ok(Transport::with(Some(settings.client_config().map_err(Error::Http)?), CONNECT, STALL))
     }
 }
 
@@ -247,14 +256,20 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
 
         let failed = |e: h12tiny_client_sync::Error| match unreachable(method, &url, &e) {
             Some(chain) => Error::Unreachable(chain),
+            None if e.kind() == h12tiny_client_sync::ErrorKind::Tls || crate::http_client::tls_error(&e).is_some() => not_sent(method, &url, &crate::http_client::classify(e)),
             None => Error::from(e),
         };
-        let buffered = |builder: http::request::Builder, bytes: Vec<u8>| -> Result<http::Response<h12tiny_client_sync::ResponseBody>, Error> {
+        let route = Route::to(&url);
+        let buffered = |builder: http::request::Builder, bytes: Vec<u8>| -> Result<HttpResponse, Error> {
             let request = builder.body(bytes).map_err(|e| Error::Http(e.to_string()))?;
-            h12.client.request_with_timeout(request, Some(h12.answer)).map_err(failed)
+            if let Some(proxy) = route.proxy() {
+                let (head, bytes) = request.into_parts();
+                return route.send(h12, proxy, head, Outgoing::Bytes(&bytes), Some(h12.answer)).map_err(|e| not_sent(method, &url, &e));
+            }
+            h12.client.request_with_timeout(request, Some(h12.answer)).map(HttpResponse::direct).map_err(failed)
         };
 
-        let response = match &mut body {
+        let mut response = match &mut body {
             Body::Empty => buffered(builder, Vec::new())?,
             Body::Form(form) => {
                 let mut encoded = String::new();
@@ -281,14 +296,18 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
                     builder = builder.header(CONTENT_TYPE, *ct);
                 }
                 let request = builder.body(Upload { file, cancel: Cancel::current() }).map_err(|e| Error::Http(e.to_string()))?;
-                h12.client.request_streaming(request, len, None).map_err(failed)?
+                if let Some(proxy) = route.proxy() {
+                    let (head, mut upload) = request.into_parts();
+                    route.send(h12, proxy, head, Outgoing::Reader(&mut upload, len), None).map_err(|e| not_sent(method, &url, &e))?
+                } else {
+                    h12.client.request_streaming(request, len, None).map(HttpResponse::direct).map_err(failed)?
+                }
             }
         };
 
-        let status = response.status().as_u16();
-        let response_headers: Vec<(String, String)> = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or_default().to_owned())).collect();
+        let status = response.status;
         if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(location) = response_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone())
+            && let Some(location) = response.header("location").map(str::to_owned)
         {
             let new_url = resolve_redirect(&url, &location)?;
             // Never forward credentials across a redirect hop; the auth
@@ -306,11 +325,11 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
             continue;
         }
 
-        let mut body = response.into_body();
-        let _ = body.set_read_timeout(Some(h12.stall));
-        let registered = if body.is_complete() { None } else { Cancel::register_body(&body)? };
-        let reader = Box::new(ResponseReader { body, _registered: registered });
-        return Ok(Response { status, headers: response_headers, body: Some(reader) });
+        let headers = std::mem::take(&mut response.headers);
+        let _ = response.set_read_timeout(h12.stall);
+        let registered = if response.is_complete() { None } else { Cancel::register_body(&response)? };
+        let reader = Box::new(ResponseReader { body: response, _registered: registered });
+        return Ok(Response { status, headers, body: Some(reader) });
     }
     Err(Error::Http(format!("too many redirects (more than {H12_MAX_REDIRECTS})")))
 }
@@ -323,9 +342,14 @@ impl From<h12tiny_client_sync::Error> for Error {
 
 /// The request's host and port, as the dial needs them.
 fn url_host_port(url: &str) -> Option<(String, u16)> {
+    url_scheme_host_port(url).map(|(_, host, port)| (host, port))
+}
+
+fn url_scheme_host_port(url: &str) -> Option<(String, String, u16)> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let default = match scheme.to_ascii_lowercase().as_str() {
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
         "https" => 443,
         "http" => 80,
         _ => return None,
@@ -335,7 +359,69 @@ fn url_host_port(url: &str) -> Option<(String, u16)> {
         _ => (authority, default),
     };
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    Some((host.to_owned(), port))
+    Some((scheme, host.to_owned(), port))
+}
+
+/// Where a request's connection goes: to its URL's host, or to the proxy
+/// that the settings name for it.
+pub(crate) struct Route {
+    proxies: Proxies,
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl Route {
+    /// A URL without a host is left to the client to refuse.
+    pub(crate) fn to(url: &str) -> Route {
+        match url_scheme_host_port(url) {
+            Some((scheme, host, port)) => Route { proxies: crate::registry::proxies(&host), scheme, host, port },
+            None => Route { proxies: Proxies::none(), scheme: String::new(), host: String::new(), port: 0 },
+        }
+    }
+
+    pub(crate) fn proxy(&self) -> Option<&ProxyUrl> {
+        self.proxies.proxy_for(&self.scheme, &self.host, self.port).ok().flatten()
+    }
+
+    fn send(&self, h12: &H12TinyClient, proxy: &ProxyUrl, request: http::request::Parts, body: Outgoing<'_>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
+        let tls = h12.tls.as_ref().ok_or_else(|| SendError::Tls("the system trust store cannot be read".into()))?;
+        Tunnel { tls, connect_timeout: h12.connect_timeout }.send(proxy, request, body, &self.scheme, &self.host, self.port, timeout)
+    }
+}
+
+/// Go's words for a request that its proxy or its TLS handshake stopped, in
+/// moby's chain (see [`unreachable`]).
+fn not_sent(method: &str, url: &str, e: &SendError) -> Error {
+    let cause = match e {
+        SendError::ProxyConnect { host, port, cause } => {
+            let cause = match &**cause {
+                SendError::Connect(io) if lookup_failed(Some(io)) => format!("dial tcp: lookup {host}: no such host"),
+                SendError::Connect(io) => format!("dial tcp {host}:{port}: {}", dial_reason(Some(io)).map_or_else(|| io.to_string(), str::to_owned)),
+                other => handshake_words(other),
+            };
+            format!("proxyconnect tcp: {cause}")
+        }
+        SendError::ProxyRefused(Some(reason)) => reason.clone(),
+        SendError::Timeout => "i/o timeout".to_owned(),
+        other => handshake_words(other),
+    };
+    Error::Unreachable(format!("failed to do request: {} {url:?}: {cause}", go_method(method)))
+}
+
+/// Go's `crypto/tls` words where a person looks them up, else this
+/// program's own.
+fn handshake_words(e: &SendError) -> String {
+    let refused = match e {
+        SendError::NotTls => return "http: server gave HTTP response to HTTPS client".to_owned(),
+        SendError::RemoteAlert(116) => return "remote error: tls: certificate required".to_owned(),
+        SendError::UnknownAuthority => "certificate signed by unknown authority".to_owned(),
+        SendError::PlatformChainFailure(message) => message.clone(),
+        SendError::NameMismatch { host, dns, ips } => format!("certificate is valid for {}, not {host}", [dns.as_slice(), ips].concat().join(", ")),
+        SendError::LegacyCommonName | SendError::Validity { .. } => e.to_string(),
+        _ => return e.to_string(),
+    };
+    format!("tls: failed to verify certificate: x509: {refused}")
 }
 
 /// Go's `net/http` names a request's error with its method capitalized
@@ -424,7 +510,7 @@ mod tests {
     fn a_registry_that_does_not_answer_is_given_up_on() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = h12tiny_client_sync::Client::builder().build();
-        let t = Transport(Arc::new(H12TinyClient { client, stall: STALL, answer: Duration::from_millis(200) }));
+        let t = Transport(Arc::new(H12TinyClient { client, tls: None, connect_timeout: CONNECT, stall: STALL, answer: Duration::from_millis(200) }));
         let started = std::time::Instant::now();
         let url = format!("http://{}/v2/app/manifests/latest", silent.local_addr().unwrap());
         let Err(e) = t.send(Request::get(url)) else { panic!("it answered") };
@@ -457,9 +543,13 @@ mod tests {
             unreachable_chain("GET", "https://registry.example.invalid/v2/", ErrorKind::Connect, Some(&lookup)).unwrap(),
             r#"failed to do request: Get "https://registry.example.invalid/v2/": dial tcp: lookup registry.example.invalid: no such host"#
         );
-        // TLS keeps the transport's wording, not Go's crypto/tls and x509 text.
+        // TLS has words of its own.
         let tls = io::Error::other("invalid peer certificate");
         assert_eq!(unreachable_chain("HEAD", ref_url, ErrorKind::Tls, Some(&tls)), None);
+        assert_eq!(
+            not_sent("HEAD", ref_url, &SendError::UnknownAuthority).to_string(),
+            r#"failed to do request: Head "https://192.0.2.1/v2/library/app/manifests/latest": tls: failed to verify certificate: x509: certificate signed by unknown authority"#
+        );
         // And a port the URL names is the one Go prints.
         let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
         assert!(unreachable_chain("HEAD", "http://127.0.0.1:5000/v2/x/manifests/1", ErrorKind::Connect, Some(&refused)).unwrap().ends_with("dial tcp 127.0.0.1:5000: connect: connection refused"));

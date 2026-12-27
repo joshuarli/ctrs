@@ -55,13 +55,18 @@ impl TlsSettings {
         self.roots.len() > before
     }
 
+    /// Whether a handshake is the same without these settings.
+    pub fn adds_nothing(&self) -> bool {
+        self.verification == TlsVerification::System && self.roots.is_empty() && self.identities.is_empty()
+    }
+
     /// Offers `identity` to servers that ask for a client certificate,
     /// after those added before it.
     pub fn add_identity(&mut self, identity: ClientIdentity) {
         self.identities.push(identity);
     }
 
-    fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+    pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, String> {
         let mut builder = h12tiny_client_sync::ClientTlsConfigBuilder::new();
         match self.verification {
             TlsVerification::Skip => builder = builder.root_certificates(rustls::RootCertStore::empty()),
@@ -293,7 +298,7 @@ fn default_provider() -> Arc<CryptoProvider> {
 
 /// A proxy URL as Go's `url.Parse` reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProxyUrl {
+pub(crate) struct ProxyUrl {
     scheme: String,
     /// `URL.Host`: the name or bracketed address, and `:port` if given.
     host: String,
@@ -513,7 +518,7 @@ impl Proxies {
 
     /// `proxyForURL`: the proxy a request to `scheme://host:port` goes
     /// through, if any.
-    fn proxy_for(&self, scheme: &str, host: &str, port: u16) -> Result<Option<&ProxyUrl>, SendError> {
+    pub(crate) fn proxy_for(&self, scheme: &str, host: &str, port: u16) -> Result<Option<&ProxyUrl>, SendError> {
         let proxy = match scheme {
             "https" => self.https.as_ref(),
             "http" => {
@@ -616,10 +621,67 @@ enum Body {
     Proxied(ProxiedBody),
 }
 
+/// Ends a response's connection from another thread, whose read then fails.
+pub(crate) enum Shutdown {
+    Direct(h12tiny_client_sync::ResponseBodyShutdown),
+    Proxied(TcpStream),
+}
+
+impl std::fmt::Debug for Shutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shutdown")
+    }
+}
+
+impl Shutdown {
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        match self {
+            Shutdown::Direct(body) => body.shutdown(),
+            Shutdown::Proxied(socket) => socket.shutdown(std::net::Shutdown::Both),
+        }
+    }
+}
+
+/// What a request sends after its head.
+pub(crate) enum Outgoing<'a> {
+    Bytes(&'a [u8]),
+    /// So many bytes of a reader.
+    Reader(&'a mut dyn Read, u64),
+}
+
 impl HttpResponse {
     /// The first value of a header, by case-insensitive name.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn direct(response: http::Response<h12tiny_client_sync::ResponseBody>) -> HttpResponse {
+        let status = response.status();
+        let headers = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+        HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) }
+    }
+
+    /// Whether the body has been read to its end, or there is none.
+    pub(crate) fn is_complete(&self) -> bool {
+        match &self.body {
+            Body::Direct(body) => body.is_complete(),
+            Body::Proxied(body) => matches!(body.mode, BodyMode::Empty | BodyMode::Length(0) | BodyMode::Chunked { done: true, .. }),
+        }
+    }
+
+    /// Bounds each blocking read of the body.
+    pub(crate) fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        match &mut self.body {
+            Body::Direct(body) => body.set_read_timeout(Some(timeout)),
+            Body::Proxied(body) => body.stream.socket().set_read_timeout(Some(timeout)),
+        }
+    }
+
+    pub(crate) fn shutdown_handle(&self) -> io::Result<Shutdown> {
+        Ok(match &self.body {
+            Body::Direct(body) => Shutdown::Direct(body.shutdown_handle()?),
+            Body::Proxied(body) => Shutdown::Proxied(body.stream.socket().try_clone()?),
+        })
     }
 
     /// Every value of a header, in order.
@@ -972,17 +1034,28 @@ impl HttpClient {
                     }
                     Err(error) => return Err(error),
                 };
-                let status = response.status();
-                let headers = response.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
-                Ok(HttpResponse { status: status.as_u16(), reason: status.canonical_reason().unwrap_or(""), headers, body: Body::Direct(response.into_body()) })
+                Ok(HttpResponse::direct(response))
             }
-            Some(proxy) => self.send_proxied(proxy, built, &scheme, host, port, timeout),
+            Some(proxy) => {
+                let (head, body) = built.into_parts();
+                let tunnel = Tunnel { tls: &self.tls, connect_timeout: self.connect_timeout };
+                tunnel.send(proxy, head, Outgoing::Bytes(&body), &scheme, host, port, timeout)
+            }
         }
     }
+}
 
+/// What a connection through a proxy is made with.
+pub(crate) struct Tunnel<'a> {
+    pub(crate) tls: &'a Arc<rustls::ClientConfig>,
+    pub(crate) connect_timeout: Duration,
+}
+
+impl Tunnel<'_> {
     /// `Transport.dialConn` with a proxy, then the request on the
     /// connection it made.
-    fn send_proxied(&self, proxy: &ProxyUrl, request: http::Request<Vec<u8>>, scheme: &str, host: &str, port: u16, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
+    #[expect(clippy::too_many_arguments, reason = "the URL's parts, which the caller has at hand")]
+    pub(crate) fn send(&self, proxy: &ProxyUrl, request: http::request::Parts, body: Outgoing<'_>, scheme: &str, host: &str, port: u16, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
         let (proxy_host, proxy_port) = proxy.address();
         let unreachable = |cause: SendError| SendError::ProxyConnect { host: proxy_host.clone(), port: proxy_port, cause: Box::new(cause) };
         let tcp = connect_tcp(&proxy_host, proxy_port, self.connect_timeout).map_err(|e| unreachable(SendError::Connect(e)))?;
@@ -998,7 +1071,7 @@ impl HttpClient {
             if scheme == "https" {
                 stream = self.handshake(stream, host)?;
             }
-            return exchange(stream, request, Target::Origin, None, timeout);
+            return exchange(stream, request, body, Target::Origin, None, timeout);
         }
         let authorization = proxy.authorization();
         if scheme == "https" {
@@ -1016,16 +1089,16 @@ impl HttpClient {
                 return Err(SendError::ProxyRefused(reason));
             }
             stream = self.handshake(stream, host)?;
-            exchange(stream, request, Target::Origin, None, timeout)
+            exchange(stream, request, body, Target::Origin, None, timeout)
         } else {
-            exchange(stream, request, Target::Absolute, authorization, timeout)
+            exchange(stream, request, body, Target::Absolute, authorization, timeout)
         }
     }
 
     /// A TLS handshake over `stream` for `server`, within the connect
     /// timeout.
     fn handshake(&self, mut stream: Stream, server: &str) -> Result<Stream, SendError> {
-        let session = handshake(&self.tls, &mut stream, server, Some(Instant::now() + self.connect_timeout))?;
+        let session = handshake(self.tls, &mut stream, server, Some(Instant::now() + self.connect_timeout))?;
         Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(session, stream))))
     }
 }
@@ -1498,8 +1571,11 @@ const MAX_HEAD: usize = 64 * 1024;
 /// One request and its response head on `stream`, with the headers
 /// h12tiny-client-sync adds on a direct connection (`Host`,
 /// `Content-Length`, `Connection: close`) and a proxy's credentials last.
-fn exchange(mut stream: Stream, request: http::Request<Vec<u8>>, target: Target, authorization: Option<String>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
-    let (mut parts, body) = request.into_parts();
+fn exchange(mut stream: Stream, mut parts: http::request::Parts, body: Outgoing<'_>, target: Target, authorization: Option<String>, timeout: Option<Duration>) -> Result<HttpResponse, SendError> {
+    let length = match &body {
+        Outgoing::Bytes(bytes) => bytes.len() as u64,
+        Outgoing::Reader(_, length) => *length,
+    };
     let head_request = parts.method == http::Method::HEAD;
     if !parts.headers.contains_key(http::header::HOST) {
         let host = parts.uri.host().unwrap_or_default();
@@ -1511,7 +1587,7 @@ fn exchange(mut stream: Stream, request: http::Request<Vec<u8>>, target: Target,
         parts.headers.insert(http::header::HOST, http::HeaderValue::from_str(&value).map_err(|e| SendError::Other(e.to_string()))?);
     }
     if !parts.headers.contains_key(http::header::CONTENT_LENGTH) && !parts.headers.contains_key(http::header::TRANSFER_ENCODING) {
-        parts.headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(body.len()));
+        parts.headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(length));
     }
     if !parts.headers.contains_key(http::header::CONNECTION) {
         parts.headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
@@ -1531,10 +1607,18 @@ fn exchange(mut stream: Stream, request: http::Request<Vec<u8>>, target: Target,
         head.extend_from_slice(format!("Proxy-Authorization: {value}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    head.extend_from_slice(&body);
+    if let Outgoing::Bytes(bytes) = &body {
+        head.extend_from_slice(bytes);
+    }
     let deadline = timeout.map(|t| Instant::now() + t);
     let far = Instant::now() + Duration::from_secs(24 * 3600);
     stream.write_all_by(&head, deadline.unwrap_or(far))?;
+    if let Outgoing::Reader(reader, length) = body {
+        let sent = io::copy(&mut reader.take(length), &mut stream).and_then(|n| stream.flush().map(|()| n)).map_err(io_send_error)?;
+        if sent != length {
+            return Err(SendError::Other("the request's body ended before its length".to_owned()));
+        }
+    }
     let mut buffered = Vec::new();
     loop {
         let head = read_head(&mut stream, &mut buffered, deadline.unwrap_or(far))?;
@@ -1723,7 +1807,7 @@ impl Read for ProxiedBody {
     }
 }
 
-fn classify(error: h12tiny_client_sync::Error) -> SendError {
+pub(crate) fn classify(error: h12tiny_client_sync::Error) -> SendError {
     use h12tiny_client_sync::ErrorKind;
     if let Some(tls) = tls_error(&error) {
         return match classify_tls(tls) {
@@ -1768,7 +1852,7 @@ fn source_io(error: &h12tiny_client_sync::Error) -> Option<&io::Error> {
     std::error::Error::source(error)?.downcast_ref::<io::Error>()
 }
 
-fn tls_error(error: &h12tiny_client_sync::Error) -> Option<&rustls::Error> {
+pub(crate) fn tls_error(error: &h12tiny_client_sync::Error) -> Option<&rustls::Error> {
     let source = std::error::Error::source(error)?;
     if let Some(tls) = source.downcast_ref::<rustls::Error>() {
         return Some(tls);
@@ -1852,8 +1936,8 @@ mod tests {
         });
         let body = |expect_ok: bool| {
             let stream = Stream::Tcp(TcpStream::connect(("127.0.0.1", port)).unwrap());
-            let request = http::Request::builder().uri(format!("http://127.0.0.1:{port}/")).body(Vec::new()).unwrap();
-            let mut response = exchange(stream, request, Target::Origin, None, Some(Duration::from_secs(5))).unwrap();
+            let (request, ()) = http::Request::builder().uri(format!("http://127.0.0.1:{port}/")).body(()).unwrap().into_parts();
+            let mut response = exchange(stream, request, Outgoing::Bytes(&[]), Target::Origin, None, Some(Duration::from_secs(5))).unwrap();
             let mut text = Vec::new();
             let read = response.read_to_end(&mut text);
             assert_eq!(read.is_ok(), expect_ok);

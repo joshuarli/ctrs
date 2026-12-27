@@ -542,6 +542,11 @@ fn info(req: &Request, engine: &Engine) -> Value {
         let mirrors = engine.registry_mirrors.as_slice();
         v["RegistryConfig"] = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
     }
+    let proxies = super::proxy::effective();
+    let shown = |url: Option<String>| url.map(super::proxy::masked).unwrap_or_default();
+    v["HttpProxy"] = shown(proxies.http).into();
+    v["HttpsProxy"] = shown(proxies.https).into();
+    v["NoProxy"] = proxies.no_proxy.join(",").into();
     if req.api_at_least("1.49") {
         v["FirewallBackend"] = json!({"Driver": "nftables"});
     }
@@ -2087,7 +2092,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         Err(e) => {
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
-            if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown().as_deref()) {
+            if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown(&reference.registry).as_deref()) {
                 message = format!("{why} ({message})");
             }
             Err((500, message))
@@ -2168,6 +2173,7 @@ fn pull_hint(e: &ctrs_image::registry::Error, registry: &str, proxy: Option<&str
             let timeout = m.contains("timeout") || m.contains("timed out");
             let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"].iter().any(|w| m.contains(w));
             Some(match proxy {
+                Some(p) if m.contains("proxy authentication required") => format!("the proxy {p} asked for a login: put it in the proxy address, http://user:password@host:port"),
                 Some(p) if refused => format!("the proxy {p} refused the connection or closed it: is it running?"),
                 Some(p) if timeout => format!("no answer from the proxy {p}"),
                 Some(p) if lookup => format!("couldn't look up the proxy {p}"),

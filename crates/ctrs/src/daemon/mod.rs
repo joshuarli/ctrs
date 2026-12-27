@@ -431,6 +431,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         }
     }
     ctrs_image::set_proxy_source(proxy::for_registry);
+    ctrs_image::set_certificate_source(crate::docker_client::certs::of_registry);
     // The managed BuildKit stops itself when builds have been idle a while.
     builder::watch(engine.clone());
     let on_signal = engine.clone();

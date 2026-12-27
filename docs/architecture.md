@@ -103,7 +103,7 @@ Every process the engine or its CLI spawns, and what to make of it. Test-only sp
 | `guest.rs` | `/usr/bin/tar` | unpacks the packed 1 TiB `data.img.tgz` template (holes preserved as sparse) | OS helper; fails loudly if missing |
 | `ports.rs` | `/usr/sbin/lsof` | names the non-ctrs process holding a published port, in the "already allocated" error message | macOS integration; absence just drops the detail |
 | `ports.rs` | `/bin/launchctl` | `getenv SSH_AUTH_SOCK` when the daemon wasn't started from a shell that has it | macOS integration; `SSH_AUTH_SOCK` env takes precedence |
-| `proxy.rs` | `/usr/sbin/scutil --proxy` | macOS proxy settings for registry pulls | macOS integration; absence = no proxy |
+| `proxy.rs` | `/usr/sbin/scutil --proxy` | macOS proxy settings for registry requests | macOS integration; absence = no proxy |
 | `ctrs-vmm` (`process.rs`) | `ctrs-init` (the initrd) | Linux host: the guest agent as a root child process | own runtime, not a delegation |
 
 Nothing spawns `git`, `curl`, `ruby`, `python3`, `open`, `find`, or a shell to *do the engine's work*; shelling out is not a control path. The remaining delegations are: (1) Docker's CLI for Docker's commands, (2) optional macOS system-info probes that degrade gracefully, (3) `ps` for process state, (4) e2fsck for the offline data disk check and repair. There is exactly one privileged external command surface (`ctrs-init` on Linux, by design).
