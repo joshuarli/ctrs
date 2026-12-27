@@ -165,7 +165,8 @@ For a registry whose certificate the system does not trust, put the
 authority's certificate at `/etc/docker/certs.d/HOST:PORT/ca.crt`, as for
 Docker; a `client.cert` and `client.key` beside it are presented to a registry
 that asks for them. On a Mac `~/.docker/certs.d` is read too. The files are
-read at each pull and push, so the daemon needs no restart.
+read at each pull and push, so the daemon needs no restart. A certificate that
+the registry signed itself works too: `ca.crt` is then a copy of it.
 
 ### The ctrs-client link
 

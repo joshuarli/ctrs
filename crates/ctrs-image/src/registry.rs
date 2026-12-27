@@ -2845,14 +2845,48 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
 -----END PRIVATE KEY-----
 ";
 
-    /// A registry with a company's own certificate, and what it names for
-    /// its tokens or blobs, is trusted by the certificates kept for that
-    /// registry, and by no other's.
-    #[test]
-    fn a_registrys_own_certificates_hold_for_what_it_is_asked() {
+    /// `localhost`'s certificate that nobody else signed, one that ended in
+    /// 2021, and their keys, as `openssl req -x509` makes them.
+    const SELF_SIGNED: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCAUmgAwIBAgIUOxACnV71bZBHGLmaQV+rNPe2FoEwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQY3RycyB0ZXN0IHNlcnZlcjAgFw0yNjEyMjcwODA4MTBaGA8y
+MTI2MTIwMzA4MDgxMFowGzEZMBcGA1UEAwwQY3RycyB0ZXN0IHNlcnZlcjBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABETYRQVHLvoiJxJ8pJ4woMugDnyahZhY29jc
+8qjymyix6Beu0TlnDzhBoEFkdMJkDWJH0qoZRnLLSK0HSddgqdijaTBnMB0GA1Ud
+DgQWBBQUP1WemnXSXQhMmm8THeBUZrQUgDAfBgNVHSMEGDAWgBQUP1WemnXSXQhM
+mm8THeBUZrQUgDAPBgNVHRMBAf8EBTADAQH/MBQGA1UdEQQNMAuCCWxvY2FsaG9z
+dDAKBggqhkjOPQQDAgNHADBEAiB0m1bQjR/sdVhTRzZZDNtVvOvyNk2BD49SsVIw
+3ZczyAIgFXHocG0QGWZNqPuUVHsY9FgdwRDePo1d2IxVdR7uzFk=
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYwy3IEr377r/lP+w
+mIPQewzLS9gsrbU+i3Nh67RjHTShRANCAARE2EUFRy76IicSfKSeMKDLoA58moWY
+WNvY3PKo8psosegXrtE5Zw84QaBBZHTCZA1iR9KqGUZyy0itB0nXYKnY
+-----END PRIVATE KEY-----
+";
+    const ENDED: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCCAQ2gAwIBAgIBATAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1jdHJzIHRl
+c3Qgb2xkMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowGDEWMBQGA1UE
+AwwNY3RycyB0ZXN0IG9sZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGcK6NWp
+FYAwp/PM8NKFMScBzyJorJtsYaO8Ra4Fr78JF5PvBCgeUByojggCrxeCTAyLUjDX
+gT19PDnQvB7/0MGjSDBGMA8GA1UdEwEB/wQFMAMBAf8wFAYDVR0RBA0wC4IJbG9j
+YWxob3N0MB0GA1UdDgQWBBQ8yfKM5TLjF3nBinv8C1gGu6bEejAKBggqhkjOPQQD
+AgNHADBEAiBibxcH4+RUG170rorR10T4AKl0tGSfB0S3w7IPK40RzQIgHvNyhPhG
+3yM/MHfXhi0X/MoQZ44/O86fMXIs4MEOQ8k=
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxZfRqabkXN7lwFB3
+LNgrjsXjnyh5hNm7aLwMSaZ9cpahRANCAARnCujVqRWAMKfzzPDShTEnAc8iaKyb
+bGGjvEWuBa+/CReT7wQoHlAcqI4IAq8XgkwMi1Iw14E9fTw50Lwe/9DB
+-----END PRIVATE KEY-----
+";
+
+    /// Answers every request on this machine's `localhost` with `hi`, as the
+    /// server that `pem` holds the certificate and the key of.
+    fn serve_tls(pem: &str) -> String {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let chain = vec![CertificateDer::from_pem_slice(LEAF.as_bytes()).unwrap()];
-        let key = PrivateKeyDer::from_pem_slice(LEAF_KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap();
         let provider = TlsSettings::default().client_config().unwrap().crypto_provider().clone();
         let server = std::sync::Arc::new(rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2870,12 +2904,37 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
                 let _ = tls.flush();
             }
         });
+        url
+    }
+
+    fn trusting(roots: &str) -> TlsSettings {
+        let mut settings = TlsSettings::default();
+        assert!(settings.append_roots_pem(roots.as_bytes()));
+        settings
+    }
+
+    /// What Docker's documentation has a person make for a registry of their
+    /// own: one certificate, which the registry shows and `ca.crt` holds.
+    #[test]
+    fn a_servers_own_certificate_is_trusted_where_it_is_given() {
+        let ask = |url: String, roots: &str| Transport::with_tls(&trusting(roots)).unwrap().send(Request::get(url)).map(|r| r.text(10).unwrap()).map_err(|e| e.to_string());
+        assert_eq!(ask(serve_tls(SELF_SIGNED), SELF_SIGNED).unwrap(), "hi");
+        let other = ask(serve_tls(SELF_SIGNED), ENDED).unwrap_err();
+        assert!(other.ends_with("x509: certificate signed by unknown authority"), "{other}");
+        let ended = ask(serve_tls(ENDED), ENDED).unwrap_err();
+        assert!(ended.contains("x509: ") && ended.contains("expired at 1609459200"), "{ended}");
+        let by_address = ask(serve_tls(SELF_SIGNED).replace("localhost", "127.0.0.1"), SELF_SIGNED).unwrap_err();
+        assert!(by_address.ends_with("certificate is valid for localhost, not 127.0.0.1"), "{by_address}");
+    }
+
+    /// A registry with a company's own certificate, and what it names for
+    /// its tokens or blobs, is trusted by the certificates kept for that
+    /// registry, and by no other's.
+    #[test]
+    fn a_registrys_own_certificates_hold_for_what_it_is_asked() {
+        let url = serve_tls(&format!("{LEAF}{LEAF_KEY}"));
         set_certificate_source(|host| match host {
-            "own.example:5000" => {
-                let mut settings = TlsSettings::default();
-                assert!(settings.append_roots_pem(AUTHORITY.as_bytes()));
-                Ok(Some(settings))
-            }
+            "own.example:5000" => Ok(Some(trusting(AUTHORITY))),
             "broken.example" => Err("missing key client.key".into()),
             _ => Ok(None),
         });

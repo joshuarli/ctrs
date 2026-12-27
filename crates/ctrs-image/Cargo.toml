@@ -16,6 +16,8 @@ sha2 = "0.11"
 tar = "0.4"
 # Published 0.9.0 plus the response-body shutdown handle used by pull cancellation.
 h12tiny-client-sync = { git = "https://github.com/laputa-systems/smolith", rev = "a624e7456809afeb2231e02c85ae2f3672328581", default-features = false, features = ["tls"] }
+# The same source as the client's: the system's roots, to add a registry's own to.
+h12tiny-tls-system = { git = "https://github.com/laputa-systems/smolith", rev = "a624e7456809afeb2231e02c85ae2f3672328581" }
 http = { version = "1.5.0" }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 
