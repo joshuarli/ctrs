@@ -431,6 +431,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         }
     }
     ctrs_image::set_proxy_source(proxy::for_registry);
+    ctrs_image::set_certificate_source(crate::docker_client::certs::of_registry);
     // The managed BuildKit stops itself when builds have been idle a while.
     builder::watch(engine.clone());
     let on_signal = engine.clone();
@@ -456,10 +457,12 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         // Bounded concurrency, counted from accept to thread end.
-        if API_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= API_MAX_CONNECTIONS {
-            API_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            drop(conn);
+        let open = API_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if open >= API_MAX_CONNECTIONS {
             diag::warn!("api connection refused at the limit", limit = API_MAX_CONNECTIONS);
+        }
+        if open >= API_MAX_CONNECTIONS + API_REFUSALS {
+            API_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         let engine = engine.clone();
@@ -477,7 +480,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
                 },
                 None => None,
             };
-            let _ = api::serve(conn, engine);
+            let _ = if open < API_MAX_CONNECTIONS { api::serve(conn, engine) } else { api::refuse(conn, API_MAX_CONNECTIONS) };
         });
         if let Err(e) = spawned {
             API_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -487,9 +490,14 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// The API's connection admission cap. Beyond it, a new connection is
-/// closed immediately; the client sees EOF, never a corrupted response.
-const API_MAX_CONNECTIONS: u64 = 256;
+/// The most connections the API serves at once, each on a thread with a few
+/// descriptors (on a Mac the daemon has 10240, and four or five more go to
+/// each relayed connection). `docker compose up`, `docker compose logs -f`
+/// and `docker stats` each hold one for every container.
+const API_MAX_CONNECTIONS: u64 = 1024;
+/// How many more are told so at once. Any beyond them are closed without a
+/// word: the client sees EOF, never a corrupted response.
+const API_REFUSALS: u64 = 64;
 static API_CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Releases one admission slot when the connection thread ends.

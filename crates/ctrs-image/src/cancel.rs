@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use h12tiny_client_sync::{ResponseBody, ResponseBodyShutdown};
+use crate::http_client::{HttpResponse, Shutdown};
 
 /// The cancel switch of a pull or a push. Clones share it.
 #[derive(Debug, Clone, Default)]
@@ -20,7 +20,7 @@ pub struct Cancel(Arc<Inner>);
 #[derive(Debug, Default)]
 struct Inner {
     cancelled: AtomicBool,
-    bodies: Mutex<Vec<Arc<ResponseBodyShutdown>>>,
+    bodies: Mutex<Vec<Arc<Shutdown>>>,
 }
 
 thread_local! {
@@ -53,7 +53,7 @@ impl Cancel {
         CURRENT.with(|current| current.borrow().clone())
     }
 
-    pub(crate) fn register_body(body: &ResponseBody) -> io::Result<Option<RegisteredBody>> {
+    pub(crate) fn register_body(body: &HttpResponse) -> io::Result<Option<RegisteredBody>> {
         let Some(cancel) = Cancel::current() else {
             return Ok(None);
         };
@@ -90,7 +90,7 @@ impl Cancel {
 
 pub(crate) struct RegisteredBody {
     cancel: Cancel,
-    shutdown: Arc<ResponseBodyShutdown>,
+    shutdown: Arc<Shutdown>,
 }
 
 impl Drop for RegisteredBody {

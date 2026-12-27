@@ -13,6 +13,7 @@ use crate::cancel::Cancel;
 use crate::tags::{next_link, version_order};
 use crate::reference::Reference;
 use crate::store::{Image, Layer, OCI_INDEX, OCI_MANIFEST, RunConfig, Store, sha256_digest};
+use crate::http_client::{Proxies, TlsSettings};
 use crate::transport::{Body, Request, Transport, with_query};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
@@ -46,6 +47,8 @@ pub enum Error {
     /// The request never reached the registry, in the words moby's
     /// containerd resolver uses (`failed to do request: Head "URL": ...`).
     Unreachable(String),
+    /// The registry's certificate directory cannot be used.
+    Certificates(String),
     /// The registry's `/v2/` answered a login with `status`, not 200.
     LoginRefused { url: String, status: u16 },
     Io(io::Error),
@@ -68,7 +71,7 @@ impl fmt::Display for Error {
                 write!(f, "no {wanted} image; available: {}", available.join(", "))
             }
             Error::Manifest(e) => write!(f, "unexpected manifest: {e}"),
-            Error::NotFound(e) | Error::Unresolved(e) | Error::Unreachable(e) => write!(f, "{e}"),
+            Error::NotFound(e) | Error::Unresolved(e) | Error::Unreachable(e) | Error::Certificates(e) => write!(f, "{e}"),
             Error::NoBasicCredentials => write!(f, "authorization failed: no basic auth credentials"),
             Error::CredentialsRefused => write!(f, "unauthorized: incorrect username or password"),
             Error::LoginRefused { url, status } => write!(f, "login attempt to {url} failed with status: {status} {}", status_text(*status)),
@@ -311,6 +314,9 @@ impl Credentials {
 #[derive(Debug)]
 pub struct Client {
     transport: Transport,
+    /// The transports of the registries asked so far that the program has
+    /// certificates for.
+    own: Mutex<HashMap<String, Transport>>,
     credentials: Option<Credentials>,
     mirrors: RegistryMirrors,
     endpoint: Option<String>,
@@ -363,17 +369,37 @@ impl Default for Client {
     }
 }
 
-/// Where the program decides the proxy: `None` leaves the transport's
-/// default handling, `Some(None)` is no proxy, `Some(Some((url, skip)))` a
-/// proxy and the hosts that bypass it. The registry transport applies no
-/// proxy settings; a program whose source names a proxy for a request is
-/// told so once.
-pub type ProxySource = fn() -> Option<Option<(String, Vec<String>)>>;
+/// Where the program keeps its proxy settings, read for each request.
+pub type ProxySource = fn() -> Proxies;
 static PROXY_SOURCE: std::sync::OnceLock<ProxySource> = std::sync::OnceLock::new();
 
 /// Called once by the daemon, so every client follows its proxy settings.
 pub fn set_proxy_source(f: ProxySource) {
     let _ = PROXY_SOURCE.set(f);
+}
+
+/// The certificates that the program has for the registry `host[:port]`:
+/// authorities trusted besides the system's, and its own to present.
+pub type CertificateSource = fn(&str) -> Result<Option<TlsSettings>, String>;
+static CERTIFICATE_SOURCE: std::sync::OnceLock<CertificateSource> = std::sync::OnceLock::new();
+
+/// Called once by the daemon, so every client finds the certificates.
+pub fn set_certificate_source(f: CertificateSource) {
+    let _ = CERTIFICATE_SOURCE.set(f);
+}
+
+/// The proxies a request to `host` may go through: none for a registry on
+/// this machine, whatever its name.
+pub(crate) fn proxies(host: &str) -> Proxies {
+    match PROXY_SOURCE.get() {
+        Some(source) if !crate::reference::is_local(host) => source(),
+        _ => Proxies::none(),
+    }
+}
+
+/// Whether a request for `url` goes through a proxy.
+pub fn goes_through_proxy(url: &str) -> bool {
+    crate::transport::Route::to(url).proxy().is_some()
 }
 
 /// The authority part of an absolute http(s) URL, without userinfo.
@@ -399,37 +425,12 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
         && host_of(realm).is_some_and(|h| crate::reference::is_local(&h))
 }
 
-/// The process's one transport, shared so a pull's connections are made
-/// once each. The h12tiny backend keeps no pool (every request pays
-/// TCP+TLS), so there is nothing to rebuild when the proxy settings
-/// change: they are not applied at all.
+/// The process's one transport. The h12tiny backend keeps no pool (every
+/// request pays TCP+TLS), so there is nothing to rebuild when the proxy
+/// settings change.
 fn shared_transport() -> Transport {
     static T: std::sync::OnceLock<Transport> = std::sync::OnceLock::new();
     T.get_or_init(Transport::shared_h12tiny).clone()
-}
-
-/// Warns, once, that a request the proxy source sends through a proxy goes
-/// direct: the transport applies no proxy settings.
-pub(crate) fn note_ignored_proxy(url: &str) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if WARNED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    if PROXY_SOURCE.get().is_some_and(|source| proxy_for(source(), url)) && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!("ctrs: the registry transport has no proxy support; ignoring the proxy settings");
-    }
-}
-
-/// Whether a proxy source's answer sends a request for `url` through a proxy.
-fn proxy_for(answer: Option<Option<(String, Vec<String>)>>, url: &str) -> bool {
-    let Some(Some((_, bypass))) = answer else { return false };
-    let Some(host) = host_of(url) else { return true };
-    let host = host.to_ascii_lowercase();
-    !bypass.iter().any(|entry| {
-        let entry = entry.trim().to_ascii_lowercase();
-        let domain = entry.trim_start_matches('*').trim_start_matches('.');
-        entry == "*" || (!domain.is_empty() && (host == domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))))
-    })
 }
 
 /// Bearer tokens (and Basic answers) by registry, repository, actions and
@@ -550,7 +551,7 @@ fn stale(e: &Error) -> bool {
 
 impl Client {
     pub fn new() -> Client {
-        Client { transport: shared_transport(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: shared_transport(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     pub fn with_mirrors(mut self, mirrors: RegistryMirrors) -> Client {
@@ -567,7 +568,28 @@ impl Client {
     }
 
     fn mirror_client(&self, mirror: &str) -> Client {
-        Client { transport: self.transport.clone(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
+        Client { transport: self.transport.clone(), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: Some(mirror.to_owned()) }
+    }
+
+    /// Sends a request that `registry` is asked for, or that it sent this
+    /// client to: a token's realm, a blob's storage. Its certificates hold
+    /// for these too, as in Docker, and are read once per client.
+    fn send(&self, registry: &str, req: Request) -> Result<crate::transport::Response, Error> {
+        let Some(source) = CERTIFICATE_SOURCE.get().filter(|_| registry != "docker.io") else { return self.transport.send(req) };
+        let host = registry.split_once("://").map_or(registry, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let known = self.own.lock().unwrap_or_else(|e| e.into_inner()).get(host).cloned();
+        let transport = match known {
+            Some(transport) => transport,
+            None => {
+                let transport = match source(host).map_err(Error::Certificates)? {
+                    Some(settings) => Transport::with_tls(&settings)?,
+                    None => self.transport.clone(),
+                };
+                self.own.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), transport.clone());
+                transport
+            }
+        };
+        transport.send(req)
     }
 
     /// Who the tokens are for: a fingerprint of the credentials, so one
@@ -1075,7 +1097,7 @@ impl Client {
             if let Some(a) = auth {
                 req = req.header("Authorization", a);
             }
-            self.transport.send(req)
+            self.send(self.registry_key(r), req)
         })?;
         ok(resp, url)
     }
@@ -1091,7 +1113,7 @@ impl Client {
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
-                self.transport.send(req)
+                self.send(self.registry_key(r), req)
             };
             match send() {
                 Err(e) if stale(&e) => send(),
@@ -1175,7 +1197,7 @@ impl Client {
             if let Some(s) = scope {
                 form.push(("scope".to_owned(), s.to_owned()));
             }
-            self.transport.send(Request { method: "POST", url: realm.clone(), headers: Vec::new(), body: Body::Form(form) })?
+            self.send(registry, Request { method: "POST", url: realm.clone(), headers: Vec::new(), body: Body::Form(form) })?
         } else {
             let query: Vec<(&str, &str)> = scope.into_iter().map(|s| ("scope", s)).chain((!service.is_empty()).then_some(("service", service))).chain(creds.map(|c| ("account", c.username.as_str()))).collect();
             let url = with_query(realm, &query);
@@ -1185,7 +1207,7 @@ impl Client {
             {
                 req = req.header("Authorization", b);
             }
-            self.transport.send(req)?
+            self.send(registry, req)?
         };
         let status = resp.status;
         if status == 401 || status == 403 {
@@ -1301,14 +1323,14 @@ impl Client {
         let host = if host.is_empty() || host == "index.docker.io" || host == "docker.io" { "registry-1.docker.io" } else { host };
         let base = format!("{}://{host}", if crate::reference::is_local(host) { "http" } else { "https" });
         let url = format!("{base}/v2/");
-        let resp = self.transport.send(Request::get(url.clone()))?;
+        let resp = self.send(host, Request::get(url.clone()))?;
         match resp.status {
             200 => Ok(()),
             401 => {
                 let challenge = resp.header("www-authenticate").unwrap_or_default().to_owned();
                 if challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic")) {
                     let (auth, _) = self.answer(&challenge, "", host)?;
-                    let again = self.transport.send(Request::get(url.clone()).header("Authorization", auth))?;
+                    let again = self.send(host, Request::get(url.clone()).header("Authorization", auth))?;
                     return match again.status {
                         200 => Ok(()),
                         status => Err(Error::LoginRefused { url, status }),
@@ -1374,7 +1396,7 @@ impl Client {
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
-                self.transport.send(req)
+                self.send(&target.registry, req)
             })?;
             if let Some(n) = note.take() {
                 progress(n);
@@ -1391,7 +1413,7 @@ impl Client {
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
-                self.transport.send(req)
+                self.send(&target.registry, req)
             })?;
             let started = ok(started, &start_url)?;
             let location = started.header("location").unwrap_or_default().to_owned();
@@ -1403,7 +1425,7 @@ impl Client {
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
-                self.transport.send(req)
+                self.send(&target.registry, req)
             })?;
             ok(put, &put_url)?;
             said(PushProgress::Pushed { digest: digest.clone() });
@@ -1422,7 +1444,7 @@ impl Client {
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
-                self.transport.send(req)
+                self.send(&target.registry, req)
             })?;
             ok(put, &url)?;
             named = Some((digest, m.bytes.len() as u64));
@@ -1687,19 +1709,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_proxy_the_source_names_for_the_request_is_reported_ignored() {
-        let url = "https://registry-1.docker.io/v2/";
-        let proxy = |bypass: &[&str]| Some(Some(("http://proxy.corp:3128".to_owned(), bypass.iter().map(|s| (*s).to_owned()).collect())));
-        assert!(!proxy_for(None, url), "the transport's default handling");
-        assert!(!proxy_for(Some(None), url), "a source that names no proxy, as an empty environment gives");
-        assert!(proxy_for(proxy(&[]), url));
-        assert!(proxy_for(proxy(&["localhost", "docker.io.example", "registry-1.docker"]), url));
-        for bypass in ["*", "registry-1.docker.io", "Docker.IO", ".docker.io", "*.docker.io"] {
-            assert!(!proxy_for(proxy(&["localhost", bypass]), url), "{bypass} bypasses the proxy");
-        }
-    }
-
-    #[test]
     fn platform_aliases_normalize() {
         for (given, want) in [
             ("linux/amd64", Platform { os: "linux".into(), architecture: "amd64".into() }),
@@ -1950,7 +1959,7 @@ mod tests {
     }
 
     fn test_client() -> Client {
-        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
+        Client { transport: Transport::test_h12tiny(Duration::from_millis(300)), own: Mutex::default(), credentials: None, mirrors: RegistryMirrors::default(), endpoint: None }
     }
 
     fn blob() -> (Vec<u8>, String) {
@@ -2801,5 +2810,87 @@ mod tests {
         assert_eq!(puts[0].2, std::fs::read(store.blob_path(&own).unwrap()).unwrap());
         assert!(one_platform.load(std::sync::atomic::Ordering::Relaxed), "the push says it sent one platform");
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    /// An authority of this test's, and `localhost`'s certificate from it.
+    const AUTHORITY: &str = "-----BEGIN CERTIFICATE-----
+MIIBhTCCASugAwIBAgIUBKmnViTMt5mZZgHyUuJzOP+ebGgwCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMY3RycyB0ZXN0IENBMCAXDTI2MTIyNzA3NDYxMFoYDzIxMjYx
+MjAzMDc0NjEwWjAXMRUwEwYDVQQDDAxjdHJzIHRlc3QgQ0EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQkiGBGhFfCq0yKlCmOSnDrVYjkVnqxxPT/vyKezBre6mKt
+46lCtZOhF/qoJ306Wqi1yy5gsTWTftO87nla/98Eo1MwUTAdBgNVHQ4EFgQUVxD6
+QaP7GYQg7tB7nkqKnhGzK6AwHwYDVR0jBBgwFoAUVxD6QaP7GYQg7tB7nkqKnhGz
+K6AwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBsCM9+0P6GS2eu
+iCbT66vDk21XKM5c9zp2HoVyP7To5QIhAIjH39bOpnT1iWQ2VOK/hRRtTQz3GSN+
+2wT40ubevyMz
+-----END CERTIFICATE-----
+";
+    const LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIULpjR6Y1/eHG1dd6lNfdM1PGQQKcwCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMY3RycyB0ZXN0IENBMCAXDTI2MTIyNzA3NDYxMFoYDzIxMjYx
+MjAzMDc0NjEwWjAUMRIwEAYDVQQDDAljdHJzIHRlc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATZnppwPmLSie3+f57HKC9t5HfPIj4uXB5cU6BwNBbD3AxgnODN
+xib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFxo4GDMIGAMBQGA1UdEQQNMAuCCWxv
+Y2FsaG9zdDAJBgNVHRMEAjAAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcD
+AjAdBgNVHQ4EFgQUWAOxLzOL2Or+rI2ErTa1yKpnW0IwHwYDVR0jBBgwFoAUVxD6
+QaP7GYQg7tB7nkqKnhGzK6AwCgYIKoZIzj0EAwIDSAAwRQIhAPv/LstrkypIPeun
+poqCi2WSdYk5SXpwvNt/mAAsZHONAiBgalp5ajSftcbjXU6wZFe1O294pTPE9Qy2
+/ie3ULW3yw==
+-----END CERTIFICATE-----
+";
+    const LEAF_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNTRKrq2wsnJaRLft
+aJb85qFG0ZPgFThhM4qHC1oz3eWhRANCAATZnppwPmLSie3+f57HKC9t5HfPIj4u
+XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
+-----END PRIVATE KEY-----
+";
+
+    /// A registry with a company's own certificate, and what it names for
+    /// its tokens or blobs, is trusted by the certificates kept for that
+    /// registry, and by no other's.
+    #[test]
+    fn a_registrys_own_certificates_hold_for_what_it_is_asked() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let chain = vec![CertificateDer::from_pem_slice(LEAF.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(LEAF_KEY.as_bytes()).unwrap();
+        let provider = TlsSettings::default().client_config().unwrap().crypto_provider().clone();
+        let server = std::sync::Arc::new(rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://localhost:{}/token", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server.clone()).unwrap(), tcp);
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+        set_certificate_source(|host| match host {
+            "own.example:5000" => {
+                let mut settings = TlsSettings::default();
+                assert!(settings.append_roots_pem(AUTHORITY.as_bytes()));
+                Ok(Some(settings))
+            }
+            "broken.example" => Err("missing key client.key".into()),
+            _ => Ok(None),
+        });
+        let client = Client::new();
+        let get = |registry: &str| client.send(registry, Request::get(url.clone()));
+        for registry in ["own.example:5000", "https://own.example:5000/prefix/"] {
+            assert_eq!(get(registry).unwrap().text(10).unwrap(), "hi", "{registry}");
+        }
+        for registry in ["own.example", "docker.io"] {
+            let Err(e) = get(registry) else { panic!("{registry} trusts it") };
+            // A Mac's own check says first that the certificate holds for too long.
+            let words = if cfg!(target_os = "macos") { "certificate is not standards compliant" } else { "tls: failed to verify certificate: x509: certificate signed by unknown authority" };
+            assert!(e.to_string().contains(words), "{e}");
+        }
+        let Err(e) = get("broken.example") else { panic!("its certificates were left out") };
+        assert_eq!(e.to_string(), "missing key client.key");
     }
 }

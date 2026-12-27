@@ -32,6 +32,35 @@ pub fn serve(mut stream: UnixStream, engine: Arc<Engine>) -> io::Result<()> {
     result
 }
 
+fn ping(method: &str, w: &mut UnixStream) -> io::Result<()> {
+    // Builder-Version 2: BuildKit inside the engine — the
+    // h2c /grpc + /session endpoints of buildgrpc.rs front the
+    // managed builder's buildkitd for the docker driver.
+    let headers = "Builder-Version: 2\r\nCache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nSwarm: inactive\r\n";
+    http::respond_with(w, 200, "text/plain; charset=utf-8", headers, if method == "HEAD" { b"" } else { b"OK" })
+}
+
+/// Answers a connection's first request that the engine serves `limit` of
+/// them already, and closes it. A ping is answered: without the version in
+/// it, docker says of what it asks next that the engine is too old.
+pub fn refuse(mut stream: UnixStream, limit: u64) -> io::Result<()> {
+    let mut w = stream.try_clone()?;
+    let request = http::read_request(&mut BufReader::new(stream.try_clone()?), &mut w, |_, _| true);
+    let refused = request.and_then(|req| {
+        let Some(req) = req else { return Ok(()) };
+        http::close_after_answer();
+        if req.path == "/_ping" {
+            return ping(&req.method, &mut w);
+        }
+        if req.method == "HEAD" {
+            return http::head_only(&mut w, 503, "");
+        }
+        http::error(&mut w, 503, &format!("the engine serves {limit} connections at most, and all are in use: end some, such as followed logs or docker stats, and try again"))
+    });
+    http::lingering_close(&mut stream);
+    refused
+}
+
 fn serve_requests(stream: &UnixStream, engine: Arc<Engine>) -> io::Result<()> {
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream.try_clone()?);
@@ -164,11 +193,7 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
     }
     match (m, p) {
         ("GET" | "HEAD", "/_ping") => {
-            // Builder-Version 2: BuildKit inside the engine — the
-            // h2c /grpc + /session endpoints of buildgrpc.rs front the
-            // managed builder's buildkitd for the docker driver.
-            let headers = "Builder-Version: 2\r\nCache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nSwarm: inactive\r\n";
-            http::respond_with(w, 200, "text/plain; charset=utf-8", headers, if m == "HEAD" { b"" } else { b"OK" })?;
+            ping(m, w)?;
             return Ok(Next::KeepAlive);
         }
         ("GET", "/version") => return reply(w, Ok(version()), 200),
@@ -517,6 +542,11 @@ fn info(req: &Request, engine: &Engine) -> Value {
         let mirrors = engine.registry_mirrors.as_slice();
         v["RegistryConfig"] = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
     }
+    let proxies = super::proxy::effective();
+    let shown = |url: Option<String>| url.map(super::proxy::masked).unwrap_or_default();
+    v["HttpProxy"] = shown(proxies.http).into();
+    v["HttpsProxy"] = shown(proxies.https).into();
+    v["NoProxy"] = proxies.no_proxy.join(",").into();
     if req.api_at_least("1.49") {
         v["FirewallBackend"] = json!({"Driver": "nftables"});
     }
@@ -2062,7 +2092,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
         Err(e) => {
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
-            if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown().as_deref()) {
+            if let Some(why) = pull_hint(&e, &reference.registry, super::proxy::shown(&reference.registry).as_deref()) {
                 message = format!("{why} ({message})");
             }
             Err((500, message))
@@ -2143,6 +2173,7 @@ fn pull_hint(e: &ctrs_image::registry::Error, registry: &str, proxy: Option<&str
             let timeout = m.contains("timeout") || m.contains("timed out");
             let lookup = ["lookup", "resolve", "dns", "not known", "host not found", "no address"].iter().any(|w| m.contains(w));
             Some(match proxy {
+                Some(p) if m.contains("proxy authentication required") => format!("the proxy {p} asked for a login: put it in the proxy address, http://user:password@host:port"),
                 Some(p) if refused => format!("the proxy {p} refused the connection or closed it: is it running?"),
                 Some(p) if timeout => format!("no answer from the proxy {p}"),
                 Some(p) if lookup => format!("couldn't look up the proxy {p}"),
@@ -2615,8 +2646,11 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
             out.guest.push(fields.join("\t"));
             out.info.push(i);
         }
-        // In use while this container exists; still theirs to remove.
-        out.volumes.extend(named.into_iter().chain(anonymous));
+        // In use while this container exists. An anonymous one goes with the
+        // last of its containers that `rm -v` or `--rm` removes.
+        let mounted = |v: &String| out.info.iter().any(|i| i["Type"] == "volume" && i["Name"] == v.as_str());
+        out.volumes.extend(named.into_iter().filter(mounted));
+        out.anon.extend(anonymous.into_iter().filter(mounted));
     }
     // `-v /path` (no source) arrives in `Volumes`; the image's VOLUME lines
     // are in its config. Each becomes an anonymous volume, unless something
@@ -6824,6 +6858,30 @@ mod platform_archive_tests {
         assert_eq!(sizes.iter().filter(|s| **s == 2 << 20).count(), 4, "every layer: {sizes:?}");
         assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every docker command failed with `EOF` once the connections were used
+    /// up, as by `docker compose logs -f` of a large project.
+    #[test]
+    fn a_connection_past_the_most_is_told_why() {
+        let ask = |request: &str| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let refusing = std::thread::spawn(move || refuse(server, 1024));
+            client.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            refusing.join().unwrap().unwrap();
+            answer
+        };
+        let ping = ask("HEAD /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ping.starts_with("HTTP/1.1 200 ") && ping.contains("\r\nApi-Version: "), "{ping}");
+        for request in ["GET /v1.51/containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n", "POST /v1.51/build HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nabcde"] {
+            let answer = ask(request);
+            assert!(answer.starts_with("HTTP/1.1 503 ") && answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            assert!(answer.contains("the engine serves 1024 connections at most, and all are in use"), "{answer}");
+        }
+        assert!(ask("HEAD /v1.51/containers/x/archive?path=/ HTTP/1.1\r\nHost: localhost\r\n\r\n").ends_with("\r\n\r\n"), "and an answer to HEAD has no body");
     }
 
     /// `docker cp` asks this first, on the connection it copies over: the

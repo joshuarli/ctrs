@@ -60,7 +60,7 @@ pub fn effective() -> Effective {
     let list = |v: &str| v.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let url = |v: &str| (!v.trim().is_empty()).then(|| if v.contains("://") { v.trim().to_owned() } else { format!("http://{}", v.trim()) });
     let e = match s["mode"].as_str() {
-        Some("custom") => Effective { http: url(s["http"].as_str().unwrap_or("")), https: url(s["https"].as_str().unwrap_or("")), no_proxy: list(s["no_proxy"].as_str().unwrap_or("")), pac: false },
+        Some("custom") => Effective { http: url(s["http"].as_str().unwrap_or("")), https: url(s["https"].as_str().unwrap_or("")).or_else(|| url(s["http"].as_str().unwrap_or(""))), no_proxy: list(s["no_proxy"].as_str().unwrap_or("")), pac: false },
         Some("none") => Effective::default(),
         _ => system(),
     };
@@ -126,17 +126,26 @@ fn parse_scutil(text: &str) -> Effective {
     Effective { http: proxy("HTTP"), https: proxy("HTTPS"), no_proxy, pac: field("ProxyAutoConfigEnable").as_deref() == Some("1") }
 }
 
-/// For ctrs-image: the proxy registry requests use. Registries are https.
-pub fn for_registry() -> Option<Option<(String, Vec<String>)>> {
+/// For ctrs-image: the proxies registry requests use, chosen by the
+/// request's scheme as Docker's daemon chooses them.
+pub fn for_registry() -> ctrs_image::http_client::Proxies {
     let e = effective();
-    Some(e.https.or(e.http).map(|url| (url, e.no_proxy)))
+    ctrs_image::http_client::Proxies::new(e.http.as_deref().unwrap_or(""), e.https.as_deref().unwrap_or(""), &e.no_proxy.join(","), false)
 }
 
-/// The proxy pulls go through, as set (not as relayed) and without a
-/// password, for messages.
-pub fn shown() -> Option<String> {
+/// The proxy that a pull from `registry` goes through, without a password,
+/// for messages. Registries are https.
+pub fn shown(registry: &str) -> Option<String> {
     let e = effective();
-    e.https.or(e.http).map(without_password)
+    let url = format!("https://{registry}/");
+    ctrs_image::goes_through_proxy(&url).then_some(e.https?).map(without_password)
+}
+
+/// moby's `maskCredentials`: a proxy's name and password as `xxxxx`.
+pub fn masked(url: String) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let bare = without_password(url.clone());
+    if bare == url { url } else { format!("{}xxxxx:xxxxx@{}", &bare[..start], &bare[start..]) }
 }
 
 fn without_password(url: String) -> String {
@@ -186,6 +195,9 @@ mod tests {
         assert_eq!(shown("http://me:se@cret@127.0.0.1:7892"), "http://127.0.0.1:7892");
         assert_eq!(shown("me:pw@proxy.corp:3128"), "proxy.corp:3128");
         assert_eq!(shown("http://proxy.corp:3128/a@b"), "http://proxy.corp:3128/a@b");
+        let masked = |u: &str| super::masked(u.into());
+        assert_eq!(masked("http://me:se@cret@127.0.0.1:7892"), "http://xxxxx:xxxxx@127.0.0.1:7892");
+        assert_eq!(masked("proxy.corp:3128"), "proxy.corp:3128");
     }
 
     #[test]
