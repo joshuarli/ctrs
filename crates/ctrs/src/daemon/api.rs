@@ -20,6 +20,7 @@ use super::filters::Filters;
 use super::http::{self, Request};
 use super::time;
 
+pub(super) mod request;
 pub(super) mod security;
 pub(super) mod shape;
 
@@ -2771,7 +2772,7 @@ fn no_volume_plugin(name: &str, driver: &str) -> Error {
 const NOT_A_SWARM_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
 
 fn volume_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let body: Value = request::read(req, &request::VOLUME_CREATE)?;
     if !body["ClusterVolumeSpec"].is_null() && req.api_at_least("1.42") {
         return Err(Error::Unavailable(NOT_A_SWARM_MANAGER.into()));
     }
@@ -3247,7 +3248,7 @@ fn check_platform_fields(h: &Value) -> Result<(), Error> {
 }
 
 pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let mut body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let mut body: Value = request::read(req, &request::CONTAINER_CREATE)?;
     if !req.api_at_least("1.48") && body["HostConfig"]["Mounts"].as_array().into_iter().flatten().any(|m| m["Type"] == "image") {
         return Err(Error::BadRequest(r#"Mount type "Image" needs API v1.48 or newer"#.into()));
     }
@@ -4501,7 +4502,7 @@ fn network_inspect(req: &Request, engine: &Engine, key: &str) -> Result<Shaped, 
 }
 
 fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
-    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let body: Value = request::read(req, &request::NETWORK_CREATE)?;
     let name = body["Name"].as_str().unwrap_or_default();
     match body["Driver"].as_str().unwrap_or("bridge") {
         "" | "bridge" => {}
@@ -4731,7 +4732,7 @@ fn resize(req: &Request, engine: &Engine, key: &str) -> Result<(), Error> {
 }
 
 fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
-    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let body: Value = request::read(req, &request::EXEC_CREATE)?;
     // The managed builder refuses new sessions while it is stale or foreign;
     // draining sessions are untouched.
     if let Some(e) = super::builder::exec_session_gate(engine, key) {
@@ -4768,7 +4769,13 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
 }
 
 fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let body = match request::read(req, &request::EXEC_START) {
+        Ok(body) => body,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
     let detach = body["Detach"].as_bool().unwrap_or(false);
     if let Some(size) = console_size(&body["ConsoleSize"]) {
         engine.exec_console(id, size);
