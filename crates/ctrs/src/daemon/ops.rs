@@ -287,20 +287,23 @@ fn layer_job(engine: &Engine, key: &str, op: u8) -> Result<CopyReader<ctrs_vmm::
 fn changes(engine: &Engine, key: &str) -> Result<Value, Error> {
     let mut text = String::new();
     layer_job(engine, key, ctrs_proto::copy_op::DIFF)?.read_to_string(&mut text)?;
-    let list: Vec<Value> = text
-        .lines()
-        .filter_map(|l| {
-            let (kind, path) = l.split_once(' ')?;
-            let kind = match kind {
-                "C" => 0,
-                "A" => 1,
-                "D" => 2,
-                _ => return None,
-            };
-            Some(json!({"Path": path, "Kind": kind}))
-        })
-        .collect();
+    let list: Vec<Value> = changed_paths(&text).into_iter().map(|(kind, path)| json!({"Path": path, "Kind": kind})).collect();
     Ok(if list.is_empty() { Value::Null } else { Value::Array(list) })
+}
+
+/// The kinds and paths of the guest's answer, a line for each. The name of a
+/// file can have line breaks of its own.
+fn changed_paths(text: &str) -> Vec<(u8, String)> {
+    let mut list: Vec<(u8, String)> = Vec::new();
+    for line in text.strip_suffix('\n').unwrap_or(text).split('\n') {
+        let entry = ["C ", "A ", "D "].iter().zip(0..).find_map(|(kind, n)| Some((n, line.strip_prefix(kind).filter(|p| p.starts_with('/'))?)));
+        match (entry, list.last_mut()) {
+            (Some((kind, path)), _) => list.push((kind, path.to_owned())),
+            (None, Some((_, name))) => name.extend(["\n", line]),
+            (None, None) => {}
+        }
+    }
+    list
 }
 
 fn export(engine: &Engine, key: &str, w: &mut UnixStream) -> io::Result<Next> {
@@ -1076,5 +1079,17 @@ mod top_tests {
         }
         let Err(Error::Internal(m)) = check_ps_args("-o ppid=PID") else { panic!("ppid=PID let through") };
         assert_eq!(m, "specifying \"ppid=PID\" is not allowed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_file_keeps_the_line_breaks_in_its_name() {
+        let own = |list: &[(u8, &str)]| list.iter().map(|(k, p)| (*k, (*p).to_owned())).collect::<Vec<_>>();
+        assert_eq!(changed_paths("C /etc\nA /etc/new\nline\nA /Icon\r\nD /a\n\né\nC b\n"), own(&[(0, "/etc"), (1, "/etc/new\nline"), (1, "/Icon\r"), (2, "/a\n\né\nC b")]));
+        assert_eq!(changed_paths(""), []);
     }
 }
