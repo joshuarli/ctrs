@@ -4071,6 +4071,7 @@ impl Engine {
         if let Err(e) = self.network_records.write(false, || self.lock_networks().json()) {
             // Unless a container that didn't wait for the answer has come to it.
             let _ = self.lock_networks().remove(&n.id);
+            self.write_networks();
             return Err(format!("saving the network failed: {e}"));
         }
         self.emit_network("create", &n, None);
@@ -4962,6 +4963,7 @@ impl Engine {
             let written = self.volume_records.write(false, || self.lock_volumes().json());
             let kept = self.lock_volumes().written(&v, written.is_ok());
             if let (Err(e), false) = (written, kept) {
+                self.write_volumes();
                 return Err(Error::from(e).wrapped("saving the volume failed"));
             }
             if new {
@@ -4972,6 +4974,18 @@ impl Engine {
                 return Ok(v);
             }
         }
+    }
+
+    /// Has the file follow the list after something left it that could not be
+    /// recorded: another request's write may have had it in the meantime.
+    /// Nothing is written when none did.
+    fn write_volumes(&self) {
+        recorded("volumes", self.volume_records.write(true, || self.lock_volumes().json()));
+    }
+
+    /// The same for networks.
+    fn write_networks(&self) {
+        recorded("networks", self.network_records.write(true, || self.lock_networks().json()));
     }
 
     /// Containers using a volume, by ID.
@@ -6780,6 +6794,34 @@ mod record_compat_tests {
         engine.volume_ensure("new", Value::Null, false).unwrap();
         engine.network_create("net", Default::default()).unwrap();
         assert_eq!(names(), ["old", "new"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Its own write failed, and another request's had it before it was taken
+    /// out again: it came back at the next start.
+    #[test]
+    fn what_could_not_be_recorded_does_not_stay_in_the_file() {
+        let root = std::env::temp_dir().join(format!("ctrs-not-in-file-{}", random_hex(8)));
+        let engine = engine(&root);
+        let v = engine.lock_volumes().ensure("a", &Value::Null, false, None).unwrap().0;
+        let n = engine.lock_net().create("a", Default::default()).unwrap();
+        engine.volume_ensure("b", Value::Null, false).unwrap();
+        engine.network_create("b", Default::default()).unwrap();
+        let on_disk = |kind: &str| {
+            let saved: Vec<Value> = serde_json::from_slice(&std::fs::read(root.join(format!("{kind}.json"))).unwrap()).unwrap();
+            saved.into_iter().map(|v| v["name"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!((on_disk("volumes"), on_disk("networks")), (vec![json!("a"), json!("b")], vec![json!("a"), json!("b")]));
+        assert!(!engine.lock_volumes().written(&v, false));
+        engine.lock_net().remove(&n.id).unwrap();
+        let before = super::super::RECORDS_WRITTEN.get();
+        for _ in 0..2 {
+            engine.write_volumes();
+            engine.write_networks();
+        }
+        assert_eq!((on_disk("volumes"), on_disk("networks")), (vec![json!("b")], vec![json!("b")]));
+        assert_eq!(super::super::RECORDS_WRITTEN.get() - before, 2, "written again though nothing changed");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
