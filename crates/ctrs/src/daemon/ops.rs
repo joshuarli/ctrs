@@ -340,6 +340,7 @@ fn commit(req: &Request, engine: &Engine, client: &UnixStream) -> Result<Value, 
         return Err(gone());
     }
     let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
+    ctrs_image::archive::check_config(&cfg)?;
     // What the container ran with becomes the image's config.
     cfg["config"]["Cmd"] = json!(spec.cmd);
     cfg["config"]["Entrypoint"] = if spec.entrypoint.is_empty() { Value::Null } else { json!(spec.entrypoint) };
