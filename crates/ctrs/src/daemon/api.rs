@@ -320,7 +320,19 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 }
             }
             ("POST", "stop") => {
-                let t = stop_timeout(req, engine, id);
+                let t = match stop_timeout(req, engine, id) {
+                    Ok(t) => t,
+                    Err(e) => return reply(w, Err(e), 204),
+                };
+                // Already as asked, as moby's ContainerStop says it.
+                match engine.with(id, |c| c.status.running_for_docker()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        http::not_modified(w)?;
+                        return Ok(Next::KeepAlive);
+                    }
+                    Err(e) => return reply(w, Err(e), 204),
+                }
                 let stopped = stop_signal(req, engine, id)
                     .map_err(|e| Error::Internal(format!("cannot stop container: {id}: {e}")))
                     .and_then(|sig| engine.stop(id, t, sig));
@@ -333,20 +345,15 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                 // instead of being SIGTERMed first.
                 match super::builder::before_start(engine, id) {
                     BuilderBoot::Clean => {
-                        let t = stop_timeout(req, engine, id);
+                        let t = match stop_timeout(req, engine, id) {
+                            Ok(t) => t,
+                            Err(e) => return reply(w, Err(e), 204),
+                        };
                         let sig = match stop_signal(req, engine, id) {
                             Ok(sig) => sig,
                             Err(e) => return reply(w, Err(Error::Internal(format!("Cannot restart container {id}: {e}"))), 204),
                         };
-                        let stopped = engine.stop(id, t, sig).and_then(|()| {
-                            // Wait for the exit to be recorded before starting again.
-                            engine.wait(id, "not-running")?;
-                            Ok(())
-                        });
-                        match stopped {
-                            Ok(()) => return reply(w, engine.restart_start(id).map(|()| Value::Null), 204),
-                            Err(e) => return reply(w, Err(e), 409),
-                        }
+                        return reply(w, engine.restart(id, t, sig).map(|()| Value::Null), 204);
                     }
                     BuilderBoot::Replaced => {
                         return reply(w, Err(Error::Conflict("ctrs's builder was replaced with the pinned image while restarting; the request was not applied — retry the build".into())), 409);
@@ -3665,10 +3672,10 @@ fn stop_signal(req: &Request, engine: &Engine, key: &str) -> Result<Option<u32>,
 }
 
 /// `t` on stop and restart; without it, the container's `--stop-timeout`, else 10 s.
-fn stop_timeout(req: &Request, engine: &Engine, id: &str) -> Duration {
-    match req.query("t").and_then(|v| v.parse::<i64>().ok()) {
-        Some(t) => super::engine::stop_wait(t),
-        None => engine.stop_timeout(id),
+fn stop_timeout(req: &Request, engine: &Engine, id: &str) -> Result<Duration, Error> {
+    match req.query("t").filter(|t| !t.is_empty()) {
+        Some(t) => super::logfile::go_atoi(t).map(super::engine::stop_wait).map_err(Error::Internal),
+        None => Ok(engine.stop_timeout(id)),
     }
 }
 
@@ -4334,6 +4341,11 @@ pub(super) fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Err
 }
 
 fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Result<Next> {
+    let condition = req.query("condition").filter(|c| !c.is_empty()).unwrap_or("not-running");
+    if !matches!(condition, "not-running" | "next-exit" | "removed") {
+        error(w, Error::BadRequest(format!("invalid condition: {condition:?}")))?;
+        return Ok(Next::KeepAlive);
+    }
     let id = match engine.resolve(id) {
         Ok(id) => id,
         Err(e) => {
@@ -4344,7 +4356,6 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     // Headers go out first: clients take them as "the wait is registered"
     // and only then start the container.
     http::begin_stream(w, 200, "application/json")?;
-    let condition = req.query("condition").unwrap_or("not-running");
     let body = match engine.wait_while(&id, condition, &|| !super::ops::left(w)) {
         Ok(None) => return Ok(Next::Close),
         Ok(Some(code)) => json!({"StatusCode": code, "Error": null}),
@@ -4494,8 +4505,18 @@ const PUMP_PIECE: usize = 64 << 10;
 const OUTPUT_CUT: &str = "the output stream was cut short: this client fell behind reading it";
 
 fn resize(req: &Request, engine: &Engine, key: &str) -> Result<(), Error> {
-    let n = |k: &str| req.query(k).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
-    let (rows, cols) = (n("h"), n("w"));
+    // moby's Uint32Value: digits alone, with `-` a number out of range.
+    let n = |k: &str, what: &str| {
+        let v = req.query(k).unwrap_or_default();
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        let why = match digits.parse::<u32>() {
+            _ if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) => "invalid syntax",
+            Ok(n) if digits.len() == v.len() => return Ok(u16::try_from(n).unwrap_or(0)),
+            _ => "value out of range",
+        };
+        Err(Error::BadRequest(format!("invalid resize {what} {v:?}: {why}")))
+    };
+    let (rows, cols) = (n("h", "height")?, n("w", "width")?);
     if rows == 0 || cols == 0 {
         return Ok(());
     }

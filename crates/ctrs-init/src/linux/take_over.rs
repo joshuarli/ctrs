@@ -29,8 +29,9 @@ const LIVE_WAIT: Duration = Duration::from_secs(8);
 /// newcomer takes the store then rather than booting nothing.
 const ORPHAN_WAIT: Duration = Duration::from_secs(120);
 
-/// How long an orphan gets between SIGTERM, which lets it clean up, and
-/// SIGKILL.
+/// How long an orphan gets to clean up before SIGKILL. It starts when it
+/// loses its daemon, and takes a fraction of a second unless something holds
+/// it up. The SIGTERM it is sent first is for one that doesn't block it.
 const ORPHAN_TERM_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a wait is said on the console, so a slow start shows why.

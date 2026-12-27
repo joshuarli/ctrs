@@ -130,6 +130,24 @@ fn a_crash_after_a_start_by_hand_is_the_first_of_a_row() {
     });
 }
 
+/// A program that ends well at once, started again by its policy, was run
+/// ten times a second for as long as its container was there.
+#[test]
+fn a_program_that_ends_well_at_once_is_started_less_and_less_often() {
+    in_namespaces("a_program_that_ends_well_at_once_is_started_less_and_less_often", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=job", &spec("echo >> /v/runs", "").replace(r#""HostConfig":{"#, r#""HostConfig":{"RestartPolicy":{"Name":"always"},"#));
+        a.ok("POST", "/containers/job/start", "");
+        std::thread::sleep(Duration::from_millis(2500));
+        // At 0, 0.1, 0.3, 0.7 and 1.5 seconds; the next is at 3.1.
+        let runs = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/runs")).unwrap().lines().count();
+        assert!((2..=5).contains(&runs), "{runs} runs in 2.5 seconds");
+        a.ok("DELETE", "/containers/job?force=1", "");
+        a.stop();
+    });
+}
+
 /// `docker stats` and `docker top` of a container that starts and ends all
 /// the while: the guest was asked for one it did not have yet, or no
 /// longer, and the answer was an error, which ended a stats stream.
@@ -185,6 +203,209 @@ fn a_new_volume_has_the_images_files_from_the_create_on() {
         // It has no shell now, and says so.
         let _ = a.request("POST", "/containers/data/start", b"");
         assert_eq!(files(), [""; 0]);
+        a.stop();
+    });
+}
+
+/// Ctrl-C and service managers signal the agent as well as the daemon, which
+/// stops the containers in order. The agent must not end them before that.
+#[test]
+fn a_signal_for_the_whole_group_leaves_the_containers_to_the_daemon() {
+    in_namespaces("a_signal_for_the_whole_group_leaves_the_containers_to_the_daemon", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let waits = "trap 'echo asked > /v/asked; exit' TERM; echo up > /v/up; while :; do sleep 0.1; done";
+        a.ok("POST", "/containers/create?name=web", &spec(waits, ""));
+        a.ok("POST", "/containers/web/start", "");
+        let file = |name: &str| Path::new(DATA).join("volumes/v/_data").join(name).exists();
+        let started = Instant::now();
+        while !file("up") {
+            assert!(started.elapsed() < WAIT, "it never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let agent: i32 = std::fs::read_to_string(Path::new(DATA).join("agent.lock")).unwrap().trim().parse().unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: signals a process of this test's own PID namespace.
+            assert_eq!(unsafe { libc::kill(agent, signal) }, 0);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Status":"running""#) && !file("asked"));
+        a.stop();
+        assert!(file("asked"), "the container was ended without its stop signal");
+    });
+}
+
+/// `docker restart` of a `--rm` container deleted it with all it had
+/// written, and failed with "No such container".
+#[test]
+fn a_restart_keeps_a_container_that_goes_with_its_exit() {
+    in_namespaces("a_restart_keeps_a_container_that_goes_with_its_exit", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let runs = |times: usize| {
+            let started = Instant::now();
+            while std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/runs")).unwrap_or_default().lines().count() < times {
+                assert!(started.elapsed() < WAIT, "it did not run {times} times");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let counts = "echo >> /kept; while read l; do echo >> /v/runs; done < /kept; trap exit TERM; while :; do sleep 0.1; done";
+        a.ok("POST", "/containers/create?name=web", &spec(counts, "").replace(r#""HostConfig":{"#, r#""HostConfig":{"AutoRemove":true,"#));
+        a.ok("POST", "/containers/web/start", "");
+        runs(1);
+        // One line, then two: what the first run wrote is there. Again with
+        // a stop that has to kill it.
+        a.ok("POST", "/containers/web/restart", "");
+        runs(3);
+        a.ok("POST", "/containers/web/restart?signal=CONT&t=0", "");
+        runs(6);
+        // At the same time, each stops what another has just started.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| a.ok("POST", "/containers/web/restart?t=0", ""));
+            }
+        });
+        runs(10);
+        a.ok("POST", "/containers/web/stop", "");
+        let started = Instant::now();
+        while a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
+            assert!(started.elapsed() < WAIT, "its exit no longer deletes it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = || std::fs::read_dir(Path::new(DATA).join("containers")).unwrap().count();
+        while left() != 0 {
+            assert!(started.elapsed() < WAIT, "its files are still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.stop();
+    });
+}
+
+/// A request that changes nothing, or that the engine can't follow, was
+/// answered as if it had been done.
+#[test]
+fn a_request_that_does_nothing_is_not_answered_as_done() {
+    in_namespaces("a_request_that_does_nothing_is_not_answered_as_done", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("trap exit TERM; while :; do sleep 0.1; done", ""));
+        let says = |path: &str, status: u16, why: &str| {
+            let (got, said) = a.request("POST", path, b"{}").unwrap();
+            assert!(got == status && said.contains(why), "{path}: {got} {said}");
+        };
+        says("/containers/web/stop", 304, "");
+        a.ok("POST", "/containers/web/start", "");
+        for act in ["stop", "restart"] {
+            says(&format!("/containers/web/{act}?t=1s"), 500, r#"strconv.Atoi: parsing \"1s\": invalid syntax"#);
+        }
+        says("/containers/web/wait?condition=stopped", 400, r#"invalid condition: \"stopped\""#);
+        says("/containers/web/resize?h=x&w=80", 400, r#"invalid resize height \"x\": invalid syntax"#);
+        assert!(a.ok("GET", "/containers/web/json", "").contains(r#""RestartCount":0"#));
+        // An exec made in time for a container that has since been paused
+        // hung, and so did its client.
+        let exec = || a.ok("POST", "/containers/web/exec", r#"{"Cmd":["true"],"AttachStdout":true}"#).split('"').nth(3).unwrap().to_owned();
+        let (first, second) = (exec(), exec());
+        a.ok("POST", "/containers/web/pause", "");
+        says(&format!("/exec/{first}/start"), 409, "is paused, unpause the container before exec");
+        a.ok("POST", "/containers/web/unpause", "");
+        a.ok("POST", &format!("/exec/{first}/start"), "{}");
+        says(&format!("/exec/{first}/start"), 409, &format!("exec command {first} has already run"));
+        a.ok("POST", "/containers/web/stop", "");
+        says(&format!("/exec/{second}/start"), 409, "is not running");
+        says("/containers/web/stop", 304, "");
+        a.stop();
+    });
+}
+
+/// A `--rm` container whose restart ends it for good stayed: its next run was
+/// over before the restart was, or could not be started.
+#[test]
+fn a_restart_leaves_no_container_that_goes_with_its_exit() {
+    in_namespaces("a_restart_leaves_no_container_that_goes_with_its_exit", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let goes = |more: &str| format!(r#""HostConfig":{{"AutoRemove":true,{more}"#);
+        let up = Path::new(DATA).join("volumes/v/_data/up");
+        let is_up = || {
+            let started = Instant::now();
+            while !up.exists() {
+                assert!(started.elapsed() < WAIT, "it never ran");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::remove_file(&up).unwrap();
+        };
+        let once = "if [ -e /kept ]; then exit 0; fi; echo > /kept; echo > /v/up; while :; do sleep 0.1; done";
+        for _ in 0..40 {
+            a.ok("POST", "/containers/create?name=web", &spec(once, "").replace(r#""HostConfig":{"#, &goes("")));
+            a.ok("POST", "/containers/web/start", "");
+            is_up();
+            a.ok("POST", "/containers/web/restart?t=0", "");
+            let started = Instant::now();
+            while a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
+                assert!(started.elapsed() < WAIT / 10, "it stays: {}", a.ok("GET", "/containers/web/json", ""));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // What it mounts has gone by the time it is to start again.
+        let source = scratch.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let mounts = goes(&format!(r#""Mounts":[{{"Type":"bind","Source":"{}","Target":"/m"}}],"#, source.display()));
+        a.ok("POST", "/containers/create?name=web", &spec(once, "").replace(r#""HostConfig":{"#, &mounts));
+        a.ok("POST", "/containers/web/start", "");
+        is_up();
+        std::fs::remove_dir(&source).unwrap();
+        let (status, said) = a.request("POST", "/containers/web/restart?t=0", b"").unwrap();
+        assert!(status == 400 && said.contains("bind source path does not exist"), "{status} {said}");
+        assert_eq!(a.request("GET", "/containers/web/json", b"").unwrap().0, 404, "it stays");
+        a.stop();
+    });
+}
+
+/// Of restarts of one container at the same time, some never returned: they
+/// waited for the end of the run that another had started.
+#[test]
+fn restarts_at_the_same_time_all_end() {
+    in_namespaces("restarts_at_the_same_time_all_end", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 60", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let started = Instant::now();
+        for _ in 0..5 {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| a.ok("POST", "/containers/web/restart?t=0", ""));
+                }
+            });
+            assert!(a.ok("GET", "/containers/web/json", "").contains(r#""Status":"running""#));
+        }
+        assert!(started.elapsed() < WAIT / 2, "{:?}", started.elapsed());
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
+/// What a health check that takes too long had said until then was left out
+/// of its result.
+#[test]
+fn a_health_check_that_times_out_shows_what_it_said() {
+    in_namespaces("a_health_check_that_times_out_shows_what_it_said", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let check = r#""Healthcheck":{"Test":["CMD-SHELL","echo asking; exec sleep 60"],"Interval":50000000,"Timeout":300000000},"#;
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 60", check));
+        a.ok("POST", "/containers/web/start", "");
+        let started = Instant::now();
+        loop {
+            let state = a.ok("GET", "/containers/web/json", "");
+            if state.contains(r#""ExitCode":-1"#) {
+                assert!(state.contains(r#""Output":"Health check exceeded timeout (300ms): asking\n""#), "{state}");
+                break;
+            }
+            assert!(started.elapsed() < WAIT, "{state}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
         a.stop();
     });
 }

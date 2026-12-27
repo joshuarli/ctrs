@@ -800,6 +800,19 @@ fn an_older_agents_removals_are_answered_at_once() {
     assert!(engine.guest.waited.lock().unwrap().is_empty());
 }
 
+/// An agent from before protocol 21 deletes a `--rm` container when it exits,
+/// whatever is to come after: a restart of one is refused, and it runs on.
+#[test]
+fn an_older_agents_container_is_not_lost_to_a_restart() {
+    let Some(engine) = Engine::start("restart-older", ctrs_proto::KEEP_SINCE - 1) else { return };
+    engine.load("web");
+    engine.ok("POST", "/containers/create?name=one", br#"{"Image":"web:1","Cmd":["x"],"HostConfig":{"NetworkMode":"none","AutoRemove":true}}"#);
+    engine.ok("POST", "/containers/one/start", b"");
+    let (status, said) = engine.request("POST", "/containers/one/restart?t=0", b"");
+    assert!(status == 500 && said.contains("Cannot restart container") && said.contains("it was left running"), "{status} {said}");
+    assert!(engine.ok("GET", "/containers/one/json", b"").contains(r#""Status":"running""#));
+}
+
 /// The first container of an image waits for its own layers alone, which come
 /// in once for whoever needs them, and never too many at a time.
 #[test]

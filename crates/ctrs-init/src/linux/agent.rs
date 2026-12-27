@@ -353,7 +353,10 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
             }
         }
     };
-    // On a Linux host, SIGTERM or SIGINT stops the agent as Shutdown does.
+    // On a Linux host, SIGTERM or SIGINT would stop the agent as Shutdown
+    // does, but its daemon starts it with both blocked: sent to them all by
+    // Ctrl-C or a service manager, they are for the daemon, which gives each
+    // container its stop signal and time first.
     let term = if host_process { Some(term_signals()?) } else { None };
     let mut bridges = Bridges::default();
     let mut image_mounts = super::volmount::ImageMounts::new(super::volmount::IMAGES);
@@ -1132,6 +1135,13 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                     },
+                    None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
+                },
+                Ok(Msg::Keep { id }) => match procs.values_mut().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()) {
+                    Some(p) => {
+                        container::keep(&mut p.run);
+                        Msg::Ack.encode(&mut out);
+                    }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::Freeze { id, frozen }) => match running_cgroup(&procs, id) {

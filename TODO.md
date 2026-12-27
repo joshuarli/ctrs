@@ -19,15 +19,6 @@ Next: 280
 - **Fix with:** none
 - **Effort:** S
 
-### CTRS-271 · P4 · SIGTERM never reaches the agent
-
-- **Area:** agent
-- **Where:** crates/ctrs-init/src/linux/agent.rs (the signal set-up and its comment)
-- **Problem:** The agent's comment says that SIGTERM or SIGINT stops it as `Shutdown` does. An agent that the Linux daemon started ignores both, so a daemon taking over from another waits its full five seconds before it kills the old agent.
-- **Recommendation:** Decide which is meant. An agent that obeys would also end every container when a service manager or Ctrl-C signals the whole group. Then correct the comment or give the take-over a signal of its own.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-272 · P4 · A pulled layer is not checked against its diff ID
 
 - **Area:** images
