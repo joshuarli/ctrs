@@ -134,15 +134,20 @@ pub(super) fn reply_shaped(w: &mut UnixStream, result: Result<Shaped, Error>, ok
 }
 
 pub(super) fn error(w: &mut UnixStream, e: Error) -> io::Result<()> {
+    let (status, message) = status_of(e);
+    http::error(w, status, &message)
+}
+
+fn status_of(e: Error) -> (u16, String) {
     match e {
-        Error::NotFound(m) => http::error(w, 404, &m),
-        Error::Conflict(m) => http::error(w, 409, &m),
-        Error::BadRequest(m) => http::error(w, 400, &m),
-        Error::Unauthorized(m) => http::error(w, 401, &m),
-        Error::Forbidden(m) => http::error(w, 403, &m),
-        Error::Unavailable(m) => http::error(w, 503, &m),
-        Error::Internal(m) => http::error(w, 500, &m),
-        Error::Io(e) => http::error(w, 500, &e.to_string()),
+        Error::NotFound(m) => (404, m),
+        Error::Conflict(m) => (409, m),
+        Error::BadRequest(m) => (400, m),
+        Error::Unauthorized(m) => (401, m),
+        Error::Forbidden(m) => (403, m),
+        Error::Unavailable(m) => (503, m),
+        Error::Internal(m) => (500, m),
+        Error::Io(e) => (500, e.to_string()),
     }
 }
 
@@ -2387,7 +2392,8 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                     if !create_missing {
                         return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")));
                     }
-                    std::fs::create_dir_all(p).map_err(Error::Io)?;
+                    // A link to nowhere, or a file on the way there: in moby's words.
+                    std::fs::create_dir_all(p).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("error while creating mount source path '{src}': mkdir {src}: {}", crate::docker_client::errno_text(&e)))))?;
                 }
                 // After a missing source was made, so its links are followed too.
                 out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src), flag(&bind_flags(false))));
@@ -5120,6 +5126,11 @@ fn archive_get(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> 
     let op = if req.method == "HEAD" { ctrs_proto::copy_op::STAT } else { ctrs_proto::copy_op::OUT };
     let copy = match engine.copy_mounted(id, op, path, ctrs_proto::copy_flags::WINDOWED, CopyOwner::Archive) {
         Ok(s) => s,
+        // An answer to HEAD has no body, whatever it says.
+        Err(e) if req.method == "HEAD" => {
+            http::head_only(w, status_of(e).0, "")?;
+            return Ok(Next::KeepAlive);
+        }
         Err(e) => return reply(w, Err(e), 200),
     };
     let mut f = std::fs::File::from(copy.stream.fd.try_clone()?);
@@ -6812,6 +6823,23 @@ mod platform_archive_tests {
         assert!(status == 200 && body.contains("1: digest: sha256:") && !body.contains("error"), "{body}");
         assert_eq!(sizes.iter().filter(|s| **s == 2 << 20).count(), 4, "every layer: {sizes:?}");
         assert_eq!(std::fs::read_dir(dir.join("blobs/sha256")).unwrap().count(), 0, "and they are deleted then");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `docker cp` asks this first, on the connection it copies over: the
+    /// words after the answer were read as the next one.
+    #[test]
+    fn an_answer_to_head_has_no_body_for_a_container_that_is_not_there() {
+        let dir = scratch("headgone");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let serving = std::thread::spawn(move || serve(server, engine));
+        client.write_all(b"HEAD /v1.51/containers/gone/archive?path=%2Ftmp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        let _ = serving.join().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 404 ") && answer.ends_with("\r\n\r\n"), "{answer:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
