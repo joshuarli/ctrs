@@ -2823,10 +2823,13 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
         .filter(|v| f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
+    let sizes = if unused.is_empty() { None } else { engine.volume_sizes() };
     // A container may have come to one meanwhile: it stays, and is not named.
     let deleted = engine.volumes_delete(&unused);
     engine.wait_deleted(&deleted);
-    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
+    let reclaimed: u64 = deleted.iter().filter_map(|name| sizes.as_ref()?.get(name)).sum();
+    engine.emit_prune("volume", reclaimed);
+    Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": reclaimed}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {

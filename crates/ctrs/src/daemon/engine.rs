@@ -3220,6 +3220,14 @@ impl Engine {
         )
     }
 
+    /// What each volume takes on disk, by name. Wakes the VM; None if it
+    /// does not answer in time.
+    pub fn volume_sizes(&self) -> Option<HashMap<String, u64>> {
+        let vm = self.vm().ok()?;
+        let lines = self.measure_usage(&vm, Duration::from_secs(120))?;
+        Some(lines.iter().filter_map(|l| l.strip_prefix("v ")?.split_once(' ')).filter_map(|(name, bytes)| Some((name.to_owned(), bytes.parse().ok()?))).collect())
+    }
+
     /// What the guest's layers, containers and volumes take on disk, as the
     /// `KIND NAME BYTES` lines of `Msg::Usage`, measured now; None if the
     /// guest does not answer within `wait`.
@@ -3935,7 +3943,7 @@ impl Engine {
         self.emit("image", action, id, attrs, None);
     }
 
-    /// The event after a prune of `typ` (`container`, `network`), which
+    /// The event after a prune of `typ` (`container`, `network`, `volume`), which
     /// names nothing but the bytes it freed.
     pub fn emit_prune(&self, typ: &'static str, reclaimed: u64) {
         let mut attrs = serde_json::Map::new();
