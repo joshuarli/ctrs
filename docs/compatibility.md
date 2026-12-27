@@ -152,7 +152,7 @@ these results do not establish native-client support.
 | list `label` filter | verified | compat-semantics `images-label-*` | |
 | dangling images after a re-tag | verified | e2e `dangling-*`, `pull-moved-tag*` | ctrs keeps no dangling copy of an image another tag still holds, which Docker lists only under `dangling=true`; blobs of an image a rebuild drops are collected (e2e `rebuild-store-bounded`) |
 | prune with `label` or `until` filter | verified | compat-semantics `image-prune-*`; Testcontainers `ryuk-prune-keeps-unlabelled-images`; `image-prune-reclaims-only-freed-blobs`; `real_engine::a_prune_removes_nothing_when_it_cannot_read_its_filter` | for an image, `until` goes by when it came here, as in Docker's containerd store |
-| distribution inspect | refused | not routed | |
+| distribution inspect | verified | `a_registry_says_what_it_has_under_a_name` | the platforms of an image for one platform are read from its config whichever format its manifest has; Docker reads it for its own format alone. A name that the registry does not have is a 404 in a pull's words |
 
 ## Build
 

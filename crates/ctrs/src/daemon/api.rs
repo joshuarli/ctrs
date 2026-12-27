@@ -311,6 +311,9 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         ("POST", "/volumes/prune") => return reply(w, volume_prune(req, engine), 200),
         _ => {}
     }
+    if let ("GET", Some(name)) = (m, p.strip_prefix("/distribution/").and_then(|rest| rest.strip_suffix("/json"))) {
+        return reply(w, distribution_inspect(req, engine, name), 200);
+    }
     if let Some(rest) = p.strip_prefix("/images/") {
         if let Some(name) = rest.strip_suffix("/json") {
             if m == "GET" {
@@ -1769,6 +1772,20 @@ fn set_env(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
 /// A registry client with the credentials the CLI sent, if any.
 fn client_for(req: &Request) -> Client {
     Client::new().with_credentials(req.header("x-registry-auth").and_then(ctrs_image::Credentials::from_header))
+}
+
+/// What a registry has under `name`, which is how a library asks whether
+/// there is a newer image than the one here (docker-py's
+/// `get_registry_data`, dockerode's `distribution`).
+fn distribution_inspect(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let r = match Reference::parse(name) {
+        Err(_) if Reference::check_any(name).is_ok() => return Err(Error::Internal("no manifest found for full image ID".into())),
+        r => r.map_err(|e| Error::BadRequest(e.to_string()))?,
+    };
+    client_for(req).with_mirrors(engine.registry_mirrors.clone()).describe(&r).map_err(|e| match e {
+        ctrs_image::registry::Error::NotFound(why) => Error::NotFound(why),
+        e => Error::Internal(e.to_string()),
+    })
 }
 
 /// `docker login`: the CLI asks the daemon to check the password, then
