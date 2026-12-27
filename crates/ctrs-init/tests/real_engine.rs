@@ -1001,6 +1001,12 @@ fn a_create_is_read_as_docker_reads_it() {
             ("[]".to_owned(), "cannot unmarshal array into Go value of type CreateRequest"),
             (host(r#""ReadonlyRootfs":"true""#), "cannot unmarshal string into Go struct field HostConfig.HostConfig.ReadonlyRootfs of type bool"),
             (host(r#""Binds":"v:/v""#), "cannot unmarshal string into Go struct field HostConfig.HostConfig.Binds of type []string"),
+            // A 404 had the CLI pull the image, and say that it is not there.
+            (host("").replace(r#""NetworkMode":"none","#, r#""NetworkMode":"container:gone""#), "No such container: gone"),
+            (host(r#""Links":["gone:db"]"#).replace(r#""NetworkMode":"none","#, ""), "could not get container for gone: No such container: gone"),
+            (host(r#""VolumesFrom":["gone:z,ro"]"#), "No such container: gone"),
+            (host(r#""VolumesFrom":["gone:nocopy"]"#), "invalid mode: nocopy"),
+            (host(r#""Mounts":[{"Type":"tmpfs","Source":"x","Target":"/t"}]"#), r#"invalid mount config for type \"tmpfs\": field Source must not be specified"#),
         ] {
             let (status, said) = create(&body);
             assert!(status == 400 && said.contains(why), "{body}: {status} {said}");

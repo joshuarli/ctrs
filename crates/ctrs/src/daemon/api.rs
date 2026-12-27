@@ -2580,6 +2580,7 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 }
                 f.join(",")
             }
+            "tmpfs" if !src.is_empty() => return Err(invalid("field Source must not be specified".into())),
             "tmpfs" => {
                 let mut o = Vec::new();
                 if let Some(size) = m["TmpfsOptions"]["SizeBytes"].as_u64() {
@@ -2631,10 +2632,13 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
     // `--volumes-from`: the other container's binds and volumes where this
     // one mounts nothing itself, read-only with `:ro` (`:rw` keeps theirs).
     for from in strings(&host["VolumesFrom"]).unwrap_or_default() {
-        let (name, mode) = match from.rsplit_once(':') {
-            Some((n, m @ ("ro" | "rw"))) => (n, m),
-            _ => (from.as_str(), ""),
-        };
+        let (name, mode) = from.split_once(':').unwrap_or((&from, ""));
+        let modes: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
+        let several = |of: &[&str]| modes.iter().filter(|m| of.contains(m)).count() > 1;
+        if !modes.iter().all(|m| matches!(*m, "rw" | "ro" | "z" | "Z" | "consistent" | "cached" | "delegated")) || several(&["rw", "ro"]) || several(&["z", "Z"]) {
+            return Err(Error::BadRequest(format!("invalid mode: {mode}")));
+        }
+        let ro = modes.contains(&"ro");
         let id = engine.resolve(name).map_err(invalid_reference)?;
         let (guest, info, named, anonymous) = engine.with(&id, |c| (c.spec.mounts.clone(), c.spec.mount_info.clone(), c.spec.volumes.clone(), c.spec.anon_volumes.clone()))?;
         for v in named.iter().chain(&anonymous) {
@@ -2649,7 +2653,7 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 continue;
             }
             let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
-            if mode == "ro" && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
+            if ro && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
                 fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
                 i["RW"] = false.into();
             }
@@ -3703,7 +3707,7 @@ fn namespace_modes(body: &Value, engine: &Engine) -> Result<Namespaces, Error> {
 /// kept, `container:<full id>`. The target must exist now and run at start.
 fn container_network_mode(body: &Value, engine: &Engine, target: &str) -> Result<String, Error> {
     container_mode_allowed(body, target)?;
-    let id = engine.resolve(target)?;
+    let id = engine.resolve(target).map_err(invalid_reference)?;
     Ok(format!("container:{id}"))
 }
 
@@ -3800,7 +3804,7 @@ fn links_from(list: &[String], engine: &Engine) -> Result<Vec<super::engine::Lin
     let mut out = Vec::new();
     for l in list {
         let (name, alias) = parse_link(l).ok_or_else(|| Error::BadRequest(format!("invalid link: {l}")))?;
-        let id = engine.resolve(name).map_err(|_| Error::NotFound(format!("could not get container for {name}")))?;
+        let id = engine.resolve(name).map_err(|e| invalid_reference(e.wrapped(&format!("could not get container for {name}"))))?;
         let name = engine.with(&id, |c| c.name.clone())?;
         out.push(super::engine::Link { id, name, alias: alias.to_owned() });
     }
