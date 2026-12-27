@@ -200,6 +200,52 @@ fn a_container_that_ends_as_it_is_committed_is_committed() {
     });
 }
 
+/// `docker rm -f` of several containers sent some `destroy` ahead of its
+/// container's `die`, as a restart could send `start`.
+#[test]
+fn the_events_of_containers_that_end_together_keep_their_order() {
+    in_namespaces("the_events_of_containers_that_end_together_keep_their_order", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for _ in 0..4 {
+            std::thread::scope(|s| {
+                for i in 0..24 {
+                    let a = &a;
+                    s.spawn(move || {
+                        a.ok("POST", &format!("/containers/create?name=c{i}"), &spec("sleep 60", ""));
+                        a.ok("POST", &format!("/containers/c{i}/start"), "");
+                        a.ok("DELETE", &format!("/containers/c{i}?force=1"), "");
+                    });
+                }
+            });
+        }
+        // The last 512 are kept.
+        let events = a.ok("GET", &format!("/events?since=1&until={}", now_secs() + 1), "");
+        let mut last: BTreeMap<String, String> = BTreeMap::new();
+        for line in events.lines().filter(|l| l.contains(r#""Type":"container""#)) {
+            let of = |key: &str| line.split(&format!("\"{key}\":\"")).nth(1).and_then(|r| r.split('"').next()).unwrap().to_owned();
+            let (id, action) = (of("ID"), of("Action"));
+            let before = last.insert(id, action.clone());
+            if let Some(before) = before {
+                let wanted = match action.as_str() {
+                    "start" => "create",
+                    "kill" => "start",
+                    "die" => "kill",
+                    "destroy" => "die",
+                    other => panic!("{other}"),
+                };
+                assert_eq!(before, wanted, "ahead of {action}");
+            }
+        }
+        assert!(last.len() >= 48 && last.values().all(|l| l == "destroy"), "{last:?}");
+        a.stop();
+    });
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
 /// After Ctrl-C a commit went on to the end, with the container paused.
 #[test]
 fn a_commit_ends_with_its_client() {

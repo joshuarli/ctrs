@@ -2543,8 +2543,8 @@ impl Engine {
                 if remove {
                     note_removed(&mut st, id, code);
                 }
-                drop(st);
-                let (destroyed, removed_log) = removed.map(|c| self.gone_with_exit(c)).unzip();
+                // Before anyone can see that it ended: who waits for that sends
+                // the next event, a `stop`, a `destroy` or another `start`.
                 if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
                     events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
@@ -2557,9 +2557,14 @@ impl Engine {
                         events.push(PendingEvent::container("oom", id, &image, attrs.clone(), &[]));
                     }
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
-                    events.extend(destroyed.into_iter().flatten());
                     self.emit_after_start(id, events);
                 }
+                drop(st);
+                let removed_log = removed.map(|c| {
+                    let (destroyed, log) = self.gone_with_exit(c);
+                    self.emit_after_start(id, destroyed);
+                    log
+                });
                 if in_restart {
                     self.remove_if_over(id, |c| c.exits_untold -= 1);
                 }
@@ -3796,8 +3801,8 @@ impl Engine {
     }
 
     fn emit_container_with(&self, action: &str, id: &str, image: &str, attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) {
-        let ev = PendingEvent::container(action, id, image, attrs, extra);
-        self.lock_events().send(ev);
+        // A signal sent during a start is told of after it.
+        self.emit_after_start(id, vec![PendingEvent::container(action, id, image, attrs, extra)]);
     }
 
     /// An image event, as Docker sends one: `pull`, `tag`, `untag`,
@@ -6770,6 +6775,25 @@ mod record_compat_tests {
         // There is no guest here to take it.
         assert!(engine.signal_run(&id, 4, 9).is_err());
         assert!(engine.lock().signals.is_empty(), "no start would ever go on");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stop that came while the container was being started again sent its
+    /// `kill` ahead of that `start`: whoever follows the events took the
+    /// stopped container for a running one.
+    #[test]
+    fn a_signal_during_a_start_is_told_of_after_it() {
+        let root = std::env::temp_dir().join(format!("ctrs-kill-event-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        let starting = super::Starting::begin(&engine.events, &engine.announced, &id);
+        engine.emit_container("kill", &id, &[]);
+        starting.announce(vec![super::PendingEvent::new("container", "start", &id, serde_json::Map::new(), None)]);
+        let sent: Vec<String> = engine.lock_events().recent.iter().map(|e| e["Action"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(sent, ["start", "kill"]);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
