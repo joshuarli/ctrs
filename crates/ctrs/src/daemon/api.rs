@@ -4524,7 +4524,10 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     };
     http::hijack(w, req.header("Upgrade").is_some())?;
     if want_in {
-        forward_stdin(engine.clone(), id, Some(run), r)?;
+        // `StdinOnce`: else the input stays open for the next client, and
+        // the program goes on. `docker run -i` sets it, `docker run -di` not.
+        let once = engine.with(&id, |c| c.spec.attach.stdin_once).unwrap_or(true);
+        forward_stdin(engine.clone(), id, Some(run), once, r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -4544,8 +4547,8 @@ fn attach_detach_keys(req: &Request) -> Result<Vec<u8>, Error> {
 
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin (a container's for its run `run`), on its own thread, ending with
-/// CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, r: &mut dyn http::DynBufRead) -> io::Result<()> {
+/// CloseStdin at EOF if the client's end is to be the process's (`ends`).
+fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, ends: bool, r: &mut dyn http::DynBufRead) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let concrete = r.as_any_mut().downcast_mut::<BufReader<UnixStream>>().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "attach stdin needs the socket"))?;
     let early = concrete.buffer().to_vec();
@@ -4569,7 +4572,9 @@ fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, r: &mut dyn 
                 }
             }
         }
-        let _ = engine.close_stdin(&id, run);
+        if ends {
+            let _ = engine.close_stdin(&id, run);
+        }
     })?;
     Ok(())
 }
@@ -4738,7 +4743,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     }
     http::hijack(w, req.header("Upgrade").is_some())?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), None, r)?;
+        forward_stdin(engine.clone(), id.to_owned(), None, true, r)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);

@@ -62,7 +62,7 @@ these results do not establish native-client support.
 | Image, Cmd, Entrypoint (moby merge, empty Cmd) | verified | e2e `entrypoint`, `entrypoint-image`, `create-empty-cmd` | |
 | Env, WorkingDir, User, Hostname, Domainname | verified | e2e `env`, `env-image`, `workdir*`, `user-*`, `hostname-*`, `domainname*`; compat-semantics `env-*` | the container's own variables come before the image's in `Config.Env`, and the process environment follows Docker's order |
 | Labels | verified | e2e `filter-label*`; compose label scoping | |
-| Tty, OpenStdin, ConsoleSize | verified | e2e `tty-*`, `stdin-*` | `StdinOnce` is not read |
+| Tty, OpenStdin, ConsoleSize | verified | e2e `tty-*`, `stdin-*` | without `StdinOnce`, as after `docker run -di`, a client's end of input is not the program's; Docker ends such an attach then, ctrs goes on sending the output |
 | Healthcheck (image and request, start period) | verified | compose `build-wait-healthy-on-return`, `wait-unhealthy-status`, `deps-*` | |
 | StopSignal, StopTimeout | verified | e2e `stop-signal*` | |
 | RestartPolicy | verified | e2e `on-failure`, `always`, `stop-ends-always`; compose `recovery-restart-policy-honored` | |
