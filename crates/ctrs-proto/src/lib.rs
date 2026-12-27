@@ -923,6 +923,11 @@ pub struct ContainerStats {
     pub tx_packets: u64,
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
+    /// `cpu.stat`'s `nr_periods`, `nr_throttled` and `throttled_usec`:
+    /// trailing fields, 0 from an agent that does not send them.
+    pub cpu_periods: u64,
+    pub cpu_throttled_periods: u64,
+    pub cpu_throttled_usec: u64,
 }
 
 fn put_container_stats(o: &mut Vec<u8>, s: &ContainerStats) {
@@ -931,7 +936,7 @@ fn put_container_stats(o: &mut Vec<u8>, s: &ContainerStats) {
     }
     put_u32(o, s.online_cpus);
     put_u32(o, s.pids);
-    for v in [s.rx_bytes, s.rx_packets, s.tx_bytes, s.tx_packets, s.io_read_bytes, s.io_write_bytes] {
+    for v in [s.rx_bytes, s.rx_packets, s.tx_bytes, s.tx_packets, s.io_read_bytes, s.io_write_bytes, s.cpu_periods, s.cpu_throttled_periods, s.cpu_throttled_usec] {
         put_u64(o, v);
     }
 }
@@ -954,6 +959,9 @@ fn read_container_stats(r: &mut Reader<'_>) -> Result<ContainerStats, DecodeErro
         tx_packets: r.u64()?,
         io_read_bytes: r.u64()?,
         io_write_bytes: r.u64()?,
+        cpu_periods: if r.remaining() >= 8 { r.u64()? } else { 0 },
+        cpu_throttled_periods: if r.remaining() >= 8 { r.u64()? } else { 0 },
+        cpu_throttled_usec: if r.remaining() >= 8 { r.u64()? } else { 0 },
     })
 }
 
@@ -1948,7 +1956,7 @@ mod tests {
         }
         round(Msg::Freeze { id: "c1", frozen: true });
         round(Msg::StatsQuery { id: "c1" });
-        round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, ..Default::default() }));
+        round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, cpu_periods: 12, cpu_throttled_usec: 13, ..Default::default() }));
         round(Msg::TopQuery { id: "c1", ps_args: None });
         let mut buf = Vec::new();
         encode_top_query(&mut buf, "c1", &["aux", "", "-q7,9"]);
@@ -2049,6 +2057,15 @@ mod tests {
     /// frame, which has none, reads as unstamped, and a stamped frame is the older
     /// layout with eight bytes more, which an older host (reading the layout it knows, and
     /// no `Output` decoder checks for bytes after it) takes whole.
+    #[test]
+    fn throttling_is_an_additive_trailing_part_of_the_stats() {
+        let stats = ContainerStats { read_ns: 1, io_write_bytes: 11, cpu_periods: 12, cpu_throttled_periods: 13, cpu_throttled_usec: 14, ..Default::default() };
+        let mut buf = Vec::new();
+        Msg::ContainerStats(stats).encode(&mut buf);
+        let older = &buf[..buf.len() - 24];
+        assert_eq!(decode(older).unwrap(), Msg::ContainerStats(ContainerStats { read_ns: 1, io_write_bytes: 11, ..Default::default() }));
+    }
+
     #[test]
     fn output_time_is_an_additive_trailing_field() {
         let mut buf = Vec::new();

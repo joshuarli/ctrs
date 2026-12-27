@@ -2519,6 +2519,9 @@ impl Engine {
                     if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                         events.push(PendingEvent::container("stop", id, &image, attrs.clone(), &[]));
                     }
+                    if oom {
+                        events.push(PendingEvent::container("oom", id, &image, attrs.clone(), &[]));
+                    }
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
                     events.extend(destroyed.iter().map(|v| PendingEvent::volume_destroy(v)));
                     if remove {
@@ -4493,6 +4496,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether the container has a network of its own, or of the container
+    /// it joined, rather than the host's or none.
+    pub fn own_network(&self, id: &str) -> bool {
+        let st = self.lock();
+        let mut c = st.containers.get(id);
+        for _ in 0..st.containers.len() {
+            match c.map(|c| c.spec.network_mode.as_str()) {
+                None | Some("host" | "none") => return false,
+                Some(mode) => match mode.strip_prefix("container:") {
+                    Some(target) => c = resolve(&st, target).ok().and_then(|id| st.containers.get(&id)),
+                    None => return true,
+                },
+            }
+        }
+        false
+    }
+
     /// One `docker stats` sample; none while the container is not running.
     pub fn stats(&self, key: &str) -> Result<(String, String, Option<ctrs_proto::ContainerStats>), Error> {
         let id = self.resolve(key)?;
@@ -6263,6 +6283,26 @@ mod record_compat_tests {
         }
         assert!(engine.lock().containers.is_empty(), "a --rm container outlived the guest it ran in");
         assert_eq!(waiting.join().unwrap().unwrap(), 255);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Docker says `oom` before the `die` of a container that was killed for
+    /// memory.
+    #[test]
+    fn a_container_killed_for_memory_says_so_before_it_dies() {
+        let root = std::env::temp_dir().join(format!("ctrs-oom-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        for (oom, want) in [(true, &["oom", "die"][..]), (false, &["die"])] {
+            engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+            let (_, events) = engine.subscribe();
+            engine.on_event(Event::Exited { id: &id, code: 137, oom, carrier: Carrier::Own });
+            let said: Vec<String> = events.events.try_iter().filter(|e| e["Type"] == "container").map(|e| e["Action"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(said, want);
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
