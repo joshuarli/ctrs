@@ -38,6 +38,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::diag;
@@ -79,7 +81,7 @@ thread_local! {
 /// been made already, such as a removal: on a full disk it may use the room
 /// kept for it. The answer is whether the new file is sure to outlast a power
 /// cut: it is in place and whole in any case.
-pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<bool> {
+fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<bool> {
     #[cfg(test)]
     RECORDS_WRITTEN.set(RECORDS_WRITTEN.get() + 1);
     let room = path.with_file_name("records.reserve");
@@ -103,6 +105,76 @@ pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<
     // The file this one replaced has made room again.
     let _ = keep_room(&room, ROOM.max(2 * json.len() as u64));
     Ok(lasting.is_ok())
+}
+
+/// A record file, and who writes it. Each write waits for the disk, so those
+/// that ask for one while another is under way share the next.
+pub(super) struct Records {
+    pub path: PathBuf,
+    asked: AtomicU64,
+    written: Mutex<Written>,
+}
+
+/// What the last writes put in a record file.
+#[derive(Default)]
+pub(super) struct Written {
+    /// How many of the writes asked for it has.
+    has: u64,
+    /// The file, or nothing when a power cut may still undo its last write:
+    /// the next one then writes it again, changed or not.
+    json: Vec<u8>,
+}
+
+impl Records {
+    pub fn new(path: PathBuf) -> Records {
+        Records { path, asked: AtomicU64::new(0), written: Mutex::default() }
+    }
+
+    /// Writes what `json` reads, unless a write that began after this was
+    /// called has done so. To be called once the change is made, without the
+    /// lock that `json` takes. See [`write_records`] for `must`.
+    pub fn write(&self, must: bool, json: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<()> {
+        let this = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        // Held from before the records are read, so the last writer has the
+        // newest: one that read first and wrote last put back what had
+        // changed meanwhile, and a container missing from the file is
+        // deleted with its data at the next start.
+        let mut writer = self.hold();
+        if writer.0.has >= this { Ok(()) } else { writer.write(must, json) }
+    }
+
+    /// Keeps everyone else from writing the file. To be taken before the lock
+    /// of what is in it.
+    pub fn hold(&self) -> Writer<'_> {
+        Writer(self.written.lock().unwrap_or_else(|e| e.into_inner()), self)
+    }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// The only one who may write a record file now.
+pub(super) struct Writer<'a>(MutexGuard<'a, Written>, &'a Records);
+
+impl Writer<'_> {
+    pub fn write(&mut self, must: bool, json: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<()> {
+        // Every change made before its write was asked for is in `json`.
+        let has = self.1.asked.load(Ordering::SeqCst);
+        let mut json = json()?;
+        if json != self.0.json && !write_records(&self.1.path, &json, must)? {
+            json.clear();
+        }
+        *self.0 = Written { has, json };
+        Ok(())
+    }
+
+    /// As if another write had begun after everyone asked until now.
+    #[cfg(test)]
+    pub fn has_all_asked(&mut self) {
+        self.0.has = self.1.asked();
+    }
 }
 
 /// Has the disk keep what was written to `file` before anything written after

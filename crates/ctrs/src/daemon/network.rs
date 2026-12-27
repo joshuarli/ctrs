@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -317,7 +316,6 @@ impl Network {
 #[derive(Debug)]
 pub struct Networks {
     list: Vec<Network>,
-    path: PathBuf,
     /// This engine's ULA /48 (fd + 40 bits), where `--ipv6` networks without
     /// a subnet get theirs: made from the engine's directory, so it stays
     /// the same across restarts and differs between engines.
@@ -691,8 +689,7 @@ fn check_driver_options(options: &serde_json::Value, ipv4: bool, ipv6: bool, int
 
 impl Networks {
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
-        let path = root.join("networks.json");
-        let saved: Vec<Network> = super::read_records::<Network>(&path)?.into_iter().filter(|n| !n.builtin()).collect();
+        let saved: Vec<Network> = super::read_records::<Network>(&root.join("networks.json"))?.into_iter().filter(|n| !n.builtin()).collect();
         // 172.17.0.0/16 as Docker uses, unless the host already routes it
         // (ctrs on a Linux host inside another engine's container) or a
         // saved network has it.
@@ -712,13 +709,13 @@ impl Networks {
         }
         let mut list = vec![bridge, builtin("host", "host", "", [0; 4], [0; 4]), builtin("none", "null", "", [0; 4], [0; 4])];
         list.extend(saved);
-        Ok(Networks { list, path, ula })
+        Ok(Networks { list, ula })
     }
 
-    /// See [`super::write_records`] for `must`.
-    fn save(&self, must: bool) -> io::Result<()> {
+    /// What `networks.json` is to hold: its caller writes that after each change.
+    pub fn json(&self) -> io::Result<Vec<u8>> {
         let user: Vec<&Network> = self.list.iter().filter(|n| !n.builtin()).collect();
-        super::write_records(&self.path, &serde_json::to_vec(&user)?, must).map(drop)
+        Ok(serde_json::to_vec(&user)?)
     }
 
     pub fn all(&self) -> &[Network] {
@@ -840,37 +837,17 @@ impl Networks {
             used: BTreeSet::new(),
         };
         self.list.push(n.clone());
-        if let Err(e) = self.save(false) {
-            self.list.pop();
-            return Err(format!("saving the network failed: {e}"));
-        }
         Ok(n)
     }
 
-    pub fn remove(&mut self, key: &str) -> Result<(), String> {
-        self.take_out(key)?;
-        self.save_removal();
-        Ok(())
-    }
-
-    /// Removes those of `names` that are still there and unused, with one
-    /// write for all, and returns them.
+    /// Removes those of `names` that are still there and unused, and returns
+    /// them.
     pub fn remove_unused(&mut self, names: &[String]) -> Vec<Network> {
-        let gone: Vec<Network> = names.iter().filter_map(|n| self.take_out(n).ok()).collect();
-        if !gone.is_empty() {
-            self.save_removal();
-        }
-        gone
+        names.iter().filter_map(|n| self.remove(n).ok()).collect()
     }
 
-    fn save_removal(&self) {
-        if let Err(e) = self.save(true) {
-            crate::diag::error!("saving networks failed", error = e);
-        }
-    }
-
-    /// Takes an unused network of the user's off the list, not yet saved.
-    fn take_out(&mut self, key: &str) -> Result<Network, String> {
+    /// Takes an unused network of the user's off the list.
+    pub fn remove(&mut self, key: &str) -> Result<Network, String> {
         let name = self.find(key).map(|n| n.name.clone()).ok_or_else(|| format!("network {key} not found"))?;
         let n = self.find_mut(&name).expect("found");
         if n.builtin() {
@@ -1184,6 +1161,7 @@ mod tests {
         assert_eq!(n.allocate6("plain", None, &[]), Ok(None));
         assert!(n.allocate6("plain", parse_ip6("fd00::5"), &[]).unwrap_err().contains("does not have IPv6 enabled"));
         // Persisted.
+        std::fs::write(dir.join("networks.json"), n.json().unwrap()).unwrap();
         let again = Networks::load(&dir).unwrap();
         assert_eq!(again.find("b").unwrap().v6.as_ref().unwrap().subnet, vb.subnet);
         assert!(again.find("plain").unwrap().v6.is_none());

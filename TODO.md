@@ -38,15 +38,6 @@ Next: 280
 - **Fix with:** none
 - **Effort:** M
 
-### CTRS-273 · P4 · Volumes or networks made at once each wait for the disk
-
-- **Area:** storage
-- **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
-- **Problem:** Each request that makes or removes a volume or network writes the record file and waits twice for the disk, with the list locked, so requests at the same time go one after the other and a listing waits too. A prune, and a container's volumes, are one write. Containers changed at the same time share one write (`Saves` in engine.rs).
-- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A volume that another request finds before it is saved must not vanish when that save fails.
-- **Fix with:** none
-- **Effort:** S
-
 ### CTRS-278 · P2 · `docker build --pull` keeps the base image that is here
 
 - **Area:** build
