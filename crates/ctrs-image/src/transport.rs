@@ -68,6 +68,9 @@ impl Request {
 /// A response's head, with its body still attached.
 pub(crate) struct Response {
     pub status: u16,
+    /// A redirect led to another scheme, host or port than was asked, whose
+    /// answer this is.
+    pub elsewhere: bool,
     headers: Vec<(String, String)>,
     body: Option<Box<dyn Read + Send>>,
 }
@@ -241,6 +244,19 @@ impl Transport {
 
 const H12_MAX_REDIRECTS: usize = 5;
 
+/// Whether two absolute URLs have the same scheme, host and port: what a
+/// login for one of them may go to.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| {
+        let (scheme, rest) = url.split_once("://")?;
+        let (scheme, host) = (scheme.to_ascii_lowercase(), rest.split(['/', '?', '#']).next()?.to_ascii_lowercase());
+        let default = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(default).unwrap_or(&host).to_owned();
+        Some((scheme, host))
+    };
+    origin(a).is_some_and(|a| origin(b) == Some(a))
+}
+
 fn resolve_redirect(base: &str, location: &str) -> Result<String, Error> {
     let location = location.trim();
     if location.starts_with("http://") || location.starts_with("https://") {
@@ -263,6 +279,7 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
     use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
     let mut method = req.method;
     let mut url = req.url;
+    let asked = url.clone();
     let mut headers = req.headers;
     let mut body = req.body;
 
@@ -359,7 +376,7 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
         let _ = response.set_read_timeout(h12.stall);
         let registered = if response.is_complete() { None } else { Cancel::register_body(&response)? };
         let reader = Box::new(ResponseReader { body: response, _registered: registered });
-        return Ok(Response { status, headers, body: Some(reader) });
+        return Ok(Response { status, elsewhere: !same_origin(&asked, &url), headers, body: Some(reader) });
     }
     Err(Error::Http(format!("too many redirects (more than {H12_MAX_REDIRECTS})")))
 }

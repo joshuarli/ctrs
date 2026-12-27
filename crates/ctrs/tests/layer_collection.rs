@@ -209,7 +209,9 @@ impl Guest {
     /// connection.
     fn serve(self: &Arc<Self>, dir: &Path) {
         let Ok(mut conn) = UnixStream::connect(dir.join(format!("h{}.sock", ctrs_proto::HOST_PORT))) else { return };
-        let copies = UnixListener::bind(dir.join(format!("g{}.sock", ctrs_proto::COPY_PORT))).unwrap();
+        // There already in the folder of an agent that the daemon has not yet
+        // seen end: the next one has a folder of its own.
+        let Ok(copies) = UnixListener::bind(dir.join(format!("g{}.sock", ctrs_proto::COPY_PORT))) else { return };
         let guest = self.clone();
         std::thread::spawn(move || {
             for conn in copies.incoming().flatten() {
