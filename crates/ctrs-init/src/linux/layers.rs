@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ctrs_proto::LayerBegin;
+use ctrs_proto::{LayerBegin, expansion_cap};
 #[cfg(test)]
 use ctrs_proto::LayerStored;
 
@@ -368,14 +368,6 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
             let _ = if is_marker || !path.is_dir() { fs::remove_file(&path) } else { fs::remove_dir_all(&path) };
         }
     }
-}
-
-/// The most a layer may expand to. The blob's digest covers only its
-/// compressed bytes, so a tiny, digest-valid layer could otherwise expand
-/// without limit onto the disk (on a Linux host or in WSL, the host's own).
-/// 256x the compressed size, never below 1 GiB nor above 64 GiB.
-fn expansion_cap(compressed: u64) -> u64 {
-    compressed.saturating_mul(256).clamp(1 << 30, 64 << 30)
 }
 
 /// A reader that fails once more than `left` bytes have come through.

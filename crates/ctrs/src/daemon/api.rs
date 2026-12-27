@@ -1395,13 +1395,7 @@ fn import_image(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut dyn 
                 (decompressed(Box::new(kept), |tar| ctrs_image::archive::read_tar(tar, io::sink()))?, media_type)
             }
             Compression::Tar | Compression::Bzip2 | Compression::Xz => {
-                let gzipped = |tar: &mut dyn io::Read| {
-                    let mut gz = flate2::write::GzEncoder::new(&mut blob, flate2::Compression::default());
-                    let diff_id = ctrs_image::archive::read_tar(tar, &mut gz)?;
-                    gz.finish()?;
-                    Ok(diff_id)
-                };
-                (decompressed(Box::new(body), gzipped)?, LAYER_GZIP)
+                (decompressed(Box::new(body), |tar| ctrs_image::archive::gzip_layer(tar, &mut blob))?, LAYER_GZIP)
             }
         };
         let digest = match read {

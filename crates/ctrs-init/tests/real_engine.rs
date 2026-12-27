@@ -450,6 +450,41 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
+/// A sparse file, as a database or a disk image is, shrinks so far that the
+/// commit's image was refused at each start, saved and loaded too: what was
+/// in it was lost with the container.
+#[test]
+fn a_commit_of_a_large_sparse_file_can_be_run() {
+    in_namespaces("a_commit_of_a_large_sparse_file_can_be_run", |daemon, scratch| {
+        const HOLE: u64 = 1200 << 20;
+        let a = Engine::start(daemon, scratch, "ctrs-real-sparse");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=big", &spec("echo", ""));
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_path("disk").unwrap();
+        header.set_size(512);
+        header.set_mode(0o644);
+        (header.set_uid(0), header.set_gid(0), header.set_mtime(0));
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.sparse[0].offset.copy_from_slice(format!("{HOLE:011o}\0").as_bytes());
+        gnu.sparse[0].numbytes.copy_from_slice(format!("{:011o}\0", 512).as_bytes());
+        gnu.realsize.copy_from_slice(format!("{:011o}\0", HOLE + 512).as_bytes());
+        header.set_cksum();
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append(&header, &[b'k'; 512][..]).unwrap();
+        a.ok_with("PUT", "/containers/big/archive?path=/", &tar.into_inner().unwrap());
+        a.ok("POST", "/commit?container=big&repo=shell", "");
+        a.ok("DELETE", "/containers/big?force=1&v=1", "");
+        a.ok("POST", "/containers/create?name=again", &spec("[ -s /disk ] && echo there", ""));
+        a.ok("POST", "/containers/again/start", "");
+        a.ok("POST", "/containers/again/wait", "");
+        let logs = a.ok("GET", "/containers/again/logs?stdout=1&stderr=1", "");
+        assert!(logs.contains("there"), "{logs}");
+        a.stop();
+    });
+}
+
 /// After Ctrl-C a commit went on to the end, with the container paused.
 #[test]
 fn a_commit_ends_with_its_client() {
