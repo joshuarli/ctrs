@@ -4,10 +4,12 @@
 //! `h<port>.sock`. Everything above this module is unchanged.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +52,8 @@ pub struct Vm {
     /// What the threads of `start` and `listen` accept on, which end with
     /// the `Vm`.
     listeners: Mutex<Vec<UnixListener>>,
+    /// The lock on `dir`, for as long as this engine runs.
+    _in_use: File,
 }
 
 /// A connection to one of the agent's ports.
@@ -70,6 +74,51 @@ pub fn rosetta_enabled() -> bool {
     false
 }
 
+const DIR_PREFIX: &str = "ctrs-agent-";
+
+/// Makes a folder in `run` that is root's alone, with a lock on it by which
+/// other engines know that it is in use.
+fn private_dir(run: &Path) -> io::Result<(PathBuf, File)> {
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let dir = run.join(format!("{DIR_PREFIX}{}-{}", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
+        // Made private in one step. An existing entry is never used: a
+        // planted folder or link, or one of an engine in another pid namespace.
+        match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            made => made?,
+        }
+        // An engine that starts now can take it for left over until it is locked.
+        let Ok(lock) = open_dir(&dir) else { continue };
+        lock.lock()?;
+        let (locked, there) = (lock.metadata()?, std::fs::symlink_metadata(&dir));
+        if there.is_ok_and(|there| (there.dev(), there.ino()) == (locked.dev(), locked.ino())) {
+            return Ok((dir, lock));
+        }
+    }
+}
+
+/// Removes the folders in `run` of engines that were killed: those that
+/// nobody has locked. A process number alone doesn't tell, as it can be
+/// another program's by now, or an engine's in another pid namespace. The
+/// ones of engines from before the lock have no second number, and stay.
+fn remove_left_over(run: &Path) {
+    let numbered = |name: &str| name.strip_prefix(DIR_PREFIX).and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| pid.parse::<u32>().is_ok() && n.parse::<u64>().is_ok());
+    for entry in std::fs::read_dir(run).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(numbered)
+            && let Ok(dir) = open_dir(&entry.path())
+            && dir.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The folder itself, never one that a link in its place leads to.
+fn open_dir(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)
+}
+
 impl Vm {
     /// Containers need root on a Linux host (namespaces, cgroups, netlink).
     pub fn is_supported() -> bool {
@@ -84,12 +133,8 @@ impl Vm {
         //
         // Each agent has a folder of its own: the next one can be there
         // before the last use of the one before it ends, which deletes it.
-        static STARTED: AtomicU64 = AtomicU64::new(0);
-        let dir = PathBuf::from("/run").join(format!("ctrs-agent-{}-{}", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
-        // Made private in one step; an existing entry (a planted folder or
-        // link) fails it rather than being used.
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir)?;
+        remove_left_over(Path::new("/run"));
+        let (dir, in_use) = private_dir(Path::new("/run"))?;
         let (sender, events) = mpsc::channel();
         // The agent's first dial: the host's control connection.
         let control = UnixListener::bind(dir.join(format!("h{}.sock", cfg.agent_port)))?;
@@ -138,7 +183,7 @@ impl Vm {
                 }
             }
         })?;
-        Ok(Vm { dir, child, events, listeners })
+        Ok(Vm { dir, child, events, listeners, _in_use: in_use })
     }
 
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
@@ -278,5 +323,34 @@ mod tests {
             assert!(Instant::now() < deadline, "{} threads of theirs still run", threads());
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A killed engine's sockets stayed in /run until the machine restarted.
+    #[test]
+    fn the_folders_of_killed_engines_are_removed_and_no_others() {
+        let run = std::env::temp_dir().join(format!("ctrs-vmm-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir(&run).unwrap();
+        let (mine, lock) = private_dir(&run).unwrap();
+        for name in ["ctrs-agent-1-0", "ctrs-agent-1", "ctrs-agent-1-x", "other-1-0"] {
+            std::fs::create_dir(run.join(name)).unwrap();
+            std::fs::write(run.join(name).join("g7.sock"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("other-1-0", run.join("ctrs-agent-2-0")).unwrap();
+        remove_left_over(&run);
+        let left = || {
+            let mut names: Vec<String> = std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let kept = ["ctrs-agent-1", "ctrs-agent-1-x", "ctrs-agent-2-0", "other-1-0"];
+        assert!(mine.is_dir(), "one in use is gone");
+        assert_eq!(left().iter().filter(|n| **n != mine.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), kept);
+        assert!(run.join("other-1-0/g7.sock").exists(), "a link was followed");
+        // The engine ended without a word.
+        drop(lock);
+        remove_left_over(&run);
+        assert_eq!(left(), kept);
+        std::fs::remove_dir_all(&run).unwrap();
     }
 }
