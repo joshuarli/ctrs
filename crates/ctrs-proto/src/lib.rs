@@ -71,7 +71,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 17 agent answers it with `Error` there, and the host does not send it one.
 /// 19 added `copy_op::REMOVED`, which the host does not ask of an 18 agent.
 /// 20 added `Names`, which the host does not send to a 19 agent.
-pub const PROTOCOL: u16 = 20;
+/// 21 added `Keep`, which the host does not send to a 20 agent.
+pub const PROTOCOL: u16 = 21;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -97,6 +98,9 @@ pub const REMOVED_SINCE: u16 = 19;
 
 /// The first protocol whose agent takes `Names`.
 pub const NAMES_SINCE: u16 = 20;
+
+/// The first protocol whose agent takes `Keep`.
+pub const KEEP_SINCE: u16 = 21;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -261,6 +265,10 @@ pub enum Msg<'a> {
     Update { id: &'a str, limits: Limits },
     /// Host → guest: freeze (pause) or thaw a container. Answered by `Ack` or `Error`.
     Freeze { id: &'a str, frozen: bool },
+    /// Host → guest: the running container `id` was started with
+    /// [`run_flags::REMOVE`], and is to stay when this run of it exits: it is
+    /// started again. Answered by `Ack`, or `Error` when it no longer runs.
+    Keep { id: &'a str },
     /// Host → guest: a container's resource use. Answered by `ContainerStats` or `Error`.
     StatsQuery { id: &'a str },
     ContainerStats(ContainerStats),
@@ -1142,6 +1150,7 @@ mod kind {
     pub const COLLECT_LAYERS: u16 = 81;
     pub const VOLUME_REMOVED: u16 = 82;
     pub const NAMES: u16 = 83;
+    pub const KEEP: u16 = 84;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1467,6 +1476,7 @@ impl Msg<'_> {
                 put_str(o, id);
                 put_limits(o, &limits);
             }),
+            Msg::Keep { id } => frame(out, kind::KEEP, |o| put_str(o, id)),
             Msg::Freeze { id, frozen } => frame(out, kind::FREEZE, |o| {
                 put_str(o, id);
                 o.push(u8::from(frozen));
@@ -1757,6 +1767,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::COPY_STAT => Msg::CopyStat { entry: read_entry(&mut r)?, link: r.str()? },
         kind::COPY_DONE => Msg::CopyDone,
         kind::UPDATE => Msg::Update { id: r.str()?, limits: read_limits(&mut r)? },
+        kind::KEEP => Msg::Keep { id: r.str()? },
         kind::FREEZE => Msg::Freeze { id: r.str()?, frozen: r.u8()? != 0 },
         kind::STATS_QUERY => Msg::StatsQuery { id: r.str()? },
         kind::CONTAINER_STATS => Msg::ContainerStats(read_container_stats(&mut r)?),
@@ -1955,6 +1966,7 @@ mod tests {
             round(Msg::Update { id: "c1", limits: all });
         }
         round(Msg::Freeze { id: "c1", frozen: true });
+        round(Msg::Keep { id: "c1" });
         round(Msg::StatsQuery { id: "c1" });
         round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, cpu_periods: 12, cpu_throttled_usec: 13, ..Default::default() }));
         round(Msg::TopQuery { id: "c1", ps_args: None });

@@ -217,6 +217,45 @@ fn a_signal_for_the_whole_group_leaves_the_containers_to_the_daemon() {
     });
 }
 
+/// `docker restart` of a `--rm` container deleted it with all it had
+/// written, and failed with "No such container".
+#[test]
+fn a_restart_keeps_a_container_that_goes_with_its_exit() {
+    in_namespaces("a_restart_keeps_a_container_that_goes_with_its_exit", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let runs = |times: usize| {
+            let started = Instant::now();
+            while std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/runs")).unwrap_or_default().lines().count() < times {
+                assert!(started.elapsed() < WAIT, "it did not run {times} times");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let counts = "echo >> /kept; while read l; do echo >> /v/runs; done < /kept; trap exit TERM; while :; do sleep 0.1; done";
+        a.ok("POST", "/containers/create?name=web", &spec(counts, "").replace(r#""HostConfig":{"#, r#""HostConfig":{"AutoRemove":true,"#));
+        a.ok("POST", "/containers/web/start", "");
+        runs(1);
+        // One line, then two: what the first run wrote is there. Again with
+        // a stop that has to kill it.
+        a.ok("POST", "/containers/web/restart", "");
+        runs(3);
+        a.ok("POST", "/containers/web/restart?signal=CONT&t=0", "");
+        runs(6);
+        a.ok("POST", "/containers/web/stop", "");
+        let started = Instant::now();
+        while a.request("GET", "/containers/web/json", b"").unwrap().0 != 404 {
+            assert!(started.elapsed() < WAIT, "its exit no longer deletes it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = || std::fs::read_dir(Path::new(DATA).join("containers")).unwrap().count();
+        while left() != 0 {
+            assert!(started.elapsed() < WAIT, "its files are still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.stop();
+    });
+}
+
 /// The program ran until it was found that its port is taken, and was killed
 /// then, in the middle of what a database does first.
 #[test]

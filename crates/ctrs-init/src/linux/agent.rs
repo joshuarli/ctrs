@@ -1137,6 +1137,13 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
+                Ok(Msg::Keep { id }) => match procs.values_mut().find(|p| p.run.container.is_none() && p.run.id == id && p.exited.is_none()) {
+                    Some(p) => {
+                        container::keep(&mut p.run);
+                        Msg::Ack.encode(&mut out);
+                    }
+                    None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
+                },
                 Ok(Msg::Freeze { id, frozen }) => match running_cgroup(&procs, id) {
                     Some(cg) => match super::cgroup::freeze(&cg, frozen) {
                         Ok(()) => Msg::Ack.encode(&mut out),

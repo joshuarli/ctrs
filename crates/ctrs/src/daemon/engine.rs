@@ -189,7 +189,6 @@ impl Status {
     }
 }
 
-/// Docker's refusal of what needs a restarting container's process.
 /// Whether the engine coming back restarts `c`, as moby's restore asks its
 /// restart manager (`ShouldRestart`) of each container that has started
 /// before: `always` whatever stopped it, `unless-stopped` unless a user
@@ -206,6 +205,7 @@ fn restarts_with_engine(c: &Container) -> bool {
     wanted && c.started.is_some() && !c.spec.auto_remove
 }
 
+/// Docker's refusal of what needs a restarting container's process.
 fn restarting(id: &str) -> Error {
     Error::Conflict(format!("Container {id} is restarting, wait until the container is running"))
 }
@@ -915,6 +915,8 @@ pub struct Container {
     pub vm_stopped: bool,
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
+    /// A `--rm` container in a `docker restart`: this run's exit leaves it.
+    kept: bool,
     pub restart_count: u32,
     /// Consecutive failed exits, for restart backoff only (see
     /// `restart_backoff`); `restart_count` is Docker's cumulative count and
@@ -2247,6 +2249,7 @@ impl Engine {
                     oom_killed: !was_running && s.oom_killed,
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
+                    kept: false,
                     restart_count: s.restart_count,
                     fail_streak: s.fail_streak,
                     exits: 0,
@@ -2474,7 +2477,7 @@ impl Engine {
                             c.status = Status::Restarting;
                             restart_in = Some((backoff, c.exits));
                         }
-                        c.spec.auto_remove
+                        c.spec.auto_remove && !c.kept
                     }
                     None => false,
                 };
@@ -3219,6 +3222,7 @@ impl Engine {
                 oom_killed: false,
                 vm_stopped: false,
                 stopped_by_user: false,
+                kept: false,
                 restart_count: 0,
                 fail_streak: 0,
                 exits: 0,
@@ -3328,7 +3332,7 @@ impl Engine {
                     // Docker's start of a restarting container changes nothing;
                     // its restart policy starts it.
                     Status::Restarting if by_user => return Ok(()),
-                    Status::Exited if c.spec.auto_remove => return Err(Error::Conflict("container is being removed".into())),
+                    Status::Exited if c.spec.auto_remove && !c.kept => return Err(Error::Conflict("container is being removed".into())),
                     // Stopped while its restart waited here.
                     status if !by_user && waited.is_some_and(|before| before != status) => return Ok(()),
                     _ => {}
@@ -3351,6 +3355,7 @@ impl Engine {
             c.error.clear();
             c.oom_killed = false;
             c.vm_stopped = false;
+            c.kept = false;
             if by_user {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
@@ -4268,7 +4273,6 @@ impl Engine {
         }
     }
 
-    /// SIGTERM, then SIGKILL after `timeout` if it is still running.
     /// `ports` as a container on `network` publishes them: a binding
     /// without an address takes the network's `host_binding_ipv4`.
     fn published_on(&self, network: &str, ports: &[super::ports::Binding]) -> Vec<super::ports::Binding> {
@@ -4735,6 +4739,22 @@ impl Engine {
     /// Whether a container is frozen.
     pub fn is_paused(&self, id: &str) -> bool {
         self.lock().containers.get(id).is_some_and(|c| c.paused)
+    }
+
+    /// Has a running `--rm` container outlast its stop, for the start that
+    /// follows in a `docker restart`; any other container does anyway.
+    pub fn keep_for_restart(&self, key: &str) -> Result<(), Error> {
+        let id = self.resolve(key)?;
+        if !self.lock().containers.get(&id).is_some_and(|c| c.spec.auto_remove) || self.ask_running(&id, |vm| vm.keep(&id))?.is_none() {
+            return Ok(());
+        }
+        if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
+            c.kept = true;
+            return Ok(());
+        }
+        // It ended by itself just now, and is gone but for its files.
+        self.vm()?.remove(&id)?;
+        Err(Error::NotFound(format!("No such container: {key}")))
     }
 
     /// Sends `signal`, else the container's stop signal, then SIGKILL once

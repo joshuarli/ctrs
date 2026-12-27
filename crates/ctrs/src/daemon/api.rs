@@ -338,7 +338,8 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
                             Ok(sig) => sig,
                             Err(e) => return reply(w, Err(Error::Internal(format!("Cannot restart container {id}: {e}"))), 204),
                         };
-                        let stopped = engine.stop(id, t, sig).and_then(|()| {
+                        let kept = engine.keep_for_restart(id).map_err(|e| e.wrapped(&format!("Cannot restart container {id}")));
+                        let stopped = kept.and_then(|()| engine.stop(id, t, sig)).and_then(|()| {
                             // Wait for the exit to be recorded before starting again.
                             engine.wait(id, "not-running")?;
                             Ok(())

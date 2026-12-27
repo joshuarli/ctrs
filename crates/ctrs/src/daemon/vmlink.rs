@@ -529,6 +529,15 @@ impl VmLink {
         self.ack(|o| Msg::Update { id, limits }.encode(o))
     }
 
+    /// Has the guest keep the files of the running container `id`, which a
+    /// `--rm` container's exit deletes, when this run of it ends.
+    pub fn keep(&self, id: &str) -> io::Result<()> {
+        if self.agent_protocol < ctrs_proto::KEEP_SINCE {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the running VM is an older version's, which deletes a --rm container when it stops; it was left running"));
+        }
+        self.ack(|o| Msg::Keep { id }.encode(o))
+    }
+
     pub fn freeze(&self, id: &str, frozen: bool) -> io::Result<()> {
         self.ack(|o| Msg::Freeze { id, frozen }.encode(o))
     }

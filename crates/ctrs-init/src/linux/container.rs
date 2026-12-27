@@ -954,6 +954,13 @@ pub fn cgroup(p: &Process) -> Option<&Path> {
     p.teardown.as_ref().map(|t| t.cgroup.as_path())
 }
 
+/// Has the container's files stay when it exits, as without `--rm`.
+pub fn keep(p: &mut Process) {
+    if let Some(t) = &mut p.teardown {
+        t.remove = false;
+    }
+}
+
 /// Whether the container's files go when it exits (`--rm`), with no
 /// `Remove` to follow.
 pub fn removed_on_exit(p: &Process) -> bool {
