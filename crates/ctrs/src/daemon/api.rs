@@ -2580,6 +2580,7 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 }
                 f.join(",")
             }
+            "tmpfs" if !src.is_empty() => return Err(invalid("field Source must not be specified".into())),
             "tmpfs" => {
                 let mut o = Vec::new();
                 if let Some(size) = m["TmpfsOptions"]["SizeBytes"].as_u64() {
@@ -2631,10 +2632,13 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
     // `--volumes-from`: the other container's binds and volumes where this
     // one mounts nothing itself, read-only with `:ro` (`:rw` keeps theirs).
     for from in strings(&host["VolumesFrom"]).unwrap_or_default() {
-        let (name, mode) = match from.rsplit_once(':') {
-            Some((n, m @ ("ro" | "rw"))) => (n, m),
-            _ => (from.as_str(), ""),
-        };
+        let (name, mode) = from.split_once(':').unwrap_or((&from, ""));
+        let modes: Vec<&str> = mode.split(',').filter(|m| !m.is_empty()).collect();
+        let several = |of: &[&str]| modes.iter().filter(|m| of.contains(m)).count() > 1;
+        if !modes.iter().all(|m| matches!(*m, "rw" | "ro" | "z" | "Z" | "consistent" | "cached" | "delegated")) || several(&["rw", "ro"]) || several(&["z", "Z"]) {
+            return Err(Error::BadRequest(format!("invalid mode: {mode}")));
+        }
+        let ro = modes.contains(&"ro");
         let id = engine.resolve(name).map_err(invalid_reference)?;
         let (guest, info, named, anonymous) = engine.with(&id, |c| (c.spec.mounts.clone(), c.spec.mount_info.clone(), c.spec.volumes.clone(), c.spec.anon_volumes.clone()))?;
         for v in named.iter().chain(&anonymous) {
@@ -2649,7 +2653,7 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
                 continue;
             }
             let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
-            if mode == "ro" && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
+            if ro && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
                 fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
                 i["RW"] = false.into();
             }
@@ -3703,7 +3707,7 @@ fn namespace_modes(body: &Value, engine: &Engine) -> Result<Namespaces, Error> {
 /// kept, `container:<full id>`. The target must exist now and run at start.
 fn container_network_mode(body: &Value, engine: &Engine, target: &str) -> Result<String, Error> {
     container_mode_allowed(body, target)?;
-    let id = engine.resolve(target)?;
+    let id = engine.resolve(target).map_err(invalid_reference)?;
     Ok(format!("container:{id}"))
 }
 
@@ -3800,7 +3804,7 @@ fn links_from(list: &[String], engine: &Engine) -> Result<Vec<super::engine::Lin
     let mut out = Vec::new();
     for l in list {
         let (name, alias) = parse_link(l).ok_or_else(|| Error::BadRequest(format!("invalid link: {l}")))?;
-        let id = engine.resolve(name).map_err(|_| Error::NotFound(format!("could not get container for {name}")))?;
+        let id = engine.resolve(name).map_err(|e| invalid_reference(e.wrapped(&format!("could not get container for {name}"))))?;
         let name = engine.with(&id, |c| c.name.clone())?;
         out.push(super::engine::Link { id, name, alias: alias.to_owned() });
     }
@@ -3808,16 +3812,7 @@ fn links_from(list: &[String], engine: &Engine) -> Result<Vec<super::engine::Lin
 }
 
 fn status_text(c: &Container) -> String {
-    let ago = |t: Option<std::time::SystemTime>| {
-        let s = t.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-        match s {
-            0..=1 => "Less than a second".to_owned(),
-            2..=59 => format!("{s} seconds"),
-            60..=3599 => format!("{} minutes", s / 60),
-            3600..=86399 => format!("{} hours", s / 3600),
-            _ => format!("{} days", s / 86400),
-        }
-    };
+    let ago = |t: Option<std::time::SystemTime>| crate::docker_client::format::human_duration(t.and_then(|t| t.elapsed().ok()).unwrap_or_default().as_secs_f64());
     match c.status {
         Status::Created => "Created".into(),
         Status::Running if c.paused => format!("Up {} (Paused)", ago(c.started)),
@@ -3855,6 +3850,13 @@ fn healthcheck_from(body: &Value, image_cfg: &Value) -> Result<Option<super::hea
         h.validate().map_err(Error::BadRequest)?;
     }
     Ok(super::health::merge(mine, Healthcheck::from_json(&image_cfg["config"]["Healthcheck"])))
+}
+
+/// `docker ps`'s Command: the words with a space between, one that has a
+/// space of its own in quotes, the program's name aside.
+fn command_line(argv: &[String]) -> String {
+    let word = |(i, w): (usize, &String)| if i > 0 && w.contains(' ') { format!("'{w}'") } else { w.clone() };
+    argv.iter().enumerate().map(word).collect::<Vec<_>>().join(" ")
 }
 
 /// `docker ps`'s Status: "Up 2 minutes (healthy)" while running unpaused
@@ -4034,6 +4036,13 @@ fn has_port(c: &Container, published: &[(String, u16, u16)], exposed: &[(String,
 /// `GET /containers/json`, at the request's API version as moby's handler
 /// writes it: `ImageManifestDescriptor` from 1.48 and `Health` from 1.52.
 pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
+    let rows = list_rows(req, engine, || if req.flag("size") { engine.container_sizes() } else { None })?;
+    Ok(Shaped { value: Value::Array(rows), shape: &shape::CONTAINER_LIST })
+}
+
+/// The rows of that list, with each container's SizeRw and SizeRootFs as
+/// `sizes` has them, by id.
+pub(super) fn list_rows(req: &Request, engine: &Engine, sizes: impl FnOnce() -> Option<HashMap<String, (u64, u64)>>) -> Result<Vec<Value>, Error> {
     let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health", "before", "since", "publish", "expose", "is-task", "isolation"])?;
     if let Some(bad) = f.values("status").and_then(|v| v.iter().find(|v| !CONTAINER_STATES.contains(&v.as_str()))) {
         return Err(Error::BadRequest(format!("invalid filter 'status={bad}': invalid value for state ({bad}): must be one of {}", CONTAINER_STATES.join(", "))));
@@ -4054,7 +4063,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     // A status filter lists stopped containers without --all, as Docker does.
     let all = req.flag("all") || limit.is_some() || f.values("status").is_some() || f.values("exited").is_some();
     let networks: Vec<super::network::Network> = engine.lock_net().all().to_vec();
-    let sizes = if req.flag("size") { engine.container_sizes() } else { None };
+    let sizes = sizes();
     // moby's ancestor filter: each value an image, looked up as `GetImage`
     // looks one up (one that names none is passed over), and the
     // containers made from one of them.
@@ -4093,7 +4102,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
             "Names": [format!("/{}", c.name)],
             "Image": c.spec.image,
             "ImageID": c.spec.display_image_id(),
-            "Command": c.argv().join(" "),
+            "Command": command_line(&c.argv()),
             "Created": time::unix(c.created),
             "State": state_word(c),
             "Status": ps_status(c, health.get(&c.id)),
@@ -4147,7 +4156,7 @@ pub(super) fn list(req: &Request, engine: &Engine) -> Result<Shaped, Error> {
     if let Some(n) = limit {
         rows.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
-    Ok(Shaped { value: Value::Array(rows.into_iter().map(|(_, v, _)| v).collect()), shape: &shape::CONTAINER_LIST })
+    Ok(rows.into_iter().map(|(_, v, _)| v).collect())
 }
 
 fn inspect(c: &Container) -> Value {
@@ -6260,6 +6269,38 @@ mod network_option_tests {
         assert_eq!(kept(json!({"Binds": [], "VolumesFrom": []})), (Some(Vec::new()), Some(Vec::new())), "an empty list is not an absent one");
         assert_eq!(kept(json!({"Binds": null})), (None, None));
         assert_eq!(kept(json!({})), (None, None));
+    }
+
+    /// `docker ps` said `1 minutes` and `1 hours`, and counted no weeks.
+    #[test]
+    fn a_list_words_times_as_docker_does() {
+        let root = std::env::temp_dir().join(format!("ctrs-list-times-{}", super::super::engine::random_hex(8)));
+        let store = ctrs_image::Store::open(&root).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let said = [(61, "About a minute"), (3600, "About an hour"), (47 * 3600, "47 hours"), (15 * 86400, "2 weeks"), (90 * 86400, "3 months")];
+        let records: Vec<Value> = said
+            .iter()
+            .map(|(ago, _)| {
+                json!({
+                    "id": format!("{ago:064x}"), "name": format!("c{ago}"),
+                    "spec": {
+                        "image": "app", "image_id": "sha256:x", "entrypoint": [], "cmd": ["sh"], "env": [], "cwd": "", "user": "",
+                        "auto_remove": false, "network_mode": "none", "labels": {},
+                    },
+                    "layers": [], "created_ns": 1, "status": "exited", "started_ns": 1, "finished_ns": now - ago * 1_000_000_000,
+                    "exit_code": 0, "stopped_by_user": false, "restart_count": 0,
+                })
+            })
+            .collect();
+        std::fs::write(root.join("containers.json"), json!(records).to_string()).unwrap();
+        let engine = Engine::boot(store).unwrap();
+        let rows = list(&Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new()).at_api("1.54"), &engine).unwrap().value;
+        for (ago, words) in said {
+            let row = rows.as_array().unwrap().iter().find(|r| r["Names"][0] == format!("/c{ago}")).unwrap();
+            assert_eq!(row["Status"], format!("Exited (0) {words} ago"));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What inspect shows of a create request and its image comes from the

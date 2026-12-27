@@ -2118,6 +2118,16 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     let image = if p.mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
     for m in &p.mounts {
         match apply_mount(root, image.as_ref().map(|f| f.as_fd()), m) {
+            // Over all of /etc: the container's own files go on top, as with
+            // Docker. A read-only mount that lacks them stays without.
+            Ok(()) if m.target.as_bytes() == b"etc" => {
+                for (src, target) in &p.etc_files {
+                    match bind_file(root, src, target, p.readonly_rootfs) {
+                        Err(e) if e.kind() != io::ErrorKind::ReadOnlyFilesystem => fail(&target.to_string_lossy(), e),
+                        _ => {}
+                    }
+                }
+            }
             Ok(()) => {}
             Err(MountFailure::Bind(why)) => sys::child_refuse(err, &why),
             Err(MountFailure::Step(e)) => fail(&format!("mount {}", m.target.to_string_lossy()), e),
@@ -2140,6 +2150,7 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
         hide_system_paths(paths).unwrap_or_else(|e| fail("masked paths", e));
     }
     if p.readonly_rootfs {
+        make_cwd(&p.cwd);
         // Only the root itself: volumes, tmpfs and /dev stay as they are.
         sys::mount(c"none", c"/", c"none", libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY, None).unwrap_or_else(|e| fail("read-only root", e));
     }
@@ -2257,8 +2268,7 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // directory, mkdir -p, before it starts; an exec's must be there.
     let mut entered = chdir(&p.cwd);
     if console && entered.is_err() {
-        // SAFETY: the bytes came from a CString, so they are a valid path.
-        let _ = fs::create_dir_all(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(p.cwd.as_bytes()) });
+        make_cwd(&p.cwd);
         entered = chdir(&p.cwd);
     }
     let enter_as_user = match entered {
@@ -2755,6 +2765,13 @@ fn executable(path: &CStr) -> Result<(), String> {
 /// fails the start or the exec.
 fn cannot_run(report: RawFd, e: &NotRunnable) -> ! {
     sys::child_exit(report, &format!("ctrs: cannot start container: {}\n", e.why), 127)
+}
+
+/// Makes a container's working directory if it is missing; entering it says
+/// why it could not be.
+fn make_cwd(cwd: &CStr) {
+    use std::os::unix::ffi::OsStrExt;
+    let _ = fs::create_dir_all(std::ffi::OsStr::from_bytes(cwd.to_bytes()));
 }
 
 /// Ends an exec's child that cannot enter its working directory, in
