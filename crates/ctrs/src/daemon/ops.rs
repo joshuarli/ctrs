@@ -365,11 +365,9 @@ fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
         }
     }
     super::changes::apply(&mut cfg, req.queries("changes"))?;
-    // Docker pauses a running container so the layer is consistent.
-    let pause = running && req.query("pause").is_none_or(|v| v != "0" && v != "false") && !engine.is_paused(&id);
-    if pause {
-        engine.pause(&id, true)?;
-    }
+    // Docker pauses a running container so the layer is consistent. One that
+    // ends now, or that another commit paused, is committed as it is.
+    let pause = running && req.query("pause").is_none_or(|v| v != "0" && v != "false") && !engine.is_paused(&id) && engine.pause(&id, true).is_ok();
     // Gzipped, as Docker's containerd store diffs a commit; the diff ID is
     // the tar's digest.
     let layer = (|| -> Result<(String, String, u64), Error> {

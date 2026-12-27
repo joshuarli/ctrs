@@ -183,6 +183,23 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
     });
 }
 
+/// A container that ended while its commit began was refused, as one that is
+/// not running can't be paused. Docker commits it.
+#[test]
+fn a_container_that_ends_as_it_is_committed_is_committed() {
+    in_namespaces("a_container_that_ends_as_it_is_committed_is_committed", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for _ in 0..20 {
+            a.ok("POST", "/containers/create?name=short", &spec("echo done > /made", ""));
+            a.ok("POST", "/containers/short/start", "");
+            a.ok("POST", "/commit?container=short&repo=made", "");
+            a.ok("DELETE", "/containers/short?force=1", "");
+        }
+        a.stop();
+    });
+}
+
 /// `docker rmi` and `docker image prune` said "No space left on device":
 /// what makes room needed some.
 #[test]

@@ -5289,6 +5289,8 @@ impl Engine {
             self.check_mac_space().map_err(Error::Io)?;
             st = self.lock();
         }
+        // Stopped or removed meanwhile: an exec of none would stay for good.
+        execs_allowed(st.containers.get(&container_id).ok_or_else(|| no_such_container(&container_id))?)?;
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
         let internal = config.internal;
@@ -5311,9 +5313,7 @@ impl Engine {
             let e = st.execs.get_mut(exec_id).ok_or_else(|| Error::NotFound(format!("No such exec instance: {exec_id}")))?;
             // The container may have been stopped or paused since the exec
             // was made; frozen, the program would hang.
-            if let Some(c) = st.containers.get(&e.container_id) {
-                execs_allowed(c)?;
-            }
+            execs_allowed(st.containers.get(&e.container_id).ok_or_else(|| no_such_container(&e.container_id))?)?;
             if e.exit_code.is_some() {
                 return Err(Error::Conflict(format!("exec command {exec_id} has already run")));
             }
@@ -7571,6 +7571,19 @@ mod stamp_and_exec_tests {
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
         Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default() }
+    }
+
+    /// It went to the guest, which has no such container either.
+    #[test]
+    fn an_exec_of_a_removed_container_does_not_start() {
+        let root = std::env::temp_dir().join(format!("ctrs-late-exec-{}", random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        engine.lock().execs.insert("e".into(), Exec { running: false, ..exec("e", "gone", None, false) });
+        let said = engine.exec_start("e", Reader::Client).err();
+        assert!(matches!(&said, Some(Error::NotFound(why)) if why == "No such container: gone"), "{said:?}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
