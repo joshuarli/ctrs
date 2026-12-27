@@ -539,19 +539,30 @@ fn version() -> Value {
 /// published ports are its NAT, not a userland proxy.
 fn info(req: &Request, engine: &Engine) -> Value {
     let mut v = info_fields(engine);
-    let (mirrors, insecure) = (engine.registry_mirrors.as_slice(), &engine.insecure_registries);
-    if !mirrors.is_empty() || !insecure.is_empty() {
-        let mut config = json!({"Mirrors": mirrors, "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}}});
-        if !insecure.is_empty() {
-            let mut networks = insecure.networks();
-            networks.extend(["::1/128", "127.0.0.0/8"].map(str::to_owned));
-            config["InsecureRegistryCIDRs"] = networks.into();
-            for name in insecure.named() {
-                config["IndexConfigs"][name] = json!({"Name": name, "Mirrors": [], "Secure": false, "Official": false});
-            }
-        }
-        v["RegistryConfig"] = config;
+    // What a container gets that names no driver.
+    v["LoggingDriver"] = "json-file".into();
+    // The guest's kernel has the cgroup v2 controllers these stand for. Out
+    // of memory killing stays without a switch, as v2 has none.
+    for limit in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "CPUShares", "CPUSet", "PidsLimit", "IPv4Forwarding"] {
+        v[limit] = true.into();
     }
+    for off in ["OomKillDisable", "Debug", "ExperimentalBuild", "LiveRestoreEnabled"] {
+        v[off] = false.into();
+    }
+    v["Labels"] = json!([]);
+    v["IndexServerAddress"] = "https://index.docker.io/v1/".into();
+    let (mirrors, insecure) = (engine.registry_mirrors.as_slice(), &engine.insecure_registries);
+    let mut networks = insecure.networks();
+    networks.extend(["::1/128", "127.0.0.0/8"].map(str::to_owned));
+    let mut config = json!({
+        "InsecureRegistryCIDRs": networks,
+        "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": mirrors, "Secure": true, "Official": true}},
+        "Mirrors": mirrors,
+    });
+    for name in insecure.named() {
+        config["IndexConfigs"][name] = json!({"Name": name, "Mirrors": [], "Secure": false, "Official": false});
+    }
+    v["RegistryConfig"] = config;
     let proxies = super::proxy::effective();
     let shown = |url: Option<String>| url.map(super::proxy::masked).unwrap_or_default();
     v["HttpProxy"] = shown(proxies.http).into();
@@ -5552,6 +5563,29 @@ mod tests {
         };
         assert!(expected > 0);
         assert_eq!(info["MemTotal"], json!(expected));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker info --format '{{.LoggingDriver}}'` printed nothing, and tools
+    /// that look before they set a limit were told that there are none.
+    #[test]
+    fn info_tells_the_logging_driver_and_the_limits() {
+        let root = std::env::temp_dir().join(format!("ctrs-info-limits-{}", super::super::engine::random_hex(8)));
+        let engine = Engine::boot(ctrs_image::Store::open(&root).unwrap()).unwrap();
+let req = Request::internal("GET", "/info", &[], Vec::new());
+        let info = info(&req, &engine);
+        assert_eq!(info["LoggingDriver"], json!("json-file"));
+        for limit in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "CPUShares", "CPUSet", "PidsLimit", "IPv4Forwarding"] {
+            assert_eq!(info[limit], json!(true), "{limit}");
+        }
+        assert_eq!(info["OomKillDisable"], json!(false));
+        assert_eq!(info["IndexServerAddress"], json!("https://index.docker.io/v1/"));
+        assert_eq!(info["RegistryConfig"], json!({
+            "InsecureRegistryCIDRs": ["::1/128", "127.0.0.0/8"],
+            "IndexConfigs": {"docker.io": {"Name": "docker.io", "Mirrors": [], "Secure": true, "Official": true}},
+            "Mirrors": [],
+        }));
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
