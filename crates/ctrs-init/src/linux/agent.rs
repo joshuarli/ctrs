@@ -1597,6 +1597,8 @@ pub(super) fn reap(procs: &mut HashMap<libc::pid_t, Proc>, mut usage: Option<&mu
         if let Some(mut p) = procs.remove(&pid) {
             container::kill_others(&p.run);
             p.exited = Some((code, sys::boottime_ns()));
+            // Nobody opens a hung-up terminal again to go on with this output.
+            p.tty_hup = None;
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;

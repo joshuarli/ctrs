@@ -409,6 +409,30 @@ fn an_exec_beside_a_pause_holds_nobody_up() {
     });
 }
 
+/// The end of a program with a terminal was told a tenth of a second late: the
+/// terminal, hung up by then, was left alone for that long.
+#[test]
+fn a_terminal_ends_with_its_program() {
+    in_namespaces("a_terminal_ends_with_its_program", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("exec sleep 100", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let took = |_| {
+            let made = a.ok("POST", "/containers/web/exec", r#"{"AttachStdout":true,"Tty":true,"Cmd":["/bin/sh","-c","echo hello"]}"#);
+            let asked = Instant::now();
+            let (status, said) = a.request("POST", &format!("/exec/{}/start", made.split('"').nth(3).unwrap()), br#"{"Tty":true}"#).unwrap();
+            assert!(status == 200 && said.contains("hello\r\n"), "{status} {said:?}");
+            asked.elapsed()
+        };
+        // The best of ten, whatever else this machine does.
+        let best = (0..10).map(took).min().unwrap();
+        assert!(best < Duration::from_millis(80), "{best:?}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// The guest agent waited up to ten seconds for a program to begin, and did
 /// nothing for any other container meanwhile. A program can be held up by a
 /// network folder that does not answer; here its /etc/passwd has no writer.
