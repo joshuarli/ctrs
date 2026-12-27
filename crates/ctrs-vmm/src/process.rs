@@ -10,6 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,9 @@ pub struct Vm {
     dir: PathBuf,
     child: Arc<Mutex<Child>>,
     events: Receiver<Event>,
+    /// What the threads of `start` and `listen` accept on, which end with
+    /// the `Vm`.
+    listeners: Mutex<Vec<UnixListener>>,
 }
 
 /// A connection to one of the agent's ports.
@@ -77,7 +81,11 @@ impl Vm {
         // The agent's sockets take root commands, so their folder must be
         // root's alone: /run, not an inherited XDG_RUNTIME_DIR (`sudo -E`
         // keeps the user's, where they could have put the folder first).
-        let dir = PathBuf::from("/run").join(format!("ctrs-agent-{}", std::process::id()));
+        //
+        // Each agent has a folder of its own: the next one can be there
+        // before the last use of the one before it ends, which deletes it.
+        static STARTED: AtomicU64 = AtomicU64::new(0);
+        let dir = PathBuf::from("/run").join(format!("ctrs-agent-{}-{}", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         // Made private in one step; an existing entry (a planted folder or
         // link) fails it rather than being used.
@@ -85,6 +93,7 @@ impl Vm {
         let (sender, events) = mpsc::channel();
         // The agent's first dial: the host's control connection.
         let control = UnixListener::bind(dir.join(format!("h{}.sock", cfg.agent_port)))?;
+        let listeners = Mutex::new(vec![control.try_clone()?]);
         let tx = sender.clone();
         std::thread::Builder::new().name("ctrs-agent-accept".into()).spawn(move || {
             if let Ok((s, _)) = control.accept() {
@@ -118,7 +127,7 @@ impl Vm {
                 }
             }
         })?;
-        Ok(Vm { dir, child, events })
+        Ok(Vm { dir, child, events, listeners })
     }
 
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
@@ -143,9 +152,14 @@ impl Vm {
         let path = self.dir.join(format!("h{port}.sock"));
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path)?;
-        std::thread::Builder::new().name(format!("ctrs-agent-{port}")).spawn(move || {
-            for s in l.incoming().flatten() {
-                handler(VsockStream { fd: OwnedFd::from(s) });
+        self.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(l.try_clone()?);
+        std::thread::Builder::new().name(format!("ctrs-agent-{port}")).spawn(move || loop {
+            match l.accept() {
+                Ok((s, _)) => handler(VsockStream { fd: OwnedFd::from(s) }),
+                // `Drop` shut it down.
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => return,
+                // Out of descriptors, for now.
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         })?;
         Ok(())
@@ -191,6 +205,67 @@ impl Drop for Vm {
     fn drop(&mut self) {
         self.force_stop();
         let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).wait();
+        for l in self.listeners.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a socket we own.
+            unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(l), libc::SHUT_RDWR) };
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An engine that goes to sleep when idle starts an agent each time it is
+    /// used: four threads and their sockets stayed of each, and the end of
+    /// one could delete the folder of the next.
+    #[test]
+    fn an_agent_leaves_nothing_and_the_next_one_alone() {
+        if !Vm::is_supported() {
+            assert!(std::env::var_os("CI").is_none(), "needs root for /run");
+            eprintln!("skipped: needs root for /run");
+            return;
+        }
+        let program = std::env::temp_dir().join(format!("ctrs-vmm-agent-{}", std::process::id()));
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let start = || {
+            let vm = Vm::start(Config {
+                cpus: 1,
+                memory_mib: 1,
+                kernel: PathBuf::new(),
+                initrd: program.clone(),
+                cmdline: String::new(),
+                console: None,
+                agent_port: 7,
+                disk: None,
+                share: None,
+                rosetta_tag: None,
+                nat_mac: None,
+                env: Vec::new(),
+            })
+            .unwrap();
+            for port in [81, 82] {
+                vm.listen(port, Box::new(|_| {})).unwrap();
+            }
+            vm
+        };
+        let threads = || {
+            let names = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            names.filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|name| name.starts_with("ctrs-agent-"))).count()
+        };
+        let (first, second) = (start(), start());
+        drop(first);
+        assert!(UnixStream::connect(second.dir.join("h81.sock")).is_ok(), "the second agent's folder is gone");
+        let dir = second.dir.clone();
+        drop(second);
+        std::fs::remove_file(&program).unwrap();
+        assert!(!dir.exists());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while threads() > 0 {
+            assert!(Instant::now() < deadline, "{} threads of theirs still run", threads());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
