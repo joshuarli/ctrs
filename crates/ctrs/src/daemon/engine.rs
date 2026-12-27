@@ -1070,6 +1070,19 @@ pub struct Exec {
     /// Its process while running; 0 otherwise.
     pub pid: u32,
     attached: Attached,
+    /// When it ended, or failed to start.
+    ended: Option<std::time::Instant>,
+}
+
+/// How long an exec that ended can be inspected, as long as Docker keeps one
+/// at most. They stayed as long as their container: a job that runs
+/// `docker exec` every few seconds made the engine larger and slower by the day.
+const EXEC_KEPT: Duration = Duration::from_secs(600);
+
+impl Exec {
+    fn kept(&self, now: std::time::Instant) -> bool {
+        self.ended.is_none_or(|at| now.saturating_duration_since(at) < EXEC_KEPT)
+    }
 }
 
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
@@ -2461,6 +2474,7 @@ impl Engine {
                     e.running = false;
                     e.exit_code = Some(code);
                     e.pid = 0;
+                    e.ended = Some(std::time::Instant::now());
                     e.attached.clear();
                     let (container, exec_id, internal) = (e.container_id.clone(), e.id.clone(), e.config.internal);
                     drop(st);
@@ -2543,8 +2557,8 @@ impl Engine {
                 if remove {
                     note_removed(&mut st, id, code);
                 }
-                drop(st);
-                let (destroyed, removed_log) = removed.map(|c| self.gone_with_exit(c)).unzip();
+                // Before anyone can see that it ended: who waits for that sends
+                // the next event, a `stop`, a `destroy` or another `start`.
                 if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
                     events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
@@ -2557,9 +2571,14 @@ impl Engine {
                         events.push(PendingEvent::container("oom", id, &image, attrs.clone(), &[]));
                     }
                     events.push(PendingEvent::container("die", id, &image, attrs.clone(), &[("exitCode", code.to_string()), ("execDuration", ran.to_string())]));
-                    events.extend(destroyed.into_iter().flatten());
                     self.emit_after_start(id, events);
                 }
+                drop(st);
+                let removed_log = removed.map(|c| {
+                    let (destroyed, log) = self.gone_with_exit(c);
+                    self.emit_after_start(id, destroyed);
+                    log
+                });
                 if in_restart {
                     self.remove_if_over(id, |c| c.exits_untold -= 1);
                 }
@@ -3796,8 +3815,8 @@ impl Engine {
     }
 
     fn emit_container_with(&self, action: &str, id: &str, image: &str, attrs: serde_json::Map<String, serde_json::Value>, extra: &[(&str, String)]) {
-        let ev = PendingEvent::container(action, id, image, attrs, extra);
-        self.lock_events().send(ev);
+        // A signal sent during a start is told of after it.
+        self.emit_after_start(id, vec![PendingEvent::container(action, id, image, attrs, extra)]);
     }
 
     /// An image event, as Docker sends one: `pull`, `tag`, `untag`,
@@ -5322,7 +5341,9 @@ impl Engine {
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
         let internal = config.internal;
-        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default() });
+        let now = std::time::Instant::now();
+        st.execs.retain(|_, e| e.kept(now));
+        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default(), ended: None });
         drop(st);
         if !internal {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
@@ -5400,6 +5421,7 @@ impl Engine {
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
                 x.exit_code = Some(code);
+                x.ended = Some(std::time::Instant::now());
                 x.attached.clear();
             }
             drop(st);
@@ -5895,6 +5917,9 @@ mod image_lookup_tests {
 }
 
 
+/// How often a running probe asks whether its monitor is still wanted.
+const PROBE_ASKS: Duration = Duration::from_millis(250);
+
 /// Docker's `CloseMonitorChannel`: the monitor stops, and a container whose
 /// monitor has stopped reads as unhealthy.
 fn close_monitor(h: &mut HealthRun) {
@@ -6060,22 +6085,31 @@ impl Engine {
                 }
             }
             let start = SystemTime::now();
-            let (exit_code, output) = self.probe(id, argv, cwd, user, check.timeout());
+            let (exit_code, output) = self.probe(id, argv, cwd, user, check.timeout(), &current);
             let end = SystemTime::now();
             let changed = {
                 let mut st = self.lock();
-                let auto_remove = st.containers.get(id).is_some_and(|c| c.spec.auto_remove);
+                // Killed together with its container, whose own exit comes
+                // right after: that says nothing of its health.
+                if exit_code == 128 + i64::from(libc::SIGKILL) {
+                    st = self.changed.wait_timeout_while(st, Duration::from_secs(1), |st| current(st)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                let Some((image, attrs, auto_remove)) = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c), c.spec.auto_remove)) else { return };
                 let Some(run) = st.health.get_mut(id).filter(|h| h.epoch == epoch) else { return };
                 // Stopped meanwhile: Docker drops the result.
                 let before = run.health.status.clone();
                 let since = start.duration_since(started).unwrap_or_default();
                 let probe = super::health::Probe { start: super::time::rfc3339(start), end: super::time::rfc3339(end), exit_code, output };
                 run.health.record(probe, since, &check);
-                (run.health.status != before).then(|| (run.health.status.clone(), auto_remove))
+                let changed = run.health.status != before;
+                if changed {
+                    // Ahead of an exit's, which this lock holds up.
+                    self.emit_container_with(&format!("health_status: {}", run.health.status), id, &image, attrs, &[]);
+                }
+                changed.then_some(auto_remove)
             };
-            if let Some((status, auto_remove)) = changed {
+            if let Some(auto_remove) = changed {
                 self.changed.notify_all();
-                self.emit_container(&format!("health_status: {status}"), id, &[]);
                 if !auto_remove {
                     self.save();
                 }
@@ -6085,8 +6119,10 @@ impl Engine {
 
     /// One healthcheck probe: an exec in the container, as Docker runs it
     /// (the container's user and working directory, no terminal). Returns
-    /// the exit code (-1 when it could not run or timed out) and output.
-    fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration) -> (i64, String) {
+    /// the exit code (-1 when it could not run or timed out) and output. It
+    /// is killed once its monitor is not `current` any more, as Docker's is:
+    /// each pause left another one running.
+    fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration, current: &dyn Fn(&State) -> bool) -> (i64, String) {
         use super::health::{OUTPUT_LIMIT, cap_output, go_duration};
         let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false, detach_keys: Vec::new() };
         let exec_id = match self.exec_create(id, config) {
@@ -6102,28 +6138,37 @@ impl Engine {
         };
         let deadline = std::time::Instant::now() + timeout;
         let mut out = Vec::new();
-        let mut timed_out = false;
+        let mut timed_out;
+        let mut stopped = false;
+        let mut asked = std::time::Instant::now();
         loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            // Also while there is output, which may never end.
+            let now = std::time::Instant::now();
+            timed_out = now >= deadline;
+            if now.duration_since(asked) >= PROBE_ASKS {
+                asked = now;
+                stopped = !current(&self.lock());
+            }
+            if timed_out || stopped {
+                break;
+            }
+            match rx.recv_timeout(deadline.duration_since(now).min(PROBE_ASKS)) {
                 Ok((_, data)) => {
                     // One byte past the limit is enough to know it was cut.
                     let room = (OUTPUT_LIMIT + 1).saturating_sub(out.len());
                     out.extend_from_slice(&data[..data.len().min(room)]);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    timed_out = true;
-                    break;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
-        if timed_out {
+        if timed_out || stopped {
             // Not left running: probes would pile up in a stuck container.
             if let Some(vm) = self.awake() {
                 let _ = vm.kill(&exec_id, libc::SIGKILL as u32);
             }
             let until = std::time::Instant::now() + Duration::from_secs(5);
-            while rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok() {}
+            while std::time::Instant::now() < until && rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok() {}
         }
         let code = self.with_exec(&exec_id, |e| e.exit_code).ok().flatten();
         self.lock().execs.remove(&exec_id);
@@ -6563,10 +6608,12 @@ mod record_compat_tests {
             (c.status, c.pid, c.guest_keeps) = (Status::Running, 7, true);
         }
         let restarts = [engine.outlast_stops(&id).unwrap(), engine.outlast_stops(&id).unwrap()];
+        let (waits, once_waiting) = std::sync::mpsc::channel();
         let waiting = {
             let (engine, id) = (engine.clone(), id.clone());
-            std::thread::spawn(move || engine.wait(&id, "removed"))
+            std::thread::spawn(move || engine.wait_while(&id, "removed", &|| waits.send(()).is_ok()))
         };
+        once_waiting.recv().unwrap();
         let (_, events) = engine.subscribe();
         engine.on_event(Event::Exited { id: &id, code: 9, oom: false, carrier: Carrier::Own });
         for restart in restarts {
@@ -6574,7 +6621,7 @@ mod record_compat_tests {
             drop(restart);
         }
         assert!(engine.lock().containers.is_empty() && engine.volume_get("data").is_none(), "it stays for good");
-        assert_eq!(waiting.join().unwrap().unwrap(), 9);
+        assert_eq!(waiting.join().unwrap().unwrap(), Some(9));
         let said: Vec<String> = std::iter::from_fn(|| events.events.try_recv().ok()).map(|e| format!("{} {}", e["Type"], e["Action"]).replace('"', "")).collect();
         assert_eq!(said[said.len() - 3..], ["container die", "volume destroy", "container destroy"], "{said:?}");
         drop(engine);
@@ -6768,6 +6815,25 @@ mod record_compat_tests {
         // There is no guest here to take it.
         assert!(engine.signal_run(&id, 4, 9).is_err());
         assert!(engine.lock().signals.is_empty(), "no start would ever go on");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stop that came while the container was being started again sent its
+    /// `kill` ahead of that `start`: whoever follows the events took the
+    /// stopped container for a running one.
+    #[test]
+    fn a_signal_during_a_start_is_told_of_after_it() {
+        let root = std::env::temp_dir().join(format!("ctrs-kill-event-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        let starting = super::Starting::begin(&engine.events, &engine.announced, &id);
+        engine.emit_container("kill", &id, &[]);
+        starting.announce(vec![super::PendingEvent::new("container", "start", &id, serde_json::Map::new(), None)]);
+        let sent: Vec<String> = engine.lock_events().recent.iter().map(|e| e["Action"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(sent, ["start", "kill"]);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7621,7 +7687,16 @@ mod stamp_and_exec_tests {
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
-        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default() }
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default(), ended: None }
+    }
+
+    #[test]
+    fn an_exec_is_kept_while_it_runs_and_ten_minutes_more() {
+        let now = std::time::Instant::now();
+        let days = now + Duration::from_secs(3 * 86400);
+        assert!(exec("runs", "c1", None, false).kept(days));
+        let ended = Exec { ended: Some(now), ..exec("ended", "c1", Some(0), false) };
+        assert!(ended.kept(now + EXEC_KEPT / 2) && !ended.kept(now + EXEC_KEPT));
     }
 
     /// It went to the guest, which has no such container either.
