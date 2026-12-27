@@ -247,7 +247,7 @@ impl Owners {
 /// `lchown` on every kind, a hard link included, so the inode it shares
 /// takes the link's owner; then the mode again for anything but a link,
 /// since a change of owner clears the set-user-ID and set-group-ID bits.
-fn own(target: &std::path::Path, header: &tar::Header, (uid, gid): (libc::uid_t, libc::gid_t)) -> io::Result<()> {
+pub(super) fn own(target: &std::path::Path, header: &tar::Header, (uid, gid): (libc::uid_t, libc::gid_t)) -> io::Result<()> {
     let c = sys::cstr(target)?;
     // SAFETY: a valid NUL-terminated path.
     if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
