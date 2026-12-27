@@ -761,6 +761,10 @@ impl Networks {
         if name.trim().is_empty() {
             return Err("invalid name: name is empty".into());
         }
+        // `default` is what a container's mode calls the bridge.
+        if matches!(name, "bridge" | "host" | "none" | "default") {
+            return Err(format!("operation is not permitted on predefined {name} network "));
+        }
         if self.find(name).is_some_and(|n| n.name == name) {
             return Err(format!("network with name {name} already exists"));
         }

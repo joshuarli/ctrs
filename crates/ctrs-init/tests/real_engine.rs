@@ -1145,6 +1145,12 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
         a.ok("POST", "/containers/web/stop", "");
         says(&format!("/exec/{second}/start"), 409, "is not running");
         says("/containers/web/stop", 304, "");
+        // Docker's own networks, `--network default` among their names: a new
+        // `default` was made, and no container could be put on it.
+        for name in ["default", "bridge", "host", "none"] {
+            let (got, said) = a.request("POST", "/networks/create", format!(r#"{{"Name":"{name}"}}"#).as_bytes()).unwrap();
+            assert!(got == 403 && said.contains(&format!("operation is not permitted on predefined {name} network")), "{got} {said}");
+        }
         a.stop();
     });
 }

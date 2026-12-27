@@ -4498,9 +4498,9 @@ fn state_word(c: &Container) -> &'static str {
 fn net_error(m: String) -> Error {
     if m.contains("not found") {
         Error::NotFound(m)
-    } else if m.contains("has active endpoints") {
+    } else if m.contains("has active endpoints") || m.contains("a pre-defined network") || m.starts_with("operation is not permitted") {
         Error::Forbidden(m)
-    } else if m.contains("already exists") || m.contains("pre-defined") || m.contains("Pool overlaps") {
+    } else if m.contains("already exists") || m.contains("Pool overlaps") {
         Error::Conflict(m)
     } else if m.starts_with("saving the network failed") {
         Error::Internal(m)
