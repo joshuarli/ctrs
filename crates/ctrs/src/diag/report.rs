@@ -142,7 +142,7 @@ pub fn render(v: &Value, utc: bool, color: bool) -> String {
     if let Some(fields) = v["fields"].as_object() {
         for (k, val) in fields {
             let val = val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string());
-            if val.contains(char::is_whitespace) || val.is_empty() {
+            if val.contains(|c: char| c.is_whitespace() || c.is_control()) || val.is_empty() {
                 let _ = write!(s, " {k}={val:?}");
             } else {
                 let _ = write!(s, " {k}={val}");
@@ -516,6 +516,13 @@ mod tests {
         let v: Value = serde_json::from_str(&super::super::json_line("2026-10-28T09:41:07.123Z", Level::Warn, Part::Daemon, "container exited", &[("id", "3f2a".into()), ("error", "no such file".into())])).unwrap();
         assert_eq!(render(&v, true, false), r#"2026-10-28T09:41:07.123Z WARN  daemon container exited error="no such file" id=3f2a"#);
         assert!(render(&v, false, false).ends_with(".123 WARN  daemon container exited error=\"no such file\" id=3f2a"));
+    }
+
+    /// A network's name can hold anything, as with Docker.
+    #[test]
+    fn a_value_cannot_write_to_the_terminal() {
+        let v: Value = serde_json::from_str(&super::super::json_line("t", Level::Warn, Part::Daemon, "m", &[("network", "a\u{1b}[31mb".into()), ("other", "a\nERROR".into())])).unwrap();
+        assert_eq!(render(&v, true, false), r#"t WARN  daemon m network="a\u{1b}[31mb" other="a\nERROR""#);
     }
 
     #[test]
