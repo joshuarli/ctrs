@@ -214,7 +214,7 @@ fn restarting(id: &str) -> Error {
 fn execs_allowed(c: &Container) -> Result<(), Error> {
     match c.status {
         Status::Restarting => Err(restarting(&c.id)),
-        Status::Running if c.paused && !is_builder(c) => Err(Error::Conflict(format!("Container {} is paused, unpause the container before exec", c.id))),
+        Status::Running if c.paused && !is_builder(c) => Err(Error::Conflict(format!("Container {} {}", c.id, ctrs_proto::PAUSED))),
         Status::Running => Ok(()),
         _ => Err(not_running(&c.id)),
     }
@@ -5763,6 +5763,14 @@ impl Engine {
         if let Err(e) = started {
             let code = start_exit_code(&e.to_string());
             let mut st = self.lock();
+            // Paused after the look above: as if that had seen it, so the
+            // exec can still be started once the container goes on.
+            if e.to_string().ends_with(ctrs_proto::PAUSED) {
+                if let Some(x) = st.execs.get_mut(exec_id) {
+                    x.running = false;
+                }
+                return Err(Error::Conflict(e.to_string()));
+            }
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
                 x.exit_code = Some(code);
@@ -6493,7 +6501,11 @@ impl Engine {
         let rx = match self.exec_start(&exec_id, Reader::Engine) {
             Ok((_, rx)) => rx,
             Err(e) => {
-                self.lock().execs.remove(&exec_id);
+                let mut st = self.lock();
+                st.execs.remove(&exec_id);
+                // Paused just then, which ends the monitor in a moment: that
+                // says nothing of its health.
+                drop(self.changed.wait_while(st, |st| st.freezing.contains(id)));
                 return (-1, error_text(&e));
             }
         };

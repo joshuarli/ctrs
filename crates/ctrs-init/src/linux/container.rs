@@ -879,6 +879,11 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run").into());
     }
     valid_id(spec.exec_id)?;
+    // Paused just before this request: the program would start frozen, and
+    // the agent, which serves every container, would wait for it.
+    if super::cgroup::frozen(container_cgroup) {
+        return Err(ExecFailure::Daemon(format!("Container {} {}", spec.container_id, ctrs_proto::PAUSED)));
+    }
     let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
     let target_pid_ns = ns("pid")?;
     let namespaces = [

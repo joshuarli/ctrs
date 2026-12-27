@@ -342,6 +342,50 @@ fn a_container_is_paused_once() {
     });
 }
 
+/// An exec that came to a container just as it was paused was started frozen,
+/// and for ten seconds the engine did nothing for any container.
+#[test]
+fn an_exec_beside_a_pause_holds_nobody_up() {
+    in_namespaces("an_exec_beside_a_pause_holds_nobody_up", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let healthy = r#""Healthcheck":{"Test":["CMD","/bin/sh","-c",":"],"Interval":1000000,"Retries":1},"#;
+        a.ok("POST", "/containers/create?name=web", &spec("while :; do sleep 0.1; done", healthy));
+        a.ok("POST", "/containers/web/start", "");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let (made, said) = a.request("POST", "/containers/web/exec", br#"{"Cmd":["/bin/sh","-c",":"]}"#).unwrap();
+                        assert!(matches!(made, 201 | 409), "{made} {said}");
+                        let Some(id) = said.split('"').nth(3).filter(|_| made == 201) else { continue };
+                        let (ran, said) = a.request("POST", &format!("/exec/{id}/start"), br#"{"Detach":true}"#).unwrap();
+                        assert!(ran == 200 || ran == 409 && said.contains("is paused, unpause the container before exec"), "{ran} {said}");
+                    }
+                });
+            }
+            let mut longest = Duration::ZERO;
+            for _ in 0..200 {
+                for action in ["pause", "unpause"] {
+                    let started = Instant::now();
+                    a.ok("POST", &format!("/containers/web/{action}"), "");
+                    longest = longest.max(started.elapsed());
+                }
+                if longest > Duration::from_secs(5) {
+                    break;
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(longest < Duration::from_secs(5), "{longest:?}");
+        });
+        let events = a.ok("GET", &format!("/events?since=0&until={}&filters=%7B%22event%22%3A%5B%22health_status%22%5D%7D", now_secs() + 1), "");
+        assert!(!events.contains("unhealthy"), "{events}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// Requests that change one container's networks at the same time, or remove
 /// it meanwhile, ended the engine, and all it did for the others.
 #[test]
@@ -832,8 +876,9 @@ fn what_sets_no_limit_needs_no_controller() {
     });
 }
 
-/// The agent was killed while an exec began in a container that a commit had
-/// paused: the program stood still with the agent's connection open, so the
+/// The agent was killed while an exec began in a frozen container, which here
+/// is the group above it, as the agent refuses an exec in one that a commit
+/// has paused: the program stood still with the agent's connection open, so the
 /// engine waited for the agent's answers for good, with every request.
 #[test]
 fn an_agent_that_is_gone_is_noticed_whoever_holds_its_connection() {
@@ -849,7 +894,15 @@ fn an_agent_that_is_gone_is_noticed_whoever_holds_its_connection() {
         let exec = a.ok("POST", "/containers/web/exec", r#"{"Cmd":["/bin/sleep","1"]}"#);
         let id = exec.split_once("\"Id\":\"").unwrap().1.split('"').next().unwrap().to_owned();
         let before = programs(&group);
-        std::fs::write(group.join("cgroup.freeze"), "1").unwrap();
+        // It outlives this test: thawed however the test ends.
+        struct Frozen(PathBuf);
+        impl Drop for Frozen {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "0");
+            }
+        }
+        let above = Frozen(group.parent().unwrap().join("cgroup.freeze"));
+        std::fs::write(&above.0, "1").unwrap();
         let mut start = UnixStream::connect(&a.socket).unwrap();
         write!(start, "POST /exec/{id}/start HTTP/1.1\r\nHost: ctrs\r\nContent-Length: 17\r\n\r\n{{\"Detach\": false}}").unwrap();
         let deadline = Instant::now() + WAIT;
@@ -867,6 +920,7 @@ fn an_agent_that_is_gone_is_noticed_whoever_holds_its_connection() {
             assert!(Instant::now() < deadline, "{}", a.log());
             std::thread::sleep(Duration::from_millis(20));
         }
+        drop(above);
         a.ok("POST", "/containers/next/start", "");
         a.ok("POST", "/containers/next/wait", "");
         a.stop();

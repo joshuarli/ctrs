@@ -65,6 +65,11 @@ pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "the container did not freeze in time"))
 }
 
+/// Whether [`freeze`] holds the container still.
+pub fn frozen(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("cgroup.freeze")).is_ok_and(|v| v.trim() == "1")
+}
+
 fn keyed(text: &str, key: &str) -> u64 {
     text.lines().find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix(' '))).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }

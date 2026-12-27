@@ -24,6 +24,9 @@ pub const MAX_FRAME: usize = 1 << 20;
 
 /// A usage measurement failed; this cannot be a normal `KIND NAME BYTES` line.
 pub const USAGE_ERROR: &str = "!";
+/// How Docker's refusal of an exec in a paused container ends, after its id.
+/// The daemon refuses one itself; the agent, one that came as it was paused.
+pub const PAUSED: &str = "is paused, unpause the container before exec";
 
 /// Bytes before the payload: length plus kind.
 pub const HEADER: usize = 6;
