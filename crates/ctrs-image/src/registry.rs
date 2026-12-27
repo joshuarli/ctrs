@@ -14,7 +14,7 @@ use crate::tags::{next_link, version_order};
 use crate::reference::Reference;
 use crate::store::{Image, Layer, OCI_INDEX, OCI_MANIFEST, RunConfig, Store, sha256_digest};
 use crate::http_client::{Proxies, TlsSettings};
-use crate::transport::{Body, Request, Transport, with_query};
+use crate::transport::{Body, Request, Transport, same_origin, with_query};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -430,19 +430,6 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
     let authority = realm[7..].split(['/', '?', '#']).next().unwrap_or_default();
     (crate::reference::is_local(registry) && host_of(realm).is_some_and(|h| crate::reference::is_local(&h)))
         || (!authority.contains('@') && crate::insecure::is_set(registry) && crate::insecure::is_set(authority))
-}
-
-/// Whether two absolute URLs have the same scheme, host and port: what a
-/// login for one of them may go to.
-fn same_origin(a: &str, b: &str) -> bool {
-    let origin = |url: &str| {
-        let (scheme, rest) = url.split_once("://")?;
-        let (scheme, host) = (scheme.to_ascii_lowercase(), rest.split(['/', '?', '#']).next()?.to_ascii_lowercase());
-        let default = if scheme == "https" { ":443" } else { ":80" };
-        let host = host.strip_suffix(default).unwrap_or(&host).to_owned();
-        Some((scheme, host))
-    };
-    origin(a).is_some_and(|a| origin(b) == Some(a))
 }
 
 /// The process's one transport. The h12tiny backend keeps no pool (every
@@ -1183,6 +1170,11 @@ impl Client {
                 self.credentials.as_ref().filter(|c| !c.registry_token.is_empty()).map(|c| format!("Bearer {}", c.registry_token))
             });
             let rsp = call(header.as_deref())?;
+            // Another host that the registry redirects to asks for its own
+            // login, not for the user's here: that one it does not get.
+            if rsp.elsewhere {
+                return Ok(rsp);
+            }
             if rsp.status == 401 && basic {
                 rsp.discard();
                 return Err(Error::CredentialsRefused);
@@ -1373,7 +1365,7 @@ impl Client {
         let resp = self.send(host, Request::get(url.clone()))?;
         match resp.status {
             200 => Ok(()),
-            401 => {
+            401 if !resp.elsewhere => {
                 let challenge = resp.header("www-authenticate").unwrap_or_default().to_owned();
                 if challenge.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic")) {
                     let (auth, _) = self.answer(&challenge, "", host)?;
@@ -2819,6 +2811,51 @@ mod tests {
         assert_eq!(*elsewhere.lock().unwrap(), vec![("PUT".to_owned(), None); 2], "the config and the layer, without the login");
         assert!(here.lock().unwrap().iter().skip(1).all(|(_, login)| login.is_some()));
         std::fs::remove_dir_all(&root_dir).unwrap();
+    }
+
+    /// A registry that redirects to another host, a layer to its store say,
+    /// left the user's password to a token server of that one's choice.
+    #[test]
+    fn a_host_a_registry_redirects_to_gets_no_login() {
+        // Until a request that `answer` answers with None: what it was sent.
+        let serve = |answer: Box<dyn Fn(&str, &str) -> Option<String> + Send>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let own = host.clone();
+            let seen = std::thread::spawn(move || {
+                let mut heads = Vec::new();
+                for c in listener.incoming() {
+                    let mut c = c.unwrap();
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let Some(said) = answer(&head, &own) else { break };
+                    let _ = c.write_all(format!("HTTP/1.1 {said}\r\nConnection: close\r\n\r\n").as_bytes());
+                    heads.push(head);
+                }
+                heads
+            });
+            (host, seen)
+        };
+        let (other, asked) = serve(Box::new(|head, own| match head.split(' ').nth(1)? {
+            path if path.starts_with("/token") => Some("200 OK\r\nContent-Length: 13".to_owned()),
+            _ if head.starts_with("QUIT") => None,
+            _ => Some(format!("401 Unauthorized\r\nContent-Length: 0\r\nWWW-Authenticate: Bearer realm=\"http://{own}/token\"")),
+        }));
+        let to = other.clone();
+        let (host, _) = serve(Box::new(move |head, _| (!head.starts_with("QUIT")).then(|| format!("307 Temporary Redirect\r\nContent-Length: 0\r\nLocation: http://{to}/x"))));
+        let login = Credentials { username: "me".into(), password: "secret".into(), ..Credentials::default() };
+        let client = test_client().with_credentials(Some(login));
+        let (tags, login) = (client.all_tags(&Reference::parse(&format!("{host}/test/repo:v1")).unwrap()), client.login(&host));
+        quit(&host);
+        quit(&other);
+        let asked = asked.join().unwrap();
+        assert!(asked.len() == 2 && asked.iter().all(|head| head.starts_with("GET /x ") && !head.to_ascii_lowercase().contains("authorization")), "{asked:?}");
+        assert!(tags.is_err(), "{tags:?}");
+        assert!(matches!(login, Err(Error::LoginRefused { status: 401, .. })), "{login:?}");
     }
 
     #[test]
