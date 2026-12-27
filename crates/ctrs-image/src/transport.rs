@@ -24,6 +24,12 @@ use std::time::Duration;
 /// is resumed from where it got to.
 const STALL: Duration = Duration::from_secs(60);
 
+/// How long a registry may take to answer a request that is sent at once.
+/// One that said nothing more kept the request's thread and connection for
+/// as long as the engine ran, though the client had long given up. A
+/// registry that gets the blob from another one first can take minutes.
+const ANSWER: Duration = Duration::from_secs(600);
+
 use crate::cancel::{Cancel, RegisteredBody};
 use crate::registry::Error;
 
@@ -141,6 +147,24 @@ pub(crate) struct H12TinyClient {
     /// How long one blocking body read may wait; blob downloads resume from
     /// where they stopped after a stall.
     stall: Duration,
+    /// See [`ANSWER`]. An upload has no such limit.
+    answer: Duration,
+}
+
+/// A blob on its way to a registry, which ends early when the push is
+/// cancelled.
+struct Upload {
+    file: std::fs::File,
+    cancel: Option<Cancel>,
+}
+
+impl Read for Upload {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.file.read(buf)
+    }
 }
 
 impl std::fmt::Debug for Transport {
@@ -159,7 +183,7 @@ impl Transport {
     pub fn test_h12tiny(stall: Duration) -> Transport {
         let tls = h12tiny_client_sync::ClientTlsConfigBuilder::new().build().expect("system trust store loads");
         let client = h12tiny_client_sync::Client::builder().connect_timeout(stall).expect("connect timeout").tls_config(tls).build();
-        Transport(Arc::new(H12TinyClient { client, stall }))
+        Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
     }
 
     /// The shared transport; the trust store is read once. A store that
@@ -172,12 +196,12 @@ impl Transport {
             match h12tiny_client_sync::ClientTlsConfigBuilder::new().build() {
                 Ok(tls) => {
                     let client = h12tiny_client_sync::Client::builder().connect_timeout(Duration::from_secs(15)).expect("connect timeout").tls_config(tls).build();
-                    Transport(Arc::new(H12TinyClient { client, stall }))
+                    Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
                 }
                 Err(e) => {
                     eprintln!("ctrs: h12tiny trust store unavailable ({e}); HTTPS registry requests will fail");
                     let client = h12tiny_client_sync::Client::builder().connect_timeout(Duration::from_secs(15)).expect("connect timeout").build();
-                    Transport(Arc::new(H12TinyClient { client, stall }))
+                    Transport(Arc::new(H12TinyClient { client, stall, answer: ANSWER }))
                 }
             }
         })
@@ -227,7 +251,7 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
         };
         let buffered = |builder: http::request::Builder, bytes: Vec<u8>| -> Result<http::Response<h12tiny_client_sync::ResponseBody>, Error> {
             let request = builder.body(bytes).map_err(|e| Error::Http(e.to_string()))?;
-            h12.client.request(request).map_err(failed)
+            h12.client.request_with_timeout(request, Some(h12.answer)).map_err(failed)
         };
 
         let response = match &mut body {
@@ -249,14 +273,14 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
             }
             Body::Bytes(bytes) => buffered(builder, bytes.clone())?,
             Body::File { path, content_type } => {
-                let f = std::fs::File::open(path).map_err(Error::Io)?;
-                let len = f.metadata().map_err(Error::Io)?.len();
+                let file = std::fs::File::open(path).map_err(Error::Io)?;
+                let len = file.metadata().map_err(Error::Io)?.len();
                 if let Some(ct) = content_type
                     && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 {
                     builder = builder.header(CONTENT_TYPE, *ct);
                 }
-                let request = builder.body(f).map_err(|e| Error::Http(e.to_string()))?;
+                let request = builder.body(Upload { file, cancel: Cancel::current() }).map_err(|e| Error::Http(e.to_string()))?;
                 h12.client.request_streaming(request, len, None).map_err(failed)?
             }
         };
@@ -393,6 +417,18 @@ mod tests {
             err.to_string(),
             format!(r#"failed to do request: Get "{url}": dial tcp 127.0.0.1:1: connect: connection refused"#),
         );
+    }
+
+    /// A registry that took the request and says nothing more.
+    #[test]
+    fn a_registry_that_does_not_answer_is_given_up_on() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = h12tiny_client_sync::Client::builder().build();
+        let t = Transport(Arc::new(H12TinyClient { client, stall: STALL, answer: Duration::from_millis(200) }));
+        let started = std::time::Instant::now();
+        let url = format!("http://{}/v2/app/manifests/latest", silent.local_addr().unwrap());
+        let Err(e) = t.send(Request::get(url)) else { panic!("it answered") };
+        assert!(started.elapsed() < Duration::from_secs(10), "{e}");
     }
 
     /// Go's words for a pull that never reached the registry, as containerd

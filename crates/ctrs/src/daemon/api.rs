@@ -1774,11 +1774,29 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
             }
         }
     };
-    for (image, target) in targets {
-        if let Err(message) = push_one(req, engine, &image, &target, &line) {
-            failed(message);
-            break;
+    // It ends with its client, as Docker's does.
+    let cancel = ctrs_image::cancel::Cancel::new();
+    std::thread::scope(|s| {
+        let (pushing, ended) = mpsc::channel::<()>();
+        let (client, cancel) = (&*w, &cancel);
+        s.spawn(move || {
+            while ended.recv_timeout(std::time::Duration::from_millis(500)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if super::ops::left(client) {
+                    return cancel.cancel();
+                }
+            }
+        });
+        for (image, target) in targets {
+            if let Err(message) = push_one(req, engine, &image, &target, &line, cancel) {
+                failed(message);
+                break;
+            }
         }
+        drop(pushing);
+    });
+    if cancel.is_cancelled() {
+        crate::diag::info!("push ended, its client left", image = full);
+        return Ok(Next::Close);
     }
     http::end(w)?;
     Ok(Next::KeepAlive)
@@ -1786,7 +1804,7 @@ fn push(req: &Request, engine: &Engine, name: &str, w: &mut UnixStream) -> io::R
 
 /// Pushes one tag, its lines going to `line`; Err is the failure, in
 /// Docker's words, after an `Unavailable` line for each layer it did not get to.
-fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &Reference, line: &dyn Fn(Value)) -> Result<(), String> {
+fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &Reference, line: &dyn Fn(Value), cancel: &ctrs_image::cancel::Cancel) -> Result<(), String> {
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     let done = Mutex::new(Vec::new());
     let result = client_for(req).push(&engine.store, image, target, &|p| match p {
@@ -1802,7 +1820,7 @@ fn push_one(req: &Request, engine: &Engine, image: &ctrs_image::Image, target: &
         ctrs_image::PushProgress::OnePlatform { index, manifest } => {
             line(json!({"progressDetail": {}, "aux": {"manifestPushedInsteadOfIndex": true, "originalIndex": index, "selectedManifest": manifest}}));
         }
-    });
+    }, cancel);
     match result {
         Ok((digest, size)) => {
             if let Err(e) = engine.store.set_pushed(&image.name, &image.config_digest, &digest) {
