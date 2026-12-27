@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,7 @@ pub struct Process {
     pub tty: bool,
     /// (bridge, ip) registered with the DNS server, to drop on exit.
     pub dns_entries: Vec<(String, [u8; 4])>,
+    pub hosts: Hosts,
     /// Host sides of its veths. Deleted on exit: a container sharing this
     /// network namespace would otherwise keep them, and the address that
     /// goes back to the pool, alive.
@@ -114,7 +115,7 @@ pub struct Process {
 impl Process {
     /// A process with its PID and nothing else: no output, input or teardown.
     pub fn bare(id: &str, pid: libc::pid_t) -> Process {
-        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
+        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), hosts: Hosts::default(), veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
     }
 }
 
@@ -558,6 +559,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         None => end_child(e),
     };
     let mut veths = Vec::new();
+    let mut hosts = Hosts { file: etc_dir.join("hosts"), names: own_names(spec), extra: Vec::new() };
     let mut names = super::dns::StartingNames::new(&mut *net.dns, pid);
     let mut loopback = None;
     // Not bridged, but with sysctls to write: no network to wait for.
@@ -626,6 +628,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             names.dns.set_upstream(spec.net.ip, servers);
         }
         for n in &extras {
+            hosts.join(n);
             net::extra_dns(names.dns, pid, n).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             names.add(n.bridge, n.ip);
         }
@@ -649,6 +652,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         stdin,
         tty: prepared.tty,
         dns_entries: names.started(),
+        hosts,
         veths,
         netns,
         loopback,
@@ -943,6 +947,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         stdin,
         tty: prepared.tty,
         dns_entries: Vec::new(),
+        hosts: Hosts::default(),
         veths: Vec::new(),
         netns: 0,
         loopback: None,
@@ -1221,7 +1226,6 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
         }
         return Ok(out);
     }
-    let domain = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty());
     let on_host_network = host.is_some() && spec.flags & run_flags::NET_HOST != 0;
     let host_addr = net::ip_str(net::HOST_ADDR);
     // Like Docker, the host's own file for a container on its network that
@@ -1247,23 +1251,7 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
         }
         hosts.push('\n');
     }
-    // On an IPv6-only network the IPv4 address is ctrs's own name for it.
-    let v4 = spec.net.ip != [0; 4] && !net::Plug::from_opts(spec.net.opts).no_ipv4;
-    if v4 {
-        match domain {
-            Some(d) => hosts.push_str(&format!("{}\t{}.{d} {}\n", net::ip_str(spec.net.ip), spec.hostname, spec.hostname)),
-            None => hosts.push_str(&format!("{}\t{}\n", net::ip_str(spec.net.ip), spec.hostname)),
-        }
-    }
-    if spec.net.ip != [0; 4] {
-        // On an IPv6 network the IPv6 address names it too, as Docker writes it.
-        if let Some(v) = net::Ip6::from_opts(spec.net.opts) {
-            match domain {
-                Some(d) => hosts.push_str(&format!("{}\t{}.{d} {}\n", net::ip6_str(v.ip), spec.hostname, spec.hostname)),
-                None => hosts.push_str(&format!("{}\t{}\n", net::ip6_str(v.ip), spec.hostname)),
-            }
-        }
-    }
+    hosts.push_str(&own_hosts(&own_names(spec), &spec.net));
     let resolv = resolv_conf(spec, upstream, embedded, host);
     let files = [("hosts", hosts), ("resolv.conf", resolv), ("hostname", format!("{}\n", spec.hostname))];
     let mut out = Vec::with_capacity(files.len());
@@ -1273,6 +1261,67 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
         out.push((sys::cstr(&src)?, CString::new(format!("etc/{name}")).expect("no NUL")));
     }
     Ok(out)
+}
+
+/// What /etc/hosts calls the container itself: its full name, and that up to
+/// the first dot.
+fn own_names(spec: &RunSpec<'_>) -> String {
+    let mut names = spec.hostname.to_owned();
+    if let Some(d) = net_opts::values(spec.net.opts, net_opts::DOMAINNAME).next().filter(|d| !d.is_empty()) {
+        names = format!("{names}.{d}");
+    }
+    let short = names.split_once('.').map(|(short, _)| format!(" {short}"));
+    names + &short.unwrap_or_default()
+}
+
+/// The lines of /etc/hosts for the container's addresses on one network.
+fn own_hosts(names: &str, n: &ctrs_proto::NetSpec<'_>) -> String {
+    let mut lines = String::new();
+    if n.ip == [0; 4] {
+        return lines;
+    }
+    // On an IPv6-only network the IPv4 address is ctrs's own name for it.
+    if !net::Plug::from_opts(n.opts).no_ipv4 {
+        lines.push_str(&format!("{}\t{names}\n", net::ip_str(n.ip)));
+    }
+    if let Some(v) = net::Ip6::from_opts(n.opts) {
+        lines.push_str(&format!("{}\t{names}\n", net::ip6_str(v.ip)));
+    }
+    lines
+}
+
+/// The container's /etc/hosts, for the networks it joins and leaves. A line
+/// that the container changed is its own.
+#[derive(Debug, Default)]
+pub struct Hosts {
+    file: PathBuf,
+    names: String,
+    /// The lines written for each extra network, by its bridge.
+    extra: Vec<(String, String)>,
+}
+
+impl Hosts {
+    /// Names the container by its addresses on one more network.
+    pub fn join(&mut self, n: &ctrs_proto::NetSpec<'_>) {
+        let lines = own_hosts(&self.names, n);
+        // In place, as the container has the file mounted.
+        if let Err(e) = fs::OpenOptions::new().append(true).open(&self.file).and_then(|mut f| f.write_all(lines.as_bytes())) {
+            eprintln!("ctrs-init: {}: {e}", self.file.display());
+        }
+        self.extra.push((n.bridge.to_owned(), lines));
+    }
+
+    /// Takes back what `join` wrote for the network at `bridge`.
+    pub fn leave(&mut self, bridge: &str) {
+        let Some(i) = self.extra.iter().position(|(b, _)| b == bridge) else { return };
+        let (_, gone) = self.extra.remove(i);
+        let kept = fs::read(&self.file).map(|text| {
+            text.split_inclusive(|b| *b == b'\n').filter(|l| !gone.as_bytes().split_inclusive(|b| *b == b'\n').any(|g| g == *l)).collect::<Vec<_>>().concat()
+        });
+        if let Err(e) = kept.and_then(|text| fs::write(&self.file, text)) {
+            eprintln!("ctrs-init: {}: {e}", self.file.display());
+        }
+    }
 }
 
 /// The container's resolv.conf. On a user-defined network the embedded DNS
@@ -2617,6 +2666,29 @@ fn cwd_failed(report: RawFd, cwd: &CStr, e: &io::Error) -> ! {
 #[cfg(test)]
 mod tests {
     use ctrs_proto::{Limits, Msg, Net, decode, encode_run, run_flags};
+
+    #[test]
+    fn a_networks_lines_of_etc_hosts_come_and_go_with_it() {
+        let file = std::env::temp_dir().join(format!("ctrs-hosts-{}", std::process::id()));
+        std::fs::write(&file, "10.1.0.2\tweb.test web\n").unwrap();
+        let mut hosts = super::Hosts { file: file.clone(), names: "web.test web".into(), extra: Vec::new() };
+        let mut join = |bridge: &str, ip: [u8; 4], opts: &[&str]| {
+            let mut frame = Vec::new();
+            ctrs_proto::encode_net_attach::<&str>(&mut frame, "c1", "eth1", bridge, ip, 24, [10, 5, 0, 1], &[], opts);
+            let Ok(Msg::NetAttach { net, .. }) = decode(&frame) else { panic!() };
+            hosts.join(&net);
+        };
+        join("both", [10, 2, 0, 2], &["ip6=fd00:2::2/64", "gw6=fd00:2::1"]);
+        join("six", [10, 3, 0, 2], &["ip6=fd00:3::2/64", "gw6=fd00:3::1", "noipv4=1"]);
+        let now = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(now(), "10.1.0.2\tweb.test web\n10.2.0.2\tweb.test web\nfd00:2::2\tweb.test web\nfd00:3::2\tweb.test web\n");
+        // A line that the container changed, and its last without an end.
+        std::fs::write(&file, now().replace("10.2.0.2\tweb.test web", "10.2.0.2\tweb.test web db") + "10.9.9.9\tmine").unwrap();
+        hosts.leave("both");
+        hosts.leave("both");
+        assert_eq!(now(), "10.1.0.2\tweb.test web\n10.2.0.2\tweb.test web db\nfd00:3::2\tweb.test web\n10.9.9.9\tmine");
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn a_volume_that_is_not_all_deleted_says_so() {

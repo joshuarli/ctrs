@@ -183,6 +183,45 @@ fn a_containers_networks_changed_at_the_same_time_are_as_told() {
     });
 }
 
+/// /etc/hosts had the address on the first network alone. As with Docker the
+/// container's name has a line for each, while it is on that network.
+#[test]
+fn a_container_is_named_by_its_address_on_every_network() {
+    in_namespaces("a_container_is_named_by_its_address_on_every_network", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (i, net) in ["one", "two", "three"].iter().enumerate() {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}","IPAM":{{"Config":[{{"Subnet":"10.77.{i}.0/24"}}]}}}}"#));
+        }
+        let script = "while read l; do echo $l; done < /etc/hosts > /v/first; echo 10.9.9.9 mine >> /etc/hosts; while :; do while read l; do echo $l; done < /etc/hosts > /v/now; sleep 0.05; done";
+        let on_two = r#""NetworkingConfig":{"EndpointsConfig":{"one":{},"two":{}}},"Hostname":"web.shop.test","#;
+        a.ok("POST", "/containers/create?name=web", &spec(script, "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"one""#).replacen('{', &format!("{{{on_two}"), 1));
+        a.ok("POST", "/containers/web/start", "");
+        let named = |file: &str, expected: &str| {
+            let read = || {
+                let text = std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data").join(file)).unwrap_or_default();
+                text.lines().filter_map(|l| l.strip_suffix(" web.shop.test web").or(l.strip_suffix(" mine"))).collect::<Vec<_>>().join(" ")
+            };
+            let until = Instant::now() + Duration::from_secs(3);
+            while read() != expected && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read(), expected);
+        };
+        named("first", "10.77.0.2 10.77.1.2");
+        a.ok("POST", "/networks/three/connect", r#"{"Container":"web"}"#);
+        named("now", "10.77.0.2 10.77.1.2 10.9.9.9 10.77.2.2");
+        // What the container wrote stays.
+        a.ok("POST", "/networks/two/disconnect", r#"{"Container":"web"}"#);
+        named("now", "10.77.0.2 10.9.9.9 10.77.2.2");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        for net in ["one", "two", "three"] {
+            a.ok("DELETE", &format!("/networks/{net}"), "");
+        }
+        a.stop();
+    });
+}
+
 /// A container that ended while its commit began was refused, as one that is
 /// not running can't be paused. Docker commits it.
 #[test]

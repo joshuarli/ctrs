@@ -1185,6 +1185,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         Ok(host_if) => {
                             if let Some(p) = procs.get_mut(&pid) {
                                 p.run.dns_entries.push((n.bridge.to_owned(), n.ip));
+                                p.run.hosts.join(&n);
                                 p.run.veths.push(host_if);
                             }
                             Msg::Ack.encode(&mut out)
@@ -1222,6 +1223,7 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                         if let Some(p) = procs.get_mut(&pid) {
                             p.run.dns_entries.retain(|(b, a)| !(b == bridge && *a == ip));
                             p.run.veths.retain(|v| *v != host_if);
+                            p.run.hosts.leave(bridge);
                         }
                         match net::detach(&host_if) {
                             Ok(()) => Msg::Ack.encode(&mut out),
