@@ -62,6 +62,11 @@ pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // Most of it stands still by now, and nobody would thaw a container that
+    // is not known as paused.
+    if frozen {
+        let _ = fs::write(dir.join("cgroup.freeze"), "0");
+    }
     Err(io::Error::new(io::ErrorKind::TimedOut, "the container did not freeze in time"))
 }
 
@@ -198,6 +203,19 @@ pub fn processes(dir: &Path) -> Vec<libc::pid_t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pause that failed left most of the container standing still, and
+    /// `docker unpause` said that it was not paused.
+    #[test]
+    fn a_freeze_that_fails_is_undone() {
+        let dir = std::env::temp_dir().join(format!("ctrs-freeze-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let failed = super::freeze(&dir, true).unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!super::frozen(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn memory_pressure_reads_full_avg10() {
