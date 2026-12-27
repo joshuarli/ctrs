@@ -1278,6 +1278,8 @@ struct State {
     updating: std::collections::HashSet<String>,
     /// Containers that a request connects to a network or takes off one now.
     networking: std::collections::HashSet<String>,
+    /// Those that a request pauses or unpauses.
+    freezing: std::collections::HashSet<String>,
     /// What each create under way keeps of the image store, by the id of its
     /// container ([`Creating`]).
     creating: HashMap<String, BTreeSet<String>>,
@@ -4846,11 +4848,15 @@ impl Engine {
         Ok(())
     }
 
-    /// `docker pause` / `docker unpause`.
+    /// `docker pause` / `docker unpause`. Requests for one container take
+    /// turns, so each finds it as the one before left it.
     pub fn pause(&self, key: &str, paused: bool) -> Result<(), Error> {
         let id = {
-            let st = self.lock();
+            let mut st = self.lock();
             let id = resolve(&st, key)?;
+            st = self.changed.wait_while(st, |st| st.freezing.contains(&id)).unwrap_or_else(|e| e.into_inner());
+            // Removed while it waited.
+            let id = resolve(&st, &id)?;
             let c = st.containers.get(&id).expect("resolved");
             if paused && c.status == Status::Restarting {
                 return Err(restarting(&id));
@@ -4864,18 +4870,31 @@ impl Engine {
             if !paused && !c.paused {
                 return Err(Error::Internal(format!("Container {id} is not paused")));
             }
+            st.freezing.insert(id.clone());
             id
         };
-        self.set_frozen(&id, paused)
+        self.freeze(&id, paused)
     }
 
     /// Thaws a container the engine paused itself, an idle builder or one
     /// being committed; one that is no longer paused stays as it is.
     pub fn resume(&self, id: &str) -> Result<(), Error> {
-        if !self.is_paused(id) {
-            return Ok(());
+        {
+            let mut st = self.changed.wait_while(self.lock(), |st| st.freezing.contains(id)).unwrap_or_else(|e| e.into_inner());
+            if !st.containers.get(id).is_some_and(|c| c.paused) {
+                return Ok(());
+            }
+            st.freezing.insert(id.to_owned());
         }
-        self.set_frozen(id, false)
+        self.freeze(id, false)
+    }
+
+    /// Does it for a container that the caller put in `freezing`.
+    fn freeze(&self, id: &str, paused: bool) -> Result<(), Error> {
+        let done = self.set_frozen(id, paused);
+        self.lock().freezing.remove(id);
+        self.changed.notify_all();
+        done
     }
 
     fn set_frozen(&self, id: &str, paused: bool) -> Result<(), Error> {

@@ -149,6 +149,32 @@ fn a_killed_engine_has_what_a_container_said() {
     });
 }
 
+/// `docker pause web web` sends both at once, and both were told that they
+/// had paused it.
+#[test]
+fn a_container_is_paused_once() {
+    in_namespaces("a_container_is_paused_once", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/containers/create?name=web", &spec("exec sleep 60", ""));
+        a.ok("POST", "/containers/web/start", "");
+        for _ in 0..20 {
+            for (action, refused) in [("pause", 409), ("unpause", 500)] {
+                let mut told = std::thread::scope(|s| {
+                    let asked: Vec<_> = (0..4).map(|_| s.spawn(|| a.request("POST", &format!("/containers/web/{action}"), b"").unwrap().0)).collect();
+                    asked.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+                });
+                told.sort_unstable();
+                assert_eq!(told, [204, refused, refused, refused], "{action}");
+            }
+        }
+        let events = a.ok("GET", &format!("/events?since=0&until={}&filters=%7B%22event%22%3A%5B%22pause%22%2C%22unpause%22%5D%7D", now_secs() + 1), "");
+        assert_eq!(events.matches(r#""Action":"pause""#).count(), 20);
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// Requests that change one container's networks at the same time, or remove
 /// it meanwhile, ended the engine, and all it did for the others.
 #[test]
