@@ -594,10 +594,14 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             extras.push(n);
         }
         if embedded_dns {
+            let external = plug.leads_out(spec.net.gateway, v6);
+            if let Some(name) = net::network_name(spec.net.opts) {
+                names.dns.network(spec.net.bridge, name);
+            }
             // An IPv6-only network's bridge has no IPv4 address to serve on,
             // and its containers no A records.
             if plug.bridge_has_ipv4() && spec.net.gateway != [0; 4] {
-                names.dns.serve(spec.net.bridge, spec.net.gateway).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
+                names.dns.serve(spec.net.bridge, spec.net.gateway, external).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             }
             if !plug.no_ipv4 {
                 names.dns.register(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip);
@@ -609,7 +613,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             // container could not bind it.
             if nameserver == Some(super::dns::EMBEDDED) {
                 std::fs::File::open(format!("/proc/{pid}/ns/net"))
-                    .and_then(|ns| names.dns.serve_in(&ns, pid, spec.net.ip, spec.net.bridge))
+                    .and_then(|ns| names.dns.serve_in(&ns, pid, spec.net.ip, spec.net.bridge, external))
                     .map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             }
             if let Some(v) = v6 {
