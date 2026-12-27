@@ -514,10 +514,13 @@ fn parse_ipam6(c: &serde_json::Value, subnet: &str) -> Result<Ipam6, String> {
 /// Tests only: nothing in the engine calls it since the pin.
 #[cfg(test)]
 fn parse_ipam(v: &serde_json::Value) -> Result<Option<Ipam>, String> {
-    parse_ipam_both(v).map(|(v4, _)| v4)
+    parse_ipam_both(v, true).map(|(v4, _)| v4)
 }
 
-pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ipam6>), String> {
+/// `IPAM` as a create gives it. Without `ipv6`, an IPv6 subnet is left out,
+/// as moby's `validateIpamConfig` and an inspect do: a Compose file with one
+/// and no `enable_ipv6` makes an IPv4 network.
+pub fn parse_ipam_both(v: &serde_json::Value, ipv6: bool) -> Result<(Option<Ipam>, Option<Ipam6>), String> {
     match v["Driver"].as_str().unwrap_or("") {
         "" | "default" => {}
         d => return Err(format!("ctrs supports only the default IPAM driver, not {d}")),
@@ -529,6 +532,10 @@ pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ip
         let field = |k: &str| c[k].as_str().unwrap_or("").to_owned();
         let subnet = field("Subnet");
         if subnet.contains(':') {
+            if !ipv6 {
+                crate::diag::info!("the subnet of a network without IPv6 is left out", subnet = subnet);
+                continue;
+            }
             if out6.is_some() {
                 return Err("ctrs supports one IPv6 subnet per network".into());
             }
@@ -750,8 +757,9 @@ impl Networks {
     }
 
     pub fn create(&mut self, name: &str, s: Settings) -> Result<Network, String> {
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
-            return Err(format!("invalid network name {name:?}"));
+        // Any other name will do, as for libnetwork's `NewNetwork`.
+        if name.trim().is_empty() {
+            return Err("invalid name: name is empty".into());
         }
         if self.find(name).is_some_and(|n| n.name == name) {
             return Err(format!("network with name {name} already exists"));
@@ -820,9 +828,6 @@ impl Networks {
                 used: BTreeSet::new(),
             })
         } else {
-            if s.ipam6.is_some() {
-                return Err("invalid network config: an IPv6 subnet needs IPv6 enabled (--ipv6, Compose enable_ipv6: true)".into());
-            }
             None
         };
         let bridge = match wanted_bridge {
@@ -1028,7 +1033,7 @@ mod tests {
             {"Subnet": "10.5.0.0/24"},
             {"Subnet": "fd00:5::/64", "Gateway": "fd00:5::fe", "IPRange": "fd00:5::100/120", "AuxiliaryAddresses": {"r": "fd00:5::200"}},
         ]});
-        let (v4, v6) = parse_ipam_both(&v).unwrap();
+        let (v4, v6) = parse_ipam_both(&v, true).unwrap();
         assert_eq!(v4.unwrap().subnet, [10, 5, 0, 0]);
         let v6 = v6.unwrap();
         assert_eq!((ip6_str(v6.subnet), v6.prefix), ("fd00:5::".to_owned(), 64));
@@ -1036,17 +1041,17 @@ mod tests {
         assert_eq!(v6.ip_range.map(|(a, p)| (ip6_str(a), p)), Some(("fd00:5::100".to_owned(), 120)));
         assert_eq!(v6.aux.get("r").copied().map(ip6_str).as_deref(), Some("fd00:5::200"));
         // An IPv6 entry alone is fine (the IPv4 subnet comes from the pool).
-        let (v4, v6) = parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": "fc00:f853:ccd:e793::/64"}]})).unwrap();
+        let (v4, v6) = parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": "fc00:f853:ccd:e793::/64"}]}), true).unwrap();
         assert!(v4.is_none() && v6.is_some());
 
-        let bad = |cfg: serde_json::Value| parse_ipam_both(&serde_json::json!({"Config": [cfg]})).unwrap_err();
+        let bad = |cfg: serde_json::Value| parse_ipam_both(&serde_json::json!({"Config": [cfg]}), true).unwrap_err();
         assert_eq!(bad(serde_json::json!({"Subnet": "fd00:5::1/64"})), "invalid subnet fd00:5::1/64: it should be fd00:5::/64");
         assert!(bad(serde_json::json!({"Subnet": "fd00:5::/64", "Gateway": "fd00:6::1"})).contains("does not contain"));
         assert!(bad(serde_json::json!({"Subnet": "fd00:5::/64", "Gateway": "10.0.0.1"})).contains("invalid address"));
         assert!(bad(serde_json::json!({"Subnet": "fd00:5::/127"})).contains("prefixes"));
         assert!(bad(serde_json::json!({"Subnet": "fd00:5::/64", "IPRange": "fd00:5::/48"})).contains("ip-range"));
         let two = serde_json::json!({"Config": [{"Subnet": "fd00:5::/64"}, {"Subnet": "fd00:6::/64"}]});
-        assert!(parse_ipam_both(&two).unwrap_err().contains("one IPv6 subnet"));
+        assert!(parse_ipam_both(&two, true).unwrap_err().contains("one IPv6 subnet"));
     }
 
     fn nets() -> (Networks, std::path::PathBuf) {
@@ -1185,15 +1190,16 @@ mod tests {
     #[test]
     fn ipv6_subnets_and_fixed_addresses_follow_dockers_rules() {
         let (mut n, dir) = nets();
-        let ipam = |s: &str| parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": s}]})).unwrap().1;
+        let ipam = |s: &str| parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": s}]}), true).unwrap().1;
         let k = n.create("kind", v6(ipam("fc00:f853:ccd:e793::/64"))).unwrap();
         let kv = k.v6.unwrap();
         assert_eq!(kv.subnet_str(), "fc00:f853:ccd:e793::/64");
         assert_eq!(ip6_str(kv.gateway), "fc00:f853:ccd:e793::1");
         assert!(n.create("again", v6(ipam("fc00:f853:ccd:e793::/80"))).unwrap_err().contains("Pool overlaps"));
-        // A subnet without --ipv6 is refused, not dropped.
-        let no = Settings { ipam6: ipam("fd00:9::/64"), ..Default::default() };
-        assert!(n.create("no", no).unwrap_err().contains("IPv6 enabled"));
+        // Without --ipv6 its subnet is left out, whatever it is, as Docker does.
+        let both = serde_json::json!({"Config": [{"Subnet": "fd00:9::1/64"}, {"Subnet": "10.9.0.0/24"}]});
+        let (only, none) = parse_ipam_both(&both, false).unwrap();
+        assert!(only.is_some_and(|i| i.subnet == [10, 9, 0, 0]) && none.is_none());
         // Fixed addresses: in the subnet, free, not the gateway.
         let want = parse_ip6("fc00:f853:ccd:e793::10");
         assert_eq!(n.allocate6("kind", want, &[]), Ok(want));
@@ -1210,7 +1216,7 @@ mod tests {
         assert_eq!(n.allocate6("pool", Some(inside), &[]), Ok(Some(inside)));
         assert!(n.allocate6("pool", parse_ip6("fd00:dead::9"), &[]).unwrap_err().contains("no configured subnet"));
         // A range: only from there.
-        let r = parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": "fd00:7::/64", "IPRange": "fd00:7::40/126"}]})).unwrap().1;
+        let r = parse_ipam_both(&serde_json::json!({"Config": [{"Subnet": "fd00:7::/64", "IPRange": "fd00:7::40/126"}]}), true).unwrap().1;
         n.create("ranged", v6(r)).unwrap();
         let got: Vec<String> = (0..4).filter_map(|_| n.allocate6("ranged", None, &[]).unwrap()).map(ip6_str).collect();
         assert_eq!(got, ["fd00:7::40", "fd00:7::41", "fd00:7::42", "fd00:7::43"]);

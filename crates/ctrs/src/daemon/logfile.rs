@@ -623,6 +623,12 @@ impl Log {
         out
     }
 
+    /// What each stream has said since its last whole line, which no
+    /// snapshot holds yet.
+    pub fn unfinished(&self) -> Vec<(Stream, Vec<u8>)> {
+        [Stream::Stdout, Stream::Stderr].into_iter().map(|s| (s, self.partial[slot(s)].clone())).filter(|(_, d)| !d.is_empty()).collect()
+    }
+
     /// Keeps records and passes them to followers.
     fn keep(&mut self, stream: Stream, time: u64, records: &[Vec<u8>]) {
         if self.gone {
@@ -919,22 +925,43 @@ impl Log {
     }
 }
 
-/// Takes a chunk of a container's output that arrived on `carrier`: each
-/// line it completes goes to the remote destination, if there is one, then
-/// to the local copy and followers. A remote destination in `mode=blocking`
-/// can make this wait for it, with neither lock held, so `docker logs`, a
-/// stop and every other container carry on meanwhile.
+/// Takes a chunk of a container's output that arrived on `carrier`, as
+/// [`keep`] and [`Unsent::send`] do one after the other.
+#[cfg(test)]
 pub fn take(log: &Mutex<Log>, stream: Stream, time: u64, data: &[u8], carrier: Carrier) {
-    let (records, sink) = {
-        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-        (log.complete(stream, data), log.remote.clone())
-    };
-    if let Some(sink) = sink {
-        for line in &records {
-            sink.send(Record { stream, time, data: line.clone() }, carrier);
+    if let Some(unsent) = keep(log, stream, time, data) {
+        unsent.send(carrier);
+    }
+}
+
+/// Takes a chunk of a container's output: each line it completes goes to
+/// the local copy and its followers. Returns what is still to go to the
+/// remote destination, if there is one.
+pub fn keep(log: &Mutex<Log>, stream: Stream, time: u64, data: &[u8]) -> Option<Unsent> {
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let records = log.complete(stream, data);
+    log.keep(stream, time, &records);
+    let sink = log.remote.clone()?;
+    Some(Unsent { sink, stream, time, records })
+}
+
+/// Lines for a remote destination.
+pub struct Unsent {
+    sink: Arc<remote::Sink>,
+    stream: Stream,
+    time: u64,
+    records: Vec<Vec<u8>>,
+}
+
+impl Unsent {
+    /// Sends them. A destination in `mode=blocking` can make this wait for
+    /// it, with no lock held, so `docker logs`, a stop and every other
+    /// container carry on meanwhile.
+    pub fn send(self, carrier: Carrier) {
+        for data in self.records {
+            self.sink.send(Record { stream: self.stream, time: self.time, data }, carrier);
         }
     }
-    log.lock().unwrap_or_else(|e| e.into_inner()).keep(stream, time, &records);
 }
 
 /// Where a record starts: in the file that came after `file` rotations,

@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::archive_decode::{self, Caller, Compression, Failed, Undecoded};
+use crate::docker_client::streams::{DEFAULT_DETACH_KEYS, EscapeProxy, Proxied};
 use ctrs_image::{Client, Platform, Progress, Reference};
 use ctrs_proto::Stream;
 
@@ -429,10 +430,10 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         }
     }
     if let Some(rest) = p.strip_prefix("/networks/") {
-        let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-        match (m, action) {
-            ("GET", "") => return reply_shaped(w, network_inspect(req, engine, id), 200),
-            ("DELETE", "") => return reply(w, engine.network_remove(id).map(|()| Value::Null).map_err(net_error), 204),
+        // The name may have a slash of its own.
+        match m {
+            "GET" => return reply_shaped(w, network_inspect(req, engine, rest), 200),
+            "DELETE" => return reply(w, engine.network_remove(rest).map(|()| Value::Null).map_err(net_error), 204),
             _ => {}
         }
     }
@@ -4562,7 +4563,8 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         d @ ("host" | "null" | "overlay" | "macvlan" | "ipvlan") => return Err(Error::BadRequest(format!("Ctrs supports only bridge networks, not {d}"))),
         d => return Err(Error::NotFound(format!("plugin \"{d}\" not found"))),
     }
-    let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"]).map_err(Error::BadRequest)?;
+    let ipv6 = body["EnableIPv6"].as_bool() == Some(true);
+    let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"], ipv6).map_err(Error::BadRequest)?;
     let settings = super::network::Settings {
         labels: body["Labels"].clone(),
         internal: body["Internal"].as_bool().unwrap_or(false),
@@ -4570,7 +4572,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         options: body["Options"].clone(),
         ipam_options: body["IPAM"]["Options"].clone(),
         ipam,
-        ipv6: body["EnableIPv6"].as_bool() == Some(true),
+        ipv6,
         no_ipv4: req.api_at_least("1.48") && body["EnableIPv4"].as_bool() == Some(false),
         ipam6,
     };
@@ -4623,26 +4625,30 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
 }
 
 fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
-    if let Err(e) = attach_detach_keys(req) {
-        error(w, e)?;
-        return Ok(Next::KeepAlive);
-    }
+    let keys = match attach_detach_keys(req) {
+        Ok(keys) => keys,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx, run) = match engine.attach(key) {
+    let with_log = req.flag("logs");
+    let joined = if with_log { engine.attach_after_log(key) } else { engine.attach(key).map(|joined| (joined, None)) };
+    let ((id, tty, rx, run), log) = match joined {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
         }
     };
-    http::hijack(w, req.header("Upgrade").is_some())?;
-    // As moby's `containerAttach`: the log first, if asked for, read once
-    // the client is attached so that nothing is missing between the two,
-    // and then the output from here on, if that is asked for.
+    http::hijack(w, req.header("Upgrade").is_some(), !tty && req.api_at_least("1.42"))?;
+    // As moby's `containerAttach`: the log first, if asked for, and then the
+    // output from there on, if that is asked for.
     let mut stream = req.flag("stream");
-    if req.flag("logs") {
+    if with_log {
         one_piece_buffer(w);
-        match engine.logs(&id, false).ok().flatten() {
+        match log {
             Some(logs) => attached_log(logs, want_out, want_err, &rx, w)?,
             None => {
                 let line = "Error attaching: configured logging driver does not support reading\n";
@@ -4659,26 +4665,27 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
         // `StdinOnce`: else the input stays open for the next client, and
         // the program goes on. `docker run -i` sets it, `docker run -di` not.
         let once = engine.with(&id, |c| c.spec.attach.stdin_once).unwrap_or(true);
-        forward_stdin(engine.clone(), id, Some(run), once, r)?;
+        let detach = tty.then(|| Detach { keys, container: id.clone(), exec: None });
+        forward_stdin(engine.clone(), id, Some(run), once, detach, r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
 }
 
-/// Sends an attached client what the container's log holds, framed as its
+/// Sends an attached client what the container said before, framed as its
 /// output is. Each write counts as progress on that output, which waits.
 fn attached_log(logs: super::engine::Logs, want_out: bool, want_err: bool, rx: &super::output::Output, w: &mut UnixStream) -> io::Result<()> {
     let mut out = Vec::with_capacity(PUMP_PIECE);
-    for r in logs.past.tail(None) {
-        let wanted = match r.stream {
+    for (stream, data) in logs.past.tail(None).map(|r| (r.stream, r.data)).chain(logs.unfinished) {
+        let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
         };
         if !wanted {
             continue;
         }
-        if logs.tty { out.extend_from_slice(&r.data) } else { http::mux_frame(&mut out, r.stream as u8, &r.data)? }
+        if logs.tty { out.extend_from_slice(&data) } else { http::mux_frame(&mut out, stream as u8, &data)? }
         if out.len() >= PUMP_PIECE / 2 {
             io::Write::write_all(w, &out)?;
             rx.progress();
@@ -4704,28 +4711,54 @@ fn attach_detach_keys(req: &Request) -> Result<Vec<u8>, Error> {
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin (a container's for its run `run`), on its own thread, ending with
 /// CloseStdin at EOF if the client's end is to be the process's (`ends`).
-fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, ends: bool, r: &mut dyn http::DynBufRead) -> io::Result<()> {
+/// The keys of `detach` end the client's connection, and nothing else.
+fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, ends: bool, detach: Option<Detach>, r: &mut dyn http::DynBufRead) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let concrete = r.as_any_mut().downcast_mut::<BufReader<UnixStream>>().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "attach stdin needs the socket"))?;
-    let early = concrete.buffer().to_vec();
-    let mut stream = concrete.get_ref().try_clone()?;
+    let mut early = io::Cursor::new(concrete.buffer().to_vec());
+    let stream = concrete.get_ref().try_clone()?;
     std::thread::Builder::new().name("ctrs-stdin".into()).spawn(move || {
-        if !early.is_empty() && engine.input(&id, run, &early).is_err() {
-            return;
-        }
+        let keys = match &detach {
+            Some(d) if d.keys.is_empty() => DEFAULT_DETACH_KEYS.to_vec(),
+            Some(d) => d.keys.clone(),
+            None => Vec::new(),
+        };
+        let ended = std::cell::Cell::new(false);
+        let mut input = EscapeProxy::new(
+            |buf: &mut [u8]| {
+                let mut n = io::Read::read(&mut early, buf)?;
+                if n == 0 {
+                    wait_readable(&stream);
+                    n = io::Read::read(&mut &stream, buf)?;
+                    ended.set(n == 0);
+                }
+                Ok(n)
+            },
+            keys,
+        );
         // Read at the protocol's chunk size: smaller reads become one
         // `Input` frame each, and per-frame cost capped bulk stdin near
         // half the link's rate.
         let mut buf = vec![0u8; ctrs_proto::MAX_OUTPUT_CHUNK];
         loop {
-            wait_readable(&stream);
-            match io::Read::read(&mut stream, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if engine.input(&id, run, &buf[..n]).is_err() {
-                        return;
-                    }
+            let (n, detached) = match input.read(&mut buf) {
+                Err(_) => break,
+                Ok(Proxied::Data(0)) if ended.get() => break,
+                // The start of the keys: held until what comes next.
+                Ok(Proxied::Data(0)) => continue,
+                Ok(Proxied::Data(n)) => (n, false),
+                Ok(Proxied::Escape(n)) => (n, true),
+            };
+            if n > 0 && engine.input(&id, run, &buf[..n]).is_err() {
+                return;
+            }
+            if let Some(d) = detach.as_ref().filter(|_| detached) {
+                match &d.exec {
+                    Some(exec) => engine.emit_container("exec_detach", &d.container, &[("execID", exec.clone())]),
+                    None => engine.emit_container("detach", &d.container, &[]),
                 }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
             }
         }
         if ends {
@@ -4733,6 +4766,16 @@ fn forward_stdin(engine: Arc<Engine>, id: String, run: Option<u64>, ends: bool, 
         }
     })?;
     Ok(())
+}
+
+/// What ends a terminal client's connection from its side: the keys, `^P^Q`
+/// where none are given, as moby looks for them in what a client sends. The
+/// `docker` command takes them out itself, and libraries leave it to the
+/// engine.
+struct Detach {
+    keys: Vec<u8>,
+    container: String,
+    exec: Option<String>,
 }
 
 /// Waits until a read of `stream` will not block. macOS can leave a thread
@@ -4881,10 +4924,13 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         }
     };
     let detach = body["Detach"].as_bool().unwrap_or(false);
-    if let Some(size) = console_size(&body["ConsoleSize"]) {
+    // As with moby, the client's own `Tty` says whether it takes the output
+    // as it comes or framed, whatever the exec was made with.
+    let raw = body["Tty"].as_bool().unwrap_or(false);
+    if let Some(size) = console_size(&body["ConsoleSize"]).filter(|_| raw) {
         engine.exec_console(id, size);
     }
-    let (stdin, exec_tty) = engine.with_exec(id, |e| (e.config.stdin, e.config.tty)).unwrap_or_default();
+    let (stdin, keys, container) = engine.with_exec(id, |e| (e.config.stdin, e.config.detach_keys.clone(), e.container_id.clone())).unwrap_or_default();
     let (tty, rx) = match engine.exec_start(id, super::output::Reader::Client) {
         Ok(v) => v,
         Err(e @ (Error::NotFound(_) | Error::Conflict(_))) => {
@@ -4898,9 +4944,9 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         // Docker answers an attached exec before it starts the program,
         // so why it could not start is the stream's last line.
         Err(e) => {
-            http::hijack(w, req.header("Upgrade").is_some())?;
+            http::hijack(w, req.header("Upgrade").is_some(), !raw && req.api_at_least("1.42"))?;
             let line = format!("{}\r\n", super::engine::error_text(&e));
-            if exec_tty { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
+            if raw { io::Write::write_all(w, line.as_bytes())? } else { http::mux_frame(w, Stream::Stdout as u8, line.as_bytes())? }
             let _ = w.shutdown(std::net::Shutdown::Write);
             return Ok(Next::Close);
         }
@@ -4911,11 +4957,12 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         http::empty(w)?;
         return Ok(Next::KeepAlive);
     }
-    http::hijack(w, req.header("Upgrade").is_some())?;
+    http::hijack(w, req.header("Upgrade").is_some(), !raw && req.api_at_least("1.42"))?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), None, true, r)?;
+        let detach = tty.then(|| Detach { keys, container, exec: Some(id.to_owned()) });
+        forward_stdin(engine.clone(), id.to_owned(), None, true, detach, r)?;
     }
-    pump(rx, tty, true, true, w)?;
+    pump(rx, raw, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
 }
