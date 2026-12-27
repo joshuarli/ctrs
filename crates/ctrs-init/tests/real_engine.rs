@@ -222,6 +222,67 @@ fn a_container_is_named_by_its_address_on_every_network() {
     });
 }
 
+/// A container on the default bridge kept the host's nameservers when it was
+/// connected to another network, and found none of the names there.
+#[test]
+fn a_container_connected_to_a_network_finds_its_names() {
+    in_namespaces("a_container_connected_to_a_network_finds_its_names", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/networks/create", r#"{"Name":"shop","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"}]}}"#);
+        let on = |net: &str, script: &str| spec(script, "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{net}""#));
+        let start = |name: &str, spec: &str| {
+            a.ok("POST", &format!("/containers/create?name={name}"), spec);
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        };
+        start("db", &on("shop", "sleep 60"));
+        start("web", &on("bridge", "sleep 60"));
+        // One that wrote its own file keeps it.
+        start("own", &on("bridge", "echo nameserver 10.9.9.9 > /etc/resolv.conf; echo > /v/wrote; sleep 60"));
+        while !Path::new(DATA).join("volumes/v/_data/wrote").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = |name: &str| -> u32 {
+            let told = a.ok("GET", &format!("/containers/{name}/json"), "");
+            told.split_once(r#""Pid":"#).unwrap().1.split(',').next().unwrap().parse().unwrap()
+        };
+        let resolv = |name: &str| std::fs::read_to_string(format!("/proc/{}/root/etc/resolv.conf", pid(name))).unwrap();
+        let before = resolv("web");
+        assert!(!before.contains("127.0.0.11"), "{before}");
+        for name in ["web", "own"] {
+            a.ok("POST", "/networks/shop/connect", &format!(r#"{{"Container":"{name}"}}"#));
+        }
+        assert_eq!(resolv("own"), "nameserver 10.9.9.9\n");
+        for start in ["connected", "restarted"] {
+            assert!(resolv("web").starts_with("nameserver 127.0.0.11\n"), "{start}: {}", resolv("web"));
+            assert_eq!(asks_for(pid("web"), "db"), [10, 77, 0, 2], "{start}");
+            a.ok("POST", "/containers/web/restart?t=0", "");
+        }
+        for name in ["web", "own", "db"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.ok("DELETE", "/networks/shop", "");
+        a.stop();
+    });
+}
+
+/// The address that the DNS server in the network namespace of `pid` has for
+/// `name`, a single label.
+fn asks_for(pid: u32, name: &str) -> [u8; 4] {
+    let query = [&[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8], name.as_bytes(), &[0, 0, 1, 0, 1]].concat();
+    std::thread::spawn(move || {
+        let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).unwrap();
+        // SAFETY: only this thread, which ends here, enters the namespace.
+        assert_eq!(unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&ns), libc::CLONE_NEWNET) }, 0);
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket.send_to(&query, "127.0.0.11:53").unwrap();
+        let mut answer = [0; 512];
+        let n = socket.recv(&mut answer).expect("an answer");
+        *answer[..n].last_chunk().unwrap()
+    }).join().unwrap()
+}
+
 /// A container that ended while its commit began was refused, as one that is
 /// not running can't be paused. Docker commits it.
 #[test]

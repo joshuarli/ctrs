@@ -1186,6 +1186,9 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                             if let Some(p) = procs.get_mut(&pid) {
                                 p.run.dns_entries.push((n.bridge.to_owned(), n.ip));
                                 p.run.hosts.join(&n);
+                                if let Some(Err(e)) = p.run.late_dns.take().map(|late| late.joined(&mut dns, pid, n.ip)) {
+                                    eprintln!("ctrs-init: the names on the first network that {id} was connected to: {e}");
+                                }
                                 p.run.veths.push(host_if);
                             }
                             Msg::Ack.encode(&mut out)

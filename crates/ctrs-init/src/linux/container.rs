@@ -93,6 +93,8 @@ pub struct Process {
     /// (bridge, ip) registered with the DNS server, to drop on exit.
     pub dns_entries: Vec<(String, [u8; 4])>,
     pub hosts: Hosts,
+    /// What its first user network brings, while it is on none.
+    pub late_dns: Option<LateDns>,
     /// Host sides of its veths. Deleted on exit: a container sharing this
     /// network namespace would otherwise keep them, and the address that
     /// goes back to the pool, alive.
@@ -115,7 +117,7 @@ pub struct Process {
 impl Process {
     /// A process with its PID and nothing else: no output, input or teardown.
     pub fn bare(id: &str, pid: libc::pid_t) -> Process {
-        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), hosts: Hosts::default(), veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
+        Process { id: id.to_owned(), container: None, pid, stdout: None, stderr: None, stdin: None, tty: false, dns_entries: Vec::new(), hosts: Hosts::default(), late_dns: None, veths: Vec::new(), netns: 0, loopback: None, shares_pid_ns: false, teardown: None }
     }
 }
 
@@ -435,8 +437,10 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     prepared.profile = custom_filter(&host).map_err(cleanup)?;
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/ctrs").join(spec.id);
-    let embedded_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
-    let nameserver = embedded_dns.then(|| embedded_address(spec, net.dns.relay));
+    let main_dns = embedded_dns(spec, net.upstream_dns, net.dns.relay);
+    // Only user networks are joined beside the first.
+    let joins = net_opts::values(spec.net.opts, net_opts::ATTACH).next().is_some();
+    let nameserver = if joins { Some(super::dns::EMBEDDED) } else { main_dns.then(|| embedded_address(spec, net.dns.relay)) };
     prepared.etc_files = write_etc_files(spec, &etc_dir, net.upstream_dns, nameserver, net.host_dns).map_err(cleanup)?;
     let joined_ns = |what: &str, kind: &str, id: &str| -> io::Result<fs::File> {
         let pid = (net.running)(id).ok_or_else(|| io::Error::other(format!("failed to join {what} namespace: container {id} is not running")))?;
@@ -559,7 +563,15 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         None => end_child(e),
     };
     let mut veths = Vec::new();
-    let mut hosts = Hosts { file: etc_dir.join("hosts"), names: own_names(spec), extra: Vec::new() };
+    let mut hosts = Hosts::new(spec, &etc_dir);
+    let own_servers: Vec<[u8; 4]> = net_opts::values(spec.net.opts, net_opts::NAMESERVER).filter_map(net::parse_ip).collect();
+    let late_dns = (nameserver != Some(super::dns::EMBEDDED)).then(|| LateDns {
+        file: etc_dir.join("resolv.conf"),
+        given: resolv_conf(spec, net.upstream_dns, nameserver, net.host_dns),
+        resolv: resolv_conf(spec, net.upstream_dns, Some(super::dns::EMBEDDED), net.host_dns),
+        servers: own_servers.clone(),
+        first: bridged.then(|| (spec.net.bridge.to_owned(), spec.net.ip, net::Plug::from_opts(spec.net.opts).leads_out(spec.net.gateway, net::Ip6::from_opts(spec.net.opts)))),
+    });
     let mut names = super::dns::StartingNames::new(&mut *net.dns, pid);
     let mut loopback = None;
     // Not bridged, but with sysctls to write: no network to wait for.
@@ -597,14 +609,14 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             veths.push(host_if);
             extras.push(n);
         }
-        if embedded_dns {
+        if main_dns || joins {
             let external = plug.leads_out(spec.net.gateway, v6);
             if let Some(name) = net::network_name(spec.net.opts) {
                 names.dns.network(spec.net.bridge, name);
             }
             // An IPv6-only network's bridge has no IPv4 address to serve on,
             // and its containers no A records.
-            if plug.bridge_has_ipv4() && spec.net.gateway != [0; 4] {
+            if main_dns && plug.bridge_has_ipv4() && spec.net.gateway != [0; 4] {
                 names.dns.serve(spec.net.bridge, spec.net.gateway, external).map_err(|e| kill_child(io::Error::new(e.kind(), format!("dns: {e}"))))?;
             }
             if !plug.no_ipv4 {
@@ -624,8 +636,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
                 names.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
             }
             // `--dns`: names the network does not know go to these instead.
-            let servers: Vec<[u8; 4]> = net_opts::values(spec.net.opts, net_opts::NAMESERVER).filter_map(net::parse_ip).collect();
-            names.dns.set_upstream(spec.net.ip, servers);
+            names.dns.set_upstream(spec.net.ip, own_servers);
         }
         for n in &extras {
             hosts.join(n);
@@ -653,6 +664,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         tty: prepared.tty,
         dns_entries: names.started(),
         hosts,
+        late_dns,
         veths,
         netns,
         loopback,
@@ -948,6 +960,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, container_cgroup: &Pat
         tty: prepared.tty,
         dns_entries: Vec::new(),
         hosts: Hosts::default(),
+        late_dns: None,
         veths: Vec::new(),
         netns: 0,
         loopback: None,
@@ -1297,10 +1310,15 @@ pub struct Hosts {
     file: PathBuf,
     names: String,
     /// The lines written for each extra network, by its bridge.
-    extra: Vec<(String, String)>,
+    lines: Vec<(String, String)>,
 }
 
 impl Hosts {
+    fn new(spec: &RunSpec<'_>, dir: &Path) -> Hosts {
+        let names = own_names(spec);
+        Hosts { file: dir.join("hosts"), names, lines: Vec::new() }
+    }
+
     /// Names the container by its addresses on one more network.
     pub fn join(&mut self, n: &ctrs_proto::NetSpec<'_>) {
         let lines = own_hosts(&self.names, n);
@@ -1308,19 +1326,49 @@ impl Hosts {
         if let Err(e) = fs::OpenOptions::new().append(true).open(&self.file).and_then(|mut f| f.write_all(lines.as_bytes())) {
             eprintln!("ctrs-init: {}: {e}", self.file.display());
         }
-        self.extra.push((n.bridge.to_owned(), lines));
+        self.lines.push((n.bridge.to_owned(), lines));
     }
 
     /// Takes back what `join` wrote for the network at `bridge`.
     pub fn leave(&mut self, bridge: &str) {
-        let Some(i) = self.extra.iter().position(|(b, _)| b == bridge) else { return };
-        let (_, gone) = self.extra.remove(i);
+        let Some(i) = self.lines.iter().position(|(b, _)| b == bridge) else { return };
+        let (_, gone) = self.lines.remove(i);
         let kept = fs::read(&self.file).map(|text| {
             text.split_inclusive(|b| *b == b'\n').filter(|l| !gone.as_bytes().split_inclusive(|b| *b == b'\n').any(|g| g == *l)).collect::<Vec<_>>().concat()
         });
         if let Err(e) = kept.and_then(|text| fs::write(&self.file, text)) {
             eprintln!("ctrs-init: {}: {e}", self.file.display());
         }
+    }
+}
+
+/// A container on no user network has the host's nameservers. The names on
+/// the first one that it is connected to are found at 127.0.0.11 alone, so
+/// its resolv.conf changes then, as with Docker, and stays so.
+#[derive(Debug)]
+pub struct LateDns {
+    file: PathBuf,
+    /// The file as it was made. One that the container changed is its own.
+    given: String,
+    resolv: String,
+    /// Its `--dns` servers.
+    servers: Vec<[u8; 4]>,
+    /// The bridge and address of its first network, and whether that leads
+    /// out of this machine.
+    first: Option<(String, [u8; 4], bool)>,
+}
+
+impl LateDns {
+    /// The container `pid` was connected to a user network as `ip`.
+    pub fn joined(self, dns: &mut super::dns::Dns, pid: libc::pid_t, ip: [u8; 4]) -> io::Result<()> {
+        if let Some((bridge, ip, external)) = &self.first {
+            dns.serve_in(&fs::File::open(format!("/proc/{pid}/ns/net"))?, pid, *ip, bridge, *external)?;
+        }
+        dns.set_upstream(ip, self.servers);
+        if fs::read_to_string(&self.file)? == self.given {
+            fs::write(&self.file, self.resolv)?;
+        }
+        Ok(())
     }
 }
 
@@ -2671,7 +2719,7 @@ mod tests {
     fn a_networks_lines_of_etc_hosts_come_and_go_with_it() {
         let file = std::env::temp_dir().join(format!("ctrs-hosts-{}", std::process::id()));
         std::fs::write(&file, "10.1.0.2\tweb.test web\n").unwrap();
-        let mut hosts = super::Hosts { file: file.clone(), names: "web.test web".into(), extra: Vec::new() };
+        let mut hosts = super::Hosts { file: file.clone(), names: "web.test web".into(), lines: Vec::new() };
         let mut join = |bridge: &str, ip: [u8; 4], opts: &[&str]| {
             let mut frame = Vec::new();
             ctrs_proto::encode_net_attach::<&str>(&mut frame, "c1", "eth1", bridge, ip, 24, [10, 5, 0, 1], &[], opts);
