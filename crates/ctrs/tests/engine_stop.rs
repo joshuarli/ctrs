@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 /// An engine that outlives its socket: `/version` names `process` as the
 /// engine, and `/ctrs/shutdown` removes the socket while `process` keeps
-/// running, as the daemon does while it stops containers and the VM.
+/// running, as the daemon does while it stops containers and the VM. The
+/// first request gets no answer when it is `deaf`, and the socket then stays
+/// for ten more after the shutdown's.
 struct FakeEngine {
     dir: PathBuf,
     socket: PathBuf,
@@ -20,14 +22,14 @@ struct FakeEngine {
 }
 
 impl FakeEngine {
-    fn start(dir: &Path, shut: mpsc::Sender<()>) -> FakeEngine {
+    fn start(dir: &Path, deaf: bool, shut: mpsc::Sender<()>) -> FakeEngine {
         std::fs::create_dir_all(dir).unwrap();
         let socket = dir.join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let process = Command::new("sleep").arg("60").spawn().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let (served, pid, stopping) = (socket.clone(), process.id(), stop.clone());
-        let server = std::thread::spawn(move || serve(&listener, &served, pid, &stopping, &shut));
+        let server = std::thread::spawn(move || serve(&listener, &served, pid, deaf, &stopping, &shut));
         FakeEngine { dir: dir.to_owned(), socket, process, stop, server: Some(server) }
     }
 }
@@ -45,13 +47,22 @@ impl Drop for FakeEngine {
     }
 }
 
-fn serve(listener: &UnixListener, socket: &Path, engine_pid: u32, stop: &AtomicBool, shut: &mpsc::Sender<()>) {
-    for conn in listener.incoming() {
+fn serve(listener: &UnixListener, socket: &Path, engine_pid: u32, deaf: bool, stop: &AtomicBool, shut: &mpsc::Sender<()>) {
+    let mut left = None;
+    for (n, conn) in listener.incoming().enumerate() {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let Ok(conn) = conn else { return };
+        if deaf && n == 0 {
+            continue;
+        }
         if answer(conn, engine_pid).unwrap_or(false) {
+            left = Some(if deaf { 10 } else { 0 });
+        } else if let Some(more) = &mut left {
+            *more -= 1;
+        }
+        if left == Some(0) {
             let _ = std::fs::remove_file(socket);
             let _ = shut.send(());
             return;
@@ -81,7 +92,7 @@ fn answer(mut conn: UnixStream, engine_pid: u32) -> io::Result<bool> {
 fn engine_stop_returns_only_after_the_engine_process_has_exited() {
     let dir = std::env::temp_dir().join(format!("ctrs-engine-stop-{}", std::process::id()));
     let (shut, shut_seen) = mpsc::channel();
-    let mut engine = FakeEngine::start(&dir, shut);
+    let mut engine = FakeEngine::start(&dir, false, shut);
 
     let mut stop = Command::new(env!("CARGO_BIN_EXE_ctrs"))
         .args(["engine", "stop"])
@@ -113,6 +124,25 @@ fn engine_stop_returns_only_after_the_engine_process_has_exited() {
     let output = stop.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ctrs: stopped\n");
+}
+
+/// An engine whose pid no answer has told yet was taken for the next one, and
+/// the stop said "stopped" at once.
+#[test]
+fn engine_stop_waits_for_an_engine_that_was_slow_to_answer() {
+    let dir = std::env::temp_dir().join(format!("ctrs-engine-slow-{}", std::process::id()));
+    let (shut, shut_seen) = mpsc::channel();
+    let engine = FakeEngine::start(&dir, true, shut);
+    let output = Command::new(env!("CARGO_BIN_EXE_ctrs"))
+        .args(["engine", "stop"])
+        .env_clear()
+        .env("HOME", &dir)
+        .env("CTRS_STATE_DIR", &dir)
+        .env("CTRS_SOCKET", &engine.socket)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(shut_seen.try_recv().is_ok(), "the engine still answers: {output:?}");
 }
 
 /// With no engine there: where to go on, in words that work.

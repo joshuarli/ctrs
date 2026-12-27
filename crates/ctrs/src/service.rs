@@ -186,12 +186,13 @@ fn wait_gone(pid: u32, secs: u64) -> bool {
     false
 }
 
-/// Nobody answers, or already the next engine does.
+/// Nobody answers, or already the next engine does, which only another pid
+/// than that of a known `engine` tells.
 fn wait_socket_dead(engine: Option<u32>, secs: u64) -> bool {
     for _ in 0..secs * 10 {
-        let answers = socket_pid();
-        if answers.is_none() || answers != engine {
-            return true;
+        match socket_pid() {
+            Some(pid) if engine.is_none_or(|e| e == pid) => {}
+            _ => return true,
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -359,7 +360,7 @@ fn stop() -> io::Result<()> {
     }
     // The engine itself: the same teardown as SIGTERM, asked for over the
     // socket rather than signalled at a pid.
-    let engine_pid = socket_pid();
+    let engine_pid = engine_running().map(|(pid, _)| pid);
     if let Ok(r) = super::client::request("POST", "/ctrs/shutdown", None)
         && r.ok()
     {
@@ -368,7 +369,7 @@ fn stop() -> io::Result<()> {
         }
         // The daemon removes its socket first, then stops its containers and
         // the VM while it still holds the data root.
-        if let Some(pid) = engine_pid
+        if let Some(pid) = engine_pid.or_else(stopping)
             && !wait_gone(pid, SHUTDOWN_SECS)
         {
             return Err(did_not_exit(pid));
