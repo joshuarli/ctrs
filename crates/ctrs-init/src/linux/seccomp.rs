@@ -193,12 +193,18 @@ fn deny(p: &mut Vec<Insn>, nr: libc::c_long) {
 /// host's ports (the host.docker.internal relay, the SSH agent, the
 /// control channel) past `--network none` and the SSH-agent opt-in.
 /// Docker's profile refuses it for everyone; so do we, whatever the
-/// capabilities. Leaves the syscall number loaded.
+/// capabilities.
 fn deny_vsock(p: &mut Vec<Insn>) {
+    deny_family(p, libc::AF_VSOCK, libc::EAFNOSUPPORT);
+}
+
+/// Refuses sockets of `family` with `errno`. Leaves the syscall number
+/// loaded.
+fn deny_family(p: &mut Vec<Insn>, family: libc::c_int, errno: libc::c_int) {
     p.push(jump(JEQ_K, libc::SYS_socket as u32, 0, 4));
     p.push(stmt(LD_W_ABS, OFF_ARG0));
-    p.push(jump(JEQ_K, libc::AF_VSOCK as u32, 0, 1));
-    p.push(stmt(RET_K, RET_ERRNO | libc::EAFNOSUPPORT as u32));
+    p.push(jump(JEQ_K, family as u32, 0, 1));
+    p.push(stmt(RET_K, RET_ERRNO | errno as u32));
     p.push(stmt(LD_W_ABS, OFF_NR));
 }
 
@@ -226,6 +232,9 @@ fn program(caps: u64) -> Vec<Insn> {
         deny(&mut p, nr);
     }
     deny_vsock(&mut p);
+    // The kernel's crypto sockets: attack surface that Docker closes for
+    // everyone.
+    deny_family(&mut p, libc::AF_ALG, libc::EPERM);
     if !has(CAP_SYS_ADMIN) {
         // clone3 hides its flags in memory a filter cannot read: ENOSYS
         // makes libc fall back to clone, whose flags it can.
@@ -653,6 +662,22 @@ mod tests {
             assert_eq!((p[at + 4].code, p[at + 4].k), (LD_W_ABS, OFF_NR));
             assert_eq!(p[at].jf as usize, 4);
         }
+    }
+
+    /// The kernel's crypto sockets have had faults that any program could
+    /// use. Docker 29.5.2's default profile refuses them whatever the
+    /// capabilities; a container without that profile gets them.
+    #[test]
+    fn crypto_sockets_are_refused_by_the_default_profile() {
+        let socket = |p: &[Insn], family: libc::c_int| run(p, libc::SYS_socket as u32, [family as u64, 5, 0, 0, 0, 0]);
+        for p in [program(0), program(u64::MAX)] {
+            assert_eq!(socket(&p, libc::AF_ALG), RET_ERRNO | libc::EPERM as u32);
+            for family in [libc::AF_UNIX, libc::AF_INET6, libc::AF_NETLINK, libc::AF_ALG - 1, libc::AF_ALG + 1, libc::AF_XDP] {
+                assert_eq!(socket(&p, family), RET_ALLOW, "{family}");
+            }
+            assert_eq!(run(&p, libc::SYS_listen as u32, [libc::AF_ALG as u64, 0, 0, 0, 0, 0]), RET_ALLOW, "another call's argument");
+        }
+        assert_eq!(socket(&boundary(), libc::AF_ALG), RET_ALLOW);
     }
 
     #[test]

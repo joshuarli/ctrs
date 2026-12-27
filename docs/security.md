@@ -87,6 +87,10 @@ Default profile = Docker's deny-list shape, enforced per container:
   including `--privileged` and `seccomp=unconfined`. vsock is not
   namespaced; it is the control channel to the host, and no container
   gets it.
+- `socket(AF_ALG, …)`, the kernel's crypto sockets, is EPERM under the
+  default profile whatever the capabilities, as in Docker 29.5.2: attack
+  surface that containers don't need. The VM's kernel has none; a Linux
+  host's has. `seccomp=unconfined` and `--privileged` leave them open.
 - `io_uring` is EPERM for everyone, always, for the same class of reason
   (it can fabricate fds the filter never sees, including sockets).
 - `seccomp=unconfined` and `--privileged` install only the host boundary
