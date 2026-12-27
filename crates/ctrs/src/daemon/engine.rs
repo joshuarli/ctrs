@@ -1375,6 +1375,9 @@ pub struct Engine {
     /// Held while the guest is told a container's names: the last to tell
     /// them has read the newest.
     naming: Mutex<()>,
+    /// Held through a `docker update`, which changes some limits and keeps
+    /// the others as it read them.
+    updating: Mutex<()>,
     /// The layers on their way into the guest.
     unpacking: Mutex<Unpacking>,
     /// Notified whenever one has arrived or failed.
@@ -1738,6 +1741,7 @@ impl Engine {
             state: Mutex::default(),
             changed: Condvar::new(),
             naming: Mutex::default(),
+            updating: Mutex::default(),
             unpacking: Mutex::default(),
             unpacked_one: Condvar::new(),
             collecting: Mutex::default(),
@@ -4434,8 +4438,8 @@ impl Engine {
 
     fn set_frozen(&self, id: &str, paused: bool) -> Result<(), Error> {
         let id = id.to_owned();
-        self.vm()?.freeze(&id, paused)?;
-        if let Some(c) = self.lock().containers.get_mut(&id) {
+        self.ask_running(&id, |vm| vm.freeze(&id, paused))?.ok_or_else(|| not_running(&id))?;
+        if let Some(c) = self.lock().containers.get_mut(&id).filter(|c| c.status == Status::Running) {
             c.paused = paused;
             if is_builder(c) {
                 super::builder::invalidate_readiness();
@@ -4454,20 +4458,35 @@ impl Engine {
         Ok(())
     }
 
-    /// `docker update`: new limits now, and at every later start.
-    /// A change the running container refuses changes nothing, as with Docker.
-    pub fn update(&self, key: &str, limits: Limits, restart: Option<RestartPolicy>) -> Result<(), Error> {
+    /// `docker update`: `change` makes the new limits, and the restart
+    /// policy if that is to change too, from the container's own; they hold
+    /// now, and at every later start. A change the running container refuses
+    /// changes nothing, as with Docker.
+    pub fn update(&self, key: &str, change: impl FnOnce(&Container) -> Result<(Limits, Option<RestartPolicy>), Error>) -> Result<(), Error> {
         let id = self.resolve(key)?;
-        if self.is_running(&id) {
-            self.vm()?.update(&id, limits.wire()).map_err(|e| Error::Internal(format!("Cannot update container {id}: {e}")))?;
-        }
-        {
+        let _updating = self.updating.lock().unwrap_or_else(|e| e.into_inner());
+        // The container's own first: a start from here on takes them.
+        let (limits, before) = {
             let mut st = self.lock();
-            let c = st.containers.get_mut(&id).expect("resolved");
-            c.spec.limits = limits;
-            if let Some(r) = restart {
-                c.spec.restart = r;
+            let c = st.containers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("No such container: {key}")))?;
+            let (limits, restart) = change(c)?;
+            let before = (std::mem::replace(&mut c.spec.limits, limits.clone()), restart.map(|r| std::mem::replace(&mut c.spec.restart, r)));
+            (limits, before)
+        };
+        if let Err(e) = self.ask_running(&id, |vm| vm.update(&id, limits.wire())) {
+            // The guest sets one limit after the other: those it had set
+            // before the one it refused go back too.
+            let _ = self.ask_running(&id, |vm| vm.update(&id, before.0.wire()));
+            if let Some(c) = self.lock().containers.get_mut(&id) {
+                c.spec.limits = before.0;
+                if let Some(r) = before.1 {
+                    c.spec.restart = r;
+                }
             }
+            return Err(match e {
+                Error::Io(e) => Error::Internal(format!("Cannot update container {id}: {e}")),
+                e => e,
+            });
         }
         self.save();
         self.emit_container("update", &id, &[]);
@@ -4478,11 +4497,8 @@ impl Engine {
     pub fn stats(&self, key: &str) -> Result<(String, String, Option<ctrs_proto::ContainerStats>), Error> {
         let id = self.resolve(key)?;
         let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
-        if !self.is_running(&id) {
-            return Ok((id, name, None));
-        }
-        let sample = self.vm()?.container_stats(&id)?;
-        Ok((id, name, Some(sample)))
+        let sample = self.ask_running(&id, |vm| vm.container_stats(&id))?;
+        Ok((id, name, sample))
     }
 
     /// `docker top`: the titles, then one process each, from `ps` run with
@@ -4492,10 +4508,7 @@ impl Engine {
         if self.lock().containers.get(&id).is_some_and(|c| c.status == Status::Restarting) {
             return Err(restarting(&id));
         }
-        if !self.is_running(&id) {
-            return Err(not_running(&id));
-        }
-        let lines = self.vm()?.top(&id, ps_args)?;
+        let lines = self.ask_running(&id, |vm| vm.top(&id, ps_args))?.ok_or_else(|| not_running(&id))?;
         self.emit_container("top", &id, &[]);
         Ok(lines)
     }
@@ -4504,11 +4517,8 @@ impl Engine {
     /// those a published port would reach and those it would not.
     pub fn listening(&self, key: &str) -> Result<(Vec<u16>, Vec<u16>), Error> {
         let id = self.resolve(key)?;
-        if !self.is_running(&id) {
-            return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
-        }
+        let lines = self.ask_running(&id, |vm| vm.listening(&id))?.ok_or_else(|| Error::Conflict(format!("Container {} is not running", &id[..12])))?;
         let mode = self.lock().containers.get(&id).map(|c| c.spec.network_mode.clone()).unwrap_or_default();
-        let lines = self.vm()?.listening(&id)?;
         let (reach, local) = super::ports::listening(&lines, mode == "host");
         // With no network at all (or another container's), nothing can be published.
         if mode == "none" || mode.starts_with("container:") {
@@ -5137,11 +5147,35 @@ impl Engine {
     /// agent drops a signal for a process it does not have yet, so whoever
     /// is to signal the container waits for its process first.
     fn runs_once_started(&self, id: &str) -> bool {
+        self.run_once_started(id).is_some()
+    }
+
+    /// [`Engine::runs_once_started`], and which of its runs that is.
+    fn run_once_started(&self, id: &str) -> Option<u64> {
         let mut st = self.lock();
         while st.containers.get(id).is_some_and(|c| c.status == Status::Running && c.pid == 0) {
             st = self.changed.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        st.containers.get(id).is_some_and(|c| c.status == Status::Running)
+        st.containers.get(id).filter(|c| c.status == Status::Running).map(|c| c.exits)
+    }
+
+    /// The guest's answer to `ask` about the running container `id`, once a
+    /// start under way has ended; None when it does not run, or no longer
+    /// does by the time the guest looks.
+    fn ask_running<T>(&self, id: &str, ask: impl FnOnce(&super::vmlink::VmLink) -> io::Result<T>) -> Result<Option<T>, Error> {
+        let Some(run) = self.run_once_started(id) else { return Ok(None) };
+        match ask(&*self.vm()?) {
+            Ok(answer) => Ok(Some(answer)),
+            // The guest knows of an exit before the engine does.
+            Err(e) if e.to_string().ends_with("is not running") => {
+                let (st, _) = self
+                    .changed
+                    .wait_timeout_while(self.lock(), Duration::from_secs(2), |st| st.containers.get(id).is_some_and(|c| c.status == Status::Running && c.exits == run))
+                    .unwrap_or_else(|e| e.into_inner());
+                if st.containers.get(id).is_some_and(|c| c.status == Status::Running && c.exits == run) { Err(e.into()) } else { Ok(None) }
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// No automatic restart until it is started again; a restart its
@@ -6229,6 +6263,26 @@ mod record_compat_tests {
         }
         assert!(engine.lock().containers.is_empty(), "a --rm container outlived the guest it ran in");
         assert_eq!(waiting.join().unwrap().unwrap(), 255);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The change is made from what the container has then, and one that is
+    /// refused leaves it.
+    #[test]
+    fn updates_build_on_each_other() {
+        let root = std::env::temp_dir().join(format!("ctrs-updates-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({}))).unwrap();
+        let engine = engine(&root);
+        let id = "a".repeat(64);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| engine.update(&id, |c| Ok((super::Limits { pids_max: c.spec.limits.pids_max + 1, ..c.spec.limits.clone() }, None))).unwrap());
+            }
+        });
+        assert!(engine.update(&id, |_| Err(Error::Conflict("no".into()))).is_err());
+        assert_eq!(engine.lock().containers[&id].spec.limits.pids_max, 8);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
