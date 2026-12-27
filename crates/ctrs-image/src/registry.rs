@@ -432,6 +432,19 @@ fn realm_is_secure(realm: &str, registry: &str) -> bool {
         || (!authority.contains('@') && crate::insecure::is_set(registry) && crate::insecure::is_set(authority))
 }
 
+/// Whether two absolute URLs have the same scheme, host and port: what a
+/// login for one of them may go to.
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| {
+        let (scheme, rest) = url.split_once("://")?;
+        let (scheme, host) = (scheme.to_ascii_lowercase(), rest.split(['/', '?', '#']).next()?.to_ascii_lowercase());
+        let default = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(default).unwrap_or(&host).to_owned();
+        Some((scheme, host))
+    };
+    origin(a).is_some_and(|a| origin(b) == Some(a))
+}
+
 /// The process's one transport. The h12tiny backend keeps no pool (every
 /// request pays TCP+TLS), so there is nothing to rebuild when the proxy
 /// settings change.
@@ -1454,13 +1467,17 @@ impl Client {
             let location = if location.starts_with('/') { format!("{base}{location}") } else { location };
             let put_url = format!("{location}{}digest={digest}", if location.contains('?') { '&' } else { '?' });
             let path = store.blob_path(digest)?;
-            let put = self.authed(target, "pull,push", |auth| {
+            let send = |auth: Option<&str>| {
                 let mut req = Request { method: "PUT", url: put_url.clone(), headers: vec![("Content-Length".to_owned(), size.to_string())], body: Body::File { path: path.clone(), content_type: Some("application/octet-stream") } };
                 if let Some(a) = auth {
                     req = req.header("Authorization", a);
                 }
                 self.send(&target.registry, req)
-            })?;
+            };
+            // The registry names where to upload: another host does not get
+            // the user's login, as in Docker, nor does the registry itself
+            // over plain HTTP if it was asked over HTTPS.
+            let put = if same_origin(&location, &base) { self.authed(target, "pull,push", send)? } else { send(None)? };
             ok(put, &put_url)?;
             said(PushProgress::Pushed { digest: digest.clone() });
         }
@@ -2707,9 +2724,18 @@ mod tests {
     /// A manifest PUT as the registry got it: (reference, content type, body).
     type ManifestPut = (String, String, Vec<u8>);
 
+    type Logins = std::sync::Arc<Mutex<Vec<(String, Option<String>)>>>;
+
     /// A registry on loopback that takes pushes: blob HEADs answer 404,
     /// uploads are accepted, and every manifest PUT is kept.
     fn push_stub() -> (String, std::thread::JoinHandle<Vec<ManifestPut>>) {
+        push_stub_with(String::new(), None)
+    }
+
+    /// [`push_stub`] whose uploads go to `uploads` (a URL's start, or empty
+    /// for a path), and which asks for a login if there are `logins`: each
+    /// request with its method and what it logged in with goes there.
+    fn push_stub_with(uploads: String, logins: Option<Logins>) -> (String, std::thread::JoinHandle<Vec<ManifestPut>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let server = std::thread::spawn(move || {
@@ -2739,9 +2765,17 @@ mod tests {
                     // A push that was cancelled.
                     continue;
                 }
+                let login = header("authorization");
+                let asks = logins.is_some() && login.is_none();
+                if let Some(seen) = &logins {
+                    seen.lock().unwrap().push((method.clone(), login));
+                }
+                let accepted = format!("202 Accepted\r\nLocation: {uploads}/v2/test/repo/blobs/uploads/u1");
                 let status = match method.as_str() {
+                    // The first request, which every push begins with.
+                    "HEAD" if asks => "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"",
                     "HEAD" => "404 Not Found",
-                    "POST" => "202 Accepted\r\nLocation: /v2/test/repo/blobs/uploads/u1",
+                    "POST" => &accepted,
                     _ => {
                         if let Some((_, reference)) = path.split_once("/manifests/") {
                             puts.push((reference.to_owned(), header("content-type").unwrap_or_default(), body));
@@ -2754,6 +2788,57 @@ mod tests {
             puts
         });
         (host, server)
+    }
+
+    /// The registry says where to upload, and may name any host, which then
+    /// got the user's password.
+    #[test]
+    fn a_push_gives_the_login_to_its_registry_alone() {
+        let root_dir = tmp_root("push-elsewhere");
+        let store = Store::open(&root_dir).unwrap();
+        let lease = store.lease();
+        let put = |bytes: &[u8]| {
+            let mut w = lease.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (layer, size) = put(b"layer");
+        let config = json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [layer]}});
+        let (digest, _) = put(config.to_string().as_bytes());
+        let layer = crate::Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let image = crate::archive::from_config("app:latest".into(), &digest, &config, vec![layer]).unwrap();
+        let (elsewhere, here) = (Logins::default(), Logins::default());
+        let (other, there) = push_stub_with(String::new(), Some(elsewhere.clone()));
+        let (host, server) = push_stub_with(format!("http://{other}"), Some(here.clone()));
+        let login = Credentials { username: "me".into(), password: "secret".into(), ..Credentials::default() };
+        let target = Reference::parse(&format!("{host}/test/repo:v1")).unwrap();
+        let pushed = test_client().with_credentials(Some(login)).push(&store, &image, &target, &|_| {}, &Cancel::new());
+        quit(&host);
+        quit(&other);
+        assert_eq!((pushed.is_ok(), server.join().unwrap().len(), there.join().unwrap().len()), (true, 1, 0));
+        assert_eq!(*elsewhere.lock().unwrap(), vec![("PUT".to_owned(), None); 2], "the config and the layer, without the login");
+        assert!(here.lock().unwrap().iter().skip(1).all(|(_, login)| login.is_some()));
+        std::fs::remove_dir_all(&root_dir).unwrap();
+    }
+
+    #[test]
+    fn an_origin_is_a_scheme_a_host_and_a_port() {
+        let base = "https://reg.example";
+        for (url, same) in [
+            ("https://reg.example/v2/x?a=b", true),
+            ("HTTPS://Reg.Example:443/v2/", true),
+            ("http://reg.example/v2/", false),
+            ("https://reg.example:80/v2/", false),
+            ("https://reg.example.evil/v2/", false),
+            ("https://reg.example@evil/v2/", false),
+            ("https://evil/reg.example/", false),
+            ("https://evil?https://reg.example/", false),
+            ("reg.example/v2/", false),
+            ("", false),
+        ] {
+            assert_eq!(same_origin(url, base), same, "{url}");
+        }
+        assert!(same_origin("http://[::1]:80/", "http://[::1]") && !same_origin("http://[::1]:5000/", "http://[::1]"));
     }
 
     /// After Ctrl-C a push went on to the end and gave the tag to the image.
