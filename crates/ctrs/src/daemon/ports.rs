@@ -38,9 +38,14 @@ const DIAL_WAIT: Duration = Duration::from_secs(5);
 type DialSender = std::sync::mpsc::SyncSender<ctrs_vmm::VsockStream>;
 static DIALS: Mutex<BTreeMap<[u8; 16], DialSender>> = Mutex::new(BTreeMap::new());
 static DIAL_READS: AtomicUsize = AtomicUsize::new(0);
-/// A UDP client quiet this long has its session closed, as conntrack does.
-const UDP_IDLE: Duration = Duration::from_secs(60);
-const TCP_IDLE: Duration = Duration::from_secs(300);
+/// A UDP session with no datagram either way for this long is closed, as by
+/// Docker's proxy.
+const UDP_IDLE: Duration = Duration::from_secs(90);
+/// How long a client that says nothing is kept once the container has ended
+/// its side. Clients with a pool of connections often see that only when they
+/// next want to use one. Until then a connection may be quiet for as long as
+/// it likes, as with Docker.
+const TCP_ENDED: Duration = Duration::from_secs(300);
 const MAX_TCP_SESSIONS: usize = 1024;
 static TCP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Connections from other machines (a port published on 0.0.0.0 is open
@@ -678,13 +683,18 @@ fn publish_nat(vm: &VmLink, id: &str, container_ports: &[u16], target_ip: [u8; 4
 /// One client address's session: a stream into the guest relay.
 struct UdpSession {
     to_guest: std::fs::File,
-    last: Instant,
+    /// The last datagram, whichever way it went.
+    last: Arc<Mutex<Instant>>,
     reader: JoinHandle<()>,
     // Keeps the connection open until the session ends.
     _guest: ctrs_vmm::VsockStream,
 }
 
 impl UdpSession {
+    fn last(&self) -> Instant {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn close(self) {
         // SAFETY: shutting down a socket we own wakes the reader with EOF.
         unsafe { libc::shutdown(self.to_guest.as_raw_fd(), libc::SHUT_RDWR) };
@@ -723,7 +733,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                 // Cap sessions so a source-spoofing flood cannot exhaust
                 // threads and guest connections; drop the oldest to make room.
                 if sessions.len() >= 1024
-                    && let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| *p)
+                    && let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last()).map(|(p, _)| *p)
                         && let Some(s) = sessions.remove(&old) {
                             s.close();
                         }
@@ -735,7 +745,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                 }
             }
             let s = sessions.get_mut(&peer).expect("just inserted");
-            s.last = Instant::now();
+            *s.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let mut frame = Vec::with_capacity(len + 2);
             frame.extend_from_slice(&(len as u16).to_be_bytes());
             frame.extend_from_slice(&buf[..len]);
@@ -744,7 +754,7 @@ fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], por
                     s.close();
                 }
         }
-        let idle: Vec<SocketAddr> = sessions.iter().filter(|(_, s)| s.last.elapsed() >= UDP_IDLE || s.reader.is_finished()).map(|(a, _)| *a).collect();
+        let idle: Vec<SocketAddr> = sessions.iter().filter(|(_, s)| s.last().elapsed() >= UDP_IDLE || s.reader.is_finished()).map(|(a, _)| *a).collect();
         for a in idle {
             if let Some(s) = sessions.remove(&a) {
                 s.close();
@@ -767,6 +777,8 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
     // A clone shares the socket (and its non-blocking mode); a send to a
     // client rarely has to wait, and a dropped reply is UDP's to lose.
     let reply = sock.try_clone()?;
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let replied = last.clone();
     let reader = std::thread::Builder::new().name("ctrs-udp-reply".into()).spawn(move || {
         let mut len = [0u8; 2];
         let mut data = vec![0u8; 65_536];
@@ -775,12 +787,13 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
             if from_guest.read_exact(&mut data[..n]).is_err() {
                 break;
             }
+            *replied.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let _ = reply.send_to(&data[..n], peer);
         }
     })?;
     Ok(UdpSession {
         to_guest,
-        last: Instant::now(),
+        last,
         reader,
         _guest: guest,
     })
@@ -827,8 +840,6 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
     }
 }
 
-/// One client connection: a vsock stream to the agent, the target address,
-/// then bytes both ways until both sides are done.
 /// A vsock stream to the guest relay, already pointed at `ip:port`.
 fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<ctrs_vmm::VsockStream> {
     let guest = vm.connect(RELAY_PORT)?;
@@ -884,14 +895,49 @@ fn reset(client: &TcpStream) {
     unsafe { libc::setsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
 }
 
+/// A connection can be quiet for hours, so only the kernel can tell that its
+/// peer is gone without a word: a machine that sleeps or left the network, or
+/// a container's namespace taken down. It asks after a quiet minute, and gives
+/// up a minute later. This machine's own programs never go like that.
+fn notice_a_lost_peer(sock: &TcpStream) {
+    if sock.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    for (level, option, value) in [(libc::IPPROTO_TCP, IDLE, 60), (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15), (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4), (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)] {
+        let value: libc::c_int = value;
+        // SAFETY: setsockopt with an int of the stated size on a socket we own.
+        unsafe { libc::setsockopt(sock.as_raw_fd(), level, option, (&raw const value).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+}
+
+/// Runs `pass`, which moves what a client sends until its end, again each
+/// time the client has been silent for `TCP_ENDED`, for as long as the
+/// container has not ended its side.
+fn until_both_end(container_ended: &AtomicBool, mut pass: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match pass() {
+            // The client's read alone has a timeout, so nothing it sent is lost.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && !container_ended.load(Ordering::Acquire) => {}
+            r => return r,
+        }
+    }
+}
+
+/// One client connection: a vsock stream to the agent, the target address,
+/// then bytes both ways until both sides are done.
 fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
     if refused_recent(ip, port) {
         return Ok(());
     }
     client.set_nonblocking(false)?;
     client.set_nodelay(true)?;
-    client.set_read_timeout(Some(TCP_IDLE))?;
-    client.set_write_timeout(Some(TCP_IDLE))?;
+    // Only `until_both_end` minds it.
+    client.set_read_timeout(Some(TCP_ENDED))?;
+    notice_a_lost_peer(&client);
     // A Linux host reaches the container's address itself.
     if cfg!(target_os = "linux") {
         count(&RELAYS.published_direct);
@@ -903,7 +949,6 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         match open_relay(vm, [0; 4], id) {
             Ok(up) => {
                 count(&RELAYS.published_nat_leg);
-                socket_timeouts(up.fd.as_raw_fd(), TCP_IDLE)?;
                 vsock_buffers(up.fd.as_raw_fd());
                 let r = relay_leg(client, leg, std::fs::File::from(up.fd.try_clone()?), ip, port);
                 // The vsock connection is released on the VM's queue.
@@ -949,21 +994,25 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         }
     };
     count(&RELAYS.published_vsock);
-    socket_timeouts(guest.fd.as_raw_fd(), TCP_IDLE)?;
+    // Without the limit that `serve_relay_dial` read its token under.
+    socket_timeouts(guest.fd.as_raw_fd(), Duration::ZERO)?;
     vsock_buffers(guest.fd.as_raw_fd());
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut client_read = client.try_clone()?;
     let mut client_write = client;
     let relay_start = Instant::now();
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut to_guest);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut to_guest));
         // Pass the client's half-close on.
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
         r
     })?;
     let down_res = copy_frames(&mut from_guest, &mut client_write);
+    ended.store(true, Ordering::Release);
     if matches!(down_res, Ok(true)) {
         note_refused(ip, port);
     }
@@ -1009,22 +1058,24 @@ fn leg_open(leg: &TcpStream) -> bool {
 /// leg, sent first so the guest has both before it connects), and the
 /// container's bytes back on the leg in frames, as on the framed vsock relay.
 fn relay_leg(client: TcpStream, leg: TcpStream, mut to_guest: std::fs::File, ip: [u8; 4], port: u16) -> io::Result<()> {
-    leg.set_read_timeout(Some(TCP_IDLE))?;
-    leg.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&leg);
     let mut header = [0u8; 6];
     header[..4].copy_from_slice(&ip);
     header[4..].copy_from_slice(&port.to_be_bytes());
     (&leg).write_all(&header)?;
     let start = Instant::now();
     let mut client_read = client.try_clone()?;
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut to_guest);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut to_guest));
         // SAFETY: half-closing a socket we own.
         unsafe { libc::shutdown(to_guest.as_raw_fd(), libc::SHUT_WR) };
         r
     })?;
     let (mut leg_read, mut client_write) = (leg, client);
     let down = copy_frames(&mut leg_read, &mut client_write);
+    ended.store(true, Ordering::Release);
     if matches!(down, Ok(true)) {
         note_refused(ip, port);
     }
@@ -1038,17 +1089,19 @@ fn relay_leg(client: TcpStream, leg: TcpStream, mut to_guest: std::fs::File, ip:
 /// each half-close passed on.
 fn relay_tcp(client: TcpStream, guest: TcpStream) -> io::Result<()> {
     guest.set_nodelay(true)?;
-    guest.set_read_timeout(Some(TCP_IDLE))?;
-    guest.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&guest);
     let start = Instant::now();
     let (mut client_read, mut guest_write) = (client.try_clone()?, guest.try_clone()?);
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let r = copy(&mut client_read, &mut guest_write);
+        let r = until_both_end(&container_ended, || copy(&mut client_read, &mut guest_write));
         let _ = guest_write.shutdown(Shutdown::Write);
         r
     })?;
     let (mut guest_read, mut client_write) = (guest, client);
     let down = copy(&mut guest_read, &mut client_write);
+    ended.store(true, Ordering::Release);
     let down_ms = start.elapsed().as_millis();
     let _ = client_write.shutdown(Shutdown::Write);
     let up = up.join();
@@ -1071,14 +1124,16 @@ const SPLICE_PIPE: libc::c_int = 1 << 20;
 fn relay_direct(client: TcpStream, ip: [u8; 4], port: u16) -> io::Result<()> {
     let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), DIRECT_CONNECT)?;
     target.set_nodelay(true)?;
-    target.set_read_timeout(Some(TCP_IDLE))?;
-    target.set_write_timeout(Some(TCP_IDLE))?;
+    notice_a_lost_peer(&target);
     let (client_read, target_write) = (client.try_clone()?, target.try_clone()?);
+    let ended = Arc::new(AtomicBool::new(false));
+    let container_ended = ended.clone();
     let up = std::thread::Builder::new().name("ctrs-conn-up".into()).spawn(move || {
-        let _ = splice_all(&client_read, &target_write);
+        let _ = until_both_end(&container_ended, || splice_all(&client_read, &target_write));
         let _ = target_write.shutdown(Shutdown::Write);
     })?;
     let _ = splice_all(&target, &client);
+    ended.store(true, Ordering::Release);
     let _ = client.shutdown(Shutdown::Write);
     let _ = up.join();
     Ok(())
@@ -2109,6 +2164,40 @@ mod tests {
             let p = loopback6.local_addr().unwrap().port();
             assert_eq!(refusal(&[tcp("::", p)]), format!("Bind for [::]:{p} failed: port is already allocated"));
         }
+    }
+
+    /// A pair of connected sockets as `accept` and `connect` make them.
+    fn connection() -> (std::net::TcpStream, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (client, l.accept().unwrap().0)
+    }
+
+    /// A database connection of a pool is quiet for hours. It was cut after
+    /// five minutes, and one that only listens told the container that its
+    /// client was gone.
+    #[test]
+    fn a_quiet_client_is_kept_until_the_container_ends() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let (mut client, relay_side) = connection();
+        relay_side.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let (to_container, mut container) = connection();
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = ended.clone();
+        let up = std::thread::spawn(move || super::until_both_end(&seen, || super::splice_all(&relay_side, &to_container)));
+        for part in [b"one", b"two"] {
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(!up.is_finished(), "a quiet client was cut off");
+            client.write_all(part).unwrap();
+            let mut got = [0; 3];
+            container.read_exact(&mut got).unwrap();
+            assert_eq!(&got, part);
+        }
+        ended.store(true, Ordering::Release);
+        assert!(up.join().unwrap().is_err(), "a client that never closes is let go once the container has");
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]
