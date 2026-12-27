@@ -35,7 +35,7 @@ const STALL: Duration = Duration::from_secs(60);
 const ANSWER: Duration = Duration::from_secs(600);
 
 use crate::cancel::{Cancel, RegisteredBody};
-use crate::http_client::{HttpResponse, Outgoing, Proxies, ProxyUrl, SendError, TlsSettings, TlsVerification, Tunnel};
+use crate::http_client::{HttpResponse, Outgoing, Proxies, ProxyUrl, SendError, TlsSettings, Tunnel};
 use crate::registry::Error;
 
 pub(crate) enum Body {
@@ -153,6 +153,9 @@ pub(crate) struct H12TinyClient {
     /// when the trust store cannot be read.
     tls: Option<Arc<rustls::ClientConfig>>,
     connect_timeout: Duration,
+    /// Stands in for a host that was set as insecure: presents the same
+    /// certificates and checks none. None where there are none to present.
+    unchecked: Option<Transport>,
     /// How long one blocking body read may wait; blob downloads resume from
     /// where they stopped after a stall.
     stall: Duration,
@@ -192,7 +195,7 @@ impl Transport {
         if let Some(tls) = &tls {
             client = client.tls_config(tls.clone());
         }
-        Transport(Arc::new(H12TinyClient { client: client.build(), tls: tls.map(Arc::new), connect_timeout, stall, answer: ANSWER }))
+        Transport(Arc::new(H12TinyClient { client: client.build(), tls: tls.map(Arc::new), connect_timeout, unchecked: None, stall, answer: ANSWER }))
     }
 
     #[cfg(test)]
@@ -212,21 +215,27 @@ impl Transport {
         .clone()
     }
 
-    /// The shared transport that checks no certificate.
+    /// The shared transport that checks no certificate and presents none.
     fn unchecked() -> Result<Transport, Error> {
         static T: std::sync::OnceLock<Transport> = std::sync::OnceLock::new();
         if let Some(transport) = T.get() {
             return Ok(transport.clone());
         }
-        let mut settings = TlsSettings::default();
-        settings.verification = TlsVerification::Skip;
-        let made = Transport::with_tls(&settings)?;
+        let made = Transport::of(&TlsSettings::default().unchecked())?;
         Ok(T.get_or_init(|| made).clone())
+    }
+
+    fn of(settings: &TlsSettings) -> Result<Transport, Error> {
+        Ok(Transport::with(Some(settings.client_config().map_err(Error::Http)?), CONNECT, STALL))
     }
 
     /// A transport that trusts and presents what `settings` add.
     pub fn with_tls(settings: &TlsSettings) -> Result<Transport, Error> {
-        Ok(Transport::with(Some(settings.client_config().map_err(Error::Http)?), CONNECT, STALL))
+        let Transport(mut made) = Transport::of(settings)?;
+        if let Some(made) = Arc::get_mut(&mut made) {
+            made.unchecked = Some(Transport::of(&settings.unchecked())?);
+        }
+        Ok(Transport(made))
     }
 }
 
@@ -258,10 +267,14 @@ fn h12tiny_send(h12: &H12TinyClient, req: Request) -> Result<Response, Error> {
     let mut body = req.body;
 
     for _ in 0..=H12_MAX_REDIRECTS {
-        // Only a host that was set as insecure: not one that it names for
+        // Only for a host that was set as insecure: not one that it names for
         // its tokens or redirects to.
         let unchecked = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && crate::insecure::is_set(url[8..].split(['/', '?', '#']).next().unwrap_or_default());
-        let unchecked = if unchecked { Some(Transport::unchecked()?) } else { None };
+        let unchecked = match &h12.unchecked {
+            _ if !unchecked => None,
+            Some(own) => Some(own.clone()),
+            None => Some(Transport::unchecked()?),
+        };
         let h12 = unchecked.as_ref().map_or(h12, |t| &t.0);
         let hmethod = http::Method::from_bytes(method.as_bytes()).map_err(|_| Error::Http(format!("unsupported method {method}")))?;
         let mut builder = http::Request::builder().method(hmethod).uri(&url);
@@ -423,7 +436,8 @@ fn not_sent(method: &str, url: &str, e: &SendError) -> Error {
         SendError::Timeout => "i/o timeout".to_owned(),
         other => handshake_words(other),
     };
-    Error::Unreachable(format!("failed to do request: {} {url:?}: {cause}", go_method(method)))
+    let chain = format!("failed to do request: {} {url:?}: {cause}", go_method(method));
+    if matches!(e, SendError::RemoteAlert(_)) { Error::TurnedAway(chain) } else { Error::Unreachable(chain) }
 }
 
 /// Go's `crypto/tls` words where a person looks them up, else this
@@ -527,7 +541,7 @@ mod tests {
     fn a_registry_that_does_not_answer_is_given_up_on() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = h12tiny_client_sync::Client::builder().build();
-        let t = Transport(Arc::new(H12TinyClient { client, tls: None, connect_timeout: CONNECT, stall: STALL, answer: Duration::from_millis(200) }));
+        let t = Transport(Arc::new(H12TinyClient { client, tls: None, connect_timeout: CONNECT, unchecked: None, stall: STALL, answer: Duration::from_millis(200) }));
         let started = std::time::Instant::now();
         let url = format!("http://{}/v2/app/manifests/latest", silent.local_addr().unwrap());
         let Err(e) = t.send(Request::get(url)) else { panic!("it answered") };

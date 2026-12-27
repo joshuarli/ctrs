@@ -178,7 +178,8 @@ a certificate that cannot be checked, name it for the daemon: set
 environment variable overrides the file, and either needs a restart of the
 daemon. An entry is `host` or `host:port` as image names write it, or a
 network for every registry with an address there. As in Docker, HTTPS is tried
-first, without checking the certificate, and plain HTTP where that fails.
+first, without checking the certificate, and plain HTTP where that fails. A
+client certificate in `certs.d` is still shown to it.
 
 Anyone on the way to such a registry can read and change what is sent, a
 login's password included, so prefer `ca.crt` where the registry can speak

@@ -60,6 +60,11 @@ impl TlsSettings {
         self.verification == TlsVerification::System && self.roots.is_empty() && self.identities.is_empty()
     }
 
+    /// The same identities, for a server whose certificate is not checked.
+    pub(crate) fn unchecked(&self) -> TlsSettings {
+        TlsSettings { verification: TlsVerification::Skip, roots: Vec::new(), identities: self.identities.clone() }
+    }
+
     /// Offers `identity` to servers that ask for a client certificate,
     /// after those added before it.
     pub fn add_identity(&mut self, identity: ClientIdentity) {
@@ -1947,7 +1952,7 @@ fn der_time(data: &[u8]) -> Option<UnixTime> {
         n => 1900 + n,
     };
     let [month, day, hour, minute, second] = [0, 2, 4, 6, 8].map(|at| number(&rest[at..at + 2]));
-    if year < 1970 || !(1..=12).contains(&month) {
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     // Days since 1970, counting years from March so that a leap day is last.
@@ -2189,5 +2194,14 @@ mZPjQiAm99TBMBjtY0NbOgU0iP0pW/0zLVsYBGMNd5v8PRzZkcZzM6J8
         assert_eq!(status_line("SSH-2.0-x"), Err(AnswerError::MalformedResponse("SSH-2.0-x".to_owned())));
         assert_eq!(status_line("HTTP/1.1 20 OK"), Err(AnswerError::MalformedStatusCode("20".to_owned())));
         assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\nbad").map(|h| h.0), Err(AnswerError::MalformedHeader("bad".to_owned())));
+    }
+
+    /// A day of 0 in January 1970 was before the first number.
+    #[test]
+    fn a_certificates_dates_need_a_day() {
+        let at = |text: &str| der_time(&[&[0x17, text.len() as u8], text.as_bytes()].concat()).map(|t| t.as_secs());
+        assert_eq!(at("700101000000Z"), Some(0));
+        assert_eq!(at("700131000000Z"), Some(30 * 86400));
+        assert_eq!([at("700100000000Z"), at("700132000000Z")], [None; 2]);
     }
 }
