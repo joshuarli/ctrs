@@ -1148,10 +1148,11 @@ fn image_rootfs(cfg: &Value, layer_count: usize) -> io::Result<Value> {
     Ok(json!({"Type": "layers", "Layers": diff_ids}))
 }
 
-/// Whether a container holds the image whose blobs are `held`: one it runs, or
-/// one it mounts (`--mount type=image`). Docker refuses to remove either.
-pub(super) fn uses_image(c: &super::engine::Container, held: &std::collections::BTreeSet<String>) -> bool {
-    held.contains(&c.spec.image_id) || c.spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten().any(|d| held.contains(d))
+/// The blobs by which a container holds its images: the config of the one it
+/// runs, and the layers of those it mounts (`--mount type=image`). Docker
+/// refuses to remove either.
+pub(super) fn image_blobs(spec: &Spec) -> impl Iterator<Item = &str> {
+    std::iter::once(spec.image_id.as_str()).chain(spec.mounts.iter().filter_map(|m| image_mount_layers(m)).flatten())
 }
 
 /// `docker rmi`, in the words of Docker's containerd store. A name whose
@@ -1172,7 +1173,7 @@ fn image_remove(req: &Request, engine: &Engine, name: &str) -> Result<Value, Err
     let by_name = !i.is_dangling() && (i.name == name || Reference::parse(name).is_ok_and(|r| i.name == r.short() || i.matches(&r)));
     let other_names = names.iter().any(|o| o.name != i.name);
     let held = engine.store.blobs_of(&i);
-    let users = || engine.each(|c| uses_image(c, &held).then(|| (c.short_id().to_owned(), c.status.running_for_docker())));
+    let users = || engine.users_of(&held);
     let in_use = if by_name && other_names { Vec::new() } else { users() };
     let id: String = i.identity().trim_start_matches("sha256:").chars().take(12).collect();
     if let Some((c, running)) = in_use.first() {

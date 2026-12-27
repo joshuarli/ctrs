@@ -521,6 +521,20 @@ impl Engine {
         self.ok("POST", &format!("/containers/create?name={container}"), body.as_bytes());
     }
 
+    /// Has the container `name` made, whose image of that name is not in the
+    /// guest yet, and runs `f` once its layer is there, before the container.
+    fn while_created(&self, name: &str, body: &serde_json::Value, f: impl FnOnce()) {
+        *self.guest.unanswered.lock().unwrap() = layer_digest(name);
+        std::thread::scope(|s| {
+            let create = s.spawn(|| self.ok("POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes()));
+            wait_until("the create's layer is unpacked", || self.guest.has(&[name]));
+            f();
+            *self.guest.unanswered.lock().unwrap() = String::new();
+            self.guest.answer.notify_all();
+            create.join().unwrap();
+        });
+    }
+
     /// The start of a copy into `container`, whose archive has yet to come.
     fn start_copy(&self, container: &str, archive: &[u8]) -> UnixStream {
         let mut conn = UnixStream::connect(self.dir.join("docker.sock")).unwrap();
@@ -630,35 +644,55 @@ fn a_collection_during_a_pull_spares_its_layers() {
     assert_eq!((engine.guest.installs("base"), engine.guest.installs("new")), (1, 1), "each layer was unpacked once");
 }
 
-/// A create's layers are in the guest before the container has a record. Its
-/// image, or one it mounts, deleted right then takes none of them; the
-/// container removed, nothing uses them.
+/// The layers of an image that a container is to mount are in the guest before
+/// the container has a record. The image deleted right then takes none of
+/// them; the container removed, nothing uses them.
 #[test]
 fn a_collection_during_a_create_spares_its_layers() {
     let Some(engine) = Engine::start("create", ctrs_proto::PROTOCOL) else { return };
     engine.registry.push("web", &["web"]);
     engine.pull("web");
-    let mounting = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Mounts": [{"Type": "image", "Source": "mounted:1", "Target": "/mnt"}]}});
-    for (image, body) in [("run", json!({"Image": "run:1", "HostConfig": {"NetworkMode": "none"}})), ("mounted", mounting)] {
-        engine.load(image);
-        *engine.guest.unanswered.lock().unwrap() = layer_digest(image);
-        std::thread::scope(|s| {
-            let create = s.spawn(|| engine.ok("POST", &format!("/containers/create?name={image}"), body.to_string().as_bytes()));
-            wait_until("the create's layer is unpacked", || engine.guest.has(&[image]));
-            engine.collects(|| {
-                engine.ok("DELETE", &format!("/images/{image}:1"), b"");
-            });
-            *engine.guest.unanswered.lock().unwrap() = String::new();
-            engine.guest.answer.notify_all();
-            create.join().unwrap();
+    let body = json!({"Image": format!("{}:1", engine.image("web")), "HostConfig": {"NetworkMode": "none", "Mounts": [{"Type": "image", "Source": "mounted:1", "Target": "/mnt"}]}});
+    engine.load("mounted");
+    engine.while_created("mounted", &body, || {
+        engine.collects(|| {
+            engine.ok("DELETE", "/images/mounted:1", b"");
         });
-        // The first may have begun before the create ended.
+    });
+    // The first may have begun before the create ended.
+    engine.collect();
+    engine.collect();
+    engine.layers_become(&["web", "mounted"]);
+    engine.ok("DELETE", "/containers/mounted", b"");
+    engine.layers_become(&["web"]);
+}
+
+/// The image that a container is made of is in use before the container has a
+/// record: a deletion takes its name at most. The image itself used to go,
+/// and the container ran but could never be committed.
+#[test]
+fn an_image_is_in_use_while_a_container_is_made_of_it() {
+    let Some(engine) = Engine::start("making", ctrs_proto::PROTOCOL) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.create("beside", "web");
+    engine.load("run");
+    engine.while_created("run", &json!({"Image": "run:1", "HostConfig": {"NetworkMode": "none"}}), || {
+        let (status, said) = engine.request("DELETE", "/images/run:1", b"");
+        assert!(status == 409 && said.contains("must be forced"), "{status} {said}");
+        engine.ok("POST", "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D", b"");
+        let said = engine.ok("DELETE", "/images/run:1?force=1", b"");
+        assert!(said.contains("Untagged") && !said.contains("Deleted"), "{said}");
         engine.collect();
-        engine.collect();
-        engine.layers_become(&["web", image]);
-        engine.ok("DELETE", &format!("/containers/{image}"), b"");
-        engine.layers_become(&["web"]);
-    }
+    });
+    engine.collect();
+    engine.layers_become(&["web", "run"]);
+    assert!(engine.ok("GET", "/images/json", b"").contains(&digest(&config(&["run"]))), "no commit without it");
+    engine.ok("DELETE", "/containers/run", b"");
+    engine.ok("POST", "/images/prune", b"");
+    engine.layers_become(&["web"]);
+    let (status, said) = engine.request("POST", "/containers/create", br#"{"Image": "run:1"}"#);
+    assert!(status == 404 && said.contains("No such image"), "{status} {said}");
 }
 
 /// A create has the guest fill a new volume from the image, while other

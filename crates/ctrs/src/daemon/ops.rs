@@ -483,7 +483,7 @@ pub(super) fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error
     for i in engine.store.images()? {
         let held = engine.store.blobs_of(&i);
         // Asked for each image, as a container may be created during a long prune.
-        let in_use = || !engine.each(|c| super::api::uses_image(c, &held).then_some(())).is_empty();
+        let in_use = || !engine.users_of(&held).is_empty();
         if (dangling_only && !i.is_dangling()) || in_use() {
             continue;
         }
