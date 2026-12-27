@@ -294,7 +294,8 @@ pub struct Spec {
     #[serde(default)]
     pub mount_info: Vec<serde_json::Value>,
     /// Named volumes it uses (kept while it exists), and the anonymous ones
-    /// created for it (deleted with it on `--rm` or `rm -v`).
+    /// made for it or for a container it has its volumes from (deleted on
+    /// `--rm` or `rm -v`, once no other container uses them).
     #[serde(default)]
     pub volumes: Vec<String>,
     #[serde(default)]

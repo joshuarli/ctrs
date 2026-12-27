@@ -470,6 +470,36 @@ fn a_command_works_beside_hundreds_of_followed_logs() {
     });
 }
 
+/// Containers that share an unnamed volume by `--volumes-from`, as a CI
+/// runner's do. It stayed for good when the one it was made for went first,
+/// which `docker rm -v a b` leaves to chance.
+#[test]
+fn an_unnamed_volume_goes_with_the_last_that_uses_it() {
+    in_namespaces("an_unnamed_volume_goes_with_the_last_that_uses_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "ctrs-real-shared");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let own = r#"{"Image":"shell","Cmd":["true"],"Volumes":{"/data":{}},"HostConfig":{"NetworkMode":"none"}}"#;
+        let its = r#"{"Image":"shell","Cmd":["true"],"HostConfig":{"NetworkMode":"none","VolumesFrom":["own"]}}"#;
+        let over = r#"{"Image":"shell","Cmd":["true"],"HostConfig":{"NetworkMode":"none","VolumesFrom":["own"],"Tmpfs":{"/data":""}}}"#;
+        let volumes = || a.ok("GET", "/volumes", "").matches(r#""Mountpoint""#).count();
+        a.ok("POST", "/containers/create?name=own", own);
+        a.ok("POST", "/containers/create?name=its", its);
+        a.ok("POST", "/containers/create?name=over", over);
+        a.ok("DELETE", "/containers/own?v=1", "");
+        assert_eq!(volumes(), 1, "the second container uses it");
+        a.ok("DELETE", "/containers/its?v=1", "");
+        assert_eq!(volumes(), 0, "nothing uses it now");
+        a.ok("DELETE", "/containers/over?v=1", "");
+
+        a.ok("POST", "/containers/create?name=own", own);
+        a.ok("POST", "/containers/create?name=over", over);
+        a.ok("DELETE", "/containers/own", "");
+        a.ok("DELETE", "/containers/over?v=1", "");
+        assert_eq!(volumes(), 1, "it was kept, and is not this container's");
+        a.stop();
+    });
+}
+
 /// A host may give the engine no memory controller, as a container or a
 /// session of its own often does. What asks for no limit works there.
 #[test]

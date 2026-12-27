@@ -2646,8 +2646,11 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
             out.guest.push(fields.join("\t"));
             out.info.push(i);
         }
-        // In use while this container exists; still theirs to remove.
-        out.volumes.extend(named.into_iter().chain(anonymous));
+        // In use while this container exists. An anonymous one goes with the
+        // last of its containers that `rm -v` or `--rm` removes.
+        let mounted = |v: &String| out.info.iter().any(|i| i["Type"] == "volume" && i["Name"] == v.as_str());
+        out.volumes.extend(named.into_iter().filter(mounted));
+        out.anon.extend(anonymous.into_iter().filter(mounted));
     }
     // `-v /path` (no source) arrives in `Volumes`; the image's VOLUME lines
     // are in its config. Each becomes an anonymous volume, unless something
