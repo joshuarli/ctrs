@@ -1,5 +1,5 @@
 Prefix: CTRS
-Next: 283
+Next: 284
 
 ### CTRS-259 · P1 · Isolate guest-local named-volume overwrite costs
 
@@ -55,3 +55,13 @@ Next: 283
 - **Recommendation:** Report it, once builds of several platforms, with attestations and with `--output type=oci` have been run with the real buildx and BuildKit on both drivers: buildx asks a containerd store for more than it asks ctrs now.
 - **Fix with:** none
 - **Effort:** S
+
+### CTRS-283 · P3 · A stopped container's files may not be on the disk yet when `docker stop` answers
+
+- **Area:** storage
+- **Where:** crates/ctrs-init/src/linux/agent.rs (`Exited`, then `container::teardown`), crates/ctrs-init/src/linux/sys.rs (`umount_apart`)
+- **Problem:** The agent tells of an exit before it unmounts the container's root, and the last unmount is what saves the files. With 1.5 GB just written, `docker stop` took 0.003 s and left 1.3 to 1.5 GB unsaved. In Docker the unmount comes first: moby's `handleContainerExit` (daemon/monitor.go) calls `Cleanup`, which unmounts, before `SetStopped`, which `docker stop`, `wait` and `run` wait for. So there all that a container wrote, its volumes on the same disk too, survives a loss of power right after. Here the last writes of a program that did not sync can be lost, for as long as the disk takes to write them.
+- **Cost:** The last unmount writes out all that is unsaved on the disk, of every container. Each `docker run` and `docker stop` would wait for that beside a container that writes much.
+- **Recommendation:** Decide first whether that is worth it. If so, tell of the exit once the child that holds the last references has ended. `syncfs` can't save one container's files alone, it takes the whole disk too; that would need an `fsync` of each file.
+- **Fix with:** none
+- **Effort:** M
