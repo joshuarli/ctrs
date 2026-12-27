@@ -310,6 +310,31 @@ fn a_request_that_does_nothing_is_not_answered_as_done() {
     });
 }
 
+/// What a health check that takes too long had said until then was left out
+/// of its result.
+#[test]
+fn a_health_check_that_times_out_shows_what_it_said() {
+    in_namespaces("a_health_check_that_times_out_shows_what_it_said", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let check = r#""Healthcheck":{"Test":["CMD-SHELL","echo asking; exec sleep 60"],"Interval":50000000,"Timeout":300000000},"#;
+        a.ok("POST", "/containers/create?name=web", &spec("sleep 60", check));
+        a.ok("POST", "/containers/web/start", "");
+        let started = Instant::now();
+        loop {
+            let state = a.ok("GET", "/containers/web/json", "");
+            if state.contains(r#""ExitCode":-1"#) {
+                assert!(state.contains(r#""Output":"Health check exceeded timeout (300ms): asking\n""#), "{state}");
+                break;
+            }
+            assert!(started.elapsed() < WAIT, "{state}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// The program ran until it was found that its port is taken, and was killed
 /// then, in the middle of what a database does first.
 #[test]

@@ -5964,7 +5964,9 @@ impl Engine {
         let code = self.with_exec(&exec_id, |e| e.exit_code).ok().flatten();
         self.lock().execs.remove(&exec_id);
         if timed_out {
-            return (-1, format!("Health check exceeded timeout ({})", go_duration(timeout)));
+            let said = cap_output(&out);
+            let colon = if said.is_empty() { "" } else { ": " };
+            return (-1, format!("Health check exceeded timeout ({}){colon}{said}", go_duration(timeout)));
         }
         (code.map_or(-1, i64::from), cap_output(&out))
     }
