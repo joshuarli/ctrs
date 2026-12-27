@@ -5073,11 +5073,13 @@ impl Engine {
                 self.write_volumes();
                 return Err(Error::from(e).wrapped("saving the volume failed"));
             }
-            if new {
-                self.emit_volume("create", name);
-            }
-            // The other's could not be recorded, or was removed at once.
-            if new || kept {
+            // It is gone when another request for it could not record it, or
+            // when it was removed at once. Then it is made again, whichever
+            // request made it first.
+            if kept {
+                if new {
+                    self.emit_volume("create", name);
+                }
                 return Ok(v);
             }
         }
@@ -7045,6 +7047,40 @@ mod record_compat_tests {
         engine.volume_ensure("new", Value::Null, false).unwrap();
         engine.network_create("net", Default::default()).unwrap();
         assert_eq!(names(), ["old", "new"]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two requests made a volume, and the second one's write came first and
+    /// failed: it took the volume out of the list and wrote that, which was
+    /// a write for the first one too. So that was answered as done, with no
+    /// volume there. Seen on a Mac, where the test above failed by it.
+    #[test]
+    fn a_volume_that_another_request_could_not_record_is_not_answered_as_made() {
+        let root = std::env::temp_dir().join(format!("ctrs-not-answered-{}", random_hex(8)));
+        let engine = engine(&root);
+        for disk_is_back in [false, true] {
+            let mut second = engine.volume_records.hold();
+            let asked = engine.volume_records.asked();
+            let first = {
+                let engine = engine.clone();
+                std::thread::spawn(move || engine.volume_ensure("new", Value::Null, false).map(|v| v.name))
+            };
+            while engine.volume_records.asked() < asked + 1 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let v = engine.volume_get("new").unwrap();
+            assert!(!engine.lock_volumes().written(&v, false));
+            second.has_all_asked();
+            if !disk_is_back {
+                std::fs::create_dir(root.join("volumes.json.tmp")).unwrap();
+            }
+            drop(second);
+            let answer = first.join().unwrap();
+            let there = engine.volume_get("new").is_some_and(|v| v.recorded);
+            assert!(answer.is_ok() == there && there == disk_is_back, "{answer:?}, there: {there}");
+            let _ = std::fs::remove_dir(root.join("volumes.json.tmp"));
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
