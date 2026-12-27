@@ -2578,6 +2578,9 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
             _ => "",
         };
         add(kind, src, dst, ro, extra, true, None, &mut out)?;
+        if !opts.is_empty() {
+            show_mode(&mut out, opts);
+        }
     }
     for m in host["Mounts"].as_array().into_iter().flatten() {
         let kind = m["Type"].as_str().unwrap_or("bind");
@@ -2707,6 +2710,8 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
             if i["Type"] == "tmpfs" || taken {
                 continue;
             }
+            // As in moby's copy of it.
+            i["Mode"] = "".into();
             let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
             if ro && fields.len() > 2 && !fields[2].split(',').any(|f| f == "ro") {
                 fields[2] = if fields[2].is_empty() { "ro".to_owned() } else { format!("{},ro", fields[2]) };
@@ -2734,9 +2739,17 @@ fn mounts<'a>(body: &Value, engine: &'a Engine, image: &ctrs_image::Image) -> Re
         let taken = out.info.iter().any(|i| i["Destination"].as_str().map(|d| d.trim_end_matches('/')) == Some(dst.trim_end_matches('/')));
         if !taken {
             add("volume", "", &dst, false, "", false, None, &mut out)?;
+            show_mode(&mut out, "");
         }
     }
     Ok(out)
+}
+
+/// The mode inspect shows of the mount added last.
+fn show_mode(out: &mut Mounts<'_>, mode: &str) {
+    if let Some(added) = out.info.last_mut() {
+        added["Mode"] = mode.into();
+    }
 }
 
 /// Where the guest stacks a read-only overlay of an image's unpacked
@@ -2924,9 +2937,27 @@ fn declared(body: &Value, image_cfg: &Value, image_manifest: Option<Value>) -> D
         stop_signal: [&body["StopSignal"], &image_cfg["config"]["StopSignal"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty()).unwrap_or_default().to_owned(),
         binds: host["Binds"].is_array().then(|| strings(&host["Binds"]).unwrap_or_default()),
         volumes_from: host["VolumesFrom"].is_array().then(|| strings(&host["VolumesFrom"]).unwrap_or_default()),
+        mounts: host["Mounts"].as_array().into_iter().flatten().map(said).collect(),
+        annotations: host["Annotations"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect(),
+        container_id_file: text(&host["ContainerIDFile"]),
         image_target: None,
         image_manifest,
     }
+}
+
+/// A mount as given, without the fields that say nothing, which moby leaves
+/// out; an empty group of options stays.
+fn said(mount: &Value) -> Value {
+    let Some(fields) = mount.as_object() else { return mount.clone() };
+    let says = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64() != Some(0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(_) => true,
+    };
+    fields.iter().map(|(k, v)| (k.clone(), if matches!(k.as_str(), "Labels" | "Options") { v.clone() } else { said(v) })).filter(|(_, v)| says(v)).collect()
 }
 
 /// What is published right now, and the ports that are only exposed:
@@ -4379,6 +4410,12 @@ fn host_config(c: &Container) -> Value {
     if !c.spec.declared.tmpfs.is_empty() {
         v["Tmpfs"] = json!(c.spec.declared.tmpfs);
     }
+    if !c.spec.declared.mounts.is_empty() {
+        v["Mounts"] = json!(c.spec.declared.mounts);
+    }
+    if !c.spec.declared.annotations.is_empty() {
+        v["Annotations"] = json!(c.spec.declared.annotations);
+    }
     if let (Some(all), Value::Object(resources)) = (v.as_object_mut(), resources_json(c)) {
         all.extend(resources);
     }
@@ -4395,7 +4432,7 @@ fn host_config_rest(c: &Container) -> Value {
         "Runtime": "runc",
         "Isolation": "",
         "Cgroup": "",
-        "ContainerIDFile": "",
+        "ContainerIDFile": c.spec.declared.container_id_file,
         "VolumeDriver": "",
         "CpuCount": 0,
         "CpuPercent": 0,

@@ -223,6 +223,48 @@ fn a_stop_is_forgotten_once_the_engine_starts_the_container() {
     });
 }
 
+/// What was mounted with `--mount`, and annotations, were missing in what
+/// inspect says of the request: a program that makes the container again from
+/// it, as Watchtower does, left them out, volumes with their data included.
+#[test]
+fn inspect_shows_the_mounts_a_container_was_made_with() {
+    in_namespaces("inspect_shows_the_mounts_a_container_was_made_with", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let folder = scratch.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.display();
+        let bind = format!(r#"{{"Type":"bind","Source":"{folder}","Target":"/bind","ReadOnly":true,"BindOptions":{{"Propagation":"rslave"}}}}"#);
+        let volume = r#"{"Type":"volume","Source":"data","Target":"/data","VolumeOptions":{"NoCopy":true,"Labels":{"a":"b"},"DriverConfig":{}}}"#;
+        let tmpfs = r#"{"Type":"tmpfs","Target":"/t","TmpfsOptions":{"SizeBytes":1048576,"Mode":448}}"#;
+        // What says nothing is not shown, as with Docker.
+        let given = format!(r#""Annotations":{{"a":"b"}},"ContainerIDFile":"/tmp/cid","Mounts":[{bind},{volume},{},{{"Type":"volume","Source":"","Target":"/anonymous","ReadOnly":false,"BindOptions":null}}]"#, tmpfs.replace("448", r#"448,"Options":[]"#));
+        let binds = format!(r#""Binds":["v:/v","r:/r:ro","{folder}:/b:ro,rshared","{folder}:/c"],{given}"#);
+        a.ok("POST", "/containers/create?name=web", &spec("exit", r#""Volumes":{"/image":{}},"#).replace(r#""Binds":["v:/v"]"#, &binds));
+        let mounts = format!(r#""Mounts":[{bind},{volume},{tmpfs},{{"Type":"volume","Target":"/anonymous"}}]"#);
+        let modes = |text: &str| {
+            let part = |s: &str| (s.split('"').next().unwrap().to_owned(), s.split_once(r#""Mode":""#).unwrap().1.split('"').next().unwrap().to_owned());
+            text.split(r#""Destination":""#).skip(1).map(part).collect::<Vec<_>>()
+        };
+        // From the engine that made it, then from its record.
+        let mut a = a;
+        for last in [false, true] {
+            let said = a.ok("GET", "/containers/web/json", "");
+            assert!(said.contains(&mounts), "{said}");
+            assert!(said.contains(r#""Annotations":{"a":"b"}"#) && said.contains(r#""ContainerIDFile":"/tmp/cid""#), "{said}");
+            let modes = modes(&said);
+            for (at, mode) in [("/v", "z"), ("/r", "ro"), ("/b", "ro,rshared"), ("/c", ""), ("/bind", ""), ("/data", "z"), ("/t", ""), ("/image", "")] {
+                assert!(modes.contains(&(at.to_owned(), mode.to_owned())), "{at} {modes:?}");
+            }
+            a.stop();
+            if last {
+                return;
+            }
+            a = Engine::start(daemon, scratch, "a");
+        }
+    });
+}
+
 /// `docker pause web web` sends both at once, and both were told that they
 /// had paused it.
 #[test]

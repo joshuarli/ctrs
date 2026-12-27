@@ -452,6 +452,13 @@ pub struct Declared {
     /// `HostConfig.VolumesFrom` as given, likewise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volumes_from: Option<Vec<String>>,
+    /// `HostConfig.Mounts`: each mount as given (see `api::said`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub container_id_file: String,
     /// The `ImageManifestDescriptor` of the image the container was made
     /// from, as it was at create: moby keeps it in the container, so it
     /// outlives the image (CTRS-198). `None` in records from before it was
