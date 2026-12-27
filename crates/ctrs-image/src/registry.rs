@@ -2886,7 +2886,9 @@ XB5cU6BwNBbD3AxgnODNxib81fZQG6BNykZsXgs5RVKTy3cJs+zLogFx
         }
         for registry in ["own.example", "docker.io"] {
             let Err(e) = get(registry) else { panic!("{registry} trusts it") };
-            assert!(e.to_string().ends_with("tls: failed to verify certificate: x509: certificate signed by unknown authority"), "{e}");
+            // A Mac's own check says first that the certificate holds for too long.
+            let words = if cfg!(target_os = "macos") { "certificate is not standards compliant" } else { "tls: failed to verify certificate: x509: certificate signed by unknown authority" };
+            assert!(e.to_string().contains(words), "{e}");
         }
         let Err(e) = get("broken.example") else { panic!("its certificates were left out") };
         assert_eq!(e.to_string(), "missing key client.key");
