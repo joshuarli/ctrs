@@ -2118,6 +2118,16 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio) -> ! {
     let image = if p.mounts.iter().any(|m| m.copy_up) { image_tree() } else { None };
     for m in &p.mounts {
         match apply_mount(root, image.as_ref().map(|f| f.as_fd()), m) {
+            // Over all of /etc: the container's own files go on top, as with
+            // Docker. A read-only mount that lacks them stays without.
+            Ok(()) if m.target.as_bytes() == b"etc" => {
+                for (src, target) in &p.etc_files {
+                    match bind_file(root, src, target, p.readonly_rootfs) {
+                        Err(e) if e.kind() != io::ErrorKind::ReadOnlyFilesystem => fail(&target.to_string_lossy(), e),
+                        _ => {}
+                    }
+                }
+            }
             Ok(()) => {}
             Err(MountFailure::Bind(why)) => sys::child_refuse(err, &why),
             Err(MountFailure::Step(e)) => fail(&format!("mount {}", m.target.to_string_lossy()), e),

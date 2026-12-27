@@ -967,6 +967,22 @@ fn a_container_is_kept_from_what_it_may_not_do() {
         a.ok("POST", "/containers/web/start", "");
         assert!(a.ok("POST", "/containers/web/wait", "").contains(r#""StatusCode":0"#));
         assert_eq!(std::fs::read_to_string(v.join("done")).unwrap(), "/new/deep\n");
+        a.ok("DELETE", "/containers/web", "");
+        // What is mounted over /etc hid the names of the container.
+        std::fs::remove_file(&own).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        for (over, seen) in [
+            (r#""Tmpfs":{"/etc":""}"#.to_owned(), "/etc/hostname /etc/hosts /etc/resolv.conf\n"),
+            (format!(r#""Mounts":[{{"Type":"bind","Source":"{}","Target":"/etc","ReadOnly":true}}]"#, own.display()), "/etc/*\n"),
+            (format!(r#""Mounts":[{{"Type":"bind","Source":"{}","Target":"/etc"}}]"#, own.display()), "/etc/hostname /etc/hosts /etc/resolv.conf\n"),
+        ] {
+            a.ok("POST", "/containers/create?name=web", &spec("echo /etc/* > /v/done; while read h; do set -- $h; echo $1 >> /v/done; done < /etc/hosts", "").replace(r#""Binds""#, &format!(r#"{over},"Binds""#)));
+            a.ok("POST", "/containers/web/start", "");
+            a.ok("POST", "/containers/web/wait", "");
+            let done = std::fs::read_to_string(v.join("done")).unwrap();
+            assert!(done.starts_with(seen) && done.contains("127.0.0.1") == seen.contains("hosts"), "{over}: {done}");
+            a.ok("DELETE", "/containers/web", "");
+        }
         a.stop();
     });
 }
