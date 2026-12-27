@@ -37,12 +37,12 @@ Next: 280
 - **Fix with:** none
 - **Effort:** M
 
-### CTRS-273 · P4 · Many volumes or networks changed at once each wait for the disk
+### CTRS-273 · P4 · Volumes or networks made at once each wait for the disk
 
 - **Area:** storage
 - **Where:** crates/ctrs/src/daemon/volumes.rs, crates/ctrs/src/daemon/network.rs (`save`)
-- **Problem:** Each change writes its record file and waits twice for the disk, with the list locked, so a listing waits too. Containers changed at the same time share one write (`Saves` in engine.rs); volumes and networks don't. With 5 ms for each flush, `docker volume prune` of 100 volumes took 1.1 seconds, and 17 ms before the files were flushed.
-- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A prune can remove all it found and save once.
+- **Problem:** Each request that makes or removes a volume or network writes the record file and waits twice for the disk, with the list locked, so requests at the same time go one after the other and a listing waits too. A prune, and a container's volumes, are one write. Containers changed at the same time share one write (`Saves` in engine.rs).
+- **Recommendation:** Give both the same shared writes, with the list unlocked during one. A volume that another request finds before it is saved must not vanish when that save fails.
 - **Fix with:** none
 - **Effort:** S
 

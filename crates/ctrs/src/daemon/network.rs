@@ -848,6 +848,29 @@ impl Networks {
     }
 
     pub fn remove(&mut self, key: &str) -> Result<(), String> {
+        self.take_out(key)?;
+        self.save_removal();
+        Ok(())
+    }
+
+    /// Removes those of `names` that are still there and unused, with one
+    /// write for all, and returns them.
+    pub fn remove_unused(&mut self, names: &[String]) -> Vec<Network> {
+        let gone: Vec<Network> = names.iter().filter_map(|n| self.take_out(n).ok()).collect();
+        if !gone.is_empty() {
+            self.save_removal();
+        }
+        gone
+    }
+
+    fn save_removal(&self) {
+        if let Err(e) = self.save(true) {
+            crate::diag::error!("saving networks failed", error = e);
+        }
+    }
+
+    /// Takes an unused network of the user's off the list, not yet saved.
+    fn take_out(&mut self, key: &str) -> Result<Network, String> {
         let name = self.find(key).map(|n| n.name.clone()).ok_or_else(|| format!("network {key} not found"))?;
         let n = self.find_mut(&name).expect("found");
         if n.builtin() {
@@ -856,11 +879,8 @@ impl Networks {
         if n.in_use() {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
-        self.list.retain(|n| n.name != name);
-        if let Err(e) = self.save(true) {
-            crate::diag::error!("saving networks failed", error = e);
-        }
-        Ok(())
+        let at = self.list.iter().position(|n| n.name == name).expect("found");
+        Ok(self.list.remove(at))
     }
 
     /// A free address that none of `avoid` (fixed addresses other

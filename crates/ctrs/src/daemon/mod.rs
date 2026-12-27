@@ -66,6 +66,12 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<std::fs::Fi
 /// dozens of containers.
 const ROOM: u64 = 256 << 10;
 
+#[cfg(test)]
+thread_local! {
+    /// How many record files this thread wrote.
+    pub(super) static RECORDS_WRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Writes a record file whole: beside it, then renamed in, each on the disk
 /// before the next step. A power cut leaves the old file or the new one, and
 /// what was answered as done is in it: a container that is not in its file is
@@ -74,6 +80,8 @@ const ROOM: u64 = 256 << 10;
 /// kept for it. The answer is whether the new file is sure to outlast a power
 /// cut: it is in place and whole in any case.
 pub(super) fn write_records(path: &Path, json: &[u8], must: bool) -> io::Result<bool> {
+    #[cfg(test)]
+    RECORDS_WRITTEN.set(RECORDS_WRITTEN.get() + 1);
     let room = path.with_file_name("records.reserve");
     let tmp = path.with_extension("json.tmp");
     let write = || {

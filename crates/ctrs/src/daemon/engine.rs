@@ -1710,9 +1710,7 @@ impl Drop for VolumeClaims<'_> {
             }
         }
         // Not one that a container uses.
-        for name in &self.made {
-            self.engine.delete_volume_data(name);
-        }
+        self.engine.volumes_delete(&self.made);
     }
 }
 
@@ -2509,7 +2507,7 @@ impl Engine {
                 self.layers_let_go(&let_go);
                 // `--rm` takes the container's anonymous volumes with it,
                 // before the container's own destroy, as Docker's order is.
-                let destroyed: Vec<String> = anon.into_iter().filter(|v| self.forget_volume(v)).collect();
+                let destroyed = self.forget_volumes(&anon);
                 if let Some((image, attrs, nets, ran, mounts)) = actor {
                     let mut events: Vec<PendingEvent> = nets.iter().map(|n| PendingEvent::network("disconnect", n, Some(id))).collect();
                     events.extend(mounts.iter().map(|m| PendingEvent::volume_use("unmount", m, id)));
@@ -3926,11 +3924,7 @@ impl Engine {
             }
             self.layers_let_go(&layers_of(&c).map(str::to_owned).collect::<Vec<_>>());
             lock_log(&c.log).remove();
-            for v in c.spec.anon_volumes {
-                if self.forget_volume(&v) {
-                    events.push(PendingEvent::volume_destroy(&v));
-                }
-            }
+            events.extend(self.forget_volumes(&c.spec.anon_volumes).iter().map(|v| PendingEvent::volume_destroy(v)));
             if let Some((image, attrs)) = actor {
                 events.push(PendingEvent::container("destroy", id, &image, attrs, &[]));
             }
@@ -4086,13 +4080,25 @@ impl Engine {
         }
         removed?;
         if let Some(n) = &n {
-            self.emit_network("destroy", n, None);
+            self.network_gone(n);
         }
-        if let Some(n) = n.filter(|n| !n.bridge.is_empty())
+        Ok(())
+    }
+
+    /// Removes those of `names` no container has come to, and returns them.
+    pub fn networks_remove_unused(&self, names: &[String]) -> Vec<String> {
+        let gone = self.lock_networks().remove_unused(names);
+        gone.iter().for_each(|n| self.network_gone(n));
+        gone.into_iter().map(|n| n.name).collect()
+    }
+
+    /// The event of a removed network, and the end of its bridge.
+    fn network_gone(&self, n: &super::network::Network) {
+        self.emit_network("destroy", n, None);
+        if !n.bridge.is_empty()
             && let Some(vm) = self.awake() {
                 let _ = vm.remove_bridge(&n.bridge);
             }
-        Ok(())
     }
 
     /// Subscribes to a container's output from now on. Returns the full id,
@@ -4864,9 +4870,9 @@ impl Engine {
         if let Some(c) = &removed {
             lock_log(&c.log).remove();
             // Before the container's own destroy, as Docker's order is.
-            for v in c.spec.anon_volumes.iter().filter(|_| with_volumes) {
-                self.delete_volume_data(v);
-                gone.push(v.clone());
+            if with_volumes {
+                self.volumes_delete(&c.spec.anon_volumes);
+                gone.extend_from_slice(&c.spec.anon_volumes);
             }
         }
         if let Some((image, attrs)) = actor {
@@ -4950,7 +4956,7 @@ impl Engine {
         if !users.is_empty() {
             return Err(Error::Conflict(format!("remove {name}: volume is in use - [{}]", users.join(", "))));
         }
-        self.delete_volume_data(name);
+        self.volumes_delete(&[name.to_owned()]);
         if self.volume_get(name).is_some() {
             return Err(Error::Conflict(format!("remove {name}: volume is in use by a container being created")));
         }
@@ -4962,29 +4968,36 @@ impl Engine {
         VolumeClaims { engine: self, names: Vec::new(), made: Vec::new() }
     }
 
-    /// Forgets a volume and deletes its data in the guest, with its
-    /// `destroy` event.
-    fn delete_volume_data(&self, name: &str) {
-        if self.forget_volume(name) {
-            self.emit_volume("destroy", name);
-        }
+    /// [`Engine::forget_volumes`], with their `destroy` events.
+    pub fn volumes_delete(&self, names: &[String]) -> Vec<String> {
+        let gone = self.forget_volumes(names);
+        gone.iter().for_each(|name| self.emit_volume("destroy", name));
+        gone
     }
 
-    /// Forgets a volume and has the guest delete its data; false if there
-    /// was no such volume, or a container uses it or is about to
-    /// ([`VolumeClaims`]): a removed container's
-    /// anonymous volume can be another's too (`--volumes-from`), and stays
-    /// then, as Docker's does. Data that stays is logged and reported
-    /// ([`Engine::left_behind`]), now or when the guest answers.
-    fn forget_volume(&self, name: &str) -> bool {
-        {
+    /// Forgets volumes and has the guest delete their data. Returns those it
+    /// forgot: not one that isn't there, or that a container uses or is about
+    /// to ([`VolumeClaims`]). A removed container's anonymous volume can be
+    /// another's too (`--volumes-from`), and stays then, as Docker's does.
+    /// Data that stays is logged and reported ([`Engine::left_behind`]), now
+    /// or when the guest answers.
+    fn forget_volumes(&self, names: &[String]) -> Vec<String> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let gone: Vec<String> = {
             let mut left = self.lock_left_behind();
             let mut volumes = self.lock_volumes();
-            if !self.volume_users(name).is_empty() || !volumes.forget(name) {
-                return false;
-            }
-            left.deleting(name);
-        }
+            let unused: Vec<&str> = names.iter().map(String::as_str).filter(|n| self.volume_users(n).is_empty()).collect();
+            let gone = volumes.forget(&unused);
+            gone.iter().for_each(|name| left.deleting(name));
+            gone.into_iter().map(str::to_owned).collect()
+        };
+        gone.iter().for_each(|name| self.delete_volume_data(name));
+        gone
+    }
+
+    fn delete_volume_data(&self, name: &str) {
         match self.vm().and_then(|vm| Ok((vm.remove_volume(name)?, vm.measuring()))) {
             // An `Event::VolumeRemoved` says how it ended.
             Ok((true, _)) => {}
@@ -4992,7 +5005,6 @@ impl Engine {
             Ok((false, measuring)) => self.lock_left_behind().deleted(name, None, measuring),
             Err(e) => self.volume_data_kept(name, name, &e.to_string(), false),
         }
-        true
     }
 
     /// The deletion of a removed volume failed, or nobody can say it didn't:
@@ -6606,6 +6618,33 @@ mod record_compat_tests {
         std::fs::remove_file(root.join("containers.json.unreadable")).unwrap();
         let engine = engine(&root);
         assert_eq!(prune(&engine, "volumes", r#"{"all":["true"]}"#).unwrap()["VolumesDeleted"], json!(["data"]));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CTRS-273: each volume and network a prune removed was a write of its
+    /// own, with two waits for the disk, and a listing waited for all of them.
+    #[test]
+    fn a_prune_writes_the_records_once_for_all_it_removes() {
+        let root = std::env::temp_dir().join(format!("ctrs-prune-once-{}", random_hex(8)));
+        let engine = engine(&root);
+        for n in ["a", "b", "c", "used"] {
+            engine.volume_ensure(n, Value::Null, true).unwrap();
+            engine.lock_net().create(n, Default::default()).unwrap();
+        }
+        let mut making = engine.claim_volumes();
+        making.claim("used");
+        engine.lock_net().allocate_avoiding("used", &[]).unwrap();
+        for (kind, answer) in [("volumes", "VolumesDeleted"), ("networks", "NetworksDeleted")] {
+            let before = super::super::RECORDS_WRITTEN.get();
+            assert_eq!(prune(&engine, kind, "{}").unwrap()[answer], json!(["a", "b", "c"]));
+            assert_eq!(super::super::RECORDS_WRITTEN.get() - before, 1, "{kind}");
+            let saved: Vec<Value> = serde_json::from_slice(&std::fs::read(root.join(format!("{kind}.json"))).unwrap()).unwrap();
+            assert_eq!(saved.iter().map(|v| v["name"].clone()).collect::<Vec<_>>(), ["used"]);
+            prune(&engine, kind, "{}").unwrap();
+            assert_eq!(super::super::RECORDS_WRITTEN.get() - before, 1, "{kind}: nothing removed, nothing written");
+        }
+        drop(making);
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }

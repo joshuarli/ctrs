@@ -2660,13 +2660,14 @@ pub(super) fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Erro
     let f = filters(req, &["label", "label!", "all"])?;
     let all = f.bool("all") == Some(true);
     engine.can_prune("volumes")?;
-    let deleted: Vec<String> = engine
+    let unused: Vec<String> = engine
         .volume_list()
         .into_iter()
         .filter(|v| (all || v.anonymous) && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
-        .filter(|n| engine.volume_remove(n, false).is_ok())
         .collect();
+    // A container may have come to one meanwhile: it stays, and is not named.
+    let deleted = engine.volumes_delete(&unused);
     engine.wait_deleted(&deleted);
     Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
 }
@@ -4318,7 +4319,7 @@ pub(super) fn network_prune(req: &Request, engine: &Engine) -> Result<Value, Err
         .collect();
     drop(nets);
     // A container may have come to one meanwhile: it stays, and is not named.
-    let deleted: Vec<String> = unused.into_iter().filter(|n| engine.network_remove(n).is_ok()).collect();
+    let deleted = engine.networks_remove_unused(&unused);
     engine.emit_prune("network", 0);
     Ok(json!({"NetworksDeleted": deleted}))
 }
