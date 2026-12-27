@@ -340,8 +340,8 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
     let mut host_dns = super::transport::HostDns::default();
     let mut dhcp: Option<Dhcp> = if host_process {
-        if let Err(e) = net::host_uplink() {
-            eprintln!("ctrs-init: no uplink: {e}");
+        if let Err(e) = net::host_network() {
+            eprintln!("ctrs-init: the containers' way out: {e}");
         }
         None
     } else {

@@ -175,21 +175,9 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(mac)
 }
 
-/// On a Linux host: the interface of the default route, already configured
-/// by the host, gets the masquerade and the host.docker.internal redirect.
-pub fn host_uplink() -> io::Result<()> {
-    let routes = std::fs::read_to_string("/proc/net/route")?;
-    // Iface Destination Gateway …: the default route has destination 0.
-    let iface = routes
-        .lines()
-        .skip(1)
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() > 2 && f[1] == "00000000").then(|| f[0].to_owned())
-        })
-        .next()
-        .ok_or_else(|| io::Error::other("no default route"))?;
-    let index = netlink::index_of(&iface)?;
+/// Readies a Linux host's network for the containers' traffic, whichever
+/// interfaces it has now or gets later: it may be offline yet.
+pub fn host_network() -> io::Result<()> {
     sys::write_file("/proc/sys/net/ipv4/ip_forward", "1")?;
     // The tunnel drivers are built in on most hosts, and each adds its idle
     // fallback device (tunl0, gre0, ersat0 …) to every network namespace: a
@@ -200,14 +188,14 @@ pub fn host_uplink() -> io::Result<()> {
     // No host.docker.internal loopback redirect on a Linux host: it would
     // let containers reach the real machine's 127.0.0.1 services. host.docker
     // .internal maps to the bridge gateway instead (write_etc_files).
-    let _ = HOST_UPLINK_INDEX.set(index);
-    install_nat(Nat { uplink: index, redirect: false, dnat: Vec::new(), gateway: [0; 4] })?;
+    publish(&[])?;
     netlink::host_forwarding(true)
 }
 
 /// What ctrs's IPv4 table was last built from, so it can be rebuilt when a
 /// bridge comes or goes (the forward filter has a rule per bridge).
 struct Nat {
+    /// The VM's; a Linux host's rules name none.
     uplink: i32,
     redirect: bool,
     dnat: Vec<netlink::Dnat>,
@@ -304,14 +292,10 @@ fn local_addrs() -> Vec<[u8; 4]> {
     out
 }
 
-/// The Linux host's uplink interface, once `host_uplink` found it.
-static HOST_UPLINK_INDEX: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-
 /// Linux host: makes these, and only these, the published ports the kernel
 /// forwards (see `netlink::Dnat`).
 pub fn publish(dnat: &[netlink::Dnat]) -> io::Result<()> {
-    let index = *HOST_UPLINK_INDEX.get().ok_or_else(|| io::Error::other("no uplink"))?;
-    install_nat(Nat { uplink: index, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] })
+    install_nat(Nat { uplink: 0, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] })
 }
 
 /// Brings the uplink up and returns a DHCP client for it, or None if the VM
@@ -1294,7 +1278,7 @@ mod tests {
         dns.register("ctrs1", ["web"].iter(), [10, 5, 0, 3]);
         netlink::in_netns(&ns, sys::loopback_up).unwrap();
         dns.serve_in(&ns, 42, [10, 5, 0, 2], "ctrs1", true).unwrap();
-        netlink::in_netns(&ns, || netlink::install_nat_from(9, HOST_ADDR, HOST_RELAY_PORT, false, &[], [0; 4], &[], &[], &[], &[], None)).expect("an engine in the container");
+        netlink::in_netns(&ns, || netlink::install_nat_from(0, HOST_ADDR, HOST_RELAY_PORT, false, &[], [0; 4], &[], &[], &[], &[], None)).expect("an engine in the container");
         let (_udp, _tcp, client, mut conn) = netlink::in_netns(&ns, || {
             let any = ("0.0.0.0", 53);
             let client = std::net::UdpSocket::bind("127.0.0.1:0")?;
@@ -1371,6 +1355,77 @@ mod tests {
         assert_eq!(route.map(|(_, gateway)| gateway).ok(), Some([10, 219, 2, 1]), "the default route is the second container's own gateway");
     }
 
+    /// The table and the bridges it is for are the process's.
+    static ONE_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Traffic was masqueraded only on the interface that had the default
+    /// route as the engine started: a machine that was offline then, moved
+    /// from a wireless network to a cable, or had a VPN beside it, left its
+    /// containers without a way out there. Needs root (network namespaces,
+    /// bridges, nf_tables).
+    #[test]
+    fn containers_go_out_by_whichever_interface_there_is() {
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let _one = ONE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let (host, inside) = (scratch_netns(), scratch_netns());
+        let open = || Netlink::open(libc::NETLINK_ROUTE);
+        let mut bridges = Bridges::default();
+        netlink::in_netns(&host, || {
+            // Offline yet.
+            publish(&[])?;
+            sys::write_file("/proc/sys/net/ipv4/ip_forward", "1")?;
+            let bridge = bridges.ensure("ctrs236", Some([10, 236, 0, 1]), 24, None, None)?;
+            netlink::create_veth(&mut open()?, "kv236", bridge, &inside, 1500, "eth0", None, netlink::Port::Open)
+        })
+        .expect("the container's network");
+        netlink::in_netns(&inside, || {
+            let (mut nl, eth0) = (open()?, netlink::index_of("eth0")?);
+            netlink::add_address(&mut nl, eth0, [10, 236, 0, 2], 24)?;
+            netlink::set_up(&mut nl, eth0)?;
+            netlink::add_default_route(&mut nl, eth0, [10, 236, 0, 1])
+        })
+        .expect("the container's interface");
+        // A machine on another network, where this one is `x.2` by an
+        // interface called `name`, and what it sees a container come from.
+        let seen_on = |name: &str, x: u8| {
+            let other = scratch_netns();
+            netlink::in_netns(&other, || {
+                let mut nl = open()?;
+                netlink::create_bridge(&mut nl, "far")?;
+                let far = netlink::index_of("far")?;
+                netlink::add_address(&mut nl, far, [10, 237, x, 1], 24)?;
+                netlink::set_up(&mut nl, far)?;
+                netlink::create_veth(&mut nl, "far0", far, &host, 1500, name, None, netlink::Port::Open)
+            })
+            .expect("another network");
+            netlink::in_netns(&host, || {
+                let (mut nl, index) = (open()?, netlink::index_of(name)?);
+                netlink::add_address(&mut nl, index, [10, 237, x, 2], 24)?;
+                netlink::set_up(&mut nl, index)
+            })
+            .expect("an interface on it");
+            let server = netlink::in_netns(&other, || std::net::UdpSocket::bind("0.0.0.0:80")).unwrap();
+            let client = netlink::in_netns(&inside, || std::net::UdpSocket::bind("0.0.0.0:0")).unwrap();
+            for s in [&server, &client] {
+                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            }
+            let mut buf = [0; 8];
+            client.send_to(b"ping", (std::net::Ipv4Addr::new(10, 237, x, 1), 80)).unwrap();
+            let (_, from) = server.recv_from(&mut buf).expect("the container's datagram");
+            server.send_to(b"pong", from).unwrap();
+            (from.ip().to_string(), client.recv(&mut buf).map_err(|e| e.to_string()))
+        };
+        for (name, x) in [("wifi0", 1), ("vpn0", 2), ("cable0", 3)] {
+            assert_eq!(seen_on(name, x), (format!("10.237.{x}.2"), Ok(4)), "{name}");
+        }
+        MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.name != "ctrs236");
+        NAT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
     /// A container reaching a published port at its own bridge's gateway,
     /// served by another container on that bridge or by itself: the server
     /// sees the gateway, and its answer comes back from the published port.
@@ -1386,6 +1441,7 @@ mod tests {
             eprintln!("skipped: needs root");
             return;
         }
+        let _one = ONE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         const KNOB: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
         let gw = [10, 235, 0, 1];
         let (client_ip, server_ip) = ([10, 235, 0, 2], [10, 235, 0, 3]);
@@ -1414,7 +1470,7 @@ mod tests {
                 let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
                 netlink::create_veth(&mut nl, "kv235c", bridge, &client_ns, 1500, "eth0", None, netlink::Port::Open)?;
                 netlink::create_veth(&mut nl, "kv235s", bridge, &server_ns, 1500, "eth0", None, netlink::Port::Open)?;
-                let r = install_nat(Nat { uplink: netlink::index_of("lo")?, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] });
+                let r = install_nat(Nat { uplink: 0, redirect: false, dnat: dnat.to_vec(), gateway: [0; 4] });
                 NAT.lock().unwrap_or_else(|e| e.into_inner()).take();
                 r
             })

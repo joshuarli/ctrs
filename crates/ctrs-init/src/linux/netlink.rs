@@ -701,7 +701,22 @@ fn published_masq_rule(uplink_index: i32, gateway: [u8; 4]) -> Msg {
     rule
 }
 
-/// `ip saddr <subnet>/<prefix> oif <uplink> accept`, ahead of the uplink's
+/// `ip saddr <subnet>/<prefix> oifgroup != ctrs masquerade`: on a Linux host,
+/// a network's traffic leaves with the address of whichever interface it goes
+/// out by, as with Docker's rule per network. The machine may have several,
+/// as with a VPN, and change them while the engine runs.
+fn masq_rule(subnet: [u8; 4], prefix: u8) -> Msg {
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting");
+    rule.nest(4);
+    match_saddr(&mut rule, subnet, prefix);
+    match_bridges(&mut rule, Side::Out, false);
+    rule.nest(1).attr_str(1, "masq").end();
+    rule.end();
+    rule
+}
+
+/// `ip saddr <subnet>/<prefix> oif <uplink> accept`, ahead of the VM uplink's
 /// masquerade: a network with `enable_ip_masquerade=false` sends with its
 /// containers' own addresses, as Docker's bridge leaves out its rule.
 fn unmasked_rule(uplink_index: i32, subnet: [u8; 4], prefix: u8) -> Msg {
@@ -1154,7 +1169,7 @@ pub fn remove_nat() -> io::Result<()> {
 /// ```
 ///
 /// Everything leaving through the uplink is source-NATed to the VM's
-/// address; connections to the reserved host address go to the agent, which
+/// address (a Linux host has `masq_rule`s instead); connections to the reserved host address go to the agent, which
 /// relays them to the Mac.
 ///
 /// Built by `net::install_nat`. In the VM (`redirect`), `dnat` are published ports the
@@ -1184,24 +1199,11 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
     chain.nest(4).attr_be32(1, 4).attr_be32(2, 100).end(); // NFTA_CHAIN_HOOK: hooknum POSTROUTING, priority
     chain.attr_be32(5, 1).attr_str(7, "nat"); // NFTA_CHAIN_POLICY accept, NFTA_CHAIN_TYPE
 
-    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800); // NLM_F_APPEND
-    rule.attr_str(1, "ctrs").attr_str(2, "postrouting"); // NFTA_RULE_TABLE, NFTA_RULE_CHAIN
-    rule.nest(4); // NFTA_RULE_EXPRESSIONS
-    // meta load oif => reg 1 (NFTA_META_DREG, NFTA_META_KEY = NFT_META_OIF, which is 5)
-    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 5).end().end();
-    // cmp eq reg 1, uplink index
-    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0);
-    rule.nest(3).attr(1, &(uplink_index as u32).to_ne_bytes()).end().end().end();
-    // masquerade
-    rule.nest(1).attr_str(1, "masq").end();
-    rule.end();
-
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
     let mut head = vec![begin, destroy, table, chain];
-    head.extend(unmasked.iter().map(|(subnet, prefix)| unmasked_rule(uplink_index, *subnet, *prefix)));
-    head.push(rule);
     if !redirect {
+        head.extend(subnets.iter().filter(|s| !unmasked.contains(s)).map(|&(subnet, prefix)| masq_rule(subnet, prefix)));
         // A Linux host: no host.docker.internal redirect, but its published
         // ports are DNATed here (prerouting for the LAN, output for the host
         // itself), the whole table rebuilt on every change, atomically.
@@ -1225,6 +1227,19 @@ pub fn install_nat_from(uplink_index: i32, host_addr: [u8; 4], host_port: u16, r
         msgs.push(end);
         return nl.request(&mut msgs);
     }
+    head.extend(unmasked.iter().map(|(subnet, prefix)| unmasked_rule(uplink_index, *subnet, *prefix)));
+    let mut rule = nft(NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800); // NLM_F_APPEND
+    rule.attr_str(1, "ctrs").attr_str(2, "postrouting"); // NFTA_RULE_TABLE, NFTA_RULE_CHAIN
+    rule.nest(4); // NFTA_RULE_EXPRESSIONS
+    // meta load oif => reg 1 (NFTA_META_DREG, NFTA_META_KEY = NFT_META_OIF, which is 5)
+    rule.nest(1).attr_str(1, "meta").nest(2).attr_be32(1, 1).attr_be32(2, 5).end().end();
+    // cmp eq reg 1, uplink index
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0);
+    rule.nest(3).attr(1, &(uplink_index as u32).to_ne_bytes()).end().end().end();
+    // masquerade
+    rule.nest(1).attr_str(1, "masq").end();
+    rule.end();
+    head.push(rule);
     let pre = nat_chain("prerouting", 0, -100); // NF_INET_PRE_ROUTING
     let out = nat_chain("output", 3, -100); // NF_INET_LOCAL_OUT
     // Only from ctrs's own bridges: the LAN must not reach the loopback relay.
