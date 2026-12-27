@@ -1303,15 +1303,19 @@ fn image_tag(req: &Request, engine: &Engine, source: &str) -> Result<Option<Stri
 
 /// `docker load`: an image archive, streamed into the store, holding the
 /// platforms the request names (Docker's from API 1.48), else every platform
-/// the archive names.
+/// the archive names. The archive may be compressed.
 fn image_load(req: &Request, engine: &Engine, platforms: &[OciPlatform], w: &mut UnixStream, r: &mut dyn http::DynBufRead) -> io::Result<Next> {
     http::close_after_answer();
-    let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
-    let body = http::Body::new(req, r);
-    let loaded = if platforms.is_empty() {
-        ctrs_image::archive::load(&engine.store, body)
-    } else {
-        ctrs_image::archive::load_selected(&engine.store, body, Some(&want))
+    let load = |archive: &mut dyn io::Read| {
+        let want = |p: &Value| platforms.iter().any(|asked| asked.matches(p));
+        ctrs_image::archive::load_selected(&engine.store, archive, (!platforms.is_empty()).then_some(&want))
+    };
+    // Compressed or not, as Docker takes one: `docker save | gzip`.
+    let loaded = match decompressed(Box::new(http::Body::new(req, r)), load) {
+        Ok(Ok(images)) => Ok(images),
+        Ok(Err(Undecoded::Read(e))) | Err(Error::Io(e)) => Err(e),
+        Ok(Err(Undecoded::Decoder(why))) => Err(io::Error::other(why)),
+        Err(e) => Err(io::Error::other(super::engine::error_text(&e))),
     };
     // As moby's LoadImage, an archive that provides none of the platforms
     // asked for is an error once the import is done, in the stream.
@@ -6830,6 +6834,27 @@ mod platform_archive_tests {
         let (status, tarball) = request(&engine, "GET", "/images/get?names=loadone:latest", b"");
         assert_eq!(status, 200);
         assert_eq!(saved_index(&tarball)["manifests"][0]["digest"], json!(amd));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `docker save | gzip`, as images are kept and sent: it was refused, as
+    /// the first bytes are no tar header.
+    #[test]
+    fn a_compressed_archive_is_loaded() {
+        use std::io::Write;
+        let dir = scratch("loadgzip");
+        let engine = Engine::boot(ctrs_image::Store::open(&dir).unwrap()).unwrap();
+        let mp = multi_platform("loadgzip");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&mp.tar).unwrap();
+        let gz = gz.finish().unwrap();
+        let (_, body) = request(&engine, "POST", "/images/load", &gz[..gz.len() / 2]);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("error") && engine.store.images().unwrap().is_empty(), "{text}");
+        let (status, body) = request(&engine, "POST", "/images/load", &gz);
+        let text = String::from_utf8_lossy(&body);
+        assert!(status == 200 && text.contains("Loaded image: loadgzip:latest"), "{status} {text}");
+        assert_eq!(engine.store.find("loadgzip:latest").unwrap().unwrap().root.as_deref(), Some(mp.index.as_str()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
