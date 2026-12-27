@@ -3333,6 +3333,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut mac_address = String::new();
     let mut gw_priority = 0i64;
     let mut endpoint_driver_opts = None;
+    let (mut endpoint_links, mut link_local_ips) = (None, Vec::new());
     if let Some(eps) = body["NetworkingConfig"]["EndpointsConfig"].as_object() {
         for (net, ep) in eps {
             if net.starts_with("container:") {
@@ -3365,6 +3366,7 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 ipv6_address = ip6;
                 gw_priority = requested.gw_priority;
                 endpoint_driver_opts = requested.driver_opts;
+                (endpoint_links, link_local_ips) = (requested.links, requested.link_local_ips);
                 if !mac.is_empty() {
                     mac_address = mac;
                 }
@@ -3380,10 +3382,20 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if !mac_address.is_empty() && network_mode == "host" {
         return Err(Error::BadRequest("conflicting options: mac-address and the network mode".into()));
     }
-    let links = links_from(&strings(&host["Links"]).unwrap_or_default(), engine)?;
+    let links = strings(&host["Links"]).unwrap_or_default();
     if !links.is_empty() && network_mode == "host" {
         return Err(Error::BadRequest("conflicting options: host type networking can't be used with links. This would result in undefined behavior".into()));
     }
+    // On a user-defined network they are the endpoint's, names that its DNS
+    // looks up as they are asked for: nobody has to have them yet.
+    let user_network = !matches!(network_mode.as_str(), "bridge" | "none") && !network_mode.starts_with("container:");
+    let links = if user_network {
+        check_links(&links)?;
+        endpoint_links = endpoint_links.filter(|l: &Vec<String>| !l.is_empty()).or((!links.is_empty()).then_some(links));
+        Vec::new()
+    } else {
+        links_from(&links, engine)?
+    };
     // `--add-host name:ip` arrives as "name:ip"; /etc/hosts wants "ip name".
     let mut extra_hosts = Vec::new();
     for h in strings(&host["ExtraHosts"]).unwrap_or_default() {
@@ -3522,6 +3534,8 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         dns_options: strings(&host["DnsOptions"]).unwrap_or_default(),
         domainname: body["Domainname"].as_str().unwrap_or_default().to_owned(),
         links,
+        endpoint_links,
+        link_local_ips,
         labels: body["Labels"].clone(),
         tty: body["Tty"].as_bool().unwrap_or(false),
         open_stdin: body["OpenStdin"].as_bool().unwrap_or(false),
@@ -3800,6 +3814,19 @@ fn container_mode_allowed(body: &Value, target: &str) -> Result<(), Error> {
 /// as given, which Docker shows again as they came.
 pub(super) fn endpoint(ep: &Value, name: String) -> Result<super::engine::ExtraNetwork, Error> {
     let (ipv4_address, ipv6_address, mac_address) = endpoint_address(ep)?;
+    let links = strings(&ep["Links"]);
+    check_links(links.as_deref().unwrap_or_default())?;
+    let link_local_ips = strings(&ep["IPAMConfig"]["LinkLocalIPs"]).unwrap_or_default();
+    for ip in &link_local_ips {
+        let local = match ip.parse() {
+            Ok(std::net::IpAddr::V4(a)) => a.is_link_local(),
+            Ok(std::net::IpAddr::V6(a)) => a.is_unicast_link_local(),
+            Err(_) => return Err(Error::BadRequest(format!("invalid link-local IP address: {ip}"))),
+        };
+        if !local {
+            return Err(Error::BadRequest(format!("invalid link local IP address: {ip}")));
+        }
+    }
     let driver_opts = match &ep["DriverOpts"] {
         Value::Null => None,
         Value::Object(m) => Some(
@@ -3817,6 +3844,8 @@ pub(super) fn endpoint(ep: &Value, name: String) -> Result<super::engine::ExtraN
         mac_address,
         aliases_listed: ep["Aliases"].is_array(),
         driver_opts,
+        links,
+        link_local_ips,
         gw_priority: ep["GwPriority"].as_i64().unwrap_or(0),
     })
 }
@@ -3843,6 +3872,10 @@ pub(super) fn parse_link(l: &str) -> Option<(&str, &str)> {
     let name = name.trim_start_matches('/');
     let alias = alias.rsplit('/').next().unwrap_or(alias);
     (!name.is_empty() && !alias.is_empty()).then_some((name, alias))
+}
+
+fn check_links(list: &[String]) -> Result<(), Error> {
+    list.iter().find(|l| parse_link(l).is_none()).map_or(Ok(()), |l| Err(Error::BadRequest(format!("invalid link: {l}"))))
 }
 
 fn links_from(list: &[String], engine: &Engine) -> Result<Vec<super::engine::Link>, Error> {
@@ -3935,7 +3968,7 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
     }
     let running = c.status == Status::Running;
     let mut out = serde_json::Map::new();
-    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>, gw_priority: i64| {
+    let mut add = |name: &str, ip: Option<[u8; 4]>, ip6: Option<[u8; 16]>, aliases: &[String], want4: &str, want6: &str, aliases_listed: bool, driver_opts: Option<&BTreeMap<String, String>>, gw_priority: i64, links: Option<&Vec<String>>, link_local: &[String]| {
         let net = networks.iter().find(|n| n.name == name || n.id == name);
         let endpoint = c.endpoints.get(name).filter(|_| running);
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
@@ -3948,8 +3981,8 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
         out.insert(
             name.to_owned(),
             json!({
-                "IPAMConfig": ipam_config(want4, want6),
-                "Links": null,
+                "IPAMConfig": ipam_config(want4, want6, link_local),
+                "Links": links,
                 "Aliases": if aliases.is_empty() && !aliases_listed { Value::Null } else { json!(aliases) },
                 "GwPriority": gw_priority,
                 "MacAddress": endpoint.map_or("", |e| e.mac.as_str()),
@@ -3967,24 +4000,27 @@ fn endpoints(c: &Container, networks: &[super::network::Network]) -> Value {
         );
     };
     if !c.spec.off_networks() {
-        add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref(), c.spec.gw_priority);
+        add(&c.spec.network_mode, c.ip, c.ip6, &c.spec.aliases, &c.spec.ipv4_address, &c.spec.ipv6_address, false, c.spec.endpoint_driver_opts.as_ref(), c.spec.gw_priority, c.spec.endpoint_links.as_ref(), &c.spec.link_local_ips);
     }
     for x in &c.spec.extra_networks {
         let ip6 = c.extra_ip6s.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip);
-        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref(), x.gw_priority);
+        add(&x.name, c.extra_ips.iter().find(|(n, _)| *n == x.name).map(|(_, ip)| *ip), ip6, &x.aliases, &x.ipv4_address, &x.ipv6_address, x.aliases_listed, x.driver_opts.as_ref(), x.gw_priority, x.links.as_ref(), &x.link_local_ips);
     }
     Value::Object(out)
 }
 
 /// An endpoint's `IPAMConfig`: the fixed addresses it asked for, as Docker
 /// shows them (null when none).
-fn ipam_config(want4: &str, want6: &str) -> Value {
+fn ipam_config(want4: &str, want6: &str, link_local: &[String]) -> Value {
     let mut m = serde_json::Map::new();
     if !want4.is_empty() {
         m.insert("IPv4Address".into(), want4.into());
     }
     if !want6.is_empty() {
         m.insert("IPv6Address".into(), want6.into());
+    }
+    if !link_local.is_empty() {
+        m.insert("LinkLocalIPs".into(), json!(link_local));
     }
     if m.is_empty() { Value::Null } else { Value::Object(m) }
 }

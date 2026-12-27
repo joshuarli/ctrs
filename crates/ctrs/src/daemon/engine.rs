@@ -393,6 +393,13 @@ pub struct Spec {
     /// keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_driver_opts: Option<BTreeMap<String, String>>,
+    /// The `Links` of the endpoint on `network_mode`, a user-defined
+    /// network, as given: see [`ExtraNetwork::links`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_links: Option<Vec<String>>,
+    /// `--link-local-ip` on `network_mode`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_local_ips: Vec<String>,
     /// `GwPriority` of the endpoint on `network_mode`: the endpoint with the
     /// highest one provides the container's default gateway.
     #[serde(default)]
@@ -407,7 +414,9 @@ pub struct Spec {
     /// `--domainname`.
     #[serde(default)]
     pub domainname: String,
-    /// `--link` / Compose `links`: /etc/hosts entries for these containers.
+    /// `--link` on the default bridge: /etc/hosts entries for these
+    /// containers. On a user-defined network links are its DNS's
+    /// (`endpoint_links`).
     #[serde(default)]
     pub links: Vec<Link>,
     /// HostConfig's Ulimits, Sysctls, Devices, DeviceCgroupRules and
@@ -756,6 +765,13 @@ pub struct ExtraNetwork {
     /// The request's `DriverOpts`, kept as Docker keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_opts: Option<BTreeMap<String, String>>,
+    /// The request's `Links` as given, `name:alias` each: what this
+    /// container alone finds others on the network by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<String>>,
+    /// More addresses for the interface (`IPAMConfig.LinkLocalIPs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_local_ips: Vec<String>,
     /// `GwPriority`: the endpoint with the highest one provides the
     /// container's default gateway (API 1.48+).
     #[serde(default)]
@@ -893,6 +909,14 @@ fn bridge_opts(n: &super::network::Network) -> Vec<String> {
         opts.push(format!("{}={mtu}", k::MTU));
     }
     opts
+}
+
+/// The guest's settings for an endpoint's links and link-local addresses.
+fn link_opts(links: Option<&Vec<String>>, link_local_ips: &[String]) -> Vec<String> {
+    use ctrs_proto::net_opts as k;
+    let links = links.into_iter().flatten().filter_map(|l| super::api::parse_link(l)).map(|(name, alias)| format!("{}={name}:{alias}", k::LINK));
+    // libnetwork's prefix lengths for them.
+    links.chain(link_local_ips.iter().map(|ip| format!("{}={ip}/{}", k::LINK_LOCAL, if ip.contains(':') { 64 } else { 16 }))).collect()
 }
 
 /// Go's `strconv.Atoi`: an optional sign, then decimal digits.
@@ -1086,6 +1110,8 @@ impl Container {
         self.spec.ipv6_address = next.ipv6_address;
         self.spec.mac_address = next.mac_address;
         self.spec.endpoint_driver_opts = next.driver_opts;
+        self.spec.endpoint_links = next.links;
+        self.spec.link_local_ips = next.link_local_ips;
         self.spec.gw_priority = next.gw_priority;
     }
 }
@@ -3592,7 +3618,7 @@ impl Engine {
         {
             c.endpoint_networks.insert(n.name.clone(), n.id.clone());
         }
-        let links = match net.as_ref().map(|n| self.link_hosts(&id, &spec, n)).transpose() {
+        let links = match net.as_ref().filter(|n| n.name == "bridge").map(|n| self.link_hosts(&id, &spec, n)).transpose() {
             Ok(l) => l.unwrap_or_default(),
             Err(e) => {
                 self.fail_start(&id, &spec, &e, prior);
@@ -3648,7 +3674,10 @@ impl Engine {
                 }
                 // User-defined networks resolve container names, as Docker's do;
                 // the default bridge does not.
+                net6_opts.extend(link_opts(spec.endpoint_links.as_ref(), &spec.link_local_ips));
                 if !n.builtin() {
+                    // One saved before links were the endpoint's.
+                    net6_opts.extend(spec.links.iter().map(|l| format!("{}={}:{}", ctrs_proto::net_opts::LINK, l.name, l.alias)));
                     flags |= run_flags::DNS_GATEWAY;
                     dns_names = self.lock().containers.get(&id).map(|c| c.dns_names(&spec.aliases)).unwrap_or_default();
                 }
@@ -4033,10 +4062,10 @@ impl Engine {
     }
 
     /// `--link` lines for /etc/hosts, as Docker writes them: `ip alias
-    /// hostname name`. Linked containers must be running; on the default
-    /// bridge (which has no DNS) they must be on it too. The lines are fixed
-    /// at start: a linked container that restarts with another address is
-    /// not followed (Docker rewrites them; restart this one).
+    /// hostname name`, for the default bridge, which has no DNS. Linked
+    /// containers must be running, and on it too. The lines are fixed at
+    /// start: a linked container that restarts with another address is not
+    /// followed (Docker rewrites them; restart this one).
     fn link_hosts(&self, id: &str, spec: &Spec, net: &super::network::Network) -> Result<Vec<String>, Error> {
         let st = self.lock();
         let me = st.containers.get(id).map(|c| c.name.clone()).unwrap_or_default();
@@ -4048,21 +4077,9 @@ impl Engine {
             }
             let ip = if c.spec.network_mode == net.name { c.ip } else { c.extra_ips.iter().find(|(n, _)| *n == net.name).map(|(_, ip)| *ip) };
             let Some(ip) = ip else {
-                if net.name == "bridge" {
-                    return Err(Error::BadRequest(format!("Cannot link to /{}, as it does not belong to the default network", c.name)));
-                }
-                continue;
+                return Err(Error::BadRequest(format!("Cannot link to /{}, as it does not belong to the default network", c.name)));
             };
             let hostname = if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() };
-            // A user network's DNS already answers the container's own names
-            // (Compose's `links: [db]`) and follows it across restarts; a
-            // fixed line would not.
-            if net.name != "bridge" {
-                let aliases: &[String] = if c.spec.network_mode == net.name { &c.spec.aliases } else { c.spec.extra_networks.iter().find(|x| x.name == net.name).map_or(&[], |x| &x.aliases) };
-                if l.alias == c.name || l.alias == hostname || aliases.contains(&l.alias) {
-                    continue;
-                }
-            }
             let mut names = format!("{} {hostname}", l.alias);
             if l.alias != c.name {
                 names.push(' ');
@@ -4549,6 +4566,7 @@ impl Engine {
         }
         opts.extend(bridge_opts(&net));
         opts.extend(iface.opts(extra.driver_opts.as_ref()));
+        opts.extend(link_opts(extra.links.as_ref(), &extra.link_local_ips));
         if let Some(c) = self.lock().containers.get_mut(id) {
             c.endpoint_networks.insert(net.name.clone(), net.id.clone());
         }

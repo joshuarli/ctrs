@@ -676,6 +676,13 @@ pub mod net_opts {
     /// container into before its program runs. One that fails fails the
     /// start.
     pub const ATTACH: &str = "attach";
+    /// `link=db:database`, one per link of the endpoint (`--link` on a
+    /// user-defined network): the container alone finds `db`, as that
+    /// network's DNS knows it at the time, by the name `database` too.
+    pub const LINK: &str = "link";
+    /// `linklocal=169.254.34.68/16`, one per address (`--link-local-ip`):
+    /// one more for the interface.
+    pub const LINK_LOCAL: &str = "linklocal";
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {

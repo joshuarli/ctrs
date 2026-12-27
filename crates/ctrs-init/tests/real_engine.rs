@@ -266,6 +266,66 @@ fn a_container_connected_to_a_network_finds_its_names() {
     });
 }
 
+/// `docker network connect --link` did nothing. The links of a create were
+/// lines in /etc/hosts, which stayed as they were when the other container
+/// came back with another address, and it had to run first. On a user-defined
+/// network Docker's are names that the container's own DNS server looks up.
+#[test]
+fn a_link_on_a_network_follows_the_container_it_names() {
+    in_namespaces("a_link_on_a_network_follows_the_container_it_names", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (i, net) in ["shop", "back"].iter().enumerate() {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{net}","Internal":true,"IPAM":{{"Config":[{{"Subnet":"10.77.{i}.0/24"}}]}}}}"#));
+        }
+        let on_shop = spec("sleep 60", "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"shop""#);
+        let start = |name: &str, spec: &str| {
+            a.ok("POST", &format!("/containers/create?name={name}"), spec);
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        };
+        let told = |name: &str| a.ok("GET", &format!("/containers/{name}/json"), "");
+        let pid = |name: &str| -> u32 { told(name).split_once(r#""Pid":"#).unwrap().1.split(',').next().unwrap().parse().unwrap() };
+        // Nobody is called db yet.
+        start("web", &on_shop.replacen(r#""HostConfig":{"#, r#""HostConfig":{"Links":["db:store"],"#, 1));
+        start("db", &on_shop);
+        start("other", &on_shop);
+        assert_eq!(asks_for(pid("web"), "store"), [10, 77, 0, 3]);
+        assert_ne!(asks_for(pid("other"), "store"), [10, 77, 0, 3], "another container's link");
+
+        a.ok("POST", "/networks/back/connect", r#"{"Container":"db"}"#);
+        a.ok("POST", "/networks/back/connect", r#"{"Container":"other","EndpointConfig":{"Links":["db:behind"],"IPAMConfig":{"LinkLocalIPs":["169.254.34.68"]}}}"#);
+        let state = told("other");
+        assert!(state.contains(r#""Links":["db:behind"]"#) && state.contains(r#""LinkLocalIPs":["169.254.34.68"]"#), "{state}");
+        let routes = || std::fs::read_to_string(format!("/proc/{}/net/fib_trie", pid("other"))).unwrap();
+        for (run, db) in [("connected", 2), ("restarted", 2)] {
+            assert_eq!(asks_for(pid("other"), "behind"), [10, 77, 1, db], "{run}");
+            assert!(routes().contains("169.254.34.68"), "{run}: {}", routes());
+            a.ok("POST", "/containers/other/restart?t=0", "");
+        }
+
+        // db comes back with another address.
+        a.ok("POST", "/containers/db/stop?t=0", "");
+        start("late", &on_shop);
+        assert_eq!(asks_for(pid("late"), "late"), [10, 77, 0, 3]);
+        a.ok("POST", "/containers/web/restart?t=0", "");
+        a.ok("POST", "/containers/db/start", "");
+        assert_eq!(asks_for(pid("web"), "store"), asks_for(pid("web"), "db"));
+        assert_ne!(asks_for(pid("web"), "store"), [10, 77, 0, 3]);
+
+        for (endpoint, why) in [(r#""Links":["db:"]"#, "invalid link: db:"), (r#""IPAMConfig":{"LinkLocalIPs":["10.1.2.3"]}"#, "invalid link local IP address: 10.1.2.3")] {
+            let (status, said) = a.request("POST", "/networks/back/connect", format!(r#"{{"Container":"web","EndpointConfig":{{{endpoint}}}}}"#).as_bytes()).unwrap();
+            assert!(status == 400 && said.contains(why), "{said}");
+        }
+        for name in ["web", "db", "other", "late"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        for net in ["shop", "back"] {
+            a.ok("DELETE", &format!("/networks/{net}"), "");
+        }
+        a.stop();
+    });
+}
+
 /// The address that the DNS server in the network namespace of `pid` has for
 /// `name`, a single label.
 fn asks_for(pid: u32, name: &str) -> [u8; 4] {

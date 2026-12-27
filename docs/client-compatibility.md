@@ -1018,7 +1018,7 @@ Engine 29.5.2. They belong to the engine lanes.
 | E10 | The ping has no `Swarm` header, so help shows the swarm-manager options (`volume create` cluster options, `volume ls --cluster`, `volume update --availability`) that Docker hides on a non-manager. |
 | E11 | `network create -o com.docker.network.bridge.enable_icc=false` is refused (`ctrs does not support network option …`). |
 | E12 | An unknown network or volume driver fails with ctrs's words (`Ctrs supports only bridge networks, not X`); Docker's are `plugin "X" not found`. |
-| E13 | `network connect`: the endpoint's `DriverOpts` read back `null` and `--driver-opt` values are not kept; `Aliases` is `null` where Docker has `[]`. |
+| E13 | `network connect`: the endpoint's `DriverOpts` read back `null` and `--driver-opt` values are not kept; `Aliases` is `null` where Docker has `[]`. Since fixed, and `--link` and `--link-local-ip` work. |
 | E14 | `network rm` of a network in use does not list its endpoints (`(name:"…" id:"…")`). |
 | E15 | Volumes: `Labels` and `Options` are `{}` where Docker has `null`; the mount point is under `/var/lib/ctrs/volumes`. |
 | E16 | `volume create` with cluster-volume options succeeds on an engine that is not a swarm manager and ignores them; Docker refuses with `This node is not a swarm manager`. |

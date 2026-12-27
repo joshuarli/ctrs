@@ -636,6 +636,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             if let Some(v) = v6 {
                 names.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
             }
+            names.dns.link(pid, spec.net.bridge, net_opts::values(spec.net.opts, net_opts::LINK));
             // `--dns`: names the network does not know go to these instead.
             names.dns.set_upstream(spec.net.ip, pid, own_servers);
         }
