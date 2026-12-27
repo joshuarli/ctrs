@@ -1070,6 +1070,19 @@ pub struct Exec {
     /// Its process while running; 0 otherwise.
     pub pid: u32,
     attached: Attached,
+    /// When it ended, or failed to start.
+    ended: Option<std::time::Instant>,
+}
+
+/// How long an exec that ended can be inspected, as long as Docker keeps one
+/// at most. They stayed as long as their container: a job that runs
+/// `docker exec` every few seconds made the engine larger and slower by the day.
+const EXEC_KEPT: Duration = Duration::from_secs(600);
+
+impl Exec {
+    fn kept(&self, now: std::time::Instant) -> bool {
+        self.ended.is_none_or(|at| now.saturating_duration_since(at) < EXEC_KEPT)
+    }
 }
 
 /// What `docker logs` reads: the stored part, then (with `follow`) what comes after it.
@@ -2461,6 +2474,7 @@ impl Engine {
                     e.running = false;
                     e.exit_code = Some(code);
                     e.pid = 0;
+                    e.ended = Some(std::time::Instant::now());
                     e.attached.clear();
                     let (container, exec_id, internal) = (e.container_id.clone(), e.id.clone(), e.config.internal);
                     drop(st);
@@ -5327,7 +5341,9 @@ impl Engine {
         let id = random_hex(32);
         let cmd = exec_command(&config.argv);
         let internal = config.internal;
-        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default() });
+        let now = std::time::Instant::now();
+        st.execs.retain(|_, e| e.kept(now));
+        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Attached::default(), ended: None });
         drop(st);
         if !internal {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
@@ -5405,6 +5421,7 @@ impl Engine {
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
                 x.exit_code = Some(code);
+                x.ended = Some(std::time::Instant::now());
                 x.attached.clear();
             }
             drop(st);
@@ -7647,7 +7664,16 @@ mod stamp_and_exec_tests {
 
     fn exec(id: &str, container: &str, exit_code: Option<i32>, internal: bool) -> Exec {
         let config = ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: "/".into(), user: String::new(), tty: false, stdin: false, privileged: false, internal, detach_keys: Vec::new() };
-        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default() }
+        Exec { id: id.into(), container_id: container.into(), config, running: exit_code.is_none(), exit_code, pid: 0, attached: Attached::default(), ended: None }
+    }
+
+    #[test]
+    fn an_exec_is_kept_while_it_runs_and_ten_minutes_more() {
+        let now = std::time::Instant::now();
+        let days = now + Duration::from_secs(3 * 86400);
+        assert!(exec("runs", "c1", None, false).kept(days));
+        let ended = Exec { ended: Some(now), ..exec("ended", "c1", Some(0), false) };
+        assert!(ended.kept(now + EXEC_KEPT / 2) && !ended.kept(now + EXEC_KEPT));
     }
 
     /// It went to the guest, which has no such container either.
