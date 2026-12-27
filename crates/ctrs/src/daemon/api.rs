@@ -2755,15 +2755,27 @@ fn declared(body: &Value, image_cfg: &Value, image_manifest: Option<Value>) -> D
     }
 }
 
-/// What is published right now: Docker's `Ports` list for `ps`.
+/// What is published right now, and the ports that are only exposed:
+/// Docker's `Ports` list for `ps`.
 fn ports_list(c: &Container) -> Value {
-    let Some(fw) = &c.forwards else { return json!([]) };
-    Value::Array(
-        fw.bound
-            .iter()
-            .map(|(b, ip, port)| json!({"IP": ip, "PrivatePort": b.container_port, "PublicPort": port, "Type": b.proto}))
-            .collect(),
-    )
+    let published = c.forwards.iter().flat_map(|fw| &fw.bound).map(|(b, ip, port)| json!({"IP": ip, "PrivatePort": b.container_port, "PublicPort": port, "Type": b.proto}));
+    let exposed = only_exposed(c).into_iter().map(|(port, proto)| json!({"PrivatePort": port, "Type": proto}));
+    Value::Array(published.chain(exposed).collect())
+}
+
+/// The ports that a running container on a bridge network exposes and
+/// doesn't publish. A proxy such as Traefik finds a service's port here.
+fn only_exposed(c: &Container) -> std::collections::BTreeSet<(u16, String)> {
+    if c.status != Status::Running || c.endpoints.values().all(|e| e.mac.is_empty()) {
+        return Default::default();
+    }
+    let declared = &c.spec.declared;
+    let ports = declared.exposed_ports.iter().chain(declared.port_bindings.keys()).filter_map(|given| {
+        let (port, proto) = given.split_once('/').unwrap_or((given, "tcp"));
+        Some((port.parse().ok()?, proto.to_ascii_lowercase()))
+    });
+    let bound = c.forwards.iter().flat_map(|fw| &fw.bound).map(|(b, _, _)| (b.container_port, b.proto.as_str())).collect::<Vec<_>>();
+    ports.filter(|(port, proto)| !bound.contains(&(*port, proto.as_str()))).collect()
 }
 
 /// Docker's `NetworkSettings.Ports` map for inspect and `docker port`.
@@ -2778,6 +2790,7 @@ fn ports_map(c: &Container) -> Value {
             }
         }
     }
+    m.extend(only_exposed(c).into_iter().map(|(port, proto)| (format!("{port}/{proto}"), Value::Null)));
     Value::Object(m)
 }
 
@@ -4174,7 +4187,7 @@ fn device_io_json(io: &[super::engine::DeviceIo], field: &str, value_key: &str) 
     Value::Array(io.iter().filter(|d| d.field == field).map(|d| json!({"Path": d.path, value_key: d.value})).collect())
 }
 
-fn network_settings(c: &Container) -> Value {
+pub(super) fn network_settings(c: &Container) -> Value {
     // Another container's namespace: nothing of its own, as Docker shows it.
     if c.spec.network_mode.starts_with("container:") {
         return json!({"SandboxID": "", "SandboxKey": "", "Ports": {}, "Networks": {}});

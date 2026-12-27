@@ -6780,6 +6780,29 @@ mod record_compat_tests {
         image
     }
 
+    /// Ports that are exposed and not published were nowhere to be seen, so
+    /// a proxy that looks for a service's port, as Traefik does, found none.
+    #[test]
+    fn a_running_container_shows_the_ports_it_only_exposes() {
+        let root = std::env::temp_dir().join(format!("ctrs-exposed-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("containers.json"), records(json!({"exposed_ports": ["80/tcp", "53/udp", "5432"]}))).unwrap();
+        let engine = engine(&root);
+        let ports = || engine.each(|c| Some(super::super::api::network_settings(c)["Ports"].clone())).remove(0);
+        assert_eq!(ports(), json!({}), "it doesn't run");
+        for c in engine.lock().containers.values_mut() {
+            c.status = Status::Running;
+            c.endpoints.insert("bridge".into(), super::Endpoint::new("02:00:00:00:00:01".into()));
+        }
+        assert_eq!(ports(), json!({"53/udp": null, "80/tcp": null, "5432/tcp": null}));
+        for c in engine.lock().containers.values_mut() {
+            c.endpoints = [("none".into(), super::Endpoint::new(String::new()))].into();
+        }
+        assert_eq!(ports(), json!({}), "it has no network");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `docker rmi` refuses an image that a container mounts, and the prune
     /// deleted it: the container could not start any more.
     #[test]
