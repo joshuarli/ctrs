@@ -430,10 +430,10 @@ pub(crate) fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: 
         }
     }
     if let Some(rest) = p.strip_prefix("/networks/") {
-        let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-        match (m, action) {
-            ("GET", "") => return reply_shaped(w, network_inspect(req, engine, id), 200),
-            ("DELETE", "") => return reply(w, engine.network_remove(id).map(|()| Value::Null).map_err(net_error), 204),
+        // The name may have a slash of its own.
+        match m {
+            "GET" => return reply_shaped(w, network_inspect(req, engine, rest), 200),
+            "DELETE" => return reply(w, engine.network_remove(rest).map(|()| Value::Null).map_err(net_error), 204),
             _ => {}
         }
     }
@@ -4563,7 +4563,8 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         d @ ("host" | "null" | "overlay" | "macvlan" | "ipvlan") => return Err(Error::BadRequest(format!("Ctrs supports only bridge networks, not {d}"))),
         d => return Err(Error::NotFound(format!("plugin \"{d}\" not found"))),
     }
-    let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"]).map_err(Error::BadRequest)?;
+    let ipv6 = body["EnableIPv6"].as_bool() == Some(true);
+    let (ipam, ipam6) = super::network::parse_ipam_both(&body["IPAM"], ipv6).map_err(Error::BadRequest)?;
     let settings = super::network::Settings {
         labels: body["Labels"].clone(),
         internal: body["Internal"].as_bool().unwrap_or(false),
@@ -4571,7 +4572,7 @@ fn network_create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         options: body["Options"].clone(),
         ipam_options: body["IPAM"]["Options"].clone(),
         ipam,
-        ipv6: body["EnableIPv6"].as_bool() == Some(true),
+        ipv6,
         no_ipv4: req.api_at_least("1.48") && body["EnableIPv4"].as_bool() == Some(false),
         ipam6,
     };

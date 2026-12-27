@@ -59,7 +59,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream) -> Option<
                 return None;
             }
             if let Some(rest) = p.strip_prefix("/networks/") {
-                let (id, action) = rest.split_once('/')?;
+                let (id, action) = rest.rsplit_once('/')?;
                 return Some(match (m, action) {
                     ("POST", "connect") => super::api::reply_empty(w, connect(req, engine, id)),
                     ("POST", "disconnect") => super::api::reply_empty(w, disconnect(req, engine, id)),

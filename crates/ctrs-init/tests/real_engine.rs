@@ -1392,6 +1392,34 @@ fn a_library_detaches_from_a_terminal_and_reads_frames_where_docker_sends_them()
     });
 }
 
+/// `docker network create "my net"` was refused, and so was a Compose file with
+/// an IPv6 subnet and no `enable_ipv6`, which Docker takes without the subnet.
+#[test]
+fn a_network_is_made_as_docker_makes_it() {
+    in_namespaces("a_network_is_made_as_docker_makes_it", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        for (name, path) in [("my net", "my%20net"), ("team/web", "team/web"), ("é", "%C3%A9")] {
+            a.ok("POST", "/networks/create", &format!(r#"{{"Name":"{name}"}}"#));
+            assert!(a.ok("GET", &format!("/networks/{path}"), "").contains(&format!(r#""Name":"{name}""#)));
+            a.ok("POST", "/containers/create?name=web", &spec("sleep 60", "").replace(r#""NetworkMode":"none""#, &format!(r#""NetworkMode":"{name}""#)));
+            a.ok("POST", "/containers/web/start", "");
+            a.ok("POST", &format!("/networks/{path}/disconnect"), r#"{"Container":"web"}"#);
+            a.ok("POST", &format!("/networks/{path}/connect"), r#"{"Container":"web"}"#);
+            let state = a.ok("GET", "/containers/web/json", "");
+            assert!(state.contains(&format!(r#""Networks":{{"{name}":{{"#)) && state.contains(r#""Running":true"#), "{state}");
+            a.ok("DELETE", "/containers/web?force=1", "");
+            a.ok("DELETE", &format!("/networks/{path}"), "");
+        }
+        let (status, why) = a.request("POST", "/networks/create", br#"{"Name":" "}"#).unwrap();
+        assert!(status == 400 && why.contains("invalid name: name is empty"), "{why}");
+        a.ok("POST", "/networks/create", r#"{"Name":"both","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"},{"Subnet":"2001:db8:1::/64"}]}}"#);
+        let made = a.ok("GET", "/networks/both", "");
+        assert!(made.contains(r#""EnableIPv6":false"#) && made.contains("10.77.0.0/24") && !made.contains("2001:db8"), "{made}");
+        a.stop();
+    });
+}
+
 /// Libraries attach with `logs` for what a program said before, and without
 /// `stream` when that is all they want: docker-py's `attach(logs=True)` never
 /// came back, and nobody was ever sent what was said before.
