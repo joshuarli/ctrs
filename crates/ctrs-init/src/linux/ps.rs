@@ -1748,7 +1748,7 @@ struct Task {
     tgid: i32,
     tid: i32,
     dir: String,
-    comm: String,
+    comm: Vec<u8>,
     cmdline: Vec<u8>,
     state: u8,
     ppid: i32,
@@ -1792,16 +1792,17 @@ struct Task {
 
 impl Task {
     fn read(tgid: i32, tid: i32, dir: String) -> Option<Task> {
-        let stat = fs::read_to_string(format!("{dir}/stat")).ok()?;
-        let open = stat.find('(')?;
-        let close = stat.rfind(')')?;
-        let f: Vec<&str> = stat.get(close + 2..)?.split_whitespace().collect();
+        // The name is what the program gave itself, not always text.
+        let stat = fs::read(format!("{dir}/stat")).ok()?;
+        let open = stat.iter().position(|b| *b == b'(')?;
+        let close = stat.iter().rposition(|b| *b == b')')?;
+        let f: Vec<&str> = std::str::from_utf8(stat.get(close + 2..)?).ok()?.split_whitespace().collect();
         let n = |i: usize| f.get(i).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         let u = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let mut t = Task {
             tgid,
             tid,
-            comm: stat[open + 1..close].to_owned(),
+            comm: stat.get(open + 1..close)?.to_owned(),
             state: f.first().and_then(|s| s.bytes().next()).unwrap_or(b'?'),
             ppid: n(1) as i32,
             pgrp: n(2) as i32,
@@ -1834,7 +1835,7 @@ impl Task {
             ..Task::default()
         };
         t.cmdline = fs::read(format!("{dir}/cmdline")).unwrap_or_default();
-        for line in fs::read_to_string(format!("{dir}/status")).unwrap_or_default().lines() {
+        for line in super::sys::read_text(format!("{dir}/status")).unwrap_or_default().lines() {
             let Some((key, value)) = line.split_once(':') else { continue };
             let value = value.trim();
             let ids = |v: &str| -> [u32; 4] {
@@ -1909,7 +1910,7 @@ struct Accounts {
 impl Accounts {
     fn read() -> Accounts {
         let read = |path: &str, id_at: usize| -> Vec<(u32, String)> {
-            match fs::read_to_string(path) {
+            match super::sys::read_text(path) {
                 Ok(text) => text
                     .lines()
                     .filter_map(|l| {
@@ -2015,7 +2016,7 @@ fn was_listed(opts: &Opts, t: &Task) -> bool {
             SelKind::Ppid => any(t.ppid as u64),
             SelKind::Tty => any(t.tty),
             SelKind::Sess => any(t.session as u64),
-            SelKind::Comm => s.names.iter().any(|n| (t.comm.len() == 15 && n.len() >= 15 && n.as_bytes()[..15] == t.comm.as_bytes()[..15]) || *n == t.comm),
+            SelKind::Comm => s.names.iter().any(|n| (t.comm.len() == 15 && n.len() >= 15 && n.as_bytes()[..15] == t.comm[..15]) || n.as_bytes() == t.comm),
         }
     })
 }
@@ -2322,7 +2323,7 @@ fn cmdline_text(t: &Task) -> Vec<u8> {
         c.pop();
     }
     if c.is_empty() {
-        let mut v = format!("[{}]", t.comm).into_bytes();
+        let mut v = [b"[", &t.comm[..], b"]"].concat();
         if t.state == b'Z' {
             v.extend_from_slice(b" <defunct>");
         }
@@ -2352,7 +2353,7 @@ fn command(row: &Row<'_>, ctx: &Ctx, rightward: usize, use_cmdline: bool) -> Str
     let body = if use_cmdline {
         cmdline_text(t)
     } else {
-        let mut v = t.comm.clone().into_bytes();
+        let mut v = t.comm.clone();
         if t.state == b'Z' {
             v.extend_from_slice(b" <defunct>");
         }
@@ -2549,7 +2550,7 @@ fn value(field: Field, row: &Row<'_>, ctx: &Ctx, max_rightward: usize) -> String
         Field::Fname => {
             let mut rightward = max_rightward;
             let mut out = forest_text(&row.prefix, ctx.forest, &mut rightward);
-            out.push_str(&escaped(t.comm.as_bytes(), rightward.min(8)));
+            out.push_str(&escaped(&t.comm, rightward.min(8)));
             out
         }
         Field::Exe => escaped(fs::read_link(format!("{}/exe", t.process_dir())).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "-".into()).as_bytes(), max_rightward),
@@ -2803,7 +2804,7 @@ mod tests {
         assert_eq!(name_or_number(ctx.accounts.user(1000), 1000, &ctx, 8), "verylon+");
         assert_eq!(name_or_number(ctx.accounts.user(1000), 1000, &ctx, OUTBUF_SIZE), "verylongusername");
         assert_eq!(name_or_number(ctx.accounts.user(65534), 65534, &ctx, 8), "65534");
-        let t = Task { comm: "python3".into(), cmdline: b"python3\0-c\0import threading\0".to_vec(), ..Task::default() };
+        let t = Task { comm: b"python3".to_vec(), cmdline: b"python3\0-c\0import threading\0".to_vec(), ..Task::default() };
         let row = Row { task: &t, prefix: "L".into(), blank: None };
         assert_eq!(command(&row, &Ctx { forest: Some(Forest::Bsd), ..ctx }, 27, true), " \\_ python3 -c import threa");
     }
@@ -2815,7 +2816,7 @@ mod tests {
 
     #[test]
     fn rows_are_laid_out_and_cut_as_procps_lays_them_out() {
-        let t = Task { tgid: 1, tid: 1, session: 1, pgrp: 1, tpgid: -1, state: b'S', comm: "tini-static".into(), cmdline: b"/sbin/tini-static\0--\0/usr/local/sbin/devbox-init\0".to_vec(), sigs: Default::default(), ..Task::default() };
+        let t = Task { tgid: 1, tid: 1, session: 1, pgrp: 1, tpgid: -1, state: b'S', comm: b"tini-static".to_vec(), cmdline: b"/sbin/tini-static\0--\0/usr/local/sbin/devbox-init\0".to_vec(), sigs: Default::default(), ..Task::default() };
         let t = Task { sigs: ["0000000000000000".into(), String::new(), "0000000000000000".into(), String::new(), String::new()], ..t };
         let lines = |argv: &[&str]| {
             let o = Opts::parse(argv, false).unwrap();

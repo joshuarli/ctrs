@@ -486,7 +486,7 @@ pub fn errno_text(e: &io::Error) -> String {
 /// `gid`, every group that lists the user unless the run named a group
 /// (`user:group`), then `--group-add`; duplicates kept, as Docker keeps them.
 pub fn supplementary_groups(user: &str, uid: u32, gid: libc::gid_t, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
-    let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
+    let group_file = sys::read_text("/etc/group").unwrap_or_default();
     let groups: Vec<Vec<&str>> = group_file.lines().map(|l| l.split(':').collect()).filter(|f: &Vec<&str>| f.len() >= 3).collect();
     let mut out = vec![gid];
     let (name, group) = user.split_once(':').unwrap_or((user, ""));
@@ -518,7 +518,7 @@ pub fn supplementary_groups(user: &str, uid: u32, gid: libc::gid_t, add: &[Strin
 
 /// The name /etc/passwd gives `uid`.
 fn user_name(uid: u32) -> Option<String> {
-    let text = fs::read_to_string("/etc/passwd").ok()?;
+    let text = sys::read_text("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.len() >= 3 && f[2].parse() == Ok(uid)).then(|| f[0].to_owned())

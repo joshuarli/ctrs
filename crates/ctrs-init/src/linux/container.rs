@@ -1345,7 +1345,7 @@ fn write_etc_files(spec: &RunSpec<'_>, base: &std::path::Path, upstream: &[[u8; 
     let host_addr = net::ip_str(net::HOST_ADDR);
     // Like Docker, the host's own file for a container on its network that
     // names no hosts itself.
-    let hosts_file = || fs::read_to_string("/etc/hosts").ok().filter(|_| on_host_network && spec.net.extra_hosts.iter().all(|l| l.starts_with(&host_addr)));
+    let hosts_file = || sys::read_text("/etc/hosts").ok().filter(|_| on_host_network && spec.net.extra_hosts.iter().all(|l| l.starts_with(&host_addr)));
     let mut hosts = hosts_file().unwrap_or_else(|| "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_owned());
     if !hosts.ends_with('\n') {
         hosts.push('\n');
@@ -1491,7 +1491,7 @@ impl LateDns {
             dns.serve_in(&fs::File::open(format!("/proc/{pid}/ns/net"))?, pid, *ip, bridge, *external)?;
         }
         dns.set_upstream(ip, pid, self.servers);
-        if fs::read_to_string(&self.file)? == self.given {
+        if fs::read(&self.file)? == self.given.as_bytes() {
             fs::write(&self.file, self.resolv)?;
         }
         Ok(())
@@ -1844,9 +1844,11 @@ fn clone_tree(dir: Option<BorrowedFd<'_>>, path: &CStr, recursive: bool) -> io::
 
 /// The mount `path` is on, from /proc/self/mountinfo: its mount point and
 /// its optional fields (`shared:N`, `master:N`).
-fn mount_of(path: &Path) -> io::Result<(String, Vec<String>)> {
+pub(super) fn mount_of(path: &Path) -> io::Result<(String, Vec<String>)> {
     let real = fs::canonicalize(path)?;
-    let info = fs::read_to_string("/proc/self/mountinfo")?;
+    // Compared as told where it isn't UTF-8: this mount, not one above it, counts.
+    let real = Path::new(&*real.to_string_lossy()).to_owned();
+    let info = sys::read_text("/proc/self/mountinfo")?;
     let mut best: Option<(String, Vec<String>)> = None;
     for line in info.lines() {
         let f: Vec<&str> = line.split(' ').collect();
@@ -2681,7 +2683,7 @@ fn hide_system_paths(paths: &super::hostopts::SystemPaths) -> io::Result<()> {
 
 /// The home directory /etc/passwd gives `uid`.
 fn home_of(uid: u32) -> Option<String> {
-    let text = fs::read_to_string("/etc/passwd").ok()?;
+    let text = sys::read_text("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.len() >= 6 && f[2].parse() == Ok(uid)).then(|| f[5].to_owned()).filter(|h| !h.is_empty())
@@ -2802,7 +2804,7 @@ pub(super) fn user_ids(user: &str) -> Result<(libc::uid_t, libc::gid_t), Unknown
     let (u, g) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g).filter(|g| !g.is_empty())));
     let lookup = |kind: IdKind, name: &str| -> Result<(u32, u32), UnknownId> {
         let unknown = |unreadable| UnknownId { kind, name: name.to_owned(), unreadable };
-        let text = fs::read_to_string(kind.file()).map_err(|e| unknown(Some(e)))?;
+        let text = sys::read_text(kind.file()).map_err(|e| unknown(Some(e)))?;
         text.lines()
             .find_map(|l| {
                 let mut f = l.split(':');
@@ -2831,7 +2833,7 @@ pub(super) fn user_ids(user: &str) -> Result<(libc::uid_t, libc::gid_t), Unknown
 }
 
 fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
-    let text = fs::read_to_string("/etc/passwd").ok()?;
+    let text = sys::read_text("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.get(2)?.parse::<u32>().ok()? == uid).then(|| f.get(3)?.parse().ok()).flatten()

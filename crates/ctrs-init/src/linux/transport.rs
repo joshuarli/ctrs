@@ -242,7 +242,7 @@ impl HostDns {
         if self.seen == Some(now) {
             return false;
         }
-        let read = |path| ResolvConf::parse(std::fs::read_to_string(path).unwrap_or_default());
+        let read = |path| ResolvConf::parse(sys::read_text(path).unwrap_or_default());
         self.own = read(paths[0]);
         let direct = !self.own.v4(false).is_empty();
         self.given = read(paths[if direct { 0 } else { 1 }]);
@@ -321,6 +321,10 @@ mod tests {
         let mut dns = HostDns::default();
         assert!(dns.refresh_from(paths) && !dns.refresh_from(paths));
         assert_eq!((&dns.servers[..], dns.upstream()), (&[][..], vec![[1, 1, 1, 1]]));
+        // One old letter in a comment, and containers asked a public resolver.
+        std::fs::write(&own, b"# r\xe9seau\nnameserver 10.0.0.52\n").unwrap();
+        assert!(dns.refresh_from(paths));
+        assert_eq!(dns.servers, [[10, 0, 0, 52]]);
         std::fs::write(&own, "# up\nsearch old.example\nsearch tail.example corp.example\nnameserver\t10.0.0.53\nnameserver fd00::53\noptions ndots:2 timeout:1\n").unwrap();
         assert!(dns.refresh_from(paths) && !dns.refresh_from(paths));
         assert_eq!(dns.servers, [[10, 0, 0, 53]]);

@@ -915,7 +915,8 @@ pub fn name_server() -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let conf = std::fs::read("/etc/resolv.conf").unwrap_or_default();
+    let conf = String::from_utf8_lossy(&conf);
     let server = conf.lines().filter(|l| !l.starts_with([';', '#'])).find_map(|l| {
         let mut words = l.split_whitespace();
         (words.next() == Some("nameserver")).then(|| words.next()).flatten().filter(|a| a.parse::<std::net::IpAddr>().is_ok())

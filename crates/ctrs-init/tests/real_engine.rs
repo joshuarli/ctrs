@@ -1037,6 +1037,66 @@ fn the_default_bridge_is_there_beside_another_network() {
     });
 }
 
+/// One name written before UTF-8 was usual, or cut in the middle of a
+/// character as the kernel cuts a thread's name, and the whole file could not
+/// be read: no user or group in it was known, and the process was not listed.
+#[test]
+fn a_file_that_is_not_utf_8_is_read() {
+    in_namespaces("a_file_that_is_not_utf_8_is_read", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let until = |what: &str, met: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !met() {
+                assert!(began.elapsed() < WAIT, "{what}: {}", a.log());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let accounts: [(&str, &[u8]); 2] = [
+            ("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nj:x:1001:1001:J\xf6rg:/:/bin/sh\nweb:x:1000:1000::/home/web:/bin/sh\n"),
+            ("etc/group", b"root:x:0:\nb\xfcro:x:2000:web\nweb:x:1000:\nextra:x:3000:\n"),
+        ];
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, bytes) in accounts {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            tar.append_data(&mut header, name, bytes).unwrap();
+        }
+        let tar = tar.into_inner().unwrap();
+        let script = r"while read k v; do case $k in Uid:|Groups:) echo $k $v;; esac; done < /proc/self/status; echo home $HOME; printf 'a\\377' > /proc/$$/comm; echo named; while :; do sleep 1; done";
+        for (name, user, extra) in [("named", "web", ""), ("given", "1000", r#""GroupAdd":["extra"],"#)] {
+            let made = spec(script, &format!(r#""User":"{user}","#)).replace(r#""NetworkMode""#, &format!(r#"{extra}"NetworkMode""#));
+            a.ok("POST", &format!("/containers/create?name={name}"), &made);
+            a.ok_with("PUT", &format!("/containers/{name}/archive?path=/"), &tar);
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        }
+        for (name, groups) in [("named", "1000 2000"), ("given", "1000 2000 3000")] {
+            let logs = || a.ok("GET", &format!("/containers/{name}/logs?stdout=1&stderr=1"), "");
+            until(name, &|| logs().contains("named\n"));
+            for line in ["Uid: 1000 1000 1000 1000".to_owned(), format!("Groups: {groups}"), "home /home/web".to_owned()] {
+                assert!(logs().contains(&format!("{line}\n")), "{name}: {line}: {}", logs());
+            }
+            let top = a.ok("GET", &format!("/containers/{name}/top?ps_args=-eo%20pid,comm"), "");
+            assert!(top.contains(r#""a?""#), "{top}");
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        // A resolv.conf that the container changed is its own, whatever it says.
+        a.ok("POST", "/networks/create", r#"{"Name":"shop"}"#);
+        let on_bridge = spec(r"printf '# \\377' > /etc/resolv.conf; sleep 60", "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"bridge""#);
+        a.ok("POST", "/containers/create?name=own", &on_bridge);
+        a.ok("POST", "/containers/own/start", "");
+        let changed = || a.request("GET", "/containers/own/archive?path=/etc/resolv.conf", b"").unwrap().1.contains("# \u{fffd}");
+        until("the container's own resolv.conf", &changed);
+        a.ok("POST", "/networks/shop/connect", r#"{"Container":"own"}"#);
+        assert!(changed());
+        a.stop();
+    });
+}
+
 /// An internal network is cut off, yet a published port of a container on it
 /// was open to everyone who reaches the host. Docker publishes none there,
 /// until the container is on another network too.

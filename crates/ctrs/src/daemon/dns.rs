@@ -171,7 +171,8 @@ fn question_name(q: &[u8]) -> Option<String> {
 fn mac_resolvers(name: &str, resolv_conf: &Path, resolver_dir: &Path) -> Vec<SocketAddr> {
     let mut best: Option<(usize, Vec<SocketAddr>)> = None;
     for entry in std::fs::read_dir(resolver_dir).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Ok(text) = std::fs::read(entry.path()) else { continue };
+        let text = String::from_utf8_lossy(&text);
         let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let domain = text
             .lines()
@@ -190,7 +191,7 @@ fn mac_resolvers(name: &str, resolv_conf: &Path, resolver_dir: &Path) -> Vec<Soc
             best = Some((domain.len(), servers));
         }
     }
-    best.map(|(_, s)| s).unwrap_or_else(|| parse_servers(&std::fs::read_to_string(resolv_conf).unwrap_or_default()))
+    best.map(|(_, s)| s).unwrap_or_else(|| parse_servers(&String::from_utf8_lossy(&std::fs::read(resolv_conf).unwrap_or_default())))
 }
 
 /// `nameserver` lines (and a `port` line) of a resolv.conf-style file.
@@ -223,8 +224,8 @@ mod tests {
         let resolvers = dir.join("resolver");
         std::fs::create_dir_all(&resolvers).unwrap();
         let conf = dir.join("resolv.conf");
-        std::fs::write(&conf, "# macOS\nsearch home\nnameserver 192.168.1.1\nnameserver fe80::1%en0\nnameserver 2001:db8::53\n").unwrap();
-        std::fs::write(resolvers.join("corp.example"), "nameserver 10.0.0.53\n").unwrap();
+        std::fs::write(&conf, b"# macOS, r\xe9seau\nsearch home\nnameserver 192.168.1.1\nnameserver fe80::1%en0\nnameserver 2001:db8::53\n").unwrap();
+        std::fs::write(resolvers.join("corp.example"), b"# r\xe9seau\nnameserver 10.0.0.53\n").unwrap();
         std::fs::write(resolvers.join("eu.corp.example"), "nameserver 10.1.0.53\nport 5353\n").unwrap();
         std::fs::write(resolvers.join("ctrs.local"), "nameserver 127.0.0.1\nport 53535\n").unwrap();
         let r = |name: &str| super::mac_resolvers(name, &conf, &resolvers).iter().map(ToString::to_string).collect::<Vec<_>>();

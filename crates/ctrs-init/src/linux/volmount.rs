@@ -28,7 +28,7 @@ pub fn mounted(path: &str) -> io::Result<bool> {
 
 /// How many mounts are at `path`, one on top of another.
 fn mounts_at(path: &str) -> io::Result<usize> {
-    let info = fs::read_to_string("/proc/self/mountinfo").map_err(|e| io::Error::new(e.kind(), format!("/proc/self/mountinfo: {e}")))?;
+    let info = super::sys::read_text("/proc/self/mountinfo").map_err(|e| io::Error::new(e.kind(), format!("/proc/self/mountinfo: {e}")))?;
     Ok(info.lines().filter(|l| l.split(' ').nth(4) == Some(path)).count())
 }
 
@@ -172,7 +172,7 @@ impl ImageMounts {
     /// Unmounts every overlay in the store, whoever it was stacked for.
     pub fn release_all(&mut self) {
         self.users.clear();
-        let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return };
+        let Ok(info) = super::sys::read_text("/proc/self/mountinfo") else { return };
         let stacked: BTreeSet<&str> = info.lines().filter_map(|l| l.split(' ').nth(4)).filter(|p| p.starts_with(&self.store)).collect();
         for path in stacked {
             if !unmount_here(path) {
@@ -251,6 +251,8 @@ fn unmount_here(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
 
     fn mounted(path: &str) -> bool {
@@ -281,6 +283,13 @@ mod tests {
                 eprintln!("skipped: this environment forbids mounts");
                 return;
             }
+            // The kernel's list is read whatever is mounted beside it.
+            let old = at.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+            fs::create_dir(&old).unwrap();
+            super::super::sys::mount(c"tmpfs", &super::super::sys::cstr(&old).unwrap(), c"tmpfs", 0, None).unwrap();
+            assert!(mounted(path));
+            assert_eq!(super::super::container::mount_of(&old).unwrap().0, format!("{path}/caf\u{fffd}"));
+            super::super::sys::umount_lazy(&old).unwrap();
             // The child is held as its unmount would be, once the name is free.
             assert!(release_with(path, || {
                 super::super::sys::umount_lazy(&at).unwrap();

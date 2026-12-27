@@ -141,6 +141,12 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// A text file, with U+FFFD for each part that is not UTF-8: old account files
+/// and comments are not, and a process's name can be anything.
+pub fn read_text(p: impl AsRef<Path>) -> io::Result<String> {
+    std::fs::read(p).map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 pub fn write_file(p: &str, contents: &str) -> io::Result<()> {
     std::fs::write(p, contents).map_err(|e| io::Error::new(e.kind(), format!("write {p}: {e}")))
 }
