@@ -676,6 +676,12 @@ impl Spec {
         self.asked_mode.is_some() && self.network_mode == "none"
     }
 
+    /// Its links on `network_mode`, a user-defined network, with those that
+    /// an engine saved before they were the endpoint's.
+    fn network_links(&self) -> impl Iterator<Item = (&str, &str)> {
+        given_links(self.endpoint_links.as_ref()).chain(self.links.iter().map(|l| (l.name.as_str(), l.alias.as_str())))
+    }
+
     /// The names of the networks that it is on, its first one first.
     pub fn network_names(&self) -> impl Iterator<Item = &String> {
         let first = (!self.off_networks()).then_some(&self.network_mode);
@@ -911,10 +917,15 @@ fn bridge_opts(n: &super::network::Network) -> Vec<String> {
     opts
 }
 
+/// The name and the alias of each of an endpoint's `Links`.
+fn given_links(links: Option<&Vec<String>>) -> impl Iterator<Item = (&str, &str)> {
+    links.into_iter().flatten().filter_map(|l| super::api::parse_link(l))
+}
+
 /// The guest's settings for an endpoint's links and link-local addresses.
-fn link_opts(links: Option<&Vec<String>>, link_local_ips: &[String]) -> Vec<String> {
+fn link_opts<'a>(links: impl Iterator<Item = (&'a str, &'a str)>, link_local_ips: &[String]) -> Vec<String> {
     use ctrs_proto::net_opts as k;
-    let links = links.into_iter().flatten().filter_map(|l| super::api::parse_link(l)).map(|(name, alias)| format!("{}={name}:{alias}", k::LINK));
+    let links = links.map(|(name, alias)| format!("{}={name}:{alias}", k::LINK));
     // libnetwork's prefix lengths for them.
     links.chain(link_local_ips.iter().map(|ip| format!("{}={ip}/{}", k::LINK_LOCAL, if ip.contains(':') { 64 } else { 16 }))).collect()
 }
@@ -1046,6 +1057,18 @@ impl Container {
 
     pub fn short_id(&self) -> &str {
         &self.id[..12]
+    }
+
+    /// Its address on `network`, while it runs there.
+    fn address_on(&self, network: &str) -> Option<[u8; 4]> {
+        if self.spec.network_mode == network { self.ip } else { self.extra_ips.iter().find(|(n, _)| n == network).map(|(_, ip)| *ip) }
+    }
+
+    /// The line of /etc/hosts that a container linked to this one has.
+    fn link_line(&self, ip: [u8; 4], alias: &str) -> String {
+        let hostname = if self.spec.hostname.is_empty() { self.short_id() } else { self.spec.hostname.as_str() };
+        let name = if alias == self.name { String::new() } else { format!(" {}", self.name) };
+        format!("{}\t{alias} {hostname}{name}", super::network::ip_str(ip))
     }
 
     /// moby's `buildEndpointDNSNames`: what a user-defined network's DNS
@@ -2492,7 +2515,7 @@ impl Engine {
             }
             // Containers that join another's network or link to others start
             // after those, as Docker orders them.
-            restart.sort_by_key(|id| st.containers.get(id).is_some_and(|c| c.spec.joins().next().is_some() || !c.spec.links.is_empty()));
+            restart.sort_by_key(|id| st.containers.get(id).is_some_and(|c| c.spec.joins().next().is_some() || c.spec.network_links().next().is_some()));
             drop(st);
             // Boot now only when containers restart; otherwise the engine
             // starts asleep (Ready · Sleeping) and the first request boots
@@ -3674,10 +3697,9 @@ impl Engine {
                 }
                 // User-defined networks resolve container names, as Docker's do;
                 // the default bridge does not.
-                net6_opts.extend(link_opts(spec.endpoint_links.as_ref(), &spec.link_local_ips));
+                net6_opts.extend(link_opts(std::iter::empty(), &spec.link_local_ips));
                 if !n.builtin() {
-                    // One saved before links were the endpoint's.
-                    net6_opts.extend(spec.links.iter().map(|l| format!("{}={}:{}", ctrs_proto::net_opts::LINK, l.name, l.alias)));
+                    net6_opts.extend(link_opts(spec.network_links(), &[]));
                     flags |= run_flags::DNS_GATEWAY;
                     dns_names = self.lock().containers.get(&id).map(|c| c.dns_names(&spec.aliases)).unwrap_or_default();
                 }
@@ -3798,7 +3820,6 @@ impl Engine {
         }
         // The bridge, and so its address, is there only once a container is.
         let gateways: Vec<IpAddr> = (gateway != [0; 4]).then(|| IpAddr::from(gateway)).into_iter().chain(gateway6.map(IpAddr::from)).collect();
-        let net_args = ctrs_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
         let vm = match self.vm() {
             Ok(vm) => vm,
             Err(e) => {
@@ -3807,6 +3828,16 @@ impl Engine {
                 return Err(e);
             }
         };
+        if flags & run_flags::DNS_GATEWAY != 0 && !vm.knows_links() {
+            match self.older_agents_links(&id, &spec) {
+                Ok(lines) => hosts.extend(lines),
+                Err(e) => {
+                    self.fail_start(&id, &spec, &e, prior);
+                    return Err(e);
+                }
+            }
+        }
+        let net_args = ctrs_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &hosts, dns_names: &dns_names, opts: &opts };
         // An image mount's layers are the container's to keep too: the
         // guest stacks them into the mount's overlay before the program runs.
         let needed: Vec<String> = layers.iter().cloned().chain(spec.mounts.iter().filter_map(|m| super::api::image_mount_layers(m)).flatten().map(str::to_owned)).collect();
@@ -3898,6 +3929,9 @@ impl Engine {
         // Renamed since: the guest may have its old name.
         if self.lock().containers.get(&id).is_some_and(|c| c.name != name) {
             self.tell_names(&id);
+        }
+        if spec.network_mode == "bridge" || !spec.extra_networks.is_empty() {
+            self.tell_links(&id);
         }
         if !ports.is_empty() {
             let target = if flags & run_flags::NET_HOST != 0 { [127, 0, 0, 1] } else { ip };
@@ -4063,9 +4097,8 @@ impl Engine {
 
     /// `--link` lines for /etc/hosts, as Docker writes them: `ip alias
     /// hostname name`, for the default bridge, which has no DNS. Linked
-    /// containers must be running, and on it too. The lines are fixed at
-    /// start: a linked container that restarts with another address is not
-    /// followed (Docker rewrites them; restart this one).
+    /// containers must be running, and on it too. `tell_links` gives a line
+    /// the address its container comes back with.
     fn link_hosts(&self, id: &str, spec: &Spec, net: &super::network::Network) -> Result<Vec<String>, Error> {
         let st = self.lock();
         let me = st.containers.get(id).map(|c| c.name.clone()).unwrap_or_default();
@@ -4075,19 +4108,61 @@ impl Engine {
             if c.status != Status::Running {
                 return Err(Error::Conflict(format!("Cannot link to a non running container: /{} AS /{me}/{}", c.name, l.alias)));
             }
-            let ip = if c.spec.network_mode == net.name { c.ip } else { c.extra_ips.iter().find(|(n, _)| *n == net.name).map(|(_, ip)| *ip) };
-            let Some(ip) = ip else {
+            let Some(ip) = c.address_on(&net.name) else {
                 return Err(Error::BadRequest(format!("Cannot link to /{}, as it does not belong to the default network", c.name)));
             };
-            let hostname = if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() };
-            let mut names = format!("{} {hostname}", l.alias);
-            if l.alias != c.name {
-                names.push(' ');
-                names.push_str(&c.name);
-            }
-            out.push(format!("{}\t{names}", super::network::ip_str(ip)));
+            out.push(c.link_line(ip, &l.alias));
         }
         Ok(out)
+    }
+
+    /// The same for a user-defined network, whose DNS knows links but for an
+    /// agent from before [`ctrs_proto::LINKS_SINCE`]. A name that the DNS
+    /// answers anyway (Compose's `links: [db]`) has no line: it goes on
+    /// answering when the address changes.
+    fn older_agents_links(&self, id: &str, spec: &Spec) -> Result<Vec<String>, Error> {
+        let st = self.lock();
+        let me = st.containers.get(id).map(|c| c.name.clone()).unwrap_or_default();
+        let mut out = Vec::new();
+        for (name, alias) in spec.network_links() {
+            let c = resolve(&st, name).ok().and_then(|id| st.containers.get(&id)).ok_or_else(|| Error::NotFound(format!("could not get container for {name}")))?;
+            if c.status != Status::Running {
+                return Err(Error::Conflict(format!("Cannot link to a non running container: /{} AS /{me}/{alias}", c.name)));
+            }
+            let extra = c.spec.extra_networks.iter().find(|x| x.name == spec.network_mode);
+            let known = c.dns_names(extra.map_or(&c.spec.aliases, |x| &x.aliases)).iter().any(|n| n == alias);
+            if let Some(ip) = c.address_on(&spec.network_mode).filter(|_| !known) {
+                out.push(c.link_line(ip, alias));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A container on the default bridge is up: those that link to it have
+    /// its address, which another can have had meanwhile, in their
+    /// /etc/hosts; and it has that of those it links to, which may have
+    /// changed as it started.
+    fn tell_links(&self, id: &str) {
+        let Some(vm) = self.awake() else { return };
+        let _naming = self.naming.lock().unwrap_or_else(|e| e.into_inner());
+        let told: Vec<(String, String, [u8; 4])> = {
+            let st = self.lock();
+            let up = |c: &&Container| c.status == Status::Running && c.pid != 0 && c.spec.network_mode == "bridge";
+            st.containers
+                .values()
+                .filter(up)
+                .flat_map(|c| c.spec.links.iter().filter(move |l| l.id == id || c.id == id).map(move |l| (c, l)))
+                .filter_map(|(c, l)| {
+                    let ip = st.containers.get(&l.id).filter(|to| to.status == Status::Running)?.address_on("bridge")?;
+                    Some((c.id.clone(), l.alias.clone(), ip))
+                })
+                .collect()
+        };
+        for (id, alias, ip) in told {
+            if let Err(e) = vm.hosts_address(&id, &alias, ip) {
+                crate::diag::warn!("a link's new address is not in the container's /etc/hosts", id = &id[..12], link = alias, error = e);
+            }
+        }
     }
 
     /// Keeps the ports published for a run until it exits. It may have
@@ -4566,7 +4641,7 @@ impl Engine {
         }
         opts.extend(bridge_opts(&net));
         opts.extend(iface.opts(extra.driver_opts.as_ref()));
-        opts.extend(link_opts(extra.links.as_ref(), &extra.link_local_ips));
+        opts.extend(link_opts(given_links(extra.links.as_ref()), &extra.link_local_ips));
         if let Some(c) = self.lock().containers.get_mut(id) {
             c.endpoint_networks.insert(net.name.clone(), net.id.clone());
         }
@@ -6562,6 +6637,17 @@ mod record_compat_tests {
     fn a_record_with_a_field_the_decoder_does_not_know_still_loads() {
         let saved: Vec<Saved> = serde_json::from_slice(&records(json!({"stop_signal": "SIGINT", "a_later_field": {"x": [1]}}))).unwrap();
         assert_eq!(saved[0].spec.declared.stop_signal, "SIGINT");
+    }
+
+    /// The engine before kept a create's links in one place, whatever network
+    /// they were for.
+    #[test]
+    fn a_link_that_an_older_engine_saved_is_still_one() {
+        let text = String::from_utf8(records(json!({}))).unwrap().replace(r#""network_mode":"bridge""#, r#""network_mode":"shop","links":[{"id":"b","name":"db","alias":"store"}]"#);
+        let mut saved: Vec<Saved> = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved[0].spec.network_links().collect::<Vec<_>>(), [("db", "store")]);
+        saved[0].spec.endpoint_links = Some(vec!["/web:/me/front".into()]);
+        assert_eq!(saved[0].spec.network_links().collect::<Vec<_>>(), [("web", "front"), ("db", "store")]);
     }
 
     #[test]

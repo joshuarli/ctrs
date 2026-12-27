@@ -326,6 +326,41 @@ fn a_link_on_a_network_follows_the_container_it_names() {
     });
 }
 
+/// The default bridge has no DNS, so a link there is a line in /etc/hosts. It
+/// kept the first address of a container that came back with another, and led
+/// to whichever container had that one by then.
+#[test]
+fn a_link_on_the_default_bridge_follows_the_container_it_names() {
+    in_namespaces("a_link_on_the_default_bridge_follows_the_container_it_names", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let bridged = spec("sleep 60", "").replace(r#""NetworkMode":"none""#, r#""NetworkMode":"bridge""#);
+        let start = |name: &str, spec: &str| {
+            a.ok("POST", &format!("/containers/create?name={name}"), spec);
+            a.ok("POST", &format!("/containers/{name}/start"), "");
+        };
+        let told = |name: &str, key: &str| a.ok("GET", &format!("/containers/{name}/json"), "").split_once(&format!(r#""{key}":"#)).unwrap().1.split([',', '}']).next().unwrap().trim_matches('"').to_owned();
+        start("db", &bridged);
+        start("web", &bridged.replacen(r#""HostConfig":{"#, r#""HostConfig":{"Links":["db:store"],"#, 1));
+        let linked = || {
+            let hosts = std::fs::read_to_string(format!("/proc/{}/root/etc/hosts", told("web", "Pid"))).unwrap();
+            hosts.lines().find(|l| l.contains("\tstore ")).unwrap().split('\t').next().unwrap().to_owned()
+        };
+        let first = told("db", "IPAddress");
+        assert_eq!(linked(), first);
+        a.ok("POST", "/containers/db/stop?t=0", "");
+        start("other", &bridged);
+        assert_eq!(told("other", "IPAddress"), first);
+        a.ok("POST", "/containers/db/start", "");
+        assert_ne!(told("db", "IPAddress"), first);
+        assert_eq!(linked(), told("db", "IPAddress"));
+        for name in ["web", "db", "other"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+    });
+}
+
 /// The address that the DNS server in the network namespace of `pid` has for
 /// `name`, a single label.
 fn asks_for(pid: u32, name: &str) -> [u8; 4] {

@@ -72,7 +72,9 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// 19 added `copy_op::REMOVED`, which the host does not ask of an 18 agent.
 /// 20 added `Names`, which the host does not send to a 19 agent.
 /// 21 added `Keep`, which the host does not send to a 20 agent.
-pub const PROTOCOL: u16 = 21;
+/// 22 added [`net_opts::LINK`] and `HostsAddress`. A 21 agent ignores the one,
+/// so the host writes a link into /etc/hosts there, and is not sent the other.
+pub const PROTOCOL: u16 = 22;
 
 /// The first protocol whose agent takes `LayerBegin` as the first frame on
 /// a [`COPY_PORT`] connection.
@@ -101,6 +103,10 @@ pub const NAMES_SINCE: u16 = 20;
 
 /// The first protocol whose agent takes `Keep`.
 pub const KEEP_SINCE: u16 = 21;
+
+/// The first protocol whose agent's DNS knows links, and that takes
+/// `HostsAddress`.
+pub const LINKS_SINCE: u16 = 22;
 
 /// The oldest agent this host works with. Everything an agent from
 /// `MIN_AGENT_PROTOCOL` up to [`PROTOCOL`] lacks is something the host
@@ -299,6 +305,10 @@ pub enum Msg<'a> {
     /// have it. `id` is a trailing field, empty from a host that leaves it
     /// out, whose names are for whoever has the address.
     Names { bridge: &'a str, ip: [u8; 4], names: StrList<'a>, id: &'a str },
+    /// Host → guest: what /etc/hosts of the container `id` calls `name` first
+    /// on a line has the address `ip` from now on (a `--link` whose container
+    /// came back with another). Answered by `Ack`, also when it is gone.
+    HostsAddress { id: &'a str, name: &'a str, ip: [u8; 4] },
     /// Host → guest: the TCP sockets a running container listens on.
     /// Answered by `Listening` or `Error`; an older agent answers `Error`.
     ListenQuery { id: &'a str },
@@ -1167,6 +1177,7 @@ mod kind {
     pub const VOLUME_REMOVED: u16 = 82;
     pub const NAMES: u16 = 83;
     pub const KEEP: u16 = 84;
+    pub const HOSTS_ADDRESS: u16 = 85;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1493,6 +1504,11 @@ impl Msg<'_> {
                 put_limits(o, &limits);
             }),
             Msg::Keep { id } => frame(out, kind::KEEP, |o| put_str(o, id)),
+            Msg::HostsAddress { id, name, ip } => frame(out, kind::HOSTS_ADDRESS, |o| {
+                put_str(o, id);
+                put_str(o, name);
+                o.extend_from_slice(&ip);
+            }),
             Msg::Freeze { id, frozen } => frame(out, kind::FREEZE, |o| {
                 put_str(o, id);
                 o.push(u8::from(frozen));
@@ -1784,6 +1800,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::COPY_DONE => Msg::CopyDone,
         kind::UPDATE => Msg::Update { id: r.str()?, limits: read_limits(&mut r)? },
         kind::KEEP => Msg::Keep { id: r.str()? },
+        kind::HOSTS_ADDRESS => Msg::HostsAddress { id: r.str()?, name: r.str()?, ip: r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)? },
         kind::FREEZE => Msg::Freeze { id: r.str()?, frozen: r.u8()? != 0 },
         kind::STATS_QUERY => Msg::StatsQuery { id: r.str()? },
         kind::CONTAINER_STATS => Msg::ContainerStats(read_container_stats(&mut r)?),
@@ -2001,6 +2018,7 @@ mod tests {
         encode_listening(&mut buf, &["   0: 00000000:11D7 00000000:0000 0A"]);
         let Msg::Listening(lines) = decode(&buf).unwrap() else { panic!() };
         assert_eq!(lines.iter().collect::<Vec<_>>(), ["   0: 00000000:11D7 00000000:0000 0A"]);
+        round(Msg::HostsAddress { id: "c1", name: "db", ip: [172, 17, 0, 9] });
         round(Msg::NetDetach { id: "c1", ifname: "eth1", bridge: "ctrs2", ip: [172, 18, 0, 2] });
         let mut buf = Vec::new();
         encode_names(&mut buf, "c1", "ctrs2", [172, 18, 0, 2], &["web-old", "0a1b"]);
