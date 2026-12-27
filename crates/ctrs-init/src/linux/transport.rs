@@ -182,35 +182,114 @@ pub fn dial_nonblocking(port: u32) -> io::Result<Dialing> {
     Ok(Dialing { fd: sock, pending: r != 0 })
 }
 
-/// The host's own DNS servers, for a host process (no DHCP lease to ask).
-/// systemd-resolved's stub (127.0.0.53) is skipped for its upstreams: the
-/// agent asks them from the host's namespace, so a loopback address works
-/// there, but a container given it would ask itself.
-pub fn host_dns() -> Vec<[u8; 4]> {
-    resolvers(false)
+/// What a resolv.conf says, as its text has it.
+#[derive(Debug, Default)]
+struct ResolvConf {
+    text: String,
+    servers: Vec<String>,
+    search: Vec<String>,
+    options: Vec<String>,
 }
 
-/// The host's own DNS servers, loopback ones included: the agent asks them
-/// from the host's namespace, on the machine itself. A host whose
-/// /etc/resolv.conf names only 127.0.0.1 (unbound, dnsmasq, a stub) has
-/// nothing a container could use, and `host_dns` is then empty.
-pub fn host_dns_local() -> Vec<[u8; 4]> {
-    resolvers(true)
+impl ResolvConf {
+    fn parse(text: String) -> Self {
+        let (mut servers, mut search, mut options) = (Vec::new(), Vec::new(), Vec::new());
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            match fields.next() {
+                Some("nameserver") => servers.extend(fields.next().map(str::to_owned)),
+                // The last of these counts, as in libc.
+                Some("search" | "domain") => search = fields.map(str::to_owned).collect(),
+                Some("options") => options.extend(fields.map(str::to_owned)),
+                _ => {}
+            }
+        }
+        ResolvConf { text, servers, search, options }
+    }
+
+    fn v4(&self, loopback: bool) -> Vec<[u8; 4]> {
+        self.servers.iter().filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok()).filter(|ip| loopback || !ip.is_loopback()).map(|ip| ip.octets()).collect()
+    }
 }
 
-fn resolvers(loopback: bool) -> Vec<[u8; 4]> {
-    let parse = |path: &str| -> Vec<[u8; 4]> {
-        std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.strip_prefix("nameserver"))
-            .filter_map(|ip| ip.trim().parse::<std::net::Ipv4Addr>().ok())
-            .filter(|ip| loopback || !ip.is_loopback())
-            .map(|ip| ip.octets())
-            .collect()
-    };
-    let direct = parse("/etc/resolv.conf");
-    if direct.is_empty() { parse("/run/systemd/resolve/resolv.conf") } else { direct }
+/// The DNS settings of a host process's machine, which has no DHCP lease of
+/// its own to ask. Read again when they change: an engine that started before
+/// the network was up gave every container a public resolver until its own
+/// next start, and one on a laptop the resolver of the last network.
+#[derive(Debug, Default)]
+pub struct HostDns {
+    seen: Option<[Option<(u64, u64, i64, i64, u64)>; 2]>,
+    /// /etc/resolv.conf.
+    own: ResolvConf,
+    /// The settings a container gets.
+    given: ResolvConf,
+    /// The nameservers a container could use. systemd-resolved's stub
+    /// (127.0.0.53) is skipped for its upstreams: the agent asks them from
+    /// the host's namespace, so a loopback address works there, but a
+    /// container given it would ask itself.
+    pub servers: Vec<[u8; 4]>,
+}
+
+impl HostDns {
+    /// Reads the files if one of them is not as it was; whether so.
+    pub fn refresh(&mut self) -> bool {
+        self.refresh_from(["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"])
+    }
+
+    fn refresh_from(&mut self, paths: [&str; 2]) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let now = paths.map(|p| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size())));
+        if self.seen == Some(now) {
+            return false;
+        }
+        let read = |path| ResolvConf::parse(std::fs::read_to_string(path).unwrap_or_default());
+        self.own = read(paths[0]);
+        let direct = !self.own.v4(false).is_empty();
+        self.given = read(paths[if direct { 0 } else { 1 }]);
+        if self.given.servers.is_empty() {
+            self.given = read(paths[0]);
+        }
+        self.servers = self.given.v4(false);
+        self.seen = Some(now);
+        true
+    }
+
+    /// The nameservers that the agent can ask from the host's namespace. A
+    /// host whose /etc/resolv.conf names only 127.0.0.1 (unbound, dnsmasq, a
+    /// stub) has nothing a container could use, and `servers` is empty.
+    pub fn upstream(&self) -> Vec<[u8; 4]> {
+        upstream(&self.servers, &self.own.v4(true))
+    }
+
+    /// The search domains and options that a container inherits.
+    pub fn inherited(&self) -> (&[String], &[String]) {
+        (&self.given.search, &self.given.options)
+    }
+
+    /// The resolv.conf of a container on the host's network, which is the
+    /// host's own: every nameserver of it can be reached from there. With
+    /// what the container names itself in the place of its part.
+    pub fn on_host_network(&self, servers: &[&str], search: Option<&[&str]>, options: &[&str]) -> String {
+        if servers.is_empty() && search.is_none() && options.is_empty() {
+            return self.own.text.clone();
+        }
+        fn or<'a>(given: &[&'a str], own: &'a [String]) -> Vec<&'a str> {
+            if given.is_empty() { own.iter().map(String::as_str).collect() } else { given.to_vec() }
+        }
+        let search = search.map_or_else(|| or(&[], &self.own.search), <[&str]>::to_vec);
+        resolv_conf(&or(servers, &self.own.servers), &search, &or(options, &self.own.options))
+    }
+}
+
+/// The text of a resolv.conf.
+pub fn resolv_conf(servers: &[&str], search: &[&str], options: &[&str]) -> String {
+    let mut text: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
+    for (what, values) in [("search", search), ("options", options)] {
+        if !values.is_empty() {
+            text.push_str(&format!("{what} {}\n", values.join(" ")));
+        }
+    }
+    text
 }
 
 /// The resolvers a host process's embedded DNS server forwards to: those a
@@ -218,7 +297,7 @@ fn resolvers(loopback: bool) -> Vec<[u8; 4]> {
 /// /etc/resolv.conf), the machine's own; and when it has none at all, the
 /// public resolver a container's resolv.conf falls back to, so lookups on a
 /// user network answer rather than time out.
-pub fn upstream(container: &[[u8; 4]], local: &[[u8; 4]]) -> Vec<[u8; 4]> {
+fn upstream(container: &[[u8; 4]], local: &[[u8; 4]]) -> Vec<[u8; 4]> {
     if !container.is_empty() {
         return container.to_vec();
     }
@@ -230,7 +309,39 @@ pub fn upstream(container: &[[u8; 4]], local: &[[u8; 4]]) -> Vec<[u8; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use super::upstream;
+    use super::{HostDns, upstream};
+
+    /// The host's file was read once, when the engine started.
+    #[test]
+    fn the_hosts_dns_settings_are_read_again_when_they_change() {
+        let dir = std::env::temp_dir().join(format!("ctrs-host-dns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, stub) = (dir.join("resolv.conf"), dir.join("systemd"));
+        let paths = [own.to_str().unwrap(), stub.to_str().unwrap()];
+        let mut dns = HostDns::default();
+        assert!(dns.refresh_from(paths) && !dns.refresh_from(paths));
+        assert_eq!((&dns.servers[..], dns.upstream()), (&[][..], vec![[1, 1, 1, 1]]));
+        std::fs::write(&own, "# up\nsearch old.example\nsearch tail.example corp.example\nnameserver\t10.0.0.53\nnameserver fd00::53\noptions ndots:2 timeout:1\n").unwrap();
+        assert!(dns.refresh_from(paths) && !dns.refresh_from(paths));
+        assert_eq!(dns.servers, [[10, 0, 0, 53]]);
+        assert_eq!(dns.inherited().0, ["tail.example", "corp.example"]);
+        // On the host's network its file as it stands, or with a part replaced.
+        assert!(dns.on_host_network(&[], None, &[]).starts_with("# up\n"));
+        assert_eq!(dns.on_host_network(&[], Some(&[]), &[]), "nameserver 10.0.0.53\nnameserver fd00::53\noptions ndots:2 timeout:1\n");
+        assert_eq!(dns.on_host_network(&["9.9.9.9"], None, &["ndots:1"]), "nameserver 9.9.9.9\nsearch tail.example corp.example\noptions ndots:1\n");
+        // systemd-resolved's stub: a container gets what the stub asks.
+        std::fs::write(&own, "nameserver 127.0.0.53\nsearch lan.example\noptions edns0\n").unwrap();
+        std::fs::write(&stub, "nameserver 10.0.0.54\nsearch lan.example\n").unwrap();
+        assert!(dns.refresh_from(paths));
+        assert_eq!((dns.servers.clone(), dns.upstream(), dns.inherited().1.len()), (vec![[10, 0, 0, 54]], vec![[10, 0, 0, 54]], 0));
+        assert!(dns.on_host_network(&[], None, &[]).contains("127.0.0.53"));
+        // Only the machine's own: the agent asks it, a container can't.
+        std::fs::remove_file(&stub).unwrap();
+        assert!(dns.refresh_from(paths));
+        assert_eq!((&dns.servers[..], dns.upstream()), (&[][..], vec![[127, 0, 0, 53]]));
+        assert_eq!(dns.inherited().0, ["lan.example"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_host_without_a_usable_nameserver_still_resolves() {

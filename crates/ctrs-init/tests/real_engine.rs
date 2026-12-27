@@ -717,6 +717,54 @@ fn a_prune_removes_nothing_when_it_cannot_read_its_filter() {
     });
 }
 
+/// An engine that started before the network was up gave every container a
+/// public resolver from then on, and none the host's search domains. On the
+/// host's network its /etc/hosts and its name were missing too.
+#[test]
+fn containers_know_the_names_that_their_host_knows() {
+    in_namespaces("containers_know_the_names_that_their_host_knows", |daemon, scratch| {
+        let (resolv, hosts) = (scratch.join("resolv"), scratch.join("hosts"));
+        std::fs::write(&resolv, "").unwrap();
+        std::fs::write(&hosts, "127.0.0.1 localhost\n10.4.4.4 onhost.example\n").unwrap();
+        // With systemd it is a link to a file in /run, which is empty here.
+        if let Ok(link) = std::fs::read_link("/etc/resolv.conf") {
+            let file = Path::new("/etc").join(link);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::File::create(file).unwrap();
+        }
+        mount(resolv.to_str().unwrap(), "/etc/resolv.conf", "", libc::MS_BIND, "");
+        mount(hosts.to_str().unwrap(), "/etc/hosts", "", libc::MS_BIND, "");
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        a.ok("POST", "/networks/create", r#"{"Name":"own"}"#);
+        // What a file in a new container on `net` has.
+        let has = |file: &str, net: &str, more: &str| {
+            let host = format!(r#""NetworkMode":"{net}"{more}"#);
+            a.ok("POST", "/containers/create?name=c", &spec(&format!("while read -r l; do echo $l; done < {file} > /v/has"), "").replace(r#""NetworkMode":"none""#, &host));
+            a.ok("POST", "/containers/c/start", "");
+            a.ok("POST", "/containers/c/wait", "");
+            a.ok("DELETE", "/containers/c", "");
+            std::fs::read_to_string(Path::new(DATA).join("volumes/v/_data/has")).unwrap()
+        };
+        assert_eq!(has("/etc/resolv.conf", "bridge", ""), "nameserver 1.1.1.1\n");
+        let up = "search tail.example\nnameserver 127.0.0.1\nnameserver 192.0.2.53\n";
+        std::fs::write(&resolv, up).unwrap();
+        assert_eq!(has("/etc/resolv.conf", "bridge", ""), "nameserver 192.0.2.53\nsearch tail.example\n");
+        assert_eq!(has("/etc/resolv.conf", "own", ""), "nameserver 127.0.0.11\nsearch tail.example\noptions ndots:0\n");
+        assert_eq!(has("/etc/resolv.conf", "own", r#","DnsSearch":["."]"#), "nameserver 127.0.0.11\n");
+        assert_eq!(has("/etc/resolv.conf", "host", ""), up);
+        assert!(has("/etc/hosts", "host", "").contains("10.4.4.4 onhost.example"));
+        assert!(!has("/etc/hosts", "host", r#","ExtraHosts":["x:1.2.3.4"]"#).contains("onhost"));
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(has("/etc/hostname", "host", ""), name);
+        // The first line with a name is the one that counts.
+        let given = has("/etc/hosts", "bridge", r#","ExtraHosts":["host.docker.internal:10.1.2.3"]"#);
+        assert_eq!(given.lines().filter(|l| l.contains("host.docker.internal")).collect::<Vec<_>>(), ["10.1.2.3 host.docker.internal"], "{given}");
+        a.ok("DELETE", "/networks/own", "");
+        a.stop();
+    });
+}
+
 /// A port published on the host's network was taken by the engine before the
 /// program could open it. Docker drops it there, and says so.
 #[test]

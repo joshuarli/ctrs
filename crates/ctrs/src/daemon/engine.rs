@@ -1038,7 +1038,7 @@ pub(super) fn publishes(network_mode: &str) -> bool {
 }
 
 /// This machine's name, as the log drivers give it.
-fn host_name() -> String {
+pub(super) fn host_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into the buffer.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -3601,13 +3601,16 @@ impl Engine {
                 return Err(e);
             }
         }
-        // Every container can reach the Mac, as with Docker Desktop and OrbStack.
-        let mut hosts = vec![
-            format!("{}\thost.docker.internal host.ctrs.internal", super::ports::HOST_ADDR),
-            format!("{}\tgateway.docker.internal", super::ports::HOST_ADDR),
-        ];
-        hosts.extend(spec.extra_hosts.iter().cloned());
-        hosts.extend(links);
+        let mut hosts: Vec<String> = spec.extra_hosts.iter().cloned().chain(links).collect();
+        // Every container can reach the Mac, as with Docker Desktop and
+        // OrbStack, by the names that it gives nothing else (`--add-host`).
+        for names in [&["host.docker.internal", "host.ctrs.internal"][..], &["gateway.docker.internal"]] {
+            let named = |n: &str| hosts.iter().any(|l| l.split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(n)));
+            let free: Vec<&str> = names.iter().copied().filter(|n| !named(n)).collect();
+            if !free.is_empty() {
+                hosts.push(format!("{}\t{}", super::ports::HOST_ADDR, free.join(" ")));
+            }
+        }
         // Joining a host-network container is the host's namespace too: its
         // net.* sysctls would change the whole VM (or Linux host).
         let joined_host = joined_mode.is_some_and(|m| self.lock_networks().find(&m).is_some_and(|n| n.driver == "host"));

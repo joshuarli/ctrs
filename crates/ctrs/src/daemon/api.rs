@@ -3404,7 +3404,12 @@ pub(super) fn create(req: &Request, engine: &Engine) -> Result<Value, Error> {
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         masked_paths,
         readonly_paths,
-        hostname: body["Hostname"].as_str().unwrap_or_default().to_owned(),
+        hostname: match body["Hostname"].as_str().unwrap_or_default() {
+            // On a Linux host's network the machine's own name, as Docker's:
+            // the one that its /etc/hosts and its DNS know.
+            "" if cfg!(target_os = "linux") && network_mode == "host" => super::engine::host_name(),
+            name => name.to_owned(),
+        },
         stop_signal: Some(declared.stop_signal.as_str()).filter(|s| !s.is_empty()).map(signal),
         stop_timeout: body["StopTimeout"].as_i64(),
         healthcheck,
