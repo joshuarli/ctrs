@@ -49,7 +49,7 @@ Next: 289
 ### CTRS-285 · P3 · Decide whether to submit the Virtualization.framework draft
 
 - **Area:** upstream reporting
-- **Where:** https://github.com/joshuarli/ctrs/issues/25; `docs/decisions.md` CTRS-187
+- **Where:** https://github.com/joshuarli/ctrs/issues/25
 - **Problem:** The public issue holds a draft Apple Feedback report and says the owner decides whether to submit it. The reproduced platform behavior is historical and the issue body is mutable.
 - **Recommendation:** decision:CTRS-285/apple-feedback; review the exact draft and whether fresh platform evidence is needed before any external submission.
 - **Fix with:** none
