@@ -40,10 +40,10 @@ Work on everyday faults (stock Docker CLI, Compose, Linux hosts) stopped on the 
 
 **Open choices of the owner:**
 
-- May cancelled Mac checks be started again, and by whom?
-- CTRS-283: should `docker stop` wait until the container's files are on the disk, as in Docker, though that can take as long as the disk needs?
-- CTRS-284: should 32-bit programs run on Linux hosts? They fail now. Both tickets are in the TODO of branches 10 and 12.
-- May BuildKit's public image be pulled for the build tests? CTRS-278 and CTRS-279 wait for that, CTRS-281 for builds of several platforms.
+- Cancelled Mac checks: decision:CTRS-288/macos-check; the fleet's macOS hold applies.
+- CTRS-283 stop durability: decision:CTRS-283/stop-durability.
+- CTRS-284 Linux 32-bit support: decision:CTRS-284/linux-32-bit. Both tickets remain in the TODO of branches 10 and 12 and are not on main yet.
+- Public BuildKit image pull: decision:CTRS-287/buildkit-image. The live tests for CTRS-278, CTRS-279 and CTRS-281 need this separately; independent engineering can continue.
 
 #159 (CTRS-259) is another writer's and was left alone.
 
@@ -63,7 +63,7 @@ Deferred or excluded:
 
 - **Performance reopened by the owner (2026-12-18).** Prioritize sustained fleet workloads. CTRS-140, CTRS-191, CTRS-207 and CTRS-254 are done. Scored measurements need a quiet host: on m1-max they wait until no CI, correctness or qualification lane holds it. Further [Smol Studio](#smol-studio-headless-shootout) runs are not scheduled.
 - Kubernetes stays excluded.
-- Waiting on the owner: N-4 (public release). **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
+- N-4 public distribution: decision:CTRS-286/public-release, decision:CTRS-286/notarization and decision:CTRS-286/license-text. **CTRS-15 decided (coordinator, owner-delegated 2026-12-18): remove** the unused typed firewall policy, the crabtables adapter and its feature, and the h12tiny pilot. Both pilots were kept behind flags after negative or unqualified results, neither ships, and the handwritten `netlink.rs` and `http.rs` paths are the qualified ones. Their evidence stays in `docs/evidence/` and history. CTRS-214 is a fact of threadripper's kernel, not an engine defect.
 ## Campaign: Docker replacement compatibility
 
 ### Goal
@@ -758,6 +758,6 @@ a compatibility gap and is not scored.
 ## Later
 
 - N-5: qualify Rosetta on macOS 15 when available.
-- N-4: owner decides public release, notarization and the license-text question; the guest kernel source offer must accompany distributions.
+- N-4: decision:CTRS-286/public-release, decision:CTRS-286/notarization and decision:CTRS-286/license-text; the guest kernel source offer must accompany distributions.
 - CTRS-21 follow-up: investigate unexplained daemon deaths when a surviving crash or Apple evidence is available.
 - CTRS-17 follow-up: qualify vzNAT after the Local Network grant.
