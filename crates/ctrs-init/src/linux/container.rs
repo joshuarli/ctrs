@@ -2293,6 +2293,17 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             fail("no-new-privileges", io::Error::last_os_error());
         }
     }
+    // As runc does, the program gets its three streams and nothing that this
+    // process has open or was itself given. Before the filter, which a
+    // custom profile may keep from allowing it.
+    // SAFETY: marks descriptors; none is closed before the exec.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) } != 0 {
+        let e = io::Error::last_os_error();
+        // Linux before 5.11 cannot: its programs start with them.
+        if !matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            fail("descriptors", e);
+        }
+    }
     // While still root with CAP_SYS_ADMIN, which installing a filter needs.
     // Without the default profile the host boundary stays: vsock is not
     // namespaced, and privileges inside the VM are no reason to reach the host.

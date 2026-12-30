@@ -1297,6 +1297,31 @@ fn an_exec_ends_although_a_program_it_started_runs_on() {
     });
 }
 
+/// Without `-i` a program had /dev/null open once more beside its stdin, and
+/// it was given what the engine had been given.
+#[test]
+fn a_program_has_no_descriptors_but_its_streams() {
+    in_namespaces("a_program_has_no_descriptors_but_its_streams", |daemon, scratch| {
+        let a = Engine::start(daemon, scratch, "a");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        // Its shell reads the directory through one of its own, 3.
+        let list = "cd /proc/self/fd; echo open: * end";
+        a.ok("POST", "/containers/create?name=once", &spec(list, ""));
+        a.ok("POST", "/containers/once/start", "");
+        a.ok("POST", "/containers/once/wait", "");
+        let log = a.ok("GET", "/containers/once/logs?stdout=1", "");
+        assert!(log.contains("open: 0 1 2 3 end"), "{log}");
+        a.ok("POST", "/containers/create?name=web", &spec("exec sleep 300", ""));
+        a.ok("POST", "/containers/web/start", "");
+        let made = a.ok("POST", "/containers/web/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{list}"],"AttachStdout":true}}"#));
+        let id = made.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+        let said = a.ok("POST", &format!("/exec/{id}/start"), r#"{"Detach":false}"#);
+        assert!(said.contains("open: 0 1 2 3 end"), "{said}");
+        a.ok("DELETE", "/containers/web?force=1", "");
+        a.stop();
+    });
+}
+
 /// dockerode takes another code than Docker's 200 for a failure, so its
 /// `network.connect` and `disconnect` failed though they had been done.
 #[test]
