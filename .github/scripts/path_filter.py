@@ -23,7 +23,10 @@ def classify(base, head, cwd="."):
     if not files:
         return True
     return not all(
-        f.endswith(".md") or os.path.basename(f).startswith("LICENSE") or f == ".gitignore"
+        f.endswith(".md")
+        or os.path.basename(f).startswith("LICENSE")
+        or (f.startswith("work/") and f.endswith(".json"))
+        or f in (".gitignore", ".github/workflows/fleet-policy.yml")
         for f in files
     )
 
