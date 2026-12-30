@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-281"
+  },
+  "title": "The engine reports no containerd image store",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`docker info --format '{{.DriverStatus}}'` prints `[]`, where Docker's containerd store has `[[driver-type io.containerd.snapshotter.v1]]`. Crabc's CI looks for it before it relies on image ids that are manifest digests, which ctrs has. buildx goes by it too: it refuses `--load` of several platforms or attestations from its docker-container driver, although `docker load` has kept such an image whole since CTRS-33. Where: crates/ctrs/src/daemon/api.rs (`info`).",
+  "recommendation": "Report it, once builds of several platforms, with attestations and with `--output type=oci` have been run with the real buildx and BuildKit on both drivers: buildx asks a containerd store for more than it asks ctrs now.",
+  "scope": [
+    "crates/ctrs/src/daemon/api.rs"
+  ]
+}

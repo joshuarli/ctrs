@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-263"
+  },
+  "title": "Confirm on a Mac that the disk image shrinks to the used space",
+  "priority": "P2",
+  "state": "open",
+  "problem": "ext4 marks a block group as trimmed once it is through it, so blocks freed in the group meanwhile were skipped by every later trim. The agent now trims every group again at most once an hour. That was shown on ext4 on a Linux loop device, not on `data.img` under Virtualization.framework, whose failed or dropped discards could also leave blocks in a marked group. Where: crates/ctrs-init/src/linux/trim.rs (`EVERY_GROUP`).",
+  "recommendation": "Delete images and build caches on a Mac while a trim runs, wait for the log line `trim went over all`, and compare the image's size with the used space. Measure how long that trim takes on a large disk. Moving ext4's mark to before the group's discards, in a kernel patch, would close the gap at its source.",
+  "scope": [
+    "crates/ctrs-init/src/linux/trim.rs"
+  ]
+}

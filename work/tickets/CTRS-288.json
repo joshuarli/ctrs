@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-288"
+  },
+  "title": "Resolve the cancelled macOS check after the fleet hold",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The handoff asks who may restart a cancelled hosted Mac check. The check on #194 was cancelled and its CI evidence failed; the fleet currently defers macOS-only qualification. Where: `docs/roadmap.md` handoff; pull request #194.",
+  "recommendation": "decision:CTRS-288/macos-check. Preserve the hold and qualify the exact candidate only when an appropriate Mac and the applicable authority are available.",
+  "scope": [
+    "docs/roadmap.md"
+  ],
+  "decision_ids": [
+    "CTRS-288/macos-check"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-278"
+  },
+  "title": "`docker build --pull` keeps the base image that is here",
+  "priority": "P2",
+  "state": "open",
+  "problem": "`--pull` has BuildKit ask the registry for a tag's digest again, and BuildKit asks the mirror first, which answers with the image that is here. A newer base image is never fetched, and nothing says so. Found by reading; not tried with BuildKit. Where: crates/ctrs/src/daemon/mirror.rs (`find`), crates/ctrs/src/daemon/builder.rs (`Options::argv`), crates/ctrs/src/daemon/buildgrpc.rs (`plan_exports`).",
+  "recommendation": "Note `image-resolve-mode=pull` from the classic query and the solve's frontend attributes with the build's `Reading`. While only such builds run, answer a tag with 404, so that BuildKit goes on to the registry with the client's login; beside other builds, do so for images that were pulled and serve the ones only made here. First see with the real BuildKit that `docker build --pull` gives a changed tag's old image.",
+  "scope": [
+    "crates/ctrs/src/daemon/mirror.rs",
+    "crates/ctrs/src/daemon/builder.rs",
+    "crates/ctrs/src/daemon/buildgrpc.rs"
+  ]
+}
