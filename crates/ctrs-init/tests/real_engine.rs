@@ -517,6 +517,33 @@ fn what_sets_no_limit_needs_no_controller() {
     });
 }
 
+/// A command that runs in a budget starts containers in the same budget.
+#[test]
+fn a_cgroup_parent_with_processes_takes_containers_without_limits() {
+    in_namespaces("a_cgroup_parent_with_processes_takes_containers_without_limits", |daemon, scratch| {
+        let budget = Path::new("/sys/fs/cgroup/ctrs-real-budget");
+        std::fs::create_dir_all(budget).unwrap();
+        let mut command = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(budget.join("cgroup.procs"), command.id().to_string()).unwrap();
+        let a = Engine::start(daemon, scratch, "ctrs-real-budgets");
+        a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
+        let under = |limits: &str| spec("exec sleep 60", "").replace("\"NetworkMode\"", &format!("\"CgroupParent\":\"ctrs-real-budget\",{limits}\"NetworkMode\""));
+        a.ok("POST", "/containers/create?name=free", &under(""));
+        a.ok("POST", "/containers/free/start", "");
+        assert_eq!(programs(budget), 2);
+        a.ok("POST", "/containers/create?name=limited", &under("\"Memory\":67108864,"));
+        let (status, why) = a.request("POST", "/containers/limited/start", b"").unwrap();
+        assert!(status >= 400 && why.contains("cgroup parent ctrs-real-budget has processes of its own"), "{status} {why}");
+        for name in ["free", "limited"] {
+            a.ok("DELETE", &format!("/containers/{name}?force=1"), "");
+        }
+        a.stop();
+        command.kill().unwrap();
+        command.wait().unwrap();
+        std::fs::remove_dir(budget).unwrap();
+    });
+}
+
 /// The agent was killed while an exec began in a container that a commit had
 /// paused: the program stood still with the agent's connection open, so the
 /// engine waited for the agent's answers for good, with every request.

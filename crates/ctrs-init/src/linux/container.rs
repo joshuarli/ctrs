@@ -392,17 +392,15 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
         make_cgroup_parent(Path::new(CGROUP_ROOT), parent).map_err(cleanup)?;
     }
     let _ = fs::create_dir(&cgroup);
-    if spec.limits != ctrs_proto::Limits::default() {
-        super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(|e| {
-            cleanup(match &host.cgroup_parent {
-                Some(parent) if has_processes(&Path::new(CGROUP_ROOT).join(parent)) => {
-                    io::Error::new(e.kind(), format!("{e} (cgroup parent {parent} has processes of its own, so a container under it can have no limits)"))
-                }
-                _ => e,
-            })
-        })?;
-    }
-    super::hostopts::apply_device_io(&cgroup, &host.device_io).map_err(cleanup)?;
+    let limited = if spec.limits == ctrs_proto::Limits::default() { Ok(()) } else { super::cgroup::apply_limits(&cgroup, &spec.limits) };
+    limited.and_then(|()| super::hostopts::apply_device_io(&cgroup, &host.device_io)).map_err(|e| {
+        cleanup(match &host.cgroup_parent {
+            Some(parent) if has_processes(&Path::new(CGROUP_ROOT).join(parent)) => {
+                io::Error::new(e.kind(), format!("{e} (cgroup parent {parent} has processes of its own, so a container under it can have no limits)"))
+            }
+            _ => e,
+        })
+    })?;
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
@@ -2816,6 +2814,7 @@ mod tests {
         }
         super::make_cgroup_parent(&root, "jobs/budget").unwrap();
         super::make_cgroup_parent(&root, "jobs/new").unwrap();
+        super::make_cgroup_parent(&root, "jobs/budget/part").unwrap();
         let hands_down = ["", "jobs", "jobs/budget", "jobs/new"].map(|dir| root.join(dir).join("cgroup.subtree_control").exists());
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(hands_down, [true, true, false, true]);
