@@ -1306,20 +1306,17 @@ fn a_program_has_no_descriptors_but_its_streams() {
         a.ok_with("POST", "/images/create?fromSrc=-&repo=shell", &shell());
         // Its shell reads the directory through one of its own, 3.
         let list = "cd /proc/self/fd; echo open: * end";
-        a.ok("POST", "/containers/create?name=web", &spec(&format!("{list}; exec sleep 300"), ""));
+        a.ok("POST", "/containers/create?name=once", &spec(list, ""));
+        a.ok("POST", "/containers/once/start", "");
+        a.ok("POST", "/containers/once/wait", "");
+        let log = a.ok("GET", "/containers/once/logs?stdout=1", "");
+        assert!(log.contains("open: 0 1 2 3 end"), "{log}");
+        a.ok("POST", "/containers/create?name=web", &spec("exec sleep 300", ""));
         a.ok("POST", "/containers/web/start", "");
         let made = a.ok("POST", "/containers/web/exec", &format!(r#"{{"Cmd":["/bin/sh","-c","{list}"],"AttachStdout":true}}"#));
         let id = made.split("\"Id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
         let said = a.ok("POST", &format!("/exec/{id}/start"), r#"{"Detach":false}"#);
         assert!(said.contains("open: 0 1 2 3 end"), "{said}");
-        let started = Instant::now();
-        let log = loop {
-            let log = a.ok("GET", "/containers/web/logs?stdout=1", "");
-            if log.contains("open: ") { break log; }
-            assert!(started.elapsed() < WAIT, "it said nothing");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(log.contains("open: 0 1 2 3 end"), "{log}");
         a.ok("DELETE", "/containers/web?force=1", "");
         a.stop();
     });

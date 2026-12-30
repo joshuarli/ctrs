@@ -292,7 +292,8 @@ Verify their checksums before installing them. The binaries need a host with:
 
 - a kernel with clone3, cgroup v2, overlayfs, and nf_tables/rtnetlink
   (roughly 5.3+; the agent hand-encodes its netlink/nftables messages —
-  no external `nft`/`ip` helpers needed);
+  no external `nft`/`ip` helpers needed). Before 5.11 a container's
+  programs also get the descriptors that the agent was started with;
 - root, or a delegated cgroup v2 subtree plus `CAP_SYS_ADMIN`-class
   capabilities — the agent runs as root on the host kernel and owns the
   container namespaces; nothing sandboxed is supported;
