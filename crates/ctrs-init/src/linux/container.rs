@@ -389,13 +389,18 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
     }
     let mut host = parsed.map_err(cleanup)?;
     if let Some(parent) = &host.cgroup_parent {
-        make_cgroup_parent(parent).map_err(cleanup)?;
+        make_cgroup_parent(Path::new(CGROUP_ROOT), parent).map_err(cleanup)?;
     }
     let _ = fs::create_dir(&cgroup);
-    if spec.limits != ctrs_proto::Limits::default() {
-        super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
-    }
-    super::hostopts::apply_device_io(&cgroup, &host.device_io).map_err(cleanup)?;
+    let limited = if spec.limits == ctrs_proto::Limits::default() { Ok(()) } else { super::cgroup::apply_limits(&cgroup, &spec.limits) };
+    limited.and_then(|()| super::hostopts::apply_device_io(&cgroup, &host.device_io)).map_err(|e| {
+        cleanup(match &host.cgroup_parent {
+            Some(parent) if has_processes(&Path::new(CGROUP_ROOT).join(parent)) => {
+                io::Error::new(e.kind(), format!("{e} (cgroup parent {parent} has processes of its own, so a container under it can have no limits)"))
+            }
+            _ => e,
+        })
+    })?;
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
@@ -730,15 +735,26 @@ pub fn kill_others(p: &Process) {
 /// Where cgroup v2 is mounted, the root `--cgroup-parent` is relative to.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// Whether a cgroup has processes of its own. The hierarchy's true root,
+/// which has no cgroup.type, may have them and hand out controllers.
+fn has_processes(dir: &Path) -> bool {
+    dir.join("cgroup.type").exists() && fs::read_to_string(dir.join("cgroup.procs")).is_ok_and(|p| !p.is_empty())
+}
+
 /// Makes `--cgroup-parent`'s cgroups, each passing the controllers a
-/// container's limits need on to the next.
-fn make_cgroup_parent(parent: &str) -> io::Result<()> {
+/// container's limits need on to the next. One that has processes of its own
+/// passes none on: the kernel refuses memory and io there, and with cpu or
+/// pids alone no process could enter a cgroup under it (EOPNOTSUPP).
+fn make_cgroup_parent(root: &Path, parent: &str) -> io::Result<()> {
     let enable = |dir: &Path| {
+        if has_processes(dir) {
+            return;
+        }
         for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
             let _ = fs::write(dir.join("cgroup.subtree_control"), c);
         }
     };
-    let mut dir = PathBuf::from(CGROUP_ROOT);
+    let mut dir = root.to_owned();
     for part in parent.split('/') {
         enable(&dir);
         dir.push(part);
@@ -2795,6 +2811,25 @@ fn cwd_failed(report: RawFd, cwd: &CStr, e: &io::Error) -> ! {
 #[cfg(test)]
 mod tests {
     use ctrs_proto::{Limits, Msg, Net, decode, encode_run, run_flags};
+
+    /// A command that ran in a budget started a container in the same cgroup:
+    /// "clone3: Not supported". See `make_cgroup_parent`.
+    #[test]
+    fn a_cgroup_parent_with_processes_hands_no_controllers_down() {
+        let root = std::env::temp_dir().join(format!("ctrs-cgroups-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("jobs/budget")).unwrap();
+        std::fs::write(root.join("cgroup.procs"), "1\n").unwrap();
+        for (dir, processes) in [("jobs", ""), ("jobs/budget", "42\n")] {
+            std::fs::write(root.join(dir).join("cgroup.type"), "domain\n").unwrap();
+            std::fs::write(root.join(dir).join("cgroup.procs"), processes).unwrap();
+        }
+        super::make_cgroup_parent(&root, "jobs/budget").unwrap();
+        super::make_cgroup_parent(&root, "jobs/new").unwrap();
+        super::make_cgroup_parent(&root, "jobs/budget/part").unwrap();
+        let hands_down = ["", "jobs", "jobs/budget", "jobs/new"].map(|dir| root.join(dir).join("cgroup.subtree_control").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(hands_down, [true, true, false, true]);
+    }
 
     #[test]
     fn a_networks_lines_of_etc_hosts_come_and_go_with_it() {
