@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-As of 2026-12-18, but for the handoff below. Tickets are in [TODO.md](../TODO.md); `#N` is a GitHub issue.
+As of 2026-12-18, but for the handoff below. Tickets are in [work/tickets](../work/tickets); `#N` is a GitHub issue.
 
 ### Handoff, 2026-12-27
 
@@ -577,7 +577,7 @@ Use dedicated owned roots, sockets, containers and builders. Do not touch shared
 
 ### Reference
 
-[Benchmark harness](../bench/native/README.md), [performance evidence](evidence/native-performance.md), [decisions](decisions.md), [W12 and W13 evidence](evidence/native-w12-w13-2026-11-18.md), [reconciliation](evidence/main-reconciliation-2026-11-23.md), and [TODO.md](../TODO.md). Historical progress and raw artifacts that were deleted require remeasurement; Git retains the earlier written record.
+[Benchmark harness](../bench/native/README.md), [performance evidence](evidence/native-performance.md), [decisions](decisions.md), [W12 and W13 evidence](evidence/native-w12-w13-2026-11-18.md), [reconciliation](evidence/main-reconciliation-2026-11-23.md), and [work/tickets](../work/tickets). Historical progress and raw artifacts that were deleted require remeasurement; Git retains the earlier written record.
 
 #### Existing workloads
 

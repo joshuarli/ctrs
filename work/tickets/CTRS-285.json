@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-285"
+  },
+  "title": "Decide whether to submit the Virtualization.framework draft",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The public issue holds a draft Apple Feedback report and says the owner decides whether to submit it. The reproduced platform behavior is historical and the issue body is mutable. Where: https://github.com/joshuarli/ctrs/issues/25; `docs/decisions.md` CTRS-187.",
+  "recommendation": "decision:CTRS-285/apple-feedback; review the exact draft and whether fresh platform evidence is needed before any external submission.",
+  "scope": [
+    "docs/decisions.md"
+  ],
+  "decision_ids": [
+    "CTRS-285/apple-feedback"
+  ]
+}

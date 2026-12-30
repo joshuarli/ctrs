@@ -1,0 +1,22 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-286"
+  },
+  "title": "Resolve the public distribution choices",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Public release, macOS notarization and license-text disposition remain owner choices. A distribution must accompany the guest kernel with its source offer. Where: `docs/roadmap.md` N-4; `docs/decisions.md` CTRS-22.",
+  "recommendation": "decision:CTRS-286/public-release, decision:CTRS-286/notarization and decision:CTRS-286/license-text. Qualify the exact candidate and distribution contents separately.",
+  "scope": [
+    "docs/roadmap.md",
+    "docs/decisions.md"
+  ],
+  "decision_ids": [
+    "CTRS-286/public-release",
+    "CTRS-286/notarization",
+    "CTRS-286/license-text"
+  ]
+}

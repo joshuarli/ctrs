@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-287"
+  },
+  "title": "Decide the public BuildKit image pull for qualification",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Their real BuildKit qualification requires a public image pull whose exact image and bounded test scope need authorization. Where: `docs/roadmap.md` handoff; CTRS-278, CTRS-279 and CTRS-281.",
+  "recommendation": "decision:CTRS-287/buildkit-image. Continue independent engineering without the live pull.",
+  "scope": [
+    "docs/roadmap.md"
+  ],
+  "decision_ids": [
+    "CTRS-287/buildkit-image"
+  ]
+}

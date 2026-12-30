@@ -222,7 +222,7 @@ with 0018.
 
 **Landing 0018 needs guest-asset scope.** The patch is written and proven
 but is not part of lane D30's change (`crates/`, `tests/`, `docs/`,
-`TODO.md`); it waits at `guest/kernel/patches/0018-fuse-virtiofs-keep-file-owner.patch`
+`work/tickets/`); it waits at `guest/kernel/patches/0018-fuse-virtiofs-keep-file-owner.patch`
 for a lane that may rebuild the kernel. Until that build, `tests/bind-owner.sh`
 fails, which is the reproduction. One trade-off belongs to that decision:
 an inode that only root has looked at stays root's until a user looks at

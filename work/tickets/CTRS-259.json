@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-259"
+  },
+  "title": "Isolate guest-local named-volume overwrite costs",
+  "priority": "P1",
+  "state": "open",
+  "problem": "The 1,000-file overwrite probe measured a 1.289 paired ratio on an ext4 named volume. The cost split between guest filesystem work, virtual block transport and APFS remains unknown. Where: docs/evidence/smol-studio-macos-m1-followup-2026-12-18.md §3.2.",
+  "recommendation": "Use the truncation profile in the native performance roadmap. Trace guest ext4 allocation and virtio requests on a real build that rewrites existing files, then test coalescing only if it preserves truncation, ordering, Fsync and recovery. Compare the candidate with the same fleet build and durable SQLite transactions.",
+  "scope": [
+    "docs/evidence/smol-studio-macos-m1-followup-2026-12-18.md"
+  ]
+}
