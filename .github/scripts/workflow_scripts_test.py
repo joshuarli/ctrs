@@ -48,6 +48,16 @@ class ClassifyTest(unittest.TestCase):
         head = self._commit("docs")
         self.assertFalse(path_filter.classify(self.base, head, cwd=self.repo))
 
+    def test_ticket_with_docs_is_not_code(self):
+        (self.repo / "work/tickets").mkdir(parents=True)
+        (self.repo / "work/tickets/AB-1.json").write_text("{}\n", encoding="utf-8")
+        (self.repo / "README.md").write_text("# more\n", encoding="utf-8")
+        head = self._commit("ticket")
+        self.assertFalse(path_filter.classify(self.base, head, cwd=self.repo))
+        (self.repo / "work/tickets/tool.py").write_text("x\n", encoding="utf-8")
+        head = self._commit("tool")
+        self.assertTrue(path_filter.classify(self.base, head, cwd=self.repo))
+
     def test_source_change_is_code(self):
         (self.repo / "code.rs").write_text("y\n", encoding="utf-8")
         head = self._commit("code")
