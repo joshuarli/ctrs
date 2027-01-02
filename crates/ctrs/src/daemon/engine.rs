@@ -1969,9 +1969,16 @@ impl Engine {
         Ok(engine)
     }
 
+    /// The VM's place, without one that died.
+    fn link(&self) -> MutexGuard<'_, Option<Arc<VmLink>>> {
+        let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        link.take_if(|vm| vm.is_lost());
+        link
+    }
+
     /// The running VM, booting it first if it is asleep (about 0.1 s).
     pub fn vm(&self) -> io::Result<Arc<VmLink>> {
-        let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        let mut link = self.link();
         if let Some(vm) = link.as_ref() {
             return Ok(vm.clone());
         }
@@ -2166,7 +2173,7 @@ impl Engine {
 
     /// The VM if it is awake; never boots it.
     fn awake(&self) -> Option<Arc<VmLink>> {
-        self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.link().clone()
     }
 
     /// Whether the guest has every event. A sleeping VM has nothing
@@ -2281,7 +2288,7 @@ impl Engine {
 
     /// Powers the VM off if nothing runs in it. True if it went to sleep.
     fn sleep_if_idle(&self) -> bool {
-        let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        let mut link = self.link();
         // Check under the lock: a request may have woken it. A copy counts
         // itself before it takes the VM, which needs this lock.
         let idle = !self.in_use();
@@ -2760,7 +2767,7 @@ impl Engine {
                 Some(e) => self.volume_data_kept(name, left, e, measuring),
             },
             Event::Pressure => self.grow_memory(),
-            Event::Lost => {
+            Event::Lost(lost) => {
                 let mut st = self.lock();
                 #[cfg(target_os = "macos")]
                 if let Some(watcher) = self.fs_events.get() { watcher.clear(); }
@@ -2798,14 +2805,18 @@ impl Engine {
                 drop(st);
                 drop(closed);
                 self.changed.notify_all();
+                // Its containers have ended, so the next VM may boot. Whoever
+                // locks the link next drops this one: it can't wait here for a
+                // request that has the lock and waits for this thread.
+                lost.store(true, std::sync::atomic::Ordering::SeqCst);
                 if !self.expected_vm_stop.load(std::sync::atomic::Ordering::SeqCst) {
                     crate::diag::error!("the VM stopped unexpectedly; the next request boots a new one");
                     if let Some(tail) = vm_console_tail(self.store.root()) {
                         crate::diag::error!("the guest console tail", tail = tail);
                     }
-                    // A crashed VM: forget it, so the next request boots a fresh one.
+                    // Free what it held now, if nobody has the lock.
                     if let Ok(mut link) = self.link.try_lock() {
-                        *link = None;
+                        link.take_if(|vm| vm.is_lost());
                     }
                     // After that: requests meet the dead one until then.
                     self.save();
@@ -2847,8 +2858,7 @@ impl Engine {
     /// Instance-scoped: only ever this engine's own VM. Available only
     /// under CTRS_TEST_VM_CRASH=1 (see daemon::run's signal handler).
     pub fn crash_vm_for_test(&self) {
-        let link = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(vm) = link.as_ref() {
+        if let Some(vm) = self.link().as_ref() {
             vm.crash_for_test();
         } else {
             crate::diag::warn!("test hook: no VM to crash");
@@ -6990,6 +7000,59 @@ mod record_compat_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A request that looked for the VM as it died left the dead one in place,
+    /// and every later request failed on its closed connection.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_guest_is_forgotten_while_a_request_looks_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if !ctrs_vmm::Vm::is_supported() {
+            assert!(std::env::var_os("CI").is_none(), "needs root for /run");
+            eprintln!("skipped: needs root for /run");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ctrs-lost-link-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = engine(&root);
+        let agent = root.join("agent");
+        std::fs::write(&agent, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let vm = ctrs_vmm::Vm::start(ctrs_vmm::Config {
+            cpus: 1,
+            memory_mib: 0,
+            kernel: Default::default(),
+            initrd: agent,
+            cmdline: String::new(),
+            console: None,
+            agent_port: ctrs_proto::HOST_PORT,
+            disk: None,
+            share: None,
+            rosetta_tag: None,
+            nat_mac: None,
+            env: Vec::new(),
+        })
+        .unwrap();
+        let (conn, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = std::fs::File::from(std::os::fd::OwnedFd::from(conn));
+        let (handled, wait) = std::sync::mpsc::channel();
+        let me = engine.clone();
+        let link = super::VmLink::new(vm, conn, ctrs_proto::PROTOCOL, move |ev| {
+            me.on_event(ev);
+            let _ = handled.send(());
+        })
+        .unwrap();
+        *engine.link.lock().unwrap() = Some(std::sync::Arc::new(link));
+        assert!(engine.is_awake());
+
+        let request = engine.link.lock().unwrap();
+        drop(guest);
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(request);
+        assert!(!engine.is_awake(), "the dead VM is still in use");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The VM or a Linux host's agent died: no `Exited` comes for its
     /// containers, and `--rm` ones stayed listed, with their names taken.
     #[test]
@@ -7010,7 +7073,7 @@ mod record_compat_tests {
             std::thread::spawn(move || engine.wait(&id, "removed"))
         };
         std::thread::sleep(Duration::from_millis(100));
-        engine.on_event(Event::Lost);
+        engine.on_event(Event::Lost(&std::sync::atomic::AtomicBool::new(false)));
         for _ in 0..100 {
             if engine.lock().containers.is_empty() {
                 break;

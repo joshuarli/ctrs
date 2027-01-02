@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(target_os = "macos")]
@@ -56,8 +56,9 @@ pub enum Event<'a> {
     VolumeRemoved { name: &'a str, error: Option<&'a str>, left: &'a str, measuring: bool },
     /// The guest is short of memory right now.
     Pressure,
-    /// The connection is gone: the VM stopped.
-    Lost,
+    /// The connection is gone: the VM stopped. Set it once a new VM may take
+    /// its place, for [`VmLink::is_lost`].
+    Lost(&'a AtomicBool),
 }
 
 /// The connection a process's output came on.
@@ -86,6 +87,7 @@ pub struct VmLink {
     connector: ctrs_vmm::Connector,
     /// The protocol the agent said it speaks in its `Hello`.
     agent_protocol: u16,
+    lost: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for VmLink {
@@ -240,6 +242,8 @@ impl VmLink {
         let slot = usage.clone();
         let removals = Arc::new(Mutex::new(Removals::default()));
         let removing = removals.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let over = lost.clone();
         std::thread::Builder::new().name("ctrs-vm-reader".into()).spawn(move || {
             let mut frame = Vec::with_capacity(64 * 1024);
             while read_frame(&mut reader, &mut frame).is_ok() {
@@ -309,7 +313,7 @@ impl VmLink {
                 let _ = slot.send(Reply::Error("the VM stopped".into()));
             }
             wins.lose();
-            on_event(Event::Lost);
+            on_event(Event::Lost(&over));
             let cut_short = lock_removals(&removing).unanswered.take().unwrap_or_default();
             for name in &cut_short {
                 on_event(Event::VolumeRemoved { name, error: Some("the guest agent stopped before it answered"), left: name, measuring: false });
@@ -325,7 +329,13 @@ impl VmLink {
             connector: vm.connector(),
             _vm: Mutex::new(vm),
             agent_protocol,
+            lost,
         })
+    }
+
+    /// Whether the VM stopped and [`Event::Lost`] has been dealt with.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     /// Test-only: stops this VMs VM abruptly (Apple's `stop`, not an
