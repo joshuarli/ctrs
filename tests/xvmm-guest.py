@@ -11,12 +11,15 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
 
 def receive(stream: socket.socket) -> tuple[int, bytes]:
     header = stream.recv(4, socket.MSG_WAITALL)
+    if len(header) != 4:
+        raise EOFError('guest closed before a frame')
     size, = struct.unpack('<I', header)
     if not 2 <= size <= 65536:
         raise ValueError(f'unexpected frame size {size}')
@@ -203,6 +206,7 @@ if __name__ == '__main__':
     parser.add_argument('--image')
     parser.add_argument('--worker', type=Path, help='macOS directory containing su-exec.c and offline GCC APKs')
     options = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if options.engine and not options.image:
         options.image = 'alpine:3.21'
     if options.image and (not options.engine or options.image.startswith('-')):

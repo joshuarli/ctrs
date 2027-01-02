@@ -3,7 +3,9 @@ import argparse
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
+import sys
 import tempfile
 import uuid
 
@@ -92,4 +94,5 @@ if __name__ == '__main__':
     parser.add_argument('image')
     parser.add_argument('--maximum', type=int, choices=(1000, 10000, 100000), default=1000)
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     measure(args.root.resolve(strict=True), args.image, args.maximum)

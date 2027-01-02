@@ -46,9 +46,21 @@ fn verify(volume: &Value, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn verify_mount(container: &Value, name: &str, readonly: bool) -> io::Result<()> {
+    let Some([mount]) = container["Mounts"].as_array().map(Vec::as_slice) else {
+        return Err(io::Error::other("workspace image must have no additional volume mounts"));
+    };
+    if mount["Type"] != "volume" || mount["Name"] != name || mount["Destination"] != "/workspace"
+        || mount["Driver"] != "local" || mount["RW"] != !readonly {
+        return Err(io::Error::other("workspace mount does not match the requested volume and access mode"));
+    }
+    Ok(())
+}
+
 fn with_mount(image: &str, volume: &str, readonly: bool, transfer: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
     let spec = json!({
         "Image": image, "Cmd": ["/bin/false"], "NetworkDisabled": true,
+        "Labels": {(LABEL): volume},
         "HostConfig": {"NetworkMode": "none", "Mounts": [{
             "Type": "volume", "Source": volume, "Target": "/workspace",
             "ReadOnly": readonly, "VolumeOptions": {"NoCopy": true}
@@ -57,7 +69,12 @@ fn with_mount(image: &str, volume: &str, readonly: bool, transfer: impl FnOnce(&
     let created = api("POST", "/containers/create", Some(&spec))?;
     let id = created["Id"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| io::Error::other("invalid workspace container ID"))?;
-    let result = transfer(&format!("/containers/{id}/archive?path=/workspace"));
+    let result = (|| {
+        let inspected = api("GET", &format!("/containers/{id}/json"), None)?;
+        verify_mount(&inspected, volume, readonly)?;
+        verify(&api("GET", &format!("/volumes/{volume}"), None)?, volume)?;
+        transfer(&format!("/containers/{id}/archive?path=/workspace"))
+    })();
     let cleanup = api("DELETE", &format!("/containers/{id}?v=1"), None);
     if let Err(e) = cleanup {
         return Err(io::Error::other(format!("{}remove stopped workspace container {id}: {e}",
@@ -129,6 +146,17 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_overlapping_mounts_and_unexpected_write_access() {
+        let mount = json!({"Type":"volume","Name":"stage","Destination":"/workspace","Driver":"local","RW":false});
+        let mut c = json!({"Mounts":[mount]});
+        verify_mount(&c, "stage", true).unwrap();
+        assert!(verify_mount(&c, "other", true).is_err());
+        assert!(verify_mount(&c, "stage", false).is_err());
+        c["Mounts"].as_array_mut().unwrap().push(json!({"Destination":"/workspace/nested"}));
+        assert!(verify_mount(&c, "stage", true).is_err());
+    }
 
     #[test]
     fn refuse_redirected_volumes_and_invalid_names() {
