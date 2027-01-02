@@ -141,3 +141,27 @@ covers the loss of a VM and its engine, not of the host: data the guest synced
 was in the host's page cache. The web app has not run on KVM. None of this
 qualifies firewall rules, a trust boundary or a sparse disk that fills its
 host. No live VM memory or open connections are cloned.
+
+## Linux ARM64 KVM on a Mac
+
+XVMM's arm64 KVM cases need a Linux ARM64 host. On 2027-01-02 an Apple M5 Max
+with macOS 27.3 supplied one as a VM, with hardware nesting and no CPU
+emulation. XVMM itself did not run: at bcd151f it has no arm64 KVM backend.
+
+- Outer guest: Virtualization.framework, two vCPUs, 2 GiB, Alpine 3.25.1 and
+  its 7.3.9-0-virt kernel. `/dev/kvm` was present, and KVM reported nVHE mode,
+  a GICv3 and no GICv2 emulation.
+- Inner guest: the official Firecracker v1.19.0 ARM64 binary, sha256 of the
+  archive `73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d`,
+  booted the `vmlinux-6.1.155.aarch64` fixture with one vCPU and 256 MiB to
+  userspace, then restarted and exited 0. The inner boot took about 0.2 s.
+
+To repeat it, set `isNestedVirtualizationEnabled` on
+`VZGenericPlatformConfiguration` where `isNestedVirtualizationSupported` is
+true, and sign the launcher with the virtualization entitlement.
+`VZLinuxBootLoader` needs the raw kernel `Image`: Alpine's `vmlinuz-virt` is an
+EFI zboot file with the gzip data at the offset and size in its header.
+
+This shows that functional arm64 KVM tests can run here. Nested results say
+nothing about bare-metal speed, and the GIC and cache details differ from a
+server host. Keep them apart from XVMM's native arm64 score.

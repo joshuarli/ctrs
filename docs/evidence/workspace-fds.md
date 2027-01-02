@@ -62,6 +62,20 @@ The Rust difference is within the spread. The last row leaves out the one
 import of the dependencies, and its live-bind arm also bound them. Keep
 dependencies out of the workspace.
 
+## First fleet build
+
+The [rg](https://github.com/laputa-systems/rg) fork's `make linux` is the first
+build to choose staged workspaces. It builds the release's static ARM64 Linux
+binary, with PCRE2, from a copy of the checked-out commit. On 2027-01-02, with
+the ctrs of 81cca2b2, a build from a workspace added one descriptor to the VM
+helper. A build from a live bind took it from 51 to 2389. With the same cache
+paths both gave the same binary, sha256 `ff92c184…`.
+
+After the live-bind build the helper still held 1635 descriptors, and later 870,
+so it does release some over time. The first workspace build took 102 s and a
+second, with its cache volume, 64 s, on a busy host. A build stopped with
+SIGTERM left no container and no workspace volume.
+
 ## Full guest disk
 
 `tests/xvmm-guest.xsh` without `--worker` fills a small guest disk and updates a
