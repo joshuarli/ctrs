@@ -25,10 +25,11 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    experimental build uses a private disk and socket with no host share.
    Use XVMM e8d7950 or later. Offline Rust and web builds passed on HVF in
    concurrent disposable workers with journaled disks, including one killed
-   mid-build and restarted, with the same results as VZ. Next find why
-   workspace commands read the guest slowly, raise XVMM's 1 GiB limit on HVF
-   guests, and run the worker test on KVM. Keep the x86 reset workaround
-   isolated. Replace the host-share free-space guard before relying on a
+   mid-build and restarted, with the same results as VZ. Next run the
+   worker test on KVM. Reading a volume back is slower than on VZ, but XVMM's
+   roadmap closes performance work until its correctness gate passes. Raise its
+   1 GiB limit on HVF guests when a build needs it. Keep the x86 reset
+   workaround isolated. Replace the host-share free-space guard before relying on a
    sparse disk. Keep the existing wire protocol and derive any shared backend
    interface from working integrations.
 3. **P2, fleet qualification.** Pin the toolchain inputs, enforce workload
