@@ -634,8 +634,10 @@ impl Bridges {
             let _ = ipv6_forwarding(false);
         }
         // Opening such a socket loads IPv6 where it is a module, as a
-        // container's would after the table was left out.
-        let wanted = any6 || (bridges.iter().any(|b| b.internal) && std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok());
+        // container's would after the table was left out. Any other error,
+        // such as no descriptor left, does not say that there is none.
+        let no_ipv6 = || std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_err_and(|e| e.raw_os_error() == Some(libc::EAFNOSUPPORT));
+        let wanted = any6 || (bridges.iter().any(|b| b.internal) && !no_ipv6());
         if wanted || self.table6 {
             netlink::install_nat6(&subnets, if wanted { &bridges } else { &[] })?;
             self.table6 = wanted;
