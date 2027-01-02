@@ -27,7 +27,7 @@ the call sites.
 | `bridge_published_masq_rule()` | MASQ of container→published-port traffic | `install_nat_from` (VM mode, TCP or UDP ports published on every address) |
 | `forward_filter_in()` | filter isolation, IPv4 + IPv6 | `install_nat_from`, `install_nat6` |
 | `localnet_guard()` | containers → host loopback guard | `install_nat_from` |
-| `internal_guard()` | `--internal` containers → their own gateway alone | `install_nat_from` |
+| `internal_guard()`, `internal_guard6()` | `--internal` containers → their own gateway alone | `install_nat_from`, `install_nat6` |
 | `host_relay_guard()` | only redirected connections to the relay port | `install_nat_from` (VM mode) |
 | `masq6_rule()` | NAT66 per IPv6 network | `install_nat6` |
 | `nat_chain()` | prerouting/output nat chains | `install_nat_from` |
@@ -99,8 +99,9 @@ table ip ctrs {                                  # created iff the engine manage
     # host mode: per published port (tcp and udp), same match as prerouting
   }
   chain forward    { type filter hook forward priority 0; policy accept;
+    iifname "ctrsN" ip saddr != <subnet> drop  # one per --internal network
     ct state established,related accept
-    iifname "ctrsN" oifname != "ctrsN" drop  # one per --internal network
+    iifname "ctrsN" oifname != "ctrsN" drop    # one per --internal network
     oifname != "ctrs*" accept
     ct status dnat accept
     iifname "ctrsN" oifname "ctrsN" accept   # one per bridge, whole name
@@ -111,7 +112,8 @@ table ip ctrs {                                  # created iff the engine manage
       ct state & (established|related) == 0 ct status & dnat == 0 drop
     # VM mode only:
     tcp dport 1026 ct status & dnat == 0 drop
-    # per --internal network (the second in VM mode only):
+    # per --internal network (the last in VM mode only):
+    iifname "ctrsN" ip saddr != <subnet> drop
     iifname "ctrsN" ip daddr != <gateway> drop
     iifname "ctrsN" tcp dport 1026 drop
   }
@@ -274,7 +276,12 @@ Policy accept, explicit rules in order:
 1. `ct state established,related accept` (NF_CT_STATE_BIT STATE=0,
    mask `1<<1 | 1<<2`, `bitwise`/`cmp neq 0`).
 2. One `iifname "ctrsN" oifname != "ctrsN" drop` per `--internal` network:
-   its containers answer what reaches them and start nothing beyond it.
+   its containers answer what reaches them and start nothing beyond it. In
+   the IPv4 chain a rule ahead of 1, `iifname "ctrsN" ip saddr != <subnet>
+   drop`, keeps a container from forging the first packet of a connection
+   from outside and sending its own traffic as the replies. Nothing is
+   forwarded into an IPv6 network from outside, so there this rule itself is
+   ahead of 1.
 3. `oifname != "ctrs*" accept` — traffic not headed into a ctrs bridge is
    not judged; a Linux host's other forwarding stays as it was.
 4. `ct status dnat accept` (IPS_DST_NAT = `1<<5`) — published ports pass.
@@ -309,13 +316,17 @@ table is rebuilt whenever a bridge comes or goes.
    != <its gateway> drop`, and in VM mode `iifname "ctrsN" tcp dport 1026
    drop`. A container with NET_ADMIN that adds a route reaches neither
    another bridge's gateway, whose DNS asks outside, nor the Mac's loopback.
-   A bridge without an IPv4 address gets `iifname "ctrsN" drop`.
+   `iifname "ctrsN" ip saddr != <subnet> drop` keeps the engine from
+   answering a forged address outside. A bridge without an IPv4 address gets
+   `iifname "ctrsN" drop`.
 
-An `--internal` network is closed by forward rule 2 and input rule 3; the
-missing default route only makes a connection fail at once. Its gateway still
-answers, as with Docker. The IPv6 table has the forward rule and no input
-chain, so a container with NET_ADMIN on an internal IPv6 network can reach the
-engine's own IPv6 addresses.
+The IPv6 table has an input chain with the same two address rules
+(`internal_guard6()`), which let neighbour discovery's link-local,
+unspecified and multicast addresses pass.
+
+An `--internal` network is closed by forward rule 2 and these; the missing
+default route only makes a connection fail at once. Its gateway still
+answers, as with Docker.
 
 ### IPv6 (whole table, NAT66)
 `masq6_rule` per IPv6 network: `ip6 saddr <subnet>/<prefix> oifname !=
