@@ -42,9 +42,11 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    leave it. Fetching from chosen hosts goes through a proxy on both networks.
    Build an allowlist into ctrs only when a worker needs one. The rg fork's
    fleet build takes its toolchain image by digest and its crates from its
-   lock file. Check isolation,
-   durability across host power loss and resource accounting before expanding
-   trust. Consider VM checkpoint/restore only if disk branches are
+   lock file. A guest's
+   `sync` now [reaches the host's disk](evidence/xvmm-guest.md#real-builds-in-disposable-workers)
+   under XVMM, and on Linux one cgroup limits and counts a worker. Before
+   expanding trust, cut a host's power for real, review isolation and find a
+   limit for a Mac. Consider VM checkpoint/restore only if disk branches are
    insufficient. Defer lazy restore, S3 mounts and live migration until
    a consumer needs them.
 

@@ -40,6 +40,9 @@ proc prepare(trial: Trial, root: Path, worker: Path?) -> Result[Unit] {
   let _ = docker(["rm", container])?
   let cached = docker(["run", "--rm", "--network=none", "-v", "cache:/cache:ro", image, "cat", "/cache/value"])?
   fail "cache did not preserve the workspace content" if cached != "workspace-proof"
+  # Without this a guest's sync ends in the host's memory, and a power cut there loses it.
+  let cache = docker(["run", "--rm", "--network=none", image, "cat", "/sys/block/vda/queue/write_cache"])?
+  fail f"the guest's disk is {cache}, so it never asks the host to write it out" if cache != "write back"
   print "Docker API, read-only workspace and persistent cache passed"
   return fill(trial, source, volume) when worker == null
   let prepared = run.text $trial.engine workspace import $image $worker ?
@@ -139,7 +142,7 @@ proc boot(trial: Trial, root: Path, phase: Phase, worker: Path? = null) -> Resul
   (home / ".s").mkdir()?
   let socket = home / "docker.sock"
   var machine = trial.machine
-  machine["drives"] = [{drive_id: "data", path_on_host: f"{root}/data.img", is_root_device: false, is_read_only: false}]
+  machine["drives"] = [{drive_id: "data", path_on_host: f"{root}/data.img", is_root_device: false, is_read_only: false, cache_type: "Writeback"}]
   json.write(root / "vm.json", machine)?
   let settings = {
     HOME: f"{home}", TMPDIR: f"{root}", DOCKER_HOST: f"unix://{socket}", DOCKER_CONFIG: f"{root}/docker",

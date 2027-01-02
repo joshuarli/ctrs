@@ -114,6 +114,16 @@ runtime named above, XVMM e8d7950 and an 8 GiB disk, in 4 min. All three
 workers returned sha256
 `fae3b197c4a778ee86ab2b27e05383cbf33b3c5994c002c044bd332e74f26f78`.
 
+Each worker's disk is `Writeback`. By default XVMM, like Firecracker, tells the
+guest that its disk has no cache to flush, so a `sync` in a container ended in
+the host's page cache. Tests that kill a VM cannot see this: only a power cut on
+the host would lose the synced data, and could break the journal's order too. The
+harness now asks for `Writeback` and fails when the guest does not see it. On
+Threadripper KVM the monitor made 77 host `fsync` calls in a run without
+`--worker`, and none before. On a Mac XSH syncs a file with `F_FULLFSYNC`, by
+its source, which is stronger than what VZ is given here. No host has had its
+power cut, so the drive's own part is still untested.
+
 The disk needs a journal. The harness accepts one up to 32 GiB:
 
 ```sh
@@ -138,11 +148,17 @@ mkdir -p /src/out
 cp /cache/target/release/rg /src/out/rg
 ```
 
+On Linux the engine, its monitors and the page cache of their disks can share
+one cgroup, which limits and counts them. The `rg` workers ran under
+`agent-admit --memory-max 6G` with `Writeback` disks: a peak of 4.3 GiB with two
+1 GiB guests at once, 398 CPU seconds, 6.0 GB written and no out-of-memory kill.
+macOS has no such limit: there only the guest's own memory and processor counts
+hold a worker.
+
 XVMM caps HVF guests at 1 GiB, so larger builds will not fit yet. The kill
-covers the loss of a VM and its engine, not of the host: data the guest synced
-was in the host's page cache. The web app has not run on KVM. None of this
-qualifies firewall rules, a trust boundary or a sparse disk that fills its
-host. No live VM memory or open connections are cloned.
+covers the loss of a VM and its engine, not of the host. The web app has not
+run on KVM. None of this qualifies firewall rules, a trust boundary or a sparse
+disk that fills its host. No live VM memory or open connections are cloned.
 
 ## Linux ARM64 KVM on a Mac
 
@@ -183,7 +199,9 @@ The disposable `rg` workers above also passed with `vmlinux-x86_64` on
 Threadripper KVM, with an 8 GiB journaled disk and the same inputs. All
 three, including the one killed mid-build, returned the `rg` digest that the
 fixture kernel gave. Both KVM tests passed again with XVMM 391380c, by the
-ordinary power-off and with the worker's engine alone killed.
+ordinary power-off and with the worker's engine alone killed. So did the `rg`
+workers on Apple Silicon HVF with `guest/out/Image` and a 16 GiB disk, returning
+the digest that VZ and the fixture kernel gave there.
 
 Build the kernels with `cargo xtask kernel`
 and `cargo xtask kernel --arch x86_64`, and pass either one as KERNEL.
