@@ -21,11 +21,10 @@ mkdir -p "$TMPDIR" "$HOME/.s"
 F="$HOME/.cache/xvmm/files-03fa460d1d8c3a1f"
 CARGO_ENCODED_RUSTFLAGS="" cargo build --locked -p ctrs-init --target aarch64-unknown-linux-musl
 cargo xtask pack-guest target/aarch64-unknown-linux-musl/debug/ctrs-init "$TMPDIR/arm.cpio"
-python3 tests/xvmm-guest.py --xvmm "$HOME/repos/laputa-systems/xvmm" \
-  --runtime "$HOME/.cache/xvmm/signed-4b0022dda40070cd-ed6ae1ea/xsh" \
-  --kernel "$F/vmlinux-6.1.155.aarch64" --initrd "$TMPDIR/arm.cpio" \
-  --disk "$F/laputa-root.ext2" --scratch "$TMPDIR" --protocol 21
 ```
+
+This direct check of Hello and ping ran with `tests/xvmm-guest.py`, last present at
+ctrs 2db2ca8b. Its XSH successor below covers only the engine.
 
 On x86-64 Alpine build the native static agent with
 `cargo build --locked -p ctrs-init`, then package
@@ -46,15 +45,12 @@ Do not use an all-features build for deployment.
 export TMPDIR="$PWD/.work/tmp"
 cargo build --locked -p ctrs --features xvmm-trial --target-dir "$TMPDIR/trial"
 F="$HOME/.cache/xvmm/files-03fa460d1d8c3a1f"
-python3 tests/xvmm-guest.py --xvmm "$HOME/repos/laputa-systems/xvmm" \
-  --runtime "$HOME/.cache/xvmm/signed-4b0022dda40070cd-ed6ae1ea/xsh" \
-  --kernel "$F/vmlinux-6.1.155.aarch64" --initrd "$TMPDIR/arm.cpio" \
-  --disk "$F/laputa-root.ext2" --scratch "$TMPDIR" --protocol 21 \
-  --engine "$TMPDIR/trial/debug/ctrs" --image alpine:3.21
+sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh "$TMPDIR/trial/debug/ctrs" \
+  "$HOME/repos/laputa-systems/xvmm" "$HOME/.cache/xvmm/signed-4b0022dda40070cd-ed6ae1ea/xsh" \
+  "$F/vmlinux-6.1.155.aarch64" "$TMPDIR/arm.cpio" "$F/laputa-root.ext2"
 ```
 
-The standalone check reads Hello and challenges the guest with a nonce.
-In engine mode the daemon negotiates the protocol. Stock Docker pulled
+The daemon negotiates the protocol. Stock Docker pulled
 Alpine 3.21 (index sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab),
 created a container with staged read-only input, started it, waited for
 exit 0 and removed it. A second container read back the cache. Both
@@ -83,3 +79,16 @@ compiled the same C source offline, verified UID 1234 and wrote separate
 cache values. The test checks the absence of eth0 with network disabled.
 It does not qualify concurrent workers, firewall rules, or a trust boundary.
 No live VM memory or open connections are cloned.
+
+## Worker transfers on HVF
+
+Importing the 57 MB worker input on 2027-01-02 found three faults. The ctrs
+engine let its VM sleep during a long copy, fixed in 6f9598d4. XVMM 65b6252
+lost virtio interrupts on HVF, so reading 16 MiB from the guest took 52 s or
+timed out at 90 s, and it dropped the unread end of a stream when the guest
+closed. [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3) at 5df2e3b
+fixes both. With it the same read took 0.5 s, and `--worker` passed on both
+disk branches in 35 s with the 57 MB import. These are single runs on a busy
+Mac, not benchmarks. Until that change lands, pass its checkout as XVMM.
+The KVM engine run has not been repeated with this harness, which requires
+the monitor to exit cleanly.

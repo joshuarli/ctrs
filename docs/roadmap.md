@@ -23,6 +23,9 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
    passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
    experimental build uses a private disk and socket with no host share.
+   The HVF worker build needs [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3).
+   Repeat the KVM engine run with the strict harness once Threadripper
+   admits it.
    Keep the x86 reset workaround isolated. Qualify a journaled ctrs guest
    kernel and disk, then test interrupted shutdown and restart. Replace the
    host-share free-space guard before relying on a sparse disk. Keep the
