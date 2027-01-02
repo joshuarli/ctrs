@@ -9,6 +9,7 @@ struct Command {
 }
 
 const NATIVE: &[Command] = &[
+    Command { path: cli_workspace!(), usage: "ctrs workspace import IMAGE DIRECTORY | export IMAGE VOLUME NEW.tar", description: "Stage a directory in a new local volume or explicitly export its contents.", details: "Uses a stopped container from a local image. Import prints a volume name. Export never replaces an existing path. Stop writers before transfer.", example: "ctrs workspace import alpine ./src" },
     Command { path: cli_daemon!(), usage: concat!("ctrs ", cli_daemon!()), description: "Run the engine in the foreground.", details: "Arguments are ignored. CTRS_REGISTRY_MIRRORS is a comma-separated list of Docker Hub mirror URLs. CTRS_INSECURE_REGISTRIES is one of registries (HOST:PORT) or networks (192.168.1.0/24) that may be used over plain HTTP or with an unchecked certificate.", example: concat!("ctrs ", cli_daemon!()) },
     Command { path: cli_engine!(), usage: concat!("ctrs ", cli_engine!(), " COMMAND"), description: "Manage the engine.", details: "COMMAND is required: start, stop, status, restart, check-disk or repair-disk.", example: concat!("ctrs ", cli_engine!(), " ", cli_status!()) },
     Command { path: concat!(cli_engine!(), " ", cli_start!()), usage: concat!("ctrs ", cli_engine!(), " ", cli_start!()), description: "Start the engine in the background.", details: "", example: concat!("ctrs ", cli_engine!(), " ", cli_start!()) },
@@ -96,6 +97,7 @@ mod tests {
             let args: Vec<String> = command.example.split_whitespace().skip(1).map(str::to_owned).collect();
             match args[0].as_str() {
                 "daemon" => {},
+                "workspace" => { crate::workspace::parse(&args[1..]).unwrap(); },
                 "engine" => crate::service::validate_args(&args[1..]).unwrap(),
                 "status" => crate::service::validate_args(&args).unwrap(),
                 "build-with" => assert!(args.get(1).is_none_or(|v| crate::buildwith::With::parse(v).is_some())),

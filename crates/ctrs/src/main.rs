@@ -20,6 +20,8 @@ mod buildwith;
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
+mod workspace;
+#[cfg(unix)]
 mod config;
 #[cfg(unix)]
 mod daemon;
@@ -104,6 +106,8 @@ fn main() -> ExitCode {
         _ => diag::Part::Cli,
     });
     let result: std::io::Result<()> = match args.first().map(String::as_str) {
+        #[cfg(unix)]
+        Some(cli_workspace!()) => workspace::run(&args[1..]),
         #[cfg(unix)]
         Some(cli_daemon!()) => daemon::run(&args[1..]),
         #[cfg(unix)]

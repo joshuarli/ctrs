@@ -13,6 +13,7 @@ mod auth;
 mod base64;
 pub mod certs;
 mod commands;
+pub(crate) use commands::tar::TarStream;
 mod configfile;
 mod container_ops;
 mod context;

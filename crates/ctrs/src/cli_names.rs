@@ -8,6 +8,7 @@ macro_rules! cli_check_disk { () => { "check-disk" }; }
 macro_rules! cli_repair_disk { () => { "repair-disk" }; }
 macro_rules! cli_build_with { () => { "build-with" }; }
 macro_rules! cli_client { () => { "client" }; }
+macro_rules! cli_workspace { () => { "workspace" }; }
 macro_rules! cli_diag { () => { "diag" }; }
 macro_rules! cli_logs { () => { "logs" }; }
 macro_rules! cli_report { () => { "report" }; }
