@@ -129,6 +129,12 @@ kernel, `guest/out/Image-16k`, beside the default one. Its config is
 builds in its own `ctrs-kbuild-16k` volume. Release artifacts do not include
 it.
 
+`cargo xtask kernel --arch x86_64` builds `guest/out/vmlinux-x86_64`, the
+guest kernel for [XVMM](evidence/xvmm-guest.md#ctrs-kernels) on a Linux KVM host.
+Its config is `ctrs.config` without the Arm lines, plus `ctrs-x86_64.config`. It
+cross-compiles in its own `ctrs-kbuild-x86_64` volume and is not in release
+artifacts. There is no x86-64 Mac host.
+
 Each volume keeps its extracted, patched kernel tree between builds, with a
 stamp beside it that holds the digest of the patch series (names and text) the
 tree has. A build whose series differs, or whose tree has no stamp, extracts the

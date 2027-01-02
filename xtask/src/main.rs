@@ -11,12 +11,13 @@
 //!            container: needs a Docker engine, ctrs works)
 //!   all      guest + host
 //!
-//! guest, kernel, disk and host are for Apple silicon Macs, the only macOS
-//! host ctrs supports. `linux --arch amd64|arm64` picks the Linux host
+//! guest, disk and host are for Apple silicon Macs, the only macOS host ctrs
+//! supports, and so is kernel by default. `linux --arch amd64|arm64` picks the Linux host
 //! build's architecture; it defaults to this machine's.
 //!
 //! `kernel --page-size 16k` builds the opt-in 16 KiB base-page arm64 kernel,
-//! guest/out/Image-16k, beside the default 4 KiB one.
+//! guest/out/Image-16k, beside the default 4 KiB one. `kernel --arch x86_64`
+//! builds guest/out/vmlinux-x86_64, for XVMM on a Linux KVM host.
 
 use std::fs;
 use std::io::{self, Write};
@@ -26,7 +27,7 @@ use std::process::{Command, ExitCode, Stdio};
 #[path = "../../guest/disk_capacity.rs"]
 mod disk_capacity;
 
-/// Which architecture the Linux host build is for; `--arch` selects it. One
+/// Which architecture the Linux host build or the guest kernel is for; `--arch` selects it. One
 /// flag, one value; aliases map to one canonical value; unknown or
 /// conflicting flags are refused before anything runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,8 +75,9 @@ struct Options {
 
 /// Parses `--arch` and `--page-size` from the argument slice (everything
 /// after the task). One flag, one value; unknown flags, repeated flags, an
-/// architecture for any task but `linux` and a page size for any task but
-/// `kernel` are errors.
+/// architecture for any task but `linux` and `kernel`, a page size for any task
+/// but `kernel` and 16 KiB pages on x86-64 are errors. The kernel is arm64
+/// unless `--arch` says otherwise, whatever the host is.
 fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> {
     let mut arch: Option<Arch> = None;
     let mut page_size: Option<PageSize> = None;
@@ -88,8 +90,8 @@ fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> 
                 if arch.is_some() {
                     return Err("--arch given more than once".into());
                 }
-                if task != "linux" {
-                    return Err("--arch applies only to `linux`: the macOS guest and host are for Apple silicon".into());
+                if !matches!(task, "linux" | "kernel") {
+                    return Err("--arch applies only to `linux` and `kernel`: the macOS guest and host are for Apple silicon".into());
                 }
                 arch = Some(parsed);
                 i += 2;
@@ -109,7 +111,14 @@ fn parse(task: &str, args: &[String], default: Arch) -> Result<Options, String> 
             other => return Err(format!("unknown argument {other:?} (known flags: --arch, --page-size)")),
         }
     }
-    Ok(Options { arch: arch.unwrap_or(default), page_size: page_size.unwrap_or_default() })
+    let options = Options {
+        arch: arch.unwrap_or(if task == "kernel" { Arch::Arm64 } else { default }),
+        page_size: page_size.unwrap_or_default(),
+    };
+    if options == (Options { arch: Arch::X86_64, page_size: PageSize::K16 }) {
+        return Err("--page-size 16k is for the arm64 kernel".into());
+    }
+    Ok(options)
 }
 
 /// The guest's target: the Linux VM on an Apple silicon Mac.
@@ -207,13 +216,13 @@ fn main() -> ExitCode {
     };
     let result = match task.as_str() {
         "guest" => guest(&root),
-        "kernel" => kernel(&root, page_size),
+        "kernel" => kernel(&root, arch, page_size),
         "disk" => disk(&root),
         "host" => host(&root),
         "linux" => linux(&root, arch),
         "all" => guest(&root).and_then(|()| host(&root)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [linux: --arch arm64|aarch64|amd64|x86_64|x86-64|intel] [kernel: --page-size 4k|16k]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|all> [linux, kernel: --arch arm64|aarch64|amd64|x86_64|x86-64|intel] [kernel: --page-size 4k|16k]");
             return ExitCode::from(2);
         }
     };
@@ -264,19 +273,19 @@ fn guest_archive(init: &[u8]) -> Vec<u8> {
     cpio.finish()
 }
 
-/// The 4 KiB kernel builds in the cached tree in the `ctrs-kbuild` volume and
-/// the 16 KiB one in `ctrs-kbuild-16k`, since each builds in its source tree.
-fn kernel(root: &Path, page_size: PageSize) -> io::Result<()> {
+/// Each variant builds in its source tree, so each has its own cached tree in a volume.
+fn kernel(root: &Path, arch: Arch, page_size: PageSize) -> io::Result<()> {
     let src = root.join("guest/kernel");
     let out = guest_out(root)?;
-    let (kpages, cache) = match page_size {
-        PageSize::K4 => ("KPAGES=4k", "ctrs-kbuild:/build"),
-        PageSize::K16 => ("KPAGES=16k", "ctrs-kbuild-16k:/build"),
+    let (variant, cache) = match (arch, page_size) {
+        (Arch::Arm64, PageSize::K4) => ("KPAGES=4k", "ctrs-kbuild:/build"),
+        (Arch::Arm64, PageSize::K16) => ("KPAGES=16k", "ctrs-kbuild-16k:/build"),
+        (Arch::X86_64, _) => ("KARCH=x86_64", "ctrs-kbuild-x86_64:/build"),
     };
     // The tarball is fetched and verified here, on the host, and mounted read-only: the
     // build container never downloads the source.
     let source = fetch_pinned(root, "linux")?;
-    run(Command::new("docker").args(kernel_docker_args(kpages, cache, &src, &source, &out)?))
+    run(Command::new("docker").args(kernel_docker_args(variant, cache, &src, &source, &out)?))
 }
 
 /// An input that `sources.lock.json` pins, as `scripts/fetch-input.xsh` reports it.
@@ -312,7 +321,7 @@ fn parse_pinned_input(stdout: &str) -> io::Result<PinnedInput> {
 
 /// The `docker run` arguments of the kernel build: the verified tarball's directory is
 /// mounted at /inputs, where `build.sh` expects `linux-$KVER.tar.xz`, and its version is KVER.
-fn kernel_docker_args(kpages: &str, cache: &str, src: &Path, source: &PinnedInput, out: &Path) -> io::Result<Vec<String>> {
+fn kernel_docker_args(variant: &str, cache: &str, src: &Path, source: &PinnedInput, out: &Path) -> io::Result<Vec<String>> {
     let file = source.path.file_name().and_then(|name| name.to_str());
     let dir = source.path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let (Some(file), Some(dir)) = (file, dir) else {
@@ -325,7 +334,7 @@ fn kernel_docker_args(kpages: &str, cache: &str, src: &Path, source: &PinnedInpu
         "run",
         "--rm",
         "-e",
-        kpages,
+        variant,
         "-e",
         &format!("KVER={}", source.version),
         "-v",
@@ -740,13 +749,19 @@ mod tests {
 
     #[test]
     fn the_mac_tasks_build_for_apple_silicon_only() {
-        for task in ["guest", "kernel", "disk", "host", "all"] {
+        for task in ["guest", "disk", "host", "all"] {
             for given in ["x86_64", "amd64", "intel", "arm64"] {
                 let e = parse(task, &args(&["--arch", given]), Arch::Arm64).unwrap_err();
                 assert!(e.contains("--arch") && e.contains("linux") && e.contains("Apple silicon"), "{task} --arch {given}: {e}");
             }
         }
         assert_eq!(GUEST_TARGET, "aarch64-unknown-linux-musl");
+    }
+
+    #[test]
+    fn the_kernel_is_arm64_unless_asked_otherwise() {
+        assert_eq!(arch("kernel", &[], Arch::X86_64), Ok(Arch::Arm64));
+        assert_eq!(arch("kernel", &["--arch", "x86_64"], Arch::Arm64), Ok(Arch::X86_64));
     }
 
     #[test]

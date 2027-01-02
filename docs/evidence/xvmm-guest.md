@@ -165,3 +165,19 @@ EFI zboot file with the gzip data at the offset and size in its header.
 This shows that functional arm64 KVM tests can run here. Nested results say
 nothing about bare-metal speed, and the GIC and cache details differ from a
 server host. Keep them apart from XVMM's native arm64 score.
+
+## ctrs kernels
+
+The trials above used XVMM's fixture kernels. On 2027-01-02 `tests/xvmm-guest.xsh`
+without `--worker` passed with ctrs's own Linux 7.3.7 kernels, two vCPUs, 1 GiB
+and a journaled 1 GiB disk, on XVMM bcd151f:
+
+| Host | Kernel | Devices | Result |
+| --- | --- | --- | --- |
+| Apple Silicon HVF | `guest/out/Image`, the one VZ boots | virtio-mmio | passed |
+| Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | `--pci` | passed |
+| Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | virtio-mmio | every container and workspace step passed; the VM then did not power off |
+
+XVMM has no ACPI power-off on x86-64, so only `--pci`, where the harness asks
+for a reset instead, stops cleanly. Build the kernels with `cargo xtask kernel`
+and `cargo xtask kernel --arch x86_64`, and pass either one as KERNEL.

@@ -1,17 +1,20 @@
 #!/bin/sh
 # Builds ctrs's guest kernel: allnoconfig + ctrs.config, no modules.
-# The arm64 Image for Apple silicon. KPAGES=16k: the opt-in 16 KiB base-page kernel, from
-# ctrs.config with its 4 KiB page line replaced by ctrs-16k.config.
+# KARCH=arm64 (default): the Image for Apple silicon. KPAGES=16k: its opt-in 16 KiB base-page
+# kernel, from ctrs.config with its 4 KiB page line replaced by ctrs-16k.config. KARCH=x86_64:
+# the vmlinux for XVMM on Linux, from ctrs.config without its Arm lines plus ctrs-x86_64.config.
 # Run it through `cargo xtask kernel`: the host fetches the kernel tarball that
 # sources.lock.json pins, checks its size and SHA-256, mounts it at /inputs and
 # passes its version in KVER, so the lock is the only record of either.
 set -eu
 KVER="${KVER:?KVER is the pinned kernel version; run this through cargo xtask kernel}"
 KPAGES="${KPAGES:-4k}"
-case "$KPAGES" in
-  4k) image=Image kconfig=.config ;;
-  16k) image=Image-16k kconfig=.config-16k ;;
-  *) echo "KPAGES must be 4k or 16k" >&2; exit 1 ;;
+KARCH="${KARCH:-arm64}"
+case "$KARCH-$KPAGES" in
+  arm64-4k) built=arch/arm64/boot/Image image=Image kconfig=.config ;;
+  arm64-16k) built=arch/arm64/boot/Image image=Image-16k kconfig=.config-16k ;;
+  x86_64-4k) built=vmlinux image=vmlinux-x86_64 kconfig=.config-x86_64 ;;
+  *) echo "KARCH must be arm64 or x86_64, and KPAGES 4k, or 16k for arm64" >&2; exit 1 ;;
 esac
 # CTRS_KERNEL_PATCHES_ONLY=1 stops after the patches; the CTRS_KERNEL_* directories let a test
 # run this step on a small tree. The container's paths are the defaults.
@@ -46,7 +49,12 @@ if [ "$KPAGES" = 16k ]; then
   grep -vx 'CONFIG_ARM64_4K_PAGES=y' "$SRC/ctrs.config" > "$config"
   cat "$SRC/ctrs-16k.config" >> "$config"
 fi
-make -s ARCH=arm64 LLVM=1 allnoconfig KCONFIG_ALLCONFIG="$config"
+if [ "$KARCH" = x86_64 ]; then
+  config=/tmp/ctrs-x86_64.all.config
+  grep -vE '^CONFIG_(ARM|ARM64)_|^CONFIG_(RTC_DRV_PL031|PCI_HOST_GENERIC|SERIAL_OF_PLATFORM)=' "$SRC/ctrs.config" > "$config"
+  cat "$SRC/ctrs-x86_64.config" >> "$config"
+fi
+make -s ARCH="$KARCH" LLVM=1 allnoconfig KCONFIG_ALLCONFIG="$config"
 missing=0
 wanted=$(grep -E '^CONFIG_[A-Z0-9_]+=y' "$config")
 while IFS= read -r line; do
@@ -55,7 +63,11 @@ done <<EOF
 $wanted
 EOF
 [ "$missing" = 0 ] || { echo "some options were not applied (dependency not met)" >&2; exit 1; }
-make -s -j"$(nproc)" ARCH=arm64 LLVM=1 Image
-cp arch/arm64/boot/Image "/out/$image"
+make -s -j"$(nproc)" ARCH="$KARCH" LLVM=1 "${built##*/}"
+if [ "$KARCH" = x86_64 ]; then
+  llvm-strip --strip-debug -o "/out/$image" "$built"
+else
+  cp "$built" "/out/$image"
+fi
 cp .config "/out/$kconfig"
 ls -la "/out/$image"

@@ -34,7 +34,8 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    roadmap closes performance work until its correctness gate passes. Raise its
    1 GiB limit on HVF guests when a build needs it. Keep the x86 reset
    workaround isolated. Replace the host-share free-space guard before relying on a
-   sparse disk. Keep the existing wire protocol and derive any shared backend
+   sparse disk. ctrs's own [arm64 and x86-64 kernels](evidence/xvmm-guest.md#ctrs-kernels)
+   boot there too, which XVMM's qualification of the ctrs guest waited for. Keep the existing wire protocol and derive any shared backend
    interface from working integrations.
 3. **P2, fleet qualification.** Pin the toolchain inputs, enforce workload
    egress with the existing firewall and test denied paths. Check isolation,
