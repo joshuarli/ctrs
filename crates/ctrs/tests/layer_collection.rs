@@ -991,6 +991,7 @@ fn an_older_agent_frees_the_layers_at_its_next_start() {
     assert!(engine.guest.has(&["base", "web", "old"]));
 
     engine.stop_agent();
+    wait_until("the daemon misses its agent", || engine.ok("GET", "/ctrs/resources", b"").contains("\"awake\":false"));
     let before = engine.guest.boots.load(Ordering::SeqCst);
     engine.create("server", "web");
     assert_eq!(engine.guest.boots.load(Ordering::SeqCst), before + 1);
