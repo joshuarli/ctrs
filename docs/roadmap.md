@@ -21,8 +21,9 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    which made the web build faster than a bind. Reject driver
    options since local volumes can bind host paths. Never export at shutdown.
    Killed transfers and a full guest disk recover by running the command again.
-   The rg fork's `make linux` is the first fleet build to use one. It needs a
-   ctrs release with `workspace`. Next time it on a quiet Mac. Use APFS clones
+   The rg fork's `make linux` is the first fleet build to use one, and builds on
+   [release 67658343](https://github.com/joshuarli/ctrs/releases/tag/release-6765834376479a743da8f1140ede1eeac1b07b2d),
+   the first with `workspace`. Next time it on a quiet Mac. Use APFS clones
    only for eligible host copies where a measured benefit justifies them.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
    passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
