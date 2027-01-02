@@ -65,9 +65,10 @@ EOF
 [ "$missing" = 0 ] || { echo "some options were not applied (dependency not met)" >&2; exit 1; }
 make -s -j"$(nproc)" ARCH="$KARCH" LLVM=1 "${built##*/}"
 if [ "$KARCH" = x86_64 ]; then
-  llvm-strip --strip-debug -o "/out/$image" "$built"
+  llvm-strip --strip-debug -o "/out/$image.partial" "$built"
 else
-  cp "$built" "/out/$image"
+  cp "$built" "/out/$image.partial"
 fi
+mv "/out/$image.partial" "/out/$image"
 cp .config "/out/$kconfig"
 ls -la "/out/$image"
