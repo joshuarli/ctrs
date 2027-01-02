@@ -178,6 +178,11 @@ and a journaled 1 GiB disk, on XVMM bcd151f:
 | Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | `--pci` | passed |
 | Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | virtio-mmio | every container and workspace step passed; the VM then did not power off |
 
+The disposable `rg` workers above also passed with `vmlinux-x86_64` on
+Threadripper KVM, with `--pci`, an 8 GiB journaled disk and the same inputs. All
+three, including the one killed mid-build, returned the `rg` digest that the
+fixture kernel gave.
+
 XVMM has no ACPI power-off on x86-64, so only `--pci`, where the harness asks
 for a reset instead, stops cleanly. Build the kernels with `cargo xtask kernel`
 and `cargo xtask kernel --arch x86_64`, and pass either one as KERNEL.
