@@ -15,18 +15,21 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    growth on a VZ bind. [Native workspace transfers](workspaces.md) now
    stream into a fresh volume, move changes either way against a recorded
    baseline, refuse conflicts and unsafe guest output, and finish after an
-   interruption. Read-only inputs and separate caches passed. Reject driver
+   interruption. Read-only inputs and separate caches passed. Real Rust and web
+   builds gave the same results as live binds while adding one host descriptor
+   instead of thousands. Keep large dependencies in their own read-only volume,
+   which made the web build faster than a bind. Reject driver
    options since local volumes can bind host paths. Never export at shutdown.
-   Next qualify real Rust and npm builds including transfer and cleanup before
-   opting in fleet workers. Use APFS clones only for eligible host copies
+   Killed transfers and a full guest disk recover by running the command again.
+   Next opt in one fleet worker, and time it on a quiet Mac. Use APFS clones only for eligible host copies
    where a measured benefit justifies them.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
    passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
    experimental build uses a private disk and socket with no host share.
    Use XVMM e8d7950 or later. Offline Rust and web builds passed on HVF in
    concurrent disposable workers with journaled disks, including one killed
-   mid-build and restarted, with the same results as VZ. Next run the
-   worker test on KVM. Reading a volume back is slower than on VZ, but XVMM's
+   mid-build and restarted, with the same results as VZ. The Rust build also
+   passed on KVM. Reading a volume back is slower than on VZ, but XVMM's
    roadmap closes performance work until its correctness gate passes. Raise its
    1 GiB limit on HVF guests when a build needs it. Keep the x86 reset
    workaround isolated. Replace the host-share free-space guard before relying on a

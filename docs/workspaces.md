@@ -48,11 +48,27 @@ leave the directory (one that passes through a link the host already has can), a
 the host. Other files a build runs, such as a Makefile, are written as the
 guest left them, so review them as you would a patch.
 
+## Large dependencies
+
+Each command reads the whole workspace, so keep dependencies that do not
+change out of it. Import them once and mount that volume read-only beside the
+source:
+
+```sh
+deps=$(ctrs workspace import node:26 ./offline-store) || exit 1
+ctrs run --rm --network none -v "$volume:/src" -v "$deps:/deps:ro" -v build-cache:/cache node:26 sh /src/build
+```
+
+In one web build this made staging faster than a live bind. With the
+dependencies inside the workspace it was about five times slower. See
+[the measurements](evidence/workspace-fds.md#real-builds).
+
 ## Interruption
 
 Nothing is copied when a container or the engine stops. An interrupted
 `update` or `apply` may leave some paths transferred. Run the same command
-again to finish it. An `update` killed while the engine was writing a file
+again to finish it. That includes an `update` that failed because the guest's
+disk was full, once there is space. An `update` killed while the engine was writing a file
 can report that path as changed on both sides. Import a new volume then.
 
 Each replaced host file is moved aside and compared again, so an edit made

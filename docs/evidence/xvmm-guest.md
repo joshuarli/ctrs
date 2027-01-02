@@ -75,8 +75,7 @@ lost virtio interrupts on HVF, so reading 16 MiB from the guest took 52 s or
 timed out at 90 s, and it dropped the unread end of a stream when the guest
 closed. [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3), merged as
 e8d7950, fixes both. With it the same read took 0.5 s. Use that revision or
-later as XVMM. The plain engine run above then passed on Threadripper KVM with
-the harness at 2521b84f, which requires the monitor to exit cleanly.
+later as XVMM.
 
 ## Real builds in disposable workers
 
@@ -101,12 +100,17 @@ The same inputs built under VZ gave identical digests. The whole test took
 2 min 48 s for `rg` and 4 min 48 s for the web app. Compiling `rg` took 28 s
 in the third worker and 28 s under VZ. For the web app, a 390 MB input with
 about 4,100 files, most of the time went on reading the volume back: 11 to 20 s
-for each read, two for each workspace command, against 2 s for its build. VZ
-took 10 to 13 s for a whole `workspace update` of the same input, and a release
-client was no faster than a debug one. Release builds of the engine and guest
-agent did not clearly help on XVMM either, but the Mac was then too busy to
-tell. These are single runs, not benchmarks; under heavy load the same tests
+for each read, two for each workspace command, against 2 s for its build. A
+whole `workspace update` of the same input took 3 to 13 s on VZ depending on
+load, and a release client was no faster than a debug one. Release builds of
+the engine and guest agent did not clearly help on XVMM either, but the Mac was
+then too busy to tell. These are single runs, not benchmarks; under heavy load the same tests
 took two to three times as long and still passed.
+
+The `rg` test also passed on Threadripper x86-64 KVM with `--pci`, the pinned
+runtime named above, XVMM e8d7950 and an 8 GiB disk, in 4 min. All three
+workers returned sha256
+`fae3b197c4a778ee86ab2b27e05383cbf33b3c5994c002c044bd332e74f26f78`.
 
 The disk needs a journal. The harness accepts one up to 32 GiB:
 
@@ -134,6 +138,6 @@ cp /cache/target/release/rg /src/out/rg
 
 XVMM caps HVF guests at 1 GiB, so larger builds will not fit yet. The kill
 covers the loss of a VM and its engine, not of the host: data the guest synced
-was in the host's page cache. `--worker` has not run on KVM. None of this
+was in the host's page cache. The web app has not run on KVM. None of this
 qualifies firewall rules, a trust boundary or a sparse disk that fills its
 host. No live VM memory or open connections are cloned.
