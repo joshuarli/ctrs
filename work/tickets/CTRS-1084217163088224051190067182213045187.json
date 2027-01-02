@@ -1,0 +1,20 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/ctrs",
+    "id": "CTRS-1084217163088224051190067182213045187"
+  },
+  "title": "Implement guest-local staged mounts with bounded macOS file descriptors",
+  "priority": "P1",
+  "state": "open",
+  "problem": "Owner request 2027-01-01: Docker Desktop-style host FD exhaustion is a risk for live VirtioFS bind mounts under metadata-heavy and highly concurrent builds. ctrs has guest-local named volumes but no documented staged host-directory mount. Smolvm documents HOST:GUEST:staged, copying data to guest disk at first boot and exporting at explicit sync or graceful stop (https://github.com/smol-machines/smolvm/blob/main/docs/volumes.md). Actual ctrs host FD growth is unqualified; do not claim a reproduced leak. W12 already records a VZ full-bind performance loss in docs/roadmap.md.",
+  "recommendation": "Deliver an opt-in ctrs-native staged mount on the existing VZ backend, independent of any Smolvm/libkrun backend experiment. Preserve stock Docker bind semantics and current filesystem durability; document a native client/API extension and explicit sync/export boundary. Use a bounded streaming transfer to guest-local block-backed storage, preserving supported Linux metadata, and incremental transfer with a baseline manifest and conflict refusal (including concurrent edits/deletes/renames). Treat guest output as untrusted: reject traversal, escaping symlinks, unsafe hardlinks/special entries and destination races before host writes; use rooted no-follow operations, recoverable atomic per-file publication, and durable retryable transfer state. Never silently discard dirty guest data on stop/remove or failed sync. Exercise read-only staging, cancellation, interruption, restart, ENOSPC, permissions, case collisions, concurrent containers and host edits. On actual Apple Silicon, record baseline and peak/steady/post-cleanup host process and virtualization helper FD counts with 1k/10k/100k concurrently open guest files where limits permit, repeated traversals and close/reopen churn; compare live binds, staged mounts and named volumes, verify bounded host FDs independent of guest file cardinality and no persistent growth. Benchmark end-to-end stage/build/sync (cold and incremental) on real fleet Rust/npm workloads with identical outputs; record timings and durability, not just guest-only throughput. Preserve existing Docker compatibility gates and macOS check hold; coordinate protocol allocation with queued branches. Prefer staged mode in fleet CI/agent sandboxes only after qualification and explicit consumer opt-in. Do not add smolvm as a dependency or change VM backend as part of this ticket.",
+  "scope": [
+    "crates/ctrs",
+    "crates/ctrs-init",
+    "crates/ctrs-proto",
+    "tests",
+    "docs"
+  ]
+}
