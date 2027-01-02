@@ -469,20 +469,10 @@ fn dial_host() -> io::Result<File> {
 }
 
 fn power_off() -> ! {
-    // XVMM's x86 board exits on i8042 reset and lacks ACPI power-off.
-    #[cfg(target_arch = "x86_64")]
-    let command = if std::process::id() == 1 && std::fs::read_to_string("/proc/cmdline")
-        .is_ok_and(|line| line.split_ascii_whitespace().any(|arg| arg == "ctrs.xvmm_reset=1")) {
-        libc::LINUX_REBOOT_CMD_RESTART
-    } else {
-        libc::LINUX_REBOOT_CMD_POWER_OFF
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let command = libc::LINUX_REBOOT_CMD_POWER_OFF;
     // SAFETY: sync and reboot take no pointers.
     unsafe {
         libc::sync();
-        libc::reboot(command);
+        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
     // reboot only returns on failure; PID 1 must never exit.
     loop {

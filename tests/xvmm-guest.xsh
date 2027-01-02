@@ -1,15 +1,15 @@
 ##! Run a trial-only ctrs daemon under XVMM on a disposable copy of a guest disk.
 ##!
-##! Usage: sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh [--pci] [--image IMAGE] [--worker DIR]
+##! Usage: sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh [--image IMAGE] [--worker DIR]
 ##!          [--cpus N] [--memory MIB] ENGINE XVMM RUNTIME KERNEL INITRD DISK
 ##!
 ##! ENGINE is a ctrs built with the xvmm-trial feature, which exits nonzero unless its VM stops cleanly.
 ##! Without --worker the guest fills its copy of DISK, which may be at most 2 GiB.
-##! XVMM is a source checkout and RUNTIME its xsh. --pci is for x86-64. --worker stages DIR, copies the
+##! XVMM is a source checkout and RUNTIME its xsh. --worker stages DIR, copies the
 ##! stopped disk for three workers, two at a time, and runs "sh -eu /src/build" in IMAGE on each without
 ##! a network. The build keeps its cache in /cache and leaves its results in /src/out, which must be the
-##! same for all three. The third worker is killed once its cache passes 16 MiB, then started and built
-##! again. --worker needs e2fsck.
+##! same for all three. The third worker's daemon is killed once its cache passes 16 MiB, its VM must
+##! end by itself, and the worker is started and built again. --worker needs e2fsck.
 ##! Scratch files go below .work/tmp and sockets below ~/.s. See docs/evidence/xvmm-guest.md.
 
 on INT [process] { exit 130 }
@@ -115,7 +115,24 @@ proc stop(child: ProcessHandle) -> Result[Unit] {
   Ok()
 }
 
-# Boots the disk in root for one phase. Crash kills the daemon and its VM together.
+proc alive(pid: Int) -> Result[Bool] {
+  for entry in process.list()? { if entry.pid == pid { return Ok(true) } }
+  Ok(false)
+}
+
+# Kills the daemon alone. Its VM must end by itself, or it would go on writing the disk that the next one opens.
+proc kill_daemon(child: ProcessHandle) -> Result[Unit] {
+  let monitors = [entry.pid for entry in process.list()? if entry.parent_pid == child.pid]
+  fail f"the daemon has {monitors.len()} children instead of its VM" if monitors.len() != 1
+  process.kill(child.pid, signal: "KILL")?
+  for _ in range(100) {
+    return Ok() when !alive(monitors[0])?
+    time.sleep(100ms)?
+  }
+  fail "the VM outlived its daemon by 10 s"
+}
+
+# Boots the disk in root for one phase.
 proc boot(trial: Trial, root: Path, phase: Phase, worker: Path? = null) -> Result[Unit] {
   let sockets = fs.tempdir_in(Path(env.get("HOME")?) / ".s")?
   let home = sockets.host_path()?
@@ -139,7 +156,7 @@ proc boot(trial: Trial, root: Path, phase: Phase, worker: Path? = null) -> Resul
       Build => compile(trial, root)?
       Crash => {
         interrupt(trial, root)?
-        return child.cancel(signal: "KILL")
+        return kill_daemon(child)
       }
       Rebuild => {
         check_kept(trial)?
@@ -171,17 +188,16 @@ proc work(trial: Trial, base: Path, input: Path, crash: Bool) -> Result[Str] {
   digests(root / "tree/out")
 }
 
-cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, disk: Path, pci = false, image: Str = "alpine:3.21", worker: Str = "", cpus: Int = 1, memory: Int = 1024) {
+cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, disk: Path, image: Str = "alpine:3.21", worker: Str = "", cpus: Int = 1, memory: Int = 1024) {
   let limit = if worker != "" { 32 } else { 2 }
   fail f"use a disposable fixture disk up to {limit} GiB" if fs.stat(disk, follow_symlinks: true)?.size > limit * GIB
   let scratch = p".".resolve()? / ".work/tmp"
   scratch.mkdir(parents: true)?
-  let arguments = if pci { " ctrs.xvmm_reset=1" } else { "" }
   let machine: Map[Any] = {
     "boot-source": {
       kernel_image_path: kernel.resolve()?.display(),
       initrd_path: initrd.resolve()?.display(),
-      boot_args: f"console=ttyS0 reboot=k panic=1 rdinit=/init{arguments}",
+      boot_args: "console=ttyS0 reboot=k panic=1 rdinit=/init",
     },
     "machine-config": {vcpu_count: cpus, mem_size_mib: memory},
     vsock: {guest_cid: 3, uds_path: "v"},

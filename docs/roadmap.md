@@ -27,13 +27,12 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
    passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
    experimental build uses a private disk and socket with no host share.
-   Use XVMM e8d7950 or later. Offline Rust and web builds passed on HVF in
+   Use XVMM 4b59ed5 or later. Offline Rust and web builds passed on HVF in
    concurrent disposable workers with journaled disks, including one killed
    mid-build and restarted, with the same results as VZ. The Rust build also
    passed on KVM. Reading a volume back is slower than on VZ, but XVMM's
    roadmap closes performance work until its correctness gate passes. Raise its
-   1 GiB limit on HVF guests when a build needs it. Keep the x86 reset
-   workaround isolated. Replace the host-share free-space guard before relying on a
+   1 GiB limit on HVF guests when a build needs it. Replace the host-share free-space guard before relying on a
    sparse disk. ctrs's own [arm64 and x86-64 kernels](evidence/xvmm-guest.md#ctrs-kernels)
    boot there too, which XVMM's qualification of the ctrs guest waited for. Keep the existing wire protocol and derive any shared backend
    interface from working integrations.
@@ -41,8 +40,9 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    [closed by the firewall](firewall.md#forward-both-families), with denied
    paths tested; before, a container with `NET_ADMIN` could add a route and
    leave it. Fetching from chosen hosts goes through a proxy on both networks.
-   Build an allowlist into ctrs only when a worker needs one. Pin the toolchain
-   inputs. Check isolation,
+   Build an allowlist into ctrs only when a worker needs one. The rg fork's
+   fleet build takes its toolchain image by digest and its crates from its
+   lock file. Check isolation,
    durability across host power loss and resource accounting before expanding
    trust. Consider VM checkpoint/restore only if disk branches are
    insufficient. Defer lazy restore, S3 mounts and live migration until

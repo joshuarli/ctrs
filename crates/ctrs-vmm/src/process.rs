@@ -219,39 +219,53 @@ impl Vm {
                 cmd.stdout(std::process::Stdio::null());
             }
         }
-        let child = cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", Path::new(cmd.get_program()).display())))?;
-        let vm = Vm { dir, child: Arc::new(Mutex::new(child)), events, listeners, _in_use: in_use };
-        let tx = sender.clone();
-        let connected = Arc::new(OnceLock::new());
-        let kept = connected.clone();
+        let connected = Arc::new(OnceLock::<UnixStream>::new());
+        let (kept, tx) = (connected.clone(), sender.clone());
+        let (started, child) = mpsc::channel();
+        // The thread that starts the agent waits for it too. XVMM asks Linux
+        // to kill it with its parent, which is that thread and not the daemon:
+        // the one that asks for the VM can be a request's.
+        std::thread::Builder::new().name("ctrs-agent-wait".into()).spawn(move || {
+            let waiter = match cmd.spawn() {
+                Ok(child) => Arc::new(Mutex::new(child)),
+                Err(e) => {
+                    let _ = started.send(Err(io::Error::new(e.kind(), format!("starting {}: {e}", Path::new(cmd.get_program()).display()))));
+                    return;
+                }
+            };
+            // The command holds the console open.
+            drop(cmd);
+            let _ = started.send(Ok(waiter.clone()));
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let status = waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
+                if !matches!(status, Ok(None)) {
+                    // Ends the connection for the daemon too. A program of the
+                    // agent's can still have it open: one started in a paused
+                    // container is stopped before it closes what it inherited.
+                    if let Some(s) = connected.get() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                match status {
+                    Ok(Some(s)) => {
+                        let _ = sender.send(Event::Stopped((!s.success()).then(|| format!("the agent exited: {s}"))));
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = sender.send(Event::Stopped(Some(e.to_string())));
+                        return;
+                    }
+                }
+            }
+        })?;
+        let child = child.recv().map_err(io::Error::other)??;
+        let vm = Vm { dir, child, events, listeners, _in_use: in_use };
         std::thread::Builder::new().name("ctrs-agent-accept".into()).spawn(move || {
             if let Ok((s, _)) = control.accept() {
                 let _ = s.try_clone().map(|s| kept.set(s));
                 let _ = tx.send(Event::GuestConnected(OwnedFd::from(s)));
-            }
-        })?;
-        let (waiter, tx) = (vm.child.clone(), sender);
-        std::thread::Builder::new().name("ctrs-agent-wait".into()).spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(100));
-            let status = waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
-            if !matches!(status, Ok(None)) {
-                // Ends the connection for the daemon too. A program of the
-                // agent's can still have it open: one started in a paused
-                // container is stopped before it closes what it inherited.
-                if let Some(s) = connected.get() {
-                    let _ = s.shutdown(std::net::Shutdown::Both);
-                }
-            }
-            match status {
-                Ok(Some(s)) => {
-                    let _ = tx.send(Event::Stopped((!s.success()).then(|| format!("the agent exited: {s}"))));
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = tx.send(Event::Stopped(Some(e.to_string())));
-                    return;
-                }
             }
         })?;
         Ok(vm)

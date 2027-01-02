@@ -58,14 +58,15 @@ Apple Silicon HVF and Threadripper KVM passed. One HVF boot missed the
 normal ten-second connection deadline. The trial build allows 90 seconds,
 matching the direct probe. This has no bearing on production boot times.
 
-On Threadripper use the pinned `runtime-f3a93bb7f20b83c7/xsh` and
-`--pci`. Without PCI, the pinned x86 kernel entered init but exposed no
-data disk. With PCI, the first KVM guest answered ping and halted, but
-the monitor stayed alive. The ordinary engine forced a stop after 10 s.
-With the explicit x86-only `ctrs.xvmm_reset=1` kernel argument the agent
-syncs and requests i8042 reset instead. XVMM exits on that event. The
-standalone probe then passed through clean monitor exit. Remove this
-opt-in when the board can power off through the ordinary guest path.
+On Threadripper use the pinned `runtime-f3a93bb7f20b83c7/xsh`. The trial
+build turns PCI on for x86-64, since without it the pinned kernel found no
+data disk. Until XVMM 4b59ed5 an x86-64 guest could not power itself off, and
+these trials reset it instead. With XVMM 391380c the ordinary power-off ends the
+monitor with exit 0, and ctrs no longer has the reset.
+
+That XVMM also ends its VM when its parent dies. On Linux the parent is the
+thread that started it, so ctrs now starts it from the thread that waits for it:
+before, the VM was killed as soon as the request that booted it ended.
 
 ## Worker transfers on HVF
 
@@ -83,8 +84,9 @@ later as XVMM.
 the disk and engine metadata for three workers, two at a time. Each worker
 sends one host change in, runs `DIR/build` with no network, and applies the
 results to its own host tree. The build first checks that the guest has no
-`eth0`. The third worker's engine and VM are killed with
-SIGKILL once the build's cache passes 16 MiB. It is then started again on the
+`eth0`. The third worker's engine is killed with SIGKILL once the build's
+cache passes 16 MiB, and its VM must end by itself. (Until 2027-01-02 the test
+killed both.) It is then started again on the
 same disk, must still have the cache file it synced before the kill, and builds
 again. Each worker must stop cleanly, pass `e2fsck -fn`, and return the same
 files.
@@ -107,7 +109,7 @@ the engine and guest agent did not clearly help on XVMM either, but the Mac was
 then too busy to tell. These are single runs, not benchmarks; under heavy load the same tests
 took two to three times as long and still passed.
 
-The `rg` test also passed on Threadripper x86-64 KVM with `--pci`, the pinned
+The `rg` test also passed on Threadripper x86-64 KVM with the pinned
 runtime named above, XVMM e8d7950 and an 8 GiB disk, in 4 min. All three
 workers returned sha256
 `fae3b197c4a778ee86ab2b27e05383cbf33b3c5994c002c044bd332e74f26f78`.
@@ -175,14 +177,13 @@ and a journaled 1 GiB disk, on XVMM bcd151f:
 | Host | Kernel | Devices | Result |
 | --- | --- | --- | --- |
 | Apple Silicon HVF | `guest/out/Image`, the one VZ boots | virtio-mmio | passed |
-| Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | `--pci` | passed |
-| Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | virtio-mmio | every container and workspace step passed; the VM then did not power off |
+| Threadripper x86-64 KVM | `guest/out/vmlinux-x86_64` | virtio-pci | passed |
 
 The disposable `rg` workers above also passed with `vmlinux-x86_64` on
-Threadripper KVM, with `--pci`, an 8 GiB journaled disk and the same inputs. All
+Threadripper KVM, with an 8 GiB journaled disk and the same inputs. All
 three, including the one killed mid-build, returned the `rg` digest that the
-fixture kernel gave.
+fixture kernel gave. Both KVM tests passed again with XVMM 391380c, by the
+ordinary power-off and with the worker's engine alone killed.
 
-XVMM has no ACPI power-off on x86-64, so only `--pci`, where the harness asks
-for a reset instead, stops cleanly. Build the kernels with `cargo xtask kernel`
+Build the kernels with `cargo xtask kernel`
 and `cargo xtask kernel --arch x86_64`, and pass either one as KERNEL.
