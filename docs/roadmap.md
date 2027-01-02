@@ -4,7 +4,37 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-As of 2026-12-18, but for the handoff below. Tickets are in [work/tickets](../work/tickets); `#N` is a GitHub issue.
+### Staged workspaces and XVMM (2027-01-01)
+
+Run these two tracks independently. Keep VZ in production, Linux native by
+default, and normal Docker binds live. No Smol Studio comparison or libkrun
+backend. The earlier integration queue and hosted Mac hold below still apply.
+
+1. **P1, staged workspaces.** [Work ticket](../work/tickets/CTRS-1084217163088224051190067182213045187.json).
+   The [FD baseline](evidence/workspace-fds.md) reproduced host descriptor
+   growth on a VZ bind. Start with bounded import into a new guest-local
+   volume, read-only inputs and separate persistent caches. Verify the
+   backing store, since local volume options can bind a host path.
+   Next add incremental import and explicit export with a common baseline,
+   conflict refusal and restartable publication. Never export at shutdown.
+   Qualify real Rust and npm builds including transfer and cleanup before
+   opting in fleet workers. Use APFS clones only for eligible host copies
+   where a measured benefit justifies them.
+2. **P1, trusted XVMM trials.** Boot x86-64 ctrs-init on Threadripper KVM,
+   verify Hello and ping over vsock, then run a disposable Docker API
+   create/start/wait/remove cycle. Repeat on Apple Silicon HVF. Use a private
+   disk and socket, no host share and no production state. Replace the
+   host-share free-space guard before relying on a sparse disk. Keep the
+   existing wire protocol and derive any shared backend interface from
+   working integrations.
+3. **P2, fleet qualification.** Reproduce a prepared workspace from pinned
+   inputs, branch a quiescent disk with copy-on-write, and verify independent
+   writes and cleanup in two trusted test workers. Enforce workload egress
+   with the existing firewall and test denied paths. Check isolation,
+   durability, crash recovery and resource accounting before expanding
+   trust. Consider VM checkpoint/restore only if disk branches are
+   insufficient. Defer lazy restore, S3 mounts and live migration until
+   a consumer needs them.
 
 ### Handoff, 2026-12-27
 
