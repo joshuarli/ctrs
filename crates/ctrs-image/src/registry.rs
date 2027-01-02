@@ -1289,6 +1289,52 @@ impl Client {
         Ok(body["results"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect())
     }
 
+    /// What the registry has under `r`, without any of its layers: moby's
+    /// `DistributionInspect`, the manifest's or index's descriptor and the
+    /// platforms it is for.
+    pub fn describe(&self, r: &Reference) -> Result<serde_json::Value, Error> {
+        if r.registry == "docker.io" {
+            for mirror in self.mirrors.as_slice() {
+                match self.mirror_client(mirror).describe(r) {
+                    Ok(told) => return Ok(told),
+                    Err(e) => eprintln!("ctrs: registry mirror {mirror} failed: {e}; trying the next endpoint"),
+                }
+            }
+        }
+        self.warm_up(r, "pull")?;
+        let (bytes, media_type) = self.manifest(r, &r.reference).map_err(|e| resolve_failed(not_found(e, r), r))?;
+        let digest = sha256_digest(&bytes);
+        if r.is_digest() && digest != r.reference {
+            return Err(Error::Manifest("manifest failed digest check".into()));
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+        let platform = |of: &serde_json::Value| {
+            let mut told = serde_json::json!({"architecture": of["architecture"].as_str().unwrap_or_default(), "os": of["os"].as_str().unwrap_or_default()});
+            for key in ["os.version", "os.features", "variant"] {
+                if let Some(v) = of.get(key).filter(|v| !v.is_null()) {
+                    told[key] = v.clone();
+                }
+            }
+            told
+        };
+        let platforms = match manifest["manifests"].as_array() {
+            Some(entries) => entries.iter().map(|m| platform(&m["platform"])).collect(),
+            // One platform's image says in its config which.
+            None => {
+                let config = manifest["config"]["digest"].as_str().unwrap_or_default();
+                let read = || -> Result<serde_json::Value, Error> {
+                    let bytes = self.get(r, &format!("{}/v2/{}/blobs/{config}", self.api_base(r), r.repository), None)?.bytes(crate::store::MAX_CONFIG)?;
+                    serde_json::from_slice(&bytes).ok().filter(|_| sha256_digest(&bytes) == config).ok_or_else(|| Error::Manifest(format!("config {config} failed digest check")))
+                };
+                read().ok().filter(|c| c["os"].is_string() || c["architecture"].is_string()).iter().map(platform).collect::<Vec<_>>()
+            }
+        };
+        Ok(serde_json::json!({
+            "Descriptor": {"mediaType": manifest["mediaType"].as_str().unwrap_or(&media_type), "digest": digest, "size": bytes.len()},
+            "Platforms": platforms,
+        }))
+    }
+
     /// A repository's tags from the registry itself (`/v2/<repo>/tags/list`),
     /// for registries other than Docker Hub: GitHub's, ECR's. The list has
     /// no dates, so they are put newest version first by their names, and

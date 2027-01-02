@@ -120,13 +120,15 @@ impl Plug {
 pub struct Iface<'a> {
     pub name: String,
     sysctls: Vec<&'a str>,
+    /// `--link-local-ip`, each with its prefix length.
+    link_local: Vec<&'a str>,
 }
 
 impl<'a> Iface<'a> {
     /// From the network's settings; the name is `eth<n>` unless one is given.
     pub fn from_opts(opts: ctrs_proto::StrList<'a>, n: u32) -> Iface<'a> {
         use ctrs_proto::net_opts as k;
-        Iface { name: k::values(opts, k::IFNAME).next().map_or_else(|| format!("eth{n}"), str::to_owned), sysctls: k::values(opts, k::SYSCTL).collect() }
+        Iface { name: k::values(opts, k::IFNAME).next().map_or_else(|| format!("eth{n}"), str::to_owned), sysctls: k::values(opts, k::SYSCTL).collect(), link_local: k::values(opts, k::LINK_LOCAL).collect() }
     }
 }
 
@@ -1013,6 +1015,13 @@ fn plug_in(bridge_index: i32, netns: &std::fs::File, pid: libc::pid_t, host_ifna
     if let Some(v) = v6 {
         netlink::add_address6(&mut inner, index, v.ip, v.prefix)?;
     }
+    for a in &iface.link_local {
+        let (ip, prefix) = a.split_once('/').and_then(|(ip, prefix)| Some((ip.parse().ok()?, prefix.parse().ok()?))).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("not an address: {a}")))?;
+        match ip {
+            std::net::IpAddr::V4(ip) => netlink::add_address(&mut inner, index, ip.octets(), prefix)?,
+            std::net::IpAddr::V6(ip) => netlink::add_address6(&mut inner, index, ip.octets(), prefix)?,
+        }
+    }
     netlink::set_up(&mut inner, index)?;
     drop(inner);
     let endpoints = GatewayEndpoint {
@@ -1084,6 +1093,7 @@ pub fn extra_dns(dns: &mut super::dns::Dns, pid: libc::pid_t, n: &ctrs_proto::Ne
     }
     let ns = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
     dns.serve_in(&ns, pid, n.ip, n.bridge, external)?;
+    dns.link(pid, n.bridge, ctrs_proto::net_opts::values(n.opts, ctrs_proto::net_opts::LINK));
     if !plug.no_ipv4 {
         dns.register(n.bridge, n.dns_names.iter(), n.ip);
     }

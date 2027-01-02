@@ -249,11 +249,19 @@ pub fn write(level: Level, msg: &str, fields: &[(&str, String)]) {
         _ => fields,
     };
     let _ = append(part, &json_line(&time, level, part, msg, fields));
+    echo(&text_line(&time, level, msg, fields));
+}
+
+/// The readable line. A value with a line break or another control character
+/// (a network may be named anything) is quoted, so it stays one line and
+/// moves nothing on a terminal.
+fn text_line(time: &str, level: Level, msg: &str, fields: &[(&str, String)]) -> String {
     let mut text = format!("{time} {:<5} {}", level.name().to_ascii_uppercase(), redact::patterns(msg));
     for (k, v) in fields {
-        let _ = write!(text, " {k}={}", redact::patterns(v));
+        let v = redact::patterns(v);
+        let _ = if v.contains(char::is_control) { write!(text, " {k}={v:?}") } else { write!(text, " {k}={v}") };
     }
-    echo(&text);
+    text
 }
 
 /// One log line, `time`, `level`, `part`, `msg` then `fields`, in that order.
@@ -694,6 +702,12 @@ mod tests {
         assert_eq!(v["fields"]["exit_code"], "137");
         let bare = json_line("t", Level::Info, Part::Ui, "hi", &[]);
         assert_eq!(bare, r#"{"time":"t","level":"info","part":"ui","msg":"hi"}"#);
+    }
+
+    #[test]
+    fn a_readable_line_is_one_line() {
+        let line = text_line("t", Level::Warn, "m", &[("network", "a\nt ERROR \u{1b}[31mb".into()), ("error", "no such file".into())]);
+        assert_eq!(line, r#"t WARN  m network="a\nt ERROR \u{1b}[31mb" error=no such file"#);
     }
 
     #[test]

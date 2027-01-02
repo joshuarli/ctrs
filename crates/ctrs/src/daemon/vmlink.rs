@@ -579,6 +579,20 @@ impl VmLink {
         self.ack(|o| ctrs_proto::encode_names(o, id, bridge, ip, names))
     }
 
+    /// Whether the agent's DNS answers by a container's links.
+    pub fn knows_links(&self) -> bool {
+        self.agent_protocol >= ctrs_proto::LINKS_SINCE
+    }
+
+    /// What the container `id` calls `name` in its /etc/hosts is at `ip`. One
+    /// of an older agent's goes on with the address from its start.
+    pub fn hosts_address(&self, id: &str, name: &str, ip: [u8; 4]) -> io::Result<()> {
+        if !self.knows_links() {
+            return Ok(());
+        }
+        self.ack(|o| Msg::HostsAddress { id, name, ip }.encode(o))
+    }
+
     pub fn net_detach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
         let ifname = format!("eth{n}");
         self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))

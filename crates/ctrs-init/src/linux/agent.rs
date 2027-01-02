@@ -1203,6 +1203,12 @@ pub fn serve(mut conn: File, paths: &Paths, copies: OwnedFd) -> io::Result<()> {
                     }
                     Msg::Ack.encode(&mut out)
                 }
+                Ok(Msg::HostsAddress { id, name, ip }) => {
+                    if let Some(p) = running_pid(&procs, id).and_then(|pid| procs.get_mut(&pid)) {
+                        p.run.hosts.readdress(name, ip);
+                    }
+                    Msg::Ack.encode(&mut out)
+                }
                 Ok(Msg::UplinkQuery) => match super::netlink::default_v4_route().and_then(|(index, gateway)| super::netlink::primary_v4_addr(index).map(|ip| (ip, gateway))) {
                     // The live answer: survives a vmnet re-lease without a
                     // VM restart. The boot-time lease is the fallback for a

@@ -55,6 +55,9 @@ impl Proxy {
         let manifest = json!({"schemaVersion": 2, "mediaType": MANIFEST, "config": config, "layers": [layer]}).to_string().into_bytes();
         files.insert(format!("/v2/library/hub/manifests/{}", digest(&manifest)), (MANIFEST, manifest.clone()));
         files.insert("/v2/library/hub/manifests/1".into(), (MANIFEST, manifest));
+        const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+        let index = json!({"schemaVersion": 2, "manifests": [{"digest": digest(b"x"), "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}}, {"digest": digest(b"y")}]});
+        files.insert("/v2/library/hub/manifests/many".into(), (INDEX, index.to_string().into_bytes()));
 
         let proxy = Arc::new(Proxy { files, seen: Mutex::default() });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -183,6 +186,35 @@ fn a_pull_goes_through_the_proxy_that_is_set() {
 
     let info = engine.request("GET", "/info");
     assert!(info.contains(&format!(r#""HttpsProxy":"http://xxxxx:xxxxx@127.0.0.1:{port}""#)) && !info.contains("cret"), "{info}");
+}
+
+/// docker-py's `images.get_registry_data` got `page not found`.
+#[test]
+fn a_registry_says_what_it_has_under_a_name() {
+    let (proxy, port) = Proxy::start();
+    let url = format!("http://me:se%40cret@127.0.0.1:{port}");
+    let engine = Engine::start("by-proxy-told", &[("HTTPS_PROXY", &url), ("HTTP_PROXY", &url), ("CTRS_REGISTRY_MIRRORS", "http://mirror.example")]);
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+    let bytes = &proxy.files["/v2/library/hub/manifests/1"].1;
+    let index = &proxy.files["/v2/library/hub/manifests/many"].1;
+    for (name, media_type, bytes, platforms) in [
+        ("hub:1".to_owned(), "application/vnd.oci.image.manifest.v1+json", bytes, json!([{"architecture": arch, "os": "linux"}])),
+        (format!("docker.io/library/hub@{}", digest(bytes)), "application/vnd.oci.image.manifest.v1+json", bytes, json!([{"architecture": arch, "os": "linux"}])),
+        ("hub:many".to_owned(), "application/vnd.oci.image.index.v1+json", index, json!([{"architecture": "arm", "os": "linux", "variant": "v7"}, {"architecture": "", "os": ""}])),
+    ] {
+        let told = engine.request("GET", &format!("/v1.47/distribution/{name}/json"));
+        let (head, body) = told.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{name}: {told}\n{}", engine.log());
+        let expected = json!({"Descriptor": {"mediaType": media_type, "digest": digest(bytes), "size": bytes.len()}, "Platforms": platforms});
+        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), expected, "{name}");
+    }
+    let gone = engine.request("GET", "/distribution/hub:gone/json");
+    // The mirror has none, and Docker Hub is not to be reached.
+    assert!(!gone.starts_with("HTTP/1.1 200 ") && gone.contains("message"), "{gone}");
+    for (name, status, why) in [("Hub", 400, "must be lowercase"), (&"a".repeat(64), 500, "no manifest found for full image ID")] {
+        let refused = engine.request("GET", &format!("/distribution/{name}/json"));
+        assert!(refused.starts_with(&format!("HTTP/1.1 {status} ")) && refused.contains(why), "{refused}");
+    }
 }
 
 #[test]

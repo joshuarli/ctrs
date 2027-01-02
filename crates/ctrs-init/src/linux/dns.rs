@@ -195,6 +195,10 @@ pub struct Dns {
     reverse: HashMap<String, Vec<([u8; 4], IpAddr, String)>>,
     /// bridge → its network's name.
     networks: HashMap<String, String>,
+    /// The links of a container's endpoint: its PID, the network's bridge,
+    /// and each other name (lowercase) with the one it stands for. Only that
+    /// container finds anything by them, as with Docker.
+    links: Vec<(i32, String, HashMap<String, String>)>,
     /// Container address → its `--dns` servers, used instead of the VM's.
     clients: HashMap<[u8; 4], Vec<[u8; 4]>>,
     /// The same by container PID, for the servers in containers: one may
@@ -291,8 +295,17 @@ impl Dns {
         Ok(())
     }
 
+    /// The links of container `pid` on `bridge`, each `name:alias`.
+    pub fn link<'a>(&mut self, pid: i32, bridge: &str, links: impl Iterator<Item = &'a str>) {
+        let links: HashMap<_, _> = links.filter_map(|l| l.split_once(':')).map(|(name, alias)| (alias.to_ascii_lowercase(), name.to_ascii_lowercase())).collect();
+        if !links.is_empty() {
+            self.links.push((pid, bridge.to_owned(), links));
+        }
+    }
+
     /// Container `pid` left `bridge` (`network disconnect`).
     pub fn leave(&mut self, pid: i32, bridge: &str) {
+        self.links.retain(|(p, b, _)| (*p, b.as_str()) != (pid, bridge));
         for s in self.servers.iter_mut().filter(|s| s.is_in(pid)) {
             s.bridges.retain(|(b, _)| b != bridge);
         }
@@ -302,6 +315,7 @@ impl Dns {
     pub fn drop_container(&mut self, pid: i32) {
         self.servers.retain(|s| !s.is_in(pid));
         self.own.remove(&pid);
+        self.links.retain(|(p, ..)| *p != pid);
         self.forget_unserved();
     }
 
@@ -560,17 +574,22 @@ impl Dns {
     }
 
     /// The network of `server`'s that has a container called `name`, and what
-    /// it is called there: `name`, or with the network's own name after it.
+    /// it is called there: `name`, or with the network's own name after it,
+    /// or what `name` stands for by a link of the container that asks. A
+    /// link's name goes before a container's, as Docker has it.
     fn find<'a>(&'a self, server: usize, name: &'a str) -> Option<(&'a str, &'a str)> {
         let has = |bridge: &str, name: &str| self.names.get(bridge).is_some_and(|t| t.contains_key(name)) || self.names6.get(bridge).is_some_and(|t| t.contains_key(name));
         let bridges = || self.servers[server].bridges.iter().map(|(b, _)| b.as_str());
+        let linked = |bridge: &str, name: &str| match self.servers[server].place {
+            Place::Container(pid, _) => self.links.iter().find(|(p, b, _)| (*p, b.as_str()) == (pid, bridge)).and_then(|(.., links)| links.get(name)).map(String::as_str),
+            Place::Gateway(_) => None,
+        };
         // The first of the server's networks that has the name answers.
-        bridges().find(|b| has(b, name)).map(|b| (b, name)).or_else(|| {
-            bridges().find_map(|b| {
-                let short = name.strip_suffix(self.networks.get(b)?.as_str())?.strip_suffix('.')?;
-                has(b, short).then_some((b, short))
-            })
-        })
+        let look = |called: &dyn Fn(&str) -> Option<&'a str>| {
+            let link = bridges().find_map(|b| linked(b, called(b)?).filter(|name| has(b, name)).map(|name| (b, name)));
+            link.or_else(|| bridges().find_map(|b| called(b).filter(|name| linked(b, name).is_none() && has(b, name)).map(|name| (b, name))))
+        };
+        look(&|_| Some(name)).or_else(|| look(&|b| name.strip_suffix(self.networks.get(b)?.as_str())?.strip_suffix('.')))
     }
 
     /// Answers a query for a name on this network, or None to forward it.
@@ -1087,6 +1106,39 @@ mod tests {
         assert_eq!(answers(&ask_udp(&mut dns, 0, &outside, &[[127, 0, 0, 41]]), outside.len()).len(), 1);
         dns.leave(42, "ctrs2");
         assert_eq!(ask_udp(&mut dns, 0, &outside, &[[127, 0, 0, 41]])[3] & 15, 2);
+    }
+
+    /// moby's `Sandbox.ResolveName`: a link is a name for the container
+    /// that has it alone, on the network of its endpoint, and is looked up
+    /// there as it is asked for, so it follows what it stands for.
+    #[test]
+    fn a_link_is_one_containers_name_for_another() {
+        let mut dns = Dns::default();
+        dns.servers.push(server(&["ctrs1", "ctrs2"], IN_42));
+        dns.servers.push(server(&["ctrs1", "ctrs2"], Place::Container(43, [10, 5, 0, 9])));
+        dns.network("ctrs2", "Back");
+        dns.link(42, "ctrs2", ["db:Database", "db:web", "gone:cache"].into_iter());
+        dns.register("ctrs1", ["web", "cache"].iter(), [10, 5, 0, 3]);
+        let ip = |dns: &Dns, at: usize, name: &str| {
+            let q = query(name, 1);
+            dns.says(at, &q).map(|r| answers(&r, q.len()).into_iter().map(|(_, a)| a).collect::<Vec<_>>().concat())
+        };
+        assert_eq!(ip(&dns, 0, "database"), None, "nobody is called db yet");
+        dns.register("ctrs2", ["DB"].iter(), [10, 6, 0, 3]);
+        for name in ["database", "DATABASE.back", "web", "db"] {
+            assert_eq!(ip(&dns, 0, name), Some(vec![10, 6, 0, 3]), "{name}");
+        }
+        assert_eq!(ip(&dns, 0, "cache"), Some(vec![10, 5, 0, 3]), "a link to nobody hides no other network's name");
+        assert_eq!((ip(&dns, 1, "database"), ip(&dns, 1, "web")), (None, Some(vec![10, 5, 0, 3])), "another container's link");
+        // It starts again, with another address.
+        dns.unregister("ctrs2", [10, 6, 0, 3]);
+        dns.register("ctrs2", ["db"].iter(), [10, 6, 0, 8]);
+        assert_eq!(ip(&dns, 0, "database"), Some(vec![10, 6, 0, 8]));
+        dns.leave(42, "ctrs2");
+        assert_eq!((ip(&dns, 0, "database"), ip(&dns, 0, "web")), (None, Some(vec![10, 5, 0, 3])));
+        dns.link(42, "ctrs2", ["db:database"].into_iter());
+        dns.drop_container(42);
+        assert!(dns.links.is_empty());
     }
 
     #[test]

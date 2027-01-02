@@ -641,6 +641,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, image_mounts: &mut ImageMounts, 
             if let Some(v) = v6 {
                 names.dns.register6(spec.net.bridge, spec.net.dns_names.iter(), spec.net.ip, v.ip);
             }
+            names.dns.link(pid, spec.net.bridge, net_opts::values(spec.net.opts, net_opts::LINK));
             // `--dns`: names the network does not know go to these instead.
             names.dns.set_upstream(spec.net.ip, pid, own_servers);
         }
@@ -1354,6 +1355,30 @@ impl Hosts {
             text.split_inclusive(|b| *b == b'\n').filter(|l| !gone.as_bytes().split_inclusive(|b| *b == b'\n').any(|g| g == *l)).collect::<Vec<_>>().concat()
         });
         if let Err(e) = kept.and_then(|text| fs::write(&self.file, text)) {
+            eprintln!("ctrs-init: {}: {e}", self.file.display());
+        }
+    }
+
+    /// Gives each line whose first name is `name` the address `ip`, as moby's
+    /// `etchosts.Update` does, whoever wrote it.
+    pub fn readdress(&mut self, name: &str, ip: [u8; 4]) {
+        let done = fs::read(&self.file).and_then(|text| {
+            let line = |l: &[u8]| -> Vec<u8> {
+                match l.iter().position(|b| *b == b'\t') {
+                    Some(tab) if l[tab + 1..].split(u8::is_ascii_whitespace).next() == Some(name.as_bytes()) => [net::ip_str(ip).as_bytes(), &l[tab..]].concat(),
+                    _ => l.to_vec(),
+                }
+            };
+            let new = text.split_inclusive(|b| *b == b'\n').map(line).collect::<Vec<_>>().concat();
+            if new == text {
+                return Ok(());
+            }
+            // Never empty, for whoever reads it now.
+            let mut file = fs::OpenOptions::new().write(true).open(&self.file)?;
+            file.write_all(&new)?;
+            file.set_len(new.len() as u64)
+        });
+        if let Err(e) = done {
             eprintln!("ctrs-init: {}: {e}", self.file.display());
         }
     }
@@ -2853,6 +2878,10 @@ mod tests {
         assert_eq!(now(), "10.1.0.2\tweb.test web\n10.2.0.2\tweb.test web db\nfd00:3::2\tweb.test web\n10.9.9.9\tmine");
         hosts.leave("one");
         assert_eq!(now(), "10.2.0.2\tweb.test web db\nfd00:3::2\tweb.test web\n10.9.9.9\tmine");
+        // A link's container has another address.
+        std::fs::write(&file, "10.1.0.200\tdb 0a1b web\n10.1.0.3\tdb2 db\n10.9.9.9 db\n10.9.9.8\tdb").unwrap();
+        hosts.readdress("db", [10, 1, 0, 7]);
+        assert_eq!(now(), "10.1.0.7\tdb 0a1b web\n10.1.0.3\tdb2 db\n10.9.9.9 db\n10.1.0.7\tdb");
         std::fs::remove_file(&file).unwrap();
     }
 

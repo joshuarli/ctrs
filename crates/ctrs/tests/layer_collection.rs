@@ -177,6 +177,10 @@ struct Guest {
     waited: Mutex<Vec<Vec<String>>>,
     /// What a network's DNS calls the container with an address there.
     names: Mutex<HashMap<[u8; 4], Vec<String>>>,
+    /// The lines that the start with each address wrote into /etc/hosts.
+    hosts: Mutex<HashMap<[u8; 4], Vec<String>>>,
+    /// The links that it gave the DNS.
+    links: Mutex<HashMap<[u8; 4], Vec<String>>>,
     /// The connection to the daemon of the life it lives now.
     control: Mutex<Option<UnixStream>>,
     boots: AtomicUsize,
@@ -247,6 +251,8 @@ impl Guest {
                     wait_until("the start may end", || !self.starting.load(Ordering::SeqCst));
                     self.log("started");
                     self.names.lock().unwrap().insert(r.net.ip, r.net.dns_names.iter().map(str::to_owned).collect());
+                    self.hosts.lock().unwrap().insert(r.net.ip, r.net.extra_hosts.iter().map(str::to_owned).collect());
+                    self.links.lock().unwrap().insert(r.net.ip, ctrs_proto::net_opts::values(r.net.opts, ctrs_proto::net_opts::LINK).map(str::to_owned).collect());
                     encoded(Msg::Started { id: r.id, pid: 4242 })
                 }
                 Msg::Names { ip, names, .. } => {
@@ -434,6 +440,8 @@ impl Engine {
             deleting: AtomicBool::new(false),
             waited: Mutex::default(),
             names: Mutex::default(),
+            hosts: Mutex::default(),
+            links: Mutex::default(),
             starting: AtomicBool::new(false),
             control: Mutex::default(),
             boots: AtomicUsize::new(0),
@@ -1115,6 +1123,48 @@ fn a_renamed_container_has_its_new_name_on_its_network() {
         rename.join().unwrap();
     });
     assert_eq!(names(11), ["app-new", "service", &id]);
+}
+
+/// The DNS of an agent from before protocol 22 knows no links: they are lines
+/// of /etc/hosts there, as they were. With the next agent, which its
+/// containers start again on, they are its DNS's.
+#[test]
+fn an_older_agents_links_are_in_etc_hosts() {
+    let Some(engine) = Engine::start("links-older", ctrs_proto::LINKS_SINCE - 1) else { return };
+    engine.registry.push("web", &["web"]);
+    engine.pull("web");
+    engine.ok("POST", "/networks/create", br#"{"Name":"n","IPAM":{"Config":[{"Subnet":"10.77.0.0/24"}]}}"#);
+    // As `run --link`, Compose and the API alone send them.
+    let both = json!(["db:store", "db:db"]);
+    for (name, last, host, endpoint) in [("db", 10, json!([]), json!([])), ("run", 11, both.clone(), both.clone()), ("compose", 12, both.clone(), both.clone()), ("host", 13, both.clone(), json!(null)), ("endpoint", 14, json!(null), both)] {
+        let endpoint = json!({"n": {"Links": endpoint, "IPAMConfig": {"IPv4Address": format!("10.77.0.{last}")}}});
+        let host = json!({"NetworkMode": "n", "Links": host, "RestartPolicy": {"Name": "always"}});
+        let body = json!({"Image": format!("{}:1", engine.image("web")), "Hostname": name, "HostConfig": host, "NetworkingConfig": {"EndpointsConfig": endpoint}});
+        engine.ok("POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes());
+        if name == "run" {
+            // As it was: it would be without the name.
+            let (status, why) = engine.request("POST", "/containers/run/start", b"");
+            assert!(status == 409 && why.contains("Cannot link to a non running container: /db AS /run/store"), "{status} {why}");
+            engine.ok("POST", "/containers/db/start", b"");
+        }
+        if name != "db" {
+            engine.ok("POST", &format!("/containers/{name}/start"), b"");
+        }
+    }
+    let lines = |last: u8| engine.guest.hosts.lock().unwrap().get(&[10, 77, 0, last]).map(|l| l.iter().filter(|l| !l.contains("host.docker") && !l.contains("gateway.docker")).cloned().collect::<Vec<_>>());
+    let links = |last: u8| engine.guest.links.lock().unwrap().get(&[10, 77, 0, last]).cloned();
+    for last in 11..=14 {
+        assert_eq!(lines(last).unwrap(), ["10.77.0.10\tstore db db"], "{last}");
+    }
+
+    engine.guest.hosts.lock().unwrap().clear();
+    engine.guest.links.lock().unwrap().clear();
+    engine.guest.protocol.store(ctrs_proto::PROTOCOL, Ordering::SeqCst);
+    engine.stop_agent();
+    wait_until("they run again", || (10..=14).all(|last| links(last).is_some()));
+    for last in 11..=14 {
+        assert_eq!((lines(last).unwrap(), links(last).unwrap()), (vec![], ["db:store", "db:db"].map(str::to_owned).to_vec()), "{last}");
+    }
 }
 
 /// CTRS-268: the look at its files that refuses a container made them.
