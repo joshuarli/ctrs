@@ -541,6 +541,14 @@ fn match_outside(rule: &mut Msg, side: Side, net: &[u8], prefix: u8) {
     rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 1).nest(3).attr(1, &net).end().end().end();
 }
 
+/// Matches packets that answer no connection: `ct state & (established|related) == 0`.
+fn match_new(rule: &mut Msg) {
+    rule.nest(1).attr_str(1, "ct").nest(2).attr_be32(1, 1).attr_be32(2, 0).end().end();
+    rule.nest(1).attr_str(1, "bitwise").nest(2).attr_be32(1, 1).attr_be32(2, 1).attr_be32(3, 4);
+    rule.nest(4).attr(1, &(CT_ESTABLISHED | CT_RELATED).to_ne_bytes()).end().nest(5).attr(1, &0u32.to_ne_bytes()).end().end().end();
+    rule.nest(1).attr_str(1, "cmp").nest(2).attr_be32(1, 1).attr_be32(2, 0).nest(3).attr(1, &0u32.to_ne_bytes()).end().end().end();
+}
+
 /// Drops what comes in by `b` and matches `build`.
 fn drop_from(family: u8, chain: &str, b: &Bridge, build: &dyn Fn(&mut Msg)) -> Msg {
     let mut rule = nft_in(family, NFT_MSG_NEWRULE, NLM_F_ACK | NLM_F_CREATE | 0x800);
@@ -557,18 +565,22 @@ fn drop_from(family: u8, chain: &str, b: &Bridge, build: &dyn Fn(&mut Msg)) -> M
 ///
 /// ```text
 /// iifname <bridge> ip saddr != <subnet> drop     # no address: iifname <bridge> drop
-/// iifname <bridge> ip daddr != <gateway> drop
+/// iifname <bridge> ip daddr != <gateway> ct state & (established|related) == 0 drop
 /// iifname <bridge> tcp dport <relay> drop        # the VM: host.docker.internal
 /// ```
 ///
 /// Its network has no default route, but a container with NET_ADMIN can add
 /// one. Without these it would reach the other bridges' DNS, which asks
 /// outside, and through the relay the Mac's loopback. With a forged source
-/// address it would have this machine answer to wherever it likes.
+/// address it would have this machine answer to wherever it likes. Replies
+/// pass to any address: this machine reaches a published port from its own.
 fn internal_guard(b: &Bridge, relay: Option<u16>) -> Vec<Msg> {
     let rule = |build: &dyn Fn(&mut Msg)| drop_from(libc::NFPROTO_IPV4 as u8, "input", b, build);
     let Some((gateway, prefix)) = b.gateway else { return vec![rule(&|_| {})] };
-    let mut msgs = vec![rule(&|r| match_outside(r, Side::In, &gateway, prefix)), rule(&|r| match_outside(r, Side::Out, &gateway, 32))];
+    let mut msgs = vec![rule(&|r| match_outside(r, Side::In, &gateway, prefix)), rule(&|r| {
+        match_outside(r, Side::Out, &gateway, 32);
+        match_new(r);
+    })];
     msgs.extend(relay.map(|port| {
         rule(&|r| {
             // meta l4proto => reg 1; cmp eq tcp
@@ -585,8 +597,8 @@ fn internal_guard(b: &Bridge, relay: Option<u16>) -> Vec<Msg> {
 /// The same for IPv6, in a chain of its own:
 ///
 /// ```text
-/// iifname <bridge> ip6 saddr != { <subnet>, fe80::/10, :: } drop
-/// iifname <bridge> ip6 daddr != { <subnet>, fe80::/10, ff00::/8 } drop
+/// iifname <bridge> ip6 saddr != { <subnet>, fe80::/10, :: } drop    # no subnet: iifname <bridge> drop
+/// iifname <bridge> ip6 daddr != { <subnet>, fe80::/10, ff00::/8 } ct state & (established|related) == 0 drop
 /// ```
 ///
 /// The link-local, unspecified and multicast addresses are neighbour
@@ -600,14 +612,20 @@ fn internal_guard6(bridges: &[Bridge]) -> Vec<Msg> {
     let (link_local, multicast) = ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut msgs = vec![chain];
     for b in bridges.iter().filter(|b| b.internal) {
-        let Some((subnet, prefix)) = b.subnet6 else { continue };
-        for (side, other, other_prefix) in [(Side::In, [0; 16], 128), (Side::Out, multicast, 8)] {
-            msgs.push(drop_from(v6, "input", b, &|r| {
-                match_outside(r, side, &subnet, prefix);
-                match_outside(r, side, &link_local, 10);
-                match_outside(r, side, &other, other_prefix);
-            }));
-        }
+        let Some((subnet, prefix)) = b.subnet6 else {
+            msgs.push(drop_from(v6, "input", b, &|_| {}));
+            continue;
+        };
+        let outside = |r: &mut Msg, side, other: [u8; 16], other_prefix| {
+            match_outside(r, side, &subnet, prefix);
+            match_outside(r, side, &link_local, 10);
+            match_outside(r, side, &other, other_prefix);
+        };
+        msgs.push(drop_from(v6, "input", b, &|r| outside(r, Side::In, [0; 16], 128)));
+        msgs.push(drop_from(v6, "input", b, &|r| {
+            outside(r, Side::Out, multicast, 8);
+            match_new(r);
+        }));
     }
     msgs
 }
@@ -1242,8 +1260,9 @@ fn masq6_rule(subnet: [u8; 16], prefix: u8) -> Msg {
     rule
 }
 
-/// ctrs's IPv6 table, for the IPv6 networks `subnets`, rebuilt whole (and
-/// removed with the last one, so an engine with none has no IPv6 rules):
+/// ctrs's IPv6 table, for the networks on `bridges` and the IPv6 ones among
+/// them to masquerade, `subnets`, rebuilt whole. It goes when no bridge is
+/// IPv6 or `--internal`, so an engine without those has no IPv6 rules:
 ///
 /// ```text
 /// table ip6 ctrs {
@@ -1264,7 +1283,7 @@ pub fn install_nat6(subnets: &[([u8; 16], u8)], bridges: &[Bridge]) -> io::Resul
     let mut end = Msg::new(NFNL_MSG_BATCH_END, 0);
     end.raw(&nfgen(libc::AF_UNSPEC as u8, NFNL_SUBSYS_NFTABLES));
     let mut msgs = vec![begin, destroy];
-    if !bridges.is_empty() {
+    if bridges.iter().any(|b| b.internal || b.subnet6.is_some()) {
         let mut table = nft_in(v6, NFT_MSG_NEWTABLE, NLM_F_ACK | NLM_F_CREATE);
         table.attr_str(1, "ctrs");
         let mut chain = nft_in(v6, NFT_MSG_NEWCHAIN, NLM_F_ACK | NLM_F_CREATE);

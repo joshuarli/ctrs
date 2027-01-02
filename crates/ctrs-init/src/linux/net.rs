@@ -538,6 +538,8 @@ type Unmasked = Option<([u8; 4], u8)>;
 #[derive(Default)]
 pub struct Bridges {
     made: Made6,
+    /// Whether ctrs's IPv6 table is there.
+    table6: bool,
 }
 
 impl Bridges {
@@ -562,11 +564,9 @@ impl Bridges {
                 let _ = netlink::delete_link(&mut nl, name);
             }
             MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.name != name);
-            let had6 = matches!(self.made.remove(name), Some((.., Some(_), _, _)));
+            self.made.remove(name);
             let _ = refresh_nat();
-            if had6 {
-                let _ = self.update_v6(None);
-            }
+            let _ = self.update_v6(None);
         }
         r
     }
@@ -595,9 +595,7 @@ impl Bridges {
         // The forward filter's rule for this bridge.
         refresh_nat()?;
         self.made.insert(name.to_owned(), (index, gateway, prefix, v6.map(|v| (v.subnet(), v.prefix, v.gateway)), unmasked, internal));
-        if let Some(v) = v6 {
-            self.update_v6(Some(v))?;
-        }
+        self.update_v6(v6)?;
         Ok(index)
     }
 
@@ -611,32 +609,37 @@ impl Bridges {
         if let Err(e) = refresh_nat() {
             eprintln!("ctrs-init: NAT: {e}");
         }
-        if let Some((.., Some(_), _, _)) = self.made.remove(name)
-            && let Err(e) = self.update_v6(None)
-        {
+        self.made.remove(name);
+        if let Err(e) = self.update_v6(None) {
             eprintln!("ctrs-init: IPv6 NAT: {e}");
         }
     }
 
-    /// Brings the IPv6 table in line with the IPv6 bridges: forwarding on
-    /// with the first, the table rebuilt for each, and both undone with
-    /// the last, so an engine without IPv6 networks has none of it.
+    /// Brings IPv6 in line with the bridges: forwarding is on while one of
+    /// them has IPv6. The table is there then too, and for an `--internal`
+    /// network without IPv6, whose containers can send such packets all the
+    /// same. An engine with neither has none of it.
     fn update_v6(&mut self, added: Option<Ip6>) -> io::Result<()> {
         let mut subnets: Vec<([u8; 16], u8)> = Vec::new();
         let mut bridges: Vec<netlink::Bridge> = Vec::new();
         for (name, &(_, gateway, prefix, b6, unmasked, internal)) in &self.made {
-            if let Some((subnet, p, _)) = b6 {
-                if unmasked.is_none() {
-                    subnets.push((subnet, p));
-                }
-                bridges.push(netlink::Bridge { name: name.clone(), gateway: gateway.map(|g| (g, prefix)), subnet6: Some((subnet, p)), internal });
-            }
+            let subnet6 = b6.map(|(subnet, p, _)| (subnet, p));
+            subnets.extend(subnet6.filter(|_| unmasked.is_none()));
+            bridges.push(netlink::Bridge { name: name.clone(), gateway: gateway.map(|g| (g, prefix)), subnet6, internal });
+        }
+        let any6 = bridges.iter().any(|b| b.subnet6.is_some());
+        let wanted = any6 || (bridges.iter().any(|b| b.internal) && std::path::Path::new("/proc/sys/net/ipv6").exists());
+        if !wanted && !self.table6 {
+            return Ok(());
         }
         if added.is_some() {
             ipv6_forwarding(true)?;
         }
-        let r = netlink::install_nat6(&subnets, &bridges);
-        if subnets.is_empty() {
+        let r = netlink::install_nat6(&subnets, if wanted { &bridges } else { &[] });
+        if r.is_ok() {
+            self.table6 = wanted;
+        }
+        if !any6 {
             let _ = ipv6_forwarding(false);
         }
         r
@@ -1531,7 +1534,9 @@ mod tests {
         let open = || Netlink::open(libc::NETLINK_ROUTE);
         let six = |net: u8, host: u8| [0xfd, 0, 0, net, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, host];
         let (host, far) = (scratch_netns(), scratch_netns());
-        let (closed, plain) = (scratch_netns(), scratch_netns());
+        // (bridge, its number, `--internal`, IPv6), a container on each.
+        let nets = [("ctrs237", 237, true, true), ("ctrs238", 238, false, true), ("ctrs240", 240, true, false), ("ctrs241", 241, false, false)].map(|n| (n, scratch_netns()));
+        let closed = &nets[0].1;
         netlink::in_netns(&far, || {
             let mut nl = open()?;
             netlink::create_bridge(&mut nl, "far")?;
@@ -1543,29 +1548,33 @@ mod tests {
         })
         .expect("a network beyond the engine");
         let mut bridges = Bridges::default();
-        let (uplink, bridge_mac) = netlink::in_netns(&host, || {
+        let link_local = |mac: [u8; 6]| [0xfe, 0x80, 0, 0, 0, 0, 0, 0, mac[0] ^ 2, mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]];
+        let (uplink, macs) = netlink::in_netns(&host, || {
             sys::loopback_up()?;
             sys::write_file("/proc/sys/net/ipv4/ip_forward", "1")?;
             let (mut nl, up0) = (open()?, netlink::index_of("up0")?);
             netlink::add_address(&mut nl, up0, [10, 239, 0, 2], 24)?;
             netlink::add_address6(&mut nl, up0, six(239, 2), 64)?;
             netlink::set_up(&mut nl, up0)?;
-            for (name, net, inside, internal) in [("ctrs237", 237, &closed, true), ("ctrs238", 238, &plain, false)] {
-                let v6 = Ip6 { ip: six(net, 2), prefix: 64, gateway: six(net, 1) };
-                let bridge = bridges.ensure(name, Some([10, net, 0, 1]), 24, Some(v6), None, internal)?;
+            let mut macs = Vec::new();
+            for &((name, net, internal, has6), ref inside) in &nets {
+                let v6 = has6.then(|| Ip6 { ip: six(net, 2), prefix: 64, gateway: six(net, 1) });
+                let bridge = bridges.ensure(name, Some([10, net, 0, 1]), 24, v6, None, internal)?;
                 netlink::create_veth(&mut nl, &format!("kv{net}"), bridge, inside, 1500, "eth0", None, netlink::Port::Open)?;
+                macs.push(mac_of(name)?);
             }
-            Ok((up0, mac_of("ctrs237")?))
+            Ok((up0, macs))
         })
         .expect("the engine's networks");
-        for (ns, net) in [(&closed, 237), (&plain, 238)] {
+        for (&((_, net, _, has6), ref ns), &mac) in nets.iter().zip(&macs) {
             netlink::in_netns(ns, || {
                 let (mut nl, eth0) = (open()?, netlink::index_of("eth0")?);
                 netlink::add_address(&mut nl, eth0, [10, net, 0, 2], 24)?;
                 netlink::add_address6(&mut nl, eth0, six(net, 2), 64)?;
                 netlink::set_up(&mut nl, eth0)?;
                 netlink::add_default_route(&mut nl, eth0, [10, net, 0, 1])?;
-                netlink::set_default_route6(&mut nl, eth0, six(net, 1))
+                // On a network without IPv6, by the bridge's own link-local address.
+                netlink::set_default_route6(&mut nl, eth0, if has6 { six(net, 1) } else { link_local(mac) })
             })
             .expect("a container's interface");
         }
@@ -1592,7 +1601,7 @@ mod tests {
         // A datagram to `to`, by way of the internal network's gateway, that
         // says it comes from port 80 of the machine outside.
         let forge = |to: ([u8; 4], u16)| {
-            netlink::in_netns(&closed, || {
+            netlink::in_netns(closed, || {
                 let mut p = vec![0x45, 0, 0, 32, 0, 1, 0, 0, 64, libc::IPPROTO_UDP as u8, 0, 0, 10, 239, 0, 1];
                 p.extend(to.0);
                 let sum: u32 = p.chunks(2).map(|w| u32::from(u16::from_be_bytes([w[0], w[1]]))).sum();
@@ -1612,21 +1621,34 @@ mod tests {
                 ll.sll_protocol = (libc::ETH_P_IP as u16).to_be();
                 ll.sll_ifindex = netlink::index_of("eth0")?;
                 ll.sll_halen = 6;
-                ll.sll_addr[..6].copy_from_slice(&bridge_mac);
+                ll.sll_addr[..6].copy_from_slice(&macs[0]);
                 // SAFETY: sending a buffer we own to a valid sockaddr_ll.
                 let n = unsafe { libc::sendto(sock.as_raw_fd(), p.as_ptr().cast(), p.len(), 0, (&ll as *const libc::sockaddr_ll).cast(), std::mem::size_of::<libc::sockaddr_ll>() as u32) };
                 sys::check(n as _, "a forged datagram").map(drop)
             })
             .expect("a forged datagram sent");
         };
+        let four = |net: u8| IpAddr::from([10, net, 0, 1]);
+        let v6 = |net: u8| IpAddr::from(six(net, 1));
+        for &((_, net, internal, has6), ref ns) in &nets {
+            let client = udp(ns, 0);
+            let ready = || gets(&client, &engine, four(net)) && if has6 { gets(&client, &engine, v6(net)) } else { internal || gets(&client, &outside, v6(239)) };
+            assert!((0..20).any(|_| ready()), "{net}: the interfaces are up");
+        }
+        let published = udp(closed, 8080);
         let mut seen = Vec::new();
         for vm in [false, true] {
-            netlink::in_netns(&host, || install_nat(Nat { uplink: if vm { uplink } else { 0 }, redirect: vm, dnat: Vec::new(), gateway: [0; 4] })).expect("the table");
-            for (ns, net, other) in [(&closed, 237, 238), (&plain, 238, 237)] {
-                let client = udp(ns, 0);
-                let four = |net: u8| IpAddr::from([10, net, 0, 1]);
-                let v6 = |net: u8| IpAddr::from(six(net, 1));
-                assert!((0..20).any(|_| gets(&client, &engine, four(net)) && gets(&client, &engine, v6(net))), "the interfaces are up");
+            let dnat = vec![netlink::Dnat { udp: true, host_ip: [0; 4], host_port: 8080, to_ip: [10, 237, 0, 2], to_port: 8080 }];
+            netlink::in_netns(&host, || install_nat(Nat { uplink: if vm { uplink } else { 0 }, redirect: vm, dnat, gateway: [0; 4] })).expect("the table");
+            if !vm {
+                // By an address that is not the network's gateway.
+                let client = udp(&host, 0);
+                assert!(gets(&client, &published, IpAddr::from([10, 239, 0, 2])), "a port published from an internal network");
+                published.send_to(b"pong", ("::ffff:10.239.0.2", client.local_addr().unwrap().port())).unwrap();
+                client.recv_from(&mut [0; 8]).expect("its answer to the engine host");
+            }
+            for &((_, net, ..), ref ns) in &nets {
+                let (client, other) = (udp(ns, 0), if net == 238 { 237 } else { 238 });
                 seen.push((
                     (vm, net),
                     [gets(&client, &engine, four(net)), gets(&client, &engine, v6(net))],
@@ -1639,19 +1661,28 @@ mod tests {
             forge(([10, 237, 0, 1], 5300));
             assert!(engine.recv_from(&mut [0; 8]).is_err(), "VM {vm}: the gateway took a forged source");
             // The container's own traffic there would pass as the replies.
-            let client = udp(&closed, if vm { 4001 } else { 4000 });
+            let client = udp(closed, if vm { 4001 } else { 4000 });
             forge(([10, 237, 0, 2], client.local_addr().unwrap().port()));
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(gets(&client, &engine, four(237)), "the forged datagram went ahead of this one");
             assert!(!gets(&client, &outside, IpAddr::from([10, 239, 0, 1])), "VM {vm}: a forged connection led out");
         }
         drop(relay);
-        MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| !matches!(m.name.as_str(), "ctrs237" | "ctrs238"));
+        MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| !nets.iter().any(|((name, ..), _)| *name == m.name));
         NAT.lock().unwrap_or_else(|e| e.into_inner()).take();
         netlink::in_netns(&host, || ipv6_forwarding(false)).unwrap();
-        let (yes, no) = ([true; 2], [false; 2]);
+        let (yes, no, by4) = ([true; 2], [false; 2], [true, false]);
         assert_eq!(
             seen,
-            [((false, 237), yes, no, no, false), ((false, 238), yes, yes, yes, false), ((true, 237), yes, no, no, false), ((true, 238), yes, yes, yes, true)],
+            [
+                ((false, 237), yes, no, no, false),
+                ((false, 238), yes, yes, yes, false),
+                ((false, 240), by4, no, no, false),
+                ((false, 241), by4, yes, yes, false),
+                ((true, 237), yes, no, no, false),
+                ((true, 238), yes, yes, yes, true),
+                ((true, 240), by4, no, no, false),
+                ((true, 241), by4, yes, yes, true),
+            ],
             "((VM, network), its own gateway, outside, the other network's gateway, each by IPv4 and IPv6, the Mac's loopback)"
         );
     }

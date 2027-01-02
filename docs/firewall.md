@@ -14,7 +14,7 @@ the call sites.
 | Constructor | Purpose | Called by |
 | --- | --- | --- |
 | `install_nat_from()` | IPv4 table, whole replacement | `net::install_nat` ← `host_network()`, `uplink()`, `publish()`, `publish_vm()`, `refresh_nat()` |
-| `install_nat6()` | IPv6 table (per IPv6 network) | `Bridges::bring_up`/`update_v6` (adds), `Bridges::remove` (last removal), `remove_host_network()` |
+| `install_nat6()` | IPv6 table, whole replacement | `Bridges::update_v6` (each bridge made or removed), `remove_host_network()` |
 | `remove_nat()` | destroy the IPv4 table | `remove_host_network()` (clean stop of a Linux host agent) |
 | `dnat_rule()` / `dnat_rule_from()` / `dnat_rules()` | published ports | `install_nat_from` |
 | `redirect_rule()` | host.docker.internal → local listener | `install_nat_from` |
@@ -114,22 +114,26 @@ table ip ctrs {                                  # created iff the engine manage
     tcp dport 1026 ct status & dnat == 0 drop
     # per --internal network (the last in VM mode only):
     iifname "ctrsN" ip saddr != <subnet> drop
-    iifname "ctrsN" ip daddr != <gateway> drop
+    iifname "ctrsN" ip daddr != <gateway> \
+      ct state & (established|related) == 0 drop
     iifname "ctrsN" tcp dport 1026 drop
   }
 }
 ```
 
 ```text
-table ip6 ctrs {                                 # created iff an IPv6 network exists
+table ip6 ctrs {                                 # created iff an IPv6 or --internal network exists
   chain postrouting { type nat hook postrouting priority 100; policy accept;
     ip6 saddr <subnet>/<prefix> oifname != "ctrs*" masquerade   # one per IPv6 network (NAT66)
   }
   chain forward    { … same as IPv4, family NFPROTO_IPV6 … }
   chain input      { type filter hook input priority 0; policy accept;
-    # per --internal network:
+    # per --internal network with IPv6:
     iifname "ctrsN" ip6 saddr not in { <subnet>, fe80::/10, :: } drop
-    iifname "ctrsN" ip6 daddr not in { <subnet>, fe80::/10, ff00::/8 } drop
+    iifname "ctrsN" ip6 daddr not in { <subnet>, fe80::/10, ff00::/8 } \
+      ct state & (established|related) == 0 drop
+    # per --internal network without it:
+    iifname "ctrsN" drop
   }
 }
 ```
@@ -318,16 +322,20 @@ table is rebuilt whenever a bridge comes or goes.
    dial never reaches the Mac; the agent additionally checks
    SO_ORIGINAL_DST for the reserved address.
 3. `internal_guard()`, per `--internal` network: `iifname "ctrsN" ip daddr
-   != <its gateway> drop`, and in VM mode `iifname "ctrsN" tcp dport 1026
+   != <its gateway> ct state & (established|related) == 0 drop`, and in VM mode `iifname "ctrsN" tcp dport 1026
    drop`. A container with NET_ADMIN that adds a route reaches neither
    another bridge's gateway, whose DNS asks outside, nor the Mac's loopback.
+   Replies pass: a Linux host reaches a port published from the network by
+   an address of its own, not always the gateway.
    `iifname "ctrsN" ip saddr != <subnet> drop` keeps the engine from
    answering a forged address outside. A bridge without an IPv4 address gets
    `iifname "ctrsN" drop`.
 
 The IPv6 table has an input chain with the same two address rules
 (`internal_guard6()`), which let neighbour discovery's link-local,
-unspecified and multicast addresses pass.
+unspecified and multicast addresses pass. An `--internal` network without
+IPv6 gets `iifname "ctrsN" drop` there, since its containers still have
+link-local addresses and can route by the bridge's.
 
 An `--internal` network is closed by forward rule 2 and these; the missing
 default route only makes a connection fail at once. Its gateway still
@@ -341,9 +349,9 @@ interface is not known yet at `postrouting`. The **forward** chain is the
 IPv4 one built by `forward_filter_in(NFPROTO_IPV6)` (no IPv6-only
 differences; no `fib` anywhere, by design). There is no DNAT6: published
 ports on IPv6 are relayed by the daemon, not forwarded by the kernel. The
-table exists only while at least one IPv6 network does; the last removal
-installs `install_nat6(&[], &[])`, which destroys the ip6 table and does
-not recreate it. `net::ipv6_forwarding` also saves/restores
+table exists only while an IPv6 network does, or an `--internal` one on a
+kernel with IPv6; the last removal installs `install_nat6(&[], &[])`, which
+destroys the ip6 table and does not recreate it. `net::ipv6_forwarding` also saves/restores
 `net/ipv6/conf/all/forwarding` and `accept_ra` (1→2, so a router's flag
 survives re-enabling forwarding) for the interfaces it touched; the saved
 state is process-local (`V6_SAVED`), not on-disk.
