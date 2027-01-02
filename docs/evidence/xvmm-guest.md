@@ -203,5 +203,31 @@ ordinary power-off and with the worker's engine alone killed. So did the `rg`
 workers on Apple Silicon HVF with `guest/out/Image` and a 16 GiB disk, returning
 the digest that VZ and the fixture kernel gave there.
 
+The trial of ctrs 67658343 on 2027-01-02 also checks the disk's size and an
+interrupted shutdown. It passed on both hosts with XVMM 391380c, two vCPUs and a
+1 GiB guest. The disk was a sparse, journaled 2 GiB ext4 file taking 66 MiB on
+the host, and the guest's `/sys/block/vda` held exactly the file's 2147483648
+bytes. Then ctrs got SIGTERM while a container was writing. Once it had begun to
+stop the VM, both it and the XVMM monitor were killed. The next start found the
+file that had been synced, and `e2fsck -fn` passed after it.
+
+| Host | XSH runtime | Kernel SHA-256 | Guest archive SHA-256 |
+| --- | --- | --- | --- |
+| Apple Silicon HVF | `signed-4b0022dda40070cd-ed6ae1ea` | `2c95317eba834a0f3ac2351cc6c92e54e994fa1ff92aef9df148964217b440c7` | `b5353a77988bbe3b85c4b83323d5b62c56c8b9eb32ba473f79e3dd45153ec976` |
+| Threadripper KVM | `runtime-f3a93bb7f20b83c7` | `8b20d77bd5256898f7b25ae2c24339e8bc5c7ee80956637788b5cf291a65ec20` | `f4adc509e95cb45ee367bb58c644fd248c59117161cb7eebe0ed031137f01d1b` |
+
+On HVF the kernel and archive are the ones in ctrs release 67658343. Each host ran this, the Mac with
+`$(brew --prefix e2fsprogs)/sbin` first in `PATH`:
+
+```sh
+cargo build --locked -p ctrs --features xvmm-trial --target-dir "$TMPDIR/trial"
+mke2fs -q -t ext4 -F -b 4096 -m 0 -E lazy_itable_init=1,nodiscard "$TMPDIR/trial.ext4" 2g
+sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh --cpus 2 --memory 1024 \
+  "$TMPDIR/trial/debug/ctrs" "$HOME/repos/laputa-systems/xvmm" "$RUNTIME" \
+  "$KERNEL" "$INITRD" "$TMPDIR/trial.ext4"
+```
+
+The engine dying alone, and its VM ending by itself, is the `--worker` run above.
+
 Build the kernels with `cargo xtask kernel`
 and `cargo xtask kernel --arch x86_64`, and pass either one as KERNEL.

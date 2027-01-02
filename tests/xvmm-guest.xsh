@@ -4,20 +4,21 @@
 ##!          [--cpus N] [--memory MIB] ENGINE XVMM RUNTIME KERNEL INITRD DISK
 ##!
 ##! ENGINE is a ctrs built with the xvmm-trial feature, which exits nonzero unless its VM stops cleanly.
-##! Without --worker the guest fills its copy of DISK, which may be at most 2 GiB.
+##! Without --worker the guest fills its copy of DISK, which may be at most 2 GiB. The daemon and its VM are
+##! then killed while they shut down, and must find what was synced when they start again.
 ##! XVMM is a source checkout and RUNTIME its xsh. --worker stages DIR, copies the
 ##! stopped disk for three workers, two at a time, and runs "sh -eu /src/build" in IMAGE on each without
 ##! a network. The build keeps its cache in /cache and leaves its results in /src/out, which must be the
 ##! same for all three. The third worker's daemon is killed once its cache passes 16 MiB, its VM must
-##! end by itself, and the worker is started and built again. --worker needs e2fsck.
-##! Scratch files go below .work/tmp and sockets below ~/.s. See docs/evidence/xvmm-guest.md.
+##! end by itself, and the worker is started and built again.
+##! Both runs need e2fsck. Scratch files go below .work/tmp and sockets below ~/.s. See docs/evidence/xvmm-guest.md.
 
 on INT [process] { exit 130 }
 on TERM [process] { exit 143 }
 
 const GIB = 1073741824
 
-enum Phase { Prepare, Build, Crash, Rebuild }
+enum Phase { Prepare, Build, Crash, Rebuild, CutShutdown, AfterCut }
 
 type Trial = {engine: Path, image: Str, cpus: Int, memory: Int, machine: Map[Any], source: Path, runtime: Path, scratch: Path}
 
@@ -43,6 +44,9 @@ proc prepare(trial: Trial, root: Path, worker: Path?) -> Result[Unit] {
   # Without this a guest's sync ends in the host's memory, and a power cut there loses it.
   let cache = docker(["run", "--rm", "--network=none", image, "cat", "/sys/block/vda/queue/write_cache"])?
   fail f"the guest's disk is {cache}, so it never asks the host to write it out" if cache != "write back"
+  let sectors = docker(["run", "--rm", "--network=none", image, "cat", "/sys/block/vda/size"])?
+  let bytes = fs.stat(root / "data.img", follow_symlinks: true)?.size
+  fail f"the guest sees {sectors} sectors of a disk of {bytes} bytes" if sectors.parse_int()? * 512 != bytes
   print "Docker API, read-only workspace and persistent cache passed"
   return fill(trial, source, volume) when worker == null
   let prepared = run.text $trial.engine workspace import $image $worker ?
@@ -123,6 +127,24 @@ proc alive(pid: Int) -> Result[Bool] {
   Ok(false)
 }
 
+# Kills the daemon and its VM after the VM was told to stop and before it has.
+proc cut_shutdown(trial: Trial, child: ProcessHandle) -> Result[Unit] {
+  let _ = docker(["run", "--rm", "--network=none", "-v", "cache:/cache", trial.image, "sh", "-ec", "echo kept >/cache/kept; sync"])?
+  let _ = docker(["run", "-d", "--network=none", "-v", "cache:/cache", trial.image, "sh", "-c", "while :; do dd if=/dev/zero of=/cache/busy bs=1M count=32 2>/dev/null; done"])?
+  let monitors = [entry.pid for entry in process.list()? if entry.parent_pid == child.pid]
+  fail f"the daemon has {monitors.len()} children instead of its VM" if monitors.len() != 1
+  process.kill(child.pid, signal: "TERM")?
+  fail "the daemon stopped before it could be interrupted" if process.wait_timeout([child], 20ms)? != null
+  fail "the VM stopped before it could be interrupted" if !alive(monitors[0])?
+  process.kill(monitors[0], signal: "KILL")?
+  process.kill(child.pid, signal: "KILL")?
+  for _ in range(100) {
+    return Ok() when !alive(monitors[0])?
+    time.sleep(100ms)?
+  }
+  fail "the killed VM did not end in 10 s"
+}
+
 # Kills the daemon alone. Its VM must end by itself, or it would go on writing the disk that the next one opens.
 proc kill_daemon(child: ProcessHandle) -> Result[Unit] {
   let monitors = [entry.pid for entry in process.list()? if entry.parent_pid == child.pid]
@@ -165,6 +187,8 @@ proc boot(trial: Trial, root: Path, phase: Phase, worker: Path? = null) -> Resul
         check_kept(trial)?
         compile(trial, root)?
       }
+      CutShutdown => return cut_shutdown(trial, child)
+      AfterCut => check_kept(trial)?
     }
     stop(child)?
   }?
@@ -212,7 +236,13 @@ cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, di
   let _ = fs.copy_file(disk, root / "data.img", reflink: "auto")?
   let input = if worker != "" { Path(worker).resolve()? } else { null }
   boot(trial, root, .Prepare, worker: input)?
-  return when input == null
+  if input == null {
+    boot(trial, root, .CutShutdown)?
+    boot(trial, root, .AfterCut)?
+    run e2fsck -fn (root / "data.img") > /dev/null ?
+    print "what was synced before an interrupted shutdown was kept"
+    return
+  }
   let built = [false, false, true] |> par-map(jobs: 2) { |crash| work(trial, root, input, crash)? }
   fail f"the workers' results differ:\n{built.join("\n\n")}" if built[1] != built[0] or built[2] != built[0]
   print f"all three workers returned the same results:\n{built[0]}"
