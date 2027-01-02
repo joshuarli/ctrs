@@ -1,7 +1,7 @@
 # Smol Studio headless shootout: macOS harness and quiet-Mac handoff (2026-12-18)
 
-This is the owner-triggered [macOS spike](../roadmap.md#smol-studio-headless-shootout)
-handoff. The harness, pins and functional smoke are built and verified on an
+The Smol Studio benchmark was retired on 2027-01-01. This record describes
+how the December harness, pins and functional smoke were verified on an
 Apple M1 Max; **no scored cohort was run because the host was busy**.
 `perf-gate-ready` returned 75 during the work (load average 7–12; an unrelated
 `_smolrunners` Virtualization.framework VM and kache processes were active),
@@ -25,7 +25,7 @@ cohorts, #107/#108) is separate and is never pooled with this Mac result.
 | GNU tar fixture | `np-tar-pinned:latest` from `debian:bookworm-slim` arm64 manifest `sha256:2c7d65be...e464f`, config `sha256:c59f6dfd...db8de5`, one layer diff ID `sha256:dffde27e...182322`; GNU tar 1.34. The harness fetches pinned blobs into the same archive when `--fetch` is used. |
 
 The full machine-readable pins live in
-[`bench/native/smol-studio-macos.pins.json`](../../bench/native/smol-studio-macos.pins.json).
+[`bench/native/smol-studio-macos.pins.json`](https://github.com/joshuarli/ctrs/blob/b4d6af8dce74228c3f2d36220749d8e811fb43ea/bench/native/smol-studio-macos.pins.json).
 
 ## Fork and fleet tracking
 
@@ -121,84 +121,8 @@ observations and carry no win/parity claim.
   after first run); Studio `smolvm-bin` + mount watcher (~2.23 GB). Idle
   CPU/footprint/disk are implemented as the `idle` cell but not scored here.
 
-## Quiet-Mac runbook
+## Limits of this preflight
 
-From the canonical `ctrs` checkout on the quiet Apple Silicon Mac (no GUI,
-no owner engines, no default context edits). Keep the host otherwise idle;
-`perf-gate-ready` must exit 0 before and after a scored run.
-
-```sh
-cd ~/repos/joshuarli/ctrs
-git fetch origin
-
-# 1. Fetch and checksum-verify every pinned input (adds the debian tar fixture)
-python3 bench/native/smol_shootout.py pins --dir .work/tmp/smol-studio-pins --fetch
-
-# 2. Host facts and quiet gate
-python3 bench/native/smol_shootout.py host-facts
-perf-gate-ready; echo "pre gate=$?"
-
-# 3. Functional preflight (private endpoints, content proof, restart,
-#    bind identity, GNU tar, Compose/Buildx). Use --bind-cycles 300 for the
-#    full CTRS-250 acceptance stress.
-python3 bench/native/smol_shootout.py smoke \
-  --pins-dir .work/tmp/smol-studio-pins --bind-cycles 15 \
-  --out .work/tmp/smol-shootout/smoke-$(date +%Y%m%d)
-
-# 4. Installed-default cohort (no CTRS_CPUS/CTRS_MEMORY_MIB; Studio defaults)
-python3 bench/native/smol_shootout.py bench \
-  --pins-dir .work/tmp/smol-studio-pins --cohort installed-default \
-  --pairs 10 --cells fresh-root,stopped-restart,warm-lifecycle,idle \
-  --out .work/tmp/smol-shootout/installed-default-$(date +%Y%m%d)
-
-# 5. Matched-resource cohort: ctrs CTRS_CPUS=4 and CTRS_MEMORY_MIB=4888
-#    (4 vCPU; 4888 MiB ceiling = 3938 MiB Studio-reported guest MemTotal
-#    plus the 950 MiB ctrs guest reserve). Studio uses its 4 vCPU / 4096 MiB
-#    installed configuration. The driver records identity per pair and
-#    excludes any pair whose NCPU differs or MemTotal ratio > 1.01.
-python3 bench/native/smol_shootout.py bench \
-  --pins-dir .work/tmp/smol-studio-pins --cohort matched \
-  --pairs 10 --cells fresh-root,stopped-restart,warm-lifecycle,idle \
-  --out .work/tmp/smol-shootout/matched-$(date +%Y%m%d)
-perf-gate-ready -1; echo "post gate=$?"
-```
-
-Runner cells after `smoke` passes and fixtures are prepared:
-
-```sh
-export NP_SMOL_PINS_DIR=$PWD/.work/tmp/smol-studio-pins
-export NP_SMOL_SHOOTOUT=1
-# below are expanded from the pins file by the same adapter; set explicitly:
-export NP_CTRS_BIN="$NP_SMOL_PINS_DIR/ctrs/extracted/ctrs-aarch64-apple-darwin"
-export NP_CTRS_GUEST_DIR="$NP_SMOL_PINS_DIR/ctrs/guest"
-export NP_DOCKER="$NP_SMOL_PINS_DIR/studio/app/Contents/Resources/docker/bin/docker"
-export CTRS_GUEST_DIR="$NP_CTRS_GUEST_DIR"
-python3 bench/native/runner.py prepare --engines ctrs,smol-studio
-# installed-default: ctrs product defaults vs Studio shipped defaults
-python3 bench/native/runner.py baseline --case W1 --a ctrs --b smol-studio \
-  --resource-lane installed-default --pairs 10 --max-pairs 16
-# matched: ctrs matched to Studio's reported 4 vCPU / guest MemTotal
-python3 bench/native/runner.py baseline --case W1 --a ctrs --b smol-studio \
-  --resource-lane matched --pairs 10 --max-pairs 16
-```
-
-Order from the roadmap: W1 Compose health, W5 bind vs volume I/O and verified
-watch delivery, W6/W7 uncached and incremental build/load/runnable output, then
-W2 port latency, W3 durable Postgres restart, W8 local-registry pull, W9
-concurrent build/test. Use `--pair-quiet-load 4`/`--max-pairs 16` for scored
-cells; keep raw JSONL, failures, skips and gate receipts. The runner's W5/W12
-bind-source paths need relocating under each arm's isolated HOME for the
-Studio arm (finding 2); leave those cells unscored if not addressed. OrbStack
-is optional as a separately labelled third arm.
-
-## What remains unverified
-
-- No scored cohorts (installed-default or matched) were run; no paired ratios,
-  confidence intervals, parity verdict, or recommendation is claimed here.
-- Runner W1–W9 fixtures were not prepared or run on Studio; bind-path
-  relocation (finding 2) is required before W5/W12 bind cells.
-- The shipped Studio DMG plugin self-check mismatch (finding 1) needs
-  confirmation on an ordinary non-isolated Mac and an upstream decision.
-- `--idle-seconds` default 30 s per arm per pair makes the idle cell long; the
-  quiet-Mac operator may shorten it only by labelling the cell as a short
-  sample, or keep 30 s and budget the wall time.
+Neither resource configuration produced scored pairs. W1–W9 were untested
+on Studio, and the host paths for W5 and W12 needed relocation. The plugin
+self-check mismatch was unconfirmed outside the isolated environment.

@@ -21,17 +21,6 @@ def process_table():
     return result
 
 
-def process_commands():
-    cp = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True,
-                        text=True, check=True, timeout=5)
-    result = {}
-    for line in cp.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            result[int(parts[0])] = parts[1]
-    return result
-
-
 def matches_executable(entry, comm):
     name = entry.get('n')
     if not name or not comm:
@@ -93,25 +82,15 @@ def current_coordinator():
 
 def discover(engine, socket_path, engine_dir):
     table = process_table()
-    commands = process_commands()
-    if engine == 'smol-studio':
-        root = str(socket_path).split('/Library/Caches/smolvm/vms/')[0]
-        candidates = {pid: proc for pid, proc in table.items()
-                      if ('smolvm-bin' in proc['comm'] or 'smol-studio' in proc['comm'])
-                      and (str(socket_path) in commands.get(pid, '')
-                           or root in commands.get(pid, ''))}
-    else:
-        candidates = {pid: proc for pid, proc in table.items()
-                      if ('ctrs' in proc['comm'] or 'VirtualMachine' in proc['comm']
-                          if engine == 'ctrs' else '/OrbStack.app/' in proc['comm'])}
+    candidates = {pid: proc for pid, proc in table.items()
+                  if ('ctrs' in proc['comm'] or 'VirtualMachine' in proc['comm']
+                      if engine == 'ctrs' else '/OrbStack.app/' in proc['comm'])}
     files = {pid: open_files(pid) for pid in candidates}
     owners = [pid for pid, entries in files.items()
               if any(f.get('n') == str(socket_path) and f.get('t') == 'unix'
                      for f in entries)]
     if len(owners) != 1:
         raise ValueError(f'expected one socket owner, found {owners}')
-    if engine == 'smol-studio' and 'smolvm-bin' not in table[owners[0]]['comm']:
-        raise ValueError(f'Studio socket owner is not smolvm-bin: {table[owners[0]]}')
     roles = {owners[0]: 'daemon'}
     if engine == 'ctrs':
         disk = str(Path(engine_dir) / 'data/vm/data.img')
@@ -120,12 +99,6 @@ def discover(engine, socket_path, engine_dir):
         if len(helpers) != 1 or helpers[0] == owners[0]:
             raise ValueError(f'expected distinct disk-owning VM helper: {helpers}')
         roles[helpers[0]] = 'vm'
-    elif engine == 'smol-studio':
-        for pid in candidates:
-            if pid == owners[0]:
-                continue
-            roles[pid] = ('mount-watcher' if '--watch-container-mounts' in commands.get(pid, '')
-                          else 'helper')
     else:
         for pid, proc in candidates.items():
             roles.setdefault(pid, 'application')
@@ -150,9 +123,6 @@ def discover(engine, socket_path, engine_dir):
     for proc in required:
         if current.get(proc['pid']) != table[proc['pid']]:
             raise ValueError('process identity changed during discovery')
-    method = ('open Unix socket owner; smolvm-bin owns the VM and Docker endpoint; '
-              'smol-studio mount watchers included'
-              if engine == 'smol-studio' else
-              'open Unix socket owner; ctrs VM open dedicated data disk')
+    method = 'open Unix socket owner; ctrs VM open dedicated data disk'
     return {'schema_version': 1, 'engine': engine, 'socket': str(socket_path),
             'method': method, 'required_processes': required}

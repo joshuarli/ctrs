@@ -1,6 +1,6 @@
 # Smol Studio headless shootout: first Linux preflight (2026-12-17 PT)
 
-The [owner-triggered spike](../roadmap.md#smol-studio-headless-shootout) was
+The initial comparison was
 run on Linux only. **ctrs completed the Linux container smoke. Smol Studio did not reach
 its Docker endpoint.** The pinned Studio app attempted to bind a
 macOS-only host directory on Linux. No paired workload or timing was

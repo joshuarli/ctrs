@@ -12,6 +12,18 @@ import runner
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_executable_match_resolves_noncanonical_comm_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "engine"
+            real_dir.mkdir()
+            binary = real_dir / "ctrs"
+            binary.write_text("")
+            noncanonical = f"{Path(tmp)}/runtime/../engine/ctrs"
+            self.assertTrue(ownership.matches_executable(
+                {"n": str(binary)}, noncanonical))
+            self.assertFalse(ownership.matches_executable(
+                {"n": str(binary)}, str(real_dir / "other")))
+
     def test_fixture_process_cannot_hide_failed_engine_discovery(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory, \

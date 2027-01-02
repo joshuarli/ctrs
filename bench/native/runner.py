@@ -29,7 +29,6 @@ import workspace
 import collect
 import linux_cgroups
 import linux_lane
-import smol_studio
 import resource_cells
 import resource_cycles
 import recovery_client
@@ -95,7 +94,6 @@ ORBSTACK_SOCK = os.environ.get(
 MATCH_PATTERNS = {
     "ctrs": r"(^|/)ctrs$|ctrs-init|com\.apple\.Virtualization\.VirtualMachine",
     "orbstack": r"orbstack|orb-",
-    "smol-studio": r"smolvm-bin|smol-studio|krun",
 }
 
 SERVICE_IMAGES = ["postgres:17-alpine", "redis:7-alpine", "python:3.13-slim",
@@ -527,8 +525,7 @@ def guest_kernel_counter_delta(before: dict, after: dict) -> dict:
 
 
 RESOURCE_LANES = ("matched", "installed-default")
-ALL_ENGINES = (*linux_lane.ENGINES, "smol-studio")
-MATCH_ENGINE = "orbstack"
+ALL_ENGINES = linux_lane.ENGINES
 
 
 def fixture_sha256() -> str:
@@ -592,24 +589,6 @@ def orbstack_resources() -> tuple[int, int] | None:
     except Exception:
         _ORB_RESOURCES = None
     return _ORB_RESOURCES
-
-
-def studio_resources() -> tuple[int, int] | None:
-    """(vCPUs, exact guest MemTotal bytes) reported by the pinned Smol
-    Studio defaults. The matched lane matches the observed guest memory,
-    not the configured VM ceiling."""
-    pins = smol_studio.load_pins()
-    defaults = pins["studio"]["installed_defaults_reported"]
-    try:
-        ncpu = int(os.environ.get("NP_STUDIO_MATCH_CPUS", defaults["ncpu"]))
-        mem_b = int(defaults["mem_total_bytes"])
-        return ncpu, mem_b
-    except Exception:
-        return None
-
-
-def matched_resources() -> tuple[int, int] | None:
-    return studio_resources() if MATCH_ENGINE == "smol-studio" else orbstack_resources()
 
 
 def ceiling_mib_from_measured(target_bytes: int, trial_mib: int, measured_bytes: int) -> int:
@@ -705,13 +684,11 @@ class Engine:
 
     def __init__(self, name: str, run_id: str, fresh_dir: Path | None = None,
                  resource_lane: str = "matched", config_overrides: dict | None = None,
-                 binary: Path | None = None, environment_extra: dict | None = None):
+                 binary: Path | None = None):
         if name not in ALL_ENGINES:
             raise ValueError(f"unknown engine {name!r}")
         if name == 'dockerd' and not linux_lane.enabled():
             raise ValueError('dockerd requires the explicit linux-amd64 lane; supported workloads are ' + ', '.join(linux_lane.CASES))
-        if name == 'smol-studio' and linux_lane.enabled():
-            raise ValueError('smol-studio is a native macOS engine only; the Linux lane compares ctrs and dockerd')
         if resource_lane not in RESOURCE_LANES:
             raise ValueError(f"unknown resource lane {resource_lane!r}")
         self.resource_lane = resource_lane
@@ -725,8 +702,6 @@ class Engine:
         self.run_id = run_id
         self.proc: subprocess.Popen | None = None
         self.recovery_root: Path | None = None
-        self.studio: smol_studio.StudioAdapter | None = None
-        self.environment_extra = dict(environment_extra or {})
         self.external = linux_lane.enabled() or name == 'dockerd'
         if self.external:
             self.dir = None
@@ -734,22 +709,12 @@ class Engine:
         elif name == "orbstack":
             self.dir = None
             self.socket = f"unix://{ORBSTACK_SOCK}"
-        elif name == "smol-studio":
-            base = fresh_dir or (WORK / "engines" / "smol-studio-warm")
-            self.dir = Path(base)
-            self.studio = smol_studio.StudioAdapter(self.dir, run_id)
-            self.socket = None
         else:
             base = fresh_dir or (WORK / "engines" / "ctrs-warm")
             self.dir = Path(base)
             (self.dir / "run").mkdir(parents=True, exist_ok=True)
             self.socket = f"unix://{self.dir / 'run' / 'docker.sock'}"
-            if os.environ.get("NP_SMOL_SHOOTOUT") == "1":
-                isolated = smol_studio.ctrs_environment(self.dir, smol_studio.pins_dir_from_env())
-                baseline = {key: os.environ[key] for key in ("HOME", "DOCKER_CONFIG") if key in os.environ}
-                self.environment_extra.update({**baseline, **isolated})
-        endpoint_key = self.socket if self.socket is not None else str(self.dir)
-        endpoint_hash = hashlib.sha256(endpoint_key.encode()).hexdigest()[:12]
+        endpoint_hash = hashlib.sha256(self.socket.encode()).hexdigest()[:12]
         self.builder_name = f"np-dc-{self.name}-{endpoint_hash}"
         self.buildx_config = WORK / "buildx" / f"{self.name}-{endpoint_hash}"
 
@@ -765,15 +730,6 @@ class Engine:
         return engine
 
     def env(self, extra: dict | None = None) -> dict:
-        if self.name == "smol-studio":
-            if self.socket is None:
-                self.ensure_up()
-            local = dict(self.environment_extra)
-            local["DOCKER_HOST"] = self.socket
-            local["BUILDX_CONFIG"] = str(self.buildx_config)
-            if extra:
-                local.update(extra)
-            return self.studio.env(local)
         env = os.environ.copy()
         # The credential helper and compose plugin live next to docker or in
         # ~/.orbstack/bin; make sure subprocesses can find them even when the
@@ -792,16 +748,12 @@ class Engine:
         # select, reuse, or prune the user's buildx builders.
         env.pop("BUILDX_BUILDER", None)
         env["BUILDX_CONFIG"] = str(self.buildx_config)
-        if self.environment_extra:
-            env.update(self.environment_extra)
         if extra:
             env.update(extra)
         return env
 
     def sh(self, args: list[str], env_extra: dict | None = None,
            timeout: float = 120, check: bool = True) -> subprocess.CompletedProcess:
-        if self.name == "smol-studio" and self.socket is None:
-            self.ensure_up()
         cp = subprocess.run(
             [DOCKER, *args], env=self.env(env_extra),
             capture_output=True, text=True, timeout=timeout,
@@ -890,23 +842,6 @@ class Engine:
             return None
 
     def ensure_up(self, timeout: float = 300.0) -> None:
-        if self.name == "smol-studio":
-            deadline = time.monotonic() + timeout
-            while True:
-                if self.socket is None:
-                    self.studio.prepare(timeout=max(1.0, deadline - time.monotonic()))
-                    self.socket = self.studio.resolve_socket()
-                try:
-                    cp = subprocess.run([DOCKER, "version"], env=self.env(),
-                                        capture_output=True, text=True, timeout=30)
-                    if cp.returncode == 0:
-                        return
-                    error = (cp.stderr or cp.stdout).strip()
-                except Exception as exc:
-                    error = str(exc)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"smol-studio endpoint did not answer docker version: {error}")
-                time.sleep(0.25)
         if self.external:
             deadline = time.monotonic() + timeout
             while True:
@@ -942,7 +877,6 @@ class Engine:
         # Diag state (logs, crashes, vm.json) defaults to
         # ~/.local/share/ctrs; keep bench engines out of the user's state.
         env["CTRS_STATE_DIR"] = str(self.dir / "state")
-        env.update(self.environment_extra)
         # Resource parity: ctrs defaults to 2 vCPUs / 8 GiB while the
         # matched engine allocates differently. Give the bench VM the same
         # vCPU count the matched engine reports so CPU-bound cells compare
@@ -955,7 +889,7 @@ class Engine:
         # reservation once per process instead of trusting a fixed
         # additive constant. If the measurement is wrong the reporter's
         # 1% budget gate still fails closed.
-        res = matched_resources() if self.resource_lane == "matched" else None
+        res = orbstack_resources() if self.resource_lane == "matched" else None
         if self.resource_lane == "installed-default":
             overrides = sorted(key for key in ("CTRS_CPUS", "CTRS_MEMORY_MIB") if key in env)
             if overrides:
@@ -1001,10 +935,6 @@ class Engine:
         raise TimeoutError("ctrs daemon did not answer docker version")
 
     def stop(self) -> None:
-        if self.name == "smol-studio":
-            record = self.studio.stop()
-            self.socket = None
-            return record
         if self.external:
             raise ValueError('externally managed engine: daemon lifecycle is refused; use the documented Linux launcher')
         if self.proc is not None:
@@ -4037,10 +3967,6 @@ def run_one(ctx: RunContext, engine_name: str, case_id: str, state: str,
             rec['cpu_accounting'] = {'complete': False, 'reason': 'cgroup samples exclude uncharged host-kernel CPU; exited scopes are lower bounds'}
         elif engine.name == "ctrs":
             rec["cpu_accounting"] = cpu_accounting(relays_before, relay_counts(engine))
-        elif engine.name == "smol-studio":
-            rec["cpu_accounting"] = {
-                "complete": None,
-                "reason": "host-kernel NAT attribution is unqualified; full host process tree sampled by native rusage"}
         rec["pair_id"] = pair_id
         rec["order_index"] = order_index
         rec["slot"] = slot
@@ -4701,7 +4627,7 @@ def run_component_check(component: str, timeout: int = CHECK_TIMEOUT_SECONDS,
 
 
 def main() -> int:
-    global DOCKER, MATCH_ENGINE, CTRS_BIN
+    global DOCKER, CTRS_BIN
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--lane', choices=('macos-arm64', 'linux-amd64'), default='macos-arm64')
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -4873,8 +4799,6 @@ def main() -> int:
         CTRS_BIN = Path(ctrs_override).resolve()
     if guest_override := os.environ.get("NP_CTRS_GUEST_DIR"):
         os.environ["CTRS_GUEST_DIR"] = guest_override
-    if args.cmd == "baseline" and "smol-studio" in (args.a, args.b):
-        MATCH_ENGINE = "smol-studio"
     if getattr(args, "case", None) == "W1" and args.cmd in ("run", "baseline", "noop"):
         cold = getattr(args, "cold", False)
         if args.state == "cold" and not cold:
@@ -4970,7 +4894,7 @@ def main() -> int:
         engines = [name.strip() for name in args.engines.split(",")]
         if (not engines or any(name not in ALL_ENGINES for name in engines)
                 or len(set(engines)) != len(engines)):
-            ap.error("--engines requires distinct ctrs, orbstack, smol-studio and/or dockerd entries")
+            ap.error("--engines requires distinct ctrs, orbstack, and/or dockerd entries")
         args.engines = ",".join(engines)
     if getattr(args, "cold", False) or getattr(args, "state", "warm") == "cold":
         if (args.cmd != "run" or args.engine != "ctrs" or not args.cold
