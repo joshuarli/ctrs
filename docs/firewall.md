@@ -126,6 +126,11 @@ table ip6 ctrs {                                 # created iff an IPv6 network e
     ip6 saddr <subnet>/<prefix> oifname != "ctrs*" masquerade   # one per IPv6 network (NAT66)
   }
   chain forward    { … same as IPv4, family NFPROTO_IPV6 … }
+  chain input      { type filter hook input priority 0; policy accept;
+    # per --internal network:
+    iifname "ctrsN" ip6 saddr not in { <subnet>, fe80::/10, :: } drop
+    iifname "ctrsN" ip6 daddr not in { <subnet>, fe80::/10, ff00::/8 } drop
+  }
 }
 ```
 
