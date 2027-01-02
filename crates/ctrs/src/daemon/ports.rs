@@ -2155,6 +2155,18 @@ mod tests {
         }
     }
 
+    /// What `bind` gives once a listener dropped just before is gone: a child
+    /// that another test is starting holds a copy of it until its exec. Far
+    /// shorter than TIME_WAIT, which on macOS is 30 s.
+    fn once_closed<T>(bind: impl Fn() -> Option<T>) -> Option<T> {
+        (0..100).find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            bind()
+        })
+    }
+
     /// macOS binds an address beside a wildcard listener of the same port,
     /// and the wildcard beside an address's, and connections then split by
     /// address; Linux refuses both itself. The probe meets listeners only:
@@ -2192,9 +2204,8 @@ mod tests {
         let _ = client.read(&mut [0u8; 1]);
         drop(client);
         drop(loopback);
-        let wildcard_bound = super::bind(&[tcp("", p)], &[]).expect("the wildcard beside a connection in TIME_WAIT");
-        drop(wildcard_bound);
-        super::bind(&[tcp("127.0.0.1", p)], &[]).expect("the address beside a connection in TIME_WAIT");
+        drop(once_closed(|| super::bind(&[tcp("", p)], &[]).ok()).expect("the wildcard beside a connection in TIME_WAIT"));
+        once_closed(|| super::bind(&[tcp("127.0.0.1", p)], &[]).ok()).expect("the address beside a connection in TIME_WAIT");
         if std::net::TcpListener::bind("[::1]:0").is_ok() {
             let loopback6 = stand_in("::1");
             let p = loopback6.local_addr().unwrap().port();
@@ -2205,22 +2216,24 @@ mod tests {
     /// `-p 9100-9110:80`: Docker gives each container the first one free.
     #[test]
     fn a_range_for_one_port_gives_the_first_that_is_free() {
-        // Three ports in a row that nobody has now.
+        // Three ports in a row that nobody has, below those a system gives to
+        // sockets that name none: macOS gives those out in order, so the ones
+        // after a port just taken are the next that any program gets.
         let first = (0..100)
-            .find_map(|_| {
-                let first = stand_in("127.0.0.1").local_addr().unwrap().port().checked_add(2)? - 2;
+            .find_map(|i| {
+                let first = 20_000 + ((std::process::id() + i) % 4_000) as u16 * 3;
                 super::bind(&[tcp("127.0.0.1", first), tcp("127.0.0.1", first + 1), tcp("127.0.0.1", first + 2)], &[]).is_ok().then_some(first)
             })
             .expect("three free ports in a row");
         let range = super::Binding { host_port_end: first + 2, ..tcp("127.0.0.1", first) };
         let ports = |bound: &super::Bound| bound.listeners.iter().map(|(_, _, port, _)| *port).collect::<Vec<_>>();
-        let a = super::bind(std::slice::from_ref(&range), &[]).unwrap();
-        assert_eq!(ports(&a), [first]);
+        let gives_first = || super::bind(std::slice::from_ref(&range), &[]).ok().filter(|bound| ports(bound) == [first]);
+        let a = once_closed(gives_first).expect("the first of the range");
         let b = super::bind(&[range.clone(), range.clone()], &[]).unwrap();
         assert_eq!(ports(&b), [first + 1, first + 2], "two container ports of one range");
         assert_eq!(refusal(std::slice::from_ref(&range)), format!("Bind for 127.0.0.1:{} failed: port is already allocated", first + 2));
         drop(a);
-        assert_eq!(ports(&super::bind(&[range], &[]).unwrap()), [first]);
+        once_closed(gives_first).expect("the first of the range again");
     }
 
     /// The address alone says what is wrong with `-p 192.0.2.7:80:80`; a
