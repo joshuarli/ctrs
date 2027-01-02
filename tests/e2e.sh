@@ -402,6 +402,8 @@ nginx_up intweb
 t internal-same-net "Welcome to nginx" $D run --rm --network intnet alpine wget -qO- -T 5 http://intweb
 t internal-no-route "unreachable" $D run --rm --network intnet alpine sh -c 'ping -c 1 -W 2 1.1.1.1 2>&1; true'
 t internal-no-default "none" $D run --rm --network intnet alpine sh -c 'ip route | grep -q default && echo default || echo none'
+# The firewall keeps it closed to a container that adds the route itself.
+t internal-added-route "added closed" $D run --rm --network intnet --cap-add NET_ADMIN alpine sh -c 'gw=$(ip -4 addr show eth0 | sed -n "s/.*inet \([0-9.]*\)\.[0-9]*\/.*/\1.1/p"); ip route add default via "$gw" && printf "added "; wget -qO /dev/null -T 3 http://1.1.1.1 2>/dev/null && echo open || echo closed'
 # An IPv4-only network: IPv6 is off on eth0 (no link-local), lo keeps ::1.
 t v4-net-no-inet6 "none" $D run --rm --network intnet alpine sh -c 'ip -6 addr show eth0 | grep -q inet6 && echo some || echo none'
 $D rm -f intweb >/dev/null; $D network rm intnet >/dev/null

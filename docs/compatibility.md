@@ -183,7 +183,7 @@ these results do not establish native-client support.
 
 | Surface | Status | Evidence | Notes |
 | --- | --- | --- | --- |
-| Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*` | |
+| Network create (bridge), IPAM, internal, IPv6, IPv6-only | verified | e2e networking, `ipam-*`, `internal-*`, `ipv6-*`; `net::tests::a_route_does_not_lead_out_of_an_internal_network` | |
 | Network drivers other than bridge | refused | `api.rs` `network_create` | |
 | Network driver options (bridge) | verified; refused | compat-semantics `bridge-*`, `bridge-host-ipv*`, `bridge-refused-host_ipv*`; MTU 1400 on `eth0`, `eth1` and the bridge, matching the reference | `gateway_mode_*` `routed`/`nat-unprotected` and non-empty `trusted_host_interfaces` are refused: nothing outside the VM can route to container addresses; in the VM a non-bridge `bridge.name` is refused at the network's first start, not at create; an existing bridge ctrs did not make is refused, not adopted; bridges appear with the network's first container; `host_ipv4`/`host_ipv6` get Docker's parse error and are otherwise refused: the VM masquerades every network to its one address |
 | Network inspect, list filters, remove, in-use refusal | verified | e2e `network-*`, `filter-network-*` | |

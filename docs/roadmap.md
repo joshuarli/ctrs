@@ -37,8 +37,12 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
    sparse disk. ctrs's own [arm64 and x86-64 kernels](evidence/xvmm-guest.md#ctrs-kernels)
    boot there too, which XVMM's qualification of the ctrs guest waited for. Keep the existing wire protocol and derive any shared backend
    interface from working integrations.
-3. **P2, fleet qualification.** Pin the toolchain inputs, enforce workload
-   egress with the existing firewall and test denied paths. Check isolation,
+3. **P2, fleet qualification.** An `--internal` network is now
+   [closed by the firewall](firewall.md#forward-both-families), with denied
+   paths tested; before, a container with `NET_ADMIN` could add a route and
+   leave it. Fetching from chosen hosts goes through a proxy on both networks.
+   Build an allowlist into ctrs only when a worker needs one. Pin the toolchain
+   inputs. Check isolation,
    durability across host power loss and resource accounting before expanding
    trust. Consider VM checkpoint/restore only if disk branches are
    insufficient. Defer lazy restore, S3 mounts and live migration until

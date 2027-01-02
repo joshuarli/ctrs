@@ -207,9 +207,14 @@ no DNS-based exfiltration path beyond the DNS payload itself.
 
 Egress is the guest's NAT/route (or vsock relay when vmnet is blocked by
 Local Network privacy — the common case on this host, CTRS-17). There is
-no egress allowlist in ctrs; every container can reach whatever the
-guest can route to, filtered by `conntrack` and the guest's default
-forward rules. Nothing here prevents a container from port-scanning the
+no egress allowlist in ctrs; a container on an ordinary network can reach
+whatever the guest can route to, filtered by `conntrack` and the guest's
+default forward rules. To keep a workload in, give it `--network none`, or an
+`--internal` network, which the [firewall](firewall.md#forward-both-families)
+closes even to a container that can add routes. To let it fetch from chosen
+hosts only, put a filtering proxy on that network and on an ordinary one; the
+proxy then decides what passes. Neither holds a `--privileged` container,
+which controls the guest itself. Nothing here prevents a container from port-scanning the
 host LAN — do not run untrusted workloads on a guest attached to a
 primary LAN segment.
 

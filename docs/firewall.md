@@ -27,6 +27,7 @@ the call sites.
 | `bridge_published_masq_rule()` | MASQ of container→published-port traffic | `install_nat_from` (VM mode, TCP or UDP ports published on every address) |
 | `forward_filter_in()` | filter isolation, IPv4 + IPv6 | `install_nat_from`, `install_nat6` |
 | `localnet_guard()` | containers → host loopback guard | `install_nat_from` |
+| `internal_guard()` | `--internal` containers → their own gateway alone | `install_nat_from` |
 | `host_relay_guard()` | only redirected connections to the relay port | `install_nat_from` (VM mode) |
 | `masq6_rule()` | NAT66 per IPv6 network | `install_nat6` |
 | `nat_chain()` | prerouting/output nat chains | `install_nat_from` |
@@ -98,8 +99,9 @@ table ip ctrs {                                  # created iff the engine manage
     # host mode: per published port (tcp and udp), same match as prerouting
   }
   chain forward    { type filter hook forward priority 0; policy accept;
-    oifname != "ctrs*" accept
     ct state established,related accept
+    iifname "ctrsN" oifname != "ctrsN" drop  # one per --internal network
+    oifname != "ctrs*" accept
     ct status dnat accept
     iifname "ctrsN" oifname "ctrsN" accept   # one per bridge, whole name
     drop
@@ -109,6 +111,9 @@ table ip ctrs {                                  # created iff the engine manage
       ct state & (established|related) == 0 ct status & dnat == 0 drop
     # VM mode only:
     tcp dport 1026 ct status & dnat == 0 drop
+    # per --internal network (the second in VM mode only):
+    iifname "ctrsN" ip daddr != <gateway> drop
+    iifname "ctrsN" tcp dport 1026 drop
   }
 }
 ```
@@ -266,20 +271,22 @@ published container, as Docker does).
 ### forward (both families)
 Policy accept, explicit rules in order:
 
-1. `oifname != "ctrs*" accept` — traffic not headed into a ctrs bridge is
-   not judged; a Linux host's other forwarding stays as it was.
-2. `ct state established,related accept` (NF_CT_STATE_BIT STATE=0,
+1. `ct state established,related accept` (NF_CT_STATE_BIT STATE=0,
    mask `1<<1 | 1<<2`, `bitwise`/`cmp neq 0`).
-3. `ct status dnat accept` (IPS_DST_NAT = `1<<5`) — published ports pass.
-4. One `iifname "ctrsN" oifname "ctrsN" accept` per bridge, whole IFNAMSIZ
+2. One `iifname "ctrsN" oifname != "ctrsN" drop` per `--internal` network:
+   its containers answer what reaches them and start nothing beyond it.
+3. `oifname != "ctrs*" accept` — traffic not headed into a ctrs bridge is
+   not judged; a Linux host's other forwarding stays as it was.
+4. `ct status dnat accept` (IPS_DST_NAT = `1<<5`) — published ports pass.
+5. One `iifname "ctrsN" oifname "ctrsN" accept` per bridge, whole IFNAMSIZ
    (NUL-padded 16 bytes), as written for every bridge in `MADE_BRIDGES`.
-5. `drop` — everything else headed into a bridge dies.
+6. `drop` — everything else headed into a bridge dies.
 
 Containers on different networks cannot reach each other (Docker's
 DOCKER-ISOLATION equivalent). Same-bridge traffic never hits this hook
 unless `br_netfilter` is loaded, in which case iif and oif are the same
-bridge and rule 4 passes it. A published port on another network is still
-reached through the host's address (rule 3, `ct status dnat`), as with
+bridge and rule 5 passes it. A published port on another network is still
+reached through the host's address (rule 4, `ct status dnat`), as with
 Docker. `fib daddr . iif oif` was deliberately avoided: WSL2 kernels lack
 `nft_fib_ipv6` and the IPv6 table was refused there; the prefix-match
 table is rebuilt whenever a bridge comes or goes.
@@ -298,6 +305,17 @@ table is rebuilt whenever a bridge comes or goes.
    the NAT network, a container to its gateway) is refused, so a gateway
    dial never reaches the Mac; the agent additionally checks
    SO_ORIGINAL_DST for the reserved address.
+3. `internal_guard()`, per `--internal` network: `iifname "ctrsN" ip daddr
+   != <its gateway> drop`, and in VM mode `iifname "ctrsN" tcp dport 1026
+   drop`. A container with NET_ADMIN that adds a route reaches neither
+   another bridge's gateway, whose DNS asks outside, nor the Mac's loopback.
+   A bridge without an IPv4 address gets `iifname "ctrsN" drop`.
+
+An `--internal` network is closed by forward rule 2 and input rule 3; the
+missing default route only makes a connection fail at once. Its gateway still
+answers, as with Docker. The IPv6 table has the forward rule and no input
+chain, so a container with NET_ADMIN on an internal IPv6 network can reach the
+engine's own IPv6 addresses.
 
 ### IPv6 (whole table, NAT66)
 `masq6_rule` per IPv6 network: `ip6 saddr <subnet>/<prefix> oifname !=
@@ -359,7 +377,7 @@ forwarding only while an IPv6 network exists, `NODAD` addresses, `nft`
 tables with `DESTROYTABLE` (6.3+), `nft_fib_ipv4` **optional** (per-address
 fallback), `nft_fib_ipv6` deliberately **unused** (prefix-match tables
 instead), no `br_netfilter` requirement (if loaded, same-bridge traffic
-passes rule 4, and a packet DNATed back to the bridge it came in by is
+passes forward rule 5, and a packet DNATed back to the bridge it came in by is
 bridged and reaches postrouting with no input interface, so the Linux
 host's hairpin masquerade also matches each network's source subnet). The guest kernel has br_netfilter built in, and a
 container reaches a port published to a container on its own bridge at
