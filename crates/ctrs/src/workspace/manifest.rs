@@ -329,6 +329,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cut_short_by_a_failed_update_is_sent_again_and_never_applied() {
+        let base = tree(&[("a", file("1")), ("gone", file("1"))]);
+        let host = tree(&[("a", file("2")), ("new", file("2"))]);
+        let mut record = Record::new(base.clone());
+        let changes = plan(&base, &host, &base).unwrap();
+        record.begin(Side::Guest, &changes);
+        let guest = tree(&[("a", file("cut short"))]);
+        record.settle(&changes, &host, &guest);
+        let again = Changes::from([("a".into(), Some(file("2"))), ("new".into(), Some(file("2")))]);
+        assert_eq!(plan(&record.base, &host, &guest).unwrap(), again);
+        assert!(plan(&record.base, &guest, &host).unwrap().is_empty());
+    }
+
+    #[test]
     fn guest_names_and_links_cannot_reach_outside() {
         for name in ["/etc/passwd", "workspace/../x", "other/x", "workspace/a/./b", "workspace/a\0b"] {
             assert!(relative(name.as_bytes(), "workspace").is_err(), "{name:?}");

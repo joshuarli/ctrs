@@ -4,6 +4,7 @@
 ##!          [--cpus N] [--memory MIB] ENGINE XVMM RUNTIME KERNEL INITRD DISK
 ##!
 ##! ENGINE is a ctrs built with the xvmm-trial feature, which exits nonzero unless its VM stops cleanly.
+##! Without --worker the guest fills its copy of DISK, which may be at most 2 GiB.
 ##! XVMM is a source checkout and RUNTIME its xsh. --pci is for x86-64. --worker stages DIR, copies the
 ##! stopped disk for three workers, two at a time, and runs "sh -eu /src/build" in IMAGE on each without
 ##! a network. The build keeps its cache in /cache and leaves its results in /src/out, which must be the
@@ -40,10 +41,26 @@ proc prepare(trial: Trial, root: Path, worker: Path?) -> Result[Unit] {
   let cached = docker(["run", "--rm", "--network=none", "-v", "cache:/cache:ro", image, "cat", "/cache/value"])?
   fail "cache did not preserve the workspace content" if cached != "workspace-proof"
   print "Docker API, read-only workspace and persistent cache passed"
-  if worker != null {
-    let prepared = run.text $trial.engine workspace import $image $worker ?
-    (root / "worker").write(prepared.trim())?
-  }
+  return fill(trial, source, volume) when worker == null
+  let prepared = run.text $trial.engine workspace import $image $worker ?
+  (root / "worker").write(prepared.trim())?
+  Ok()
+}
+
+# A file cut short by a full disk must not make the next update report a conflict.
+proc fill(trial: Trial, source: Path, volume: Str) -> Result[Unit] {
+  let hog = ["run", "--rm", "--network=none", "-v", "hog:/hog", trial.image, "sh", "-c"]
+  let _ = docker([@hog, "dd if=/dev/zero of=/hog/fill bs=1M 2>/dev/null; sync"])?
+  run dd if=/dev/zero (f"of={source}/big") bs=1048576 count=8 2> /dev/null ?
+  let full = run.capture --text $trial.engine workspace update $trial.image $volume $source
+  fail "an update fitted on a full disk" if full.status.ok
+  fail full.stderr if "No space left" not in full.stderr
+  let _ = docker([@hog, "rm /hog/fill"])?
+  let sent = (run.text $trial.engine workspace update $trial.image $volume $source ?).trim()
+  fail f"the update after the full disk sent {sent} changes instead of 1" if sent != "1"
+  let size = docker(["run", "--rm", "--network=none", "-v", f"{volume}:/src:ro", trial.image, "stat", "-c", "%s", "/src/big"])?
+  fail f"the guest holds {size} bytes of the file" if size != "8388608"
+  print "an update that met a full disk was finished by running it again"
   Ok()
 }
 
@@ -155,7 +172,8 @@ proc work(trial: Trial, base: Path, input: Path, crash: Bool) -> Result[Str] {
 }
 
 cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, disk: Path, pci = false, image: Str = "alpine:3.21", worker: Str = "", cpus: Int = 1, memory: Int = 1024) {
-  fail "use a disposable fixture disk up to 32 GiB" if fs.stat(disk, follow_symlinks: true)?.size > 32 * GIB
+  let limit = if worker != "" { 32 } else { 2 }
+  fail f"use a disposable fixture disk up to {limit} GiB" if fs.stat(disk, follow_symlinks: true)?.size > limit * GIB
   let scratch = p".".resolve()? / ".work/tmp"
   scratch.mkdir(parents: true)?
   let arguments = if pci { " ctrs.xvmm_reset=1" } else { "" }

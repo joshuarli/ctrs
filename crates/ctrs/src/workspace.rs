@@ -305,7 +305,18 @@ fn sync(image: &str, volume: &str, directory: &Path, to: Side) -> io::Result<usi
             let after = if changes.is_empty() { guest.clone() } else {
                 record.begin(to, &changes);
                 saved.write(&record)?;
-                update_guest(image, volume, directory, &guest, &changes)?
+                match update_guest(image, volume, directory, &guest, &changes) {
+                    Ok(after) => after,
+                    Err(e) => {
+                        // A full disk can leave a cut-short file. No container uses the volume, so what
+                        // these paths hold is this transfer's, and the next one may replace it.
+                        if let Ok(left) = with_mount(image, volume, true, UNUSED, |container| scan_guest(container, |_| Ok(None))) {
+                            record.settle(&changes, from, &left);
+                            saved.write(&record).map_err(|save| io::Error::other(format!("{e}. {save}")))?;
+                        }
+                        return Err(e);
+                    }
+                }
             };
             record.settle(&changes, from, &after);
         }
