@@ -2274,11 +2274,17 @@ impl Engine {
         });
     }
 
+    /// Whether a container runs or a copy is under way.
+    fn in_use(&self) -> bool {
+        self.copying.load(std::sync::atomic::Ordering::SeqCst) > 0 || self.lock().containers.values().any(|c| c.status == Status::Running)
+    }
+
     /// Powers the VM off if nothing runs in it. True if it went to sleep.
     fn sleep_if_idle(&self) -> bool {
         let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        // Check under the lock: a request may have woken it.
-        let idle = !self.lock().containers.values().any(|c| c.status == Status::Running);
+        // Check under the lock: a request may have woken it. A copy counts
+        // itself before it takes the VM, which needs this lock.
+        let idle = !self.in_use();
         // Not `link.take().filter(..)`: that takes the VM first and drops it
         // when busy, which powers it off under whatever just started.
         if !idle {
@@ -6623,7 +6629,9 @@ mod record_compat_tests {
         drop(one);
         long_ago();
         assert_eq!(engine.quiet_secs(), 0, "one of two copies still goes on");
+        assert!(engine.in_use(), "a copy that began after the idle check still keeps the VM");
         drop(other);
+        assert!(!engine.in_use());
         assert!(engine.quiet_secs() < 60, "the idle time starts when the copy ends");
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
