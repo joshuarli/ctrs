@@ -13,11 +13,11 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
 1. **P1, staged workspaces.** [Work ticket](../work/tickets/CTRS-1084217163088224051190067182213045187.json).
    The [FD baseline](evidence/workspace-fds.md) reproduced host descriptor
    growth on a VZ bind. [Native workspace transfers](workspaces.md) now
-   stream into a fresh volume and export only to a new archive. Read-only
-   inputs and separate caches passed. Reject driver options since local
-   volumes can bind host paths. Next add incremental transfer with a common
-   baseline, conflict refusal and restartable publication. Never export at shutdown.
-   Qualify real Rust and npm builds including transfer and cleanup before
+   stream into a fresh volume, move changes either way against a recorded
+   baseline, refuse conflicts and unsafe guest output, and finish after an
+   interruption. Read-only inputs and separate caches passed. Reject driver
+   options since local volumes can bind host paths. Never export at shutdown.
+   Next qualify real Rust and npm builds including transfer and cleanup before
    opting in fleet workers. Use APFS clones only for eligible host copies
    where a measured benefit justifies them.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)

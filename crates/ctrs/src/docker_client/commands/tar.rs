@@ -501,6 +501,8 @@ pub struct TarStream {
     seen: HashMap<(u64, u64), Vec<u8>>,
     rebases: Vec<Rebase>,
     finished: bool,
+    /// The paths below the include to archive; `None` is all of them.
+    pub only: Option<std::collections::BTreeSet<String>>,
     /// Entries left out, with go-archive's log text.
     pub skipped: Vec<String>,
 }
@@ -516,7 +518,7 @@ impl TarStream {
     /// `include`, renamed by each of `rebases`.
     pub fn new(dir: &Path, include: &[u8], rebases: Vec<Rebase>) -> TarStream {
         let path = if include == b"." { dir.to_path_buf() } else { dir.join(OsStr::from_bytes(include)) };
-        TarStream { pending: vec![(path, include.to_vec())], buffer: Vec::new(), at: 0, file: None, seen: HashMap::new(), rebases, finished: false, skipped: Vec::new() }
+        TarStream { pending: vec![(path, include.to_vec())], buffer: Vec::new(), at: 0, file: None, seen: HashMap::new(), rebases, finished: false, only: None, skipped: Vec::new() }
     }
 
     fn refill(&mut self) -> io::Result<bool> {
@@ -546,6 +548,11 @@ impl TarStream {
                     child_rel.extend_from_slice(child.file_name().map(OsStrExt::as_bytes).unwrap_or_default());
                     self.pending.push((child, child_rel));
                 }
+            }
+            if let Some(only) = &self.only
+                && !rel.splitn(2, |b| *b == b'/').nth(1).and_then(|p| std::str::from_utf8(p).ok()).is_some_and(|p| only.contains(p))
+            {
+                continue;
             }
             if let Some(header) = self.header(&path, &rel, &meta)? {
                 self.buffer = encode(&header);

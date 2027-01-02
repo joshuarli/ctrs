@@ -51,7 +51,7 @@ usage: ctrs COMMAND          docker's commands, on ctrs: ctrs run, ps, exec,
        ctrs start | stop | restart CONTAINER                  as docker does
        ctrs status                                          engine status
        ctrs build-with [docker|ctrs]   which builder docker build uses
-       ctrs workspace import | export    stage a directory in a guest volume
+       ctrs workspace import | update | apply | export | rm   directories in guest volumes
        ctrs client COMMAND               the native Docker-compatible client
        ctrs diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]
        ctrs diag report [--out PATH]     a support file: logs and crashes, tokens taken out

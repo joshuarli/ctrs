@@ -1,35 +1,73 @@
 # Staging a workspace
 
-`ctrs workspace` uses the local ctrs socket and an already present Linux
-image to mount a volume in a stopped transfer container. No process from
-that image runs. Choose a trusted image without declared volumes or paths
-overlapping `/workspace`. Use a trusted, quiescent source tree and a
-private output directory. Everything under the source is sent, including
-ignored files and secrets. No Docker context is changed.
+`ctrs workspace` copies a host directory into a guest volume, and moves
+changes either way when asked. Containers work on the guest's own disk, so
+files they open use no host descriptors.
 
 ```sh
 volume=$(ctrs workspace import alpine ./src) || exit 1
-ctrs run --rm --network none -v "$volume:/src:ro" -v build-cache:/cache alpine ls /src
-ctrs workspace export alpine "$volume" ./result.tar
+ctrs run --rm --network none -v "$volume:/src" -v build-cache:/cache alpine sh -c 'echo built > /src/out'
+ctrs workspace apply alpine "$volume" ./src     # guest changes to the host
+ctrs workspace update alpine "$volume" ./src    # host changes to the guest
+ctrs workspace export alpine "$volume" ./all.tar
+ctrs workspace rm "$volume"
 ```
 
-Use a fresh ordinary named volume for each independent cache trust domain.
-Keep caches outside the staged tree. Mount the workspace read-write only
-when changes should persist in the guest. Stop writers before exporting.
-The example's image must exist locally. The external Docker CLI still
-handles `ctrs run`.
+The image must be local. It supplies the container that holds the mount.
+`update` runs `rm` and `rmdir` from it, as root without a network, when
+host files were removed. No other command starts a program from it. Choose a
+trusted image that declares no volumes. `ctrs run` is still the external
+Docker CLI, and no Docker context is changed.
 
-Import creates a new local volume and prints its name on success. The
-transfer streams through the container archive API. The CLI rejects driver
-options, including bind-backed volumes. Export streams a full tar with a
-`workspace/` root to a private temporary file and links it into place only
-if the output name is unused. It never extracts guest-controlled names
-on the host. Treat the archive as untrusted. Neither command synchronizes
-in the background, and stopping a VM does not copy anything back.
+## What crosses
 
-This first implementation needs a new volume for each import. It cannot
-merge changes or detect active writers. After interruption inspect stopped
-containers and volumes labelled `io.ctrs.workspace=1` before removing
-anything. Failed exports leave the guest volume intact. A killed client
-can leave a hidden `.ctrs-*.partial` file. Normal Docker volume removal
-and pruning rules apply. Keep a separate backup of important work.
+Import sends everything under the directory, including ignored files and
+secrets. Keep caches in an ordinary named volume, one per trust domain,
+outside the staged tree.
+
+`update` and `apply` compare both sides with the content they last agreed
+on. They send file contents, the nine permission bits, directories, symbolic
+links and removals, and print the number of changed paths. Owners, times,
+set-ID bits, extended attributes and hard links between files do not cross.
+Both sides are read and hashed in full. Only changed files are sent to the
+guest. `apply` reads the guest twice, and writes only changed files.
+
+A transfer is refused as a whole, before anything is written, when
+
+- a path changed differently on both sides, or a directory removed on one
+  side has changes on the other
+- a file became a directory or the reverse, or a device or pipe changed
+- a container using the volume is running, or the volume changes while it is read.
+
+To resolve a conflict make the path equal on both sides, or put one side
+back. `export` shows the guest's copy without touching the tree.
+
+`apply` treats the guest as untrusted. It also refuses changes inside
+`.git`, which can make Git run commands on the host, symbolic links that
+leave the directory, and on macOS names that differ only in case. Run Git on
+the host. Other files a build runs, such as a Makefile, are written as the
+guest left them, so review them as you would a patch.
+
+## Interruption
+
+Nothing is copied when a container or the engine stops. An interrupted
+`update` or `apply` may leave some paths transferred. Run the same command
+again to finish it. An `update` killed while the engine was writing a file
+can report that path as changed on both sides. Import a new volume then.
+
+Each replaced host file is moved aside and compared again, so an edit made
+after the comparison is put back and reported. An editor that keeps writing
+to a file it opened earlier is not detected. Should a kill leave such an edit in
+`.ctrs-ws-*.partial`, the next `apply` names the file and stops.
+
+The agreed content is recorded in `workspaces/` under the ctrs state
+directory, readable only by you. `workspace rm` removes it with the volume.
+`docker volume rm` leaves the record, which is then safe to delete.
+An interrupted import can leave a volume labelled `io.ctrs.workspace=1` and a
+stopped container. An interrupted export can leave `.ctrs-*.partial`.
+
+## Verification
+
+`tests/workspace.xsh` runs every command against an engine, kills transfers
+part way and finishes them. It needs an engine, so CI does not run it. The
+comparison, refusal and host publication rules have ordinary unit tests.
