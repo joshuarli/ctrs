@@ -1294,13 +1294,32 @@ fn layers_of(c: &Container) -> impl Iterator<Item = &str> {
 pub struct CopyStream<'a> {
     pub stream: ctrs_vmm::VsockStream,
     _hold: CopyHold<'a>,
+    awake: Awake<'a>,
 }
 
-impl CopyStream<'_> {
+impl<'a> CopyStream<'a> {
     /// The stream alone, once the guest has answered a copy that only reads:
     /// it has its mount by then, and the container may start.
-    pub fn answered(self) -> ctrs_vmm::VsockStream {
-        self.stream
+    pub fn answered(self) -> (ctrs_vmm::VsockStream, Awake<'a>) {
+        (self.stream, self.awake)
+    }
+}
+
+/// Keeps the VM from its idle sleep until a copy ends: that would cut short
+/// one of a container that is not running.
+pub struct Awake<'a>(&'a Engine);
+
+impl<'a> Awake<'a> {
+    fn new(engine: &'a Engine) -> Awake<'a> {
+        engine.copying.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Awake(engine)
+    }
+}
+
+impl Drop for Awake<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.copying.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1510,6 +1529,8 @@ pub struct Engine {
     fs_events: OnceLock<super::fsevents::Watcher>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
+    /// Copies under way, each held by an [`Awake`].
+    copying: std::sync::atomic::AtomicUsize,
     expected_vm_stop: std::sync::atomic::AtomicBool,
     /// Stopped from the window: the VM stays off, whatever asks for it
     /// (a build, a docker command, a share), until Start. Unlike the idle
@@ -1901,6 +1922,7 @@ impl Engine {
             #[cfg(target_os = "macos")]
             fs_events: OnceLock::new(),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
+            copying: std::sync::atomic::AtomicUsize::new(0),
             expected_vm_stop: std::sync::atomic::AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(stopped_marker().is_some_and(|f| f.exists())),
             networks,
@@ -2191,6 +2213,14 @@ impl Engine {
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
     }
 
+    /// Seconds since the last request or copy; 0 while a copy goes on.
+    fn quiet_secs(&self) -> u64 {
+        if self.copying.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return 0;
+        }
+        now_secs().saturating_sub(self.last_activity.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     fn start_sleeper(self: &Arc<Self>) {
         let idle: u64 = std::env::var("CTRS_IDLE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         if idle == 0 {
@@ -2201,7 +2231,7 @@ impl Engine {
         let _ = std::thread::Builder::new().name("ctrs-sleeper".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(5));
             let Some(engine) = me.upgrade() else { return };
-            let quiet_for = now_secs().saturating_sub(engine.last_activity.load(std::sync::atomic::Ordering::Relaxed));
+            let quiet_for = engine.quiet_secs();
             // BuildKit containers (buildx's docker-container driver) run until
             // paused, which keeps the VM's state without using CPU. Between
             // builds they are paused; the next build resumes them.
@@ -3471,7 +3501,7 @@ impl Engine {
             return;
         }
         let filled = self.open_copy(id, ctrs_proto::copy_op::FILL, "", 0, CopyOwner::Archive, true).and_then(|s| {
-            let CopyStream { stream, _hold } = s;
+            let CopyStream { stream, _hold, awake: _awake } = s;
             Ok(super::vmlink::CopyPortStream::over(stream)?.reply()?)
         });
         if let Err(e) = filled {
@@ -4242,6 +4272,7 @@ impl Engine {
             let running = c.is_some_and(|c| c.status == Status::Running);
             (hold, layers, user, mounts, running)
         };
+        let awake = Awake::new(self);
         let vm = self.vm()?;
         if !running && !mounts.is_empty() && op == ctrs_proto::copy_op::IN && !vm.copies_into_volumes() {
             return Err(Error::Conflict("the VM that is running is older than this ctrs, and would lose what is copied into a volume of a stopped container: start the container first, or restart ctrs".into()));
@@ -4253,7 +4284,7 @@ impl Engine {
             hold.writes = Some(stream.fd.try_clone()?);
         }
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
-        Ok(CopyStream { stream, _hold: hold })
+        Ok(CopyStream { stream, _hold: hold, awake })
     }
 
     /// Containers attached to a network.
@@ -6517,7 +6548,7 @@ mod net_opts_tests {
 
 #[cfg(test)]
 mod record_compat_tests {
-    use super::{Carrier, Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, random_hex};
+    use super::{Awake, Carrier, Declared, Duration, Engine, Error, Event, STOPPED, Saved, Status, now_secs, random_hex};
     use serde_json::{Value, json};
 
     /// A `containers.json` with one container whose spec holds `declared`.
@@ -6576,6 +6607,26 @@ mod record_compat_tests {
         let engine = Engine::boot(ctrs_image::Store::open(root).unwrap()).unwrap();
         engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         engine
+    }
+
+    /// A `docker cp` from a container that is not running lasted longer than
+    /// the idle time, and the VM's sleep cut it short.
+    #[test]
+    fn a_copy_under_way_is_not_idle_time() {
+        let root = std::env::temp_dir().join(format!("ctrs-copy-awake-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = engine(&root);
+        let long_ago = || engine.last_activity.store(now_secs() - 600, std::sync::atomic::Ordering::Relaxed);
+        long_ago();
+        assert!(engine.quiet_secs() >= 600);
+        let (one, other) = (Awake::new(&engine), Awake::new(&engine));
+        drop(one);
+        long_ago();
+        assert_eq!(engine.quiet_secs(), 0, "one of two copies still goes on");
+        drop(other);
+        assert!(engine.quiet_secs() < 60, "the idle time starts when the copy ends");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A rename that can't be recorded gives the old name back, so nobody else
