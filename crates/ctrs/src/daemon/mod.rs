@@ -346,6 +346,14 @@ fn raise_open_files() {
 }
 
 pub fn run(_args: &[String]) -> io::Result<()> {
+    #[cfg(feature = "xvmm-trial")]
+    {
+        for name in ["CTRS_SOCKET", "CTRS_DATA_DIR", "CTRS_XVMM_CONFIG", "CTRS_XVMM_RUNTIME", "CTRS_XVMM_SOURCE"] {
+            if !std::env::var_os(name).is_some_and(|path| std::path::Path::new(&path).is_absolute()) {
+                return Err(io::Error::other(format!("experimental XVMM daemon requires an absolute {name}")));
+            }
+        }
+    }
     let t0 = Instant::now();
     raise_open_files();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
@@ -448,10 +456,10 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         diag::info!("engine shutting down", signal = sig);
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(crate::config::pidfile(&sock));
-        on_signal.shutdown();
+        let clean = on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        std::process::exit(0);
+        std::process::exit(i32::from(cfg!(feature = "xvmm-trial") && !clean));
     })?;
 
     for conn in listener.incoming() {

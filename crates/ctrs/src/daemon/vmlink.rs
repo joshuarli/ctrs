@@ -826,6 +826,9 @@ impl VmLink {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        #[cfg(feature = "xvmm-trial")]
+        return vm.exited_successfully();
+        #[cfg(not(feature = "xvmm-trial"))]
         true
     }
 }

@@ -6,12 +6,12 @@
 #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 compile_error!("ctrs supports macOS on Apple silicon (aarch64-apple-darwin) and Linux on x86_64 and aarch64");
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "xvmm-trial")))]
 mod apple;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "xvmm-trial")))]
 pub use apple::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "xvmm-trial"))]
 mod process;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "xvmm-trial"))]
 pub use process::*;

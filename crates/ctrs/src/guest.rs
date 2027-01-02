@@ -54,7 +54,7 @@ pub struct BootOptions {
 }
 
 /// How long the host waits for a booted guest's agent to connect.
-pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
+pub const CONNECT_WAIT: Duration = Duration::from_secs(if cfg!(feature = "xvmm-trial") { 90 } else { 10 });
 
 /// A second boot's wait for the agent, after one that did not connect. On a
 /// Linux host the previous agent can still hold the data root's lock while
@@ -240,7 +240,8 @@ impl Guest {
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
         opts.kernel.check(memory_mib).map_err(invalid)?;
         cmdline.push_str(&opts.kernel.cmdline());
-        let disk = if opts.data_disk { Some(data_disk(&dir)?) } else { None };
+        let data = opts.data_disk && !cfg!(feature = "xvmm-trial");
+        let disk = if data { Some(data_disk(&dir)?) } else { None };
         if let Some(disk) = &disk {
             let dir = std::fs::canonicalize(disk.parent().expect("the image is in a directory"));
             match dir.map_err(|e| e.to_string()).and_then(|dir| data_disk_dir_parameter(&dir)) {
@@ -257,12 +258,12 @@ impl Guest {
             console: console_fd(opts)?,
             agent_port: ctrs_proto::HOST_PORT,
             disk,
-            nat_mac: if opts.data_disk { Some(mac_address()?) } else { None },
+            nat_mac: if data { Some(mac_address()?) } else { None },
             // The Mac's filesystem, for bind mounts: /mnt/mac in the guest.
-            share: opts.data_disk.then(|| (PathBuf::from("/"), "ctrs-mac".to_owned())),
-            rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            share: data.then(|| (PathBuf::from("/"), "ctrs-mac".to_owned())),
+            rosetta_tag: data.then(|| "rosetta".to_owned()),
         };
-        if !cfg.kernel.is_file() {
+        if !cfg!(feature = "xvmm-trial") && !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
         }
         Ok(cfg)

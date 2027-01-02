@@ -3277,7 +3277,7 @@ impl Engine {
     /// layer path is enabled, else None.
     #[cfg(target_os = "macos")]
     fn layer_fetch_target(&self, digest: &str) -> Option<(String, u64)> {
-        if !self.layer_vfs.load(std::sync::atomic::Ordering::Relaxed) {
+        if cfg!(feature = "xvmm-trial") || !self.layer_vfs.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         let blob = self.store.blob_path(digest).ok()?;
@@ -5762,7 +5762,9 @@ impl Engine {
     /// container gets its stop signal and its own stop timeout, then
     /// SIGKILL. They are not stopped by the user, so restart policies bring
     /// them back when the daemon next starts.
-    pub fn shutdown(&self) {
+    /// Returns false when the guest did not stop cleanly.
+    pub fn shutdown(&self) -> bool {
+        let mut clean = true;
         crate::diag::info!("VM stopping for shutdown");
         SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
         self.save();
@@ -5776,14 +5778,20 @@ impl Engine {
         if let Some(vm) = self.awake() {
             self.expected_vm_stop.store(true, std::sync::atomic::Ordering::SeqCst);
             vm.shutdown();
-            if !vm.wait_stopped(Duration::from_secs(10)) {
-                crate::diag::warn!("the VM did not power off in 10 s; stopped it");
+            clean = vm.wait_stopped(Duration::from_secs(10));
+            if !clean {
+                if cfg!(feature = "xvmm-trial") {
+                    crate::diag::warn!("XVMM did not stop cleanly");
+                } else {
+                    crate::diag::warn!("the VM did not power off in 10 s; stopped it");
+                }
             }
             vm.wait_removals(Duration::from_secs(1));
         }
         // The exits above, which may still be on their way to the file.
         self.save();
         self.end_event_streams();
+        clean
     }
 
     /// Ends every events stream after the events it has, as dockerd's end

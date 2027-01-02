@@ -3,6 +3,7 @@
 //! directory: the agent listens on `g<port>.sock`, the daemon on
 //! `h<port>.sock`. Everything above this module is unchanged.
 
+#[cfg(target_os = "linux")]
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -14,7 +15,9 @@ use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(feature = "xvmm-trial"))]
+use std::time::Instant;
 
 /// The same fields as on macOS, so callers build one `Config`. On Linux,
 /// `initrd` names the agent binary (`ctrs-init`); kernel, disk, shares,
@@ -33,6 +36,7 @@ pub struct Config {
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,
     /// Variables for the agent's environment.
+    #[cfg(target_os = "linux")]
     pub env: Vec<(&'static str, OsString)>,
 }
 
@@ -75,6 +79,56 @@ pub fn rosetta_enabled() -> bool {
 }
 
 const DIR_PREFIX: &str = "ctrs-agent-";
+
+fn host_socket(dir: &Path, port: u32) -> PathBuf {
+    if cfg!(feature = "xvmm-trial") { dir.join(format!("v_{port}")) } else { dir.join(format!("h{port}.sock")) }
+}
+
+#[cfg(not(feature = "xvmm-trial"))]
+fn agent_command(cfg: &Config, dir: &Path) -> io::Result<Command> {
+    let mut cmd = Command::new(&cfg.initrd);
+    cmd.env("CTRS_AGENT_DIR", dir).env_remove("CTRS_SOCKET").envs(cfg.env.iter().map(|(k, v)| (*k, v)));
+    Ok(cmd)
+}
+
+#[cfg(feature = "xvmm-trial")]
+fn agent_command(_: &Config, dir: &Path) -> io::Result<Command> {
+    let required = |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other(format!("XVMM trial requires an absolute {key}")));
+    let source = required("CTRS_XVMM_SOURCE")?;
+    let mut cmd = Command::new(required("CTRS_XVMM_RUNTIME")?);
+    cmd.current_dir(dir).env_clear().env("XSH_MODULE_PATH", &source)
+        .env("HOME", dir).env("TMPDIR", dir).env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .arg(source.join("main.xsh")).args(["--", "--no-api"]);
+    if cfg!(target_arch = "x86_64") {
+        cmd.arg("--enable-pci");
+    }
+    cmd.arg("--config-file").arg(required("CTRS_XVMM_CONFIG")?);
+    Ok(cmd)
+}
+
+#[cfg(feature = "xvmm-trial")]
+fn xvmm_connect(dir: &Path, port: u32) -> io::Result<VsockStream> {
+    use std::io::{Read, Write};
+    let mut stream = UnixStream::connect(dir.join("v"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    writeln!(stream, "CONNECT {port}")?;
+    let mut line = Vec::new();
+    for _ in 0..16 {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            if std::str::from_utf8(&line).ok().and_then(|s| s.strip_prefix("OK ")).and_then(|s| s.parse::<u32>().ok()).is_some() {
+                stream.set_read_timeout(None)?;
+                return Ok(VsockStream { fd: stream.into() });
+            }
+            break;
+        }
+        line.push(byte[0]);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "invalid XVMM vsock acknowledgment"))
+}
 
 /// Makes a folder in `run` that is root's alone, with a lock on it by which
 /// other engines know that it is in use.
@@ -120,25 +174,53 @@ fn open_dir(path: &Path) -> io::Result<File> {
 }
 
 impl Vm {
-    /// Containers need root on a Linux host (namespaces, cgroups, netlink).
+    /// Native Linux containers need root. The XVMM trial runs unprivileged.
     pub fn is_supported() -> bool {
         // SAFETY: geteuid cannot fail.
-        unsafe { libc::geteuid() == 0 }
+        let root = unsafe { libc::geteuid() == 0 };
+        if cfg!(feature = "xvmm-trial") { !root } else { root }
     }
 
     pub fn start(cfg: Config) -> io::Result<Vm> {
+        if cfg!(feature = "xvmm-trial") && !Self::is_supported() {
+            return Err(io::Error::other("run the XVMM trial as an unprivileged user"));
+        }
         // The agent's sockets take root commands, so their folder must be
         // root's alone: /run, not an inherited XDG_RUNTIME_DIR (`sudo -E`
         // keeps the user's, where they could have put the folder first).
         //
         // Each agent has a folder of its own: the next one can be there
         // before the last use of the one before it ends, which deletes it.
-        remove_left_over(Path::new("/run"));
-        let (dir, in_use) = private_dir(Path::new("/run"))?;
+        let (dir, in_use) = if cfg!(feature = "xvmm-trial") {
+            let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is required"))?;
+            private_dir(&Path::new(&home).join(".s"))?
+        } else {
+            remove_left_over(Path::new("/run"));
+            private_dir(Path::new("/run"))?
+        };
+        let result = Self::start_in(cfg, dir.clone(), in_use);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        result
+    }
+
+    fn start_in(cfg: Config, dir: PathBuf, in_use: File) -> io::Result<Vm> {
+        let mut cmd = agent_command(&cfg, &dir)?;
         let (sender, events) = mpsc::channel();
         // The agent's first dial: the host's control connection.
-        let control = UnixListener::bind(dir.join(format!("h{}.sock", cfg.agent_port)))?;
+        let control = UnixListener::bind(host_socket(&dir, cfg.agent_port))?;
         let listeners = Mutex::new(vec![control.try_clone()?]);
+        match cfg.console {
+            Some(fd) => {
+                cmd.stdout(std::process::Stdio::from(fd));
+            }
+            None => {
+                cmd.stdout(std::process::Stdio::null());
+            }
+        }
+        let child = cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", Path::new(cmd.get_program()).display())))?;
+        let vm = Vm { dir, child: Arc::new(Mutex::new(child)), events, listeners, _in_use: in_use };
         let tx = sender.clone();
         let connected = Arc::new(OnceLock::new());
         let kept = connected.clone();
@@ -148,18 +230,7 @@ impl Vm {
                 let _ = tx.send(Event::GuestConnected(OwnedFd::from(s)));
             }
         })?;
-        let mut cmd = Command::new(&cfg.initrd);
-        cmd.env("CTRS_AGENT_DIR", &dir).env_remove("CTRS_SOCKET").envs(cfg.env);
-        match cfg.console {
-            Some(fd) => {
-                cmd.stdout(std::process::Stdio::from(fd));
-            }
-            None => {
-                cmd.stdout(std::process::Stdio::null());
-            }
-        }
-        let child = Arc::new(Mutex::new(cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", cfg.initrd.display())))?));
-        let (waiter, tx) = (child.clone(), sender);
+        let (waiter, tx) = (vm.child.clone(), sender);
         std::thread::Builder::new().name("ctrs-agent-wait".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_millis(100));
             let status = waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
@@ -183,7 +254,7 @@ impl Vm {
                 }
             }
         })?;
-        Ok(Vm { dir, child, events, listeners, _in_use: in_use })
+        Ok(vm)
     }
 
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
@@ -198,6 +269,11 @@ impl Vm {
         matches!(self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None))
     }
 
+    #[cfg(feature = "xvmm-trial")]
+    pub fn exited_successfully(&self) -> bool {
+        matches!(self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(Some(status)) if status.success())
+    }
+
     /// No balloon: the agent shares the host's memory as it is.
     pub fn set_memory_target(&self, _bytes: u64) -> Option<u64> {
         None
@@ -205,7 +281,7 @@ impl Vm {
 
     /// Accepts the agent's connections to `port`.
     pub fn listen(&self, port: u32, handler: Handler) -> io::Result<()> {
-        let path = self.dir.join(format!("h{port}.sock"));
+        let path = host_socket(&self.dir, port);
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path)?;
         self.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(l.try_clone()?);
@@ -240,8 +316,14 @@ pub struct Connector {
 }
 
 impl Connector {
+    #[cfg(feature = "xvmm-trial")]
+    pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
+        xvmm_connect(&self.dir, port)
+    }
+
     /// Opens a stream to a port the agent listens on. Its listeners appear
     /// just after it connects, so a moment of waiting is allowed for.
+    #[cfg(not(feature = "xvmm-trial"))]
     pub fn connect(&self, port: u32) -> io::Result<VsockStream> {
         let path = self.dir.join(format!("g{port}.sock"));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -269,7 +351,7 @@ impl Drop for Vm {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "xvmm-trial")))]
 mod tests {
     use super::*;
 

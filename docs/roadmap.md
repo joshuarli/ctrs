@@ -12,24 +12,25 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
 
 1. **P1, staged workspaces.** [Work ticket](../work/tickets/CTRS-1084217163088224051190067182213045187.json).
    The [FD baseline](evidence/workspace-fds.md) reproduced host descriptor
-   growth on a VZ bind. Start with bounded import into a new guest-local
-   volume, read-only inputs and separate persistent caches. Verify the
-   backing store, since local volume options can bind a host path.
-   Next add incremental import and explicit export with a common baseline,
-   conflict refusal and restartable publication. Never export at shutdown.
+   growth on a VZ bind. [Native workspace transfers](workspaces.md) now
+   stream into a fresh volume and export only to a new archive. Read-only
+   inputs and separate caches passed. Reject driver options since local
+   volumes can bind host paths. Next add incremental transfer with a common
+   baseline, conflict refusal and restartable publication. Never export at shutdown.
    Qualify real Rust and npm builds including transfer and cleanup before
    opting in fleet workers. Use APFS clones only for eligible host copies
    where a measured benefit justifies them.
-2. **P1, trusted XVMM trials.** Boot x86-64 ctrs-init on Threadripper KVM,
-   verify Hello and ping over vsock, then run a disposable Docker API
-   create/start/wait/remove cycle. Repeat on Apple Silicon HVF. Use a private
-   disk and socket, no host share and no production state. Replace the
+2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
+   passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
+   experimental build uses a private disk and socket with no host share.
+   Keep the x86 reset workaround isolated. Qualify a journaled ctrs guest
+   kernel and disk, then test interrupted shutdown and restart. Replace the
    host-share free-space guard before relying on a sparse disk. Keep the
    existing wire protocol and derive any shared backend interface from
    working integrations.
-3. **P2, fleet qualification.** Reproduce a prepared workspace from pinned
-   inputs, branch a quiescent disk with copy-on-write, and verify independent
-   writes and cleanup in two trusted test workers. Enforce workload egress
+3. **P2, fleet qualification.** Two sequential APFS disk branches compiled
+   usr's su-exec offline and verified independent cache writes on HVF.
+   Pin the toolchain inputs, qualify concurrent workers and enforce workload egress
    with the existing firewall and test denied paths. Check isolation,
    durability, crash recovery and resource accounting before expanding
    trust. Consider VM checkpoint/restore only if disk branches are
