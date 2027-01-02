@@ -1,6 +1,7 @@
 //! Build tasks for ctrs. Run with `cargo xtask <task>`.
 //!
 //!   guest    build ctrs-init for the guest and pack guest/out/initramfs.cpio
+//!   pack-guest INIT OUTPUT    package a prebuilt guest agent for a VM trial
 //!   kernel   build the guest kernel into guest/out/Image (needs a Docker engine)
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
 //!   host     build the `ctrs` binary, sign it with the virtualization entitlement,
@@ -184,6 +185,19 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
     let args: Vec<String> = std::env::args().skip(2).collect();
+    if task == "pack-guest" {
+        let [init, out] = args.as_slice() else {
+            eprintln!("usage: cargo xtask pack-guest INIT OUTPUT");
+            return ExitCode::from(2);
+        };
+        return match fs::read(init).and_then(|bytes| fs::File::create_new(out)?.write_all(&guest_archive(&bytes))) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask pack-guest: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Options { arch, page_size } = match parse(&task, &args, default_arch()) {
         Ok(options) => options,
         Err(e) => {
@@ -232,7 +246,13 @@ fn run(cmd: &mut Command) -> io::Result<()> {
 fn guest(root: &Path) -> io::Result<()> {
     run(Command::new(env!("CARGO")).current_dir(root).args(["build", "--release", "-p", "ctrs-init", "--target", GUEST_TARGET]))?;
     let init = fs::read(root.join("target").join(GUEST_TARGET).join("release/ctrs-init"))?;
+    let path = guest_out(root)?.join("initramfs.cpio");
+    fs::write(&path, guest_archive(&init))?;
+    println!("{} ({} KiB)", path.display(), fs::metadata(&path)?.len() / 1024);
+    Ok(())
+}
 
+fn guest_archive(init: &[u8]) -> Vec<u8> {
     // Uncompressed on purpose: it is small, and the kernel skips decompression.
     let mut cpio = Cpio::default();
     for dir in ["dev", "proc", "sys", "run", "tmp", "etc"] {
@@ -240,11 +260,8 @@ fn guest(root: &Path) -> io::Result<()> {
     }
     // The kernel opens /dev/console for PID 1 before any filesystem is mounted.
     cpio.char_dev("dev/console", 0o600, 5, 1);
-    cpio.file("init", 0o755, &init);
-    let path = guest_out(root)?.join("initramfs.cpio");
-    fs::write(&path, cpio.finish())?;
-    println!("{} ({} KiB)", path.display(), fs::metadata(&path)?.len() / 1024);
-    Ok(())
+    cpio.file("init", 0o755, init);
+    cpio.finish()
 }
 
 /// The 4 KiB kernel builds in the cached tree in the `ctrs-kbuild` volume and
