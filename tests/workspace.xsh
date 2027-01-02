@@ -74,6 +74,10 @@ proc check(rig: Rig) -> Result[Unit] {
   expect("settled apply", "0", transfer(rig, "apply")?)?
   expect("host-only change still goes in", "1", transfer(rig, "update")?)?
 
+  let archive = source.parent / "all.tar"
+  run $rig.ctrs workspace export $rig.image $rig.volume $archive ?
+  expect("exported file", "TWO\n", run.text tar -xOf $archive workspace/keep/b ?)?
+
   let _ = guest(rig, "echo guest >keep/a; echo more >keep/more")?
   fp"{source}/keep/a".write("host\n")?
   refused(rig, "a conflicting apply", "apply", "changed on both sides")?

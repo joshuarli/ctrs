@@ -196,7 +196,8 @@ impl Saved {
     }
 
     fn write(&self, record: &Record) -> io::Result<()> {
-        write_file(&self.path, &serde_json::to_vec(record)?, 0o600).map_err(io::Error::other)
+        write_file(&self.path, &serde_json::to_vec(record)?, 0o600).map_err(io::Error::other)?;
+        File::open(self.path.parent().expect("a record is in a directory"))?.sync_all()
     }
 
     fn remove(self) -> io::Result<()> {
@@ -341,6 +342,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
         Transfer::Sync { image, volume, directory, to } => println!("{}", sync(image, volume, directory, to)?),
         Transfer::Export { image, volume, destination } => {
             verify(&api("GET", &format!("/volumes/{volume}"), None)?, volume)?;
+            let _saved = Saved::lock(volume)?;
             with_mount(image, volume, true, UNUSED, |container| publish(destination, archive(container, None)?))?;
         }
         Transfer::Remove { volume } => {

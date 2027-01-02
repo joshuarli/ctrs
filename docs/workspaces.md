@@ -32,7 +32,7 @@ set-ID bits, extended attributes and hard links between files do not cross.
 Both sides are read and hashed in full. Only changed files are sent to the
 guest. `apply` reads the guest twice, and writes only changed files.
 
-A transfer is refused as a whole, before anything is written, when
+A transfer is refused as a whole, before any file of either side changes, when
 
 - a path changed differently on both sides, or a directory removed on one
   side has changes on the other
@@ -44,7 +44,7 @@ back. `export` shows the guest's copy without touching the tree.
 
 `apply` treats the guest as untrusted. It also refuses changes inside
 `.git`, which can make Git run commands on the host, symbolic links that
-leave the directory, and on macOS names that differ only in case. Run Git on
+leave the directory (one that passes through a link the host already has can), and on macOS names that differ only in case. Run Git on
 the host. Other files a build runs, such as a Makefile, are written as the
 guest left them, so review them as you would a patch.
 

@@ -10,10 +10,16 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// The entry being moved between the staging directory and the tree.
-const MOVING: &str = "moving";
+/// Starts the name of the entry being moved between the staging directory and the tree.
+const MOVING: &str = "moving.";
 /// A file still being written.
 const PARTIAL: &str = "partial";
+
+/// The staging name of `path`'s entry while it moves, so that a rerun can
+/// tell which path a leftover belongs to.
+fn moving(path: &str) -> io::Result<String> {
+    Ok(format!("{MOVING}{}", digest(path.as_bytes(), None)?))
+}
 
 #[derive(Clone, Copy)]
 enum Rename {
@@ -120,22 +126,25 @@ impl Target {
             _ => {}
         }
         let target = Target { stage: open_dir(&root, &stage_name)?, stage_path: directory.join(&stage_name), root, stage_name };
-        if let Some(left) = entry(&target.stage, MOVING)? {
-            if !record.knows(&left) {
-                return Err(io::Error::other(format!("an interrupted transfer moved a newer host file to {}; put it back or remove it", target.stage_path.join(MOVING).display())));
+        for name in target.names()?.iter().filter(|name| name.starts_with(MOVING)) {
+            let Some(left) = entry(&target.stage, name)? else { continue };
+            if !record.expects(|path| moving(path).is_ok_and(|n| n == *name), &left) {
+                return Err(io::Error::other(format!("an interrupted transfer moved a newer host file to {}; put it back or remove it", target.stage_path.join(name).display())));
             }
-            unlink(&target.stage, MOVING, 0)?;
+            unlink(&target.stage, name, 0)?;
         }
         target.clear()?;
         Ok(target)
     }
 
+    fn names(&self) -> io::Result<Vec<String>> {
+        std::fs::read_dir(&self.stage_path)?
+            .map(|child| child?.file_name().into_string().map_err(|_| io::Error::other("unexpected file in the staging directory"))).collect()
+    }
+
     fn clear(&self) -> io::Result<()> {
-        for child in std::fs::read_dir(&self.stage_path)? {
-            let name = child?.file_name().into_string().map_err(|_| io::Error::other("unexpected file in the staging directory"))?;
-            if name != MOVING {
-                unlink(&self.stage, &name, 0)?;
-            }
+        for name in self.names()?.iter().filter(|name| !name.starts_with(MOVING)) {
+            unlink(&self.stage, name, 0)?;
         }
         Ok(())
     }
@@ -165,8 +174,8 @@ impl Target {
         Ok((dir, name))
     }
 
-    /// Makes `value` complete and durable as the entry to move into the tree.
-    fn prepare(&self, value: &Entry) -> io::Result<()> {
+    /// Makes `value` complete and durable as `moving`, ready to enter the tree.
+    fn prepare(&self, moving: &str, value: &Entry) -> io::Result<()> {
         match value {
             Entry::File { mode, sha256 } => {
                 let mut data = open_at(&self.stage, sha256, libc::O_RDONLY)?;
@@ -174,10 +183,10 @@ impl Target {
                 io::copy(&mut data, &mut file)?;
                 file.set_permissions(PermissionsExt::from_mode(*mode))?;
                 file.sync_all()?;
-                rename(&self.stage, PARTIAL, &self.stage, MOVING, Rename::New)
+                rename(&self.stage, PARTIAL, &self.stage, moving, Rename::New)
             }
             Entry::Link { target } => {
-                let (target, name) = (cstr(target)?, cstr(MOVING)?);
+                let (target, name) = (cstr(target)?, cstr(moving)?);
                 // SAFETY: a live directory descriptor and NUL-terminated strings.
                 check(unsafe { libc::symlinkat(target.as_ptr(), self.stage.as_raw_fd(), name.as_ptr()) })
             }
@@ -189,30 +198,31 @@ impl Target {
     /// the tree before it is compared, so an edit made since the scan is found.
     fn replace(&self, path: &str, old: Option<&Entry>, new: Option<&Entry>) -> io::Result<()> {
         let (dir, name) = self.parent(path)?;
+        let moving = &moving(path)?;
         if let Some(new) = new {
-            self.prepare(new)?;
+            self.prepare(moving, new)?;
         }
         let moved = match (old, new) {
             (None, None) => return Ok(()),
-            (None, Some(_)) => rename(&self.stage, MOVING, &dir, name, Rename::New),
-            (Some(_), Some(_)) => rename(&dir, name, &self.stage, MOVING, Rename::Swap),
-            (Some(_), None) => rename(&dir, name, &self.stage, MOVING, Rename::New),
+            (None, Some(_)) => rename(&self.stage, moving, &dir, name, Rename::New),
+            (Some(_), Some(_)) => rename(&dir, name, &self.stage, moving, Rename::Swap),
+            (Some(_), None) => rename(&dir, name, &self.stage, moving, Rename::New),
         };
         if let Err(e) = moved {
             if new.is_some() {
-                unlink(&self.stage, MOVING, 0)?;
+                unlink(&self.stage, moving, 0)?;
             }
             return Err(e);
         }
         let Some(old) = old else { return Ok(()) };
-        if entry(&self.stage, MOVING)?.as_ref() == Some(old) {
-            return unlink(&self.stage, MOVING, 0);
+        if entry(&self.stage, moving)?.as_ref() == Some(old) {
+            return unlink(&self.stage, moving, 0);
         }
-        rename(&self.stage, MOVING, &dir, name, if new.is_some() { Rename::Swap } else { Rename::New })?;
+        rename(&self.stage, moving, &dir, name, if new.is_some() { Rename::Swap } else { Rename::New })?;
         if let Some(new) = new
-            && entry(&self.stage, MOVING)?.as_ref() == Some(new)
+            && entry(&self.stage, moving)?.as_ref() == Some(new)
         {
-            unlink(&self.stage, MOVING, 0)?;
+            unlink(&self.stage, moving, 0)?;
         }
         Err(io::Error::other("changed on the host during the transfer"))
     }
@@ -223,7 +233,8 @@ impl Target {
         if dir.metadata()?.permissions().mode() & 0o777 != old {
             return Err(io::Error::other("changed on the host during the transfer"));
         }
-        dir.set_permissions(PermissionsExt::from_mode(new))
+        dir.set_permissions(PermissionsExt::from_mode(new))?;
+        dir.sync_all()
     }
 
     /// Applies `changes` to a tree that held `host`. A failure leaves every
@@ -243,13 +254,6 @@ impl Target {
         for (path, value) in changes.iter().filter(|(_, v)| v.is_some() && !is_dir(v.as_ref())) {
             at(path, self.replace(path, host.get(path), value.as_ref()))?;
         }
-        // Last, since a directory's new mode may forbid changes inside it.
-        for (path, value) in changes.iter().rev() {
-            if let Some(Entry::Dir { mode }) = value {
-                let old = match host.get(path) { Some(Entry::Dir { mode }) => *mode, _ => 0o700 };
-                at(path, self.set_dir_mode(path, old, *mode))?;
-            }
-        }
         let parents: BTreeSet<&str> = changes.keys().map(|p| p.rsplit_once('/').map_or("", |(dir, _)| dir)).collect();
         for dir in parents {
             let opened = if dir.is_empty() { self.root.try_clone() } else { self.parent(dir).and_then(|(up, name)| open_dir(&up, name)) };
@@ -257,6 +261,13 @@ impl Target {
                 Ok(dir) => dir.sync_all()?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
+            }
+        }
+        // Last, since a directory's new mode may forbid changing or even opening it.
+        for (path, value) in changes.iter().rev() {
+            if let Some(Entry::Dir { mode }) = value {
+                let old = match host.get(path) { Some(Entry::Dir { mode }) => *mode, _ => 0o700 };
+                at(path, self.set_dir_mode(path, old, *mode))?;
             }
         }
         Ok(())
@@ -359,6 +370,22 @@ mod tests {
         fs::remove_dir_all(outside).unwrap();
     }
 
+    /// The whole transfer was applied, then failed on opening this directory.
+    #[test]
+    fn a_directory_its_owner_cannot_read_is_published() {
+        let dir = setup("closed");
+        let before = host(&dir);
+        let target = open(&dir, &Record::new(before.clone())).unwrap();
+        let new = put(&target, "new");
+        target.publish(&before, &Changes::from([
+            ("n".to_owned(), Some(Entry::Dir { mode: 0o300 })), ("n/f".to_owned(), Some(new)),
+        ])).unwrap();
+        target.close().unwrap();
+        assert_eq!(fs::read(dir.join("n/f")).unwrap(), b"new");
+        fs::set_permissions(dir.join("n"), PermissionsExt::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_rerun_clears_known_leftovers_and_keeps_unknown_host_files() {
         let dir = setup("rerun");
@@ -366,13 +393,21 @@ mod tests {
         let stage = dir.join(".ctrs-ws-0.partial");
         fs::create_dir(&stage).unwrap();
         fs::write(stage.join(PARTIAL), "torn").unwrap();
-        fs::write(stage.join(MOVING), "old").unwrap();
+        let left = stage.join(moving("d/f").unwrap());
+        fs::write(&left, "old").unwrap();
         open(&dir, &record).unwrap().close().unwrap();
         assert!(!stage.exists());
         fs::create_dir(&stage).unwrap();
-        fs::write(stage.join(MOVING), "an edit nothing else holds").unwrap();
+        fs::write(&left, "an edit nothing else holds").unwrap();
         assert!(open(&dir, &record).is_err());
-        assert_eq!(fs::read(stage.join(MOVING)).unwrap(), b"an edit nothing else holds");
+        assert_eq!(fs::read(&left).unwrap(), b"an edit nothing else holds");
+        // The file had only its mode changed, or got what another path held.
+        fs::write(&left, "old").unwrap();
+        fs::set_permissions(&left, PermissionsExt::from_mode(0o600)).unwrap();
+        assert!(open(&dir, &record).is_err());
+        fs::rename(&left, stage.join(moving("added").unwrap())).unwrap();
+        fs::set_permissions(stage.join(moving("added").unwrap()), PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(open(&dir, &record).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

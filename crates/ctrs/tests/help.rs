@@ -37,7 +37,7 @@ fn every_published_route_has_offline_short_and_long_help() {
         let mut words = line.split_whitespace().skip(1);
         let first = words.next().unwrap();
         let mut path = vec![first.to_owned()];
-        if first == "engine" || first == "diag" {
+        if matches!(first, "engine" | "diag" | "workspace") {
             let second = words.next().unwrap();
             if !second.starts_with('[') && second != "COMMAND" { path.push(second.to_owned()); }
         }

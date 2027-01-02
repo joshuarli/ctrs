@@ -19,16 +19,6 @@ pub(super) enum Entry {
     Special,
 }
 
-impl Entry {
-    /// Whether both hold the same bytes, whatever their permissions.
-    pub(super) fn same_data(&self, other: &Entry) -> bool {
-        match (self, other) {
-            (Entry::File { sha256: a, .. }, Entry::File { sha256: b, .. }) => a == b,
-            _ => self == other,
-        }
-    }
-}
-
 pub(super) type Manifest = BTreeMap<String, Entry>;
 /// The value each changed path takes; `None` removes it.
 pub(super) type Changes = BTreeMap<String, Option<Entry>>;
@@ -100,11 +90,11 @@ impl Record {
         self.pending = None;
     }
 
-    /// Whether content in an interrupted transfer's staging directory is
-    /// known to be held elsewhere.
-    pub(super) fn knows(&self, entry: &Entry) -> bool {
-        let pending = self.pending.iter().flat_map(|p| p.changes.values().flatten());
-        self.base.values().chain(pending).any(|e| e.same_data(entry))
+    /// Whether `entry` is the agreed or the pending value of a path that
+    /// `is_path` accepts, and so not an edit made since.
+    pub(super) fn expects(&self, is_path: impl Fn(&str) -> bool, entry: &Entry) -> bool {
+        let pending = self.pending.iter().flat_map(|p| &p.changes).filter_map(|(path, new)| Some((path, new.as_ref()?)));
+        self.base.iter().chain(pending).any(|(path, value)| value == entry && is_path(path))
     }
 }
 
@@ -240,7 +230,7 @@ pub(super) fn plan(base: &Manifest, from: &Manifest, into: &Manifest) -> io::Res
 }
 
 /// A target below the tree whose `..` components all come first, so that
-/// no directory link it passes through can carry it outside.
+/// only a link the host already had can carry it outside.
 fn link_stays_inside(path: &str, target: &str) -> bool {
     let depth = path.matches('/').count();
     let parts: Vec<&str> = target.split('/').collect();
@@ -325,7 +315,8 @@ mod tests {
         let guest = tree(&[("a", file("2")), ("b", file("2"))]);
         let mut record = Record::new(base);
         record.begin(Side::Host, &plan(&record.base, &guest, &record.base).unwrap());
-        assert!(record.knows(&file("2")) && !record.knows(&file("3")));
+        assert!(record.expects(|p| p == "a", &file("1")) && record.expects(|p| p == "a", &file("2")));
+        assert!(!record.expects(|p| p == "a", &file("3")) && !record.expects(|p| p == "c", &file("1")));
         // It stopped after `a`, and the guest then edited `a` again.
         let host = tree(&[("a", file("2")), ("b", file("1"))]);
         let guest = tree(&[("a", file("3")), ("b", file("2"))]);
