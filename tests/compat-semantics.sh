@@ -2772,7 +2772,12 @@ for line in sys.stdin:
         print(json.dumps(kinds, sort_keys=True))
 '"
   eq push-all-tags-without-latest "The push refers to repository [$R/app]|L: Layer already exists|1: digest: D size: N|L: Layer already exists|2: digest: D size: N|$note|$note" norm $A push -a "$R/app"
-  eq push-all-tags-pushed '{"name":"cs/app","tags":["1","2"]}' $D exec cs-reg wget -qO- --header "Authorization: Basic $(auth cs:cspass)" http://127.0.0.1:5000/v2/cs/app/tags/list
+  # The registry lists tags in its directory's order, which ext4 takes from a seed of each new disk.
+  pushed_tags=$($D exec cs-reg wget -qO- --header "Authorization: Basic $(auth cs:cspass)" http://127.0.0.1:5000/v2/cs/app/tags/list 2>&1) || pushed_tags="exit $?: $pushed_tags"
+  case $pushed_tags in
+    '{"name":"cs/app","tags":["1","2"]}' | '{"name":"cs/app","tags":["2","1"]}') pass ;;
+    *) fail push-all-tags-pushed '{"name":"cs/app","tags":["1","2"]} in either order' "$pushed_tags" ;;
+  esac
   fails_as push-missing-tag "The push refers to repository [$R/app]|tag does not exist: $R/app:nosuch" $A push "$R/app:nosuch"
   fails_as push-all-tags-none "The push refers to repository [$R/none]|An image does not exist locally with the tag: $R/none" $A push -a "$R/none"
   fails_as push-no-credentials "The push refers to repository [$R/app]|L: Unavailable|push access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials" norm $N push "$R/app:2"
