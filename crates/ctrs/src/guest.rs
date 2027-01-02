@@ -53,16 +53,23 @@ pub struct BootOptions {
     pub kernel: KernelOptions,
 }
 
-/// How long the host waits for a booted guest's agent to connect.
-pub const CONNECT_WAIT: Duration = Duration::from_secs(if cfg!(feature = "xvmm-trial") { 90 } else { 10 });
+/// How long the host waits for a booted guest's agent to connect. A VM first
+/// replays its data disk's journal: under a second as a rule, and past ten for
+/// a large disk just cloned. One that dies is reported at once.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(if cfg!(feature = "xvmm-trial") {
+    90
+} else if cfg!(target_os = "macos") {
+    60
+} else {
+    10
+});
 
 /// A second boot's wait for the agent, after one that did not connect. On a
 /// Linux host the previous agent can still hold the data root's lock while
 /// it sits in uninterruptible I/O after its daemon stopped, and the agent
 /// started now waits for it: one more attempt, given longer, takes
-/// the lock as soon as that write-back finishes. A Mac's VM that did not
-/// connect in ten seconds will not on a second look, and booting it again
-/// costs another ten.
+/// the lock as soon as that write-back finishes. A Mac's VM holds no such
+/// lock, and [`CONNECT_WAIT`] leaves it time enough at once.
 pub const BOOT_RETRY_WAIT: Option<Duration> = if cfg!(target_os = "linux") { Some(Duration::from_secs(60)) } else { None };
 
 /// The guest kernel's base page size: `Image` (4 KiB) or the opt-in
@@ -768,7 +775,7 @@ mod boot_retry_tests {
         if cfg!(target_os = "linux") {
             assert!(BOOT_RETRY_WAIT.is_some(), "a Linux host waits for the previous agent's lock on a second boot");
         } else {
-            assert_eq!(BOOT_RETRY_WAIT, None, "a Mac's VM that did not connect will not on a second look");
+            assert_eq!(BOOT_RETRY_WAIT, None, "a Mac's VM has its time on the first boot");
         }
         let calls = std::cell::RefCell::new(0);
         let failed: io::Result<()> = boot_past_connect(BOOT_RETRY_WAIT, |_wait| {
