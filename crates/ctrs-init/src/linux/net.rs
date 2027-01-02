@@ -628,21 +628,19 @@ impl Bridges {
             bridges.push(netlink::Bridge { name: name.clone(), gateway: gateway.map(|g| (g, prefix)), subnet6, internal });
         }
         let any6 = bridges.iter().any(|b| b.subnet6.is_some());
-        let wanted = any6 || (bridges.iter().any(|b| b.internal) && std::path::Path::new("/proc/sys/net/ipv6").exists());
-        if !wanted && !self.table6 {
-            return Ok(());
-        }
         if added.is_some() {
             ipv6_forwarding(true)?;
-        }
-        let r = netlink::install_nat6(&subnets, if wanted { &bridges } else { &[] });
-        if r.is_ok() {
-            self.table6 = wanted;
-        }
-        if !any6 {
+        } else if !any6 {
             let _ = ipv6_forwarding(false);
         }
-        r
+        // Opening such a socket loads IPv6 where it is a module, as a
+        // container's would after the table was left out.
+        let wanted = any6 || (bridges.iter().any(|b| b.internal) && std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok());
+        if wanted || self.table6 {
+            netlink::install_nat6(&subnets, if wanted { &bridges } else { &[] })?;
+            self.table6 = wanted;
+        }
+        Ok(())
     }
 }
 
