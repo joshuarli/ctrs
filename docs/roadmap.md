@@ -23,19 +23,17 @@ backend. The earlier integration queue and hosted Mac hold below still apply.
 2. **P1, trusted XVMM trials.** [Protocol and Docker trials](evidence/xvmm-guest.md)
    passed on Threadripper x86-64 KVM with PCI and Apple Silicon HVF. The
    experimental build uses a private disk and socket with no host share.
-   The HVF worker build needs [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3).
-   Repeat the KVM engine run with the strict harness once Threadripper
-   admits it.
-   Keep the x86 reset workaround isolated. Qualify a journaled ctrs guest
-   kernel and disk, then test interrupted shutdown and restart. Replace the
-   host-share free-space guard before relying on a sparse disk. Keep the
-   existing wire protocol and derive any shared backend interface from
-   working integrations.
-3. **P2, fleet qualification.** Two sequential APFS disk branches compiled
-   usr's su-exec offline and verified independent cache writes on HVF.
-   Pin the toolchain inputs, qualify concurrent workers and enforce workload egress
-   with the existing firewall and test denied paths. Check isolation,
-   durability, crash recovery and resource accounting before expanding
+   Use XVMM e8d7950 or later. Offline Rust and web builds passed on HVF in
+   concurrent disposable workers with journaled disks, including one killed
+   mid-build and restarted, with the same results as VZ. Next find why
+   workspace commands read the guest slowly, raise XVMM's 1 GiB limit on HVF
+   guests, and run the worker test on KVM. Keep the x86 reset workaround
+   isolated. Replace the host-share free-space guard before relying on a
+   sparse disk. Keep the existing wire protocol and derive any shared backend
+   interface from working integrations.
+3. **P2, fleet qualification.** Pin the toolchain inputs, enforce workload
+   egress with the existing firewall and test denied paths. Check isolation,
+   durability across host power loss and resource accounting before expanding
    trust. Consider VM checkpoint/restore only if disk branches are
    insufficient. Defer lazy restore, S3 mounts and live migration until
    a consumer needs them.

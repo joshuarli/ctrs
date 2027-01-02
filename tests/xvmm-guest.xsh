@@ -1,11 +1,14 @@
 ##! Run a trial-only ctrs daemon under XVMM on a disposable copy of a guest disk.
 ##!
 ##! Usage: sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh [--pci] [--image IMAGE] [--worker DIR]
-##!          ENGINE XVMM RUNTIME KERNEL INITRD DISK
+##!          [--cpus N] [--memory MIB] ENGINE XVMM RUNTIME KERNEL INITRD DISK
 ##!
 ##! ENGINE is a ctrs built with the xvmm-trial feature, which exits nonzero unless its VM stops cleanly.
-##! XVMM is a source checkout and RUNTIME its xsh. --pci is for x86-64. --worker clones the stopped disk
-##! twice (APFS) and compiles DIR/su-exec.c offline with the packages in DIR/apks on each clone.
+##! XVMM is a source checkout and RUNTIME its xsh. --pci is for x86-64. --worker stages DIR, copies the
+##! stopped disk for three workers, two at a time, and runs "sh -eu /src/build" in IMAGE on each without
+##! a network. The build keeps its cache in /cache and leaves its results in /src/out, which must be the
+##! same for all three. The third worker is killed once its cache passes 16 MiB, then started and built
+##! again. --worker needs e2fsck.
 ##! Scratch files go below .work/tmp and sockets below ~/.s. See docs/evidence/xvmm-guest.md.
 
 on INT [process] { exit 130 }
@@ -13,16 +16,18 @@ on TERM [process] { exit 143 }
 
 const GIB = 1073741824
 
-type Trial = {engine: Path, image: Str, machine: Map[Any], source: Path, runtime: Path, scratch: Path}
+enum Phase { Prepare, Build, Crash, Rebuild }
+
+type Trial = {engine: Path, image: Str, cpus: Int, memory: Int, machine: Map[Any], source: Path, runtime: Path, scratch: Path}
 
 proc docker(argv: List[Str]) -> Result[Str] {
-  let output = run.text --timeout=120s docker @argv ?
+  let output = run.text --timeout=1800s docker @argv ?
   Ok(output.trim())
 }
 
 proc prepare(trial: Trial, root: Path, worker: Path?) -> Result[Unit] {
   let image = trial.image
-  print (docker(["pull", image])?)
+  print (docker(["pull", "--quiet", image])?)
   let source = root / "src"
   source.mkdir()?
   (source / "input").write("workspace-proof\n")?
@@ -42,23 +47,37 @@ proc prepare(trial: Trial, root: Path, worker: Path?) -> Result[Unit] {
   Ok()
 }
 
-const BUILD = r"""
-test "$(cat /cache/value)" = workspace-proof
-test ! -e /cache/worker
-test ! -e /sys/class/net/eth0
-apk add --no-network /src/apks/*.apk >/dev/null
-gcc -O2 -Wall -Werror /src/su-exec.c -o /cache/worker
-test "$(/cache/worker 1234:1234 id -u)" = 1234
-echo "$1" > /cache/value
-cat /cache/value
-"""
+pure build_argv(trial: Trial, volume: Str, mode: List[Str]) -> List[Str] {
+  ["run", @mode, "--pull=never", "--network=none", "-v", f"{volume}:/src", "-v", "cache:/cache", trial.image,
+    "sh", "-euc", "test ! -e /sys/class/net/eth0; exec sh -eu /src/build"]
+}
 
-proc compile(trial: Trial, root: Path, branch: Str) -> Result[Unit] {
-  let worker = (root / "worker").read_text()?
-  let output = docker(["run", "--rm", "--pull=never", "--network=none", "-v", f"{worker}:/src:ro", "-v", "cache:/cache",
-    trial.image, "sh", "-ec", BUILD, "worker", branch])?
-  fail f"worker did not verify branch {branch}: {output}" if output != branch
-  print f"branch {branch} compiled su-exec and verified uid 1234"
+# Sends one host change in, builds, and brings the results back to the worker's own tree.
+proc compile(trial: Trial, root: Path) -> Result[Unit] {
+  let volume = (root / "worker").read_text()?
+  let tree = root / "tree"
+  (tree / "host-change").write("sent before the build\n")?
+  let sent = (run.text $trial.engine workspace update $trial.image $volume $tree ?).trim()
+  fail f"the worker sent {sent} changes instead of 1" if sent != "1"
+  let _ = docker(build_argv(trial, volume, ["--rm"]))?
+  let applied = (run.text $trial.engine workspace apply $trial.image $volume $tree ?).trim()
+  print f"built without a network and returned {applied} changes"
+  Ok()
+}
+
+proc check_kept(trial: Trial) -> Result[Unit] {
+  let kept = docker(["run", "--rm", "--network=none", "-v", "cache:/cache:ro", trial.image, "cat", "/cache/kept"])?
+  fail "the cache lost data that was synced before the crash" if kept != "kept"
+  Ok()
+}
+
+# Starts a build, and returns while it is writing its cache.
+proc interrupt(trial: Trial, root: Path) -> Result[Unit] {
+  let volume = (root / "worker").read_text()?
+  let _ = docker(["run", "--rm", "--network=none", "-v", "cache:/cache", trial.image, "sh", "-ec", "echo kept >/cache/kept; sync"])?
+  let container = docker(build_argv(trial, volume, ["-d"]))?
+  let _ = docker(["exec", container, "sh", "-c", r"until [ $(du -sm /cache | cut -f1) -gt 16 ]; do sleep 0.1; done"])?
+  fail "the build ended before it was interrupted" if docker(["inspect", "-f", "{{.State.Running}}", container])? != "true"
   Ok()
 }
 
@@ -79,8 +98,8 @@ proc stop(child: ProcessHandle) -> Result[Unit] {
   Ok()
 }
 
-# Boots the disk in root, runs the preparation or one branch's build, and stops the daemon.
-proc boot(trial: Trial, root: Path, branch: Str?, worker: Path?) -> Result[Unit] {
+# Boots the disk in root for one phase. Crash kills the daemon and its VM together.
+proc boot(trial: Trial, root: Path, phase: Phase, worker: Path? = null) -> Result[Unit] {
   let sockets = fs.tempdir_in(Path(env.get("HOME")?) / ".s")?
   let home = sockets.host_path()?
   (home / ".s").mkdir()?
@@ -92,20 +111,51 @@ proc boot(trial: Trial, root: Path, branch: Str?, worker: Path?) -> Result[Unit]
     HOME: f"{home}", TMPDIR: f"{root}", DOCKER_HOST: f"unix://{socket}", DOCKER_CONFIG: f"{root}/docker",
     CTRS_SOCKET: f"{socket}", CTRS_DATA_DIR: f"{root}/data", CTRS_STATE_DIR: f"{root}/state",
     CTRS_XVMM_CONFIG: f"{root}/vm.json", CTRS_XVMM_SOURCE: f"{trial.source}", CTRS_XVMM_RUNTIME: f"{trial.runtime}",
-    CTRS_CPUS: "1", CTRS_MEMORY_MIB: "1024",
+    CTRS_CPUS: f"{trial.cpus}", CTRS_MEMORY_MIB: f"{trial.memory}",
   }
   env (settings) {
     let child = spawn run $trial.engine daemon ?
     defer { child.cancel(signal: "KILL") }
     ready(child, socket)?
-    if branch != null { compile(trial, root, branch)? } else { prepare(trial, root, worker)? }
+    match phase {
+      Prepare => prepare(trial, root, worker)?
+      Build => compile(trial, root)?
+      Crash => {
+        interrupt(trial, root)?
+        return child.cancel(signal: "KILL")
+      }
+      Rebuild => {
+        check_kept(trial)?
+        compile(trial, root)?
+      }
+    }
     stop(child)?
   }?
   Ok()
 }
 
-cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, disk: Path, pci = false, image: Str = "alpine:3.21", worker: Str = "") {
-  fail "use a disposable fixture disk up to 1 GiB" if fs.stat(disk, follow_symlinks: true)?.size > GIB
+proc digests(out: Path) -> Result[Str] {
+  let files = [f"{entry.path.relative_to(out)?} {entry.path.read_bytes()?.sha256().hex()}" for entry in fs.walk(out)? if entry.path.is_file()?]
+  fail f"{out} holds no results" if files.is_empty()
+  Ok((files |> sort |> collect()).join("\n"))
+}
+
+# Builds on a copy of the prepared disk and returns the digests of the results.
+proc work(trial: Trial, base: Path, input: Path, crash: Bool) -> Result[Str] {
+  let clone = fs.tempdir_in(trial.scratch)?
+  let root = clone.host_path()?
+  let _ = fs.copy_file(base / "data.img", root / "data.img", reflink: "auto")?
+  for name in ["data", "state"] { let _ = fs.copy_tree(base / name, root / name)? }
+  let _ = fs.copy_tree(input, root / "tree")?
+  (base / "worker").copy(to: root / "worker")?
+  if crash { boot(trial, root, .Crash)? }
+  boot(trial, root, if crash { .Rebuild } else { .Build })?
+  run e2fsck -fn (root / "data.img") > /dev/null ?
+  digests(root / "tree/out")
+}
+
+cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, disk: Path, pci = false, image: Str = "alpine:3.21", worker: Str = "", cpus: Int = 1, memory: Int = 1024) {
+  fail "use a disposable fixture disk up to 32 GiB" if fs.stat(disk, follow_symlinks: true)?.size > 32 * GIB
   let scratch = p".".resolve()? / ".work/tmp"
   scratch.mkdir(parents: true)?
   let arguments = if pci { " ctrs.xvmm_reset=1" } else { "" }
@@ -115,23 +165,18 @@ cli main(engine: Path, xvmm: Path, runtime: Path, kernel: Path, initrd: Path, di
       initrd_path: initrd.resolve()?.display(),
       boot_args: f"console=ttyS0 reboot=k panic=1 rdinit=/init{arguments}",
     },
-    "machine-config": {vcpu_count: 1, mem_size_mib: 1024},
+    "machine-config": {vcpu_count: cpus, mem_size_mib: memory},
     vsock: {guest_cid: 3, uds_path: "v"},
   }
-  let trial = Trial(engine: engine.resolve()?, image: image, machine: machine, source: xvmm.resolve()? / "src",
-    runtime: runtime.resolve()?, scratch: scratch)
+  let trial = Trial(engine: engine.resolve()?, image: image, cpus: cpus, memory: memory, machine: machine,
+    source: xvmm.resolve()? / "src", runtime: runtime.resolve()?, scratch: scratch)
   let base = fs.tempdir_in(scratch)?
   let root = base.host_path()?
-  disk.copy(to: root / "data.img")?
+  let _ = fs.copy_file(disk, root / "data.img", reflink: "auto")?
   let input = if worker != "" { Path(worker).resolve()? } else { null }
-  boot(trial, root, null, input)?
+  boot(trial, root, .Prepare, worker: input)?
   return when input == null
-  for branch in ["first", "second"] {
-    let clone = fs.tempdir_in(scratch)?
-    let target = clone.host_path()?
-    let _ = fs.copy_file(root / "data.img", target / "data.img", reflink: "always")?
-    let _ = fs.copy_tree(root / "data", target / "data")?
-    (root / "worker").copy(to: target / "worker")?
-    boot(trial, target, branch, null)?
-  }
+  let built = [false, false, true] |> par-map(jobs: 2) { |crash| work(trial, root, input, crash)? }
+  fail f"the workers' results differ:\n{built.join("\n\n")}" if built[1] != built[0] or built[2] != built[0]
+  print f"all three workers returned the same results:\n{built[0]}"
 }

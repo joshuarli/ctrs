@@ -67,28 +67,73 @@ syncs and requests i8042 reset instead. XVMM exits on that event. The
 standalone probe then passed through clean monitor exit. Remove this
 opt-in when the board can power off through the ordinary guest path.
 
-On macOS add `--worker DIR` to clone a stopped prepared disk twice with
-`clonefile`. Each branch gets its own copy of the engine metadata.
-DIR contained `src/su-exec.c` from usr commit
-`6d5e01650368ee3903345623da21badc8bed8611` as `su-exec.c` and an
-`apks/` subdirectory from `apk update && apk fetch -R -o /apks gcc musl-dev`
-in a separate Alpine 3.21 ARM64 container. GCC was 14.2.0-r4 and musl-dev
-1.2.5-r12. The packages were signed, but the repository index is mutable.
-Both sequential branches saw the prepared cache without a worker binary,
-compiled the same C source offline, verified UID 1234 and wrote separate
-cache values. The test checks the absence of eth0 with network disabled.
-It does not qualify concurrent workers, firewall rules, or a trust boundary.
-No live VM memory or open connections are cloned.
-
 ## Worker transfers on HVF
 
-Importing the 57 MB worker input on 2027-01-02 found three faults. The ctrs
+Importing a 57 MB worker input on 2027-01-02 found three faults. The ctrs
 engine let its VM sleep during a long copy, fixed in 6f9598d4. XVMM 65b6252
 lost virtio interrupts on HVF, so reading 16 MiB from the guest took 52 s or
 timed out at 90 s, and it dropped the unread end of a stream when the guest
-closed. [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3) at 5df2e3b
-fixes both. With it the same read took 0.5 s, and `--worker` passed on both
-disk branches in 35 s with the 57 MB import. These are single runs on a busy
-Mac, not benchmarks. Until that change lands, pass its checkout as XVMM.
-The KVM engine run has not been repeated with this harness, which requires
-the monitor to exit cleanly.
+closed. [XVMM #3](https://github.com/laputa-systems/xvmm/pull/3), merged as
+e8d7950, fixes both. With it the same read took 0.5 s. Use that revision or
+later as XVMM. The plain engine run above then passed on Threadripper KVM with
+the harness at 2521b84f, which requires the monitor to exit cleanly.
+
+## Real builds in disposable workers
+
+`--worker DIR` stages DIR in a prepared disk, stops that guest, and copies
+the disk and engine metadata for three workers, two at a time. Each worker
+sends one host change in, runs `DIR/build` with no network, and applies the
+results to its own host tree. The build first checks that the guest has no
+`eth0`. The third worker's engine and VM are killed with
+SIGKILL once the build's cache passes 16 MiB. It is then started again on the
+same disk, must still have the cache file it synced before the kill, and builds
+again. Each worker must stop cleanly, pass `e2fsck -fn`, and return the same
+files.
+
+Two builds passed on Apple Silicon HVF on 2027-01-02 with two vCPUs and 1 GiB:
+
+| Input | Image | Result |
+| --- | --- | --- |
+| laputa-systems/rg 11e6e8d without `rust-toolchain.toml`, crates vendored | `rust:1-slim-trixie` sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 | `rg` sha256 `ada623ebc58e4a5cc49e497e2d988537ea75f487122189a3dd4879509f2f362e` |
+| a private TypeScript and Vite app, pnpm 12.15.0 with a staged offline store | `node:26-bookworm-slim` sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 | three files |
+
+The same inputs built under VZ gave identical digests. The whole test took
+2 min 48 s for `rg` and 4 min 48 s for the web app. Compiling `rg` took 28 s
+in the third worker and 28 s under VZ. For the web app, a 390 MB input with
+about 4,100 files, most of the time went on reading the volume back: 11 to 20 s
+for each read, two for each workspace command, against 2 s for its build. VZ
+took 10 to 13 s for a whole `workspace update` of the same input, and a release
+client was no faster than a debug one. Release builds of the engine and guest
+agent did not clearly help on XVMM either, but the Mac was then too busy to
+tell. These are single runs, not benchmarks; under heavy load the same tests
+took two to three times as long and still passed.
+
+The disk needs a journal. The harness accepts one up to 32 GiB:
+
+```sh
+E="$(brew --prefix e2fsprogs)/sbin"
+truncate -s 16g "$TMPDIR/worker.ext4"
+"$E/mke2fs" -q -t ext4 -F -b 4096 -m 0 -E lazy_itable_init=1,nodiscard "$TMPDIR/worker.ext4"
+PATH="$E:$PATH" sh bootstrap/buildlib-tasks tests/xvmm-guest.xsh --cpus 2 \
+  --image rust:1-slim-trixie --worker DIR "$TMPDIR/trial/debug/ctrs" \
+  "$HOME/repos/laputa-systems/xvmm" "$HOME/.cache/xvmm/signed-4b0022dda40070cd-ed6ae1ea/xsh" \
+  "$F/vmlinux-6.1.155.aarch64" "$TMPDIR/arm.cpio" "$TMPDIR/worker.ext4"
+```
+
+For `rg`, DIR holds the source as `tree`, the output of `cargo vendor` as
+`vendor`, and this `build`:
+
+```sh
+cd /src/tree
+export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
+cargo build --release --locked --offline \
+  --config 'source.crates-io.replace-with="vendored"' --config 'source.vendored.directory="/src/vendor"'
+mkdir -p /src/out
+cp /cache/target/release/rg /src/out/rg
+```
+
+XVMM caps HVF guests at 1 GiB, so larger builds will not fit yet. The kill
+covers the loss of a VM and its engine, not of the host: data the guest synced
+was in the host's page cache. `--worker` has not run on KVM. None of this
+qualifies firewall rules, a trust boundary or a sparse disk that fills its
+host. No live VM memory or open connections are cloned.
